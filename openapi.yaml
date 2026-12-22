@@ -425,7 +425,11 @@ paths:
         with HTTP 200 and `ready: true` when otherwise healthy. A pending
         asynchronous bind alone does not degrade health or withdraw readiness
         during runtime reconciliation. Initial hard bind failures remain
-        fatal in file/database mode and non-fatal in DP mode. Detailed failures
+        fatal in file/database mode and non-fatal in DP and mesh mode. A
+        listener that readiness does not depend on (in mesh mode, every one
+        except an east-west gateway's own; in DP mode, one opened only for
+        VirtualService `tcp[]`/`tls[]` routes) reports `status: "degraded"` with
+        HTTP 200 and `ready: true` when it fails. Detailed failures
         remain on authenticated `/overload`; `/live` is unaffected.
 
         **Dynamic Gateway API listener ports** (`file`, `database`, and
@@ -29082,6 +29086,17 @@ components:
             Proxy workload labels, used by the slice-level scope filter for
             `WorkloadSelector`-scoped policies. Overrides any labels embedded
             in `mesh_slice`.
+        local_trust_domain:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 255
+          pattern: "^[a-z0-9._-]+$"
+          description: |
+            SPIFFE trust domain this gateway belongs to, the one
+            `trust_domain_aliases` are equivalent to. Mesh injection sets it
+            from the data plane's own identity. When absent or `null`, the
+            aliases are the whole set of equivalent trust domains, so list
+            every member there.
         trust_domain_aliases:
           type: [array, "null"]
           items:
@@ -29090,9 +29105,12 @@ components:
             maxLength: 255
             pattern: "^[a-z0-9._-]+$"
           description: |
-            Additional SPIFFE trust domains accepted as equivalent to the
-            peer cert's trust domain when authorising HBONE baggage
-            `source.principal`. Empty (default) means strict same-trust-domain
+            SPIFFE trust domains equivalent to `local_trust_domain` when
+            authorising HBONE baggage `source.principal`. A trusted assertor
+            may assert an identity of another trust domain only when its own
+            trust domain and the asserted one are both in that set; any other
+            peer may assert identities of its own trust domain only. Empty
+            (default) means strict same-trust-domain
             match. `null` is accepted and treated as absent. Each entry must be
             a valid SPIFFE trust domain (SPIFFE-ID section 2.1): lowercase, at
             most 255 bytes, and composed only of `[a-z0-9._-]`, including at
@@ -30659,11 +30677,24 @@ components:
             App selects app.kubernetes.io/name, app, or k8s-app; service selects
             service.istio.io/canonical-name, service, or app. Both fall back to
             workload, whose final fallback is unknown.
+        local_trust_domain:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 255
+          pattern: "^[a-z0-9._-]+$"
+          description: |
+            SPIFFE trust domain this gateway belongs to, the one
+            `trust_domain_aliases` are equivalent to. When absent or null, the
+            aliases are the whole set of equivalent trust domains.
         trust_domain_aliases:
           type: [array, "null"]
           items:
             type: string
-          description: Additional SPIFFE trust domains accepted as equivalent to the workload's trust domain.
+          description: |
+            SPIFFE trust domains equivalent to `local_trust_domain` for HBONE
+            baggage source attribution, with the same rule as `mesh_authz`:
+            the peer's trust domain and the asserted one must both be in the
+            set.
         trusted_hbone_assertors:
           $ref: '#/components/schemas/MeshTrustedHboneAssertors'
           default: ["ztunnel", "waypoint"]
@@ -31063,13 +31094,16 @@ components:
             properties:
               trusted_hbone_assertors:
                 $ref: '#/components/schemas/MeshTrustedHboneAssertors'
+              local_trust_domain:
+                $ref: '#/components/schemas/WorkloadMetricsConfig/properties/local_trust_domain'
               trust_domain_aliases:
                 $ref: '#/components/schemas/WorkloadMetricsConfig/properties/trust_domain_aliases'
           description: |
             Internal mesh-injection field: an exact copy of every enabled
             global `mesh_authz` baggage gate, evaluated as a fail-closed
             conjunction. Not operator-facing; direct instances configure
-            `trusted_hbone_assertors` / `trust_domain_aliases` instead.
+            `trusted_hbone_assertors`, `local_trust_domain` and
+            `trust_domain_aliases` instead.
       $defs:
         customTagName:
           type: string

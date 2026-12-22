@@ -101,17 +101,20 @@ use tracing::warn;
 
 use crate::config_sources::k8s::{
     K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
-    RefusedTargetRefsReach, SidecarOutboundPolicy, classify_sidecar_outbound_traffic_policy,
-    refused_sidecar, route_local_fault_delay_for_rule,
-    service_entry_endpoint_is_network_gateway_only, service_entry_spec_has_udp_exact_host,
-    service_entry_spec_has_udp_wildcard_host,
+    RefusedTargetRefsReach, SidecarOutboundPolicy, VirtualServiceGatewayRefusals,
+    VirtualServiceMeshL4Scope, classify_sidecar_outbound_traffic_policy, refused_sidecar,
+    route_local_fault_delay_for_rule, service_entry_endpoint_is_network_gateway_only,
+    service_entry_spec_has_udp_exact_host, service_entry_spec_has_udp_wildcard_host,
     service_entry_spec_has_unresolvable_static_http_wildcard_host,
     service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count,
     sidecar_selector_from_istio, translate_k8s_objects_collecting_skips,
-    workload_entry_service_key_from_host, workload_selector_from_istio,
+    virtual_service_mesh_l4_scope, workload_entry_service_key_from_host,
+    workload_selector_from_istio,
 };
 use crate::k8s_controller::metrics::ControllerMetrics;
-use crate::k8s_controller::status::StatusTranslationReuse;
+use crate::k8s_controller::status::{
+    NAMESPACE_HELD_REASON, StatusTranslationReuse, namespace_held_detail,
+};
 use crate::k8s_controller::status_budget::{
     STATUS_BATCH_BUDGET, STATUS_UPDATE_BUDGET, StatusOperation, await_status_operation,
 };
@@ -119,6 +122,7 @@ use crate::k8s_controller::status_plan::{
     StatusPlanBudget, fair_work_window_iter, select_fair_work_window,
 };
 use crate::modes::mesh::dns_proxy::{DnsAudience, service_entry_dns_audience};
+use crate::modes::mesh::{ServiceEntryEgressConflict, service_entry_egress_conflicts};
 
 const ISTIO_STATUS_PATCH_MAX_ATTEMPTS: usize = 5;
 const ISTIO_STATUS_PATCH_RETRY_BASE_MS: u64 = 10;
@@ -261,7 +265,8 @@ fn istio_api_resource(update: &IstioStatusUpdate) -> Option<ApiResource> {
     let (group, version) = update.api_version.split_once('/')?;
     // Keep the plural/group mapping in lock-step with `ISTIO_CRDS` in
     // `src/k8s_controller/watcher.rs` — that array is the source of truth for
-    // which kinds the controller actually watches.
+    // which kinds the controller translates. (`ISTIO_GATEWAY_CRD` is watched
+    // beside it, but the Gateway gets no Ferrum status.)
     let plural = match (update.kind.as_str(), group, version) {
         ("AuthorizationPolicy", "security.istio.io", _) => "authorizationpolicies",
         ("PeerAuthentication", "security.istio.io", _) => "peerauthentications",
@@ -532,18 +537,26 @@ async fn maybe_intercept_after_live_get(attempt: usize) {
 }
 
 /// Plan a batch of [`IstioStatusUpdate`]s for the supported Istio CRDs in
-/// `objects`.
+/// `objects`, translating them once.
 ///
-/// Reuses one shared translation/materialization (or the primary reconcile
-/// reuse bundle) instead of retranslating a filtered snapshot once per CRD
-/// (#2397). Fail-closed accept/reject parity is preserved via the skip-error
-/// map collected while producing that translation.
+/// The reconciler already holds the translation it published, so it calls
+/// [`plan_istio_status_updates_budgeted`] with that instead.
 pub fn plan_istio_status_updates(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
 ) -> Vec<IstioStatusUpdate> {
-    plan_istio_status_updates_budgeted(objects, options, None, StatusPlanBudget::unlimited(0))
-        .updates
+    let Some((translation, errors)) =
+        translate_k8s_objects_collecting_skips(objects, options.clone())
+    else {
+        return Vec::new();
+    };
+    plan_istio_status_updates_budgeted(
+        objects,
+        options,
+        &StatusTranslationReuse::from_owned(translation, errors),
+        StatusPlanBudget::unlimited(0),
+    )
+    .updates
 }
 
 /// Outcome of a budgeted Istio status planning pass.
@@ -555,33 +568,16 @@ pub struct IstioStatusPlanOutcome {
     pub planned_candidates: usize,
 }
 
-/// Plan Istio status updates with translation reuse and an optional fair work
-/// budget applied before expensive per-object status construction.
+/// Plan Istio status updates from the published translation of `objects`, with
+/// an optional fair work budget applied before expensive per-object status
+/// construction. Accept/reject comes from the refusals collected while
+/// producing that translation (#2397).
 pub fn plan_istio_status_updates_budgeted(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
-    translation_reuse: Option<&StatusTranslationReuse>,
+    reuse: &StatusTranslationReuse,
     budget: StatusPlanBudget,
 ) -> IstioStatusPlanOutcome {
-    let owned_reuse;
-    let reuse = match translation_reuse {
-        Some(reuse) => reuse,
-        None => {
-            let Some((translation, errors)) =
-                translate_k8s_objects_collecting_skips(objects, options.clone())
-            else {
-                return IstioStatusPlanOutcome {
-                    updates: Vec::new(),
-                    next_cursor: budget.cursor,
-                    eligible_candidates: 0,
-                    planned_candidates: 0,
-                };
-            };
-            owned_reuse = StatusTranslationReuse::from_owned(translation, errors);
-            &owned_reuse
-        }
-    };
-
     let mut eligible: Vec<&K8sObject> = objects
         .iter()
         .filter(|object| is_supported_istio_kind(&object.kind) && !object.metadata.uid.is_empty())
@@ -600,6 +596,18 @@ pub fn plan_istio_status_updates_budgeted(
     });
 
     let window = select_fair_work_window(eligible.len(), budget);
+    // One pass over the translated ServiceEntries for the whole plan: which
+    // external hosts, ports and destinations each entry loses to an earlier one.
+    let service_entry_conflicts = reuse
+        .translation
+        .config
+        .mesh
+        .as_deref()
+        .filter(|_| eligible.iter().any(|object| object.kind == "ServiceEntry"))
+        .map(|mesh| {
+            service_entry_egress_conflicts(&mesh.service_entries, &mesh.istio_root_namespace)
+        })
+        .unwrap_or_default();
     let mut updates = Vec::new();
     for (_, object) in fair_work_window_iter(&eligible, window) {
         let result = reuse.result_for(object);
@@ -615,8 +623,22 @@ pub fn plan_istio_status_updates_budgeted(
                 peer_authentication_status(object, result, &options.istio_root_namespace)
             }
             "DestinationRule" => destination_rule_status(object, result),
-            "VirtualService" => virtual_service_status(object, result, &options.cluster_domain),
-            "ServiceEntry" => service_entry_status(object, result, &options.cluster_domain),
+            "VirtualService" => virtual_service_status(
+                object,
+                result,
+                &options.cluster_domain,
+                virtual_service_held_namespace(object, reuse),
+            ),
+            "ServiceEntry" => {
+                let conflicts = service_entry_conflicts
+                    .get(&(
+                        object.metadata.namespace.clone(),
+                        object.metadata.name.clone(),
+                    ))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                service_entry_status(object, result, conflicts, &options.cluster_domain)
+            }
             "RequestAuthentication" => request_authentication_status(object, result, &options),
             "WorkloadEntry" => workload_entry_status(object, result, &options.cluster_domain),
             "Sidecar" => sidecar_status(
@@ -1495,6 +1517,77 @@ pub const VIRTUAL_SERVICE_MESH_HTTP_ROUTES_NOTE: &str = "control plane supports 
      them once upgraded to L7 termination); Ambient data planes (the L4 data plane) ignore them \
      and route to the destination Service";
 
+/// `status.ferrum.translation.mesh_l4_routes` for a VirtualService whose
+/// `tcp[]` / `tls[]` routes bind the mesh: each opens a listener in the data
+/// planes it reaches, so only the VirtualService's own namespace applies them.
+pub const VIRTUAL_SERVICE_MESH_L4_ROUTES_OWN_NAMESPACE: &str = "own_namespace";
+/// The same field when `exportTo` leaves the VirtualService's own namespace out.
+pub const VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE: &str = "none";
+
+/// The `FerrumAccepted` message note for
+/// [`VIRTUAL_SERVICE_MESH_L4_ROUTES_OWN_NAMESPACE`].
+pub const VIRTUAL_SERVICE_MESH_L4_ROUTES_NOTE: &str = "mesh tcp[]/tls[] routes open a listener \
+     only in the data planes of this VirtualService's own namespace, whatever exportTo says, and \
+     not on a port such a data plane or its workload already uses; declare the route in each \
+     namespace that needs it";
+/// The `FerrumAccepted` message note for
+/// [`VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE`].
+pub const VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE_NOTE: &str = "no data plane applies the mesh \
+     tcp[]/tls[] routes: they apply only in this VirtualService's own namespace, which exportTo \
+     leaves out";
+
+/// The `FerrumAccepted` reason, with status `False`, of a VirtualService that
+/// has no route a data plane serves, because every one of them is bound to a
+/// named gateway that does not serve it.
+pub const VIRTUAL_SERVICE_NO_SERVING_GATEWAY_REASON: &str = "NoServingGateway";
+
+/// Most unserved bindings listed in
+/// `status.ferrum.translation.gateway_route_refusals`; one more entry counts
+/// the rest.
+pub const MAX_VIRTUAL_SERVICE_GATEWAY_REFUSALS: usize = 32;
+
+/// The `FerrumAccepted` message note for a VirtualService with `tcp[]` /
+/// `tls[]` routes that a named gateway does not serve. It spells out the first.
+fn virtual_service_gateway_refusals_note(refused: &VirtualServiceGatewayRefusals) -> String {
+    let first = refused.refusals.first().map_or_else(String::new, |first| {
+        format!(
+            "; {}[] on port {} at {}: {}",
+            first.route.as_str(),
+            first.port,
+            first.gateway,
+            first.reason.message()
+        )
+    });
+    format!(
+        "{} tcp[]/tls[] route binding(s) to a named gateway are not served, listed in \
+         status.ferrum.translation.gateway_route_refusals{first}",
+        refused.refusals.len()
+    )
+}
+
+/// The `status.ferrum.translation.gateway_route_refusals` entries, bounded by
+/// [`MAX_VIRTUAL_SERVICE_GATEWAY_REFUSALS`].
+fn virtual_service_gateway_refusal_entries(refused: &VirtualServiceGatewayRefusals) -> Vec<Value> {
+    let mut entries: Vec<Value> = refused
+        .refusals
+        .iter()
+        .take(MAX_VIRTUAL_SERVICE_GATEWAY_REFUSALS)
+        .map(|refusal| {
+            json!({
+                "gateway": refusal.gateway,
+                "route": refusal.route.as_str(),
+                "port": refusal.port,
+                "reason": refusal.reason.as_str(),
+            })
+        })
+        .collect();
+    let omitted = refused.refusals.len() - entries.len();
+    if omitted > 0 {
+        entries.push(json!({ "omitted": omitted }));
+    }
+    entries
+}
+
 /// The `FerrumAccepted` message note for a mesh-bound VirtualService whose
 /// `http[]` routes reach Services in other namespaces (issues #7499, #7501). Those
 /// destinations passed ReferenceGrant, Service and EndpointSlice admission;
@@ -1510,6 +1603,31 @@ pub const VIRTUAL_SERVICE_CROSS_NAMESPACE_DESTINATIONS_NOTE: &str = "cross-names
      data plane that cannot route one does not receive the route, leaving plain Service routing \
      for that host where it already exists";
 
+/// The first namespace this VirtualService's routes serve in that the
+/// publication gate held back: its own, or that of a gateway its L4 routes
+/// name and that serves them.
+fn virtual_service_held_namespace<'a>(
+    object: &'a K8sObject,
+    reuse: &'a StatusTranslationReuse,
+) -> Option<&'a str> {
+    let held = &reuse.held_namespaces;
+    if held.is_empty() {
+        return None;
+    }
+    let own = object.metadata.namespace.as_str();
+    if held.contains(own) {
+        return Some(own);
+    }
+    reuse
+        .translation
+        .virtual_service_projected_namespaces
+        .get(&K8sResourceKey::from_object(object))
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .find(|namespace| held.contains(*namespace))
+}
+
 /// Status for `VirtualService`. The translator consumes `spec.http` routes
 /// (incl. `mirror` / `rewrite` / `redirect` / `corsPolicy`) and `spec.tcp` /
 /// `spec.tls` L4 route blocks (translated to stream proxies: port / SNI
@@ -1517,7 +1635,9 @@ pub const VIRTUAL_SERVICE_CROSS_NAMESPACE_DESTINATIONS_NOTE: &str = "cross-names
 /// `Proxy.stream_match` and weighted multi-destination splits materializing an
 /// upstream-backed stream proxy. Malformed predicates, `destination.subset`,
 /// invalid weights, and any other `K8sTranslateError` (bad backend, etc.)
-/// surface through the `Invalid` arm. `corsPolicy` is deferred only for a
+/// surface through the `Invalid` arm. A `tcp[]` / `tls[]` route that a named
+/// gateway does not serve is listed instead, and only a VirtualService with no
+/// other route is `NoServingGateway`. `corsPolicy` is deferred only for a
 /// policy combination Ferrum cannot represent faithfully (a
 /// malformed/unknown origin matcher, an over-budget
 /// matcher list or value, an un-compilable/over-complex regex, an unparseable
@@ -1528,6 +1648,7 @@ fn virtual_service_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
     cluster_domain: &str,
+    held_namespace: Option<&str>,
 ) -> (Value, Option<Value>) {
     let host_count = object
         .spec
@@ -1575,12 +1696,33 @@ fn virtual_service_status(
             let mesh_http_routes = (http_route_count > 0
                 && crate::config_sources::k8s::virtual_service_binds_mesh(object))
             .then_some(VIRTUAL_SERVICE_MESH_HTTP_ROUTES_SCOPE);
+            let mesh_l4_routes = virtual_service_mesh_l4_scope(object).map(|scope| match scope {
+                VirtualServiceMeshL4Scope::OwnNamespace => (
+                    VIRTUAL_SERVICE_MESH_L4_ROUTES_OWN_NAMESPACE,
+                    VIRTUAL_SERVICE_MESH_L4_ROUTES_NOTE,
+                ),
+                VirtualServiceMeshL4Scope::Nowhere => (
+                    VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE,
+                    VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE_NOTE,
+                ),
+            });
+            // A named gateway serves an L4 route only when its Istio Gateway
+            // admits it. Report every binding it does not, and do not call a
+            // VirtualService accepted when nothing of it is served.
+            let gateway_refusals = translation
+                .virtual_service_gateway_refusals
+                .get(&K8sResourceKey::from_object(object));
+            let serves_a_route = http_route_count > 0
+                || gateway_refusals.is_none_or(|refused| refused.serves_other_l4_routes);
             // Issue #7500: a Service this VirtualService routes is bound to a
             // ServiceWaypoint that will not carry its routes (owner or
             // `exportTo` rule). Never a silent drop: report each one.
             let (service_waypoint_excluded, service_waypoint_exclusions) =
                 virtual_service_service_waypoint_exclusions(object, translation, cluster_domain);
             let mut notes = Vec::new();
+            if let Some(refused) = gateway_refusals {
+                notes.push(virtual_service_gateway_refusals_note(refused));
+            }
             if !deferred.is_empty() {
                 notes.push(format!("deferred fields: {}", deferred.join(", ")));
             }
@@ -1600,18 +1742,23 @@ fn virtual_service_status(
             if mesh_http_routes.is_some() {
                 notes.push(VIRTUAL_SERVICE_MESH_HTTP_ROUTES_NOTE.to_string());
             }
+            if let Some((_, note)) = mesh_l4_routes {
+                notes.push(note.to_string());
+            }
             if !cross_namespace_destinations.is_empty() {
                 notes.push(VIRTUAL_SERVICE_CROSS_NAMESPACE_DESTINATIONS_NOTE.to_string());
             }
-            let message = if notes.is_empty() {
+            let outcome = if serves_a_route {
                 format!(
                     "Ferrum accepted this VirtualService ({host_count} host(s), {http_route_count} HTTP route(s))"
                 )
             } else {
-                format!(
-                    "Ferrum accepted this VirtualService ({host_count} host(s), {http_route_count} HTTP route(s)); {}",
-                    notes.join("; ")
-                )
+                "No data plane serves a route of this VirtualService".to_string()
+            };
+            let message = if notes.is_empty() {
+                outcome
+            } else {
+                format!("{outcome}; {}", notes.join("; "))
             };
             let mut detail = json!({
                 "translation": {
@@ -1624,6 +1771,9 @@ fn virtual_service_status(
             if let Some(scope) = mesh_http_routes {
                 detail["translation"]["mesh_http_routes"] = json!(scope);
             }
+            if let Some((scope, _)) = mesh_l4_routes {
+                detail["translation"]["mesh_l4_routes"] = json!(scope);
+            }
             if !cross_namespace_destinations.is_empty() {
                 detail["translation"]["cross_namespace_destinations"] =
                     json!(cross_namespace_destinations);
@@ -1632,7 +1782,31 @@ fn virtual_service_status(
                 detail["translation"]["service_waypoint_route_exclusions"] =
                     Value::Array(service_waypoint_exclusions);
             }
-            accepted_status(object, true, "Accepted", &message, Some(detail))
+            if let Some(refused) = gateway_refusals {
+                detail["translation"]["gateway_route_refusals"] =
+                    Value::Array(virtual_service_gateway_refusal_entries(refused));
+            }
+            // `FerrumAccepted` is the only condition on an Istio resource, so
+            // it also says when the translated routes are not published.
+            if let Some(namespace) = held_namespace {
+                let message = format!(
+                    "Ferrum translated this VirtualService but has not applied it: {}",
+                    namespace_held_detail(namespace)
+                );
+                return accepted_status(
+                    object,
+                    false,
+                    NAMESPACE_HELD_REASON,
+                    &message,
+                    Some(detail),
+                );
+            }
+            let reason = if serves_a_route {
+                "Accepted"
+            } else {
+                VIRTUAL_SERVICE_NO_SERVING_GATEWAY_REASON
+            };
+            accepted_status(object, serves_a_route, reason, &message, Some(detail))
         }
         Err(error) => {
             let message = format!("Ferrum rejected this VirtualService: {error}");
@@ -1857,6 +2031,10 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
     }
 }
 
+/// How many conflicting declarations one ServiceEntry's status lists. The
+/// total is always reported.
+const MAX_REPORTED_SERVICE_ENTRY_CONFLICTS: usize = 10;
+
 /// Status for `ServiceEntry`. Reports the resolved `resolution`/`location`
 /// (both default when omitted, matching Istio) and host/endpoint/port
 /// counts so operators can confirm Ferrum's view of an external service.
@@ -1882,6 +2060,12 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 /// wrapper over the materializer's own predicate, so the report and the skip
 /// stay in lock-step.
 ///
+/// `conflicts` lists the external hosts, TCP ports and UDP destinations this
+/// entry declares that an earlier ServiceEntry already supplies
+/// (`service_entry_egress_conflicts`). The entry stays accepted, because the
+/// rest of it is still served, with the reason `Conflicted` and the entry that
+/// holds each claim.
+///
 /// Two more wildcard refusals are reported the same way (issue #7805): any
 /// wildcard host on a UDP/DTLS port (the datagram materializer refuses every
 /// wildcard, so the "conditional" UDP note is kept only for exact hosts), and
@@ -1893,6 +2077,7 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 fn service_entry_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
+    conflicts: &[ServiceEntryEgressConflict],
     cluster_domain: &str,
 ) -> (Value, Option<Value>) {
     let resolution = object
@@ -2116,18 +2301,14 @@ fn service_entry_status(
 
     match result {
         Ok(_translation) => {
-            let message = if deferred.is_empty() {
-                format!(
-                    "Ferrum accepted this ServiceEntry ({host_count} host(s), resolution: {resolution}, location: {location})"
-                )
-            } else {
-                format!(
-                    "Ferrum accepted this ServiceEntry ({host_count} host(s), resolution: {resolution}, \
-                     location: {location}); deferred fields: {}",
-                    deferred.join(", ")
-                )
-            };
-            let detail = json!({
+            let mut message = format!(
+                "Ferrum accepted this ServiceEntry ({host_count} host(s), resolution: {resolution}, location: {location})"
+            );
+            if !deferred.is_empty() {
+                message.push_str("; deferred fields: ");
+                message.push_str(&deferred.join(", "));
+            }
+            let mut detail = json!({
                 "translation": {
                     "hosts": host_count,
                     "endpoints": endpoint_count,
@@ -2137,7 +2318,44 @@ fn service_entry_status(
                     "deferred_fields": deferred,
                 }
             });
-            accepted_status(object, true, "Accepted", &message, Some(detail))
+            if conflicts.is_empty() {
+                return accepted_status(object, true, "Accepted", &message, Some(detail));
+            }
+            // Bounded: one entry may declare any number of hosts.
+            let reported = &conflicts[..conflicts.len().min(MAX_REPORTED_SERVICE_ENTRY_CONFLICTS)];
+            let rendered: Vec<String> = reported
+                .iter()
+                .map(|conflict| {
+                    format!(
+                        "{} (ServiceEntry {}/{})",
+                        conflict.claim, conflict.holder_namespace, conflict.holder_name
+                    )
+                })
+                .collect();
+            message.push_str(&format!(
+                "; an EgressGateway takes {} declaration(s) from another ServiceEntry that comes \
+                 first (the gateway's own namespace, then the mesh root namespace, then the \
+                 oldest ServiceEntry): {}",
+                conflicts.len(),
+                rendered.join(", ")
+            ));
+            if reported.len() < conflicts.len() {
+                message.push_str(", ...");
+            }
+            detail["translation"]["conflict_count"] = json!(conflicts.len());
+            detail["translation"]["conflicts"] = reported
+                .iter()
+                .map(|conflict| {
+                    json!({
+                        "claim": conflict.claim,
+                        "service_entry": format!(
+                            "{}/{}",
+                            conflict.holder_namespace, conflict.holder_name
+                        ),
+                    })
+                })
+                .collect();
+            accepted_status(object, true, "Conflicted", &message, Some(detail))
         }
         Err(error) => {
             let message = format!("Ferrum rejected this ServiceEntry: {error}");

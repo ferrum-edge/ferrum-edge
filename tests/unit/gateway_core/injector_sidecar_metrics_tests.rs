@@ -389,7 +389,8 @@ fn an_ipv4_mapped_range_keeps_the_ipv4_listener() {
 }
 
 /// Whether `binary` leaves TCP 9000 out of inbound capture. The family's
-/// catch-all redirect must be present, so `false` means "still captured".
+/// catch-all redirect must be present, so `false` means "still captured". An
+/// uncaptured port is reserved for the proxy UID, and only then.
 fn admin_port_excluded(script: &str, binary: &str) -> bool {
     let rule = |rule: &str| {
         script.find(&format!(
@@ -398,7 +399,16 @@ fn admin_port_excluded(script: &str, binary: &str) -> bool {
     };
     let redirect = rule("-j REDIRECT --to-ports 15006")
         .unwrap_or_else(|| panic!("{binary} must capture inbound TCP:\n{script}"));
-    match rule("--dport 9000 -j RETURN") {
+    let exclusion = rule("--dport 9000 -j RETURN");
+    assert_eq!(
+        script.contains(&format!(
+            "{binary} -t filter -w 5 -A FERRUM_MESH_PORT_OWNER -p tcp --sport 9000 \
+             -m owner --socket-exists ! --uid-owner 1337 -j DROP"
+        )),
+        exclusion.is_some(),
+        "{binary}: the owner rule must follow the exclusion:\n{script}"
+    );
+    match exclusion {
         Some(exclusion) => {
             assert!(
                 exclusion < redirect,

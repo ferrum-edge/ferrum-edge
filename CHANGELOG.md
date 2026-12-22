@@ -81,6 +81,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   names nobody, and a retried call names only the attempt that was served. See
   the upgrade guide.
 
+- **A new ServiceEntry no longer displaces an older one for the same external
+  host, TCP port or UDP destination.** An EgressGateway has one route per HTTP
+  host, one listener per TCP port and one admission per UDP `(host, port)`, and
+  took each from the entry whose namespace sorts first. It now takes it from an
+  entry in its own namespace, then from one in the mesh root namespace, then
+  from the oldest entry (`creationTimestamp`, then `namespace/name`), and
+  source-side external UDP routes follow the same order. The same entry's
+  namespace now owns the host for DestinationRule lookup, so a second
+  declaration in another namespace no longer turns the owner's rule off. An
+  entry that loses a declaration reports it with the `FerrumAccepted` reason
+  `Conflicted`. See the [upgrade guide](docs/upgrade_guide.md).
+
 - **One invalid mesh object no longer holds back every other object.** A mesh
   data plane validates its slice as one unit, so a translated Istio object that
   failed those checks (for example a ServiceEntry with `endpoints[]` under a
@@ -702,6 +714,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   node's `FERRUM_BACKEND_ALLOW_IPS` screening are warn-only, as on the DELTA
   path and in database mode, so only the affected proxy is affected.
 
+- **The Kubernetes controller collects every refused object in one pass, and
+  translates off the request workers.** A resource that could not be translated
+  used to end the pass, so a snapshot with many of them (Istio resources,
+  Services, or Pods without a valid workload identity) was translated once per
+  resource. Every kind of refusal is now collected in one pass, the number of
+  passes per reconcile has one fixed limit for all of them, and the status
+  writers report the published translation instead of translating the snapshot
+  again. Invalid Gateway API routes that share one proxy are refused together.
+  Translation and status planning run on the blocking thread pool, so the Admin
+  API, health probes and configuration streams stay responsive during a large
+  reconcile. A translation that reaches its limit keeps the last published
+  configuration and counts in the new
+  `ferrum_k8s_controller_translations_abandoned_total` metric. See
+  [Refused objects and translation passes](docs/mesh.md#refused-objects-and-translation-passes).
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,
@@ -838,6 +864,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TLS server certificate not trusted (unknown issuer)`, `connection
   refused`, or `the server answered HTTP 404 without a Vault error body`). No text from the underlying error or
   response body is echoed, so the source reference and token stay out of it.
+
+- **Kubernetes status and refusal messages say what the controller did not
+  apply (#8102).** When the controller keeps a namespace on its last accepted
+  Kubernetes configuration, the routes, Gateways, listeners and ListenerSets
+  served from it now report `Programmed=False` / `NamespaceHeld`, and
+  VirtualServices report `FerrumAccepted=False` / `NamespaceHeld`; they used
+  to report a change no data plane had applied as programmed. A route refused
+  over a shared stream port names the older resource it conflicts with however
+  many share that port, without rescanning them, and a conflict that only
+  several older resources cause together names the port. An internal mismatch
+  between route admission and the data plane's checks logs its own warning
+  instead of blaming routes no object owns. A change to a plugin `config`
+  field named `created_at`, `updated_at` or `loaded_at` is now published; it
+  was mistaken for record metadata and ignored. See the
+  [upgrade guide](docs/upgrade_guide.md).
 
 - **`ferrum-edge validate` now refuses the mesh configurations `run` refuses
   before serving (#7766).** `validate` printed `Validation passed.` for a
@@ -1195,6 +1236,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client set a longer deadline, as it already was without one. Raise
   `backend_read_timeout_ms` (or set `0`) on routes that carry such idle
   server or bidirectional streams.
+
+- **Another container can no longer take over a sidecar's ports while the sidecar
+  restarts (#8115).** The containers of an injected pod share one network
+  namespace, so a process that bound `15006` or `15001` while the sidecar was
+  down received the redirected connections. The capture init container now adds
+  `iptables` and `ip6tables` rules that let only `FERRUM_MESH_PROXY_UID` accept
+  connections on `15001`, `15006`, and the probe (`15020`) and metrics (`9000`)
+  ports when they are left out of inbound capture. **Breaking** for a pod whose
+  application listens on one of these ports. See the upgrade guide.
 
 - **`waf` form-decodes the `_charset_` field before it reads the charset.**
   `FE-ENCODING-001` compared the field name and the charset label of a form as
@@ -1567,6 +1617,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too. **Upgrade note:** HTTP/3 clients that pause a response for longer than
   the setting need a larger value, or `0`.
 
+- **Ambient captures outbound IPv6 by default.** The node agent and Ambient UDP
+  capture used `0.0.0.0/0` when no include range was set, so in `local_pod` mode a
+  dual-stack pod's IPv6 connections were not captured. The default is now
+  `0.0.0.0/0,::/0` (also in the chart), and the Ambient proxy listens on `[::1]`
+  next to `127.0.0.1`. An IPv4 peer dialled through an IPv6 socket follows the
+  IPv4 ranges, and loopback connections are never captured. An explicit IPv4-only
+  list keeps its meaning, and the node agent warns for each enrolled pod with an
+  IPv6 address. **Breaking** for dual-stack and IPv6-only pods; see the upgrade
+  guide.
+
 - **Mesh: `meshConfig.outboundTrafficPolicy` in the root-namespace `istio`
   ConfigMap is now enforced (#7808).** The ConfigMap parser read only
   `extensionProviders` and `defaultProviders`, so a mesh-wide
@@ -1799,6 +1859,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default configuration. Each new mTLS connection is a full handshake.
   Listeners without client certificates keep resuming. See the
   [upgrade guide](docs/upgrade_guide.md#mtls-listeners-do-a-full-handshake-on-every-connection).
+- **Trust-domain aliases apply only between equivalent trust domains.**
+  `FERRUM_MESH_TRUST_DOMAIN_ALIASES` was compared with the trust domain of the
+  identity in HBONE baggage only, so the aliases also applied to peers from
+  federated trust domains that are not listed. The aliases and the data plane's
+  own trust domain now form one set, and an assertor may assert an identity of
+  another trust domain only when both are in it. `mesh_authz` and
+  `workload_metrics` take the local trust domain from the new
+  `local_trust_domain` key, which mesh injection sets. See the
+  [upgrade guide](docs/upgrade_guide.md).
+
 - Kubernetes mesh: a VirtualService `http[]` route that names a
   DestinationRule subset (`route[].destination.subset`) is now reported in
   `status.ferrum.translation.deferred_fields` and logged at translation.
@@ -2137,6 +2207,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Keep HTTP/3 backend connections alive while a request waits** (#7856). Backend QUIC connections now send keep-alive PINGs every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`, so a backend that takes longer than the QUIC idle timeout to send its response head, or a streamed body (SSE) that goes quiet that long, is bounded by `backend_read_timeout_ms` instead of failing with a 504 after 30 s. Unused pooled backend connections are now retired by `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` rather than the QUIC idle timer.
 
+- **Mesh: one TCP, TLS or UDP route on a port that is taken no longer stops the
+  data plane or freezes its configuration.** A VirtualService `tcp[]`/`tls[]`
+  route opens its port in the data plane that serves it. It was projected into
+  every namespace its `exportTo` admits, and a route on a port the sidecar or
+  gateway uses failed validation of the complete slice, or the whole startup.
+  Such a route is now applied only in the VirtualService's own namespace, or in
+  the namespace of the gateway it names, and never displaces that namespace's
+  own routes. A route on a port of the data plane, of the sidecar's own
+  workload, or of another listener, and one no listener can serve, is left out,
+  logged and counted in the new gauge `ferrum_mesh_stream_listeners_unopened`,
+  while everything else applies.
+  The injector states the workload's ports in the new
+  `FERRUM_MESH_WORKLOAD_PORTS`, because a pod is published only once it is Ready.
+  A Sidecar binds the listener of a `mesh` route to `127.0.0.1`.
+  The same now holds for a TCP ServiceEntry on an egress gateway, a stream
+  `Sidecar` `ingress[]` bind on a reserved port, a NodeWaypoint DTLS Service this
+  node has no certificate or client CA for, and a socket that cannot be opened,
+  which is retried without withdrawing readiness. A route for a gateway other
+  than `FERRUM_STREAM_GATEWAY_REF` no longer opens a listener that refuses every
+  connection, and no longer takes the port from an HTTP Gateway listener.
+  **Breaking** for `tcp[]`/`tls[]` routes that served another namespace, and for
+  clients that reached a sidecar's route listener at a pod IP: see the
+  [upgrade guide](docs/upgrade_guide.md#tcp-and-tls-virtualservice-routes-apply-in-their-own-namespace).
+
 - **DestinationRule `h2UpgradePolicy: DO_NOT_UPGRADE` now applies when the same
   rule sets `tls.sni` (#7762).** The dispatch fork let a backend TLS SNI
   override win over `DO_NOT_UPGRADE`, a leftover from before the reqwest/HTTP/1.1
@@ -2323,6 +2417,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   created root-owned. Both images now pre-create it owned by `65532:65532`
   with mode `0700`, like `/data`. A volume an older image already created
   there keeps its root ownership; see `docs/docker.md`.
+
+- **Kubernetes mesh: an Istio `Gateway` now decides which VirtualService `tcp[]`
+  and `tls[]` routes its data planes serve.** Such a route opens a listening
+  port in the data planes of the gateway it names, and the control plane served
+  it without reading the `Gateway`. It now watches `gateways.networking.istio.io`
+  and serves a route only when a server of that Gateway declares the port,
+  carries that kind of route and lists the route's hosts for the VirtualService's
+  namespace. A binding that is not admitted opens no listener and is listed in
+  `status.ferrum.translation.gateway_route_refusals`; a VirtualService with no
+  route left gets `FerrumAccepted=False`, reason `NoServingGateway`. The chart
+  grants the new watch. **Breaking** for `tcp[]`/`tls[]` routes on a named
+  gateway without such a `Gateway`: see the
+  [upgrade guide](docs/upgrade_guide.md#an-istio-gateway-decides-which-tcp-and-tls-routes-its-data-planes-serve).
 
 - **`openapi_validator` reads multipart and form bodies one way only.** The
   plugin validates a body and forwards the original bytes, and it accepted

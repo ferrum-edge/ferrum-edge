@@ -460,12 +460,31 @@ fn create_manager_runtime(
     config_arc: Arc<ArcSwap<GatewayConfig>>,
     config: &GatewayConfig,
 ) -> StreamManagerRuntime {
-    create_manager_runtime_with_policy(config_arc, config, None)
+    create_manager_runtime_with(config_arc, config, None, None)
+}
+
+/// [`create_manager_runtime`] for a process with the `FERRUM_STREAM_GATEWAY_REF`
+/// binding `gateway`.
+fn create_manager_runtime_bound_to(
+    config_arc: Arc<ArcSwap<GatewayConfig>>,
+    config: &GatewayConfig,
+    gateway: Option<&str>,
+) -> StreamManagerRuntime {
+    create_manager_runtime_with(config_arc, config, gateway, None)
 }
 
 fn create_manager_runtime_with_policy(
     config_arc: Arc<ArcSwap<GatewayConfig>>,
     config: &GatewayConfig,
+    tls_policy: Option<Arc<TlsPolicy>>,
+) -> StreamManagerRuntime {
+    create_manager_runtime_with(config_arc, config, None, tls_policy)
+}
+
+fn create_manager_runtime_with(
+    config_arc: Arc<ArcSwap<GatewayConfig>>,
+    config: &GatewayConfig,
+    gateway: Option<&str>,
     tls_policy: Option<Arc<TlsPolicy>>,
 ) -> StreamManagerRuntime {
     let dns_cache = DnsCache::new(DnsConfig::default());
@@ -480,7 +499,7 @@ fn create_manager_runtime_with_policy(
     ));
     let cb_cache = Arc::new(CircuitBreakerCache::new());
 
-    let manager = StreamListenerManager::new(
+    let manager = StreamListenerManager::new_with_epoch_and_mesh_enforcement(
         "127.0.0.1".parse::<IpAddr>().unwrap(),
         config_arc,
         dns_cache,
@@ -511,6 +530,10 @@ fn create_manager_runtime_with_policy(
         0,     // so_busy_poll_us
         false, // udp_gso_enabled
         false, // udp_pktinfo_enabled
+        0,     // pool_shard_amount
+        Arc::new(ferrum_edge::health_check::HealthChecker::new()),
+        ferrum_edge::modes::mesh::outbound_enforcement::empty_slot(),
+        gateway.map(Arc::from),
         Arc::new(TrustedProxies::none()),
     );
     StreamManagerRuntime {
@@ -4572,3 +4595,6 @@ async fn udp_reply_task_tears_down_promptly_on_icmp_port_unreachable_without_spi
 
 #[path = "stream_runtime_tests.rs"]
 mod stream_runtime_tests;
+
+#[path = "stream_listener_scope_tests.rs"]
+mod stream_listener_scope_tests;

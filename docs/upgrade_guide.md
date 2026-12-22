@@ -606,6 +606,146 @@ private. Neighbouring addresses are not affected. The list is in
 **How to prepare:** if you need such a backend, add its exact address to
 `FERRUM_BACKEND_ALLOW_CIDRS`, for example `168.63.129.16/32`.
 
+### TCP and TLS VirtualService routes apply in their own namespace
+
+**Breaking.** A VirtualService `tcp[]` or `tls[]` route opens a listening port
+in the data plane that serves it. 1.1.1 applied such a route in every namespace
+its `exportTo` admits, which is every namespace when `exportTo` is omitted. It
+now applies:
+
+- on the `mesh` gateway (the default): only in the VirtualService's own
+  namespace. `exportTo` can still withhold it, but no longer extends it.
+- on a named gateway (`gateways: [infra/edge]`): only in that gateway's
+  namespace, on data planes with `FERRUM_STREAM_GATEWAY_REF=infra/edge`. When it
+  cannot share a port with a route of that namespace, that namespace's route is
+  kept, whichever is older. The Istio `Gateway` must also admit the route; see
+  the next section.
+
+A route to a destination in another namespace is unaffected; what matters is
+where the clients are. `http[]` routes are unaffected.
+
+A Sidecar now binds the listener of a `mesh` route to `127.0.0.1` instead of
+`FERRUM_STREAM_PROXY_BIND_ADDRESS`, because it serves the application in its own
+pod:
+
+- an application that dials its own pod IP, or another pod that dials this
+  listener, no longer reaches it. Dial `127.0.0.1:<port>` from the application;
+- `sourceSubnets` on such a route is matched against `127.0.0.1`.
+
+A process bound to a named gateway keeps the configured bind address.
+
+A stream route that cannot be served no longer affects the rest of a mesh data
+plane. These routes are left out one by one, where 1.1.1 refused the complete
+configuration or did not start:
+
+- a route on a port the data plane uses or reserves. This includes `8000`,
+  `8443`, `9000` and `9443` unless you moved `FERRUM_PROXY_HTTP_PORT`,
+  `FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` or
+  `FERRUM_ADMIN_HTTPS_PORT`;
+- a `mesh` VirtualService route on a port of the sidecar's own workload, on that
+  workload's sidecar only. The other sidecars of the namespace still open a route
+  on `3306` for their applications, and it no longer competes with mysql for its
+  port. The injector now tells the sidecar its workload's ports in the new
+  `FERRUM_MESH_WORKLOAD_PORTS`, because the mesh configuration describes a pod
+  only once it is Ready;
+- a VirtualService route on a port another listener of the data plane serves,
+  a `tcp[]` route beside a `tls[]` route on one port included;
+- a VirtualService route no listener can serve, such as one that an older
+  control plane published with an id over the length limit;
+- a NodeWaypoint DTLS Service while the node has no DTLS certificate, or while
+  its PeerAuthentication is `STRICT` and the node has no DTLS client CA. A
+  listener that was running for it stops;
+- a route whose port cannot be opened. It is retried in the background, and
+  the pod is ready without it. An east-west gateway still needs its own
+  listener to be ready. A `dp` mode gateway is also ready without a
+  VirtualService `tcp[]`/`tls[]` listener it cannot open; every other listener
+  still decides its readiness.
+
+A route whose `gateways` do not include the process's
+`FERRUM_STREAM_GATEWAY_REF` used to open a port and refuse every connection. It
+now opens none, in every mode.
+
+**Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
+routes and clients in another namespace, or clients that reach a sidecar's route
+listener at a pod IP; sidecars that the injector does not manage; and monitoring
+that relied on a mesh pod being unready while a stream port could not be opened.
+
+**How to check.** Before the upgrade, list VirtualServices with `spec.tcp` or
+`spec.tls` and look for clients in other namespaces. After it,
+`status.ferrum.translation.mesh_l4_routes` says where the `mesh` routes apply
+(`own_namespace`, or `none` when `exportTo` names only other namespaces), and
+`ferrum_mesh_stream_listeners_unopened` counts, by reason, the routes a data
+plane opens no listener for; each is named in its log.
+
+**How to fix.** Create the VirtualService in each namespace whose workloads use
+the route. Declare your workloads' `containerPort`s and restart injected
+workloads, so that their sidecars know which ports are theirs. Set
+`FERRUM_MESH_WORKLOAD_PORTS` yourself on a sidecar the injector does not manage
+(`none` when its workload serves no port). Move a route that is refused with
+`own_port` to another port. Where several workloads share a service account, or
+a client needs a route before it is Ready, see
+[which ports are the workload's own](mesh.md#routes-on-a-port-that-is-taken).
+
+**Upgrade order.** Where a route applies is decided by the control plane, so
+that part changes when the control plane is upgraded. Leaving out a route that
+cannot be served is decided by each data plane, with any control plane version.
+
+### An Istio Gateway decides which TCP and TLS routes its data planes serve
+
+**Breaking.** A VirtualService `tcp[]` or `tls[]` route on a named gateway
+(`gateways: [infra/edge]`) opens a listening port in that gateway's data planes.
+1.1.1 served such a route on the VirtualService's word alone and did not read
+the `Gateway`. The control plane now reads the `networking.istio.io` `Gateway`
+of that name and serves the route only when one of its `spec.servers[]` declares
+the port, carries that kind of route, and lists the route's hosts for the
+VirtualService's namespace. This holds for a gateway in the VirtualService's own
+namespace too. The full rule is in
+[mesh.md](mesh.md#which-routes-a-named-gateway-serves).
+
+`mesh` routes, `http[]` routes and Gateway API resources are unaffected.
+
+**Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
+routes on a named gateway, when no Istio `Gateway` object of that name exists,
+or when its `servers[]` do not match the routes. In particular:
+
+- a `Gateway` name that was only a label shared with `FERRUM_STREAM_GATEWAY_REF`;
+- a server that terminates TLS (`tls.mode: SIMPLE` or `MUTUAL`) in front of a
+  `tcp[]` route. Ferrum never terminated TLS for these routes. Its clients spoke
+  plain TCP to the port, or TLS to the destination itself;
+- a server with a `bind` address.
+
+**How to check.** Before the upgrade, list the VirtualServices with `spec.tcp`
+or `spec.tls` whose `gateways` name anything but `mesh`, and compare each with
+its `Gateway`. After it, a route that is not served is listed in the
+VirtualService's `status.ferrum.translation.gateway_route_refusals` with a
+reason. `FerrumAccepted` is `False` with reason `NoServingGateway` when nothing
+else of the VirtualService is served.
+
+**How to fix.** Create or extend the `Gateway` in the gateway's namespace before
+the upgrade. The Istio CRD has to be installed for that; earlier versions ignore
+the object.
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata: {name: edge, namespace: infra}
+spec:
+  selector: {app: ferrum-edge-gateway}
+  servers:
+    - port: {number: 5432, name: tcp-db, protocol: TCP}
+      hosts: ["team-a/db.example.com"]
+```
+
+If `FERRUM_K8S_WATCH_NAMESPACES` is set, it must include the gateway's namespace.
+
+**Upgrade order.** The control plane needs `get/list/watch` on
+`gateways.networking.istio.io`. The Helm chart grants it in the same upgrade. If
+you maintain the RBAC yourself, extend it before you upgrade the control plane:
+where the CRD is installed and the grant is missing, the control plane logs the
+rejected watch and retries it. Until the watch succeeds it serves no `tcp[]` or
+`tls[]` route on a named gateway, and it cannot give the mesh configuration a new
+revision. Data planes need no change.
+
 ### `mcp_gateway` resource denies cover every spelling of a resource
 
 In `aggregate_router` mode, a `policy.resources` deny, or a deny default, now
@@ -1289,6 +1429,38 @@ two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
 
+### Ambient captures outbound IPv6 by default
+
+**Breaking for dual-stack and IPv6-only pods enrolled by the node agent.** The
+default of `FERRUM_MESH_CAPTURE_INCLUDE_CIDRS` for the node agent and for Ambient
+UDP capture (chart: `nodeAgent.capture.includeCidrs`) is now `0.0.0.0/0,::/0`; it
+was `0.0.0.0/0`. A NodeWaypoint node agent already captured IPv6.
+
+- Outbound IPv6 TCP connections of `local_pod` pods are captured. The Ambient
+  proxy listens on `[::1]` next to `127.0.0.1` for them, and a wildcard
+  `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` is served as one dual-stack `[::]` listener.
+- An application that reaches an IPv4 peer through an IPv6 socket
+  (`::ffff:a.b.c.d`) follows the IPv4 include and exclude ranges, in both proxy
+  modes. In `local_pod` mode such connections were not captured. In
+  `node_waypoint` mode they followed the IPv6 ranges, so a list of specific IPv4
+  ranges now narrows them.
+- Connections to `127.0.0.0/8` and `::1` are never captured.
+- With Ambient UDP capture on, IPv6 datagrams are captured like IPv4 ones, and
+  one whose destination is not a mesh UDP Service is dropped.
+  `FERRUM_MESH_IP6TABLES_ENABLED=true` then needs working `ip6tables`.
+
+**Who is affected.** Pods that call out over IPv6, or to IPv4 peers through IPv6
+sockets: the proxy now applies its outbound policy to them, so
+`outboundTrafficPolicy: REGISTRY_ONLY` refuses destinations outside the registry.
+IPv4-only clusters keep starting; a proxy without IPv6 serves IPv4 alone.
+
+**Operator action:** upgrade the Ambient proxy before the node agent, or together
+with it. An older proxy has no `[::1]` listener, so captured IPv6 connections are
+refused until it is upgraded. An explicit range list keeps its meaning: with IPv4
+ranges only, IPv6 stays uncaptured in `local_pod` mode, and the node agent now
+warns for each pod that has an IPv6 address. Add `::/0` to capture it, or put
+`::/0` in `FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS` to keep it out without the warning.
+
 ### Sidecar admin and probe listeners serve both address families
 
 Inbound capture leaves out the ports the sidecar itself answers on: the
@@ -1406,6 +1578,30 @@ Clients that read slowly but keep granting flow-control credit are not affected.
 
 **How to adjust.** Raise `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`, or set it to
 `0` to remove the bound. The setting is shared with HTTP/1.1 and HTTP/2.
+
+### Only the sidecar accepts connections on its ports (#8115)
+
+With `iptables` capture, the init container now also installs `filter` rules, in
+both address families, that let only the proxy UID (`FERRUM_MESH_PROXY_UID`,
+default `1337`) accept TCP connections on the sidecar's ports: `15001`, `15006`,
+`15020` when application probes are rewritten, and `9000` when the metrics scrape
+is on. Before, another container of the pod could take one of these ports while
+the sidecar restarted, and receive the redirected connections.
+
+**Who is affected.**
+
+- A pod with an application container that listens on one of these ports:
+  connections to it time out.
+- A pod that sets the sysctl `net.ipv4.tcp_syncookies=2`: captured outbound TCP
+  connections time out. The default `1` works.
+- Nodes whose kernel has no iptables `filter` table or no `owner` match in it:
+  the init container fails, as it does for the `nat` rules.
+
+**Operator action:** move application listeners to other ports, do not run
+application containers as the proxy UID, and re-create injected pods to apply the
+new rules. If you write the capture rules of a sidecar yourself, see
+[Port and IP-Range Capture Overrides](mesh.md#port-and-ip-range-capture-overrides)
+for the rules to add.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
@@ -1620,6 +1816,32 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### The oldest ServiceEntry supplies a contested external host
+
+An EgressGateway has one route per HTTP-family host, one listener per TCP port
+and one admission per UDP `(host, port)`. When ServiceEntries in several
+namespaces declared the same one, the gateway took the entry whose namespace
+sorts first. It now uses this order:
+
+1. an entry in the gateway's own namespace;
+2. an entry in the mesh root namespace (`istio-system` by default);
+3. the oldest entry (`metadata.creationTimestamp`, then `namespace/name`; file
+   and native configuration use the listed order).
+
+The entry that comes first also owns the host for DestinationRule lookup. A
+host declared in two namespaces used to have no owner, so a rule from either
+namespace was ignored; the first entry's namespace now keeps its rules, and the
+other namespace's rules stay ignored.
+
+**How to check.** Look for ServiceEntries with the `FerrumAccepted` reason
+`Conflicted`. `status.ferrum.translation.conflicts` names each contested
+declaration and the entry that supplies it. A host whose entries sit in several
+namespaces may be routed to a different entry's endpoints after the upgrade.
+
+**How to fix.** Keep one entry per external host and TCP port, or declare it in
+the gateway's own namespace or the mesh root namespace. Restrict
+`spec.exportTo` on entries that only one team uses.
+
 ### `a2a_gateway` checks the final JSON-RPC body on rewritten routes
 
 **Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
@@ -1647,6 +1869,27 @@ plane also logs a warning that names the ServiceEntry.
 
 **How to fix.** Declare the ServiceEntry in the namespace the name belongs to,
 or in the mesh root namespace when it should answer for the whole mesh.
+
+### Trust-domain aliases apply only between equivalent trust domains
+
+`FERRUM_MESH_TRUST_DOMAIN_ALIASES` now joins the listed trust domains and the
+data plane's own into one set. A trusted HBONE assertor (`ztunnel`, `waypoint`,
+or an entry of `FERRUM_MESH_TRUSTED_HBONE_ASSERTORS`) may assert a
+`source.principal` of another trust domain only when its own trust domain and
+the asserted one are both in the set. Before, only the asserted trust domain was
+checked. Assertions within one trust domain do not change, and nothing changes
+when no aliases are set.
+
+**How to check.** Assertions that are no longer honored are logged with
+`mesh_authz.ignored_baggage=trust_domain_mismatch`, and the request is
+authorized as the peer itself.
+
+**How to fix.** List every trust domain your own mesh issues under. The local
+one is taken from `FERRUM_MESH_WORKLOAD_SPIFFE_ID`, or from the local trust
+bundle. A `mesh_authz` or `workload_metrics` instance you configure yourself
+needs the new `local_trust_domain` key, or every member of the set in
+`trust_domain_aliases`: a single alias with no `local_trust_domain` joins
+nothing.
 
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
@@ -1683,9 +1926,11 @@ validation:
   cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
   those ports. A refused route no longer keeps other routes off a host and
   path, so refusing one can uncover another. The controller follows that for
-  five rounds in one reconcile. In the fifth it decides everything that is
-  left: claims that conflicted with a route refused there stay withdrawn, with
-  `Conflicted=True`, until the refused route is fixed or removed.
+  five rounds in one reconcile, whatever the routes are refused for. In the
+  fifth it decides everything that is left: claims that conflicted with a route
+  refused there stay withdrawn, with `Conflicted=True`, until the refused route
+  is fixed or removed. See
+  [Refused objects and translation passes](mesh.md#refused-objects-and-translation-passes).
 
 **What changed.** Previously, oversized upstreams and merged
 `mesh_route_dispatch` configs bypassed per-route translation admission and
@@ -1761,6 +2006,31 @@ or permit keep-alive without calls on the server. An interval of `0`
 (`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS=0`) never pings an idle
 connection. See
 [connection_pooling.md](connection_pooling.md#http2-keep-alive-application-layer).
+
+### Kubernetes status reports a namespace the controller did not publish (#8102)
+
+**What changed.** The controller keeps a namespace on its last accepted
+Kubernetes configuration when a data plane would refuse the current one (for
+example, a route that collides with a proxy created through the Admin API).
+Status did not show it: routes in such a namespace still reported that they
+were programmed. Now, for as long as the namespace is held:
+
+- Gateway API routes, Gateways, listeners and ListenerSets served from it
+  report `Programmed=False` with reason `NamespaceHeld`. `Accepted` stays
+  `True`.
+- A VirtualService that serves in it reports `FerrumAccepted=False` with
+  reason `NamespaceHeld`.
+
+Traffic is unchanged: the last accepted configuration keeps serving.
+
+**Who is affected.** Automation that waits for these conditions, such as a
+deployment check on `Programmed` or `FerrumAccepted`. It now waits (or fails)
+where it used to pass for a change that was not applied.
+
+**How to fix.** The condition message names the namespace, and the control
+plane logs an error starting with `Kubernetes configuration rejected` that
+names the failed check. Fix that resource; the next reconcile publishes the
+namespace and clears the condition.
 
 ## Upgrading to 1.1.1
 

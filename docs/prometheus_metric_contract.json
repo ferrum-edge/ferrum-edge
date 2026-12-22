@@ -2537,6 +2537,16 @@
     "emission": "conditional"
   },
   {
+    "name": "ferrum_k8s_controller_translations_abandoned_total",
+    "type": "counter",
+    "help": "Kubernetes reconciles that published nothing because translating the snapshot reached its pass limit or did not finish; the last published configuration stays in place.",
+    "labels": [],
+    "subsystem": "k8s_controller",
+    "export_surface": "/metrics",
+    "bundled": "documented_only",
+    "emission": "conditional"
+  },
+  {
     "name": "ferrum_k8s_controller_watch_deletes_total",
     "type": "counter",
     "help": "Kubernetes watch Delete events observed across every watched scope.",
@@ -3781,6 +3791,19 @@
     "type": "gauge",
     "help": "Total mesh data planes retained in the CP slice-drift registry.",
     "labels": [
+      "gateway_namespace"
+    ],
+    "subsystem": "mesh",
+    "export_surface": "/metrics",
+    "bundled": "documented_only",
+    "emission": "conditional"
+  },
+  {
+    "name": "ferrum_mesh_stream_listeners_unopened",
+    "type": "gauge",
+    "help": "Stream routes this mesh data plane currently serves no listener for, by bounded reason.",
+    "labels": [
+      "reason",
       "gateway_namespace"
     ],
     "subsystem": "mesh",

@@ -9724,15 +9724,8 @@ impl Proxy {
     /// (unique resource IDs after `1`, listen-path overlap after `5`, and
     /// multi-proxy stream port sharing) run at the namespace-table level.
     pub(crate) fn first_data_plane_field_error(&self) -> Option<(u8, String)> {
-        if let Err(errs) = self.validate_fields_without_node_local_material()
-            && let Some(first) = errs.into_iter().next()
-        {
-            return Some((0, format!("Proxy {:?}: {}", self.id, first)));
-        }
-        for host in &self.hosts {
-            if let Err(msg) = validate_host_entry(host) {
-                return Some((1, format!("Proxy {:?}: {}", self.id, msg)));
-            }
+        if let Some(error) = self.first_field_or_host_error() {
+            return Some(error);
         }
         if !self.dispatch_kind.is_stream()
             && let Some(path) = self.listen_path.as_deref()
@@ -9755,6 +9748,21 @@ impl Proxy {
         let mut stream_errors = Vec::new();
         validate_single_stream_proxy_fields(self, &mut stream_errors);
         stream_errors.into_iter().next().map(|first| (6, first))
+    }
+
+    /// Stages `0` and `1` of [`Self::first_data_plane_field_error`], which
+    /// compile no route pattern.
+    pub(crate) fn first_field_or_host_error(&self) -> Option<(u8, String)> {
+        if let Err(errs) = self.validate_fields_without_node_local_material()
+            && let Some(first) = errs.into_iter().next()
+        {
+            return Some((0, format!("Proxy {:?}: {}", self.id, first)));
+        }
+        self.hosts.iter().find_map(|host| {
+            validate_host_entry(host)
+                .err()
+                .map(|msg| (1, format!("Proxy {:?}: {}", self.id, msg)))
+        })
     }
 
     fn validate_fields_inner(

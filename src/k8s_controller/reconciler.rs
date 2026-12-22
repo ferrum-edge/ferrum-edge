@@ -753,13 +753,49 @@ fn namespaces_for_broadcast(
     namespaces.into_iter().collect()
 }
 
+/// What one [`publish_k8s_reconcile`] did.
+pub struct K8sPublication {
+    /// The published snapshot, or `None` when nothing was published: the merge
+    /// changed no content, or the translation was refused.
+    pub config: Option<Arc<GatewayConfig>>,
+    /// Namespaces where the translation differs from what is published because
+    /// the publication was refused there. Each one keeps its last accepted
+    /// Kubernetes resources, and status reports its routes as not programmed.
+    pub held_namespaces: BTreeSet<String>,
+}
+
+impl K8sPublication {
+    /// A translation refused whole: nothing is published, which holds back
+    /// every namespace whose data-plane view it would have changed.
+    fn refused(
+        active: &GatewayConfig,
+        translation: &GatewayConfig,
+        managed_namespaces: &BTreeSet<String>,
+    ) -> Self {
+        let candidate = merge_k8s_translation(active, translation, managed_namespaces);
+        let held_namespaces = k8s_overlay_namespaces(active, translation, managed_namespaces)
+            .into_iter()
+            .filter(|namespace| {
+                gateway_config_content_changed(
+                    &CpGrpcServer::filter_config_to_namespace(&candidate, namespace),
+                    &CpGrpcServer::filter_config_to_namespace(active, namespace),
+                )
+            })
+            .collect();
+        Self {
+            config: None,
+            held_namespaces,
+        }
+    }
+}
+
 /// Publish an accepted K8s translation: record the overlay, CAS the merged
 /// snapshot into `config_arc`, and emit the per-namespace DP updates plus the
 /// mesh full snapshot — all inside one [`CpPublicationGate`] section, so the
 /// CP DB poll loop can never slip a commit or a broadcast between them.
 ///
-/// Returns the published snapshot, or `None` when the merge produced no
-/// content change (nothing committed, nothing broadcast).
+/// Returns the published snapshot, if any, and the namespaces the refusals
+/// below held back; see [`K8sPublication`].
 ///
 /// Inside the gate this also **binds mesh content to the authoritative
 /// revision** (issue #3611): a candidate whose sequence equals the last
@@ -795,7 +831,7 @@ pub fn publish_k8s_reconcile(
     mesh_registry: &MeshNodeRegistry,
     mesh_revision: Option<&MeshConfigRevision>,
     revision_tracker: Option<&K8sConfigRevisionTracker>,
-) -> Option<Arc<GatewayConfig>> {
+) -> K8sPublication {
     publication_gate.publish(|| {
         let previous = overlay_slot.load_full();
         let K8sMeshRevisionBinding {
@@ -835,7 +871,11 @@ pub fn publish_k8s_reconcile(
                     crate::startup::sanitize_startup_cause(message, &[])
                 );
             }
-            return None;
+            return K8sPublication::refused(
+                config_arc.load().as_ref(),
+                effective_translation,
+                managed_namespaces,
+            );
         }
 
         // Every ConfigSync data plane runs the CP's rejecting contract on its
@@ -846,7 +886,7 @@ pub fn publish_k8s_reconcile(
         // Kubernetes resources, so one conflicting tenant never blocks
         // another's publication; see `admit_k8s_overlay_for_data_planes`.
         let active = config_arc.load_full();
-        let (contained_translation, mut precomposed) = match admit_k8s_overlay_for_data_planes(
+        let admission = admit_k8s_overlay_for_data_planes(
             active.as_ref(),
             effective_translation,
             previous
@@ -854,13 +894,17 @@ pub fn publish_k8s_reconcile(
                 .as_ref()
                 .map(|overlay| &overlay.translation),
             managed_namespaces,
-        ) {
-            K8sOverlayAdmission::Admitted(composed) => (None, composed),
+        );
+        let refused =
+            || K8sPublication::refused(active.as_ref(), effective_translation, managed_namespaces);
+        let (contained_translation, mut precomposed, held_namespaces) = match admission {
+            K8sOverlayAdmission::Admitted(composed) => (None, composed, BTreeSet::new()),
             K8sOverlayAdmission::Contained {
                 translation,
                 composed,
-            } => (Some(*translation), composed),
-            K8sOverlayAdmission::Refused => return None,
+                namespaces,
+            } => (Some(*translation), composed, namespaces),
+            K8sOverlayAdmission::Refused => return refused(),
         };
         let effective_translation = contained_translation
             .as_ref()
@@ -889,7 +933,7 @@ pub fn publish_k8s_reconcile(
             });
             if let Err(error) = crate::fips::policy::check_gateway_config(&candidate) {
                 error!("Kubernetes configuration rejected — FIPS policy: {}", error);
-                return None;
+                return refused();
             }
             precomposed = Some(candidate);
         }
@@ -901,13 +945,18 @@ pub fn publish_k8s_reconcile(
             managed_namespaces.clone(),
             effective_revision.clone(),
         );
-        let new_config = swap_merged_k8s_translation_with_precomposed(
+        let Some(new_config) = swap_merged_k8s_translation_with_precomposed(
             config_arc,
             effective_translation,
             managed_namespaces,
             effective_revision.as_ref(),
             precomposed.map(|merged| (Arc::clone(&active), *merged)),
-        )?;
+        ) else {
+            return K8sPublication {
+                config: None,
+                held_namespaces,
+            };
+        };
 
         // Notify DPs and mesh subscribers of the config change.
         for namespace in
@@ -926,7 +975,10 @@ pub fn publish_k8s_reconcile(
             Arc::clone(&new_config),
             mesh_registry,
         );
-        Some(new_config)
+        K8sPublication {
+            config: Some(new_config),
+            held_namespaces,
+        }
     })
 }
 
@@ -1011,6 +1063,8 @@ enum K8sOverlayAdmission {
     Contained {
         translation: Box<GatewayConfig>,
         composed: Option<Box<GatewayConfig>>,
+        /// The namespaces held on their previously accepted resources.
+        namespaces: BTreeSet<String>,
     },
     /// Even the contained translation would newly break a namespace a data
     /// plane accepts today: publish nothing and keep the last accepted overlay.
@@ -1108,6 +1162,7 @@ fn admit_k8s_overlay_for_data_planes(
     K8sOverlayAdmission::Contained {
         translation: Box::new(contained),
         composed: contained_candidate.map(Box::new),
+        namespaces: rejected_namespaces,
     }
 }
 
@@ -1700,17 +1755,14 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
         .with_mesh_config_outbound_policy_enabled(ctx.mesh_config_outbound_policy_enabled)
         .with_node_waypoint_inventory(ctx.node_waypoint_inventory.clone())
         .with_pod_claim_inventory(ctx.pod_claim_inventory.clone());
-    let Some((translation, translation_errors)) =
-        translate_with_skip_retries(&objects, options.clone(), &ctx.metrics)
+    let Some((objects, translated)) =
+        translate_off_runtime(objects, options.clone(), Arc::clone(&ctx.metrics)).await
     else {
+        // Nothing to publish: the last published configuration stays in place.
         return;
     };
     let gateway_api_status_context = gateway_api_status_context(&objects, &ctx);
-    let status_reuse = StatusTranslationReuse {
-        translation: Arc::new(translation),
-        errors: Arc::new(translation_errors),
-    };
-    let translation = status_reuse.translation.as_ref();
+    let translation = translated.translation.as_ref();
 
     let managed_namespaces = managed_k8s_namespaces(
         &ctx.namespace,
@@ -1719,7 +1771,12 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
     );
     // Commit and broadcast as one publication, serialized against the CP DB
     // poll loop. Kubernetes status-patch I/O stays outside the section.
-    let published = publish_k8s_reconcile(
+    //
+    // This runs on the reconcile task, with no await between the translation
+    // result and the commit, and never on the blocking pool: a blocking job
+    // cannot be cancelled, so one that published could still commit after the
+    // controller was shut down.
+    let publication = publish_k8s_reconcile(
         &ctx.publication_gate,
         &ctx.config_arc,
         &ctx.overlay_slot,
@@ -1734,7 +1791,8 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
         mesh_revision.as_ref(),
         Some(ctx.revision.as_ref()),
     );
-    let Some(new_config) = published else {
+    let translated = translated.with_held_namespaces(publication.held_namespaces);
+    let Some(new_config) = publication.config else {
         // Issue #4491: a reconcile that changes nothing used to leave no trace
         // above debug level, so a missed delete and a quiet cluster looked
         // identical in the logs. One rate-limited info line carrying the
@@ -1766,11 +1824,10 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
             gateway_writer: ctx.gateway_status_writer,
             istio_writer: ctx.istio_status_writer,
             objects,
-            options: &options,
-            route_conflicts: Some(&translation.route_conflicts),
+            options,
             gateway_api_status_context,
-            translation_reuse: Some(&status_reuse),
-            metrics: &ctx.metrics,
+            translated,
+            metrics: Arc::clone(&ctx.metrics),
         })
         .await;
         let elapsed = start.elapsed();
@@ -1795,11 +1852,10 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
         gateway_writer: ctx.gateway_status_writer,
         istio_writer: ctx.istio_status_writer,
         objects,
-        options: &options,
-        route_conflicts: Some(&translation.route_conflicts),
+        options,
         gateway_api_status_context,
-        translation_reuse: Some(&status_reuse),
-        metrics: &ctx.metrics,
+        translated,
+        metrics: Arc::clone(&ctx.metrics),
     })
     .await;
 
@@ -1832,8 +1888,8 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
 /// `Arc<[K8sObject]>` without cloning elements or their `spec`/`status`
 /// payloads; a second writer only bumps the refcount.
 ///
-/// Both planners borrow this one generation synchronously before any status
-/// I/O starts, so no snapshot borrow is held across an await inside the
+/// Both planners borrow this one generation inside one blocking job before any
+/// status I/O starts, so no snapshot borrow is held across an await inside the
 /// reconciler's `tokio::spawn`, and the store's mutable reflector state is
 /// never aliased — each reconcile owns a distinct generation.
 pub(crate) fn shared_status_objects_snapshot(
@@ -1850,15 +1906,16 @@ pub(crate) fn shared_status_objects_snapshot(
 }
 
 /// Inputs for one reconcile's Gateway API / Istio status patch dispatch.
-struct StatusPatchersRequest<'a> {
+struct StatusPatchersRequest {
     gateway_writer: Option<GatewayApiStatusWriter>,
     istio_writer: Option<IstioStatusWriter>,
     objects: Vec<K8sObject>,
-    options: &'a K8sTranslationOptions,
-    route_conflicts: Option<&'a [crate::config_sources::k8s::GatewayApiRouteConflict]>,
+    options: K8sTranslationOptions,
     gateway_api_status_context: GatewayApiStatusContext,
-    translation_reuse: Option<&'a StatusTranslationReuse>,
-    metrics: &'a ControllerMetrics,
+    /// The translation this reconcile published from `objects`. Status reports
+    /// that result; planning never translates the generation again.
+    translated: StatusTranslationReuse,
+    metrics: Arc<ControllerMetrics>,
 }
 
 /// Dispatch to whichever status patchers are configured.
@@ -1874,15 +1931,14 @@ struct StatusPatchersRequest<'a> {
 /// the Istio batch has at most [`STATUS_PATCH_PARALLELISM`] updates, so the
 /// reconcile loop is held for the slower batch rather than for their sum;
 /// a larger Istio batch runs after the Gateway API batch.
-async fn run_status_patchers(request: StatusPatchersRequest<'_>) {
+async fn run_status_patchers(request: StatusPatchersRequest) {
     let StatusPatchersRequest {
         gateway_writer,
         istio_writer,
         objects,
         options,
-        route_conflicts,
         gateway_api_status_context,
-        translation_reuse,
+        translated,
         metrics,
     } = request;
     let Some(snapshot) =
@@ -1891,27 +1947,41 @@ async fn run_status_patchers(request: StatusPatchersRequest<'_>) {
         return;
     };
 
-    // Plan synchronously first, in the old order (Gateway API, then Istio),
-    // so neither writer's request or batch clocks run while the other plans
-    // on this task. Gateway API planning still records the cursor for an
-    // empty plan exactly as before.
-    let gateway_batch = gateway_writer.and_then(|writer| {
-        plan_gateway_api_status_batch(
-            &snapshot,
-            options.clone(),
-            route_conflicts.unwrap_or_default(),
-            gateway_api_status_context,
-            translation_reuse,
-            metrics,
-        )
-        .map(|batch| (writer, batch))
-    });
-    let istio_batch = istio_writer.and_then(|writer| {
-        let updates = plan_istio_statuses(&snapshot, options.clone(), translation_reuse);
-        (!updates.is_empty()).then_some((writer, updates))
-    });
-    // Planning is done; release the generation before the patch I/O.
-    drop(snapshot);
+    // Plan both batches first, in the old order (Gateway API, then Istio), so
+    // neither writer's request or batch clocks run while the other plans.
+    // Planning walks every object without an await, so it runs on the blocking
+    // pool like the translation it reports; the job releases the generation
+    // and the translation when it ends, before the patch I/O. Gateway API
+    // planning still records the cursor for an empty plan exactly as before.
+    let plan_metrics = Arc::clone(&metrics);
+    let planned = tokio::task::spawn_blocking(move || {
+        let gateway_batch = gateway_writer.and_then(|writer| {
+            plan_gateway_api_status_batch(
+                &snapshot,
+                options.clone(),
+                gateway_api_status_context,
+                &translated,
+                &plan_metrics,
+            )
+            .map(|batch| (writer, batch))
+        });
+        let istio_batch = istio_writer.and_then(|writer| {
+            let updates = plan_istio_statuses(&snapshot, options, &translated);
+            (!updates.is_empty()).then_some((writer, updates))
+        });
+        (gateway_batch, istio_batch)
+    })
+    .await;
+    let (gateway_batch, istio_batch) = match planned {
+        Ok(batches) => batches,
+        Err(error) => {
+            metrics
+                .errors
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            error!(%error, "K8s status planning did not finish; statuses are planned again on the next reconcile");
+            return;
+        }
+    };
 
     // Safe to patch concurrently: the writers patch disjoint object sets
     // (Gateway API kinds vs Istio kinds) from already-built plans, and neither
@@ -1927,6 +1997,7 @@ async fn run_status_patchers(request: StatusPatchersRequest<'_>) {
     // and a large Istio flood never queues the Gateway API batch past its
     // budgets. Larger Istio batches run after the Gateway API batch, as before.
     let istio_updates = istio_batch.as_ref().map_or(0, |(_, updates)| updates.len());
+    let metrics: &ControllerMetrics = &metrics;
     let gateway: OptionFuture<_> = gateway_batch
         .map(|(writer, batch)| patch_gateway_api_statuses(writer, batch, metrics))
         .into();
@@ -1941,25 +2012,28 @@ async fn run_status_patchers(request: StatusPatchersRequest<'_>) {
     }
 }
 
-/// Test-only entry into [`run_status_patchers`] (no route conflicts, no
-/// translation reuse, default Gateway API status context) so integration
-/// tests drive the production dispatch.
+/// Test-only entry into [`run_status_patchers`] (default Gateway API status
+/// context) so integration tests drive the production translation and dispatch.
 pub(crate) async fn run_status_patchers_for_test(
     gateway_writer: Option<GatewayApiStatusWriter>,
     istio_writer: Option<IstioStatusWriter>,
     objects: Vec<K8sObject>,
     options: K8sTranslationOptions,
-    metrics: &ControllerMetrics,
+    metrics: &Arc<ControllerMetrics>,
 ) {
+    let Some((objects, translated)) =
+        translate_off_runtime(objects, options.clone(), Arc::clone(metrics)).await
+    else {
+        return;
+    };
     run_status_patchers(StatusPatchersRequest {
         gateway_writer,
         istio_writer,
         objects,
-        options: &options,
-        route_conflicts: None,
+        options,
         gateway_api_status_context: GatewayApiStatusContext::default(),
-        translation_reuse: None,
-        metrics,
+        translated,
+        metrics: Arc::clone(metrics),
     })
     .await;
 }
@@ -1977,9 +2051,8 @@ struct PlannedGatewayApiStatusBatch {
 fn plan_gateway_api_status_batch(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
-    route_conflicts: &[crate::config_sources::k8s::GatewayApiRouteConflict],
     status_context: GatewayApiStatusContext,
-    translation_reuse: Option<&StatusTranslationReuse>,
+    translated: &StatusTranslationReuse,
     metrics: &ControllerMetrics,
 ) -> Option<PlannedGatewayApiStatusBatch> {
     let cursor = metrics
@@ -1988,9 +2061,9 @@ fn plan_gateway_api_status_batch(
     let outcome = plan_gateway_api_status_updates_budgeted(
         objects,
         options,
-        route_conflicts,
+        &translated.translation.route_conflicts,
         status_context,
-        translation_reuse,
+        translated,
         StatusPlanBudget::new(GATEWAY_API_STATUS_UPDATES_PER_RECONCILE_CAP, cursor),
     );
     // Advance the cursor when planning succeeds with an empty write set (fairness
@@ -2157,15 +2230,10 @@ fn gateway_api_status_context(
 fn plan_istio_statuses(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
-    translation_reuse: Option<&StatusTranslationReuse>,
+    translated: &StatusTranslationReuse,
 ) -> Vec<IstioStatusUpdate> {
-    plan_istio_status_updates_budgeted(
-        objects,
-        options,
-        translation_reuse,
-        StatusPlanBudget::unlimited(0),
-    )
-    .updates
+    plan_istio_status_updates_budgeted(objects, options, translated, StatusPlanBudget::unlimited(0))
+        .updates
 }
 
 /// T2-B: apply a planned, non-empty Istio status batch. Not called when the
@@ -2568,7 +2636,7 @@ fn stable_config_value(config: &GatewayConfig) -> Value {
         "stream_tls_alpn_disabled_ports": &config.stream_tls_alpn_disabled_ports,
         "mesh": &config.mesh,
     });
-    strip_volatile_timestamps(&mut value);
+    strip_record_timestamps(&mut value);
     sort_top_level_collection(&mut value, "proxies", "id");
     sort_top_level_collection(&mut value, "consumers", "id");
     sort_top_level_collection(&mut value, "plugin_configs", "id");
@@ -2580,22 +2648,20 @@ fn stable_config_value(config: &GatewayConfig) -> Value {
     value
 }
 
-fn strip_volatile_timestamps(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.remove("loaded_at");
-            map.remove("created_at");
-            map.remove("updated_at");
-            for child in map.values_mut() {
-                strip_volatile_timestamps(child);
-            }
+/// Drop the `created_at` / `updated_at` metadata of each record: the translator
+/// stamps both anew on every pass, so they say nothing about content.
+///
+/// Only the record's own two fields go. The same names deeper in a record (a
+/// field of a plugin's `config`, say) are content an operator wrote.
+fn strip_record_timestamps(value: &mut Value) {
+    for collection in ["proxies", "consumers", "plugin_configs", "upstreams"] {
+        let Some(records) = value.get_mut(collection).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for record in records.iter_mut().filter_map(Value::as_object_mut) {
+            record.remove("created_at");
+            record.remove("updated_at");
         }
-        Value::Array(items) => {
-            for item in items {
-                strip_volatile_timestamps(item);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -2698,6 +2764,56 @@ fn canonical_json_sort_key(value: &Value) -> String {
     }
 }
 
+/// Translate one object generation on the blocking pool.
+///
+/// Translation walks the whole snapshot without an await, a bounded number of
+/// times. On a runtime worker that would hold up every other task scheduled
+/// there: health probes, configuration streams, and the watches themselves.
+///
+/// * Order: the serialized reconcile loop awaits this result before it reads
+///   its next snapshot, so one translation runs at a time and generations are
+///   published in the order they were read. The inventories shared through
+///   `options` rely on that too.
+/// * Cancellation: the job only computes. If the reconcile task is aborted at
+///   this await, the job still runs to its pass limit, but its result is
+///   dropped and nothing reaches the overlay, the live snapshot or a
+///   subscriber.
+///
+/// Hands `objects` back so the status writers can move the same generation.
+/// `None` when no translation was produced; the last published configuration
+/// then stays in place until a later reconcile.
+async fn translate_off_runtime(
+    objects: Vec<K8sObject>,
+    options: K8sTranslationOptions,
+    metrics: Arc<ControllerMetrics>,
+) -> Option<(Vec<K8sObject>, StatusTranslationReuse)> {
+    let job_metrics = Arc::clone(&metrics);
+    let joined = tokio::task::spawn_blocking(move || {
+        translate_with_skip_retries(&objects, options, &job_metrics).map(|(translation, errors)| {
+            (
+                objects,
+                StatusTranslationReuse::from_owned(translation, errors),
+            )
+        })
+    })
+    .await;
+    joined.unwrap_or_else(|error| {
+        record_abandoned_translation(&metrics);
+        error!(%error, "K8s translation did not finish; keeping the last published configuration");
+        None
+    })
+}
+
+/// Count a reconcile whose snapshot produced no translation to publish.
+fn record_abandoned_translation(metrics: &ControllerMetrics) {
+    metrics
+        .errors
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    metrics
+        .translations_abandoned
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 fn translate_with_skip_retries(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
@@ -2726,10 +2842,10 @@ fn translate_with_skip_retries(
             }
         }
     } else {
-        metrics
-            .errors
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        error!("K8s translation failed repeatedly on the same resource");
+        record_abandoned_translation(metrics);
+        error!(
+            "K8s translation did not settle within its pass limit; keeping the last published configuration"
+        );
     }
     outcome
 }
@@ -3964,3 +4080,7 @@ mod tests {
 #[cfg(test)]
 #[path = "../../tests/unit/gateway_core/k8s_controller_diagnostics_tests.rs"]
 mod diagnostic_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/gateway_core/k8s_reconcile_blocking_pool_tests.rs"]
+mod blocking_pool_tests;

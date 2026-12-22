@@ -11,9 +11,11 @@ mod gateway_api;
 mod gateway_class;
 mod granted_references;
 mod istio;
+mod istio_gateway;
 pub(crate) mod listenerset;
 mod mesh_admission;
 mod mesh_config;
+mod refusals;
 pub(crate) mod route_table_admission;
 // Public so external tests import translation-status types from this module
 // instead of a binary-unused `pub use` re-export.
@@ -67,6 +69,15 @@ pub(crate) use istio::virtual_service_route_subset_is_deferred;
 // Same for the mesh binding of a VirtualService's `http[]` routes (issue #7390):
 // the status writer reports where they apply from the predicate that decides it.
 pub(crate) use istio::virtual_service_binds_mesh;
+// And for its `tcp[]`/`tls[]` routes, which only its own namespace applies.
+pub(crate) use istio::{VirtualServiceMeshL4Scope, virtual_service_mesh_l4_scope};
+// Istio `Gateway` admission of the L4 routes bound to a named gateway: the kind
+// name its objects carry, and the refusals the status writer reports.
+#[allow(unused_imports)]
+pub use istio_gateway::{
+    GatewayRouteKind, GatewayRouteRefusal, GatewayRouteRefusalReason, ISTIO_GATEWAY_KIND,
+    VirtualServiceGatewayRefusals, k8s_object_kind,
+};
 // The status writer names the reach of a refused security resource's
 // fail-closed marker from the scope the translator gives it (issue #7863).
 pub use istio::RefusedTargetRefsReach;
@@ -114,7 +125,7 @@ pub(crate) use istio::service_entry_spec_has_unresolvable_stream_wildcard_host_w
 // the translator and reported as deferred by the status writer.
 pub(crate) use istio::service_entry_endpoint_is_network_gateway_only;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::time_compat::UtcTimestamp;
@@ -132,6 +143,9 @@ use crate::identity::spiffe::TrustDomain;
 use crate::modes::mesh::config::{MeshConfig, WorkloadSelector};
 use crate::plugins::utils::fault_roll::MAX_FAULT_DELAY_MS;
 use crate::startup::sanitize_startup_cause;
+use refusals::{
+    MAX_TRANSLATION_PASSES, ObjectRefusal, PassRefusals, TranslationPasses, collect_refusals,
+};
 
 /// Marker phrase carried by a translation error for an object that is **valid**
 /// under the pinned Gateway API CRD schema but names a shape Ferrum does not
@@ -615,6 +629,9 @@ pub struct K8sTranslation {
     /// exposes `Conflicted=True` while preserving `Programmed=True` where the
     /// route still serves.
     pub gamma_route_scoped_conflicts: HashMap<GammaParentKey, (String, String)>,
+    /// The `tcp[]` / `tls[]` bindings to a named gateway that are not served,
+    /// by VirtualService. The Istio status writer reports them.
+    pub virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
     /// Telemetry tracing providers this translation skipped, keyed by the
     /// Telemetry's `(namespace, name)` (issue #7814): a name-only reference
     /// that `meshConfig.extensionProviders` does not declare as a supported
@@ -629,6 +646,12 @@ pub struct K8sTranslation {
     /// marker builder and the Istio status writer both read it, so status
     /// names the reach that is enforced.
     pub refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach>,
+    /// The namespaces besides its own that a VirtualService's L4 routes serve
+    /// in, each the namespace of a gateway they name. Absent for a
+    /// VirtualService that serves only in its own namespace. The Istio status writer reads it to report a
+    /// VirtualService whose routes wait on a namespace the publication gate
+    /// held back.
+    pub virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>>,
 }
 
 /// Skipped Telemetry tracing providers of one Telemetry, bounded for status
@@ -887,34 +910,8 @@ impl K8sResourceKey {
         }
     }
 
-    /// Identity of the resource that caused a translation failure.
-    ///
-    /// `Unsupported` errors do not carry an API version; status planning keys
-    /// off kind/namespace/name only in that case (empty `api_version`).
-    pub fn from_error(error: &K8sTranslateError) -> Self {
-        match error {
-            K8sTranslateError::Unsupported(resource) => Self {
-                api_version: String::new(),
-                kind: resource.kind.clone(),
-                namespace: resource.namespace.clone(),
-                name: resource.name.clone(),
-            },
-            K8sTranslateError::InvalidResource {
-                kind,
-                namespace,
-                name,
-                ..
-            } => Self {
-                api_version: String::new(),
-                kind: kind.clone(),
-                namespace: namespace.clone(),
-                name: name.clone(),
-            },
-        }
-    }
-
-    /// Match against a live object when the key may have been built from a
-    /// translation error (empty `api_version`).
+    /// Match against a live object. An empty `api_version` matches every API
+    /// version of the same kind, namespace, and name.
     pub fn matches_object(&self, object: &K8sObject) -> bool {
         self.kind == object.kind
             && self.namespace == object.metadata.namespace
@@ -1302,6 +1299,11 @@ pub(crate) struct K8sAccumulator {
     /// (GHSA-qw5p-g8jx-pmv8).
     pub(crate) istio_virtual_service_proxy_owners: HashMap<NamespacedResourceId, K8sResourceKey>,
     pub(crate) istio_virtual_service_upstream_owners: HashMap<NamespacedResourceId, K8sResourceKey>,
+    /// What each Istio `Gateway` of the snapshot admits. Built in the pre-pass,
+    /// so a VirtualService is decided the same way in any object order.
+    istio_gateways: istio_gateway::IstioGatewayIndex,
+    /// See [`K8sTranslation::virtual_service_gateway_refusals`].
+    virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
     /// Live materialization credit per attachment: the proxies that currently
     /// serve that exact claim. A merged claim is credited to the proxy it
     /// collapsed into, so withdrawing that proxy withdraws the merged claim
@@ -1454,6 +1456,8 @@ impl K8sAccumulator {
             gateway_api_route_upstream_owners: HashMap::new(),
             istio_virtual_service_proxy_owners: HashMap::new(),
             istio_virtual_service_upstream_owners: HashMap::new(),
+            istio_gateways: istio_gateway::IstioGatewayIndex::default(),
+            virtual_service_gateway_refusals: HashMap::new(),
             gateway_api_materialized_route_attachments: HashMap::new(),
             gateway_api_refused_route_attachments: HashSet::new(),
             gateway_api_overlap_refusals: Vec::new(),
@@ -1485,6 +1489,30 @@ impl K8sAccumulator {
             gateway_api_backend_session_policies: HashMap::new(),
             gateway_api_backend_session_policy_targets: HashMap::new(),
         }
+    }
+
+    /// Record the named-gateway bindings of a VirtualService that are not
+    /// served, for its status, and warn about them in one line.
+    fn record_virtual_service_gateway_refusals(
+        &mut self,
+        object: &K8sObject,
+        refused: VirtualServiceGatewayRefusals,
+    ) {
+        if let Some(first) = refused.refusals.first() {
+            self.warnings.push(format!(
+                "VirtualService {:?}/{:?} has {} L4 route binding(s) that no gateway data plane \
+                 serves; first: {}[] on port {} at gateway {:?}: {}",
+                object.metadata.namespace,
+                object.metadata.name,
+                refused.refusals.len(),
+                first.route.as_str(),
+                first.port,
+                first.gateway,
+                first.reason.message()
+            ));
+        }
+        self.virtual_service_gateway_refusals
+            .insert(K8sResourceKey::from_object(object), refused);
     }
 
     pub(crate) fn record_backend_tls_policy_status(
@@ -1988,34 +2016,53 @@ impl K8sAccumulator {
         claim_route_resource_owner(&mut self.gateway_api_route_upstream_owners, key, route)
     }
 
-    /// Claim a VirtualService route proxy id for `virtual_service`. Returns
-    /// the other VirtualService that already derived the same
-    /// `(namespace, id)`, if any.
-    pub(crate) fn claim_istio_virtual_service_proxy(
-        &mut self,
+    /// The other VirtualService that already derived the route proxy id `key`,
+    /// if any.
+    pub(crate) fn istio_virtual_service_proxy_conflict(
+        &self,
         key: &NamespacedResourceId,
         virtual_service: &K8sObject,
     ) -> Option<K8sResourceKey> {
         route_resource_owner_conflict(
-            &mut self.istio_virtual_service_proxy_owners,
+            &self.istio_virtual_service_proxy_owners,
             key,
             virtual_service,
         )
     }
 
-    /// Claim a VirtualService route upstream id for `virtual_service`.
-    /// Returns the other VirtualService that already derived the same
-    /// `(namespace, id)`, if any.
-    pub(crate) fn claim_istio_virtual_service_upstream(
-        &mut self,
+    /// The other VirtualService that already derived the route upstream id
+    /// `key`, if any.
+    pub(crate) fn istio_virtual_service_upstream_conflict(
+        &self,
         key: &NamespacedResourceId,
         virtual_service: &K8sObject,
     ) -> Option<K8sResourceKey> {
         route_resource_owner_conflict(
-            &mut self.istio_virtual_service_upstream_owners,
+            &self.istio_virtual_service_upstream_owners,
             key,
             virtual_service,
         )
+    }
+
+    /// Claim the route proxy and upstream ids `virtual_service` derived. None of
+    /// them may belong to another VirtualService.
+    pub(crate) fn claim_istio_virtual_service_ids(
+        &mut self,
+        virtual_service: &K8sObject,
+        proxies: Vec<NamespacedResourceId>,
+        upstreams: Vec<NamespacedResourceId>,
+    ) {
+        let owner = K8sResourceKey::from_object(virtual_service);
+        for key in proxies {
+            self.istio_virtual_service_proxy_owners
+                .entry(key)
+                .or_insert_with(|| owner.clone());
+        }
+        for key in upstreams {
+            self.istio_virtual_service_upstream_owners
+                .entry(key)
+                .or_insert_with(|| owner.clone());
+        }
     }
 
     /// Report the `(route, parentRef, listener)` claims of a route proxy that
@@ -2240,6 +2287,16 @@ impl K8sAccumulator {
         if !self.mesh.is_empty_overlay() {
             self.config.mesh = Some(Box::new(self.mesh));
         }
+        let mut virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>> =
+            HashMap::new();
+        for (proxy, owner) in self.istio_virtual_service_proxy_owners {
+            if proxy.namespace != owner.namespace {
+                virtual_service_projected_namespaces
+                    .entry(owner)
+                    .or_default()
+                    .insert(proxy.namespace);
+            }
+        }
         let mut known_namespaces: Vec<String> = self.known_namespaces.into_iter().collect();
         known_namespaces.sort();
         self.config.known_namespaces.extend(known_namespaces);
@@ -2261,10 +2318,12 @@ impl K8sAccumulator {
             endpoint_slices: self.endpoint_slice_guard,
             gamma_route_parents: self.gamma_route_parents,
             gamma_route_scoped_conflicts: self.gamma_route_scoped_conflicts,
+            virtual_service_gateway_refusals: self.virtual_service_gateway_refusals,
             telemetry_skipped_tracing_providers: self.telemetry_skipped_tracing_providers,
             // Filled by `translate_k8s_objects_with_filter` once the
             // accumulator's inventory is complete.
             refused_authorization_policy_reach: HashMap::new(),
+            virtual_service_projected_namespaces,
         }
     }
 }
@@ -2442,32 +2501,17 @@ where
     F: Fn(&K8sObject) -> bool,
 {
     translate_k8s_objects_pass(objects, options, include, &mut TranslationPasses::default())
+        .map_err(PassRefusals::into_first_error)
 }
 
-/// What the passes of one skip-collecting translation hand to each other
-/// ([`translate_k8s_objects_collecting_skips`]). Never kept beyond it, so the
-/// outcome depends on the snapshot only.
-#[derive(Default)]
-struct TranslationPasses {
-    /// Objects the last pass refused besides the one its error names, so that
-    /// the next pass can leave them all out (issue #8052) instead of one pass
-    /// running per refusal.
-    further_refusals: Vec<K8sTranslateError>,
-    /// Passes so far that ended in a `mesh_route_dispatch` size refusal.
-    dispatch_refusal_rounds: usize,
-    /// Set by the last of those rounds that may leave anything undecided.
-    settled_route_arbitration: Option<Arc<gateway_api::SettledRouteArbitration>>,
-}
-
-/// One translation pass. When a pass refuses several route objects, the first
-/// is returned as the error and the rest land in
-/// [`TranslationPasses::further_refusals`].
+/// One translation pass. A pass that refuses objects returns every one of them,
+/// so that the next pass can leave them all out (see [`refusals`]).
 fn translate_k8s_objects_pass<F>(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
     include: F,
     passes: &mut TranslationPasses,
-) -> Result<K8sTranslation, K8sTranslateError>
+) -> Result<K8sTranslation, PassRefusals>
 where
     F: Fn(&K8sObject) -> bool,
 {
@@ -2475,8 +2519,12 @@ where
     // `spec`/`status` JSON; deep-cloning the filtered set once per translate
     // (and historically once per status object) dominated large-cluster
     // reconciles. Downstream collectors only need `&K8sObject`.
-    let included_objects: Vec<&K8sObject> =
+    //
+    // An object that a phase refuses is removed, so every later phase sees the
+    // snapshot without it.
+    let mut included_objects: Vec<&K8sObject> =
         objects.iter().filter(|object| include(object)).collect();
+    let mut refusals: Vec<ObjectRefusal> = Vec::new();
     let mut acc = K8sAccumulator::new(options);
 
     // A namespace stays observed while any in-scope object lives there, even
@@ -2504,62 +2552,19 @@ where
         }
     }
 
-    for object in &included_objects {
-        if object.kind == "Namespace" || object.kind == "GatewayClass" {
-            continue;
-        }
-        if !includes_object_namespace(&acc.options, object) {
-            continue;
-        }
-        observe_object_namespace(&mut acc, object);
-        if object.kind == "ReferenceGrant" {
-            gateway_api::collect_reference_grant(&mut acc, object)?;
-        } else if matches!(
-            object.kind.as_str(),
-            "BackendLBPolicy" | "XBackendTrafficPolicy"
-        ) {
-            gateway_api::collect_backend_lb_policy(&mut acc, object)?;
-        } else if object.kind == "Service" {
-            collect_service(&mut acc, object)?;
-            if acc.options.pod_discovery_enabled {
-                core::collect(&mut acc, object)?;
-            }
-        } else if backend_ref::is_service_import_object(object) {
-            // GEP-1748: MCS ServiceImport as a Gateway API backendRef target.
-            // EndpointSlices for imports are collected via the core EndpointSlice
-            // path (`multicluster.kubernetes.io/service-name`) when pod discovery
-            // is enabled.
-            backend_ref::collect_service_import(&mut acc, object)?;
-        } else if object.kind == "Secret" {
-            core::collect(&mut acc, object)?;
-        } else if object.kind == "ConfigMap"
-            && !mesh_config::is_istio_mesh_config_map(&acc.options, object)
-        {
-            // Gateway API BackendTLSPolicy caCertificateRefs commonly point at
-            // ConfigMaps. Collect CA bundles here; the istio root ConfigMap is
-            // handled by the mesh_config branch below.
-            core::collect(&mut acc, object)?;
-        } else if mesh_config::is_istio_mesh_config_map(&acc.options, object) {
-            mesh_config::collect(&mut acc, object)?;
-        } else if acc.options.pod_discovery_enabled && object.kind == "ServiceEntry" {
-            collect_explicit_service_entry_keys(&mut acc, object);
-        } else if acc.options.pod_discovery_enabled && core::is_core_resource_kind(&object.kind) {
-            core::collect(&mut acc, object)?;
-        }
-    }
+    collect_refusals(&mut included_objects, &mut refusals, |object| {
+        index_object(&mut acc, object)
+    });
 
     // BackendTLSPolicy validation resolves ConfigMap/Secret CA refs, so it
     // runs after the core material index above rather than interleaved with it.
-    for object in &included_objects {
-        if object.kind != "BackendTLSPolicy" {
-            continue;
-        }
-        if !includes_object_namespace(&acc.options, object) {
-            continue;
+    collect_refusals(&mut included_objects, &mut refusals, |object| {
+        if object.kind != "BackendTLSPolicy" || !includes_object_namespace(&acc.options, object) {
+            return Ok(());
         }
         observe_object_namespace(&mut acc, object);
-        backend_tls_policy::collect(&mut acc, object)?;
-    }
+        backend_tls_policy::collect(&mut acc, object)
+    });
 
     // Backend session-policy precedence is resolved per Service while
     // collecting, but Direct attachment is reported atomically. Withdraw any
@@ -2602,37 +2607,39 @@ where
         }
     }
 
-    for object in &included_objects {
-        if object.kind == "Gateway" && includes_object_namespace(&acc.options, object) {
-            // Collect waypoint bindings before Istio AuthorizationPolicy
-            // translation so targetRefs → Gateway resolution is order-independent.
-            if gateway_api::is_waypoint_gateway(object) {
-                gateway_api::add_waypoint_binding(&mut acc, object);
-            }
-            match acc.gateway_class_authority(object) {
-                GatewayClassAuthority::Owned => {
-                    gateway_api::collect_gateway_listener_policy(&mut acc, object)?;
-                }
-                GatewayClassAuthority::Missing => {
-                    if let Some(class_name) =
-                        object.spec.get("gatewayClassName").and_then(Value::as_str)
-                    {
-                        acc.note_unresolved_gateway_class(class_name);
-                    }
-                }
-                GatewayClassAuthority::Foreign => {}
-            }
-            if let Some(class) = object.spec.get("gatewayClassName").and_then(Value::as_str) {
-                acc.gateway_class_name_by_gateway.insert(
-                    (
-                        object.metadata.namespace.clone(),
-                        object.metadata.name.clone(),
-                    ),
-                    class.to_string(),
-                );
-            }
+    collect_refusals(&mut included_objects, &mut refusals, |object| {
+        if object.kind != "Gateway" || !includes_object_namespace(&acc.options, object) {
+            return Ok(());
         }
-    }
+        // Collect waypoint bindings before Istio AuthorizationPolicy
+        // translation so targetRefs → Gateway resolution is order-independent.
+        if gateway_api::is_waypoint_gateway(object) {
+            gateway_api::add_waypoint_binding(&mut acc, object);
+        }
+        match acc.gateway_class_authority(object) {
+            GatewayClassAuthority::Owned => {
+                gateway_api::collect_gateway_listener_policy(&mut acc, object)?;
+            }
+            GatewayClassAuthority::Missing => {
+                if let Some(class_name) =
+                    object.spec.get("gatewayClassName").and_then(Value::as_str)
+                {
+                    acc.note_unresolved_gateway_class(class_name);
+                }
+            }
+            GatewayClassAuthority::Foreign => {}
+        }
+        if let Some(class) = object.spec.get("gatewayClassName").and_then(Value::as_str) {
+            acc.gateway_class_name_by_gateway.insert(
+                (
+                    object.metadata.namespace.clone(),
+                    object.metadata.name.clone(),
+                ),
+                class.to_string(),
+            );
+        }
+        Ok(())
+    });
     // ListenerSets attach after Gateway listener policies exist so conflict
     // resolution can prefer parent Gateway listeners.
     listenerset::collect_listenersets_from_snapshot(&mut acc, &included_objects);
@@ -2648,10 +2655,10 @@ where
     // iteration order.
     gateway_api::finalize_frontend_tls_certificates(&mut acc);
 
-    udp_amplification_policy::collect_all(&mut acc, &included_objects)?;
+    udp_amplification_policy::collect_all(&mut acc, &included_objects);
     udp_amplification_policy::finalize_conflicts(&mut acc);
 
-    acc.settled_route_arbitration = passes.settled_route_arbitration.clone();
+    acc.settled_route_arbitration = passes.settled_route_arbitration();
     let gateway_api_route_conflicts = match acc.settled_route_arbitration.as_deref() {
         Some(settled) => settled.conflicts_among(&included_objects),
         None => {
@@ -2660,8 +2667,8 @@ where
     };
     if acc.settled_route_arbitration.is_some() {
         acc.warnings.push(
-            "Gateway API routes were refused for the size of their merged mesh_route_dispatch \
-             configuration; claims that conflicted with a refused route stay withdrawn until \
+            "Refused objects kept giving their Gateway API route claims to other objects that were \
+             refused in turn; claims that conflicted with a refused route stay withdrawn until \
              that route is fixed or removed"
                 .to_string(),
         );
@@ -2706,88 +2713,31 @@ where
     }
     acc.gateway_api_route_conflicts = gateway_api_route_conflicts;
 
-    // Gateway API routes this pass refused so far. Translating one route never
-    // depends on another one, so they are all collected before the snapshot is
-    // translated again without them.
-    let mut refused_routes: Vec<K8sTranslateError> = Vec::new();
-    for object in &included_objects {
-        if object.kind == "Namespace" || object.kind == "GatewayClass" {
-            continue;
-        }
-        // The result of this pass is already discarded: only look for further
-        // routes to refuse.
-        if !refused_routes.is_empty() && !is_gateway_api_route_kind(&object.kind) {
-            continue;
-        }
-        if !includes_object_namespace(&acc.options, object) {
-            continue;
-        }
-        observe_object_namespace(&mut acc, object);
-
-        if object.kind == "EnvoyFilter" {
-            return Err(K8sTranslateError::Unsupported(UnsupportedK8sResource {
-                kind: object.kind.clone(),
-                namespace: object.metadata.namespace.clone(),
-                name: object.metadata.name.clone(),
-                reason: "EnvoyFilter is intentionally unsupported; file an issue with the required behavior instead of relying on opaque Envoy patches".to_string(),
-            }));
-        }
-
-        // Service objects are consumed by the pre-pass for port-name resolution;
-        // they do not produce Ferrum proxies/upstreams directly.
-        if object.kind == "Service" {
-            continue;
-        }
-
-        // MCS ServiceImport objects are consumed by the backendRef pre-pass;
-        // they do not materialize as standalone Ferrum resources.
-        if backend_ref::is_service_import_object(object) {
-            continue;
-        }
-
-        // The root-namespace `istio` ConfigMap feeds the translation-time
-        // MeshConfig registry during the pre-pass. Other ConfigMaps watched
-        // from that namespace are not Ferrum resources.
-        if object.kind == "ConfigMap" {
-            continue;
-        }
-
-        if core::is_core_resource_kind(&object.kind) {
-            continue;
-        }
-
-        if is_gateway_api_route_kind(&object.kind) {
-            match gateway_api::translate(&mut acc, object) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(error) => {
-                    refused_routes.push(error);
-                    continue;
-                }
-            }
-        } else if istio::translate(&mut acc, object)? || gateway_api::translate(&mut acc, object)? {
-            continue;
-        }
-
-        acc.warnings.push(format!(
-            "Ignoring unsupported Kubernetes resource kind {:?} in {:?}/{:?}",
-            object.kind, object.metadata.namespace, object.metadata.name
-        ));
+    collect_refusals(&mut included_objects, &mut refusals, |object| {
+        translate_object(&mut acc, object)
+    });
+    // The routes of this pass were translated against the listeners of a
+    // Gateway or ListenerSet that turned out to be refused, so what is wrong
+    // with them is only known once it is gone.
+    if refusals
+        .iter()
+        .any(|refusal| matches!(refusal.object.kind.as_str(), "Gateway" | "ListenerSet"))
+    {
+        refusals.retain(|refusal| !is_gateway_api_route_kind(&refusal.object.kind));
     }
-    let mut refused_routes = refused_routes.into_iter();
-    if let Some(first) = refused_routes.next() {
-        passes.further_refusals.extend(refused_routes);
-        return Err(first);
+    if let Some(refusals) = PassRefusals::from_refusals(refusals) {
+        passes.end_refusing(acc);
+        return Err(refusals);
     }
 
     // Refuse every object a mesh data plane would refuse, before arbitration:
     // a data plane rejects its whole slice, so one such object would hold back
     // every other object's configuration.
-    let mut mesh_refusals =
-        mesh_admission::refuse_data_plane_rejected_istio_objects(&mut acc).into_iter();
-    if let Some(first) = mesh_refusals.next() {
-        passes.further_refusals.extend(mesh_refusals);
-        return Err(first);
+    let refusals =
+        mesh_admission::refuse_data_plane_rejected_istio_objects(&mut acc, &included_objects);
+    if let Some(refusals) = PassRefusals::from_refusals(refusals) {
+        passes.end_refusing(acc);
+        return Err(refusals);
     }
 
     // GAMMA precedence (issue #7538) needs the complete snapshot: every
@@ -2804,32 +2754,26 @@ where
     // plugin budgets, so an invalid route owner (for example an invalid
     // hostname) is refused first and never consumes dispatch budget away from
     // a healthy sibling route.
-    let mut refusals =
-        route_table_admission::refuse_data_plane_rejected_route_owners(&mut acc, &included_objects)
-            .into_iter();
-    if let Some(first) = refusals.next() {
-        passes.further_refusals.extend(refusals);
-        return Err(first);
+    let refusals =
+        route_table_admission::refuse_data_plane_rejected_route_owners(&mut acc, &included_objects);
+    if let Some(refusals) = PassRefusals::from_refusals(refusals) {
+        passes.end_refusing(acc);
+        return Err(refusals);
     }
 
     // Refuse Gateway API route(s) whose contribution pushes a merged
     // `mesh_route_dispatch` plugin config over `MAX_PLUGIN_CONFIG_SIZE`. Every
     // route that is refused whatever happens to the others is refused in this
-    // pass; the rest waits for the next one, for a bounded number of rounds.
-    // The final round decides everything, and the later passes keep its
-    // verdicts (see `gateway_api::dispatch_budget`).
-    let round = gateway_api::DispatchRefusalRound::after(passes.dispatch_refusal_rounds);
-    let mut dispatch_refusals =
-        gateway_api::refuse_oversized_mesh_route_dispatch_owners(&acc, &included_objects, round)
-            .into_iter();
-    if let Some(first) = dispatch_refusals.next() {
-        passes.further_refusals.extend(dispatch_refusals);
-        passes.dispatch_refusal_rounds = passes.dispatch_refusal_rounds.saturating_add(1);
-        if round == gateway_api::DispatchRefusalRound::Final {
-            passes.settled_route_arbitration =
-                Some(Arc::new(gateway_api::SettledRouteArbitration::capture(acc)));
-        }
-        return Err(first);
+    // pass; the rest waits for the next one, unless this pass settles route
+    // arbitration (see `gateway_api::dispatch_budget`).
+    let refusals = gateway_api::refuse_oversized_mesh_route_dispatch_owners(
+        &acc,
+        &included_objects,
+        passes.dispatch_refusal_round(),
+    );
+    if let Some(refusals) = PassRefusals::from_refusals(refusals) {
+        passes.end_refusing(acc);
+        return Err(refusals);
     }
 
     // Every ServiceEntry is translated: list them in precedence order.
@@ -2842,11 +2786,11 @@ where
     // (`acc.mesh.workloads`); when pod discovery is off it still selects from
     // `WorkloadEntry`s.
     core::resolve_service_entry_workload_selectors(&mut acc);
-    let mut service_entry_refusals =
-        mesh_admission::refuse_data_plane_rejected_service_entries(&mut acc).into_iter();
-    if let Some(first) = service_entry_refusals.next() {
-        passes.further_refusals.extend(service_entry_refusals);
-        return Err(first);
+    let refusals =
+        mesh_admission::refuse_data_plane_rejected_service_entries(&mut acc, &included_objects);
+    if let Some(refusals) = PassRefusals::from_refusals(refusals) {
+        passes.end_refusing(acc);
+        return Err(refusals);
     }
 
     // Every Service is collected: settle which two-label ServiceEntry hosts
@@ -2854,7 +2798,11 @@ where
     core::qualify_foreign_service_hosts(&mut acc);
 
     if acc.options.pod_discovery_enabled {
-        core::finalize(&mut acc)?;
+        let refusals = core::finalize(&mut acc, &included_objects);
+        if let Some(refusals) = PassRefusals::from_refusals(refusals) {
+            passes.end_refusing(acc);
+            return Err(refusals);
+        }
     }
     mesh_admission::withhold_data_plane_rejected_workload_inventory(&mut acc);
 
@@ -2880,6 +2828,116 @@ where
     let mut translation = acc.finish();
     translation.refused_authorization_policy_reach = refused_authorization_policy_reach;
     Ok(translation)
+}
+
+/// Index one object that later phases resolve references against: grants,
+/// Services and ServiceImports, trust material, and the core inventory.
+fn index_object(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K8sTranslateError> {
+    if object.kind == "Namespace"
+        || object.kind == "GatewayClass"
+        || !includes_object_namespace(&acc.options, object)
+    {
+        return Ok(());
+    }
+    observe_object_namespace(acc, object);
+    if object.kind == "ReferenceGrant" {
+        gateway_api::collect_reference_grant(acc, object)?;
+    } else if matches!(
+        object.kind.as_str(),
+        "BackendLBPolicy" | "XBackendTrafficPolicy"
+    ) {
+        gateway_api::collect_backend_lb_policy(acc, object)?;
+    } else if object.kind == "Service" {
+        collect_service(acc, object)?;
+        if acc.options.pod_discovery_enabled {
+            core::collect(acc, object)?;
+        }
+    } else if backend_ref::is_service_import_object(object) {
+        // GEP-1748: MCS ServiceImport as a Gateway API backendRef target.
+        // EndpointSlices for imports are collected via the core EndpointSlice
+        // path (`multicluster.kubernetes.io/service-name`) when pod discovery
+        // is enabled.
+        backend_ref::collect_service_import(acc, object)?;
+    } else if object.kind == ISTIO_GATEWAY_KIND {
+        acc.istio_gateways.collect(object);
+    } else if object.kind == "Secret" {
+        core::collect(acc, object)?;
+    } else if object.kind == "ConfigMap"
+        && !mesh_config::is_istio_mesh_config_map(&acc.options, object)
+    {
+        // Gateway API BackendTLSPolicy caCertificateRefs commonly point at
+        // ConfigMaps. Collect CA bundles here; the istio root ConfigMap is
+        // handled by the mesh_config branch below.
+        core::collect(acc, object)?;
+    } else if mesh_config::is_istio_mesh_config_map(&acc.options, object) {
+        mesh_config::collect(acc, object)?;
+    } else if acc.options.pod_discovery_enabled && object.kind == "ServiceEntry" {
+        collect_explicit_service_entry_keys(acc, object);
+    } else if acc.options.pod_discovery_enabled && core::is_core_resource_kind(&object.kind) {
+        core::collect(acc, object)?;
+    }
+    Ok(())
+}
+
+/// Translate one object into the accumulator, against what the earlier phases
+/// indexed. An object that fails leaves nothing behind that another object's
+/// translation reads.
+fn translate_object(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K8sTranslateError> {
+    if object.kind == "Namespace"
+        || object.kind == "GatewayClass"
+        || !includes_object_namespace(&acc.options, object)
+    {
+        return Ok(());
+    }
+    observe_object_namespace(acc, object);
+
+    if object.kind == "EnvoyFilter" {
+        return Err(K8sTranslateError::Unsupported(UnsupportedK8sResource {
+            kind: object.kind.clone(),
+            namespace: object.metadata.namespace.clone(),
+            name: object.metadata.name.clone(),
+            reason: "EnvoyFilter is intentionally unsupported; file an issue with the required behavior instead of relying on opaque Envoy patches".to_string(),
+        }));
+    }
+
+    // Service objects are consumed by the pre-pass for port-name resolution;
+    // they do not produce Ferrum proxies/upstreams directly.
+    if object.kind == "Service" {
+        return Ok(());
+    }
+
+    // Istio Gateways only admit VirtualService routes, from the index the
+    // pre-pass built.
+    if object.kind == ISTIO_GATEWAY_KIND {
+        return Ok(());
+    }
+
+    // MCS ServiceImport objects are consumed by the backendRef pre-pass;
+    // they do not materialize as standalone Ferrum resources.
+    if backend_ref::is_service_import_object(object) {
+        return Ok(());
+    }
+
+    // The root-namespace `istio` ConfigMap feeds the translation-time
+    // MeshConfig registry during the pre-pass. Other ConfigMaps watched
+    // from that namespace are not Ferrum resources.
+    if object.kind == "ConfigMap" {
+        return Ok(());
+    }
+
+    if core::is_core_resource_kind(&object.kind) {
+        return Ok(());
+    }
+
+    if istio::translate(acc, object)? || gateway_api::translate(acc, object)? {
+        return Ok(());
+    }
+
+    acc.warnings.push(format!(
+        "Ignoring unsupported Kubernetes resource kind {:?} in {:?}/{:?}",
+        object.kind, object.metadata.namespace, object.metadata.name
+    ));
+    Ok(())
 }
 
 /// O(1)-average skipped-object membership that preserves
@@ -2944,42 +3002,6 @@ impl SkippedObjectIdentities {
     }
 }
 
-/// The skip key of the object a translation error names, preferring an object
-/// that is not already skipped so an exact-version sibling can still be
-/// identified after its peer was filtered out (#2397).
-fn skipped_object_key(
-    objects: &[K8sObject],
-    skipped_identities: &SkippedObjectIdentities,
-    error: &K8sTranslateError,
-) -> K8sResourceKey {
-    objects
-        .iter()
-        .find(|object| {
-            if skipped_identities.contains_object(object) {
-                return false;
-            }
-            match error {
-                K8sTranslateError::Unsupported(resource) => {
-                    object.kind == resource.kind
-                        && object.metadata.namespace == resource.namespace
-                        && object.metadata.name == resource.name
-                }
-                K8sTranslateError::InvalidResource {
-                    kind,
-                    namespace,
-                    name,
-                    ..
-                } => {
-                    object.kind == *kind
-                        && object.metadata.namespace == *namespace
-                        && object.metadata.name == *name
-                }
-            }
-        })
-        .map(K8sResourceKey::from_object)
-        .unwrap_or_else(|| K8sResourceKey::from_error(error))
-}
-
 /// Translate the snapshot while collecting per-object failures that were
 /// skipped so a later object could succeed.
 ///
@@ -3010,39 +3032,42 @@ pub fn translate_k8s_objects_collecting_skips_with_pass_count(
     // Identity membership for the include filter — O(1) average, never
     // `skipped.keys().any(matches_object)` which is O(objects × errors) (#2397).
     let mut skipped_identities = SkippedObjectIdentities::new();
-    let mut pass_count: usize = 0;
     let mut passes = TranslationPasses::default();
 
-    loop {
-        pass_count = pass_count.saturating_add(1);
+    for pass_count in 1..=MAX_TRANSLATION_PASSES {
         let translation = translate_k8s_objects_pass(
             objects,
             options.clone(),
             |object| !skipped_identities.contains_object(object),
             &mut passes,
         );
-        // Route objects refused together with the returned error (issue
-        // #8052). Each names an included object, so its key is new.
-        for refusal in std::mem::take(&mut passes.further_refusals) {
-            let key = skipped_object_key(objects, &skipped_identities, &refusal);
-            skipped_identities.insert_key(&key);
-            skipped.entry(key).or_insert(refusal);
-        }
-
-        match translation {
+        let refusals = match translation {
             Ok(mut translation) => {
-                carry_refused_security_resources(&mut translation, objects, &options, &skipped);
+                carry_refused_security_resources(
+                    &mut translation,
+                    objects,
+                    &options,
+                    &skipped,
+                    &skipped_identities,
+                );
                 return Some((translation, skipped, pass_count));
             }
-            Err(error) => {
-                let key = skipped_object_key(objects, &skipped_identities, &error);
-                skipped_identities.insert_key(&key);
-                if skipped.insert(key, error).is_some() {
-                    return None;
-                }
+            Err(refusals) => refusals,
+        };
+        let mut progress = false;
+        for ObjectRefusal { object: key, error } in refusals {
+            skipped_identities.insert_key(&key);
+            if let std::collections::hash_map::Entry::Vacant(entry) = skipped.entry(key) {
+                entry.insert(error);
+                progress = true;
             }
         }
+        // An excluded object can only be refused again by a defect here.
+        if !progress {
+            return None;
+        }
     }
+    None
 }
 
 /// Publish every refused Istio security resource as a fail-closed marker
@@ -3064,30 +3089,27 @@ fn carry_refused_security_resources(
     objects: &[K8sObject],
     options: &K8sTranslationOptions,
     skipped: &std::collections::HashMap<K8sResourceKey, K8sTranslateError>,
+    skipped_identities: &SkippedObjectIdentities,
 ) {
+    if skipped.is_empty() {
+        return;
+    }
     carry_refused_mesh_config_outbound_policy(translation, objects, options, skipped);
     let mut request_authentications = Vec::new();
     let mut mesh_policies = Vec::new();
     let mut peer_authentications = Vec::new();
     let mut sidecars = Vec::new();
-    for key in skipped.keys() {
+    for object in objects {
         if !matches!(
-            key.kind.as_str(),
+            object.kind.as_str(),
             "RequestAuthentication" | "AuthorizationPolicy" | "PeerAuthentication" | "Sidecar"
-        ) {
+        ) || !skipped_identities.contains_object(object)
+        {
             continue;
         }
-        let Some(object) = objects.iter().find(|object| {
-            object.kind == key.kind
-                && object.metadata.namespace == key.namespace
-                && object.metadata.name == key.name
-                && (key.api_version.is_empty() || object.api_version == key.api_version)
-        }) else {
-            continue;
-        };
         // Translation dispatches these kinds to the Istio translator by kind
         // alone, so the marker follows the same rule.
-        match key.kind.as_str() {
+        match object.kind.as_str() {
             "RequestAuthentication" => {
                 request_authentications.push(istio::refused_request_authentication(options, object))
             }
@@ -4602,6 +4624,10 @@ pub(crate) struct DispatchProxyContribution {
     /// The backend scheme the proxy would take if this route were the first one
     /// translated into it.
     pub(crate) backend_scheme: Option<BackendScheme>,
+    /// The first error a data plane would refuse the proxy of a merged claim
+    /// for, had the claim not merged. Never set for a claim that kept its own
+    /// proxy, which is judged directly.
+    pub(crate) field_error: Option<String>,
 }
 
 struct JsonByteCounter(usize);
@@ -5283,29 +5309,31 @@ pub(crate) fn resource_id(prefix: &str, namespace: &str, name: &str, suffix: &st
     .replace(['/', '.'], "-")
 }
 
+/// Claim `key` for `route`. `false` when a different object already owns it.
 fn claim_route_resource_owner(
     owners: &mut HashMap<NamespacedResourceId, K8sResourceKey>,
     key: &NamespacedResourceId,
     route: &K8sObject,
 ) -> bool {
-    route_resource_owner_conflict(owners, key, route).is_none()
+    if owners.contains_key(key) {
+        return route_resource_owner_conflict(owners, key, route).is_none();
+    }
+    owners.insert(key.clone(), K8sResourceKey::from_object(route));
+    true
 }
 
-/// Claim `key` for `route`, returning the different object that already owns
-/// it. Repeated claims by the same object succeed.
+/// The different object that already owns `key`, if any. An object never
+/// conflicts with itself.
 fn route_resource_owner_conflict(
-    owners: &mut HashMap<NamespacedResourceId, K8sResourceKey>,
+    owners: &HashMap<NamespacedResourceId, K8sResourceKey>,
     key: &NamespacedResourceId,
     route: &K8sObject,
 ) -> Option<K8sResourceKey> {
-    if let Some(owner) = owners.get(key) {
-        let same_object = owner.kind == route.kind
-            && owner.namespace == route.metadata.namespace
-            && owner.name == route.metadata.name;
-        return (!same_object).then(|| owner.clone());
-    }
-    owners.insert(key.clone(), K8sResourceKey::from_object(route));
-    None
+    let owner = owners.get(key)?;
+    let same_object = owner.kind == route.kind
+        && owner.namespace == route.metadata.namespace
+        && owner.name == route.metadata.name;
+    (!same_object).then(|| owner.clone())
 }
 
 /// Build a `(namespace, id)` ownership key, failing closed on empty components.

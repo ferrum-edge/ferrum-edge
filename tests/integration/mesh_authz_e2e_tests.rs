@@ -35,6 +35,7 @@ use ferrum_edge::modes::mesh::config::{
     RequestMatch, SourceNegationMatch, WorkloadSelector,
 };
 use ferrum_edge::plugins::mesh::authz::MeshAuthz;
+use ferrum_edge::plugins::mesh::workload_metrics::WorkloadMetrics;
 use ferrum_edge::plugins::{
     JwtAuthAttributeValue, Plugin, PluginResult, RequestContext, StreamConnectionContext,
 };
@@ -47,11 +48,14 @@ use super::mesh_test_support::{
     DEFAULT_NAMESPACE, DEFAULT_TRUST_DOMAIN, default_mesh_runtime, mesh_config_with,
     policy_allow_principal, policy_audit_principal, policy_deny_principal, service_for,
 };
-use ferrum_edge::modes::mesh::config::MeshConfig;
+use ferrum_edge::modes::mesh::config::{MeshConfig, TrustBundle, TrustBundleSet};
 use ferrum_edge::modes::mesh::policy::{
     BareServiceFqdnSniCondition, find_bare_service_fqdn_sni_conditions,
 };
-use ferrum_edge::modes::mesh::{MESH_AUTHZ_PLUGIN_ID, prepare_gateway_config_via_mesh_slice};
+use ferrum_edge::modes::mesh::{
+    MESH_AUTHZ_PLUGIN_ID, MESH_WORKLOAD_METRICS_PLUGIN_ID, MeshRuntimeConfig,
+    prepare_gateway_config_via_mesh_slice,
+};
 use ferrum_edge::time_compat::UtcTimestamp;
 
 const CLIENT_SPIFFE: &str = "spiffe://cluster.local/ns/default/sa/client";
@@ -1885,101 +1889,108 @@ fn mesh_authz_construction_filters_policies_for_workload_at_build_time() {
     });
 }
 
+/// `trust_domain_aliases` are equivalent to the data plane's OWN trust domain,
+/// which injection reads from its identity or from the local trust bundle. An
+/// assertor of another federated trust domain speaks for its own domain only.
 #[tokio::test]
-async fn trust_domain_alias_accepts_baggage_principal_from_aliased_domain() {
-    // HBONE baggage carries `source.principal` — only honoured when its
-    // trust domain matches the peer cert's OR is listed in
-    // `trust_domain_aliases`. Set up the plugin with an alias and
-    // simulate a baggage-bearing request whose principal's trust
-    // domain is the alias (peer cert trust domain stays `cluster.local`).
-    //
-    // We synthesise the HBONE shape by setting the `baggage` header
-    // directly; the rest of the path mirrors what `hbone_proxy.rs`
-    // does after the CONNECT terminates.
-    let allow = policy_allow_principal(
-        "alias-allow",
-        DEFAULT_NAMESPACE,
-        PolicyScope::MeshWide,
-        "spiffe://aliased.local/ns/default/sa/client",
-    );
-    // Hand-build the plugin with an alias.
-    let mut runtime = default_mesh_runtime();
-    runtime
-        .trust_domain_aliases
-        .push(TrustDomain::new("aliased.local").expect("trust domain"));
-    let mesh = mesh_config_with(Vec::new(), Vec::new(), vec![allow]);
-    let config = ferrum_edge::config::types::GatewayConfig {
-        quarantined_plugin_configs: Vec::new(),
-        quarantined_jwt_shared_secrets: Default::default(),
-        version: "test".to_string(),
-        proxies: Vec::new(),
-        upstreams: Vec::new(),
-        consumers: Vec::new(),
-        plugin_configs: Vec::new(),
-        loaded_at: UtcTimestamp::now(),
-        known_namespaces: Vec::new(),
-        frontend_tls_cert_path: None,
-        frontend_tls_key_path: None,
-        frontend_tls_source_namespace: None,
-        frontend_tls_certificate_sources: Vec::new(),
-        trust_bundles: None,
-        mesh: Some(Box::new(mesh)),
-        http_tls_listen_ports: Default::default(),
-        stream_tls_alpn_disabled_ports: Default::default(),
-        mesh_revision: None,
-        node_waypoint_udp_steer_destinations: Vec::new(),
-        node_waypoint_udp_destination_routes: Vec::new(),
-        k8s_mesh_overlay: Default::default(),
-        k8s_granted_references: Default::default(),
-        validated_country_mmdb_generation: None,
-        plugin_configs_before_local_injection: None,
-        gateway_trust_bundles: Vec::new(),
+async fn trust_domain_aliases_apply_to_assertors_of_the_equivalent_domains() {
+    let own_identity = |runtime: &mut MeshRuntimeConfig, _: &mut MeshConfig| {
+        runtime.workload_spiffe_id =
+            Some("spiffe://cluster.local/ns/default/sa/server".to_string());
     };
-    let prepared = prepare_gateway_config_via_mesh_slice(config, &runtime).expect("mesh-prepared");
-    let authz_cfg = prepared
-        .plugin_configs
-        .iter()
-        .find(|p| p.id == MESH_AUTHZ_PLUGIN_ID)
-        .expect("mesh_authz injected")
-        .config
-        .clone();
-    let plugin = MeshAuthz::new(&authz_cfg).expect("plugin builds with aliases");
+    let local_trust_bundle = |_: &mut MeshRuntimeConfig, mesh: &mut MeshConfig| {
+        mesh.trust_bundles = Some(TrustBundleSet {
+            local: TrustBundle {
+                trust_domain: TrustDomain::new("cluster.local").expect("trust domain"),
+                x509_authorities: vec![test_root_ca()],
+                jwt_authorities: Vec::new(),
+                refresh_hint_seconds: None,
+            },
+            federated: Vec::new(),
+        });
+    };
+    type Source<'a> = &'a dyn Fn(&mut MeshRuntimeConfig, &mut MeshConfig);
+    let sources: [(&str, Source); 2] = [
+        ("own identity", &own_identity),
+        ("local trust bundle", &local_trust_bundle),
+    ];
 
-    // Build a RequestContext that mimics a post-HBONE handoff: the
-    // peer SPIFFE id is the ztunnel's identity (`cluster.local`), and
-    // baggage carries the original workload principal in the aliased
-    // domain. `mesh_authz` must accept the baggage identity because
-    // the alias is configured.
-    let mut ctx = ctx_with_principal(
-        "GET",
-        "/api",
-        Some("spiffe://cluster.local/ns/istio-system/sa/ztunnel"),
-    );
-    // Synthesise the HBONE-authenticated shape — `mesh_authz` checks
-    // this via the same `is_hbone_request` / `is_authenticated_hbone_request`
-    // helpers the proxy populates. The minimum we need to flip both
-    // predicates is a marked HBONE request with baggage attached.
-    ctx.metadata
-        .insert("hbone.connect_authority".to_string(), "default".to_string());
-    ctx.metadata
-        .insert("hbone.authenticated".to_string(), "true".to_string());
-    ctx.headers.insert(
-        "baggage".to_string(),
-        "source.principal=spiffe://aliased.local/ns/default/sa/client".to_string(),
-    );
+    for (source, set_local_trust_domain) in sources {
+        for (peer_domain, asserted_domain, honored) in [
+            ("cluster.local", "aliased.local", true),
+            ("aliased.local", "cluster.local", true),
+            ("partner.local", "cluster.local", false),
+            ("partner.local", "aliased.local", false),
+        ] {
+            let case = format!("{source}: {peer_domain} asserts {asserted_domain}");
+            let peer = format!("spiffe://{peer_domain}/ns/default/sa/waypoint");
+            let asserted = format!("spiffe://{asserted_domain}/ns/default/sa/client");
+            let mut runtime = default_mesh_runtime();
+            runtime
+                .trust_domain_aliases
+                .push(TrustDomain::new("aliased.local").expect("trust domain"));
+            let mut policy = policy_allow_principal(
+                "allow-client",
+                DEFAULT_NAMESPACE,
+                PolicyScope::MeshWide,
+                &asserted,
+            );
+            policy.rules[0].from[0].trust_domain = None;
+            let mut mesh = mesh_config_with(Vec::new(), Vec::new(), vec![policy]);
+            set_local_trust_domain(&mut runtime, &mut mesh);
+            let plugins = prepared_mesh_plugin_configs(&runtime, mesh);
+            let config_of = |id: &str| {
+                &plugins
+                    .iter()
+                    .find(|plugin| plugin.id == id)
+                    .expect("mesh plugin injected")
+                    .config
+            };
 
-    let _ = plugin.authorize(&mut ctx).await;
-    // We don't assert Continue/Reject here because the HBONE
-    // authenticated-baggage path is sensitive to how the proxy stamps
-    // ctx state — what we lock in is the absence of the
-    // `trust_domain_mismatch` flag, which would have fired if the
-    // alias were not honoured.
-    assert!(
-        !ctx.metadata
-            .contains_key("mesh_authz.ignored_baggage.trust_domain_mismatch"),
-        "trust-domain alias must keep the baggage principal in scope, got metadata {:?}",
-        ctx.metadata
-    );
+            let mut ctx = ctx_with_principal("GET", "/api", Some(&peer));
+            ctx.metadata
+                .insert("request_protocol".to_string(), "hbone".to_string());
+            let baggage = format!("source.principal={asserted}");
+            ctx.headers.insert("baggage".to_string(), baggage.clone());
+            let authz = MeshAuthz::new(config_of(MESH_AUTHZ_PLUGIN_ID)).expect("mesh_authz");
+            let result = authz.authorize(&mut ctx).await;
+            assert_eq!(
+                matches!(result, PluginResult::Continue),
+                honored,
+                "{case}: {result:?}"
+            );
+            assert_eq!(
+                ctx.metadata
+                    .contains_key("mesh_authz.ignored_baggage.trust_domain_mismatch"),
+                !honored,
+                "{case}: {:?}",
+                ctx.metadata
+            );
+
+            let metrics = WorkloadMetrics::new(config_of(MESH_WORKLOAD_METRICS_PLUGIN_ID))
+                .expect("workload_metrics");
+            let mut headers = HashMap::from([("baggage".to_string(), baggage)]);
+            let result = metrics.before_proxy(&mut ctx, &mut headers).await;
+            assert!(matches!(result, PluginResult::Continue), "{case}");
+            assert_eq!(
+                ctx.metadata.get("mesh.source.principal"),
+                Some(if honored { &asserted } else { &peer }),
+                "{case}: telemetry attributes what authorization evaluated"
+            );
+        }
+    }
+}
+
+/// A self-signed CA, encoded as `x509_authorities` carries it.
+fn test_root_ca() -> String {
+    use base64::Engine as _;
+
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca key");
+    let mut params =
+        rcgen::CertificateParams::new(vec!["mesh-root.test".to_string()]).expect("ca params");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let certificate = params.self_signed(&key).expect("ca certificate");
+    base64::engine::general_purpose::STANDARD.encode(certificate.der())
 }
 
 #[tokio::test]

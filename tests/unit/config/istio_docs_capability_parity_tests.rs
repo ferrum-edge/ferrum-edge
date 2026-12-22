@@ -113,6 +113,24 @@ fn istio_crds_are_exactly_the_ten_watched_status_kinds() {
     );
 }
 
+/// The Istio `Gateway` is watched for route admission only, so it is declared
+/// beside the ten translated kinds and the contract says it gets no status.
+#[test]
+fn istio_gateway_is_watched_but_not_translated() {
+    assert!(
+        WATCHER_RS.contains("pub const ISTIO_GATEWAY_CRD: CrdSpec"),
+        "the Istio Gateway must stay out of ISTIO_CRDS"
+    );
+    let row = CONFIGURATION_MD
+        .lines()
+        .find(|line| line.starts_with("| `Gateway` (`networking.istio.io`) |"))
+        .expect("capability contract must include an Istio Gateway row");
+    assert!(
+        row.contains("`ISTIO_GATEWAY_CRD`") && row.trim_end().ends_with("| No |"),
+        "the Gateway row must name its watch and claim no status, got: {row}"
+    );
+}
+
 #[test]
 fn status_writer_supported_kinds_match_istio_crds() {
     let status_kinds = extract_supported_status_kinds(ISTIO_STATUS_RS);

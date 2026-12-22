@@ -25,6 +25,28 @@ For the security posture of this mode (required Linux capabilities, mounts, secc
 
 The eBPF connect programs read `FERRUM_CAPTURE_CONFIG` before rewriting to loopback. If the singleton config entry is absent, they fall back to ABI defaults so older loaders fail open to the historical `15001` behavior.
 
+### Capture ranges and address families
+
+`FERRUM_MESH_CAPTURE_INCLUDE_CIDRS` (chart: `nodeAgent.capture.includeCidrs`)
+defaults to `0.0.0.0/0,::/0`, so outbound TCP connections are captured in both
+address families. How a range applies:
+
+- **An explicit list replaces the default for both families.** In `local_pod`
+  mode a list with IPv4 ranges only leaves IPv6 connections uncaptured, and the
+  node agent logs a warning for each enrolled pod that has an IPv6 address. Add an
+  IPv6 range (`::/0` for all of it) to capture them, or name one in
+  `FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS` to leave them out on purpose. In
+  `node_waypoint` mode `::/0` is added to a list without an IPv6 range.
+- **An IPv4 peer follows the IPv4 ranges whichever socket dials it.** An
+  application with an IPv6 socket reaches an IPv4 peer as `::ffff:a.b.c.d`, and
+  the kernel runs `connect6` for it. The IPv4 include and exclude ranges decide
+  about that connection, and in `local_pod` mode it goes to the IPv4 capture
+  listener.
+- **Loopback is never captured.** A connection to `127.0.0.0/8` or `::1` stays in
+  the pod, whatever the ranges and `includeOutboundPorts` say.
+- **A pod with an `includeOutboundPorts` policy** is captured by port in both
+  families, not by range.
+
 ### Startup rollback of pinned eBPF state
 
 `load_programs` pins original-destination maps under `/sys/fs/bpf/ferrum`. Those pins outlive a dropped userspace object, so a failed startup must not rely on the backend's `Drop` alone.
@@ -1871,9 +1893,9 @@ source the kernel uses to reach local pods (for example the node's pod-CIDR
 gateway, which may differ from the node's `status.hostIP`), so set it explicitly
 via `nodeAgent.trustedKubeletProbeSourceIps`.
 
-NodeWaypoint adds `::/0` to the capture include set so IPv6 destinations reach
-`connect6`, which redirects them to `[::1]`. Excluded v6 (CIDR/port excludes)
-still flows. The proxy writes
+NodeWaypoint adds `::/0` to a capture include list that names no IPv6 range, so
+IPv6 destinations reach `connect6`, which redirects them to `[::1]`. Excluded v6
+(CIDR/port excludes) still flows. The proxy writes
 `<registry_dir>/.ready4/<pod_uid>` for IPv4 and
 `<registry_dir>/.ready6/<pod_uid>` for IPv6; these dotdirs are skipped by the
 pod-discovery scan.

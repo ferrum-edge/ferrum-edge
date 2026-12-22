@@ -20581,14 +20581,15 @@ pub mod _test_support {
     #[cfg(feature = "test-support")]
     pub use crate::config_sources::k8s::route_table_admission::{
         RouteTableAdmissionEquivalenceReport, RouteTableAdmissionStats,
-        compare_route_table_admission_against_naive_for_test, with_route_table_admission_stats,
+        compare_route_table_admission_against_naive_for_test,
+        route_table_admission_unresolvable_warnings_for_test, with_route_table_admission_stats,
     };
     #[cfg(feature = "test-support")]
     pub use crate::k8s_controller::reconciler::{
         K8sOverlayAdmissionStats, with_k8s_overlay_admission_stats,
     };
     pub use crate::k8s_controller::reconciler::{
-        merge_k8s_translation, publish_k8s_reconcile, store_accepted_k8s_overlay,
+        K8sPublication, merge_k8s_translation, publish_k8s_reconcile, store_accepted_k8s_overlay,
         swap_merged_k8s_translation,
     };
     pub use crate::k8s_controller::{
@@ -20610,15 +20611,16 @@ pub mod _test_support {
         )
     }
 
-    /// Test-only view of the crate-private reconcile status dispatch: plans
-    /// and patches both writers' batches exactly as a reconcile does (no route
-    /// conflicts, no translation reuse, default Gateway API status context).
+    /// Test-only view of the crate-private reconcile status dispatch:
+    /// translates the generation once, then plans and patches both writers'
+    /// batches from that translation exactly as a reconcile does (default
+    /// Gateway API status context).
     pub async fn run_status_patchers_for_test(
         gateway_writer: Option<crate::k8s_controller::status::GatewayApiStatusWriter>,
         istio_writer: Option<crate::k8s_controller::istio_status::IstioStatusWriter>,
         objects: Vec<crate::config_sources::k8s::K8sObject>,
         options: crate::config_sources::k8s::K8sTranslationOptions,
-        metrics: &crate::k8s_controller::metrics::ControllerMetrics,
+        metrics: &std::sync::Arc<crate::k8s_controller::metrics::ControllerMetrics>,
     ) {
         crate::k8s_controller::reconciler::run_status_patchers_for_test(
             gateway_writer,

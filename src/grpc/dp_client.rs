@@ -3680,12 +3680,12 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                             // stream or misclassify this as a CP error.
                             if let Err(error) = proxy_state
                                 .stream_listener_manager
-                                .wait_until_started(Duration::from_secs(10))
+                                .wait_until_settled(Duration::from_secs(10))
                                 .await
                             {
                                 warn!(
                                     error = %sanitize_startup_cause(error, &[]),
-                                    "Stream listener startup wait timed out after CP snapshot; continuing (bind failures are non-fatal in DP mode)"
+                                    "A stream listener is not serving after the CP snapshot; continuing (bind failures are non-fatal in DP mode)"
                                 );
                             }
                             // Block DP readiness on the first capability

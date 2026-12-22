@@ -822,6 +822,7 @@ async fn test_registry_renders_k8s_controller_istio_status_counters() {
     metrics.reconciliations.store(11, Ordering::Relaxed);
     metrics.full_syncs.store(12, Ordering::Relaxed);
     metrics.errors.store(13, Ordering::Relaxed);
+    metrics.translations_abandoned.store(23, Ordering::Relaxed);
     metrics
         .last_reconcile_duration_ms
         .store(14, Ordering::Relaxed);
@@ -854,6 +855,7 @@ async fn test_registry_renders_k8s_controller_istio_status_counters() {
     assert!(output.contains("# TYPE ferrum_k8s_controller_istio_status_conflicts_total counter"));
     let k8s_controller_families = [
         ("ferrum_k8s_controller_errors_total", "13"),
+        ("ferrum_k8s_controller_translations_abandoned_total", "23"),
         ("ferrum_k8s_controller_full_syncs_total", "12"),
         ("ferrum_k8s_controller_istio_status_conflicts_total", "2"),
         ("ferrum_k8s_controller_istio_status_missing_uid_total", "7"),

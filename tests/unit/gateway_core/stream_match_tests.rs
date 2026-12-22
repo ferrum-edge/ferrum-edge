@@ -1,9 +1,10 @@
 //! External tests for VirtualService L4 `Proxy.stream_match` predicates.
 
 use ferrum_edge::proxy::stream_match::{
-    CompiledStreamMatch, StreamMatchArm, StreamMatchCriteria, StreamMatchEvidence,
-    canonicalize_gateway_name, resolve_shared_stream_proxy_in_epoch, source_namespace_from_spiffe,
-    trustworthy_source_labels, validate_canonical_gateway_ref,
+    CompiledStreamMatch, OtherGatewayRouteLog, StreamMatchArm, StreamMatchCriteria,
+    StreamMatchEvidence, canonicalize_gateway_name, resolve_shared_stream_proxy_in_epoch,
+    source_namespace_from_spiffe, stream_route_applies_to_gateway, trustworthy_source_labels,
+    validate_canonical_gateway_ref,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -87,6 +88,55 @@ fn stream_match_criteria_round_trips_through_json() {
     assert_eq!(back, criteria);
     let compiled: CompiledStreamMatch = back.compile().expect("compile");
     assert!(!compiled.is_empty());
+}
+
+/// The listener planner opens a port for a route only when one of its arms can
+/// match this process's gateway binding, so the answer must agree with what the
+/// runtime matcher would decide for every binding.
+#[test]
+fn applies_to_gateway_agrees_with_the_runtime_matcher() {
+    let arm = |gateways: &[&str]| StreamMatchArm {
+        source_subnets: vec!["10.0.0.0/8".to_string()],
+        gateways: gateways.iter().map(|name| name.to_string()).collect(),
+        ..Default::default()
+    };
+    let criteria = |arms: Vec<StreamMatchArm>| StreamMatchCriteria { arms };
+    let cases = [
+        (criteria(vec![]), [true, true, true]),
+        (criteria(vec![arm(&[])]), [true, true, true]),
+        (criteria(vec![arm(&["mesh"])]), [false, true, false]),
+        (criteria(vec![arm(&["edge/ingress"])]), [false, false, true]),
+        (
+            criteria(vec![arm(&["mesh", "edge/ingress"])]),
+            [false, true, true],
+        ),
+        (
+            criteria(vec![arm(&["mesh"]), arm(&["edge/ingress"])]),
+            [false, true, true],
+        ),
+    ];
+    for (criteria, expected) in cases {
+        for (binding, expected) in [None, Some("mesh"), Some("edge/ingress")]
+            .into_iter()
+            .zip(expected)
+        {
+            assert_eq!(
+                criteria.applies_to_gateway(binding),
+                expected,
+                "{criteria:?} on {binding:?}"
+            );
+            let evidence = StreamMatchEvidence {
+                source_ip: Some("10.1.2.3".parse().unwrap()),
+                trusted_gateway_ref: binding,
+                ..Default::default()
+            };
+            assert_eq!(
+                criteria.compile().unwrap().matches(&evidence),
+                expected,
+                "runtime matcher: {criteria:?} on {binding:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -348,5 +398,58 @@ fn configured_but_uncompiled_passthrough_matcher_fails_closed() {
             true,
         )
         .is_none()
+    );
+}
+
+#[test]
+fn a_stream_route_applies_only_where_an_arm_can_match_the_binding() {
+    let arm = |gateways: &[&str]| StreamMatchArm {
+        gateways: gateways.iter().map(|name| name.to_string()).collect(),
+        ..Default::default()
+    };
+    let bindings = [None, Some("mesh"), Some("infra/edge")];
+    for (arms, expected) in [
+        (vec![arm(&["mesh"])], [false, true, false]),
+        (vec![arm(&["infra/edge"])], [false, false, true]),
+        (
+            vec![arm(&["mesh"]), arm(&["infra/edge"])],
+            [false, true, true],
+        ),
+        // A route that names no gateway applies everywhere.
+        (vec![arm(&[])], [true, true, true]),
+        (vec![], [true, true, true]),
+    ] {
+        let proxy = passthrough_proxy("route", StreamMatchCriteria { arms: arms.clone() });
+        assert_eq!(
+            bindings.map(|binding| stream_route_applies_to_gateway(&proxy, binding)),
+            expected,
+            "{arms:?}"
+        );
+    }
+    let mut unmatched = passthrough_proxy("operator", StreamMatchCriteria::default());
+    unmatched.stream_match = None;
+    assert_eq!(
+        bindings.map(|binding| stream_route_applies_to_gateway(&unmatched, binding)),
+        [true, true, true]
+    );
+}
+
+/// The same configuration is prepared again and again; the routes left out of
+/// it are logged when their set changes, not each time.
+#[test]
+fn routes_of_other_gateways_are_logged_once_per_change() {
+    let log = OtherGatewayRouteLog::new();
+    assert!(!log.report(&mut []), "nothing left out, nothing to say");
+    assert!(log.report(&mut [("default", "a"), ("default", "b")]));
+    assert!(
+        !log.report(&mut [("default", "b"), ("default", "a")]),
+        "the order of the routes is not a change"
+    );
+    assert!(log.report(&mut [("default", "a")]));
+    assert!(log.report(&mut [("infra", "a")]));
+    assert!(!log.report(&mut []));
+    assert!(
+        log.report(&mut [("infra", "a")]),
+        "a route that comes back is a change"
     );
 }

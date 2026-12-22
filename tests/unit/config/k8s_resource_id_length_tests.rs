@@ -162,8 +162,8 @@ fn http_virtual_service(namespace: &str, name: &str, host: &str, path: &str) -> 
     )
 }
 
-/// A public VirtualService whose one `tcp[]` route listens on `port` in every
-/// known namespace.
+/// A public VirtualService whose one `tcp[]` route listens on `port` in its own
+/// namespace.
 fn tcp_virtual_service(namespace: &str, name: &str, port: u16, destinations: Value) -> K8sObject {
     object(
         "VirtualService",
@@ -621,7 +621,7 @@ impl Controller {
             None,
         );
         assert!(
-            published.is_some(),
+            published.config.is_some(),
             "the reconcile changes the configuration"
         );
         refused
@@ -663,7 +663,7 @@ fn a_long_named_route_is_published_like_any_other() {
         assert_eq!(controller.api_path(namespace).as_deref(), Some("/v1"));
     }
 
-    // The long-named route is copied into both namespaces.
+    // The long-named route listens in its own namespace.
     let split = json!([weighted("db-v1", 5432, 50), weighted("db-v2", 5432, 50)]);
     let mut objects = api("/v2");
     objects.push(tcp_virtual_service(
@@ -676,8 +676,10 @@ fn a_long_named_route_is_published_like_any_other() {
     for namespace in ["team-a", "team-b"] {
         assert_eq!(controller.api_path(namespace).as_deref(), Some("/v2"));
     }
-    let both = BTreeSet::from(["team-a".to_string(), "team-b".to_string()]);
-    assert_eq!(controller.namespaces_on_port(7000), both);
+    assert_eq!(
+        controller.namespaces_on_port(7000),
+        BTreeSet::from(["team-a".to_string()])
+    );
     assert_ids_accepted(&controller.live());
 
     // An object whose ids are invalid is refused alone.
@@ -691,7 +693,7 @@ fn a_long_named_route_is_published_like_any_other() {
     for namespace in ["team-a", "team-b"] {
         assert_eq!(controller.api_path(namespace).as_deref(), Some("/v3"));
     }
-    // The previous VirtualService is gone, and its listeners with it.
+    // The previous VirtualService is gone, and its listener with it.
     assert_eq!(controller.namespaces_on_port(7000), BTreeSet::new());
     assert_ids_accepted(&controller.live());
 }
