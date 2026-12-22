@@ -234,16 +234,22 @@ fn refused_objects() -> Vec<(K8sObject, &'static str)> {
                 NETWORKING,
                 "VirtualService",
                 "apps",
-                &"v".repeat(250),
+                "unprovable-origin",
                 json!({
-                    "hosts": ["long.example.com"],
-                    "http": [{"route": [{"destination": {
-                        "host": "reviews.apps.svc.cluster.local",
-                        "port": {"number": 8080}
-                    }}]}]
+                    "hosts": ["cors.example.com"],
+                    "http": [{
+                        "route": [{"destination": {
+                            "host": "reviews.apps.svc.cluster.local",
+                            "port": {"number": 8080}
+                        }}],
+                        "corsPolicy": {
+                            "allowOrigins": [{"regex": "^https://[a-z]{2,}\\.com$"}],
+                            "allowCredentials": true
+                        }
+                    }]
                 }),
             ),
-            "the routes derived from this VirtualService are not valid",
+            "effectively universal",
         ),
     ]
 }
