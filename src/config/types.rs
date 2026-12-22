@@ -12844,6 +12844,17 @@ impl GatewayConfig {
         }
     }
 
+    /// Validate the mesh portion of a config rebuilt from one data plane's
+    /// mesh slice. Same checks as [`Self::validate_mesh_fields`], except that a
+    /// policy target absent from the narrowed slice is not an error (see
+    /// `MeshConfig::validate_slice`).
+    pub(crate) fn validate_mesh_slice_fields(&self) -> Vec<String> {
+        match &self.mesh {
+            Some(m) => m.validate_slice(),
+            None => Vec::new(),
+        }
+    }
+
     /// Normalise hostname-bearing mesh fields (lower-case ASCII). Idempotent.
     pub fn normalize_mesh_fields(&mut self) {
         if let Some(m) = &mut self.mesh {

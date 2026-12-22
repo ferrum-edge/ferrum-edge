@@ -39,6 +39,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **One invalid mesh object no longer holds back every other object.** A mesh
+  data plane validates its slice as one unit, so a translated Istio object that
+  failed those checks (for example a ServiceEntry with `endpoints[]` under a
+  `resolution` that cannot use them) made every data plane that could see it
+  refuse all of its updates. The Kubernetes translator now runs the data
+  plane's checks on each object and refuses only the one that fails, with the
+  reason in its `FerrumAccepted=False` condition. On the data plane,
+  `trafficPolicy.tls` a node cannot apply now fails closed for that
+  destination, port or subset alone, a `ServiceEntry` port that collides with a
+  gateway listener is skipped alone, and a `jwksUri` the node's egress policy
+  denies leaves only its issuer without a trusted key. See the
+  [upgrade guide](docs/upgrade_guide.md).
+- **`ServiceEntry` `resolution: DNS` with `endpoints[]` is supported, as in
+  Istio.** The declared addresses (DNS names, resolved at dial time, or IPs)
+  are dialed instead of the ServiceEntry host, for HTTP, TCP and UDP egress.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the

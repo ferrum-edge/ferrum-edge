@@ -49,6 +49,7 @@ mod jwt_secret_separation_tests;
 mod k8s_gateway_hostless_route_listener_tests;
 mod k8s_gateway_listener_overlay_tests;
 mod k8s_gateway_route_listener_fallback_tests;
+mod k8s_mesh_object_admission_tests;
 mod k8s_mesh_overlay_withdrawal_tests;
 mod k8s_mesh_revision_binding_tests;
 mod k8s_overlay_data_plane_admission_tests;

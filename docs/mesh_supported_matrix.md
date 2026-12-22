@@ -156,10 +156,10 @@ An Istio `ServiceEntry` with a wildcard host (`hosts: ["*.example.com"]`,
 
 | Shape | Outcome |
 |---|---|
-| `resolution: DNS` or `NONE`, HTTP family | **Supported.** The wildcard route and configured target materialize; request dispatch replaces the target with the matching concrete authority before DNS, SNI, and pool selection. |
-| `resolution: STATIC` + non-empty `endpoints[]`, HTTP or stream family | **Supported.** The declared endpoint addresses are the dial targets and the wildcard is only the route selector. |
-| `resolution: STATIC` + no usable endpoint, HTTP family | **Refused.** STATIC never falls back to resolving the route host or a request authority; without an operator-declared dial target the entry fails closed. The Istio CRD status carries a `spec.hosts[]` entry in `deferred_fields`. |
-| `resolution: DNS` or `NONE` (or `STATIC` with no endpoints), stream family | **Refused.** Raw streams have no HTTP authority from which to derive a concrete dial target. The host is skipped with a `hosts[]`-named `warn!`, and the Istio CRD status carries a `spec.hosts[]` entry in `deferred_fields` (`FerrumAccepted` stays `True`). |
+| `resolution: DNS` without `endpoints[]`, or `NONE`, HTTP family | **Supported.** The wildcard route and configured target materialize; request dispatch replaces the target with the matching concrete authority before DNS, SNI, and pool selection. |
+| `resolution: STATIC` or `DNS` + non-empty `endpoints[]`, HTTP or stream family | **Supported.** The declared endpoint addresses are the dial targets and the wildcard is only the route selector. |
+| `resolution: STATIC` + no usable endpoint, or `DNS` + `endpoints[]` with no usable one, HTTP family | **Refused.** Declared endpoints never fall back to resolving the route host or a request authority; without an operator-declared dial target the entry fails closed. The Istio CRD status carries a `spec.hosts[]` entry in `deferred_fields`. |
+| No `endpoints[]` (any `resolution`), stream family | **Refused.** Raw streams have no HTTP authority from which to derive a concrete dial target. The host is skipped with a `hosts[]`-named `warn!`, and the Istio CRD status carries a `spec.hosts[]` entry in `deferred_fields` (`FerrumAccepted` stays `True`). |
 | `protocol: UDP` / `DTLS`, **any** resolution | **Refused.** Datagram egress matches the CONNECT `:authority` exactly, so a wildcard authority could never be named by a client. The Istio CRD status carries a `spec.hosts[]` entry in `deferred_fields`; the generic "external UDP egress is conditional" note is shown only when the entry also has an exact host. |
 
 For HTTP-family traffic the literal wildcard is only configured selection
@@ -168,10 +168,11 @@ authority before it can reach DNS or connection setup. A refused stream-family
 entry does **not** claim its listen port, so a following exact-host
 `ServiceEntry` on the same port still materializes.
 
-**`resolution: NONE` is currently handled identically to `DNS`**, and so is
-`DNS_ROUND_ROBIN`. Istio's
+**`resolution: NONE` is currently handled identically to `DNS` without
+`endpoints[]`**, and `DNS_ROUND_ROBIN` like `DNS`. Istio's
 original-destination semantics for raw streams are not implemented; stream
-entries must declare exact hosts or use `resolution: STATIC` with `endpoints[]`.
+entries must declare exact hosts or use `resolution: STATIC` or `DNS` with
+`endpoints[]`. `endpoints[]` under `NONE` refuses the ServiceEntry, as in Istio.
 
 ## EgressGateway backend scheme per ServiceEntry port
 
@@ -193,8 +194,9 @@ host, as Istio does (issue #7236). The effective `tls.mode` is a
 (`FERRUM_GATEWAY_SVID_CERT_PATH` / `FERRUM_GATEWAY_SVID_KEY_PATH`) as the
 client certificate. Without those files — a CA-backed SVID only
 (`FERRUM_MESH_CA_BACKEND`), or no SVID at all — an `ISTIO_MUTUAL` rule on an
-external `ServiceEntry` upstream fails slice apply closed, because generic
-backend TLS cannot present a dynamic SVID. Use `MUTUAL` with an explicit
+external `ServiceEntry` upstream makes that destination fail closed (the rest
+of the slice applies), because generic backend TLS cannot present a dynamic
+SVID. Use `MUTUAL` with an explicit
 `clientCertificate` / `privateKey`, or `SIMPLE`, for those ports.
 
 ## Support boundaries, deferrals, and non-goals (the long tail)

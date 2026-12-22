@@ -21,6 +21,9 @@ use crate::conformance::registry::{Maturity, Status};
 
 const CATEGORY: &str = "istio_request_authentication";
 
+/// A key set with no key: enough for a rule whose keys a test never uses.
+const EMPTY_JWKS: &str = r#"{"keys":[]}"#;
+
 fn options() -> K8sTranslationOptions {
     K8sTranslationOptions::new(
         "default".to_string(),
@@ -54,7 +57,7 @@ fn translate_one(spec: Value) -> MeshRequestAuthentication {
 }
 
 /// `jwtRules[].issuer` + inline `jwks` project onto `MeshJwtRule` — the pair
-/// the runtime validates RS256 tokens against without any JWKS fetch.
+/// the runtime validates tokens against without any JWKS fetch.
 #[test]
 fn request_auth_issuer_and_inline_jwks() {
     register_feature!(
@@ -66,7 +69,12 @@ fn request_auth_issuer_and_inline_jwks() {
                  auto-injected __mesh_request_auth (jwks_auth) plugin and live-gated by \
                  sidecar.request_auth.{valid_jwt_admitted,missing_jwt_rejected,invalid_jwt_rejected}.",
     );
-    let jwks = r#"{"keys":[{"kty":"RSA","alg":"RS256","kid":"k1","n":"abc","e":"AQAB"}]}"#;
+    // The P-256 public key of RFC 7517 appendix A.1.
+    let jwks = concat!(
+        r#"{"keys":[{"kty":"EC","crv":"P-256","alg":"ES256","kid":"k1","#,
+        r#""x":"MKBCTNIcKUSDii11ySs3526iDZ8AiTo7Tu6KPAqv7D4","#,
+        r#""y":"4Etl6SRW2YiLUrN5vfvVHuhp7x8PxltmWWlbbM4IFyM"}]}"#,
+    );
     let ra = translate_one(json!({
         "jwtRules": [{"issuer": "https://issuer.example", "jwks": jwks}]
     }));
@@ -105,7 +113,7 @@ fn request_auth_audiences() {
         notes = "Maps to MeshJwtRule.audiences; empty list means no audience validation.",
     );
     let ra = translate_one(json!({
-        "jwtRules": [{"issuer": "iss", "jwks": "{}", "audiences": ["svc-a", "svc-b"]}]
+        "jwtRules": [{"issuer": "iss", "jwks": EMPTY_JWKS, "audiences": ["svc-a", "svc-b"]}]
     }));
     assert_eq!(ra.jwt_rules[0].audiences, vec!["svc-a", "svc-b"]);
 }
@@ -124,7 +132,7 @@ fn request_auth_from_headers() {
     let ra = translate_one(json!({
         "jwtRules": [{
             "issuer": "iss",
-            "jwks": "{}",
+            "jwks": EMPTY_JWKS,
             "fromHeaders": [
                 {"name": "x-jwt-assertion"},
                 {"name": "x-token", "prefix": "Token "}
@@ -149,7 +157,7 @@ fn request_auth_from_params() {
         notes = "Maps to MeshJwtRule.from_params (query-parameter token extraction).",
     );
     let ra = translate_one(json!({
-        "jwtRules": [{"issuer": "iss", "jwks": "{}", "fromParams": ["access_token"]}]
+        "jwtRules": [{"issuer": "iss", "jwks": EMPTY_JWKS, "fromParams": ["access_token"]}]
     }));
     assert_eq!(ra.jwt_rules[0].from_params, vec!["access_token"]);
 }
@@ -166,11 +174,11 @@ fn request_auth_forward_original_token() {
                  after validation).",
     );
     let ra = translate_one(json!({
-        "jwtRules": [{"issuer": "iss", "jwks": "{}", "forwardOriginalToken": true}]
+        "jwtRules": [{"issuer": "iss", "jwks": EMPTY_JWKS, "forwardOriginalToken": true}]
     }));
     assert!(ra.jwt_rules[0].forward_original_token);
     let ra_default = translate_one(json!({
-        "jwtRules": [{"issuer": "iss", "jwks": "{}"}]
+        "jwtRules": [{"issuer": "iss", "jwks": EMPTY_JWKS}]
     }));
     assert!(!ra_default.jwt_rules[0].forward_original_token);
 }
@@ -190,7 +198,7 @@ fn request_auth_missing_issuer_fails_closed() {
         &[request_auth(
             "ra-no-issuer",
             "default",
-            json!({"jwtRules": [{"jwks": "{}"}]}),
+            json!({"jwtRules": [{"jwks": EMPTY_JWKS}]}),
         )],
         options(),
     );
@@ -198,6 +206,30 @@ fn request_auth_missing_issuer_fails_closed() {
         result.is_err(),
         "issuer-less jwt rule must fail translation"
     );
+}
+
+/// An inline `jwks` no data plane can load is refused at translation, on the
+/// one resource, instead of failing the configuration it is delivered with.
+#[test]
+fn request_auth_unusable_inline_jwks_fails_closed() {
+    register_feature!(
+        category = CATEGORY,
+        feature = "jwtRules[].jwks unusable key set fails closed",
+        status = Status::Supported,
+        notes = "The rules must construct the jwks_auth plugin a data plane builds from them; \
+                 otherwise K8sTranslateError -> FerrumAccepted=False.",
+    );
+    for jwks in ["{}", "not json", r#"{"keys":[{"kty":"RSA"}]}"#] {
+        let result = translate_k8s_objects(
+            &[request_auth(
+                "ra-bad-jwks",
+                "default",
+                json!({"jwtRules": [{"issuer": "iss", "jwks": jwks}]}),
+            )],
+            options(),
+        );
+        assert!(result.is_err(), "{jwks} must fail translation");
+    }
 }
 
 /// `selector.matchLabels` scopes the policy to a workload selector; no
@@ -213,7 +245,7 @@ fn request_auth_selector_scope() {
     );
     let scoped = translate_one(json!({
         "selector": {"matchLabels": {"app": "svc"}},
-        "jwtRules": [{"issuer": "iss", "jwks": "{}"}]
+        "jwtRules": [{"issuer": "iss", "jwks": EMPTY_JWKS}]
     }));
     match &scoped.scope {
         PolicyScope::WorkloadSelector { selector } => {
@@ -222,7 +254,7 @@ fn request_auth_selector_scope() {
         other => panic!("expected WorkloadSelector scope, got {other:?}"),
     }
     let unscoped = translate_one(json!({
-        "jwtRules": [{"issuer": "iss", "jwks": "{}"}]
+        "jwtRules": [{"issuer": "iss", "jwks": EMPTY_JWKS}]
     }));
     assert!(
         !matches!(unscoped.scope, PolicyScope::WorkloadSelector { .. }),
