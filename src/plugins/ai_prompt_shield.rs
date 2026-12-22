@@ -87,12 +87,18 @@
 //! `scan_fields: mcp_arguments` scans only the `params.arguments` of each MCP
 //! JSON-RPC `tools/call` request — a singleton or every `tools/call` member of
 //! a batch — and nothing else in the envelope (issue #5908). Recognition is
-//! shared with `mcp_gateway` (`utils::mcp_jsonrpc`), so the shield accepts the
+//! shared with `mcp_gateway` (`utils::mcp_jsonrpc`), so the shield reads the
 //! same request media types the gateway does, including a request with no
-//! `Content-Type`. In every scan mode, a body with duplicate member names is
-//! refused by enforcing actions (and recorded by `warn`) instead of being read
-//! one way here and another way by the upstream that consumes it. `+json` gRPC-Web media types are accepted
-//! only for bare JSON bodies (`mcp_gateway` refuses framed payloads).
+//! `Content-Type`. The gateway refuses every other label; without it on the
+//! route an MCP server may read the body whatever its label says, so the shield
+//! sniffs those bodies too: one that may carry a `tools/call`
+//! (`mcp_jsonrpc::undeclared_body_may_carry_tool_call`) is held to exactly the
+//! declared-JSON rules, and forms, prose and uploads are left alone. In every
+//! scan mode, a body with duplicate member names is refused by enforcing
+//! actions (and recorded by `warn`) instead of being read one way here and
+//! another way by the upstream that consumes it. `+json` gRPC-Web media types
+//! are accepted only for bare JSON bodies (`mcp_gateway` refuses framed
+//! payloads).
 //!
 //! A body the whole-document JSON parse refuses passes uninspected only when it
 //! is not recognizable as a JSON document that could carry a `tools/call` (an
@@ -341,15 +347,16 @@ enum ShieldAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyScope {
     /// Never inspected: a native gRPC label (including a `grpc_web`
-    /// translation), or (in `mcp_arguments`) a media type `mcp_gateway` does
-    /// not admit.
+    /// translation). In `mcp_arguments` a `+json` one declares JSON instead.
     Out,
     /// A JSON media type (or, in `mcp_arguments`, no `Content-Type`). The body
     /// is inspected, and one the shield cannot read as UTF-8 JSON is
     /// uninspectable rather than silently forwarded.
     Declared,
-    /// Ordinary modes only: no `Content-Type`, or a non-JSON one. The body is
-    /// inspected when it parses as JSON and left alone otherwise.
+    /// A label that does not declare JSON (or, in the ordinary modes, no
+    /// `Content-Type`). The body is held to the declared-JSON rules when it may
+    /// be a JSON document (in `mcp_arguments`, one that may carry a
+    /// `tools/call`) and left alone otherwise.
     Sniffed,
 }
 
@@ -1435,13 +1442,14 @@ impl AiPromptShield {
 
     /// How this instance treats a request with this `Content-Type`.
     ///
-    /// `mcp_arguments` accepts exactly what `mcp_gateway` accepts — the MCP
+    /// `mcp_arguments` declares exactly what `mcp_gateway` accepts — the MCP
     /// JSON media types (`application/json`, `application/json-rpc`, `+json`)
-    /// or no `Content-Type` at all — so omitting the header cannot carry a
-    /// tool call past the shield; anything else is out of scope.
+    /// or no `Content-Type` at all — and sniffs every other label but native
+    /// gRPC, because the gateway that would refuse such a label need not be on
+    /// the route.
     ///
-    /// The ordinary modes never let the header remove a body from inspection:
-    /// a native gRPC label (by the proxy's own delimiter-aware classifier, so
+    /// No mode lets the header remove a body from inspection. In the ordinary
+    /// modes a native gRPC label (by the proxy's own delimiter-aware classifier, so
     /// `application/grpc-webhook+json` is NOT gRPC) is out of scope, a JSON
     /// media type is declared JSON, and everything else — including no
     /// `Content-Type` and an untranslated gRPC-Web label — is sniffed. (A
@@ -1454,7 +1462,8 @@ impl AiPromptShield {
             return match content_type {
                 None => BodyScope::Declared,
                 Some(value) if mcp_jsonrpc::content_type_is_json(value) => BodyScope::Declared,
-                Some(_) => BodyScope::Out,
+                Some(value) if is_native_grpc_content_type(value.as_bytes()) => BodyScope::Out,
+                Some(_) => BodyScope::Sniffed,
             };
         }
         match content_type {
@@ -1556,16 +1565,27 @@ impl AiPromptShield {
         }
     }
 
-    /// Whether a declared-JSON request (every in-scope `mcp_arguments`
-    /// request, or a JSON media type in the ordinary modes) declares a
-    /// `charset` other than UTF-8 (see
-    /// [`mcp_jsonrpc::content_type_charset_is_utf8`]). A sniffed request is
-    /// never refused on its `charset`: its label is not a JSON claim.
+    /// Whether a sniffed body is held to the declared-JSON rules. The ordinary
+    /// modes take every body that may be a JSON document; `mcp_arguments`
+    /// governs `tools/call` arguments alone, so it takes only a body that may
+    /// carry one.
+    fn sniffed_body_in_scope(&self, content_type: Option<&str>, body: &[u8]) -> bool {
+        if self.scan_mode == ScanMode::McpArguments {
+            mcp_jsonrpc::undeclared_body_may_carry_tool_call(content_type, body)
+        } else {
+            json_sniff::sniffed_body_may_be_json(content_type, body)
+        }
+    }
+
+    /// Whether a declared-JSON request declares a `charset` other than UTF-8
+    /// (see [`json_sniff::declares_unreadable_charset`]). A sniffed request is
+    /// not refused on its `charset` alone: its label is no JSON claim, so the
+    /// callers ask again once its bytes put it in scope.
     fn has_unsupported_charset(&self, scope: BodyScope, headers: &HashMap<String, String>) -> bool {
         scope == BodyScope::Declared
-            && headers
-                .get("content-type")
-                .is_some_and(|value| !mcp_jsonrpc::content_type_charset_is_utf8(value))
+            && json_sniff::declares_unreadable_charset(
+                headers.get("content-type").map(String::as_str),
+            )
     }
 
     /// Refuse (or, in warn mode, record) a declared-JSON request whose
@@ -2321,17 +2341,22 @@ impl Plugin for AiPromptShield {
         }
 
         // Check content-type. In `mcp_arguments` mode, `+json` media types
-        // (including `application/grpc-web+json`) are explicitly in scope.
-        // Other modes skip a native gRPC label (a `grpc_web` translation, or a
-        // native request, which HTTP_ONLY_PROTOCOLS already excludes) and sniff
-        // every other body, an untranslated gRPC-Web label included (see
-        // `body_scope`).
+        // (including `application/grpc-web+json` and `application/grpc+json`)
+        // are declared JSON. Any other native gRPC label (a `grpc_web`
+        // translation, or a native request, which HTTP_ONLY_PROTOCOLS already
+        // excludes) is skipped, and a body under any other label is sniffed
+        // (see `body_scope`).
         let scope = self.body_scope(headers.get("content-type").map(String::as_str));
         if scope == BodyScope::Out {
             return PluginResult::Continue;
         }
 
-        if self.scan_mode == ScanMode::McpArguments && has_non_identity_content_encoding(headers) {
+        // The MCP recognizer reads no encoded bytes. A sniffed body is not
+        // known to be an MCP request at all, so it waits for the final hook.
+        if self.scan_mode == ScanMode::McpArguments
+            && scope == BodyScope::Declared
+            && has_non_identity_content_encoding(headers)
+        {
             return self.reject_uninspectable_mcp_body(ctx, "unsupported_content_encoding");
         }
 
@@ -2384,7 +2409,7 @@ impl Plugin for AiPromptShield {
         // prompt (see `json_sniff::sniffed_body_may_be_json`, shared with
         // `ai_request_guard` and `ai_semantic_firewall`).
         if scope == BodyScope::Sniffed {
-            if !json_sniff::sniffed_body_may_be_json(
+            if !self.sniffed_body_in_scope(
                 headers.get("content-type").map(String::as_str),
                 body.as_bytes(),
             ) {
@@ -2753,7 +2778,7 @@ impl Plugin for AiPromptShield {
     /// A declared-JSON body that is not readable UTF-8 JSON is uninspectable in
     /// both classes and fails closed for enforcing actions, exactly as it does
     /// in `before_proxy`. A sniffed body gets exactly the same treatment when
-    /// it may be a JSON document ([`json_sniff::may_be_json_document`]) and is left alone
+    /// it is in scope ([`Self::sniffed_body_in_scope`]) and is left alone
     /// otherwise.
     async fn on_final_request_body_with_context(
         &self,
@@ -2820,10 +2845,8 @@ impl Plugin for AiPromptShield {
         // charset rule its final headers now impose.
         if scope == BodyScope::Sniffed {
             if !deferred
-                && !json_sniff::sniffed_body_may_be_json(
-                    headers.get("content-type").map(String::as_str),
-                    body,
-                )
+                && !self
+                    .sniffed_body_in_scope(headers.get("content-type").map(String::as_str), body)
             {
                 return PluginResult::Continue;
             }
@@ -2987,8 +3010,7 @@ impl AiPromptShield {
             return None;
         }
 
-        // Never rewrite native gRPC (or, in `mcp_arguments`, a media type the
-        // gateway does not admit). A sniffed body (an untranslated gRPC-Web
+        // Never rewrite native gRPC. A sniffed body (an untranslated gRPC-Web
         // label included) is rewritten only when it parses as JSON, which
         // `apply_redaction_in_place` decides; genuine frames never do.
         if let Some(ct) = content_type

@@ -148,12 +148,18 @@ fn test_request_buffering_covers_every_post_that_could_carry_json() {
     assert!(!plugin.should_buffer_request_body(&get_ctx));
 
     // The client chooses `Content-Type`, so a missing, non-JSON, or joined value
-    // is still buffered and sniffed rather than passed through unevaluated.
+    // is still buffered and sniffed rather than passed through unevaluated. An
+    // upload media type is no exception.
     for content_type in [
         Some("text/plain"),
         Some("application/x-www-form-urlencoded"),
         Some("text/plain, application/json"),
         Some("multipart/form-data, application/json"),
+        Some("multipart/form-data; boundary=x"),
+        Some("application/octet-stream"),
+        Some("audio/wav"),
+        Some("image/png"),
+        Some("video/mp4"),
         Some(""),
         None,
     ] {
@@ -170,23 +176,6 @@ fn test_request_buffering_covers_every_post_that_could_carry_json() {
         assert!(
             plugin.should_buffer_request_body(&ctx),
             "POST with content-type {content_type:?} must be buffered"
-        );
-    }
-
-    // Opaque uploads stay streaming.
-    for content_type in [
-        "multipart/form-data; boundary=x",
-        "application/octet-stream",
-        "audio/wav",
-        "image/png",
-        "video/mp4",
-    ] {
-        let mut ctx = make_post_ctx(&json!({"messages": []}));
-        ctx.headers
-            .insert("content-type".to_string(), content_type.to_string());
-        assert!(
-            !plugin.should_buffer_request_body(&ctx),
-            "{content_type} uploads must not be buffered"
         );
     }
 }
@@ -2946,7 +2935,7 @@ async fn grpc_web_binary_content_type_skipped() {
 }
 
 #[tokio::test]
-async fn only_native_grpc_json_is_eagerly_buffered() {
+async fn only_non_json_native_grpc_is_not_eagerly_buffered() {
     let plugin = AiRequestGuard::new(&json!({"allowed_models": ["gpt-4"]})).unwrap();
     for (content_type, buffered, prefix_sniffed) in [
         ("application/grpc+json", true, false),
@@ -2954,7 +2943,7 @@ async fn only_native_grpc_json_is_eagerly_buffered() {
         ("application/grpc", false, true),
         ("application/grpc+proto", false, true),
         ("application/grpc; charset=utf-8", false, true),
-        ("multipart/form-data; boundary=x", false, false),
+        ("multipart/form-data; boundary=x", true, false),
     ] {
         let mut ctx = create_test_context();
         ctx.method = "POST".to_string();
@@ -3426,11 +3415,6 @@ async fn untranslated_grpc_web_content_type_is_buffered() {
     );
     assert!(!plugin.should_buffer_request_body(&ctx));
     assert!(plugin.sniffs_native_grpc_request_prefix(&ctx));
-    ctx.headers.insert(
-        "content-type".to_string(),
-        "application/octet-stream".to_string(),
-    );
-    assert!(!plugin.should_buffer_request_body(&ctx));
 }
 
 #[tokio::test]
@@ -5340,19 +5324,184 @@ async fn non_json_bodies_under_non_json_content_types_pass_through() {
     );
     assert_eq!(uninspectable_reason(&ctx), None);
 
-    // Opaque uploads and compressed non-JSON-labelled bodies are the documented
-    // residual and pass through.
-    let blocked = r#"{"model":"o3"}"#;
-    let (mut ctx, mut headers) =
-        make_raw_post_ctx(blocked, Some("multipart/form-data; boundary=x"));
-    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
-    let (mut ctx, mut headers) = make_raw_post_ctx(blocked, Some("text/plain"));
-    headers.insert("content-encoding".to_string(), "gzip".to_string());
+    // A genuine multipart upload passes, JSON parts included: the body itself
+    // is not a JSON document.
+    let (mut ctx, mut headers) = make_raw_post_ctx(
+        "--x\r\nContent-Type: application/json\r\n\r\n{\"model\":\"o3\"}\r\n--x--\r\n",
+        Some("multipart/form-data; boundary=x"),
+    );
     assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
     assert!(
         !ctx.metadata
             .contains_key(plugin.final_inspection_marker_key())
     );
+}
+
+/// An upload media type is as much the client's choice as any other label.
+#[tokio::test]
+async fn json_under_upload_media_types_is_evaluated() {
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["o3"]})).unwrap();
+    for label in [
+        "multipart/form-data; boundary=x",
+        "application/octet-stream",
+        "audio/wav",
+        "image/png",
+        "video/mp4",
+    ] {
+        let (mut ctx, mut headers) = make_raw_post_ctx(r#"{"model":"o3"}"#, Some(label));
+        assert_reject_error(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            400,
+            "Model not allowed",
+        );
+
+        // Bytes that are not UTF-8 are judged by the final hook.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in r#"{"model":"o3"}"#.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.metadata.insert(
+            "request_body_size_bytes".to_string(),
+            utf16.len().to_string(),
+        );
+        let mut headers = HashMap::from([("content-type".to_string(), label.to_string())]);
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert_reject_error(
+            plugin
+                .on_final_request_body_with_context(&mut ctx, &headers, &utf16)
+                .await,
+            400,
+            "Request body uninspectable",
+        );
+        assert_eq!(uninspectable_reason(&ctx), Some("non_utf8_body"), "{label}");
+    }
+}
+
+/// A JSON body declared in another charset may be another document to the
+/// backend: UTF-7 is plain ASCII, so a model name spelled in it still parses.
+#[tokio::test]
+async fn json_in_another_charset_is_uninspectable() {
+    let raw = r#"{"model":"+AG8-3","messages":[]}"#;
+    let enforcing = AiRequestGuard::new(&json!({"blocked_models": ["o3"]})).unwrap();
+    let permissive = AiRequestGuard::new(&json!({
+        "blocked_models": ["o3"],
+        "fail_on_uninspectable_body": false
+    }))
+    .unwrap();
+    for (label, refused) in [
+        ("application/json; charset=utf-7", true),
+        ("application/json; charset=\"utf-7\"", true),
+        ("application/json; charset*=utf-8''utf-7", true),
+        ("application/json; charset=utf-16", true),
+        ("application/json; charset=iso-8859-1", true),
+        ("text/plain; charset=utf-7", true),
+        ("application/json; charset=utf-8", false),
+        ("application/json; charset=\"UTF-8\"", false),
+        ("application/json; charset=utf8", false),
+        ("application/json; profile=\"charset=utf-7\"", false),
+    ] {
+        let (mut ctx, mut headers) = make_raw_post_ctx(raw, Some(label));
+        let early = enforcing.before_proxy(&mut ctx, &mut headers).await;
+
+        // The identical bytes, evaluated under a readable label and relabelled
+        // by a later header rule.
+        let (mut final_ctx, mut readable) = make_raw_post_ctx(raw, Some("application/json"));
+        assert_continue(enforcing.before_proxy(&mut final_ctx, &mut readable).await);
+        let late = enforcing
+            .on_final_request_body_with_context(&mut final_ctx, &headers, raw.as_bytes())
+            .await;
+        if !refused {
+            assert_continue(early);
+            assert_continue(late);
+            continue;
+        }
+        assert_reject_error(early, 400, "Request body uninspectable");
+        assert_eq!(uninspectable_reason(&ctx), Some("unsupported_charset"));
+        assert_reject_error(late, 400, "Request body uninspectable");
+        assert_eq!(
+            uninspectable_reason(&final_ctx),
+            Some("unsupported_charset"),
+            "{label}"
+        );
+
+        let (mut ctx, mut headers) = make_raw_post_ctx(raw, Some(label));
+        assert_continue(permissive.before_proxy(&mut ctx, &mut headers).await);
+        assert_eq!(uninspectable_reason(&ctx), Some("unsupported_charset"));
+    }
+
+    // Under a charset that hides how the text opens, a body is in scope unless
+    // it opens with a plain word.
+    let (mut ctx, mut headers) =
+        make_raw_post_ctx("+AHsAIg-model+ACI-", Some("text/plain; charset=utf-7"));
+    assert_reject_error(
+        enforcing.before_proxy(&mut ctx, &mut headers).await,
+        400,
+        "Request body uninspectable",
+    );
+    let (mut ctx, mut headers) =
+        make_raw_post_ctx("plain notes", Some("text/plain; charset=utf-7"));
+    assert_continue(enforcing.before_proxy(&mut ctx, &mut headers).await);
+}
+
+/// Compressed bytes under a non-JSON label are evaluated from the plaintext the
+/// representation gate decodes for an enforcing guard.
+#[tokio::test]
+async fn compressed_bodies_under_other_labels_are_evaluated_from_their_plaintext() {
+    let coded = b"\x1F\x8Bcoded";
+    let coded_post = || {
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.metadata.insert(
+            "request_body_size_bytes".to_string(),
+            coded.len().to_string(),
+        );
+        let headers = HashMap::from([
+            ("content-type".to_string(), "text/plain".to_string()),
+            ("content-encoding".to_string(), "gzip".to_string()),
+        ]);
+        (ctx, headers)
+    };
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["o3"]})).unwrap();
+    for (plaintext, error) in [
+        (&br#"{"model":"o3"}"#[..], Some("Model not allowed")),
+        (&b"{\"model\": o3"[..], Some("Request body uninspectable")),
+        (&br#"{"model":"gpt-4"}"#[..], None),
+        (&b"a compressed note"[..], None),
+    ] {
+        let (mut ctx, mut headers) = coded_post();
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert!(plugin.enforces_final_request_body_policy(&ctx, &headers, coded));
+        ferrum_edge::_test_support::stage_final_request_body_plaintext(
+            &mut ctx,
+            plaintext.to_vec(),
+        );
+        let result = plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, coded)
+            .await;
+        match error {
+            Some(error) => assert_reject_error(result, 400, error),
+            None => assert_continue(result),
+        }
+    }
+
+    // A guard that lets uninspectable bodies through claims nothing, and has
+    // no reason to call these bytes JSON.
+    let permissive = AiRequestGuard::new(&json!({
+        "blocked_models": ["o3"],
+        "fail_on_uninspectable_body": false
+    }))
+    .unwrap();
+    let (mut ctx, mut headers) = coded_post();
+    assert_continue(permissive.before_proxy(&mut ctx, &mut headers).await);
+    assert!(!permissive.enforces_final_request_body_policy(&ctx, &headers, coded));
+    assert_continue(
+        permissive
+            .on_final_request_body_with_context(&mut ctx, &headers, coded)
+            .await,
+    );
+    assert_eq!(uninspectable_reason(&ctx), None);
 }
 
 #[tokio::test]

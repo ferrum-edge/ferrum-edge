@@ -324,6 +324,44 @@ whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
 - Text bodies that start with `{`, `[`, `"`, `/` or `#` under a non-JSON label
   are judged as JSON and refused when they do not parse.
 
+**The label no longer narrows what is read.** The same check now also decides
+for the policies that still trusted a non-JSON `Content-Type`:
+
+- `rate_limiting` with `mcp_tool_calls`, and `ai_prompt_shield` with
+  `scan_fields: mcp_arguments`, buffer every in-scope `POST` but native gRPC. A
+  body under a label `mcp_gateway` does not admit is counted, scanned or refused
+  like a declared one when it may be a JSON document that could carry a
+  `tools/call`.
+- `ai_tool_governor` buffers and governs every `POST` whose body may be a JSON
+  document, not only JSON labels.
+- `ai_request_guard` buffers `multipart/*`, `application/octet-stream`,
+  `audio/*`, `image/*` and `video/*` bodies too and evaluates one that may be a
+  JSON document. Ordinary uploads still pass.
+- `ai_rate_limiter` treats a body that may be a JSON document but is not
+  readable UTF-8 JSON (UTF-16 or UTF-32, for example) as an AI call it cannot
+  inspect, whatever its label: it is admitted against the budget and settled
+  after the response, or refused with `400` when `model_limits` is set.
+- `ai_transcript_audit` captures AI requests under every label when
+  `sink.on_buffer_full` or `sink.on_sink_error` is `reject`.
+
+**Only UTF-8 JSON is read.** A JSON body whose `Content-Type` declares any other
+`charset` (`utf-7`, `utf-16`, `iso-8859-1`, `us-ascii`, or an RFC 2231
+`charset*` form) is uninspectable, even when it parses:
+
+- `ai_request_guard` and `ai_semantic_firewall` refuse it as
+  `unsupported_charset` unless they are configured to forward uninspectable
+  bodies; `ai_tool_governor` refuses it in `mode: enforce`; `a2a_gateway`
+  treats it as a request whose method is unknown.
+- `ai_rate_limiter` counts it as a call it cannot inspect, `ai_semantic_cache`
+  neither looks it up nor stores it, and a fail-closed `ai_transcript_audit`
+  records it with its excerpt withheld.
+
+**Compressed bodies under a non-JSON label.** An enforcing instance of these
+plugins (and `ai_rate_limiter` always) has the gateway decode such a `POST` to
+tell an AI call from an upload. The original bytes are forwarded when it is not
+one. A coding the gateway cannot decode (`zstd`, `deflate`) is refused with
+`400`.
+
 **Native gRPC.** On a route with `ai_request_guard`, native gRPC `POST`
 requests are no longer skipped. Under `application/grpc+json`, the guard
 buffers the request, requires a complete sequence of uncompressed gRPC DATA
@@ -338,10 +376,12 @@ requests through without full buffering while checking framing incrementally
 Genuine protobuf frames pass untouched while bare JSON or strictly decoded
 JSON documents in the first frame fail closed.
 
-**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8.
-To keep passing bodies the plugins cannot inspect, set
-`fail_on_uninspectable_body: false` on the plugin (the request is then not
-inspected).
+**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8,
+without a `charset` or with `charset=utf-8`. Keep these plugins off routes that
+carry large or `zstd`-coded uploads (`mcp_tool_calls.endpoint_path` narrows
+`rate_limiting` to the MCP endpoint). To keep passing bodies the plugins cannot
+inspect, set `fail_on_uninspectable_body: false` on `ai_request_guard` or
+`ai_semantic_firewall` (the request is then not inspected).
 
 ### `ai_transcript_audit` hashes the decoded text of a compressed response
 
@@ -532,6 +572,23 @@ private. Neighbouring addresses are not affected. The list is in
 **How to prepare:** if you need such a backend, add its exact address to
 `FERRUM_BACKEND_ALLOW_CIDRS`, for example `168.63.129.16/32`.
 
+### `mcp_gateway` resource denies cover every spelling of a resource
+
+In `aggregate_router` mode, a `policy.resources` deny, or a deny default, now
+covers every spelling of the resource it names. A `resources/read` is refused
+with `-32001` when its upstream URI names a denied resource after
+percent-decoding, dot-segment resolution, or lowercasing of the scheme and
+authority. Before, only the literal upstream URI was compared.
+
+If two resources of one server differ only in one of these ways and just one of
+them is denied, both are now refused. Add an `allow` entry for the exact public
+URI of the one that must stay readable. A deny key with more than 8 levels of
+nested percent-encoding is rejected at load.
+
+With a deny default, an allowed template no longer allows a value that leads out
+of it: `../private/x` in `file:///srv/public/{path}` is refused. Allow the
+resource it names, or a template that covers it, if clients need it.
+
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
 **Who is affected:** a deployment in any mode that sets one of these keys (in
@@ -577,6 +634,20 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### Request header and query rules cover every spelling of a name
+
+`request_transformer` header rules and route-level request header transforms now
+also remove request headers that differ from a configured name only in `_`
+versus `-`. A rule for `X-Tenant` removes a client's `X_Tenant`, whatever the
+operation. If a backend needs such a header, name that spelling in a rule or
+rename the client's header. Query `remove`, `update`, and `rename` rules drop an
+`&` segment that carries the parameter behind a raw `;` (`a=1;tenant=x`), and
+match `+` in a name as a space.
+
+`serverless_function` in `pre_proxy` mode rejects a request that carries another
+`_` / `-` spelling of a `forward_headers` name (code `ambiguous_header_spelling`).
+A header the function returns replaces every such spelling.
+
 ### A TLS policy that DTLS cannot use stops startup (#8097)
 
 **Breaking.** The DTLS stack signs with ECDSA certificates only and has no
@@ -611,6 +682,43 @@ certificate if nothing uses it. See
 
 The same check covers the new opt-in group: a list with only `X25519MLKEM768`
 is refused where DTLS is in use.
+
+### FIPS mode refuses password login to PostgreSQL and MySQL (#8110)
+
+**Breaking with `FERRUM_FIPS_MODE=enforce`.** The PostgreSQL and MySQL drivers
+compute password authentication outside the validated module. 1.1.1 admitted
+such a config store; now startup and `ferrum-edge validate` refuse it.
+
+**Who is affected.** A deployment that sets `FERRUM_FIPS_MODE=enforce` and has a
+PostgreSQL or MySQL URL in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
+`FERRUM_DB_READ_REPLICA_URL`, when any of these is true:
+
+- the URL has a password, or for PostgreSQL the driver finds one in `PGPASSWORD`
+  or in the password file (`PGPASSFILE`, or `.pgpass` in the home directory);
+- the gateway has no client certificate and key for that URL; or
+- `FERRUM_DB_TYPE` is not exactly `postgres` or `mysql` (`POSTGRES`, for
+  example), or does not match the scheme of the URL.
+
+SQLite, MongoDB (refused as before) and deployments with FIPS mode `off` are not
+affected.
+
+**How to fix, before upgrading.** 1.1.1 already supports certificate login, so
+switch first and upgrade afterwards:
+
+1. On every database server, primary, failover and replica, let the gateway's
+   role log in with a client certificate and no password. For PostgreSQL that is
+   the `cert` method in `pg_hba.conf`; for MySQL an account with an empty
+   password and a `REQUIRE` clause. The statements, and what an empty MySQL
+   password means, are in
+   [SQL config stores](fips.md#sql-config-stores-client-certificate-no-password).
+2. Set `FERRUM_DB_TLS_CLIENT_CERT_PATH` and `FERRUM_DB_TLS_CLIENT_KEY_PATH`, or
+   the certificate parameters of each URL if `FERRUM_DB_TLS_MODE` is unset.
+3. Remove the password from every URL, and unset `PGPASSWORD`. Changing
+   `FERRUM_DB_URL` changes the destination that spooled audit records are bound
+   to, so let the audit spool drain before the restart.
+4. Run the new binary's `ferrum-edge validate` with the production settings, in
+   the gateway's own environment, so that it sees the same environment variables
+   and password file.
 
 ### A hostless HTTPRoute is served on every listener it attaches to (#7845)
 
@@ -814,6 +922,33 @@ clients open many short connections, let them keep connections open (HTTP
 keep-alive, HTTP/2 or HTTP/3), because each new connection now costs a full
 handshake. See
 [Session Resumption](frontend_tls.md#session-resumption).
+
+### `openapi_validator` accepts one reading of a multipart or form body
+
+**Breaking for unusual clients.** On an operation with a `multipart/form-data`
+request schema, `openapi_validator` now refuses (`400` by default in `block`
+mode) forms that servers read differently. Some of them are legal MIME:
+
+- a body that uses LF line ends, padding after a boundary, or a boundary string
+  that also occurs in the content;
+- a preamble or an epilogue (line breaks alone are fine);
+- a part sent as `quoted-printable` or `base64`;
+- a field name written as `name*=`, with a backslash, `%22`, or as an RFC 2047
+  encoded word;
+- `filename=""` on a part that has content, and `filename*` on a part whose
+  content type is JSON or XML;
+- `boundary*=`, or a comma in the boundary.
+
+On form and multipart operations, an object property with `deepObject` or
+exploded `form` encoding must arrive in that one serialization. A body that also
+carries a single field of the property's own name is refused.
+
+**How to check.** Bodies from curl, browsers, Python `requests`, Go
+`mime/multipart` and common Java clients are not affected.
+For a client that builds multipart bodies by hand, set
+`enforcement_mode: log_only` first and look for
+`openapi_validator.request_error` in the transaction log. The accepted form is
+described in [Multipart bodies](openapi_validator.md#multipart-bodies).
 
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
@@ -1102,6 +1237,53 @@ covers.
 upstream from compressing streams. `on_unmetered_response: warn` still charges
 reported usage only.
 
+### Injected sidecars capture IPv6 by default
+
+**Breaking for dual-stack and IPv6-only pods.** With `iptables` capture the
+injector rendered IPv6 rules only when a capture include or exclude range was
+IPv6. Now it always does:
+
+- Inbound IPv6 TCP, and UDP when UDP capture is on, is captured like IPv4,
+  whatever the outbound ranges say. A `STRICT` pod refuses plaintext on its IPv6
+  address too, and `mesh_authz` applies there.
+- With no include range configured, outbound IPv6 is captured as well
+  (`0.0.0.0/0` and `::/0`). An explicit IPv4-only list still leaves outbound
+  IPv6 alone.
+- `FERRUM_MESH_IP6TABLES_ENABLED=auto` skips the IPv6 rules only in a pod without
+  a routable IPv6 address. If the pod has one and the rules cannot be installed,
+  the init container fails and says why. Ambient per-pod UDP capture applies the
+  same test when one of its ranges is IPv6.
+- `FERRUM_MESH_IP6TABLES_ENABLED=true` now needs working `ip6tables` for every
+  iptables-captured pod, not only for those with an IPv6 range.
+
+Pods and nodes without IPv6 keep starting under the default `auto`.
+
+**Who is affected.**
+
+- Clients that reach an injected pod in plaintext over IPv6: under `STRICT` they
+  are refused, and under `PERMISSIVE` the pod's authorization policies now apply
+  to them.
+- Injected pods that call out over IPv6: the sidecar now applies its outbound
+  policy, so `outboundTrafficPolicy: REGISTRY_ONLY` refuses destinations outside
+  the registry.
+- Clusters that give pods IPv6 addresses on nodes whose kernel has no IPv6 `nat`
+  table: injected pods stay in init until it is available.
+- Hand-rolled sidecars that set `FERRUM_MESH_CAPTURE_MODE=iptables`: they now
+  serve captured IPv6 without an IPv6 range. If
+  `FERRUM_MESH_INBOUND_LISTEN_ADDR` or `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` is a
+  specific address (neither a wildcard nor loopback), or
+  `FERRUM_MESH_CAPTURE_IPV6_ENABLED=false` is set, startup fails until you change
+  it or opt out. The rules you install yourself are not changed: add the
+  `ip6tables` half.
+
+**Operator action:** re-create injected pods to apply the new rules. To keep only
+outbound IPv6 uncaptured, set `FERRUM_MESH_CAPTURE_INCLUDE_CIDRS=0.0.0.0/0` on the
+injector. To opt out of IPv6 capture entirely, set
+`FERRUM_MESH_IP6TABLES_ENABLED=false` on the injector (and on hand-rolled
+sidecars): IPv6 traffic then reaches and leaves the pod without mesh mTLS or
+authorization, so do this only where pods have no routable IPv6 address or
+another control covers it.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`
@@ -1261,6 +1443,28 @@ TCPRoute and listener.
 **Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
 
 **Action.** None, unless a body transform on such a route changes the JSON-RPC method on purpose. Allow the resulting method in `policy.methods`.
+
+### Mesh DNS answers a Service's name only from its own namespace
+
+With `FERRUM_MESH_DNS_PROXY_ENABLED=true`, a ServiceEntry host that is a name in
+the cluster domain is answered only when the ServiceEntry is in the namespace
+the name belongs to, or in the mesh root namespace. `payments.bank.svc.cluster.local`
+declared in another namespace is left to the upstream resolver, which answers
+the real Service. This covers Service and pod names, `clusterset.local` names,
+wildcards over them, and `payments.bank` when that Service exists. A wildcard
+over a single label (`*.internal`) declared outside the namespace of that name
+answers only for workloads in the ServiceEntry's own namespace.
+
+An external host declared in several namespaces used to be answered with the
+endpoints of all of them. It is now answered from one namespace: the workload's
+own, then the mesh root namespace, then the one with the oldest entry.
+
+**How to check.** Look for `mesh DNS proxy` in
+`status.ferrum.translation.deferred_fields` of your ServiceEntries. The data
+plane also logs a warning that names the ServiceEntry.
+
+**How to fix.** Declare the ServiceEntry in the namespace the name belongs to,
+or in the mesh root namespace when it should answer for the whole mesh.
 
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 

@@ -14472,9 +14472,13 @@ fn fail_closed_audit_claims_the_final_representation_of_candidate_posts_only() {
     let mut get = make_ctx();
     get.method = "GET".to_string();
     assert!(!fail_closed.enforces_final_request_body_policy(&get, &headers, b"coded"));
+    assert!(!fail_closed.enforces_final_request_body_policy(&ctx, &headers, b""));
+    // Only the plaintext says whether a body under another label is an AI
+    // request, so that one is claimed too.
     let mut text_headers = headers.clone();
     text_headers.insert("content-type".to_string(), "text/plain".to_string());
-    assert!(!fail_closed.enforces_final_request_body_policy(&ctx, &text_headers, b"coded"));
+    assert!(fail_closed.enforces_final_request_body_policy(&ctx, &text_headers, b"coded"));
+    assert!(!fail_open.enforces_final_request_body_policy(&ctx, &text_headers, b"coded"));
     let grpc = grpc_ctx("/test.Greeter/SayHello");
     assert!(!fail_closed.enforces_final_request_body_policy(&grpc, &headers, b"coded"));
 }
@@ -14606,6 +14610,156 @@ async fn fail_closed_audit_stages_json_documents_no_parser_can_read() {
         "{record}"
     );
     assert!(record["request_hash"].is_string(), "{record}");
+}
+
+/// Under a fail-closed policy the request `Content-Type` does not decide what is
+/// audited: an AI request is captured whatever its label says, and ordinary
+/// uploads are not staged. A fail-open instance keeps reading only what its
+/// label declares.
+#[tokio::test]
+async fn fail_closed_audit_captures_ai_requests_under_every_label() {
+    let server = mock_sink().await;
+    let endpoint = format!("{}/ingest", server.uri());
+    let fail_closed = AiTranscriptAudit::new(
+        &config_with_sink(&endpoint, json!({ "sink": fail_closed_sink(&endpoint) })),
+        loopback_http_client(),
+    )
+    .expect("valid config");
+    fail_closed.start_background_tasks().expect("live start");
+    fail_closed.commit_background_tasks();
+    let fail_open = AiTranscriptAudit::new(
+        &config_with_sink("http://127.0.0.1:1/ingest", json!({})),
+        loopback_http_client(),
+    )
+    .expect("valid config");
+    fail_open.start_background_tasks().expect("live start");
+    fail_open.commit_background_tasks();
+    let is_candidate = |ctx: &RequestContext| {
+        ctx.metadata
+            .get("ai_transcript_audit.candidate")
+            .is_some_and(|value| value == "true")
+    };
+    let text = std::str::from_utf8(ai_request_body()).expect("utf-8 fixture");
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+
+    for label in [
+        Some("text/plain"),
+        Some("application/octet-stream"),
+        Some("application/x-www-form-urlencoded"),
+        None,
+    ] {
+        let labelled_ctx = || {
+            let mut ctx = make_ctx();
+            ctx.headers.remove("content-type");
+            if let Some(label) = label {
+                ctx.headers
+                    .insert("content-type".to_string(), label.to_string());
+            }
+            ctx
+        };
+        let mut headers = labelled_ctx().headers.clone();
+
+        let mut ctx = labelled_ctx();
+        assert!(fail_closed.should_buffer_request_body(&ctx), "{label:?}");
+        ctx.metadata
+            .insert("request_body".to_string(), text.to_string());
+        assert!(matches!(
+            fail_closed.before_proxy(&mut ctx, &mut headers).await,
+            PluginResult::Continue
+        ));
+        assert!(is_candidate(&ctx), "before_proxy under {label:?}");
+
+        for body in [ai_request_body(), utf16.as_slice()] {
+            let mut ctx = labelled_ctx();
+            assert!(matches!(
+                fail_closed
+                    .on_final_request_body_with_context(&mut ctx, &headers, body)
+                    .await,
+                PluginResult::Continue
+            ));
+            assert!(is_candidate(&ctx), "final hook under {label:?}");
+        }
+
+        for upload in [
+            &b"please call me back"[..],
+            &b"model=gpt-4o&prompt=hi"[..],
+            &b"\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDR"[..],
+            &br#"{"order_id":42}"#[..],
+        ] {
+            let mut ctx = labelled_ctx();
+            assert!(matches!(
+                fail_closed
+                    .on_final_request_body_with_context(&mut ctx, &headers, upload)
+                    .await,
+                PluginResult::Continue
+            ));
+            assert!(!is_candidate(&ctx), "{upload:?} under {label:?}");
+        }
+
+        if label.is_some() {
+            let mut ctx = labelled_ctx();
+            assert!(!fail_open.should_buffer_request_body(&ctx), "{label:?}");
+            fail_open
+                .on_final_request_body_with_context(&mut ctx, &headers, ai_request_body())
+                .await;
+            assert!(!is_candidate(&ctx), "fail-open under {label:?}");
+        }
+    }
+}
+
+/// A body declared in another charset may be another document to the provider,
+/// so a fail-closed policy audits it as unreadable instead of trusting what it
+/// parses as.
+#[tokio::test]
+async fn fail_closed_audit_treats_another_charset_as_unreadable() {
+    let server = mock_sink().await;
+    let endpoint = format!("{}/ingest", server.uri());
+    let plugin = AiTranscriptAudit::new(
+        &config_with_sink(&endpoint, json!({ "sink": fail_closed_sink(&endpoint) })),
+        loopback_http_client(),
+    )
+    .expect("valid config");
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+
+    // Not an AI request as UTF-8: the member names are spelled in UTF-7.
+    let body = br#"{"+AG0-odel":"m","+AG0-essages":[]}"#;
+    let mut ctx = make_ctx();
+    plugin
+        .on_final_request_body_with_context(&mut ctx, &json_headers(), body)
+        .await;
+    assert_ne!(
+        ctx.metadata
+            .get("ai_transcript_audit.candidate")
+            .map(String::as_str),
+        Some("true"),
+        "the same bytes read as UTF-8 are ordinary JSON"
+    );
+
+    let headers = content_type_headers("application/json; charset=utf-7");
+    let mut ctx = make_ctx();
+    let result = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, body)
+        .await;
+    assert!(matches!(result, PluginResult::Continue));
+    assert_eq!(
+        ctx.metadata
+            .get("ai_transcript_audit.candidate")
+            .map(String::as_str),
+        Some("true")
+    );
+    let mut summary = create_test_transaction_summary();
+    summary.response_status_code = 200;
+    summary.metadata = ctx.metadata.clone();
+    plugin.log(&summary).await;
+    let records = wait_for_records(&server).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(records[0].get("request_body").is_none(), "{}", records[0]);
+    assert_eq!(
+        records[0]["request_body_omitted_reason"], "unparseable_document",
+        "{}",
+        records[0]
+    );
 }
 
 /// A fail-closed (`on_sink_error: reject`), request-only audit whose collector

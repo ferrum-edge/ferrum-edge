@@ -26,6 +26,7 @@ use tokio::task::{AbortHandle, JoinSet};
 use tracing::{debug, info, trace, warn};
 
 use crate::fips::backend::rand::{SecureRandom, SystemRandom};
+use crate::modes::mesh::config::{MeshService, service_entries_by_precedence};
 use crate::modes::mesh::slice::MeshSlice;
 
 // ── DNS wire-format constants ────────────────────────────────────────────
@@ -49,6 +50,9 @@ const DNS_MAX_NAME_POINTER_JUMPS: u32 = 16;
 const DNS_MAX_NAME_TEXT_LEN: usize = 254;
 pub const DEFAULT_DNS_RESPONSE_CACHE_MAX_ENTRIES: usize = 4096;
 pub const DEFAULT_CLUSTER_DOMAIN: &str = "cluster.local";
+/// The zone of multi-cluster Service names (`<service>.<namespace>.svc.<zone>`).
+/// They belong to their namespace exactly as names in the cluster domain do.
+const CLUSTERSET_DNS_DOMAIN: &str = "clusterset.local";
 
 // QTYPE values
 const QTYPE_A: u16 = 1;
@@ -213,6 +217,13 @@ impl DnsResolutionTable {
     /// Indexes `ServiceEntry.hosts` mapped to their endpoint IPs, plus
     /// `MeshService` short names (`{name}.{namespace}.svc.cluster.local`)
     /// mapped to workload addresses resolved through the slice.
+    ///
+    /// One namespace answers for each name. A Service's namespace answers for
+    /// the Service's names, and [`service_entry_dns_audience`] keeps other
+    /// ServiceEntries away from names in the cluster's own domain. An external
+    /// host belongs to the first ServiceEntry that declares it in
+    /// [`service_entries_by_precedence`] order. Only ServiceEntries of the same
+    /// namespace add their endpoints to one another's hosts.
     #[cfg(test)]
     pub(crate) fn from_mesh_slice(slice: &MeshSlice) -> Self {
         Self::from_mesh_slice_with_cluster_domain(slice, DEFAULT_CLUSTER_DOMAIN)
@@ -285,21 +296,65 @@ impl DnsResolutionTable {
             }
         }
 
+        // The namespace that answers for each name. Services come first, whether
+        // or not they have an address to publish.
+        let mut name_owners: HashMap<String, &str> = HashMap::new();
+        for svc in &slice.services {
+            for name in service_dns_names(svc, &cluster_domain) {
+                name_owners.insert(name, svc.namespace.as_str());
+            }
+        }
+
         // From ServiceEntries: hosts -> active (non-drained) endpoint IPs
-        for entry in &slice.service_entries {
+        for entry in service_entries_by_precedence(
+            &slice.service_entries,
+            &slice.namespace,
+            &slice.istio_root_namespace,
+        ) {
             let ips: Vec<IpAddr> = entry
                 .endpoints
                 .iter()
                 .filter(|ep| ep.weight != Some(0))
                 .filter_map(|ep| parse_routable_mesh_dns_ip(&ep.address))
                 .collect();
-            if ips.is_empty() {
-                continue;
-            }
+            let mut withheld_hosts: Vec<&str> = Vec::new();
 
             for host in &entry.hosts {
                 let normalized = normalize_dns_name(host);
                 if normalized.is_empty() {
+                    continue;
+                }
+                let serves_this_namespace = match service_entry_dns_audience(
+                    &normalized,
+                    &entry.namespace,
+                    &slice.istio_root_namespace,
+                    &cluster_domain,
+                ) {
+                    DnsAudience::Everyone => true,
+                    DnsAudience::OwnNamespace => entry.namespace.trim() == slice.namespace.trim(),
+                    DnsAudience::Nobody => false,
+                };
+                if !serves_this_namespace {
+                    withheld_hosts.push(host);
+                    continue;
+                }
+                // The first declaration takes the name even when it has no
+                // address to publish: a later one in another namespace must
+                // not answer in its place.
+                let owner = *name_owners
+                    .entry(normalized.clone())
+                    .or_insert(entry.namespace.as_str());
+                if owner != entry.namespace {
+                    debug!(
+                        service_entry = %entry.name,
+                        namespace = %entry.namespace,
+                        host = %host,
+                        owner_namespace = %owner,
+                        "Mesh DNS answers this host from another namespace that comes first"
+                    );
+                    continue;
+                }
+                if ips.is_empty() {
                     continue;
                 }
                 if let Some(suffix) = normalized.strip_prefix("*.") {
@@ -317,6 +372,16 @@ impl DnsResolutionTable {
                         is_authoritative_mesh_dns_name(&normalized, &cluster_domain);
                     extend_record_set(&mut exact, normalized, ips.iter().copied(), authoritative);
                 }
+            }
+            if let Some(example) = withheld_hosts.first() {
+                warn!(
+                    service_entry = %entry.name,
+                    namespace = %entry.namespace,
+                    hosts = withheld_hosts.len(),
+                    example = %example,
+                    "Mesh DNS ignores ServiceEntry hosts that are Service or pod names of another \
+                     namespace, or cluster-domain names of no namespace"
+                );
             }
         }
 
@@ -359,17 +424,9 @@ impl DnsResolutionTable {
                 continue;
             }
 
-            // Register the Kubernetes-style FQDN:
-            // {name}.{namespace}.svc.{cluster_domain}
-            let fqdn = normalize_dns_name(&format!(
-                "{}.{}.svc.{}",
-                svc.name, svc.namespace, cluster_domain
-            ));
-            extend_record_set(&mut exact, fqdn, svc_ips.iter().copied(), true);
-
-            // Also register short name: {name}.{namespace}
-            let short = normalize_dns_name(&format!("{}.{}", svc.name, svc.namespace));
-            extend_record_set(&mut exact, short, svc_ips.iter().copied(), true);
+            for name in service_dns_names(svc, &cluster_domain) {
+                extend_record_set(&mut exact, name, svc_ips.iter().copied(), true);
+            }
         }
 
         // Deduplicate IPs within each entry
@@ -507,6 +564,79 @@ impl DnsResolutionTable {
     /// Number of wildcard entries in the table.
     pub fn wildcard_count(&self) -> usize {
         self.wildcard_suffixes.values().map(Vec::len).sum()
+    }
+}
+
+/// The names the table answers for a Service: the Kubernetes FQDN
+/// (`{name}.{namespace}.svc.{cluster_domain}`) and `{name}.{namespace}`.
+/// `cluster_domain` is already normalized.
+fn service_dns_names(service: &MeshService, cluster_domain: &str) -> [String; 2] {
+    let short = normalize_dns_name(&format!("{}.{}", service.name, service.namespace));
+    [
+        normalize_dns_name(&format!("{short}.svc.{cluster_domain}")),
+        short,
+    ]
+}
+
+/// Which workloads the mesh DNS proxy answers for one ServiceEntry host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DnsAudience {
+    /// Every workload that sees the ServiceEntry.
+    Everyone,
+    /// Workloads of the ServiceEntry's own namespace.
+    OwnNamespace,
+    /// No workload: the name is not the ServiceEntry's to answer.
+    Nobody,
+}
+
+/// Which workloads the mesh DNS proxy answers from `host` of a ServiceEntry in
+/// `entry_namespace`.
+///
+/// Kubernetes gives every Service and pod a name under its namespace, and
+/// workloads everywhere rely on it. So a name in the cluster domain is answered
+/// only from the namespace it names, and a cluster-domain name that belongs to
+/// no namespace (`web.cluster.local`, `*.svc.cluster.local`) only from the mesh
+/// root namespace, whose entries may answer for any name. `*.bank` also covers
+/// `payments.bank`, the short name of a Service in `bank`, so another
+/// namespace's entry answers it for its own workloads only.
+///
+/// A two-label name (`payments.bank`) alone does not say whether it is a
+/// Service or an external host such as `example.com`. The Kubernetes
+/// translator knows the Services, and writes such a host out as the Service's
+/// full name when it is one.
+///
+/// The Istio status writer reports the outcome with the same function.
+pub(crate) fn service_entry_dns_audience(
+    host: &str,
+    entry_namespace: &str,
+    root_namespace: &str,
+    cluster_domain: &str,
+) -> DnsAudience {
+    let entry_namespace = entry_namespace.trim();
+    let root_namespace = root_namespace.trim();
+    if !root_namespace.is_empty() && entry_namespace == root_namespace {
+        return DnsAudience::Everyone;
+    }
+    let host = normalize_dns_name(host.trim());
+    let cluster_domain = normalize_dns_name(cluster_domain.trim());
+    let relative_name = [cluster_domain.as_str(), CLUSTERSET_DNS_DOMAIN]
+        .into_iter()
+        .filter(|zone| !zone.is_empty())
+        .find_map(|zone| match host.strip_suffix(zone)? {
+            "" => Some(""),
+            prefix => prefix.strip_suffix('.'),
+        });
+    let labels: Vec<&str> = relative_name.unwrap_or(&host).rsplit('.').collect();
+    match (relative_name.is_some(), labels.as_slice()) {
+        // `<name>.<namespace>.svc`, with or without the cluster domain.
+        (_, ["svc" | "pod", namespace, ..]) if namespace.eq_ignore_ascii_case(entry_namespace) => {
+            DnsAudience::Everyone
+        }
+        (_, ["svc" | "pod", ..]) | (true, _) => DnsAudience::Nobody,
+        (false, [namespace, "*"]) if !namespace.eq_ignore_ascii_case(entry_namespace) => {
+            DnsAudience::OwnNamespace
+        }
+        _ => DnsAudience::Everyone,
     }
 }
 
@@ -3995,8 +4125,8 @@ mod tests {
 
     #[test]
     fn resolution_table_service_entry_and_mesh_service_duplicate_host() {
-        // When a ServiceEntry and MeshService would resolve to the same hostname,
-        // both contribute IPs to the same record set.
+        // When a ServiceEntry and a MeshService of the same namespace resolve to
+        // the same hostname, both contribute IPs to the same record set.
         let spiffe = "spiffe://cluster.local/ns/default/sa/api";
         let slice = MeshSlice {
             workloads: vec![test_workload(spiffe, vec!["10.1.0.1"])],
@@ -4080,6 +4210,7 @@ mod tests {
     #[test]
     fn wildcard_single_label_suffix() {
         let slice = MeshSlice {
+            namespace: "default".to_string(),
             service_entries: vec![test_service_entry(vec!["*.local"], vec!["10.0.0.1"])],
             ..MeshSlice::default()
         };

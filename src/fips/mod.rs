@@ -69,6 +69,7 @@ pub mod approved;
 pub mod inventory;
 pub mod keys;
 pub mod policy;
+pub mod sql_client_auth;
 
 use std::sync::{Arc, OnceLock};
 

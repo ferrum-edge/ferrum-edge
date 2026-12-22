@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use url::Url;
 
 use super::utils::grpc_method::canonical_grpc_method;
+use super::utils::json_sniff;
 use super::utils::policy_digest;
 use super::{
     A2aGatewayClaim, A2aGrpcCardRewriteState, A2aGrpcCardSchema, HTTP_GRPC_PROTOCOLS, Plugin,
@@ -5446,8 +5447,16 @@ fn strip_json_bom(body: &[u8]) -> &[u8] {
         .unwrap_or(body)
 }
 
+/// Whether the request label lets the classifier read the body: no
+/// `Content-Type`, or a JSON one that does not declare a charset other than
+/// UTF-8. The classifier reads UTF-8; under any other declared charset the
+/// backend may decode another JSON-RPC document from the same bytes, so the
+/// request is treated as one whose operation is unknown, exactly like a
+/// non-JSON label.
 fn content_type_is_json(headers: &HashMap<String, String>) -> bool {
-    header_value(headers, "content-type").is_none_or(content_type_value_is_json)
+    header_value(headers, "content-type").is_none_or(|value| {
+        content_type_value_is_json(value) && !json_sniff::declares_unreadable_charset(Some(value))
+    })
 }
 
 fn content_type_value_is_json(value: &str) -> bool {
