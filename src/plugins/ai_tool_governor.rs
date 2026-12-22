@@ -134,6 +134,7 @@ use crate::util::unknown_keys::reject_unknown_keys;
 
 use super::utils::ai_message_shapes::for_each_request_document;
 use super::utils::ai_providers::{detect_response_provider, detect_sse_provider};
+use super::utils::ai_request_schemas::replaces_request_members;
 use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::json_escape::escape_json_string;
@@ -310,6 +311,10 @@ const AMBIGUOUS_REQUEST_JSON: &str =
 /// The same for a member name in another letter case. This plugin reads exact
 /// names, while some backends accept `Tools` or `Method` as well.
 const AMBIGUOUS_REQUEST_MEMBER_CASE: &str = "request body spells a JSON object member name in another letter case and cannot be governed unambiguously";
+/// The same for a template argument that takes the place of the tools, the
+/// messages or the template. A backend then shows the model other definitions
+/// than the ones this plugin read.
+const REPLACED_REQUEST_MEMBER: &str = "request body replaces its messages, tools or chat template with a template argument and cannot be governed unambiguously";
 /// Response-side counterpart of [`AMBIGUOUS_REQUEST_JSON`].
 const AMBIGUOUS_RESPONSE_JSON: &str = "response body contains duplicate JSON object member names and cannot be governed unambiguously";
 /// A governed tool call whose `arguments` JSON STRING carries duplicate member
@@ -2607,11 +2612,22 @@ impl AiToolGovernor {
                 && request_case_conflict(json).is_some())
     }
 
+    /// Why some backends read another request than this plugin does, or `None`
+    /// when they all read the same one.
+    fn request_ambiguity(&self, json: &Value) -> Option<&'static str> {
+        if self.has_case_conflict(json) {
+            return Some(AMBIGUOUS_REQUEST_MEMBER_CASE);
+        }
+        (self.inspect.request_tool_definitions && replaces_request_members(json))
+            .then_some(REPLACED_REQUEST_MEMBER)
+    }
+
     /// True when `reason` is one of the fixed ambiguity strings
     /// (not a generic uninspectable cause such as encoding or size).
     fn is_ambiguity_reason(reason: &str) -> bool {
         reason == AMBIGUOUS_REQUEST_JSON
             || reason == AMBIGUOUS_REQUEST_MEMBER_CASE
+            || reason == REPLACED_REQUEST_MEMBER
             || reason == AMBIGUOUS_RESPONSE_JSON
             || reason == AMBIGUOUS_TOOL_ARGUMENTS
     }
@@ -3681,13 +3697,10 @@ impl Plugin for AiToolGovernor {
             // JSON must be UTF-8, so that is uninspectable too.
             None => body.and_then(|b| serde_json::from_str::<Value>(b).ok()),
         };
-        // A name in another letter case makes the body as ambiguous as a
-        // duplicate one does.
-        if json
-            .as_ref()
-            .is_some_and(|json| self.has_case_conflict(json))
-        {
-            uninspectable = Some(AMBIGUOUS_REQUEST_MEMBER_CASE);
+        // A name in another letter case, or a replaced member, makes the body as
+        // ambiguous as a duplicate one does.
+        if let Some(reason) = json.as_ref().and_then(|json| self.request_ambiguity(json)) {
+            uninspectable = Some(reason);
             json = None;
         }
         let Some(json) = json else {
@@ -3842,11 +3855,8 @@ impl Plugin for AiToolGovernor {
         let mut json = (inspectable && ambiguity.is_none())
             .then(|| serde_json::from_slice::<Value>(body).ok())
             .flatten();
-        if json
-            .as_ref()
-            .is_some_and(|json| self.has_case_conflict(json))
-        {
-            ambiguity = Some(AMBIGUOUS_REQUEST_MEMBER_CASE);
+        if let Some(reason) = json.as_ref().and_then(|json| self.request_ambiguity(json)) {
+            ambiguity = Some(reason);
             json = None;
         }
 

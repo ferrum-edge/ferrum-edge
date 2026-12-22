@@ -101,6 +101,12 @@ fn request_members_in_another_letter_case_are_a_conflict() {
         json!({"contents": [], "systeminstruction": {"parts": [{"text": "x"}]}}),
         json!({"contents": [], "generationconfig": {"maxOutputTokens": 9}}),
         json!({"contents": [], "generationConfig": {"maxoutputtokens": 9}}),
+        with_member("Response_Format", json!({"type": "json_schema"})),
+        with_member("Text", json!({"format": {"type": "text"}})),
+        with_member("text", json!({"Format": {"type": "text"}})),
+        with_member("output_config", json!({"Format": {"type": "json_schema"}})),
+        with_member("Chat_Template_Kwargs", json!({"tools": []})),
+        json!({"contents": [], "generationConfig": {"responseschema": {}}}),
         json!({"model": "m", "Prompt": "hi"}),
         json!({"Prompt": "hi"}),
         json!({"model": "m", "prompt": "hi", "Suffix": "x"}),
@@ -221,6 +227,21 @@ fn data_of_the_client_keeps_its_own_names() {
             }}]
         }]}),
         json!({"contents": [{"parts": [{"functionCall": {"name": "a", "args": {"Text": "x"}}}]}]}),
+        // Answer schemas and template arguments.
+        with_member(
+            "response_format",
+            json!({"type": "json_schema", "json_schema": {"schema": {
+                "properties": {"Format": {"Type": "string"}}
+            }}}),
+        ),
+        with_member(
+            "format",
+            json!({"properties": {"Text": {"type": "string"}}}),
+        ),
+        with_member(
+            "chat_template_kwargs",
+            json!({"Tools": "x", "Messages": []}),
+        ),
         // What a tool returned.
         json!({"contents": [{"parts": [{
             "functionResponse": {"name": "a", "response": {"Name": "x", "Output": "y"}}

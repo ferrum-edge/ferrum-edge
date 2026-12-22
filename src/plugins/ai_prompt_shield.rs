@@ -165,6 +165,9 @@ use super::utils::ai_message_shapes::{
     rewrite_rag_document, visit_cohere_tools, visit_context_block, visit_context_block_parts,
     visit_json_strings, visit_prompt_side_texts, visit_rag_document,
 };
+use super::utils::ai_request_schemas::{
+    replaces_request_members, rewrite_structured_texts, visit_structured_texts,
+};
 use super::utils::body_transform::{is_framed_grpc_content_type, is_json_content_type};
 use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
@@ -246,6 +249,8 @@ fn is_system_prompt_scan_field(field: &str) -> bool {
 /// [`AiPromptShield::handle_ambiguous_body`].
 const DUPLICATE_MEMBERS: &str = "has duplicate member names";
 const MEMBER_CASE_CONFLICT: &str = "spells a member name in another letter case";
+const REPLACED_MEMBER: &str =
+    "replaces its messages, tools or chat template with a template argument";
 
 /// Every accepted top-level configuration property. Configuration is parsed
 /// manually from `serde_json::Value`, so this allow-list is the fail-closed
@@ -995,6 +1000,9 @@ impl AiPromptShield {
                 texts.push(text);
             }
         });
+        // The schema of the answer and the template arguments reach the model
+        // too, names included.
+        visit_structured_texts(json, &mut |text| texts.push(text));
         // Google Gemini / Vertex carries no `messages` array at all:
         // turns live in `contents[].parts[].text` and the system prompt
         // in `systemInstruction.parts[].text`. Without this, Content
@@ -1525,20 +1533,28 @@ impl AiPromptShield {
         self.reject_uninspectable_body(ctx, reason)
     }
 
-    /// Whether some backends read a member of `json` that this scan mode does
-    /// not, because its name is a known one in another letter case. In `all`
-    /// mode every string is scanned under whatever name it has.
-    fn has_case_conflict(&self, json: &Value) -> bool {
+    /// Why some backends read a member of `json` that this scan mode does not:
+    /// its name is a known one in another letter case, or a template argument
+    /// takes its place. In `all` mode every string is scanned under whatever
+    /// name it has. Values split over message parts are only looked for in the
+    /// request's own messages, so replaced ones are refused there as well.
+    fn member_conflict(&self, json: &Value) -> Option<&'static str> {
         match self.scan_mode {
-            ScanMode::All => false,
-            ScanMode::Content => request_case_conflict(json).is_some(),
-            ScanMode::McpArguments => mcp_jsonrpc::has_case_variant_tool_call(json),
+            ScanMode::McpArguments => {
+                mcp_jsonrpc::has_case_variant_tool_call(json).then_some(MEMBER_CASE_CONFLICT)
+            }
+            ScanMode::Content if request_case_conflict(json).is_some() => {
+                Some(MEMBER_CASE_CONFLICT)
+            }
+            ScanMode::Content | ScanMode::All => {
+                replaces_request_members(json).then_some(REPLACED_MEMBER)
+            }
         }
     }
 
     /// Refuse (or, in warn mode, record) a body that other parsers may read
     /// differently: one whose member names are duplicated, in every scan mode,
-    /// or one that [`Self::has_case_conflict`] finds. `cause` completes the
+    /// or one that [`Self::member_conflict`] finds. `cause` completes the
     /// sentence "the request body ...".
     ///
     /// `serde_json` keeps the LAST duplicate while many upstream parsers keep
@@ -1979,6 +1995,12 @@ impl AiPromptShield {
             if self.scans_prompt_side_text(kind) {
                 redact_string_in_place(text, &|text| self.redact_text(text, budget));
             }
+        });
+        // Only the texts that explain are rewritten here. A match in a name or
+        // in a value that a schema accepts stays, and the check of the result
+        // then refuses the request.
+        rewrite_structured_texts(json, &mut |text| {
+            redact_string_in_place(text, &|text| self.redact_text(text, budget));
         });
         // Same symmetry contract for the Gemini turns and system instruction
         // scanned by `collect_gemini_prompt_text`.
@@ -2439,10 +2461,10 @@ impl Plugin for AiPromptShield {
         // because `body` borrows from `ctx.metadata.get("request_body")`.
         let (detected, is_streaming_request, parsed) = match self.scan_mode {
             ScanMode::All | ScanMode::Content => match serde_json::from_str::<Value>(body) {
-                Ok(json) if self.has_case_conflict(&json) => {
-                    return self.handle_ambiguous_body(ctx, MEMBER_CASE_CONFLICT);
-                }
                 Ok(json) => {
+                    if let Some(cause) = self.member_conflict(&json) {
+                        return self.handle_ambiguous_body(ctx, cause);
+                    }
                     let is_streaming = json.get("stream").and_then(|s| s.as_bool()) == Some(true);
                     let detected = if self.scan_mode == ScanMode::All {
                         self.detect_pii_all_mode(&json, body)
@@ -2474,10 +2496,10 @@ impl Plugin for AiPromptShield {
             // budget (GHSA-f2jp-59r9-fp64), and a lenient upstream parser
             // accepts what serde refuses.
             ScanMode::McpArguments => match serde_json::from_str::<Value>(body) {
-                Ok(json) if self.has_case_conflict(&json) => {
-                    return self.handle_ambiguous_body(ctx, MEMBER_CASE_CONFLICT);
-                }
                 Ok(json) => {
+                    if let Some(cause) = self.member_conflict(&json) {
+                        return self.handle_ambiguous_body(ctx, cause);
+                    }
                     let is_streaming = json.get("stream").and_then(|s| s.as_bool()) == Some(true);
                     (
                         self.detect_pii_mcp_arguments(&json),
@@ -2903,10 +2925,12 @@ impl Plugin for AiPromptShield {
             return self.handle_ambiguous_body(ctx, DUPLICATE_MEMBERS);
         }
         let json = match serde_json::from_str::<Value>(body_text) {
-            Ok(json) if self.has_case_conflict(&json) => {
-                return self.handle_ambiguous_body(ctx, MEMBER_CASE_CONFLICT);
+            Ok(json) => {
+                if let Some(cause) = self.member_conflict(&json) {
+                    return self.handle_ambiguous_body(ctx, cause);
+                }
+                json
             }
-            Ok(json) => json,
             Err(_) => {
                 if deferred {
                     return self.handle_uninspectable_deferred_body(ctx, "malformed_json");

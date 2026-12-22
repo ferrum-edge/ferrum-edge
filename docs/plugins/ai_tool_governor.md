@@ -329,6 +329,9 @@ forwarded ungoverned:
   ambiguous in the same way: its tool definitions with
   `inspect.request_tool_definitions`, a `tools/call` with
   `inspect.mcp_tool_calls`, and every JSON-RPC method with `inspect.a2a_methods`.
+  So is a request with a template argument that
+  [replaces a member](../plugins.md#schemas-and-template-arguments), with
+  `inspect.request_tool_definitions`.
 
 In `mode: dry_run` these bodies are forwarded uninspected (and a stream past
 the hold cap is released uninspected). An earlier inspector's deferred cut can
@@ -684,7 +687,8 @@ match), `approval_id`, `arguments_hashes`
 `uninspectable_reason` (fixed values only, never raw body bytes):
 
 - `ambiguous_json` — recorded when global `mode: dry_run` observes duplicate
-  members, or a request member in another letter case, without blocking.
+  members, a request member in another letter case, or a template argument that
+  replaces a member, without blocking.
 - `unrecognized_tool_call_shape` — recorded when a payload carried an
   unreadable tool-call shape, in **both** modes and under **both**
   `unknown_shape_action` settings. The observation itself never sets

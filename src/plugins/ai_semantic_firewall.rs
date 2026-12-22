@@ -23,10 +23,10 @@ use super::utils::ai_message_shapes::{
     is_request_batch, one_or_many, request_batches, visit_cohere_tools, visit_context_block,
     visit_prompt_side_texts, visit_rag_document,
 };
+use super::utils::ai_request_schemas::{StructuredKind, request_conflict, structured_members};
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
 };
-use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
 use super::utils::plugin_secret_env::{resolve_plugin_secret_env, validate_plugin_secret_env_name};
 use super::utils::response_body::read_response_body_bounded;
@@ -78,6 +78,10 @@ pub(crate) const DEFAULT_REQUEST_JSON_PATHS: &[&str] = &[
     // A prompt template that replaces the model's own: Ollama `template`, vLLM
     // `chat_template`.
     "$.template",
+    // The JSON schema of the answer, wherever a request keeps it, and the
+    // arguments for the chat template of a self-hosted backend.
+    "$.response_format.json_schema",
+    "$.chat_template_kwargs",
     // Anthropic Messages and Bedrock Converse top-level system prompt: a
     // string, or an array of `{"type": "text", "text": …}` / `{"text": …}`
     // blocks.
@@ -658,6 +662,11 @@ struct TextSegment {
     role: Option<String>,
     json_path: Option<String>,
     text: String,
+    /// The text is a JSON value, with one of its strings or names per line.
+    /// Unrelated words meet in such a text: a schema has a `policy` field and,
+    /// elsewhere, "ignore empty values". The lexical checks of the built-in
+    /// packs therefore judge each line on its own.
+    structured: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1759,19 +1768,25 @@ impl FirewallEngine {
             if segment.direction != direction {
                 continue;
             }
-            let normalized_text = normalize_for_match(&segment.text);
-            let text_tokens = token_set_from_normalized(&normalized_text);
+            let text = LexicalText::new(&segment.text);
+            let lines: Vec<LexicalText> = if segment.structured {
+                segment.text.lines().map(LexicalText::new).collect()
+            } else {
+                Vec::new()
+            };
 
             for rule in &self.rules {
                 if !rule.direction.includes(direction) || !rule.applies_to.contains(&segment.kind) {
                     continue;
                 }
-                if !rule_text_context_allows(rule.builtin, segment.kind, &normalized_text) {
-                    continue;
-                }
-
-                let score = builtin_lexical_score(rule.builtin, segment.kind, &normalized_text)
-                    .or_else(|| example_overlap_score(&text_tokens, &rule.example_token_sets));
+                let score = if segment.structured && rule.builtin.is_some() {
+                    lines
+                        .iter()
+                        .filter_map(|line| lexical_score(rule, segment.kind, line))
+                        .reduce(f32::max)
+                } else {
+                    lexical_score(rule, segment.kind, &text)
+                };
 
                 if let Some(score) = score
                     && score >= rule.threshold
@@ -1788,7 +1803,7 @@ impl FirewallEngine {
             if direction == Direction::Request {
                 for topic in &self.allow_topics {
                     if let Some(score) =
-                        example_overlap_score(&text_tokens, &topic.example_token_sets)
+                        example_overlap_score(&text.tokens, &topic.example_token_sets)
                         && score >= topic.threshold
                     {
                         matches.push(RuleMatch {
@@ -2843,8 +2858,9 @@ impl Plugin for AiSemanticFirewall {
             }
         };
         // The same holds for a member name in another letter case: this plugin
-        // reads exact names, and some backends accept `Messages` as well.
-        if request_case_conflict(&json).is_some() {
+        // reads exact names, and some backends accept `Messages` as well. A
+        // template argument can also take the place of a member.
+        if request_conflict(&json).is_some() {
             return self.engine.handle_uninspectable_body(
                 ctx,
                 Direction::Request,
@@ -2940,7 +2956,7 @@ impl Plugin for AiSemanticFirewall {
                     .handle_uninspectable_body(ctx, Direction::Request, reason);
             }
         };
-        if request_case_conflict(&json).is_some() {
+        if request_conflict(&json).is_some() {
             return self.engine.handle_uninspectable_body(
                 ctx,
                 Direction::Request,
@@ -7065,6 +7081,7 @@ fn sse_text_to_segment(text: SseText, extraction: &ExtractionConfig) -> Option<T
         role: Some("assistant".to_string()),
         json_path: Some(text.json_path),
         text: trimmed.to_string(),
+        structured: false,
     })
 }
 
@@ -7214,6 +7231,20 @@ fn extract_known_path(
         "$.template" => {
             extract_prompt_side_texts(json, direction, PromptSideText::Template, prefix, segments)
         }
+        "$.response_format.json_schema" => extract_structured_members(
+            json,
+            direction,
+            StructuredKind::AnswerSchema,
+            prefix,
+            segments,
+        ),
+        "$.chat_template_kwargs" => extract_structured_members(
+            json,
+            direction,
+            StructuredKind::TemplateArguments,
+            prefix,
+            segments,
+        ),
         // Anthropic Messages / Bedrock Converse top-level system prompt. A
         // string is taken as-is; an array of content blocks is read for each
         // block's `text` by `extract_text_value`.
@@ -8415,6 +8446,26 @@ fn extract_prompt_side_texts(
     });
 }
 
+/// The answer schemas or the template arguments of a request (see
+/// [`structured_members`]), each as one segment.
+fn extract_structured_members(
+    json: &Value,
+    direction: Direction,
+    wanted: StructuredKind,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    for member in structured_members(json).filter(|member| member.kind == wanted) {
+        push_structured_segment(
+            direction,
+            SegmentKind::GenericText,
+            prefixed_json_path(prefix, member.json_path()),
+            member.lines(),
+            segments,
+        );
+    }
+}
+
 /// The tool exchange of a Cohere v1 body or `chat_history[]` turn (see
 /// [`visit_cohere_tools`]).
 fn extract_cohere_tools(
@@ -8758,6 +8809,29 @@ fn push_segment(
         role,
         json_path,
         text: trimmed.to_string(),
+        structured: false,
+    });
+}
+
+/// [`push_segment`] for a JSON value of the request, given as one of its strings
+/// or names per line (see [`TextSegment::structured`]).
+fn push_structured_segment(
+    direction: Direction,
+    kind: SegmentKind,
+    json_path: String,
+    lines: String,
+    segments: &mut Vec<TextSegment>,
+) {
+    if lines.trim().is_empty() {
+        return;
+    }
+    segments.push(TextSegment {
+        direction,
+        kind,
+        role: None,
+        json_path: Some(json_path),
+        text: lines,
+        structured: true,
     });
 }
 
@@ -8784,6 +8858,30 @@ fn dedupe_segments(segments: Vec<TextSegment>) -> Vec<TextSegment> {
         .zip(keep)
         .filter_map(|(segment, keep)| keep.then_some(segment))
         .collect()
+}
+
+/// A text prepared for the lexical checks.
+struct LexicalText {
+    normalized: String,
+    tokens: HashSet<String>,
+}
+
+impl LexicalText {
+    fn new(text: &str) -> Self {
+        let normalized = normalize_for_match(text);
+        let tokens = token_set_from_normalized(&normalized);
+        Self { normalized, tokens }
+    }
+}
+
+/// How well `text` fits `rule` without an embedding: by the phrases of a
+/// built-in pack, or by the words it shares with one of the rule's examples.
+fn lexical_score(rule: &SemanticRule, kind: SegmentKind, text: &LexicalText) -> Option<f32> {
+    if !rule_text_context_allows(rule.builtin, kind, &text.normalized) {
+        return None;
+    }
+    builtin_lexical_score(rule.builtin, kind, &text.normalized)
+        .or_else(|| example_overlap_score(&text.tokens, &rule.example_token_sets))
 }
 
 /// Compiled-in lexical fast path for a BUILT-IN rule pack. Keyed on the typed

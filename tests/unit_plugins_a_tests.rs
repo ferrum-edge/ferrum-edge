@@ -30,6 +30,7 @@ mod unit {
         mod ai_provider_shape_parity_tests;
         mod ai_rate_limiter_tests;
         mod ai_request_guard_tests;
+        mod ai_request_schemas_tests;
         mod ai_response_guard_tests;
         mod ai_semantic_cache_tests;
         mod ai_semantic_firewall_tests;

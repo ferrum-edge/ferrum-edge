@@ -121,16 +121,17 @@ use tracing::{debug, error};
 use super::utils::ai_message_shapes::{
     PromptSideText, body_is_request_document, for_each_gemini_content,
     for_each_request_document_mut, is_context_block, one_or_many, request_batches,
-    visit_cohere_tools, visit_context_block, visit_prompt_side_texts, visit_rag_document,
+    visit_cohere_tools, visit_context_block, visit_json_strings, visit_prompt_side_texts,
+    visit_rag_document,
 };
 use super::utils::ai_output_caps::{
     CapBackend, OUTPUT_CAP_FIELDS, OutputCap, OutputCapField, clamp_output_caps,
     largest_output_cap, output_cap_field, replace_no_limit, spelling_in_use,
 };
 use super::utils::ai_providers::{IntegerControl, parse_integer_control};
+use super::utils::ai_request_schemas::{request_conflict, structured_members};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::json_escape::escape_json_string;
-use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
 use super::{Plugin, PluginResult, RequestContext};
 
@@ -1270,7 +1271,7 @@ impl AiRequestGuard {
                 );
             }
         };
-        if let Some(reason) = request_case_conflict(&json) {
+        if let Some(reason) = request_conflict(&json) {
             return Some(
                 self.handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string()),
             );
@@ -1352,7 +1353,7 @@ impl AiRequestGuard {
                     });
                 }
             };
-            if let Some(reason) = request_case_conflict(&json) {
+            if let Some(reason) = request_conflict(&json) {
                 return self
                     .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
             }
@@ -2302,6 +2303,12 @@ fn count_prompt_characters(json: &Value) -> u64 {
     );
     count_tool_argument_fields(json, &mut total);
 
+    // The schema of the answer and the template arguments: string values only,
+    // as in a tool definition.
+    for member in structured_members(json) {
+        visit_json_strings(member.value, &mut |text| add_chars(&mut total, text));
+    }
+
     total
 }
 
@@ -3019,8 +3026,9 @@ impl Plugin for AiRequestGuard {
         };
 
         // The checks below read exact member names, while some backends accept
-        // `Messages` as `messages`, so such a body is ambiguous too.
-        if let Some(reason) = request_case_conflict(&json) {
+        // `Messages` as `messages`, and let a template argument take the place
+        // of a member. Such a body is ambiguous too.
+        if let Some(reason) = request_conflict(&json) {
             return self
                 .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
         }
@@ -3195,7 +3203,7 @@ impl Plugin for AiRequestGuard {
                 });
             }
         };
-        if let Some(reason) = request_case_conflict(&json) {
+        if let Some(reason) = request_conflict(&json) {
             return self
                 .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
         }

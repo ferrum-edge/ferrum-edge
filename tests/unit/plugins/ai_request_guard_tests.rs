@@ -4074,6 +4074,41 @@ async fn assert_counted_prompt_characters(body: &serde_json::Value, expected: u6
     }
 }
 
+/// The schema of the answer and the template arguments reach the model, so their
+/// string values count, as in a tool definition. A plain format adds nothing.
+#[tokio::test]
+async fn answer_schemas_and_template_arguments_count_toward_prompt_characters() {
+    let chat = |name: &str, value: serde_json::Value| {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        body[name] = value;
+        body
+    };
+    let schema = json!({"type": "object", "properties": {"x": {"enum": ["\u{e9}1", 3]}}});
+    for (label, body, expected) in [
+        (
+            "response_format",
+            chat(
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {"name": "ab", "schema": schema}}),
+            ),
+            // hi, json_schema, ab, object, and two characters of the enum.
+            2 + 11 + 2 + 6 + 2,
+        ),
+        ("format", chat("format", schema.clone()), 2 + 6 + 2),
+        ("plain format", chat("format", json!("json")), 2),
+        (
+            "chat_template_kwargs",
+            chat(
+                "chat_template_kwargs",
+                json!({"documents": [{"text": "abc"}], "limit": 3, "persona": "de"}),
+            ),
+            2 + 3 + 2,
+        ),
+    ] {
+        assert_counted_prompt_characters(&body, expected, label).await;
+    }
+}
+
 /// Canonical Bedrock Converse tool-use arguments are model-visible input, so
 /// they count toward `max_prompt_characters`. The Converse `ContentBlock` union
 /// spells the call as an untyped `{"toolUse": {...}}` member rather than the

@@ -472,6 +472,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `rate_limiting` with `mcp_tool_calls` refuse it, and `ai_transcript_audit`
   records it. Names inside tool schemas, tool arguments, and other client data are
   not compared. See the upgrade guide.
+- **AI request plugins read answer schemas and template arguments.**
+  `ai_semantic_firewall`, `ai_prompt_shield`, and `ai_request_guard` now also read
+  the JSON schema of the answer (`response_format`, `text.format`, `format`,
+  `output_config.format`, `generationConfig.responseSchema`, and their other
+  spellings) and the arguments a self-hosted backend hands to its chat template
+  (`chat_template_kwargs`). A request whose template arguments replace its
+  messages, its tools, or the model's template cannot be judged by its own
+  members; these plugins and `ai_tool_governor` treat it like one with ambiguous
+  member names. See the upgrade guide.
 
 - **A remote cluster that stays ineligible for endpoint discovery is warned
   about once (#7769).** Remote-discovery reconciles run on every discovery

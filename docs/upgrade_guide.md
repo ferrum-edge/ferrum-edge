@@ -1028,6 +1028,37 @@ retrieval documents, and `metadata` are not compared.
 their own types and serialize the type's field names, such as `Model` or
 `Messages`, and let them send the provider's exact names.
 
+### AI request plugins read answer schemas and template arguments
+
+**Behavior change.** `ai_semantic_firewall`, `ai_prompt_shield`, and
+`ai_request_guard` now also read the JSON schema of the answer
+(`response_format`, `text.format`, `format`, `output_config.format`,
+`generationConfig.responseSchema`, and their other spellings) and the template
+arguments of self-hosted backends (`chat_template_kwargs`). See
+[Schemas and template arguments](plugins.md#schemas-and-template-arguments).
+
+**Who is affected.**
+
+- `ai_request_guard`: the string values of an answer schema count toward
+  `max_prompt_characters`, as those of a tool definition already did.
+- `ai_prompt_shield`: a sample value in a schema, such as an email address in
+  `examples` or in a `default`, now matches a pattern. Under `action: redact`, a
+  match in a property name, an `enum`, or a `const` refuses the request, because
+  a rewrite would change what the schema accepts.
+- `ai_semantic_firewall`: each schema is one more text for the embedding
+  provider. An `extraction.request_json_paths` list replaces the defaults, so it
+  does not gain the new paths by itself.
+- A request whose template arguments contain `messages`, `tools`, or
+  `chat_template` is refused with `400` by these three plugins, and by
+  `ai_tool_governor` with `inspect.request_tool_definitions` in `mode: enforce`.
+  Those arguments take the place of the members that the plugins judge. The
+  settings for a body that cannot be inspected decide, as usual.
+
+**What to do.** Raise `max_prompt_characters` where clients send large answer
+schemas. Add `$.response_format.json_schema` and `$.chat_template_kwargs` to a
+configured `extraction.request_json_paths` list. Let clients send messages,
+tools, and a template in the request's own members.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's

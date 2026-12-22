@@ -144,6 +144,14 @@ const REQUEST_MEMBERS: &[&str] = &[
     "input_prefix",
     "input_suffix",
     "input_extra",
+    "response_format",
+    "text",
+    "format",
+    "output_config",
+    "output_format",
+    "outputConfig",
+    "chat_template_kwargs",
+    "chat_template_args",
     "instances",
     "requests",
     "batch",
@@ -245,6 +253,12 @@ const SETTINGS_MEMBERS: &[&str] = &[
     "roleInformation",
     "filename",
     "text",
+    "format",
+    "textFormat",
+    "responseSchema",
+    "response_schema",
+    "responseJsonSchema",
+    "response_json_schema",
 ];
 
 /// Members that mark an AI request on their own.
@@ -340,9 +354,8 @@ impl Shape {
                 | "toolResults" => Some(Self::Block),
                 "documents" => Some(Self::Document),
                 "tools" | "functions" => Some(Self::Tool),
-                "toolConfig" | "data_sources" | "dataSources" | "input_extra" => {
-                    Some(Self::Settings)
-                }
+                "toolConfig" | "data_sources" | "dataSources" | "input_extra" | "text"
+                | "output_config" | "outputConfig" => Some(Self::Settings),
                 "instances" => Some(Self::Request),
                 "requests" | "batch" => Some(Self::Batch),
                 _ => OUTPUT_CAP_FIELDS
