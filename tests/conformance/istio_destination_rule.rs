@@ -906,7 +906,7 @@ fn dr_lookup_hierarchy_client_then_service_then_root() {
         feature = "DestinationRule lookup hierarchy (client → service → root namespace)",
         status = Status::Supported,
         maturity = Maturity::Ga,
-        notes = "Resolved in slice narrowing and re-applied per upstream at materialization, where exportTo visibility is defensively rechecked before lookup. The configured istio_root_namespace is the final fallback tier. Composes with exportTo: a rule the subscriber cannot see is never a candidate for any tier. The service tier is granted only on evidence of ownership — the service inventory, a .svc-qualified host, or the namespace of exactly one visible ServiceEntry for an external host; an unknown or contested owner disables the tier rather than defaulting to the rule's own namespace.",
+        notes = "Resolved in slice narrowing and re-applied per upstream at materialization, where exportTo visibility is defensively rechecked before lookup. The configured istio_root_namespace is the final fallback tier. Composes with exportTo: a rule the subscriber cannot see is never a candidate for any tier. The service tier is granted only on evidence of ownership — the service inventory, a .svc-qualified host, or the namespace of the visible ServiceEntry that supplies an external host (the client's namespace, then the root namespace, then the first listed, which is the oldest from Kubernetes); an unknown owner disables the tier rather than defaulting to the rule's own namespace.",
     );
 
     let host = "reviews.beta.svc.cluster.local";
@@ -970,23 +970,36 @@ fn dr_lookup_hierarchy_client_then_service_then_root() {
         "the declaring ServiceEntry's namespace is the service tier"
     );
     // A namespace that owns nothing here is not a tier, however it exports
-    // itself; and contested ownership disables the service tier rather than
-    // picking a claimant.
+    // itself.
     assert!(
         admitted_names_with_entries(entries, vec![dr_named("evil", "hijack", external)], "alpha",)
             .is_empty()
     );
-    assert!(
-        admitted_names_with_entries(
-            vec![
-                external_service_entry("beta", external),
-                external_service_entry("gamma", external),
-            ],
-            vec![dr_named("beta", "service-default", external)],
-            "alpha",
-        )
-        .is_empty()
-    );
+    // Two namespaces declare the host: the first listed entry supplies it, so
+    // its namespace alone is the service tier.
+    let rules = || {
+        vec![
+            dr_named("beta", "beta-default", external),
+            dr_named("gamma", "gamma-default", external),
+        ]
+    };
+    for (owner, other, rule) in [
+        ("beta", "gamma", "beta-default"),
+        ("gamma", "beta", "gamma-default"),
+    ] {
+        assert_eq!(
+            admitted_names_with_entries(
+                vec![
+                    external_service_entry(owner, external),
+                    external_service_entry(other, external),
+                ],
+                rules(),
+                "alpha",
+            ),
+            vec![rule.to_string()],
+            "{owner} declares the host first"
+        );
+    }
 }
 
 /// A mesh-external `ServiceEntry` exported mesh-wide.
