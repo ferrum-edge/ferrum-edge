@@ -365,7 +365,9 @@ endpoint, topic, namespace, policy id, or record content:
 - `byte_budget` — a per-instance `buffer_max_bytes` budget or the process-wide
   `FERRUM_LOG_DELIVERY_MAX_RETAINED_BYTES` ceiling refused the admission.
 - `record_too_large` — the serialized record exceeded `max_entry_bytes` or its
-  own retained-byte reservation.
+  own retained-byte reservation. The access-log sinks
+  [shorten](plugins.md#long-records) such a record instead, and report this
+  only when even the shortened record does not fit.
 - `queue_full` — the bounded in-memory queue was full and no overflow handoff
   took ownership.
 - `batch_discard` — a whole batch was discarded after its retry budget was

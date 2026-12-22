@@ -433,7 +433,6 @@ mod tests {
             client_trust: crate::tls::AcceptedClientTrust {
                 verifier: None,
                 material: crate::tls::ClientTrustMaterial::from_test_digest([7; 32]),
-                crls_enforced: false,
             },
         });
         let accepted_slot = accepted_frontend_tls_slot_with(startup.clone());
