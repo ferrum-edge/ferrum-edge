@@ -39,22 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
-- **A request has one `Content-Type` and one `Content-Encoding` spelling, for
-  plugins and backends alike.** CGI-style backends (Rack, WSGI, PHP-FPM) can
-  read `content_encoding` and `Content-Encoding` as the same field, while the
-  gateway reads only the hyphenated name. Every frontend now removes the
-  underscore spellings of these two fields before the first plugin runs, so the
-  gateway and the backend describe the request body by the same fields. The
-  hyphenated fields and every other header with an underscore are forwarded
-  unchanged. See the
-  [upgrade guide](docs/upgrade_guide.md#underscore-spellings-of-content-type-and-content-encoding-are-no-longer-forwarded).
-- **The HTTP/1.1 and HTTP/2 early-data gate reads every form of `Early-Data`.**
-  With `FERRUM_TLS_EARLY_DATA_METHODS` set, only a first field line of exactly
-  `1` was recognized. The field now marks a request as early data whatever its
-  value or spelling and however often it is repeated, as RFC 8470 section 5.1
-  asks, and an admitted request reaches the backend with exactly one
-  `Early-Data: 1`. A `Connection` header can no longer remove the field. See the
-  [upgrade guide](docs/upgrade_guide.md#any-early-data-field-marks-an-http11-or-http2-request-as-early-data).
+- **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
+  is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
+  no `resourceNames` rendered a Role that could read every Secret in the
+  namespace. Such an entry now fails render unless it sets the new
+  `allowAllSecrets: true`. An entry that inherits a `ferrumNamespace` which is
+  not a valid Kubernetes namespace name fails render too, and
+  `values.schema.json` now checks `ferrumNamespace` against the gateway's own
+  namespace rule. The chart's messages and docs no longer say `extraEnv` can set
+  `FERRUM_NAMESPACE`; the chart has always refused that. See the
+  [upgrade guide](docs/upgrade_guide.md).
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
@@ -212,9 +206,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   data planes export `ferrum_frontend_tls_withdrawn_listeners{reason}` and the
   chart alerts on it (`FerrumGatewayListenerCertificateWithdrawn`); and retries
   keep their schedule while the data plane is disconnected, between connection
-  attempts. Establishing a ConfigSync connection is now bounded end to end
-  (20s), so a control plane that stalls the TLS or HTTP/2 handshake can no
-  longer hold a data plane in one attempt forever.
+  attempts. Connecting to a control plane for ConfigSync (the TCP connect and
+  the TLS and HTTP/2 handshakes) now times out after 20s, so a control plane
+  that stalls a handshake can no longer hold a data plane in one attempt
+  forever. The Subscribe call and the pauses between attempts are not part of
+  that bound.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **A request-scoped failure no longer evicts a pooled HTTP/3 backend
@@ -1034,6 +1030,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget). Only a request racing that close gets the `421`. No request is
   admitted under the old class after the retirement; only the documented
   client outcome changed.
+
+- **A request has one `Content-Type` and one `Content-Encoding` spelling, for
+  plugins and backends alike.** CGI-style backends (Rack, WSGI, PHP-FPM) can
+  read `content_encoding` and `Content-Encoding` as the same field, while the
+  gateway reads only the hyphenated name. Every frontend now removes the
+  underscore spellings of these two fields before the first plugin runs, so the
+  gateway and the backend describe the request body by the same fields. The
+  hyphenated fields and every other header with an underscore are forwarded
+  unchanged. See the
+  [upgrade guide](docs/upgrade_guide.md#underscore-spellings-of-content-type-and-content-encoding-are-no-longer-forwarded).
+- **The HTTP/1.1 and HTTP/2 early-data gate reads every form of `Early-Data`.**
+  With `FERRUM_TLS_EARLY_DATA_METHODS` set, only a first field line of exactly
+  `1` was recognized. The field now marks a request as early data whatever its
+  value or spelling and however often it is repeated, as RFC 8470 section 5.1
+  asks, and an admitted request reaches the backend with exactly one
+  `Early-Data: 1`. A `Connection` header can no longer remove the field. See the
+  [upgrade guide](docs/upgrade_guide.md#any-early-data-field-marks-an-http11-or-http2-request-as-early-data).
 
 - **Security: `ai_tool_governor` no longer forwards a binary Bedrock event
   stream in enforce mode.** With `streaming_response_tool_calls` enabled, a 2xx
