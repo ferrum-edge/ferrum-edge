@@ -118,8 +118,8 @@ fn controller_fault_delay_warning_retains_the_fixed_cap() {
             }]
         }),
     );
-    // The ids of a route embed its name, so the route is only translated when
-    // an id accepts every character of the name.
+    // The ids of the routes embed the name, and a VirtualService whose ids are
+    // not valid is refused as a whole.
     resource.metadata.name = "UNREGISTERED_name".to_string();
     let ((translation, errors), logs) = diagnostic_logs::capture_logs(|| {
         translate_with_skip_retries(&[resource], options(), &ControllerMetrics::default())
