@@ -54,7 +54,7 @@ use tokio::task::spawn_blocking;
 use tracing::warn;
 
 use super::utils::byte_budget::{
-    BoundedJsonWriter, ProcessByteReservation, RetainedByteCeiling, process_ceiling,
+    ProcessByteReservation, RetainedByteCeiling, process_ceiling, serialize_bounded_record,
 };
 use super::utils::log_schema::{SchemaCapabilities, SchemaView, SummarySchema, resolve_schema};
 use super::utils::sink_loss::{self, SinkLossReason};
@@ -1441,35 +1441,25 @@ impl KafkaAdmission {
         key: Option<&str>,
         lease: Arc<KafkaByteLease>,
     ) -> Option<KafkaRecord> {
-        if key.is_some_and(|value| value.len() > self.max_entry_bytes) {
-            self.metrics.record_entry_oversize();
-            return None;
-        }
-        let mut writer = BoundedJsonWriter::new(self.max_entry_bytes);
-        if let Err(error) = serde_json::to_writer(&mut writer, value) {
-            if writer.limit_exceeded {
-                self.metrics.record_entry_oversize();
-            } else {
-                warn!("kafka_logging: failed to serialize log entry: {error}");
-                sink_loss::record_dropped(KAFKA_PLUGIN_NAME, SinkLossReason::SinkError, 1);
-                self.metrics.record_ferrum_drop("serialize_failed");
-            }
-            return None;
-        }
-        let payload_bytes = writer.bytes.len();
-        let key_bytes = key.map(str::len).unwrap_or(0);
-        let retained = match payload_bytes.checked_add(key_bytes) {
-            Some(total) => total,
-            None => {
+        // The limit covers payload and key together. A key is cut by its own
+        // length alone, so one identity always maps to the same partition.
+        let key = key.map(|key| &key[..key.floor_char_boundary(self.max_entry_bytes / 4)]);
+        let key_bytes = key.map_or(0, str::len);
+        let bytes = match serialize_bounded_record(value, self.max_entry_bytes - key_bytes) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
                 self.metrics.record_entry_oversize();
                 return None;
             }
+            Err(error) => {
+                warn!("kafka_logging: failed to serialize log entry: {error}");
+                sink_loss::record_dropped(KAFKA_PLUGIN_NAME, SinkLossReason::SinkError, 1);
+                self.metrics.record_ferrum_drop("serialize_failed");
+                return None;
+            }
         };
-        if retained > self.max_entry_bytes {
-            self.metrics.record_entry_oversize();
-            return None;
-        }
-        let payload = match String::from_utf8(writer.bytes) {
+        let retained = bytes.len() + key_bytes;
+        let payload = match String::from_utf8(bytes) {
             Ok(payload) => Arc::<str>::from(payload),
             Err(error) => {
                 warn!("kafka_logging: serialized entry was not UTF-8: {error}");

@@ -1235,20 +1235,6 @@ pub mod _test_support {
         crate::proxy::validate_mesh_route_dispatch_upstream_references(config)
     }
 
-    /// Release an xDS node permit through the production last-stream cleanup
-    /// fence. The closure runs while same-key registration is excluded, which
-    /// lets external tests prove a departing generation cannot delete its
-    /// successor's node-scoped state.
-    pub fn release_xds_node_with_cleanup_for_test<F>(
-        permit: &mut crate::xds::admission::XdsStreamPermit,
-        cleanup: F,
-    ) -> bool
-    where
-        F: FnOnce(),
-    {
-        permit.release_node_with_cleanup(cleanup)
-    }
-
     pub type TestSemaphorePermit = tokio::sync::OwnedSemaphorePermit;
 
     /// Hold the process-wide external CP-token read slot so tests can prove a
@@ -17151,11 +17137,6 @@ pub mod _test_support {
     /// Largest `max_entry_bytes` whose own datagram still fits `limit`.
     pub fn udp_logging_max_deliverable_entry_bytes_for_test(max_datagram_bytes: usize) -> usize {
         crate::plugins::udp_logging::max_deliverable_entry_bytes(max_datagram_bytes)
-    }
-
-    /// Process-wide count of records rejected alone by the datagram gate.
-    pub fn udp_logging_local_record_drops_for_test() -> u64 {
-        crate::plugins::udp_logging::local_record_drops_for_test()
     }
 
     /// Lost-record total for injected split-batch retry sequences.

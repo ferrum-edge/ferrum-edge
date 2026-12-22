@@ -279,6 +279,8 @@ boundary as well: the bound backend-effective path (its trailing
 `/Service/Method`) is the method its enrollment, buffering vote, inspection,
 and redaction read, never outranked by the plugin-writable `grpc_full_method`, so a guard-only route with `strip_listen_path` or a
 `backend_path` still governs the method the backend serves.
+`a2a_gateway` joins it when its policy can deny or it rewrites gRPC Agent
+Cards, and decides that policy again on the A2A method the bound path names.
 
 When backend-path policy is active, `before_proxy` hooks that can dispatch
 external work or synthesize a terminal response opt into the deferred phases.
@@ -542,6 +544,13 @@ Immediately before the first `on_final_request_body*` hook — on every dispatch
 ladder (H1/H2 terminal and ordinary preparation, the native-gRPC branch, native
 H3, the H3 cross-protocol bridge) — one shared gate establishes the plaintext a
 final request-body policy is entitled to inspect (`GHSA-3973-47g5-4mcx`).
+
+Plugins and backends read the type and the coding of a request body from the
+same two fields, `Content-Type` and `Content-Encoding`. CGI-style backends can
+also read `content_type` and `content_encoding` as these fields, so every
+frontend removes those spellings from the client's header block before the first
+plugin runs. No plugin, mirror, retry or WebSocket handshake sees them. Other header
+names with an underscore are kept.
 
 A plugin opts in by returning `true` from `enforces_final_request_body_policy`
 for a given request. `waf`, `body_validator`, and `graphql` do so whenever their
@@ -1899,7 +1908,7 @@ Given all built-in plugins enabled, the execution order is:
 | 43 | `ai_tool_governor` | 2978 | before_proxy, on_final_request_body, on_response_body, transform_response_body, on_final_response_body, response_stream_inspector, on_response_stream_terminated |
 | 44 | `ai_stream_router` | 2984 | before_proxy, transform_request_body, enforce_final_backend_header_policy, on_final_request_body, normalize_response_body, after_proxy, response_stream_inspector |
 | 45 | `mcp_gateway` | 2992 | before_proxy, transform_request_body, enforce_final_backend_header_policy, on_final_request_body, normalize_response_body, transform_response_body, after_proxy, on_final_response_body |
-| 46 | `a2a_gateway` | 2993 | before_proxy, on_final_request_body, after_proxy, normalize_response_body, on_response_body, transform_response_body, on_final_response_body, response_stream_inspector, on_response_stream_terminated |
+| 46 | `a2a_gateway` | 2993 | before_proxy, on_backend_path_resolved, on_final_request_body, after_proxy, normalize_response_body, on_response_body, transform_response_body, on_final_response_body, response_stream_inspector, on_response_stream_terminated |
 | 47 | `mesh_route_dispatch` | 2995 | before_proxy |
 | 48 | `request_transformer` | 3000 | before_proxy, transform_request_body_with_context, on_final_request_body_with_context |
 | 49 | `request_deduplication` | 3010 | before_proxy, on_final_response_body, on_response_stream_terminated, on_response_committed |
