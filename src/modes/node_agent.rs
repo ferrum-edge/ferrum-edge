@@ -10416,7 +10416,8 @@ fn initialize_backend_after_load(
             anyhow::bail!(
                 "node-waypoint eBPF capture requires the SOCK_OPS identity bridge to attach; \
                  source workload identity resolution would be unavailable. SOCK_OPS attachment \
-                 failed (backend details withheld). Verify the cgroup root and BPF permissions"
+                 failed (backend details withheld). Verify the cgroup root and BPF permissions, \
+                 and that the node runs Linux 5.15 or later"
             );
         }
     }
@@ -12708,6 +12709,7 @@ mod tests {
             rendered.contains("Verify the cgroup root and BPF permissions"),
             "{rendered}"
         );
+        assert!(rendered.contains("Linux 5.15 or later"), "{rendered}");
 
         assert!(rendered.contains("SOCK_OPS identity bridge"), "{rendered}");
         assert!(backend.cleaned_up);
