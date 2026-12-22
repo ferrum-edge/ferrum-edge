@@ -15754,13 +15754,20 @@ fn listener_accepts(
 }
 
 /// Bind every address of `port` inside the pod netns, as another container of
-/// the pod would.
+/// the pod would. The caller already leases `port` from the port registry.
 #[cfg(target_os = "linux")]
 fn listen_in_live_netns(pid: u32, port: u16) -> Result<std::net::TcpListener, String> {
     run_in_live_netns(pid, move || {
-        std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, port))
-            .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
-            .map_err(|error| format!("bind pod port {port}: {error}"))
+        let listen = || -> std::io::Result<std::net::TcpListener> {
+            let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+            // Connections that the stopped gateway closed may be in TIME_WAIT.
+            socket.set_reuse_address(true)?;
+            socket.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+            socket.listen(128)?;
+            socket.set_nonblocking(true)?;
+            Ok(socket.into())
+        };
+        listen().map_err(|error| format!("bind pod port {port}: {error}"))
     })
 }
 
@@ -15919,7 +15926,12 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
     );
 
     // An application inside the pod, listening on both address families.
-    let app = listen_in_live_netns(veth.pod.pid(), 0).expect("start the pod application");
+    let app = run_in_live_netns(veth.pod.pid(), || {
+        std::net::TcpListener::bind_test((std::net::Ipv6Addr::UNSPECIFIED, 0))
+            .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
+            .map_err(|error| format!("bind the pod application: {error}"))
+    })
+    .expect("start the pod application");
     let app_port = app.local_addr().expect("pod application address").port();
     let app_addresses = [
         SocketAddr::from((veth.pod_ip(), app_port)),
