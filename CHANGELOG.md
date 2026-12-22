@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Redis connections set `TCP_NODELAY`.** Every connection a Redis-backed plugin
+  opens (pooled, dedicated, and recovery probe, plain and TLS) now turns Nagle's
+  algorithm off, so a command no longer waits for the acknowledgement of an
+  earlier one on the same shared connection.
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It
