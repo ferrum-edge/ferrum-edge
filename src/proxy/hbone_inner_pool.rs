@@ -782,6 +782,10 @@ struct HboneInnerH2LoadInner {
     /// than handing a retry the same dying carrier until hyper reports it
     /// closed. Set once, never cleared.
     retired: AtomicBool,
+    /// The SPIFFE ID verified for the outer HBONE connection that carries this
+    /// nested connection (issue #8094), so an RPC that reuses the carrier
+    /// reports the same destination as the one that dialed it.
+    peer_spiffe_id: Option<Arc<str>>,
 }
 
 impl Default for HboneInnerH2LoadInner {
@@ -790,6 +794,7 @@ impl Default for HboneInnerH2LoadInner {
             active_rpcs: AtomicUsize::new(0),
             peer_max_streams: AtomicUsize::new(usize::MAX),
             retired: AtomicBool::new(false),
+            peer_spiffe_id: None,
         }
     }
 }
@@ -806,6 +811,15 @@ impl std::fmt::Debug for HboneInnerH2Load {
 }
 
 impl HboneInnerH2Load {
+    /// The load of a carrier whose outer HBONE connection proved
+    /// `peer_spiffe_id`.
+    pub fn for_peer(peer_spiffe_id: Option<Arc<str>>) -> Self {
+        Self(Arc::new(HboneInnerH2LoadInner {
+            peer_spiffe_id,
+            ..HboneInnerH2LoadInner::default()
+        }))
+    }
+
     #[inline]
     fn active_rpcs(&self) -> usize {
         self.0.active_rpcs.load(Ordering::Relaxed)
@@ -880,6 +894,13 @@ impl HboneInnerH2StreamLease {
     /// RPCs already multiplexed on it are unaffected.
     pub fn retire_carrier(&self) {
         self.0.0.retired.store(true, Ordering::Release);
+    }
+
+    /// The SPIFFE ID verified for the outer HBONE connection that carries this
+    /// lease (issue #8094).
+    #[inline]
+    pub fn verified_peer_spiffe_id(&self) -> Option<&Arc<str>> {
+        self.0.0.peer_spiffe_id.as_ref()
     }
 }
 

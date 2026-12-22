@@ -123,9 +123,16 @@ It now records the SPIFFE ID the remote workload proved in the mTLS handshake,
 on the request families and on the captured-egress TCP families, and
 `GET /mesh/service-graph` shows that edge under the same ID.
 
+WebSocket upgrades, calls received over HTTP/3, and native gRPC over HBONE used
+to record no destination principal for any mesh target. Their caller samples now
+carry the same `destination_*` labels as other calls, and
+`connection_security_policy="mutual_tls"` (#8114).
+
 **Who is affected.** Anyone with queries, recording rules or alerts that select
 `destination_principal="unknown"` to find cross-cluster calls. Each such series
-becomes one series per remote service account the caller reached.
+becomes one series per remote service account the caller reached. The same holds
+for queries that select `destination_principal="unknown"` or
+`connection_security_policy="none"` to find WebSocket, HTTP/3 or gRPC calls.
 
 **What to do.** Select cross-cluster calls by the remote trust domain or by
 `destination_service` instead. The bundled dashboards and alerts need no change:

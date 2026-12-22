@@ -160,6 +160,7 @@ use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, ProxyProtocol, RequestContext,
     TransactionSummary,
 };
+use crate::proxy::mesh_egress_observability::{MeshAttemptPeer, annotate_mesh_attempt};
 use crate::proxy::{ProxyState, WsSessionMeta};
 use crate::request_epoch::RequestEpoch;
 use crate::retry;
@@ -1038,6 +1039,9 @@ pub(crate) async fn handle_h3_websocket(
     // so this guard's slot releases exactly when the dedicated backend
     // connection closes. Captured out of the loop alongside the handshake.
     let backend_conn_guard;
+    // The mesh connection the current attempt rode, for the caller's
+    // destination labels (issue #8114). Cleared by every attempt.
+    let mut ws_mesh_peer: Option<MeshAttemptPeer>;
     let backend_handshake = loop {
         // Unix-socket targets remain network-only refusals: this bridge has no
         // Unix dialer and the target's host/port is a schema-only placeholder.
@@ -1206,6 +1210,7 @@ pub(crate) async fn handle_h3_websocket(
         let ws_mesh_egress = current_target
             .as_deref()
             .and_then(crate::proxy::websocket_mesh_egress);
+        ws_mesh_peer = None;
         let ws_backend_url_for_parse: std::borrow::Cow<'_, str> = match current_target.as_deref() {
             Some(target)
                 if matches!(
@@ -1294,6 +1299,7 @@ pub(crate) async fn handle_h3_websocket(
                         state.websocket_write_buffer_size,
                         ws_idle_tracker.clone(),
                         ctx.peer_spiffe_id.as_ref(),
+                        &mut ws_mesh_peer,
                     )
                     .await
                     .map(|handshake| crate::proxy::WsBackendHandshake::Mesh(Box::new(handshake)))
@@ -1664,6 +1670,12 @@ pub(crate) async fn handle_h3_websocket(
                 }
 
                 crate::proxy::record_request(&state, ws_failure_status.as_u16());
+                annotate_mesh_attempt(
+                    &mut ctx,
+                    current_target.as_deref(),
+                    ws_outcome_error_class,
+                    ws_mesh_peer.as_ref(),
+                );
 
                 // Emit the TransactionSummary for the failed upgrade so
                 // log plugins see the rejection.
@@ -1724,6 +1736,13 @@ pub(crate) async fn handle_h3_websocket(
             }
         }
     };
+
+    annotate_mesh_attempt(
+        &mut ctx,
+        current_target.as_deref(),
+        None,
+        ws_mesh_peer.as_ref(),
+    );
 
     // Backend handshake succeeded. If this request was admitted as a
     // half-open probe, record the success so the breaker can close.

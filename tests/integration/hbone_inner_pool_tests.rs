@@ -2207,35 +2207,37 @@ async fn the_production_dispatch_reuses_one_inner_connection_across_requests() {
 
 /// Issue #8094 on the HBONE caller: a target that declares no identity reports
 /// the peer its tunnel verified, on the fresh connection and on the reused
-/// inner lease alike. No other test in this file loads the metric plugins, so
-/// the route's series belong to this one.
+/// inner lease alike, for a nested HTTP/1.1 request and for a native gRPC call
+/// (issue #8114). No other test in this file loads the metric plugins, so the
+/// route's series belong to this one.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unpinned_hbone_target_reports_the_verified_peer_on_fresh_and_reused_leases() {
+    let metric_plugins = serde_json::json!([
+        {
+            "id": "hbone-peer-workload",
+            "plugin_name": "workload_metrics",
+            "scope": "global",
+            "enabled": true,
+            "config": {
+                "namespace": "default",
+                "workload_spiffe_id": format!("spiffe://{TRUST_DOMAIN}/{GATEWAY_SPIFFE}"),
+                "span_reporting_disabled": true
+            }
+        },
+        {
+            "id": "hbone-peer-prometheus",
+            "plugin_name": "prometheus_metrics",
+            "scope": "global",
+            "enabled": true,
+            "config": {}
+        }
+    ]);
     let fx = gateway_fixture_with(
         AppBehaviour::Ok,
         true,
         65_536,
         false,
-        serde_json::json!([
-            {
-                "id": "hbone-peer-workload",
-                "plugin_name": "workload_metrics",
-                "scope": "global",
-                "enabled": true,
-                "config": {
-                    "namespace": "default",
-                    "workload_spiffe_id": format!("spiffe://{TRUST_DOMAIN}/{GATEWAY_SPIFFE}"),
-                    "span_reporting_disabled": true
-                }
-            },
-            {
-                "id": "hbone-peer-prometheus",
-                "plugin_name": "prometheus_metrics",
-                "scope": "global",
-                "enabled": true,
-                "config": {}
-            }
-        ]),
+        metric_plugins.clone(),
     )
     .await;
     for _ in 0..2 {
@@ -2272,6 +2274,49 @@ async fn an_unpinned_hbone_target_reports_the_verified_peer_on_fresh_and_reused_
     assert_eq!(lines.len(), 1, "one label set: {lines:?}");
     let principal = format!("destination_principal=\"spiffe://{TRUST_DOMAIN}/{PEER_SPIFFE}\"");
     assert!(lines[0].contains(&principal), "{lines:?}");
+
+    let grpc = gateway_fixture_with(
+        AppBehaviour::H2c { goaway_after: 0 },
+        true,
+        65_536,
+        false,
+        metric_plugins,
+    )
+    .await;
+    let stream = TcpStream::connect(grpc.frontend)
+        .await
+        .expect("connect to the gateway frontend");
+    let (mut sender, connection) =
+        hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .expect("frontend h2c handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    for _ in 0..2 {
+        assert_eq!(
+            send_rpc(&mut sender).await.expect("gateway rpc"),
+            StatusCode::OK
+        );
+        wait_for_pooled(grpc.inner_pool(), 1).await;
+    }
+    assert_eq!(
+        grpc.inner_pool().stats().h2_hits,
+        1,
+        "the second is a reuse"
+    );
+    tokio::time::timeout(DEADLINE, async {
+        while counted(&series()) < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both gRPC calls are counted");
+    let lines = series();
+    assert!(
+        lines.iter().all(|line| line.contains(&principal)),
+        "{lines:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
