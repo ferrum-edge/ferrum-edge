@@ -1196,6 +1196,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `backend_read_timeout_ms` (or set `0`) on routes that carry such idle
   server or bidirectional streams.
 
+- **Another container can no longer take over a sidecar's ports while the sidecar
+  restarts (#8115).** The containers of an injected pod share one network
+  namespace, so a process that bound `15006` or `15001` while the sidecar was
+  down received the redirected connections. The capture init container now adds
+  `iptables` and `ip6tables` rules that let only `FERRUM_MESH_PROXY_UID` accept
+  connections on `15001`, `15006`, and the probe (`15020`) and metrics (`9000`)
+  ports when they are left out of inbound capture. **Breaking** for a pod whose
+  application listens on one of these ports. See the upgrade guide.
+
 - **`waf` form-decodes the `_charset_` field before it reads the charset.**
   `FE-ENCODING-001` compared the field name and the charset label of a form as
   raw bytes. Both are now decoded as a server decodes them. In a multipart form
