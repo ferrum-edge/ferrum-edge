@@ -1085,7 +1085,7 @@ See [docs/http3.md](http3.md) for the full HTTP/3 dispatch model, cross-protocol
 | `FERRUM_TCP_IDLE_TIMEOUT_SECONDS` | No | `300` | Default TCP idle timeout; `0` disables |
 | `FERRUM_TCP_HALF_CLOSE_MAX_WAIT_SECONDS` | No | `300` | Hard cap for TCP half-close drain; the userspace `copy_bidirectional` fast path requires this, `FERRUM_TCP_IDLE_TIMEOUT_SECONDS`, `backend_read_timeout_ms`, and `backend_write_timeout_ms` all set to `0`. Linux splice paths enforce these bounds inline and do not require disabling them. |
 | `FERRUM_UDP_MAX_SESSIONS` | No | `10000` | Maximum concurrent UDP sessions per proxy. Also the process-wide ceiling on concurrent EgressGateway external-UDP relay sessions (`udp`-marked mesh CONNECTs to a `ServiceEntry`-admitted external destination); over-cap CONNECTs are rejected with `503` |
-| `FERRUM_UDP_CLEANUP_INTERVAL_SECONDS` | No | `10` | UDP session cleanup interval |
+| `FERRUM_UDP_CLEANUP_INTERVAL_SECONDS` | No | `10` | How often idle UDP sessions are removed, and UDP and DTLS sessions are checked for a [withdrawn target](tcp_udp_proxy.md#when-a-sessions-target-is-withdrawn) |
 | `FERRUM_UDP_RECVMMSG_BATCH_SIZE` | No | `64` | Linux `recvmmsg` receive batch size; clamped 1..1024 |
 | `FERRUM_DTLS_CERT_PATH` | No | — | Leaf-first PEM certificate bundle for frontend DTLS termination. Also the source `mesh` mode uses for UDP listeners that terminate DTLS (a NodeWaypoint `dtls` service port); `FERRUM_FRONTEND_TLS_CERT_PATH` is deliberately NOT reused there, because on a mesh proxy it is the inbound TCP listener's server identity. The ECDSA P-256/P-384 leaf must match `FERRUM_DTLS_KEY_PATH`; the complete chain is transmitted in configured order. Refused while `FERRUM_FIPS_MODE=enforce` — see [FIPS mode](fips.md#dtls-why-the-whole-transport-is-refused) |
 | `FERRUM_DTLS_CERT_SOURCE` | No | — | Source override for `FERRUM_DTLS_CERT_PATH`; accepts path, `file://`, inline PEM, or provider URI |
@@ -1885,7 +1885,7 @@ The mesh provider reads the CP-delivered `mesh.services` and `mesh.workloads` sn
 
 Discovered targets are merged with any statically defined `targets`. If the provider is unreachable, the upstream keeps its last-known targets — but only for a **bounded** window.
 
-New requests stop using a target as soon as discovery withdraws it. An open [CONNECT-UDP tunnel](http3.md#when-a-destination-is-withdrawn) to it ends when discovery has left the target out for 60 seconds.
+New requests and sessions stop using a target as soon as discovery withdraws it. An open [CONNECT-UDP tunnel](http3.md#when-a-destination-is-withdrawn) or [UDP or DTLS proxy session](tcp_udp_proxy.md#when-a-sessions-target-is-withdrawn) to it ends when discovery has left the target out for 60 seconds.
 
 #### Bounded staleness and expiry policy
 

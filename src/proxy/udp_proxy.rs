@@ -28,6 +28,7 @@ use crate::udp_profile::BatchField;
 
 use bytes::Bytes;
 use dashmap::DashMap;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -55,6 +56,7 @@ use crate::proxy::datagram_client_address::{
 use crate::proxy::stream_error::{
     StreamSetupError, StreamSetupKind, find_stream_setup_error, stream_dns_setup_error,
 };
+use crate::proxy::target_presence::{SessionTarget, SessionTargetEnd, TargetLookups};
 use crate::proxy::udp_port_handoff::UdpPortHold;
 use crate::proxy::{HalfOpenProbeGuard, LoadBalancerConnectionGuard};
 use crate::request_epoch::{RequestEpoch, RequestEpochStore};
@@ -544,6 +546,10 @@ struct UdpSession {
     connected_wall_at: crate::time_compat::UtcTimestamp,
     /// Backend target for logging (e.g., "10.0.2.10:5353").
     backend_target: String,
+    /// Follows that target through later configuration and discovery. Locked
+    /// only by the periodic session cleanup, never for a datagram. `None` only
+    /// for directly constructed test sessions.
+    route_target: Option<std::sync::Mutex<SessionTarget>>,
     /// DNS-resolved IP address of the backend for logging.
     backend_resolved_ip: String,
     /// SNI hostname extracted from the first DTLS ClientHello during passthrough mode.
@@ -907,6 +913,23 @@ impl UdpSession {
             ));
         }
         Ok(())
+    }
+
+    /// Why this session must end with its target, if it must. A session that is
+    /// already being retired keeps the reason it has.
+    fn target_end(
+        &self,
+        lookups: &mut TargetLookups<'_>,
+        now: Instant,
+    ) -> Option<SessionTargetEnd> {
+        if self.expired.load(Ordering::Acquire) {
+            return None;
+        }
+        self.route_target
+            .as_ref()?
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .check(lookups, now)
     }
 
     /// The bounded termination class when this session's authorization
@@ -4333,6 +4356,7 @@ pub async fn start_udp_listener_holding_port(
             node_waypoint_udp_owner,
             datagram_client_address,
             mesh_outbound_enforcement,
+            cleanup_interval_seconds,
             udp_port_hold,
         )
         .await;
@@ -4567,6 +4591,7 @@ pub async fn start_udp_listener_holding_port(
         sessions.clone(),
         metrics.clone(),
         proxy_id.clone(),
+        Arc::clone(&request_epoch),
         shutdown.clone(),
         cleanup_interval_seconds,
     );
@@ -6396,12 +6421,89 @@ where
     }
 }
 
-/// Spawn a background task that periodically removes idle UDP sessions.
-#[allow(clippy::too_many_arguments)]
+/// Metadata key naming why a UDP or DTLS proxy session ended with its target.
+/// Its values are the closed set of [`SessionTargetEnd::as_str`].
+const UDP_TERMINATION_METADATA_KEY: &str = "udp.termination_reason";
+
+/// Put the reason a session ended with its target into the metadata its
+/// disconnect summary is built from.
+fn record_session_target_end(
+    end: SessionTargetEnd,
+    session_metadata: &std::sync::Mutex<crate::plugins::MetadataMap>,
+) {
+    session_metadata
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(
+            UDP_TERMINATION_METADATA_KEY.to_string(),
+            end.as_str().to_string(),
+        );
+}
+
+/// A session that a cleanup pass removed.
+struct EndedUdpSession {
+    session_key: UdpSessionKey,
+    session: Arc<UdpSession>,
+    /// `None` for an idle session.
+    target_end: Option<SessionTargetEnd>,
+}
+
+/// One cleanup pass: end every idle session, and every session whose target is
+/// no longer in its route's pool.
+///
+/// The pass never awaits, so all of them stop relaying and give their slots back
+/// before the caller waits for the first backend close or disconnect hook.
+fn end_due_udp_sessions(
+    sessions: &SessionMap,
+    metrics: &UdpProxyMetrics,
+    current: &RequestEpoch,
+    now_ms: u64,
+) -> Vec<EndedUdpSession> {
+    let now = Instant::now();
+    let mut lookups = TargetLookups::new(current);
+    let mut due: Vec<EndedUdpSession> = Vec::new();
+    for entry in sessions.iter() {
+        let session = entry.value();
+        let last = session.last_activity.load(Ordering::Relaxed);
+        let idle = udp_idle_expired(now_ms, last, session.idle_timeout_ms);
+        let target_end = if idle {
+            None
+        } else {
+            session.target_end(&mut lookups, now)
+        };
+        if idle || target_end.is_some() {
+            // Capture the Arc so removal below is identity-aware: a session
+            // re-created at the same client address between this scan and the
+            // remove must NOT be evicted by us (it is a newer, still-live
+            // session).
+            due.push(EndedUdpSession {
+                session_key: entry.key().clone(),
+                session: Arc::clone(session),
+                target_end,
+            });
+        }
+    }
+
+    due.retain(|ended| {
+        if remove_idle_udp_session(sessions, &ended.session_key, &ended.session).is_none() {
+            return false;
+        }
+        if let Some(end) = ended.target_end {
+            record_session_target_end(end, &ended.session.metadata);
+        }
+        release_idle_udp_session(&ended.session, metrics);
+        true
+    });
+    due
+}
+
+/// Spawn a background task that periodically ends idle UDP sessions and the
+/// sessions of targets that are gone.
 fn spawn_session_cleanup(
     sessions: SessionMap,
     metrics: Arc<UdpProxyMetrics>,
     proxy_id: String,
+    request_epoch: Arc<RequestEpochStore>,
     mut shutdown: watch::Receiver<bool>,
     cleanup_interval_seconds: u64,
 ) {
@@ -6412,59 +6514,59 @@ fn spawn_session_cleanup(
             tokio::select! {
                 _ = interval.tick() => {
                     let now = coarse_epoch_millis();
-                    let mut expired: Vec<(UdpSessionKey, Arc<UdpSession>)> = Vec::new();
+                    let ended =
+                        end_due_udp_sessions(&sessions, &metrics, &request_epoch.load(), now);
 
-                    for entry in sessions.iter() {
-                        let last = entry.value().last_activity.load(Ordering::Relaxed);
-                        if udp_idle_expired(now, last, entry.value().idle_timeout_ms) {
-                            // Capture the Arc so removal below is identity-aware:
-                            // a session re-created at the same client address
-                            // between this scan and the remove must NOT be
-                            // evicted by us (it is a newer, still-live session).
-                            expired.push((entry.key().clone(), entry.value().clone()));
+                    for EndedUdpSession { session_key, session, target_end } in ended {
+                        // Close DTLS connection if active
+                        if let Some(ref dtls) = session.dtls_conn {
+                            dtls.close().await;
                         }
-                    }
-
-                    for (session_key, expired_session) in &expired {
-                        if let Some(session) =
-                            remove_idle_udp_session(&sessions, session_key, expired_session)
-                        {
-                            // Close DTLS connection if active
-                            if let Some(ref dtls) = session.dtls_conn {
-                                let _ = dtls.close().await;
+                        let client = udp_client_log_addr(session_key.client);
+                        let bs = session.bytes_sent.load(Ordering::Relaxed);
+                        let br = session.bytes_received.load(Ordering::Relaxed);
+                        let cause = match target_end {
+                            None => {
+                                debug!(
+                                    proxy_id = %proxy_id,
+                                    client = %client,
+                                    bytes_sent = bs,
+                                    bytes_received = br,
+                                    "UDP session expired (idle timeout)"
+                                );
+                                crate::plugins::DisconnectCause::IdleTimeout
                             }
-                            release_idle_udp_session(&session, &metrics);
-                            let bs = session.bytes_sent.load(Ordering::Relaxed);
-                            let br = session.bytes_received.load(Ordering::Relaxed);
-                            debug!(
-                                proxy_id = %proxy_id,
-                                client = %udp_client_log_addr(session_key.client),
-                                bytes_sent = bs,
-                                bytes_received = br,
-                                "UDP session expired (idle timeout)"
-                            );
+                            Some(end) => {
+                                debug!(
+                                    proxy_id = %session.proxy_id,
+                                    client = %client,
+                                    bytes_sent = bs,
+                                    bytes_received = br,
+                                    reason = end.as_str(),
+                                    "UDP session ended: its route no longer uses the target"
+                                );
+                                crate::plugins::DisconnectCause::GatewayPolicy
+                            }
+                        };
 
-                            emit_udp_stream_disconnect(
-                                session.plugins.as_ref(),
-                                UdpDisconnectContext {
-                                    namespace: &session.proxy_namespace,
-                                    proxy_id: &session.proxy_id,
-                                    proxy_name: session.proxy_name.as_deref(),
-                                    session: &session,
-                                    backend_scheme: session.backend_scheme,
-                                    listen_port: session.listen_port,
-                                    disconnected_ms: now,
-                                    disconnected_wall_at: crate::time_compat::UtcTimestamp::now(),
-                                    connection_error: None,
-                                    error_class: None,
-                                    disconnect_direction: None,
-                                    disconnect_cause: Some(
-                                        crate::plugins::DisconnectCause::IdleTimeout,
-                                    ),
-                                },
-                            )
-                            .await;
-                        }
+                        emit_udp_stream_disconnect(
+                            session.plugins.as_ref(),
+                            UdpDisconnectContext {
+                                namespace: &session.proxy_namespace,
+                                proxy_id: &session.proxy_id,
+                                proxy_name: session.proxy_name.as_deref(),
+                                session: &session,
+                                backend_scheme: session.backend_scheme,
+                                listen_port: session.listen_port,
+                                disconnected_ms: now,
+                                disconnected_wall_at: crate::time_compat::UtcTimestamp::now(),
+                                connection_error: None,
+                                error_class: None,
+                                disconnect_direction: None,
+                                disconnect_cause: Some(cause),
+                            },
+                        )
+                        .await;
                     }
                 }
                 _ = shutdown.changed() => {
@@ -6557,6 +6659,89 @@ pub(crate) async fn supervise_dtls_recv_loop_task(
     }
 }
 
+/// The targets of one DTLS listener's established sessions, for its periodic
+/// check. A session is added when its relay starts, and removed when it ends.
+#[derive(Default)]
+struct DtlsSessionTargets {
+    /// Locked for one insertion and one removal per session, and by the check.
+    /// Never for a datagram.
+    sessions: std::sync::Mutex<HashMap<u64, WatchedDtlsSession>>,
+    next_id: AtomicU64,
+}
+
+struct WatchedDtlsSession {
+    target: SessionTarget,
+    end: tokio::sync::oneshot::Sender<SessionTargetEnd>,
+}
+
+/// One session's entry in [`DtlsSessionTargets`], removed on drop.
+struct DtlsSessionTargetWatch {
+    targets: Arc<DtlsSessionTargets>,
+    id: u64,
+    /// Resolves when the session must end with its target.
+    ended: tokio::sync::oneshot::Receiver<SessionTargetEnd>,
+}
+
+impl DtlsSessionTargets {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, WatchedDtlsSession>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn watch(this: &Arc<Self>, target: SessionTarget) -> DtlsSessionTargetWatch {
+        let (end, ended) = tokio::sync::oneshot::channel();
+        let id = this.next_id.fetch_add(1, Ordering::Relaxed);
+        this.lock().insert(id, WatchedDtlsSession { target, end });
+        DtlsSessionTargetWatch {
+            targets: Arc::clone(this),
+            id,
+            ended,
+        }
+    }
+
+    /// Tell every session whose target is no longer in its route's pool to end.
+    fn check(&self, current: &RequestEpoch, now: Instant) {
+        let mut lookups = TargetLookups::new(current);
+        let mut sessions = self.lock();
+        let ended: Vec<(u64, SessionTargetEnd)> = sessions
+            .iter_mut()
+            .filter_map(|(id, session)| Some((*id, session.target.check(&mut lookups, now)?)))
+            .collect();
+        for (id, end) in ended {
+            if let Some(session) = sessions.remove(&id) {
+                // A session that is ending by itself no longer listens.
+                let _ = session.end.send(end);
+            }
+        }
+    }
+}
+
+impl Drop for DtlsSessionTargetWatch {
+    fn drop(&mut self) {
+        self.targets.lock().remove(&self.id);
+    }
+}
+
+/// A DTLS session that ended with its target.
+///
+/// Typed so that the disconnect summary reports a gateway decision, not a fault
+/// of either peer.
+#[derive(Debug)]
+struct DtlsSessionTargetGone(SessionTargetEnd);
+
+impl std::fmt::Display for DtlsSessionTargetGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the route no longer uses the session's target ({})",
+            self.0.as_str()
+        )
+    }
+}
+
+impl std::error::Error for DtlsSessionTargetGone {}
+
 /// Start a DTLS frontend listener that accepts encrypted client connections.
 ///
 /// Uses `DtlsServer` from the `dtls` module which demultiplexes incoming UDP
@@ -6595,6 +6780,7 @@ async fn start_dtls_frontend_listener(
     datagram_client_address: Option<Arc<DatagramClientAddressGate>>,
     mesh_outbound_enforcement:
         crate::modes::mesh::outbound_enforcement::SharedMeshOutboundEnforcement,
+    cleanup_interval_seconds: u64,
     // This listener's claim in the in-process UDP port ledger (issue #5843),
     // armed once the DTLS server's socket is bound.
     udp_port_hold: Option<UdpPortHold>,
@@ -6734,8 +6920,19 @@ async fn start_dtls_frontend_listener(
     // exits promptly during graceful drain.
     let mut global_shutdown_rx = global_shutdown;
 
+    // A DTLS session is its own task, with its own idle watchdog, so this
+    // listener has no session map to clean up. Its periodic check is only for
+    // the sessions' targets.
+    let session_targets = Arc::new(DtlsSessionTargets::default());
+    let mut target_check =
+        tokio::time::interval(Duration::from_secs(cleanup_interval_seconds.max(1)));
+    target_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = target_check.tick() => {
+                session_targets.check(&request_epoch.load(), Instant::now());
+            }
             result = server.accept() => {
                 let (client_conn, client_addr) = match result {
                     Ok(r) => r,
@@ -6814,6 +7011,7 @@ async fn start_dtls_frontend_listener(
                 let handler_overload = overload.clone();
                 let handler_mesh_outbound_enforcement =
                     Arc::clone(&mesh_outbound_enforcement);
+                let handler_session_targets = Arc::clone(&session_targets);
                 // NodeWaypoint per-datagram source attribution for this DTLS
                 // session (issue #3286); `None` for every other listener.
                 let handler_node_waypoint_source = node_waypoint_udp_source_scoping.clone();
@@ -7118,6 +7316,7 @@ async fn start_dtls_frontend_listener(
                         handler_auth_deadline,
                         &client_trust,
                         &handler_mesh_outbound_enforcement,
+                        &handler_session_targets,
                     )
                     .await;
                     let (err_msg, error_class, disconnect_cause, disconnect_direction) =
@@ -7135,7 +7334,16 @@ async fn start_dtls_frontend_listener(
                                     "DTLS client session ended: {}",
                                     e
                                 );
-                                if crate::retry::error_is_tls_close_without_notify(
+                                if e.downcast_ref::<DtlsSessionTargetGone>().is_some() {
+                                    // Neither peer failed, so there is no error
+                                    // to report. The reason is in the metadata.
+                                    (
+                                        None,
+                                        None,
+                                        Some(crate::plugins::DisconnectCause::GatewayPolicy),
+                                        None,
+                                    )
+                                } else if crate::retry::error_is_tls_close_without_notify(
                                     e.as_ref(),
                                 ) {
                                     // Same userspace-rustls teardown as TCP:
@@ -7292,6 +7500,7 @@ async fn handle_dtls_client(
     client_trust: &DtlsClientTrustFence,
     mesh_outbound_enforcement:
         &crate::modes::mesh::outbound_enforcement::SharedMeshOutboundEnforcement,
+    session_targets: &Arc<DtlsSessionTargets>,
 ) -> DtlsHandlerResult {
     let mut backend_info = DtlsBackendInfo {
         backend_target: String::new(),
@@ -7331,6 +7540,7 @@ async fn handle_dtls_client(
         auth_deadline,
         client_trust,
         mesh_outbound_enforcement,
+        session_targets,
     )
     .await;
     DtlsHandlerResult {
@@ -7980,7 +8190,7 @@ fn settle_udp_reply_task_exit(
     })
 }
 
-/// Identity-aware idle removal shared by the cleanup task and
+/// Identity-aware cleanup removal shared by the cleanup task and
 /// [`UdpAuthorizationSessionProbe`]: removes ONLY `expected` (a session
 /// re-created at the same client address after the scan is a newer, still-live
 /// generation) and marks it expired before any reference is released, so the
@@ -7997,8 +8207,8 @@ fn remove_idle_udp_session(
     Some(session)
 }
 
-/// The rest of an idle removal, after the DTLS close: stop the plain-UDP
-/// backend reply task even when no backend datagram arrives to wake `recv()`
+/// The rest of a cleanup removal: stop the backend reply task even when no
+/// backend datagram arrives to wake `recv()`
 /// (`notify_one` stores a permit, so the wakeup cannot be lost if the task has
 /// not registered yet), close hook ingress, and release the session's guards
 /// and the active-session gauge.
@@ -8544,6 +8754,7 @@ async fn handle_dtls_client_inner(
     client_trust: &DtlsClientTrustFence,
     mesh_outbound_enforcement:
         &crate::modes::mesh::outbound_enforcement::SharedMeshOutboundEnforcement,
+    session_targets: &Arc<DtlsSessionTargets>,
 ) -> Result<(), anyhow::Error> {
     // Frontend client-trust fence, before any post-admission work (issue
     // #3857). A withdrawal can land between the driver's accept handoff and
@@ -9297,6 +9508,10 @@ async fn handle_dtls_client_inner(
 
     let mut client_to_backend = client_to_backend;
     let mut backend_to_client = backend_to_client;
+    let mut target_watch = DtlsSessionTargets::watch(
+        session_targets,
+        SessionTarget::new(epoch, proxy, &backend_host, backend_port),
+    );
     let mut idle_watchdog = Box::pin(dtls_shared_idle_watchdog(shared_activity_ms, idle_timeout));
     // Absolute authorization deadline for the admitted session. Armed once and
     // never refreshed by relayed datagrams, unlike the idle watchdog beside it.
@@ -9344,6 +9559,10 @@ async fn handle_dtls_client_inner(
             // Typed and health-neutral: no expiry value, identity, or
             // certificate detail reaches the message.
             (Err(DtlsAuthorizationExpired.into()), DtlsRelayCompletion::Neither)
+        }
+        Ok(end) = &mut target_watch.ended => {
+            record_session_target_end(end, &datagram_metadata);
+            (Err(DtlsSessionTargetGone(end).into()), DtlsRelayCompletion::Neither)
         }
         result = &mut client_to_backend => (match result {
             Ok(outcome) => outcome,
@@ -9911,6 +10130,12 @@ async fn create_session(
         response_budget_remaining: crossbeam_utils::CachePadded::new(AtomicU64::new(0)),
         amplification_factor: proxy.udp_max_response_amplification_factor,
         backend_target: format!("{}:{}", backend_host, backend_port),
+        route_target: Some(std::sync::Mutex::new(SessionTarget::new(
+            epoch,
+            proxy,
+            &backend_host,
+            backend_port,
+        ))),
         backend_resolved_ip: resolved_ip.to_string(),
         sni_hostname: stream_ctx.sni_hostname.clone(),
         consumer_username,
@@ -12656,6 +12881,7 @@ impl UdpAuthorizationSessionProbe {
             response_budget_remaining: crossbeam_utils::CachePadded::new(AtomicU64::new(0)),
             amplification_factor: None,
             backend_target: backend_addr.to_string(),
+            route_target: None,
             backend_resolved_ip: backend_addr.ip().to_string(),
             sni_hostname: None,
             consumer_username: Some("probe-consumer".to_string()),
@@ -13058,6 +13284,7 @@ impl UdpEgressWriterProbe {
             response_budget_remaining: crossbeam_utils::CachePadded::new(AtomicU64::new(0)),
             amplification_factor: factor,
             backend_target: backend_addr.to_string(),
+            route_target: None,
             backend_resolved_ip: backend_addr.ip().to_string(),
             sni_hostname: None,
             consumer_username: None,
@@ -13338,6 +13565,7 @@ mod tests {
             response_budget_remaining: crossbeam_utils::CachePadded::new(AtomicU64::new(0)),
             amplification_factor: None,
             backend_target: "10.0.0.50:5353".to_string(),
+            route_target: None,
             backend_resolved_ip: "10.0.0.50".to_string(),
             sni_hostname: None,
             consumer_username: None,
@@ -14827,6 +15055,7 @@ backend_tls_verify_server_cert: false
             response_budget_remaining: crossbeam_utils::CachePadded::new(AtomicU64::new(0)),
             amplification_factor: None,
             backend_target: "10.0.0.50:5353".to_string(),
+            route_target: None,
             backend_resolved_ip: "10.0.0.50".to_string(),
             sni_hostname: None,
             consumer_username: None,

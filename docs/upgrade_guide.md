@@ -1078,6 +1078,26 @@ tunnel ends. If the provider's `poll_interval_seconds` is 60 or more, one answer
 without the target is enough. See
 [When a destination is withdrawn](http3.md#when-a-destination-is-withdrawn).
 
+### UDP and DTLS proxy sessions end when their target is withdrawn
+
+A session of a UDP or DTLS proxy now follows its target, like a CONNECT-UDP
+tunnel. It ends at the next session check (every
+`FERRUM_UDP_CLEANUP_INTERVAL_SECONDS`, 10 seconds by default) after a reload that
+takes the target out of the route's upstream or changes the route's
+`backend_host`, `backend_port`, or `dns_override`, and after service discovery has
+left the target out for 60 seconds. Before, a session kept its target until it was
+idle.
+
+**Who is affected.** Long-lived UDP and DTLS flows whose targets change. The next
+datagram of a plain UDP client opens a session on a current target, which has no
+state of the old one. A DTLS client has to handshake again. Load-balancer health
+does not end a session.
+
+**What to check.** Such a session ends with `disconnect_cause: gateway_policy` and
+the metadata key `udp.termination_reason`. A `stream_disconnect_cause` alert on
+`gateway_policy` now counts it. See
+[When a session's target is withdrawn](tcp_udp_proxy.md#when-a-sessions-target-is-withdrawn).
+
 ### Conflicting Kubernetes routes are refused instead of published (#8052)
 
 **Breaking.** The Kubernetes controller now refuses route objects whose

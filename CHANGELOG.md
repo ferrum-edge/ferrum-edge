@@ -1901,6 +1901,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selects a Sidecar with the same `ingress[]`; any other ambiguity still
   materializes nothing (#7861).
 
+- **UDP and DTLS proxy sessions follow their target.** A session kept the target
+  that was selected when it opened until it was idle, also when a reload or
+  service discovery had taken that target out of the route's upstream. The
+  periodic session check now ends it: at once after a reload that removes the
+  target or changes the route's backend or `dns_override`, and after 60 seconds of
+  continuous absence when only discovery left it out. These are the rules of
+  CONNECT-UDP tunnels. The client's next datagram, or its next DTLS handshake,
+  opens a session on a current target. Load-balancer health never ends a session.
+  The disconnect summary has `disconnect_cause: gateway_policy` and the reason in
+  `udp.termination_reason`. See the upgrade guide and
+  [docs/tcp_udp_proxy.md](docs/tcp_udp_proxy.md#when-a-sessions-target-is-withdrawn).
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a

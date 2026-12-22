@@ -201,6 +201,8 @@ use crate::config::types::{Proxy, UpstreamTarget};
 use crate::load_balancer::{LoadBalancer, LoadBalancerCacheInner, NamedTarget};
 use crate::plugins::{Plugin, RequestContext, TransactionSummary};
 use crate::proxy::ProxyState;
+pub use crate::proxy::target_presence::DISCOVERY_WITHDRAWAL_GRACE;
+use crate::proxy::target_presence::{ConfiguredPool, NewEpoch, TargetPresence};
 use crate::request_epoch::RequestEpoch;
 
 /// RFC 9298 §5: "endpoints MUST NOT send HTTP Datagrams with a UDP Proxying
@@ -222,15 +224,6 @@ const MAX_CAPSULE_HEADER_BYTES: usize = 16;
 /// observed at this cadence, so it also bounds how long a withdrawn route can
 /// keep relaying.
 const SUPERVISOR_TICK: Duration = Duration::from_secs(1);
-
-/// How long service discovery may leave a live tunnel's destination out of the
-/// route's pool before the tunnel ends.
-///
-/// This is two default poll intervals (30 seconds each). A target that one
-/// answer missed is back with the next one, so the tunnel ends only when a
-/// second answer in a row leaves the target out. It is not longer because the
-/// address of a withdrawn target can be given to another workload.
-pub const DISCOVERY_WITHDRAWAL_GRACE: Duration = Duration::from_secs(60);
 
 /// Grace given to the client-bound relay to flush and `finish()` the QUIC
 /// stream after the supervisor decides to close.
@@ -825,29 +818,6 @@ fn live_destination(
     }
 }
 
-/// What configuration contributes to a route's pool. While it is equal, the pool
-/// changes only through the targets service discovery finds.
-#[derive(PartialEq, Eq)]
-struct ConfiguredPool {
-    /// `LoadBalancer::pool_revision` of the route's upstream.
-    upstream_revision: u64,
-    subset: Option<String>,
-    /// Can name the per-port lane of the route's first pick.
-    backend_port: u16,
-}
-
-impl ConfiguredPool {
-    /// `None` when the route has no upstream, or its upstream is not published.
-    fn of(route: &Proxy, lb_snapshot: &LoadBalancerCacheInner) -> Option<Self> {
-        let balancer = lb_snapshot.balancer(&route.namespace, route.upstream_id.as_deref()?)?;
-        Some(Self {
-            upstream_revision: balancer.pool_revision,
-            subset: route.upstream_subset.clone(),
-            backend_port: route.backend_port,
-        })
-    }
-}
-
 /// Follows a live tunnel's destination through the published request epochs.
 ///
 /// See the module documentation for the rules. The supervisor calls
@@ -859,14 +829,7 @@ pub struct DestinationWatch<'a> {
     route_overrides_applied: bool,
     target: &'a ConnectUdpTarget,
     admitted_generation: u64,
-    /// Generations of the epoch that was checked last.
-    config_generation: u64,
-    lb_generation: u64,
-    /// The configured part of the pool in that epoch.
-    pool: Option<ConfiguredPool>,
-    /// When service discovery was first seen to leave the destination out of the
-    /// pool. `None` while the destination is in it.
-    absent_since: Option<Instant>,
+    presence: TargetPresence,
 }
 
 impl<'a> DestinationWatch<'a> {
@@ -882,32 +845,26 @@ impl<'a> DestinationWatch<'a> {
             route_overrides_applied,
             target,
             admitted_generation: admitted.config_generation,
-            config_generation: admitted.config_generation,
-            lb_generation: admitted.lb_generation,
-            pool: ConfiguredPool::of(route, &admitted.load_balancer),
-            absent_since: None,
+            presence: TargetPresence::admitted(admitted, route),
         }
     }
 
     /// Why the tunnel must end now, if it must.
     pub fn check(&mut self, current: &RequestEpoch, now: Instant) -> Option<SessionEnd> {
-        let reloaded = current.config_generation != self.config_generation;
-        if reloaded || current.lb_generation != self.lb_generation {
-            self.config_generation = current.config_generation;
-            self.lb_generation = current.lb_generation;
-            if let Some(end) = self.recheck(current, reloaded, now) {
-                return Some(end);
-            }
+        if let Some(epoch) = self.presence.advance(current)
+            && let Some(end) = self.recheck(current, epoch, now)
+        {
+            return Some(end);
         }
-        self.absent_since
-            .is_some_and(|since| now.saturating_duration_since(since) >= DISCOVERY_WITHDRAWAL_GRACE)
+        self.presence
+            .absent_too_long(now)
             .then_some(SessionEnd::TargetWithdrawn)
     }
 
     fn recheck(
         &mut self,
         current: &RequestEpoch,
-        reloaded: bool,
+        epoch: NewEpoch,
         now: Instant,
     ) -> Option<SessionEnd> {
         let route = if current.config_generation == self.admitted_generation {
@@ -947,22 +904,17 @@ impl<'a> DestinationWatch<'a> {
             live
         };
 
-        let pool = ConfiguredPool::of(route, &current.load_balancer);
-        let reconfigured = reloaded && (pool.is_none() || pool != self.pool);
-        self.pool = pool;
-        match live_destination(route, &current.load_balancer, self.target) {
-            LiveDestination::InPool => self.absent_since = None,
+        let listed = match live_destination(route, &current.load_balancer, self.target) {
+            LiveDestination::InPool => true,
+            LiveDestination::NotInPool => false,
             LiveDestination::TransportRequired => {
                 return Some(SessionEnd::TargetTransportChanged);
             }
-            LiveDestination::NotInPool if reconfigured => {
-                return Some(SessionEnd::RouteWithdrawn);
-            }
-            LiveDestination::NotInPool => {
-                self.absent_since.get_or_insert(now);
-            }
-        }
-        None
+        };
+        let pool = ConfiguredPool::of(route, &current.load_balancer);
+        self.presence
+            .record(epoch, pool, listed, now)
+            .then_some(SessionEnd::RouteWithdrawn)
     }
 }
 

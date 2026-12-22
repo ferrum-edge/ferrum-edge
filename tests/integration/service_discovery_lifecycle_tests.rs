@@ -7,6 +7,9 @@
 //! The discovery health registry is process-global, so every test here runs
 //! under one serializing mutex and resets the registry before it starts.
 
+// Under this module so that the existing CI shard filter runs it.
+mod session_target_tests;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -3065,6 +3068,15 @@ impl Drop for UpstreamEditGateway {
 
 impl UpstreamEditGateway {
     async fn start() -> Self {
+        Self::start_with(Default::default(), |_| {}).await
+    }
+
+    /// [`Self::start`] with `env`, and with `edit` applied to the configuration.
+    /// Pool warmup is always off.
+    async fn start_with(
+        env: ferrum_edge::config::EnvConfig,
+        edit: impl FnOnce(&mut GatewayConfig),
+    ) -> Self {
         let registry = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())
             .respond_with(wiremock::ResponseTemplate::new(500))
@@ -3117,13 +3129,14 @@ impl UpstreamEditGateway {
                 .unwrap(),
             );
         }
+        edit(&mut config);
         config.normalize_fields();
         let (state, handles) = ferrum_edge::proxy::ProxyState::new(
             config,
             DnsCache::new(Default::default()),
             ferrum_edge::config::EnvConfig {
                 pool_warmup_enabled: false,
-                ..Default::default()
+                ..env
             },
             None,
             None,

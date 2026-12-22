@@ -527,6 +527,7 @@ pub const BUILTIN_SAFE_METADATA_KEYS: &[&str] = &[
     "trace_sampled",
     "traceparent",
     "tracestate",
+    "udp.termination_reason",
     "waf.action",
     "waf.block_reason",
     "waf.body_too_large",

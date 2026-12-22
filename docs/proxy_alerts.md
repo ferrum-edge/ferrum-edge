@@ -246,7 +246,7 @@ Counts transactions whose `error_class` (or HTTP `body_error_class`) matches one
 }
 ```
 
-Counts stream disconnects whose `disconnect_cause` matches one of `causes`. Stream-only (TCP / UDP / DTLS / WebSocket). Causes: `idle_timeout`, `recv_error`, `backend_error`, `graceful_shutdown`, `gateway_policy`. WebSocket sessions derive the cause from their disconnect summary: gateway policy closes (the core-published `websocket.termination_reason` is `credential_expired`, `trust_withdrawn`, or `max_lifetime`) map to `gateway_policy` even though they carry no relay error, clean peer closes and gateway drain map to `graceful_shutdown`, read-write / close-grace timeouts map to `idle_timeout`, backend-to-client failures map to `backend_error`, and client-side/unknown failures map to `recv_error`.
+Counts stream disconnects whose `disconnect_cause` matches one of `causes`. Stream-only (TCP / UDP / DTLS / WebSocket). Causes: `idle_timeout`, `recv_error`, `backend_error`, `graceful_shutdown`, `gateway_policy`. A UDP or DTLS session that ends because its [target was withdrawn](tcp_udp_proxy.md#when-a-sessions-target-is-withdrawn) counts as `gateway_policy`. WebSocket sessions derive the cause from their disconnect summary: gateway policy closes (the core-published `websocket.termination_reason` is `credential_expired`, `trust_withdrawn`, or `max_lifetime`) map to `gateway_policy` even though they carry no relay error, clean peer closes and gateway drain map to `graceful_shutdown`, read-write / close-grace timeouts map to `idle_timeout`, backend-to-client failures map to `backend_error`, and client-side/unknown failures map to `recv_error`.
 
 ### Cooldown and recovery
 

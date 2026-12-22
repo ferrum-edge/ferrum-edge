@@ -957,7 +957,7 @@ A trusted L4 load balancer in front of the gateway is therefore not collapsed in
 UDP is connectionless, so the gateway tracks sessions by client source address (`SocketAddr`). Each unique client gets a dedicated backend socket for reply routing.
 
 - **Session creation**: First datagram from a new client creates a session
-- **Session cleanup**: Background task runs every `FERRUM_UDP_CLEANUP_INTERVAL_SECONDS` (default 10s), removing sessions idle longer than `udp_idle_timeout_seconds`. Idle activity and session `duration_ms` use a coarse process-monotonic clock (~100 ms resolution), not UTC/`SystemTime`, so NTP or administrator wall-clock corrections neither freeze nor prematurely expire sessions. Human-readable connect/disconnect timestamps remain civil-clock values and may diverge from `duration_ms` after a clock step. The idle watermark advances only for **policy-admitted** application datagrams that are successfully forwarded client→backend or delivered backend→client (plain UDP and frontend-DTLS, including both plain and DTLS backends). Decrypted receives that `on_udp_datagram` plugins drop (for example `udp_rate_limiting`) do **not** refresh the watermark, so rejected traffic cannot retain sessions, relay tasks, sockets, or `FERRUM_UDP_MAX_SESSIONS` slots indefinitely. DTLS handshake/control remains on the crypto stack before the application relay and is unaffected.
+- **Session cleanup**: Background task runs every `FERRUM_UDP_CLEANUP_INTERVAL_SECONDS` (default 10s), removing sessions idle longer than `udp_idle_timeout_seconds` and sessions whose [target is withdrawn](#when-a-sessions-target-is-withdrawn). Idle activity and session `duration_ms` use a coarse process-monotonic clock (~100 ms resolution), not UTC/`SystemTime`, so NTP or administrator wall-clock corrections neither freeze nor prematurely expire sessions. Human-readable connect/disconnect timestamps remain civil-clock values and may diverge from `duration_ms` after a clock step. The idle watermark advances only for **policy-admitted** application datagrams that are successfully forwarded client→backend or delivered backend→client (plain UDP and frontend-DTLS, including both plain and DTLS backends). Decrypted receives that `on_udp_datagram` plugins drop (for example `udp_rate_limiting`) do **not** refresh the watermark, so rejected traffic cannot retain sessions, relay tasks, sockets, or `FERRUM_UDP_MAX_SESSIONS` slots indefinitely. DTLS handshake/control remains on the crypto stack before the application relay and is unaffected.
 - **Authorization lifetime (authenticated sessions only)**: A UDP/DTLS listener runs the full `on_stream_connect` admission chain, so a session can admit a gateway Consumer or an external identity together with that credential's own expiry. `on_stream_connect` runs **once**, at admission, and is never repeated, so an admitted session is bounded by the earliest of that credential's authoritative deadline and the finite `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` maximum. For plain UDP the maximum is anchored at **first-datagram session admission** — before the epoch resolve, the mesh egress decision, and the admission chain — so slow admission work consumes the session's own lifetime rather than extending it. Every awaitable post-admission setup stage runs under that bound (the first-datagram `on_udp_datagram` policy hooks, DNS resolution, the backend bind/connect, the backend DTLS handshake), and the plan is re-read before the session is committed: before any backend success is recorded, before the session map insert, before the reply task exists, and before the first backend send. Both directions are then enforced — the client→backend forward (the non-blocking inline admission, `last_client` fast path, the bounded hook-ingress worker, and the bounded per-session backend-send writer, which re-checks the plan at the commit after queueing) and the backend reply task. Relayed datagrams never refresh the deadline. Terminating frontend DTLS application replies complete only after the produced ciphertext datagrams are accepted by the UDP socket: the per-client driver owns every pending application `send_to` against the same absolute plan, drops that wait on expiry or cancellation (exact-deadline ties fail closed), and never flushes expired or cancelled queued application replies on shutdown. Enqueue into the DTLS driver is not a wire commit. At expiry the session's generation is marked expired before any cache or map reuse, only that exact generation is removed, sockets/tasks/channels are closed (cancelling an in-flight datagram hook), and the overload connection guard plus the listener's active-session slot are released exactly once. A setup-phase expiry releases a claimed HALF_OPEN circuit-breaker probe slot **neutrally**, so no backend is scored. The disconnect summary reports a client-side, backend-health-neutral decision carrying only the bounded `authorization.termination_reason` class (`credential_expired` or `authenticated_stream_max_lifetime`) — never an identity, credential, certificate field, expiry instant, or source address — and the same class increments the fixed-cardinality `authorization_lifetime` counters under the `stream_udp` family. **Unauthenticated UDP sessions are unaffected**: no principal was admitted, so no plan exists, no clock is read on the datagram path, and behavior is unchanged. See [stream_authorization_lifetime.md](stream_authorization_lifetime.md).
 - **Max sessions**: Limit of `FERRUM_UDP_MAX_SESSIONS` (default 10,000) concurrent sessions per proxy to prevent resource exhaustion
 - **Adaptive batching**: When `FERRUM_ADAPTIVE_BATCH_LIMIT_ENABLED=true` (default), the per-proxy recv drain limit moves across fixed internal tiers (64 / 256 / 2000 / 6000 datagrams) by observed per-proxy traffic via an EWMA — independent of `FERRUM_ADAPTIVE_BATCH_LIMIT_DEFAULT`, which only sets the limit used when adaptation is disabled or before a proxy's first sample. TCP/WebSocket tunnel copy buffers similarly adapt between `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE` (8 KiB) and `FERRUM_ADAPTIVE_BUFFER_MAX_SIZE` (256 KiB) when `FERRUM_ADAPTIVE_BUFFER_ENABLED=true`. See [configuration.md](configuration.md) for the full `FERRUM_ADAPTIVE_*` set.
@@ -990,6 +990,45 @@ interval. From session creation, or from a fully exhausted balance, that is at
 most `factor × inbound payload bytes`, plus the explicit one-unit allowance for
 each empty request. An arbitrary interval containing delayed replies must include
 their previously earned opening credit; it cannot be bounded by new input alone.
+
+### When a session's target is withdrawn
+
+A session relays to the one target that was selected when it opened. Every
+`FERRUM_UDP_CLEANUP_INTERVAL_SECONDS`, each session of a UDP or DTLS proxy is
+checked against the currently published configuration and load-balancer targets,
+and it ends when its route no longer uses that target:
+
+| Change | The session ends | `udp.termination_reason` |
+| --- | --- | --- |
+| A reload removes the target from the route's upstream, or points the route at another upstream, `backend_host`, or `backend_port` that is not the target | On the next check | `route_withdrawn` |
+| Service discovery leaves the target out of the upstream, or its targets are withdrawn as [stale](configuration.md#bounded-staleness-and-expiry-policy) | After 60 seconds of continuous absence | `target_withdrawn` |
+| A reload changes the route's `dns_override` | On the next check | `route_target_pin_changed` |
+
+The rules, and the 60 seconds, are those of
+[CONNECT-UDP tunnels](http3.md#when-a-destination-is-withdrawn): a target that
+returns in time keeps its sessions, and a reload that does not change the
+upstream or the route neither shortens nor extends the wait. A reload that
+changes the upstream's own `targets` or `service_discovery` block drops the
+discovered targets until discovery answers again, and a session to a discovered
+target can end in that window. A reload that removes the proxy still stops its
+listener, and with it every session, without waiting for the check.
+
+Load-balancer health, passive ejection, and SRV priority never end a session.
+They only choose the target of new ones.
+
+The client's next datagram opens a new session on a current target. On a
+DTLS-terminating listener the client gets a `close_notify` alert and has to
+handshake again. On a DTLS passthrough route the handshake is with the backend,
+so the client has to handshake with the new one.
+
+The disconnect summary reports `disconnect_cause: gateway_policy`, without a
+`connection_error` or an `error_class`, because neither side failed, and names
+the reason in the metadata key `udp.termination_reason`. Nothing is charged to
+the circuit breaker or passive health. The log has a debug-level record with the
+same reason.
+
+These rules are for the proxies described above. Sessions of
+[captured mesh UDP](#mesh-udp-capture-is-a-separate-datapath) keep their own.
 
 ### Mesh UDP capture is a separate datapath
 
