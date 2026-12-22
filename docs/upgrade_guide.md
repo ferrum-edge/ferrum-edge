@@ -783,6 +783,39 @@ upstream header that uses one of these names to an application-specific name.
 If an application genuinely needs one of these values, send it under an
 application-specific name.
 
+### Underscore spellings are matched in request trailers and credential strips
+
+**Behaviour change.** The comparison described in the previous section (any
+ASCII case, `_` read as `-`) now also covers:
+
+- **Request trailers.** Every name the trailer boundary refuses is refused in
+  those spellings (for example `x_api_key`, `content_type` and `grpc_*`). A
+  native trailer is dropped; a gRPC-Web request whose trailer frame carries one
+  is refused, as it already was for the hyphenated name. Other application
+  trailers are unaffected.
+- **Credential headers a plugin removes from the backend request.** `key_auth`
+  and `jwt_auth` with `hide_credentials`, `jwks_auth` and
+  `oauth2_introspection` with `forward_original_token: false`, the credential
+  strip of `mcp_gateway` and the route credentials `request_mirror` withholds.
+  `X_Api_Key` is now removed together with `X-API-Key`.
+- **Gateway-owned request headers.** `x-ratelimit-identity` (`rate_limiting`)
+  and `x-grpc-web` (`grpc_web` translation).
+
+An HTTP/1.1 or HTTP/2 request accepted as early data
+(`FERRUM_TLS_EARLY_DATA_METHODS`) reaches the backend with exactly one
+`Early-Data: 1` on every route, whichever spellings it arrived with.
+
+**Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
+refuses two names that differ only in `_` versus `-` (`x-key` and `x_key`), and
+a session header name in either spelling (`mcp_session_id`).
+
+**Who is affected.** Only a client or backend that relied on one of these
+underscore spellings, or an `mcp_gateway` server that configures such a pair.
+
+**How to fix:** for traffic, nothing to configure. Send an application value
+under an application-specific name, and keep one spelling per `mcp_gateway`
+upstream header.
+
 ### Buffered gRPC-Web responses log the backend's `grpc-message` (#8099)
 
 `metadata.grpc_message` of a buffered response translated by the `grpc_web`
@@ -918,6 +951,28 @@ The chart also checks `ferrumNamespace` against the gateway's own namespace rule
 (at most 254 letters, digits, `.`, `_` and `-`, starting with a letter or digit)
 (#8095). A value outside it now fails `helm upgrade`; before, it was rendered and
 the pod refused to start.
+
+### CONNECT-UDP routes stay inside their upstream subset and port lane
+
+**Breaking.** With `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true`, a CONNECT-UDP
+request on an upstream-backed route now reaches only the targets that ordinary
+requests on the route are balanced over:
+
+- A route with `upstream_subset` admits only the targets of that subset. While
+  the subset has no healthy member, it admits none.
+- A route whose first pick is governed by a port override (`port_overrides` for
+  its `backend_port`) admits only the targets on that port.
+
+**What 1.1.1 did.** Admission considered the upstream's whole target list.
+
+**Who is affected.** Clients that open tunnels to a target outside the route's
+subset or port lane. They now get `403`, logged with the reason
+`connect_udp_target_not_allowed`. Routes without a subset or such an override
+do not change. After a reload that moves a target out of the subset, or pins the
+route to another one, open tunnels to that target end.
+
+**How to fix.** Label the target into the route's subset, or give the clients a
+route on the subset that holds it.
 
 ### Conflicting Kubernetes routes are refused instead of published (#8052)
 

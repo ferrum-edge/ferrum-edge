@@ -257,11 +257,16 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   ended: the transaction line carries
   `hbone.udp.termination_reason` (`tunnel_closed`, `idle_timeout`, `revoked`,
   `tunnel_read_error`, `tunnel_write_error`, `tunnel_write_stalled`,
-  `app_send_error`, or `app_recv_error`). Only `tunnel_closed` and
-  `idle_timeout` record `body_completed=true`; every other ending records
-  `body_completed=false` with a `body_error_class` — for example
+  `app_send_error`, or `app_recv_error`). A ServiceWaypoint that relays to a
+  NodeWaypoint-enrolled pod has a second tunnel, to that pod's NodeWaypoint,
+  where another relay has the app socket, and records
+  `node_waypoint_closed`, `node_waypoint_read_error`,
+  `node_waypoint_write_error`, or `node_waypoint_write_stalled` when that side
+  ended first. Only `tunnel_closed`, `idle_timeout`, and
+  `node_waypoint_closed` record `body_completed=true`; every other ending
+  records `body_completed=false` with a `body_error_class` — for example
   `connection_refused` when nothing listens on the workload port and the relay
-  socket receives the ICMP port-unreachable. A socket-error ending also logs a
+  socket receives the ICMP port-unreachable. A transport-error ending also logs a
   warning, sampled to at most one per 10 seconds (the per-event detail is at
   `debug`). The destination's inbound relay is **transport-agnostic**:
   `is_udp_hbone_connect` matches the `udp` marker regardless of which listener the
