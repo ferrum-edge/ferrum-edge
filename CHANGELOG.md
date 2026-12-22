@@ -2111,6 +2111,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with mode `0700`, like `/data`. A volume an older image already created
   there keeps its root ownership; see `docs/docker.md`.
 
+- **`openapi_validator` reads multipart and form bodies one way only.** The
+  plugin validates a body and forwards the original bytes, and it accepted
+  multipart forms that servers read differently. It now refuses them with its
+  normal request error: RFC 2231 forms of `boundary` and `name`, a boundary
+  anywhere but on its own CRLF-delimited line, text before the first part or
+  after the last, bare CR or LF in part headers, escaped or encoded field
+  names, `filename=""` on a part with content, `filename*` on a JSON or XML
+  part, and a `Content-Transfer-Encoding` other than `7bit`, `8bit` or
+  `binary`. A backslash in a file name is now kept, as servers keep it. For
+  form and multipart bodies, an object property sent both as a single field and
+  as `deepObject` or exploded member fields is refused instead of dropping the
+  single field. Bodies from curl, browsers, `requests`, Go and common Java
+  clients are unaffected. See the
+  [upgrade guide](docs/upgrade_guide.md#openapi_validator-accepts-one-reading-of-a-multipart-or-form-body)
+  and [Multipart bodies](docs/openapi_validator.md#multipart-bodies).
+
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
   `json_schema` / `response_json_schema` deeper than 9 levels (a payload only

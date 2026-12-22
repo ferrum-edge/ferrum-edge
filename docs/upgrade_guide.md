@@ -887,6 +887,33 @@ keep-alive, HTTP/2 or HTTP/3), because each new connection now costs a full
 handshake. See
 [Session Resumption](frontend_tls.md#session-resumption).
 
+### `openapi_validator` accepts one reading of a multipart or form body
+
+**Breaking for unusual clients.** On an operation with a `multipart/form-data`
+request schema, `openapi_validator` now refuses (`400` by default in `block`
+mode) forms that servers read differently. Some of them are legal MIME:
+
+- a body that uses LF line ends, padding after a boundary, or a boundary string
+  that also occurs in the content;
+- a preamble or an epilogue (line breaks alone are fine);
+- a part sent as `quoted-printable` or `base64`;
+- a field name written as `name*=`, with a backslash, `%22`, or as an RFC 2047
+  encoded word;
+- `filename=""` on a part that has content, and `filename*` on a part whose
+  content type is JSON or XML;
+- `boundary*=`, or a comma in the boundary.
+
+On form and multipart operations, an object property with `deepObject` or
+exploded `form` encoding must arrive in that one serialization. A body that also
+carries a single field of the property's own name is refused.
+
+**How to check.** Bodies from curl, browsers, Python `requests`, Go
+`mime/multipart` and common Java clients are not affected.
+For a client that builds multipart bodies by hand, set
+`enforcement_mode: log_only` first and look for
+`openapi_validator.request_error` in the transaction log. The accepted form is
+described in [Multipart bodies](openapi_validator.md#multipart-bodies).
+
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
 **Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
