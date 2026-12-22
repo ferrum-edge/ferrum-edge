@@ -458,6 +458,15 @@ their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
 it, where 1.1.1 could merge them. To keep a route off a listener, give its
 parentRef a `sectionName` or `port`.
 
+**Proxy IDs change.** Such a route also gets a new proxy ID on the listener it
+already served. A route served on one listener uses the short ID
+`gwapi-route-<ns>-<name>-httproute-<rule>` (`grpcroute` for a GRPCRoute, plus
+the match index when a rule has several matches). A route served on several
+listeners adds `-host<n>-listener-<digest>` for each one, including the first.
+Dashboards, alerts and log queries that name the old ID (the `proxy_id` metric
+label and log field) need the new one, and per-proxy runtime state such as
+circuit breakers and passive health starts fresh under it.
+
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
 **Breaking.** When an enabled `response_transformer` instance that has body
@@ -597,11 +606,11 @@ handshake fields.
 
 **Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
 refuses these spellings as it already refused the hyphenated names, so a
-configuration with, for example, a `proxy_authorization` or `TE` upstream
-header now fails plugin construction (the OpenAPI bridge already refused them).
-Headers that a `serverless_function` `pre_proxy` response asks to add to the
-backend request are dropped under such names, as the hyphenated names already
-were.
+configuration with, for example, a `proxy_authorization` or `transfer_encoding`
+upstream header now fails plugin construction (the OpenAPI bridge already
+refused them). Headers that a `serverless_function` `pre_proxy` response asks to
+add to the backend request are dropped under such names, as the hyphenated names
+already were.
 
 **Who is affected.** Only a client or plugin that relied on sending such a
 field to the backend. CGI-style backends (Rack, WSGI, PHP-FPM) read these
@@ -679,13 +688,16 @@ TLS listeners from a Kubernetes-controller control plane:
   data plane needs on its listener certificate Secrets:
   `gatewayApi.secretReaderRbac.enabled=true` (mode `dp` only, off by default)
   renders one `Role` and `RoleBinding` per `gatewayApi.secretReaderRbac.secrets`
-  entry. List the listener Secrets in each entry's `resourceNames`; an empty
-  list grants `get` on every Secret in that namespace. If you added this RBAC
-  by hand, you can keep it or move it to the chart; delete the hand-made objects
+  entry. List the listener Secrets in each entry's `resourceNames`. An entry
+  without them fails render unless it sets `allowAllSecrets: true`, which grants
+  `get` on every Secret in that namespace (#8095). If you added this RBAC by
+  hand, you can keep it or move it to the chart; delete the hand-made objects
   after the chart's are in place. The chart refuses the grant for the shared
   `default` ServiceAccount, and an entry without a namespace while
   `ferrumNamespace` is unset (it cannot see a `FERRUM_NAMESPACE` set through a
-  `ferrum.conf` or `extraEnv`).
+  `ferrum.conf`) or is not a valid Kubernetes namespace name. If you tried
+  this grant from an unreleased chart with an empty `resourceNames`, add the
+  Secret names, or the opt-in, before upgrading.
 - **Withdrawn listeners are visible.** A data plane exports
   `ferrum_frontend_tls_withdrawn_listeners{reason="retrying"|"invalid"}`, and
   the chart's PrometheusRule adds `FerrumGatewayListenerCertificateWithdrawn`
@@ -706,6 +718,11 @@ TLS listeners from a Kubernetes-controller control plane:
   control plane (TCP, TLS and HTTP/2 handshakes) now fails after 20 seconds,
   so a control plane that stalls a handshake makes the data plane fail over
   instead of waiting forever. No configuration change is needed.
+
+The chart also checks `ferrumNamespace` against the gateway's own namespace rule
+(at most 254 letters, digits, `.`, `_` and `-`, starting with a letter or digit)
+(#8095). A value outside it now fails `helm upgrade`; before, it was rendered and
+the pod refused to start.
 
 ### Conflicting Kubernetes routes are refused instead of published (#8052)
 
