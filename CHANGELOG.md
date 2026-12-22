@@ -1121,6 +1121,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not close it; a route's proxy-scoped plugins can still trail it. Pass the flag only while no live node polls the
   database, as `docs/admin_backup_restore.md` describes.
 
+- **`request_transformer` body rules apply to every JSON body or refuse it.** A
+  JSON body the rules cannot read (a `Content-Encoding` other than `identity`,
+  a charset other than UTF-8, or bytes that are not one UTF-8 JSON document) is
+  now refused with `400` instead of being forwarded without the configured
+  changes. Add `compression` with `decompress_request: true` to accept
+  compressed uploads. See `docs/upgrade_guide.md`.
+
 - **One non-numeric MongoDB `config_changes.sequence` no longer fails every
   Admin write with `503 sequence_unavailable` (#7727).** BSON sorts a string
   (or any non-numeric value) above every number, so a single hand-written row

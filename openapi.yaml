@@ -33427,6 +33427,8 @@ components:
         neither). Every configured header `value` must be a valid HTTP
         `HeaderValue` (same complete syntax accepted at H1/H2/H3 emission),
         including rejection of CR/LF and other forbidden control bytes.
+        With body rules, a JSON body that is content-coded, declared in a
+        charset other than UTF-8, or not one JSON document is refused with 400.
         Unknown operations / targets and missing required fields are also
         rejected. Every rule must set an explicit `target` (`header`,
         `query`, or `body`); there is no default.
