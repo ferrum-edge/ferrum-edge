@@ -467,6 +467,27 @@ Dashboards, alerts and log queries that name the old ID (the `proxy_id` metric
 label and log field) need the new one, and per-proxy runtime state such as
 circuit breakers and passive health starts fresh under it.
 
+### Requests in an HTTP version the backend does not serve have their own error class
+
+A gRPC request to a backend that serves only HTTP/1.1, and any other request or
+WebSocket upgrade to a backend that serves only HTTP/2, still fails with the same
+status as before. What changes is how the failure is recorded:
+
+- `error_class` in transaction logs, alert rules and
+  `ferrum_requests_total{error_class}` is `backend_protocol_mismatch`. These
+  failures were `connection_refused` or `tls_error` for gRPC, and
+  `protocol_error` or another transport class for HTTP/1.1. The set of possible
+  values grows by one.
+- They no longer count toward the circuit breaker, passive health checks,
+  load-balancer penalties or adaptive concurrency.
+
+**What to do:** if an alert or dashboard matched the old classes to find a route
+whose `backend_scheme` or upstream does not serve the protocol its clients use,
+add `backend_protocol_mismatch`. If you relied on the circuit breaker to stop such
+a route, fix the route instead: the breaker no longer opens for it. Exhaustive
+`error_class` lists in log pipelines need the new value. A backend that refuses,
+drops or times out connections is accounted for as before.
+
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
 **Breaking.** When an enabled `response_transformer` instance that has body

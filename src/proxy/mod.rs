@@ -1284,6 +1284,7 @@ fn gateway_hbone_mtls_observed(error_class: Option<retry::ErrorClass>) -> bool {
                 | retry::ErrorClass::DispatchPolicyRejected
                 | retry::ErrorClass::BackendConnectionLimit
                 | retry::ErrorClass::TrustWithdrawn
+                | retry::ErrorClass::BackendProtocolMismatch
                 | retry::ErrorClass::RequestError
                 | retry::ErrorClass::RequestBodyTooLarge
                 | retry::ErrorClass::RequestHeaderTooLarge
@@ -3806,6 +3807,31 @@ fn mark_hbone_unsupported_for_backend_target(
 ) {
     let capability_proxy = resolve_backend_capability_proxy_for_target(proxy, upstream_target);
     registry.mark_hbone_unsupported(capability_proxy.as_ref(), upstream_target);
+}
+
+/// The target answered HTTP/1.1. See
+/// [`BackendCapabilityRegistry::note_http1_answer`]; dispatchers call this once
+/// per new backend connection.
+#[inline(never)]
+pub(crate) fn note_http1_answer_for_backend_target(
+    registry: &BackendCapabilityRegistry,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+) {
+    let capability_proxy = resolve_backend_capability_proxy_for_target(proxy, upstream_target);
+    registry.note_http1_answer(capability_proxy.as_ref(), upstream_target);
+}
+
+/// The target completed an HTTP/2 handshake. Counterpart of
+/// [`note_http1_answer_for_backend_target`] for the native gRPC transports.
+#[inline(never)]
+pub(crate) fn note_http2_handshake_for_backend_target(
+    registry: &BackendCapabilityRegistry,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+) {
+    let capability_proxy = resolve_backend_capability_proxy_for_target(proxy, upstream_target);
+    registry.note_http2_handshake(capability_proxy.as_ref(), upstream_target);
 }
 
 /// True when an `ErrorClass` represents an H3 / QUIC transport-level
@@ -12072,6 +12098,9 @@ impl ProxyState {
         let backend_capabilities = Arc::new(BackendCapabilityRegistry::with_shard_amount(
             pool_shard_amount,
         ));
+        // The gRPC pool judges a failed cleartext handshake against the HTTP
+        // versions the target has already served, and records a completed one.
+        grpc_pool.attach_backend_capabilities(backend_capabilities.clone());
         let backend_capabilities_refresh = Arc::new(RefreshCoalescer::new());
         let connection_pool = Arc::new(ConnectionPool::new_with_svid_generation_and_shared_crls(
             global_pool_config.clone(),
@@ -13362,6 +13391,10 @@ impl ProxyState {
         let previous_tcp_verdict_unconfirmed =
             previous.map(|record| record.plain_http.tcp_verdict_unconfirmed);
         let previous_h3 = previous.map(|record| record.plain_http.h3);
+        // Evidence from earlier probes and live traffic outlives this probe.
+        if let Some(previous) = previous {
+            record.observed = Arc::clone(&previous.observed);
+        }
 
         match scheme {
             BackendScheme::Http => {
@@ -13543,6 +13576,7 @@ impl ProxyState {
         {
             Ok(Ok(_)) => {
                 record.grpc_transport.h2c = ProtocolSupport::Supported;
+                record.observed.note_http2();
             }
             Ok(Err(err)) => {
                 record.grpc_transport.h2c = ProtocolSupport::Unsupported;
@@ -13595,6 +13629,7 @@ impl ProxyState {
                 record.plain_http.h2_tls = ProtocolSupport::Supported;
                 record.grpc_transport.h2_tls = ProtocolSupport::Supported;
                 record.plain_http.tcp_verdict_unconfirmed = false;
+                record.observed.note_http2();
             }
             Ok(Err(http2_pool::Http2PoolError::BackendSelectedHttp1 { .. })) => {
                 record.plain_http.h1 = ProtocolSupport::Supported;
@@ -18757,6 +18792,14 @@ async fn handle_websocket_request_authenticated(
         match ws_dial_result {
             Ok(handshake) => {
                 ctx.record_backend_attempt(None, true, handshake.backend_upgrade_status());
+                // A direct upgrade is an HTTP/1.1 exchange the backend answered.
+                if matches!(handshake, WsBackendHandshake::Direct(_)) {
+                    note_http1_answer_for_backend_target(
+                        &state.backend_capabilities,
+                        &proxy,
+                        current_target.as_deref(),
+                    );
+                }
                 backend_conn_guard = conn_slot;
                 break handshake;
             }
@@ -18780,13 +18823,23 @@ async fn handle_websocket_request_authenticated(
                 // tungstenite::Error::Http / Protocol) do NOT replay under
                 // `retry_on_connect_failure` and do NOT charge passive
                 // health as a connect-class failure.
-                let ws_error_class = retry::classify_boxed_setup_error(e.as_ref());
+                let ws_transport_class = retry::classify_boxed_setup_error(e.as_ref());
+                // The upgrade is an HTTP/1.1 request, so a backend that serves
+                // only HTTP/2 cannot answer it. The wire facts below stay those
+                // of the transport class.
+                let ws_error_class = backend_dispatch::attribute_http1_dispatch_failure(
+                    &state.backend_capabilities,
+                    &proxy,
+                    current_target.as_deref(),
+                    e.as_ref(),
+                    ws_transport_class,
+                );
                 https_to_plaintext::maybe_warn_https_to_plaintext_backend(
                     &proxy,
                     strip_query_params(&current_backend_url),
                     e.as_ref(),
                 );
-                let ws_is_pre_wire = !retry::request_reached_wire(ws_error_class);
+                let ws_is_pre_wire = !retry::request_reached_wire(ws_transport_class);
                 // Client-visible status for this failure, shared by the wire
                 // response, request/status metrics, the transaction log, the
                 // circuit breaker and backend admission so they cannot diverge:
@@ -18818,7 +18871,7 @@ async fn handle_websocket_request_authenticated(
                     ctx.record_backend_attempt(
                         ws_outcome_error_class,
                         // An egress-policy refusal never dialed (issue #7645).
-                        retry::transport_failure_reached_wire(ws_error_class),
+                        retry::transport_failure_reached_wire(ws_transport_class),
                         ws_backend_refusal
                             .as_ref()
                             .map(|refusal| refusal.status.as_u16()),
@@ -18911,12 +18964,12 @@ async fn handle_websocket_request_authenticated(
                         &proxy.id,
                         current_cb_target_key.as_deref(),
                     ) {
-                        cb.settle(
+                        backend_dispatch::settle_circuit_breaker_attempt_failure(
+                            &cb,
+                            ws_failure_status.as_u16(),
+                            ws_is_pre_wire,
+                            Some(ws_error_class),
                             cb_probe.take_slot(),
-                            BreakerOutcome::Failure {
-                                status_code: ws_failure_status.as_u16(),
-                                connection_error: ws_is_pre_wire,
-                            },
                         );
                         cb_failure_already_recorded = true;
                     }
@@ -19125,19 +19178,19 @@ async fn handle_websocket_request_authenticated(
                             None,
                             cb_probe.take_slot(),
                         );
-                    } else if ws_egress_denied {
-                        // Gateway-side egress denial dialed no backend: release any
-                        // admitted HALF_OPEN probe slot NEUTRALLY (no failure count)
-                        // so the breaker can recover, rather than leaking it by
-                        // skipping the record entirely.
-                        cb.settle(cb_probe.take_slot(), BreakerOutcome::Neutral);
                     } else {
-                        cb.settle(
+                        // A class without a backend-health signal (an egress
+                        // denial that dialed nothing, an ambient connection cap,
+                        // a protocol the backend does not serve) releases any
+                        // admitted HALF_OPEN probe slot NEUTRALLY, so the breaker
+                        // can recover, rather than leaking it by skipping the
+                        // record entirely.
+                        backend_dispatch::settle_circuit_breaker_attempt_failure(
+                            &cb,
+                            ws_failure_status.as_u16(),
+                            ws_is_pre_wire,
+                            Some(ws_error_class),
                             cb_probe.take_slot(),
-                            BreakerOutcome::Failure {
-                                status_code: ws_failure_status.as_u16(),
-                                connection_error: ws_is_pre_wire,
-                            },
                         );
                     }
                 }
@@ -54668,13 +54721,20 @@ pub(crate) async fn proxy_to_backend_retry(
                     buffered_trailers: None,
                 };
             }
-            let error_class = retry::classify_reqwest_error(&e);
-            if error_class == retry::ErrorClass::TlsError {
+            let transport_class = retry::classify_reqwest_error(&e);
+            if transport_class == retry::ErrorClass::TlsError {
                 crate::diagnostic_ref::note_backend_tls_failure(request_ctx.diagnostic_slot(), &e);
             }
-            if error_class == retry::ErrorClass::PortExhaustion {
+            if transport_class == retry::ErrorClass::PortExhaustion {
                 state.overload.record_port_exhaustion();
             }
+            let error_class = backend_dispatch::attribute_http1_dispatch_failure(
+                &state.backend_capabilities,
+                proxy,
+                upstream_target,
+                &e,
+                transport_class,
+            );
             // Drive `error_kind`, status, body, and `connection_error` from
             // `ErrorClass` (see comment on the corresponding initial-attempt
             // branch in `proxy_to_backend`). Critically: a connect-class
@@ -54696,7 +54756,7 @@ pub(crate) async fn proxy_to_backend_retry(
                 error = %e,
                 "Backend retry request failed"
             );
-            http_backend_dispatch_error_response(error_class, resolved_ip.clone())
+            http1_dispatch_error_response(transport_class, error_class, resolved_ip.clone())
         }
     }
 }
@@ -55616,19 +55676,31 @@ fn record_h2_pool_admission_failure(
     started_at: &Instant,
     err: &http2_pool::Http2PoolError,
 ) {
+    // Record the REAL classified class (not a hard-coded ConnectionPoolError):
+    // a gateway-side egress denial (DispatchPolicyRejected — a hostname /
+    // dns_override that resolves or rebinds to a blocked IP) dialed no
+    // backend, so it must be neutral. `client_side_no_backend_signal` skips
+    // the adaptive-concurrency shrink for that class, and the connect flag is
+    // derived from `request_reached_wire` so it isn't charged as a connect
+    // failure either.
+    let class = http2_pool::classify_http2_pool_error(err);
+    record_pool_admission_failure_as(permits, started_at, class, class);
+}
+
+/// [`record_h2_pool_admission_failure`] for a failure already classified: the
+/// connect flag comes from what the dial saw (`transport_class`) and the
+/// attribution from `error_class`.
+fn record_pool_admission_failure_as(
+    permits: &mut Option<BackendAdmissionPermitSet>,
+    started_at: &Instant,
+    transport_class: retry::ErrorClass,
+    error_class: retry::ErrorClass,
+) {
     if let Some(permits) = permits.take() {
-        // Record the REAL classified class (not a hard-coded ConnectionPoolError):
-        // a gateway-side egress denial (DispatchPolicyRejected — a hostname /
-        // dns_override that resolves or rebinds to a blocked IP) dialed no
-        // backend, so it must be neutral. `client_side_no_backend_signal` skips
-        // the adaptive-concurrency shrink for that class, and the connect flag is
-        // derived from `request_reached_wire` so it isn't charged as a connect
-        // failure either.
-        let class = http2_pool::classify_http2_pool_error(err);
         permits.record_backend_outcome(BackendAdmissionOutcome {
             response_status: 502,
-            connection_error: !retry::request_reached_wire(class),
-            error_class: Some(class),
+            connection_error: !retry::request_reached_wire(transport_class),
+            error_class: Some(error_class),
             backend_elapsed: started_at.elapsed(),
         });
     }
@@ -55914,6 +55986,22 @@ pub(crate) fn http_backend_dispatch_error_response(
         request_on_wire: retry::transport_failure_reached_wire(error_class),
         buffered_trailers: None,
     }
+}
+
+/// [`http_backend_dispatch_error_response`] for an HTTP/1.1 dispatch: the
+/// status, body, and wire facts come from `transport_class`, what the exchange
+/// saw, and the reported class is `error_class`, its attribution
+/// ([`backend_dispatch::attribute_http1_dispatch_failure`]). A mismatch is
+/// found after the request head was written, so it must never look like a
+/// connect failure a retry may replay.
+pub(crate) fn http1_dispatch_error_response(
+    transport_class: retry::ErrorClass,
+    error_class: retry::ErrorClass,
+    resolved_ip: Option<String>,
+) -> retry::BackendResponse {
+    let mut response = http_backend_dispatch_error_response(transport_class, resolved_ip);
+    response.error_class = Some(error_class);
+    response
 }
 
 /// Status + `ErrorClass` for a reqwest body-read failure on an eager-buffering
@@ -59250,13 +59338,20 @@ async fn proxy_to_backend(
                     backend_admission_permits,
                 );
             }
-            let error_class = retry::classify_reqwest_error(&e);
-            if error_class == retry::ErrorClass::TlsError {
+            let transport_class = retry::classify_reqwest_error(&e);
+            if transport_class == retry::ErrorClass::TlsError {
                 crate::diagnostic_ref::note_backend_tls_failure(request_ctx.diagnostic_slot(), &e);
             }
-            if error_class == retry::ErrorClass::PortExhaustion {
+            if transport_class == retry::ErrorClass::PortExhaustion {
                 state.overload.record_port_exhaustion();
             }
+            let error_class = backend_dispatch::attribute_http1_dispatch_failure(
+                &state.backend_capabilities,
+                proxy,
+                upstream_target,
+                &e,
+                transport_class,
+            );
             // Drive `error_kind`, status, body, and `connection_error` from
             // the same `ErrorClass` rather than re-deriving them from
             // `e.is_connect()` / `e.is_timeout()`. The reqwest predicates
@@ -59281,7 +59376,7 @@ async fn proxy_to_backend(
                 error = %e,
                 "Backend request failed"
             );
-            http_backend_dispatch_error_response(error_class, resolved_ip.clone())
+            http1_dispatch_error_response(transport_class, error_class, resolved_ip.clone())
         }
     };
 
@@ -59457,6 +59552,7 @@ fn direct_h1_target_needs_url_serialization(target: &str) -> bool {
 fn direct_h1_send_error_response(
     proxy: &Proxy,
     backend_url: &str,
+    transport_class: retry::ErrorClass,
     error_class: retry::ErrorClass,
     err: &hyper::Error,
     resolved_ip: Option<String>,
@@ -59468,7 +59564,7 @@ fn direct_h1_send_error_response(
         error = %err,
         "Backend request failed"
     );
-    http_backend_dispatch_error_response(error_class, resolved_ip)
+    http1_dispatch_error_response(transport_class, error_class, resolved_ip)
 }
 
 /// Dial/checkout failure on the direct HTTP/1.1 pool. Same class mapping as the
@@ -59477,11 +59573,12 @@ fn direct_h1_checkout_error_response(
     state: &ProxyState,
     proxy: &Proxy,
     backend_url: &str,
+    transport_class: retry::ErrorClass,
+    error_class: retry::ErrorClass,
     err: &http2_pool::Http2PoolError,
     resolved_ip: Option<String>,
 ) -> retry::BackendResponse {
-    let error_class = http2_pool::classify_http2_pool_error(err);
-    if matches!(error_class, retry::ErrorClass::PortExhaustion) {
+    if matches!(transport_class, retry::ErrorClass::PortExhaustion) {
         state.overload.record_port_exhaustion();
     }
     https_to_plaintext::maybe_warn_https_to_plaintext_backend(
@@ -59496,7 +59593,7 @@ fn direct_h1_checkout_error_response(
         error = %err.message(),
         "Backend request failed"
     );
-    http_backend_dispatch_error_response(error_class, resolved_ip)
+    http1_dispatch_error_response(transport_class, error_class, resolved_ip)
 }
 
 fn direct_h1_collect_error_response(
@@ -59645,6 +59742,7 @@ fn direct_h1_handoff_bound_expired<H: RequestHeaderLookup + ?Sized>(
 async fn direct_h1_bounded_checkout<H: RequestHeaderLookup + ?Sized>(
     state: &ProxyState,
     proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
     conn_proxy: &Proxy,
     tls: bool,
     connect_timeout: Duration,
@@ -59681,10 +59779,19 @@ async fn direct_h1_bounded_checkout<H: RequestHeaderLookup + ?Sized>(
             backend_admission_permits.take(),
         )),
         Ok(Err(e)) => {
-            record_h2_pool_admission_failure(
+            let transport_class = http2_pool::classify_http2_pool_error(&e);
+            let error_class = backend_dispatch::attribute_http1_dispatch_failure(
+                &state.backend_capabilities,
+                proxy,
+                upstream_target,
+                &e,
+                transport_class,
+            );
+            record_pool_admission_failure_as(
                 backend_admission_permits,
                 backend_admission_started_at,
-                &e,
+                transport_class,
+                error_class,
             );
             crate::diagnostic_ref::note_backend_tls_failure(request_ctx.diagnostic_slot(), &e);
             Err(backend_dispatch_response(
@@ -59692,6 +59799,8 @@ async fn direct_h1_bounded_checkout<H: RequestHeaderLookup + ?Sized>(
                     state,
                     proxy,
                     backend_url,
+                    transport_class,
+                    error_class,
                     &e,
                     resolved_ip.clone(),
                 ),
@@ -60166,6 +60275,7 @@ async fn proxy_to_backend_direct_h1(
     let checkout = match direct_h1_bounded_checkout(
         state,
         proxy,
+        upstream_target,
         conn_proxy,
         tls,
         connect_timeout,
@@ -60365,6 +60475,15 @@ async fn proxy_to_backend_direct_h1(
         match send_result {
             Ok(response) => {
                 unpumped_upload_release.defuse();
+                // Once per new connection, never per pooled request: the target
+                // serves HTTP/1.1, which nothing else establishes.
+                if !reused {
+                    note_http1_answer_for_backend_target(
+                        &state.backend_capabilities,
+                        proxy,
+                        upstream_target,
+                    );
+                }
                 break (response, lease);
             }
             Err(mut try_err) => {
@@ -60394,6 +60513,7 @@ async fn proxy_to_backend_direct_h1(
                     checkout = match direct_h1_bounded_checkout(
                         state,
                         proxy,
+                        upstream_target,
                         conn_proxy,
                         tls,
                         connect_timeout,
@@ -60470,21 +60590,35 @@ async fn proxy_to_backend_direct_h1(
                 let never_sent = try_err.take_message().is_some();
                 let err = try_err.into_error();
                 // A request hyper handed back unsent never reached the wire.
-                let class = if never_sent {
+                let transport_class = if never_sent {
                     retry::ErrorClass::ConnectionPoolError
                 } else {
                     retry::classify_hyper_client_error(&err)
                 };
-                if class == retry::ErrorClass::PortExhaustion {
+                if transport_class == retry::ErrorClass::PortExhaustion {
                     state.overload.record_port_exhaustion();
                 }
+                let class = backend_dispatch::attribute_http1_dispatch_failure(
+                    &state.backend_capabilities,
+                    proxy,
+                    upstream_target,
+                    &err,
+                    transport_class,
+                );
                 https_to_plaintext::maybe_warn_https_to_plaintext_backend(
                     proxy,
                     strip_query_params(backend_url),
                     &err,
                 );
                 return backend_dispatch_response(
-                    direct_h1_send_error_response(proxy, backend_url, class, &err, resolved_ip),
+                    direct_h1_send_error_response(
+                        proxy,
+                        backend_url,
+                        transport_class,
+                        class,
+                        &err,
+                        resolved_ip,
+                    ),
                     retained_body,
                     backend_admission_permits,
                 );
@@ -63113,6 +63247,32 @@ fn hbone_hyper_error_response(
         resolved_ip,
         request_body_replayable,
     )
+}
+
+/// [`hbone_hyper_error_response`] for a request sent on the inner HTTP/1.1
+/// connection, attributed like every other HTTP/1.1 dispatch
+/// ([`backend_dispatch::attribute_http1_dispatch_failure`]).
+#[inline(never)]
+fn hbone_inner_h1_send_error_response(
+    state: &ProxyState,
+    proxy: &Proxy,
+    target: &UpstreamTarget,
+    err: hyper::Error,
+    resolved_ip: Option<String>,
+    request_body_replayable: bool,
+) -> retry::BackendResponse {
+    let error_class = backend_dispatch::attribute_http1_dispatch_failure(
+        &state.backend_capabilities,
+        proxy,
+        Some(target),
+        &err,
+        retry::ErrorClass::ProtocolError,
+    );
+    let mut response = hbone_hyper_error_response(proxy, err, resolved_ip, request_body_replayable);
+    if error_class == retry::ErrorClass::BackendProtocolMismatch {
+        response.error_class = Some(error_class);
+    }
+    response
 }
 
 /// Sidecar SVID-mTLS counterpart of [`hbone_hyper_error_response`] (issue
@@ -67344,6 +67504,14 @@ async fn proxy_to_backend_hbone_after_ready(
         match send_result {
             Ok(response) => {
                 unpumped_upload_release.defuse();
+                // Once per new inner connection: the workload serves HTTP/1.1.
+                if !reused {
+                    note_http1_answer_for_backend_target(
+                        &state.backend_capabilities,
+                        proxy,
+                        Some(target),
+                    );
+                }
                 break (response, lease);
             }
             Err(mut try_err) => {
@@ -67474,8 +67642,10 @@ async fn proxy_to_backend_hbone_after_ready(
                     }
                 }
                 return (
-                    hbone_hyper_error_response(
+                    hbone_inner_h1_send_error_response(
+                        state,
                         proxy,
+                        target,
                         try_err.into_error(),
                         resolved_ip,
                         request_body_replayable || never_sent,

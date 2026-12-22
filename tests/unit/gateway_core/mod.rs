@@ -230,6 +230,7 @@ mod pool_key_tests;
 #[cfg(feature = "bench-pool-profile")]
 mod pool_profile_tests;
 mod pool_sharding_tests;
+mod protocol_mismatch_attribution_tests;
 mod protocol_validation_tests;
 mod proxy_body_tests;
 mod proxy_hop_limit_tests;

@@ -128,6 +128,7 @@ fn caps(
             h2c: UNKNOWN,
         },
         hbone,
+        observed: Default::default(),
         last_probe_at_unix_secs: 1,
         last_probe_error: None,
     }

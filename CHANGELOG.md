@@ -1406,6 +1406,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Node-agent: the hostNetwork enrollment-skip `WARN` is logged once per pod.** It repeated on every watch event and every relist, and fired for hostNetwork system pods that never opted in. It is now a single `WARN` per opted-in pod (`ferrum.io/mesh` / `ferrum.io/inject`) until the pod is deleted; repeats and pods that never opted in log at `debug!`. (#7818)
 
+- **A request in an HTTP version the backend does not serve is no longer charged
+  to the backend.** A gRPC `Content-Type` makes the gateway open HTTP/2 to the
+  backend, and every other request, WebSocket upgrades included, is sent as
+  HTTP/1.1. When the backend serves only the other version, the failed exchange
+  describes the request, but it was recorded as a backend failure. It is now
+  reported with the new `error_class: backend_protocol_mismatch` and leaves the
+  circuit breaker, passive health, load-balancer penalties and adaptive
+  concurrency alone, for HTTP/1.1, HTTP/2 and HTTP/3 clients. The class needs
+  evidence that the backend answered; a refused, dropped or timed-out
+  connection still counts. A gRPC attempt may still move to another target
+  under `retry_on_connect_failure`. Attempts replaced by a retry, and failed
+  WebSocket upgrades, now follow the same class-based accounting as every
+  other failure, so a class with no backend-health signal no longer counts
+  there either. See `docs/error_classification.md`.
+
 - **`ferrum-mesh` chart keeps every metrics Service when observability scrapes
   the control plane or east-west gateway (#7638).** The `---` before the
   `ServiceMonitor` in `metrics-servicemonitor.yaml` followed a right-trimmed

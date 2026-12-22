@@ -2077,9 +2077,9 @@ pub mod _test_support {
         ctx: &mut crate::plugins::RequestContext,
         end: PlainBridgeAttemptEndForTest,
     ) {
-        use crate::http3::cross_protocol::PlainAttemptEnd;
+        use crate::http3::cross_protocol::{PlainAttemptEnd, PlainExchangeFailure};
         let client_upload_stalled = matches!(end, PlainBridgeAttemptEndForTest::ClientUploadStall);
-        let end: PlainAttemptEnd<reqwest::Result<reqwest::Response>, ()> = match end {
+        let end: PlainAttemptEnd<Result<reqwest::Response, PlainExchangeFailure>, ()> = match end {
             PlainBridgeAttemptEndForTest::Response(status) => {
                 let mut response = http::Response::new(reqwest::Body::from(Vec::<u8>::new()));
                 *response.status_mut() =
@@ -5963,6 +5963,48 @@ pub mod _test_support {
             error_class,
             ticket,
         )
+    }
+
+    /// Settle `cb` the way every dispatcher settles a failed attempt that a
+    /// retry supersedes or that produced no response head.
+    pub fn settle_circuit_breaker_attempt_failure_for_test(
+        cb: &crate::circuit_breaker::CircuitBreaker,
+        response_status: u16,
+        connection_error: bool,
+        error_class: Option<crate::retry::ErrorClass>,
+        ticket: crate::circuit_breaker::ProbeTicket,
+    ) {
+        crate::proxy::backend_dispatch::settle_circuit_breaker_attempt_failure(
+            cb,
+            response_status,
+            connection_error,
+            error_class,
+            ticket,
+        )
+    }
+
+    /// Whose failure an HTTP/1.1 dispatch that ended with `error` is.
+    pub fn attribute_http1_dispatch_failure_for_test(
+        registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+        proxy: &crate::config::types::Proxy,
+        error: &(dyn std::error::Error + 'static),
+        transport_class: crate::retry::ErrorClass,
+    ) -> crate::retry::ErrorClass {
+        crate::proxy::backend_dispatch::attribute_http1_dispatch_failure(
+            registry,
+            proxy,
+            None,
+            error,
+            transport_class,
+        )
+    }
+
+    /// The response every reqwest HTTP/1.1 dispatch failure is reported with.
+    pub fn http1_dispatch_error_response_for_test(
+        transport_class: crate::retry::ErrorClass,
+        error_class: crate::retry::ErrorClass,
+    ) -> crate::retry::BackendResponse {
+        crate::proxy::http1_dispatch_error_response(transport_class, error_class, None)
     }
 
     /// Drive the shared ordinary-completion recorder

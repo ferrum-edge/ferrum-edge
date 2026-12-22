@@ -531,7 +531,8 @@ fn every_websocket_transport_refusal_feeds_the_shared_relay() {
         let tail = &source[at..];
         // The breaker block itself (not the earlier refusal log branch) must
         // open with the refusal arm settling by the backend's status, ahead of
-        // the egress-denied and failure arms.
+        // the failure arm, which settles by class so an egress-policy refusal
+        // or a protocol mismatch stays neutral.
         let breaker = tail
             .find("if!cb_failure_already_recorded&&letSome(cb)=cb_probe.current_breaker(")
             .unwrap_or_else(|| panic!("{label}: terminal breaker settlement block"));
@@ -541,11 +542,13 @@ fn every_websocket_transport_refusal_feeds_the_shared_relay() {
                 "{{ifws_backend_refusal.is_some(){{{breaker_path}apply_circuit_breaker_outcome(&cb,ws_failure_status.as_u16(),false,None,"
             ))
             .unwrap_or_else(|| panic!("{label}: the breaker block must open with the refusal arm"));
-        let egress_arm = block
-            .find("}elseifws_egress_denied{")
-            .unwrap_or_else(|| panic!("{label}: egress-denied arm"));
+        let failure_arm = block
+            .find(&format!(
+                "}}else{{{breaker_path}settle_circuit_breaker_attempt_failure(&cb,ws_failure_status.as_u16(),ws_is_pre_wire,Some(ws_error_class),"
+            ))
+            .unwrap_or_else(|| panic!("{label}: class-aware failure arm"));
         assert!(
-            refusal_arm < egress_arm,
+            refusal_arm < failure_arm,
             "{label}: a refusal must settle by status before any failure arm"
         );
     }

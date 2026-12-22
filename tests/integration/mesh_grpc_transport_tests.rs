@@ -1359,22 +1359,29 @@ async fn grpc_over_ambient_hbone_bounds_the_nested_h2_handshake_by_connect_timeo
 }
 
 #[tokio::test]
-async fn grpc_over_ambient_hbone_classifies_a_rejected_inner_handshake_as_h2c() {
+async fn grpc_over_ambient_hbone_classifies_a_non_http2_app_as_a_protocol_mismatch() {
     let ids = mesh_identities();
     // The outer SVID-mTLS/HBONE handshake succeeds, but the destination app
-    // rejects the nested cleartext HTTP/2 preface. That is an h2c protocol
-    // failure, not evidence of a TLS failure on the already-established outer
-    // mesh hop.
+    // answers the nested cleartext HTTP/2 preface in a text protocol. The app is
+    // up, so that is neither a TLS failure on the already-established outer mesh
+    // hop nor a failed connection.
     let app_listener = TcpListener::bind_test("127.0.0.1:0")
         .await
         .expect("bind rejecting app");
     let app_addr = app_listener.local_addr().expect("rejecting app addr");
     tokio::spawn(async move {
         let (mut tcp, _) = app_listener.accept().await.expect("accept rejecting app");
-        tcp.write_all(b"not-an-http2-server")
+        let mut preface = [0_u8; 24];
+        tcp.read_exact(&mut preface)
             .await
-            .expect("write rejecting preface");
+            .expect("read the HTTP/2 preface");
+        tcp.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write the HTTP/1.1 answer");
         let _ = tcp.shutdown().await;
+        // Drain what the relay still sends, so closing with unread bytes does
+        // not reset the connection ahead of the answer.
+        let _ = tokio::io::copy(&mut tcp, &mut tokio::io::sink()).await;
     });
     let (relay_addr, _connect_observed_rx) = start_hbone_grpc_relay(ids.server_slot).await;
 
@@ -1408,12 +1415,98 @@ async fn grpc_over_ambient_hbone_classifies_a_rejected_inner_handshake_as_h2c() 
         matches!(
             result,
             Err(GrpcProxyError::BackendUnavailable {
-                kind: ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind::H2cHandshake,
+                kind: ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind::ProtocolMismatch,
                 ..
             })
         ),
-        "a rejected nested cleartext handshake must classify as H2cHandshake"
+        "an app that answers the nested handshake in HTTP/1.1 must classify as a mismatch"
     );
+}
+
+/// The nested connection is judged against what the app behind the tunnel has
+/// served, under the same capability record the HTTP dispatchers use for that
+/// target: a dropped preface is a mismatch only once the app has answered
+/// HTTP/1.1, and a completed nested handshake records HTTP/2.
+#[tokio::test]
+async fn grpc_over_ambient_hbone_uses_the_http_versions_the_app_has_served() {
+    use ferrum_edge::proxy::backend_capabilities::{
+        BackendCapabilityRecord, BackendCapabilityRegistry, capability_key_for_proxy_target,
+    };
+    use ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind;
+
+    let ids = mesh_identities();
+    let silent_listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind silent app");
+    let silent_addr = silent_listener.local_addr().expect("silent app addr");
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = silent_listener.accept().await {
+            let mut preface = [0_u8; 24];
+            let _ = tcp.read_exact(&mut preface).await;
+        }
+    });
+    let (h2c_addr, _h2c_observed_rx) =
+        start_h2c_grpc_app(grpc_message(b"pong"), GrpcPeerBehavior::RespondAfterUpload).await;
+
+    let proxy = grpc_proxy_for_test();
+    let registry = Arc::new(BackendCapabilityRegistry::new());
+    let grpc_pool = GrpcConnectionPool::default();
+    grpc_pool.attach_backend_capabilities(Arc::clone(&registry));
+    let mesh_pool = mesh_mtls_pool(Arc::clone(&ids.gateway_slot));
+    let ambient_pool = hbone_pool(Arc::clone(&ids.gateway_slot));
+
+    for (app_port, served_http1, expected) in [
+        (
+            silent_addr.port(),
+            false,
+            Some(GrpcBackendUnavailableKind::H2cHandshake),
+        ),
+        (
+            silent_addr.port(),
+            true,
+            Some(GrpcBackendUnavailableKind::ProtocolMismatch),
+        ),
+        (h2c_addr.port(), false, None),
+    ] {
+        let (relay_addr, _connect_observed_rx) =
+            start_hbone_grpc_relay(Arc::clone(&ids.server_slot)).await;
+        let target = hbone_target(app_port, relay_addr.port(), ids.peer_id.as_str());
+        registry.upsert(
+            capability_key_for_proxy_target(&proxy, Some(&target)),
+            BackendCapabilityRecord::default(),
+        );
+        if served_http1 {
+            registry.note_http1_answer(&proxy, Some(&target));
+        }
+        let transport =
+            GrpcDispatchTransport::for_target(&grpc_pool, &mesh_pool, &ambient_pool, Some(&target))
+                .expect("mesh.hbone target must resolve the Ambient HBONE transport");
+        let (headers, proxy_headers) = grpc_request_headers();
+        let result = proxy_grpc_request_from_bytes(
+            hyper::Method::POST,
+            headers,
+            grpc_message(b"ping"),
+            None,
+            &proxy,
+            &format!("http://127.0.0.1:{app_port}/reviews.Reviews/Get"),
+            &transport,
+            &proxy_headers,
+            false,
+            0,
+            None,
+            None,
+        )
+        .await;
+        let kind = match &result {
+            Ok(_) => None,
+            Err(GrpcProxyError::BackendUnavailable { kind, .. }) => Some(*kind),
+            Err(other) => panic!("unexpected failure: {other:?}"),
+        };
+        assert_eq!(kind, expected, "served_http1={served_http1}");
+        let record = registry.get(&proxy, Some(&target)).expect("record");
+        assert_eq!(record.observed.only_http2(), expected.is_none());
+        assert_eq!(record.observed.only_http1(), served_http1);
+    }
 }
 
 #[tokio::test]

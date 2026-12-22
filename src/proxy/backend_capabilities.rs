@@ -121,11 +121,67 @@ impl Default for GrpcTransportCapabilities {
     }
 }
 
+/// HTTP versions a target has actually served this gateway: a version is noted
+/// when live traffic got an HTTP/1.1 answer or completed an HTTP/2 handshake,
+/// or when a probe completed one.
+///
+/// Separate from the [`ProtocolSupport`] verdicts, which steer dispatch and say
+/// what a target is expected to support: an unreachable target is probed as
+/// `Unsupported`, and a plaintext one is `h1: Supported` by configuration,
+/// before anything was sent. This is evidence for failure attribution only: a
+/// request whose `Content-Type` selected the version the target has never
+/// served fails because of the request, not because of the target. A version it
+/// has served before is no excuse, so a target observed to serve both is always
+/// charged.
+///
+/// Set-only, and shared by every version of a target's record, so noting it
+/// takes no shard write lock and never makes a probe's compare-and-commit
+/// stale.
+#[derive(Debug, Default)]
+pub struct ObservedHttpVersions {
+    http1: AtomicBool,
+    http2: AtomicBool,
+}
+
+impl ObservedHttpVersions {
+    pub fn note_http1(&self) {
+        Self::note(&self.http1);
+    }
+
+    pub fn note_http2(&self) {
+        Self::note(&self.http2);
+    }
+
+    fn note(flag: &AtomicBool) {
+        if !flag.load(Ordering::Relaxed) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// The target has completed an HTTP/2 handshake.
+    pub fn served_http2(&self) -> bool {
+        self.http2.load(Ordering::Relaxed)
+    }
+
+    /// The target has answered HTTP/1.1 and has never completed an HTTP/2
+    /// handshake.
+    pub fn only_http1(&self) -> bool {
+        self.http1.load(Ordering::Relaxed) && !self.served_http2()
+    }
+
+    /// The target has completed an HTTP/2 handshake and has never answered
+    /// HTTP/1.1.
+    pub fn only_http2(&self) -> bool {
+        self.served_http2() && !self.http1.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BackendCapabilityRecord {
     pub plain_http: PlainHttpCapabilities,
     pub grpc_transport: GrpcTransportCapabilities,
     pub hbone: ProtocolSupport,
+    pub observed: Arc<ObservedHttpVersions>,
     pub last_probe_at_unix_secs: u64,
     pub last_probe_error: Option<String>,
 }
@@ -136,6 +192,7 @@ impl Default for BackendCapabilityRecord {
             plain_http: PlainHttpCapabilities::default(),
             grpc_transport: GrpcTransportCapabilities::default(),
             hbone: ProtocolSupport::Unknown,
+            observed: Arc::default(),
             last_probe_at_unix_secs: now_unix_secs(),
             last_probe_error: None,
         }
@@ -723,6 +780,26 @@ impl BackendCapabilityRegistry {
                     ..Default::default()
                 }));
             }
+        }
+    }
+
+    /// Note that a target answered an HTTP/1.1 request
+    /// ([`ObservedHttpVersions`]).
+    ///
+    /// Callers report it once per new backend connection, not per request. One
+    /// lookup in the reused thread-local key buffer; no-op when the target has
+    /// no record yet.
+    pub fn note_http1_answer(&self, proxy: &Proxy, target: Option<&UpstreamTarget>) {
+        if let Some(record) = self.get(proxy, target) {
+            record.observed.note_http1();
+        }
+    }
+
+    /// Note that a target completed an HTTP/2 handshake
+    /// ([`ObservedHttpVersions`]). Same rules as [`Self::note_http1_answer`].
+    pub fn note_http2_handshake(&self, proxy: &Proxy, target: Option<&UpstreamTarget>) {
+        if let Some(record) = self.get(proxy, target) {
+            record.observed.note_http2();
         }
     }
 

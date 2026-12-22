@@ -1275,6 +1275,7 @@ independently attributable without logging request credentials.
 - `graceful_remote_close` — peer closed cleanly (HTTP/3 `H3_NO_ERROR`, RFC 6455 Close frame); informational, not a transport failure
 - `backend_connection_limit` — the destination is at its DestinationRule `connectionPool.tcp.maxConnections` ceiling, so the gateway refused to open one more physical connection; pre-wire and health-neutral (no circuit-breaker, passive-health, or adaptive-concurrency effect)
 - `trust_withdrawn` — an accepted gateway trust publication withdrew an authority, so a gateway-to-mesh (HBONE / Sidecar mesh-mTLS) transport dialed under the outgoing trust generation was refused, or a checked-out one was retired before opening the next stream; pre-wire (a retry re-dials under the freshly published generation) and health-neutral
+- `backend_protocol_mismatch` — the backend answered in the other HTTP version than the one the request selected (gRPC to an HTTP/1.1 backend, or a request without a gRPC `Content-Type` to an HTTP/2-only backend); health-neutral, and a gRPC dial that ends this way is pre-wire. See [HTTP version mismatch](error_classification.md#http-version-mismatch)
 - `dispatch_policy_rejected` — terminal gateway policy refused dispatch or response-transform output (for example a final request-body hook rejection or a response transform over the output ceiling); never retried
 - `request_error` — catch-all for unclassified gateway-side rejections
 

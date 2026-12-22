@@ -50,6 +50,7 @@ use crate::dns::{DnsCache, DnsConfig};
 use crate::plugins::{BufferedInitialResponseHeaderPolicyState, Plugin};
 use crate::pool::shard_fill::{ShardCreateBackoff, ShardCreateGuard, ShardFill, ShardRing};
 use crate::pool::{CoalescedCreateAttempt, GenericPool, PoolCreateCaller, PoolManager};
+use crate::proxy::backend_capabilities::SharedBackendCapabilityRegistry;
 use crate::proxy::client_abort::CLIENT_CLOSED_REQUEST_STATUS;
 use crate::proxy::hbone_pool::HbonePoolError;
 use crate::proxy::headers::{
@@ -1199,6 +1200,12 @@ struct GrpcPoolManager {
     /// tests and standalone callers, in which case no cap is enforced. Read
     /// only on the cold connection-establishment path.
     backend_conn_limit: OnceLock<SharedBackendConnectionLimiter>,
+    /// The gateway's backend capability registry, installed once by
+    /// `ProxyState` via [`GrpcConnectionPool::attach_backend_capabilities`].
+    /// Unset for focused tests and standalone callers, in which case a failed
+    /// handshake is judged by its own bytes alone. Read and written only on the
+    /// cold connection-establishment path.
+    backend_capabilities: OnceLock<SharedBackendCapabilityRegistry>,
 }
 
 impl Default for GrpcConnectionPool {
@@ -1271,6 +1278,7 @@ impl GrpcConnectionPool {
             backend_svid_generation,
             workload_svid_cert_path,
             backend_conn_limit: OnceLock::new(),
+            backend_capabilities: OnceLock::new(),
         });
 
         Self {
@@ -1298,6 +1306,13 @@ impl GrpcConnectionPool {
     /// transports. Idempotent; later calls are ignored.
     pub fn attach_backend_conn_limit(&self, limiter: SharedBackendConnectionLimiter) {
         let _ = self.pool.manager().backend_conn_limit.set(limiter);
+    }
+
+    /// Install the backend capability registry, so a failed HTTP/2 handshake is
+    /// judged against the HTTP versions the target has already served, and a
+    /// completed one is recorded there. Idempotent; later calls are ignored.
+    pub fn attach_backend_capabilities(&self, registry: SharedBackendCapabilityRegistry) {
+        let _ = self.pool.manager().backend_capabilities.set(registry);
     }
 
     /// Number of connections in the pool (for metrics).
@@ -2265,6 +2280,10 @@ impl GrpcPoolManager {
             .await
         };
 
+        if result.is_ok() {
+            self.note_http2_handshake(proxy, None);
+        }
+
         result
             .map(|(sender, _)| sender)
             .map_err(|error| match error {
@@ -2285,6 +2304,12 @@ impl GrpcPoolManager {
                     }
                 }
                 crate::dns::CandidateConnectError::Failed { last_addr, source } => {
+                    let plain_kind = if use_tls {
+                        GrpcBackendUnavailableKind::TlsHandshake
+                    } else {
+                        GrpcBackendUnavailableKind::H2cHandshake
+                    };
+                    let source = self.attribute_handshake_failure(proxy, None, plain_kind, source);
                     match attempt {
                         Some(attempt) => {
                             log_grpc_coalesced_establishment_failure(
@@ -2300,6 +2325,66 @@ impl GrpcPoolManager {
                     source
                 }
             })
+    }
+
+    /// Record that the target serves HTTP/2, so an HTTP/1.1 request it cannot
+    /// answer is judged accordingly. Called once per new connection. `target` is
+    /// `None` when `proxy` already carries the target's own host and port.
+    fn note_http2_handshake(
+        &self,
+        proxy: &Proxy,
+        target: Option<&crate::config::types::UpstreamTarget>,
+    ) {
+        if let Some(registry) = self.backend_capabilities.get() {
+            crate::proxy::note_http2_handshake_for_backend_target(registry, proxy, target);
+        }
+    }
+
+    /// Judge a failed HTTP/2 handshake against the HTTP versions the target has
+    /// already served; `plain_kind` is the kind it has with no such evidence.
+    ///
+    /// * The target dropped the connection without a readable answer, has
+    ///   answered HTTP/1.1, and has never completed an HTTP/2 handshake: several
+    ///   HTTP/1.x servers close on an HTTP/2 preface without a reply, which on
+    ///   its own looks like a listener with nothing behind it. Such a target
+    ///   cannot serve gRPC, so the close is a `ProtocolMismatch`. The HTTP/1.1
+    ///   requests it does serve still charge it when they fail.
+    /// * The target answered in another protocol but has completed an HTTP/2
+    ///   handshake before: the same request used to work, so the target changed,
+    ///   not the request. It keeps `plain_kind` and counts.
+    ///
+    /// Only a handshake failure is judged: the TCP connection was accepted, and a
+    /// refused or timed-out dial keeps its own kind.
+    fn attribute_handshake_failure(
+        &self,
+        proxy: &Proxy,
+        target: Option<&crate::config::types::UpstreamTarget>,
+        plain_kind: GrpcBackendUnavailableKind,
+        error: GrpcProxyError,
+    ) -> GrpcProxyError {
+        use GrpcBackendUnavailableKind::{H2cHandshake, ProtocolMismatch};
+        match error {
+            GrpcProxyError::BackendUnavailable {
+                kind: kind @ (H2cHandshake | ProtocolMismatch),
+                message,
+                source,
+            } => {
+                let record = self.backend_capabilities.get().and_then(|registry| {
+                    crate::proxy::get_backend_capability_for_target(registry, proxy, target)
+                });
+                let kind = match record {
+                    Some(record) if record.observed.only_http1() => ProtocolMismatch,
+                    Some(record) if record.observed.served_http2() => plain_kind,
+                    _ => kind,
+                };
+                GrpcProxyError::BackendUnavailable {
+                    kind,
+                    message,
+                    source,
+                }
+            }
+            other => other,
+        }
     }
 
     /// The gRPC pool's HTTP/2 client builder: the shared `PoolConfig` builder
@@ -2324,10 +2409,11 @@ impl GrpcPoolManager {
         conn_slot: Option<SharedBackendConnectionGuard>,
     ) -> Result<GrpcPooledSender, GrpcProxyError> {
         let settings_received = Arc::new(AtomicBool::new(false));
-        let io = TokioIo::new(crate::proxy::h2c_preface::H2cPrefaceIo::new(
-            tcp,
-            Arc::clone(&settings_received),
-        ));
+        let text_answer = Arc::new(AtomicBool::new(false));
+        let io = TokioIo::new(
+            crate::proxy::h2c_preface::H2cPrefaceIo::new(tcp, Arc::clone(&settings_received))
+                .reporting_text_answer(Arc::clone(&text_answer)),
+        );
         let builder = Self::build_h2_builder(pool_config);
 
         let (sender, mut conn) = builder.handshake(io).await.map_err(|e| {
@@ -2343,7 +2429,11 @@ impl GrpcPoolManager {
         if let Err(failure) = established {
             let message = failure.to_string();
             return Err(GrpcProxyError::backend_unavailable_with_source(
-                GrpcBackendUnavailableKind::H2cHandshake,
+                h2c_failure_kind(
+                    GrpcBackendUnavailableKind::H2cHandshake,
+                    &text_answer,
+                    &failure,
+                ),
                 message.clone(),
                 std::io::Error::new(std::io::ErrorKind::InvalidData, message),
             ));
@@ -2382,17 +2472,26 @@ impl GrpcPoolManager {
     ) -> Result<GrpcPooledSender, GrpcProxyError> {
         let tls_started = crate::plugins::otel_tracing::backend_attempt_clock();
         let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+            // `h2` is the only ALPN protocol this pool offers, so a peer that
+            // refuses the offer is up and speaks something else.
+            let kind = if crate::retry::error_is_alpn_refusal(&e) {
+                GrpcBackendUnavailableKind::ProtocolMismatch
+            } else {
+                GrpcBackendUnavailableKind::TlsHandshake
+            };
             GrpcProxyError::backend_unavailable_with_source(
-                GrpcBackendUnavailableKind::TlsHandshake,
+                kind,
                 format!("TLS handshake failed: {}", e),
                 e,
             )
         })?;
         crate::plugins::otel_tracing::note_backend_tls_handshake_since(tls_started);
         if !matches!(tls_stream.get_ref().1.alpn_protocol(), Some(b"h2")) {
+            // The handshake completed, certificate verification included; the
+            // backend just does not serve HTTP/2.
             let message = "TLS peer did not negotiate ALPN h2".to_string();
             return Err(GrpcProxyError::backend_unavailable_with_source(
-                GrpcBackendUnavailableKind::TlsHandshake,
+                GrpcBackendUnavailableKind::ProtocolMismatch,
                 message.clone(),
                 std::io::Error::new(std::io::ErrorKind::InvalidData, message),
             ));
@@ -2430,6 +2529,43 @@ impl GrpcPoolManager {
 
         Ok(GrpcPooledSender::direct(sender, peer_max_streams))
     }
+}
+
+/// Kind of an h2c handshake the peer never completed: `default` (the plain
+/// handshake failure, which counts against the backend) unless the peer's own
+/// bytes say it is up and does not serve HTTP/2 here. That is either a text
+/// answer to the preface (`text_answer`, see
+/// [`crate::proxy::h2c_preface::H2cPrefaceIo::reporting_text_answer`]) or an
+/// HTTP/2 `HTTP_1_1_REQUIRED` error, the refusal some HTTP/1.1 servers send on
+/// purpose (RFC 9113 §7).
+fn h2c_failure_kind(
+    default: GrpcBackendUnavailableKind,
+    text_answer: &AtomicBool,
+    failure: &crate::proxy::h2c_preface::H2cPrefaceFailure,
+) -> GrpcBackendUnavailableKind {
+    let answered_in_another_protocol = text_answer.load(Ordering::Acquire)
+        || matches!(
+            failure,
+            crate::proxy::h2c_preface::H2cPrefaceFailure::Connection(error)
+                if h2_peer_requires_http11(error)
+        );
+    if answered_in_another_protocol {
+        GrpcBackendUnavailableKind::ProtocolMismatch
+    } else {
+        default
+    }
+}
+
+/// Whether the PEER ended the HTTP/2 connection with `HTTP_1_1_REQUIRED`.
+fn h2_peer_requires_http11(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if let Some(h2_err) = err.downcast_ref::<h2::Error>() {
+            return h2_err.is_remote() && h2_err.reason() == Some(h2::Reason::HTTP_1_1_REQUIRED);
+        }
+        current = err.source();
+    }
+    false
 }
 
 /// Driver polls after which the backend's stream limit is always sampled:
@@ -2696,8 +2832,9 @@ impl GrpcEstablishmentLogLevel {
 /// Classify how loudly a gRPC establishment failure should be logged.
 ///
 /// Port exhaustion is always `ERROR`. An expected h2c handshake miss during a
-/// capability probe is `DEBUG` (ordinary HTTP/1.1 origins). Timeouts, TLS
-/// failures, connect/DNS failures, and request-time gRPC misses stay `WARN`.
+/// capability probe is `DEBUG` (ordinary HTTP/1.1 origins), whether the origin
+/// answered in HTTP/1.x or just closed the connection. Timeouts, TLS failures,
+/// connect/DNS failures, and request-time gRPC misses stay `WARN`.
 pub fn grpc_establishment_failure_log_level(
     purpose: GrpcEstablishmentPurpose,
     error: &GrpcProxyError,
@@ -2709,7 +2846,9 @@ pub fn grpc_establishment_failure_log_level(
         (
             GrpcEstablishmentPurpose::CapabilityProbe,
             GrpcProxyError::BackendUnavailable {
-                kind: GrpcBackendUnavailableKind::H2cHandshake,
+                kind:
+                    GrpcBackendUnavailableKind::H2cHandshake
+                    | GrpcBackendUnavailableKind::ProtocolMismatch,
                 ..
             },
         ) => GrpcEstablishmentLogLevel::Debug,
@@ -2890,6 +3029,20 @@ pub enum GrpcBackendUnavailableKind {
     /// every connect-class kind classifies to `request_reached_wire ==
     /// false`).
     H2cHandshake,
+    /// The backend is up and answered the HTTP/2 connection attempt in another
+    /// protocol: an HTTP/1.x reply to the cleartext preface, an HTTP/2
+    /// `HTTP_1_1_REQUIRED` refusal, a TLS handshake that settled on something
+    /// other than ALPN `h2`, or a dropped preface from a target that has served
+    /// HTTP/1.1. Never a target that has completed an HTTP/2 handshake before.
+    /// The client's gRPC `Content-Type` selected HTTP/2, so this describes the
+    /// request, not the backend's health. Maps to
+    /// [`crate::retry::ErrorClass::BackendProtocolMismatch`]: pre-wire like the
+    /// handshake kinds above, so `retry_on_connect_failure` may rotate to a
+    /// target that does speak HTTP/2, and neutral to the target's circuit
+    /// breaker, passive health, and adaptive concurrency. A connection that was
+    /// refused, timed out, failed certificate verification, or closed without
+    /// such evidence keeps its own kind and still counts.
+    ProtocolMismatch,
     /// `rustls::pki_types::ServerName::try_from` rejected the host. Maps to
     /// [`crate::retry::ErrorClass::DnsLookupError`] because the failure is
     /// rooted in the configured/looked-up name, before any wire activity.
@@ -2960,6 +3113,7 @@ impl GrpcBackendUnavailableKind {
             | Self::TlsHandshake
             | Self::H2Handshake
             | Self::H2cHandshake
+            | Self::ProtocolMismatch
             | Self::InvalidServerName
             | Self::DispatchCanceled
             | Self::ProtocolNack
@@ -3272,6 +3426,9 @@ impl From<crate::pool::SharedPoolCreateError> for GrpcProxyError {
                     // Coalesced waiters must see the SAME typed pre-wire,
                     // health-neutral refusal the creator produced (issue #3859).
                     ErrorClass::TrustWithdrawn => GrpcBackendUnavailableKind::TrustWithdrawn,
+                    ErrorClass::BackendProtocolMismatch => {
+                        GrpcBackendUnavailableKind::ProtocolMismatch
+                    }
                     ErrorClass::ConnectionRefused
                     | ErrorClass::ConnectionClosed
                     | ErrorClass::ConnectionReset
@@ -4372,6 +4529,9 @@ pub struct MeshMtlsGrpcTransport<'a> {
 /// pass; they are not cloned into a new vector at resolve time.
 pub struct HboneGrpcTransport<'a> {
     pool: &'a crate::proxy::hbone_pool::HboneConnectionPool,
+    /// Holds the capability registry the nested handshake is judged against,
+    /// like a direct dial's. The nested connection never enters this pool.
+    grpc_pool: &'a GrpcConnectionPool,
     target: &'a crate::config::types::UpstreamTarget,
     plan: crate::proxy::hbone_pool::HboneDialPlan<'a>,
     asserted_source_identity: Option<crate::identity::SpiffeId>,
@@ -4671,6 +4831,7 @@ impl<'a> GrpcDispatchTransport<'a> {
                 };
                 Ok(Self::Hbone(HboneGrpcTransport {
                     pool: hbone_pool,
+                    grpc_pool,
                     target,
                     plan,
                     asserted_source_identity: asserted_source_identity.cloned(),
@@ -4791,7 +4952,14 @@ impl<'a> GrpcDispatchTransport<'a> {
                 )
                 .await
                 {
-                    Ok(result) => result.map(GrpcDispatchSender::H2),
+                    Ok(result) => result.map(GrpcDispatchSender::H2).map_err(|error| {
+                        hbone.grpc_pool.pool.manager().attribute_handshake_failure(
+                            proxy,
+                            Some(hbone.target),
+                            GrpcBackendUnavailableKind::H2cHandshake,
+                            error,
+                        )
+                    }),
                     Err(_) => Err(GrpcProxyError::BackendTimeout {
                         kind: GrpcTimeoutKind::Connect,
                         message: format!("Ambient HBONE connect timeout after {timeout_ms}ms"),
@@ -5104,13 +5272,15 @@ async fn open_hbone_grpc_sender(
     // speaks HTTP/2 at all: the destination relay byte-copies the tunnel to the
     // app socket, so a successful CONNECT only proves the relay reached it.
     // Observe the app's own connection preface before treating the sender as
-    // usable, so a non-HTTP/2 app is an `H2cHandshake` failure and a silent one
-    // is bounded by the caller's connect deadline instead of stalling the RPC.
+    // usable, so a non-HTTP/2 app fails the handshake here (`ProtocolMismatch`
+    // when it answered, else `H2cHandshake`) and a silent one is bounded by the
+    // caller's connect deadline instead of stalling the RPC.
     let settings_received = Arc::new(AtomicBool::new(false));
-    let io = TokioIo::new(crate::proxy::h2c_preface::H2cPrefaceIo::new(
-        tunnel,
-        Arc::clone(&settings_received),
-    ));
+    let text_answer = Arc::new(AtomicBool::new(false));
+    let io = TokioIo::new(
+        crate::proxy::h2c_preface::H2cPrefaceIo::new(tunnel, Arc::clone(&settings_received))
+            .reporting_text_answer(Arc::clone(&text_answer)),
+    );
     let (sender, mut connection) = builder.handshake(io).await.map_err(|error| {
         let message =
             format!("nested HTTP/2 gRPC handshake inside the HBONE tunnel failed: {error}");
@@ -5131,11 +5301,20 @@ async fn open_hbone_grpc_sender(
         let message =
             format!("nested HTTP/2 gRPC handshake inside the HBONE tunnel failed: {failure}");
         return Err(GrpcProxyError::backend_unavailable_with_source(
-            GrpcBackendUnavailableKind::H2cHandshake,
+            h2c_failure_kind(
+                GrpcBackendUnavailableKind::H2cHandshake,
+                &text_answer,
+                &failure,
+            ),
             message.clone(),
             std::io::Error::new(std::io::ErrorKind::InvalidData, message),
         ));
     }
+    hbone
+        .grpc_pool
+        .pool
+        .manager()
+        .note_http2_handshake(proxy, Some(hbone.target));
 
     // The nested peer's `SETTINGS_MAX_CONCURRENT_STREAMS` is what lets the
     // inner pool widen a key instead of queueing every RPC to one destination

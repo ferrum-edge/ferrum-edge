@@ -617,6 +617,27 @@ fn test_grpc_h2c_handshake_failure_classified_as_pre_wire() {
 }
 
 #[test]
+fn test_grpc_protocol_mismatch_is_pre_wire_and_says_nothing_about_the_backend() {
+    // The backend answered the HTTP/2 connection attempt in another protocol,
+    // before any stream was opened: a connect-failure retry may pick another
+    // target, and the target that answered is not charged.
+    let err = GrpcProxyError::backend_unavailable(
+        ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind::ProtocolMismatch,
+        "h2c handshake failed: frame with invalid size".into(),
+    );
+    let class = classify_grpc_proxy_error(&err);
+    assert_eq!(class, ErrorClass::BackendProtocolMismatch);
+    assert_eq!(class.as_str(), "backend_protocol_mismatch");
+    assert!(!ferrum_edge::retry::request_reached_wire(class));
+    assert!(ferrum_edge::_test_support::error_class_is_health_neutral_for_test(class));
+    assert!(!ferrum_edge::_test_support::error_class_is_backend_failure_for_test(class));
+    assert_eq!(
+        ferrum_edge::retry::x_gateway_error_token_for_class(class),
+        "connection_failure"
+    );
+}
+
+#[test]
 fn test_grpc_invalid_server_name_classified() {
     let err = GrpcProxyError::backend_unavailable(
         ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind::InvalidServerName,
@@ -678,6 +699,7 @@ fn test_grpc_kind_is_connect_class_partitions_correctly() {
         K::TlsHandshake,
         K::H2Handshake,
         K::H2cHandshake,
+        K::ProtocolMismatch,
         K::InvalidServerName,
         K::DispatchCanceled,
         K::ProtocolNack,
@@ -718,6 +740,7 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
         K::TlsHandshake,
         K::H2Handshake,
         K::H2cHandshake,
+        K::ProtocolMismatch,
         K::InvalidServerName,
         K::BackendRequest,
         K::DispatchCanceled,
@@ -733,6 +756,7 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
             | K::TlsHandshake
             | K::H2Handshake
             | K::H2cHandshake
+            | K::ProtocolMismatch
             | K::InvalidServerName
             | K::BackendRequest
             | K::DispatchCanceled
@@ -3281,12 +3305,16 @@ fn test_http_family_dispatch_sites_use_shared_timeout_mapper() {
     // shared mapper so a future edit cannot reintroduce a one-off status.
     let proxy = include_str!("../../../src/proxy/mod.rs");
     assert!(
-        proxy.contains("http_backend_dispatch_error_response(error_class, resolved_ip.clone())"),
+        proxy.contains(
+            "http1_dispatch_error_response(transport_class, error_class, resolved_ip.clone())"
+        ),
         "reqwest dispatch error arms must build the client response via the shared mapper"
     );
     assert_eq!(
         proxy
-            .matches("http_backend_dispatch_error_response(error_class, resolved_ip.clone())")
+            .matches(
+                "http1_dispatch_error_response(transport_class, error_class, resolved_ip.clone())"
+            )
             .count(),
         2,
         "initial and retry reqwest send failures must both use the shared mapper"

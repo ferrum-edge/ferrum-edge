@@ -1239,6 +1239,13 @@ pub(crate) fn record_backend_outcome_no_conn_end(
 ///   published verifier and succeeds) and gateway policy rather than evidence
 ///   about the destination. Counting it would open breakers across every mesh
 ///   destination live at the instant of a revocation.
+/// * `BackendProtocolMismatch` — the backend answered, in the other HTTP
+///   version than the one the client's request selected (gRPC to an HTTP/1.1
+///   backend, or a request without a gRPC `Content-Type` to a backend that
+///   serves only HTTP/2). The request chose the protocol, so the failure
+///   describes the request and not the target. Assigned only on evidence of an
+///   answer: refused, reset and timed-out connections keep their own classes
+///   and still count.
 #[inline]
 pub(crate) fn client_side_no_backend_signal(error_class: Option<ErrorClass>) -> bool {
     matches!(
@@ -1251,6 +1258,7 @@ pub(crate) fn client_side_no_backend_signal(error_class: Option<ErrorClass>) -> 
                 | ErrorClass::GatewayBufferCapacity
                 | ErrorClass::BackendConnectionLimit
                 | ErrorClass::TrustWithdrawn
+                | ErrorClass::BackendProtocolMismatch
         )
     )
 }
@@ -1374,6 +1382,65 @@ pub(crate) fn error_class_is_post_wire_backend_failure(error_class: Option<Error
                 | ErrorClass::ResponseBodyTooLarge
         )
     )
+}
+
+/// Attribute a failed HTTP/1.1 dispatch that its transport classified as
+/// `transport_class`.
+///
+/// Returns [`ErrorClass::BackendProtocolMismatch`] when the backend refused the
+/// ALPN offer or answered with bytes that are not HTTP/1.x, and the target has
+/// completed an HTTP/2 handshake and has never answered HTTP/1.1
+/// ([`crate::proxy::backend_capabilities::ObservedHttpVersions`]). The request
+/// (no gRPC `Content-Type`, or a WebSocket upgrade) selected a protocol the
+/// target does not serve, which says nothing about its health. Every other
+/// failure, and the same answers from a target not known to be HTTP/2-only,
+/// keeps `transport_class` and still counts.
+///
+/// Only the class changes. The request head may already be on the wire, so
+/// callers derive `connection_error`, `request_on_wire`, and the client status
+/// from `transport_class`. Error path only.
+#[inline(never)]
+pub(crate) fn attribute_http1_dispatch_failure(
+    registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+    error: &(dyn std::error::Error + 'static),
+    transport_class: ErrorClass,
+) -> ErrorClass {
+    let answered_in_another_protocol = crate::retry::error_is_non_http1_answer(error)
+        || crate::retry::error_is_alpn_refusal(error);
+    if answered_in_another_protocol
+        && crate::proxy::get_backend_capability_for_target(registry, proxy, upstream_target)
+            .is_some_and(|record| record.observed.only_http2())
+    {
+        ErrorClass::BackendProtocolMismatch
+    } else {
+        transport_class
+    }
+}
+
+/// Settle the circuit breaker for a failed attempt that a retry supersedes or
+/// that never produced a response head. A class with no backend-health signal
+/// ([`client_side_no_backend_signal`]) returns the slot without moving health,
+/// exactly as [`apply_circuit_breaker_outcome`] treats it on the served path,
+/// so an attempt is judged the same whether or not it was retried.
+pub(crate) fn settle_circuit_breaker_attempt_failure(
+    cb: &crate::circuit_breaker::CircuitBreaker,
+    response_status: u16,
+    connection_error: bool,
+    error_class: Option<ErrorClass>,
+    ticket: crate::circuit_breaker::ProbeTicket,
+) {
+    use crate::circuit_breaker::BreakerOutcome;
+    let outcome = if client_side_no_backend_signal(error_class) {
+        BreakerOutcome::Neutral
+    } else {
+        BreakerOutcome::Failure {
+            status_code: response_status,
+            connection_error,
+        }
+    };
+    cb.settle(ticket, outcome);
 }
 
 /// Classify a backend outcome and apply it to `cb`. This is the circuit-breaker

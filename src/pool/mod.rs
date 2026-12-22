@@ -104,7 +104,7 @@ impl SharedPoolCreateKind {
             // Connect-phase pool creates treat RST like refusal for the
             // structural kind; the stored ErrorClass remains authoritative.
             ErrorClass::ConnectionReset => Self::ConnectionRefused,
-            ErrorClass::ProtocolError => Self::Protocol,
+            ErrorClass::ProtocolError | ErrorClass::BackendProtocolMismatch => Self::Protocol,
             ErrorClass::PortExhaustion => Self::PortExhaustion,
             ErrorClass::DispatchPolicyRejected => Self::DispatchPolicyRejected,
             ErrorClass::BackendConnectionLimit => Self::MaxConnections,
