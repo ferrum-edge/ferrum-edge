@@ -852,7 +852,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [docs/upgrade_guide.md](docs/upgrade_guide.md#backend-path-with-a-query-fragment-or-whitespace-is-refused-7678).
 
 - **BREAKING: a route with `serverless_function` or `ai_request_guard` refuses
-  WebSocket upgrades.** Both plugins run on HTTP and gRPC only, and an upgrade
+  WebSocket upgrades (issue #8149).** Both plugins run on HTTP and gRPC only, and an upgrade
   reached the backend without them. The gateway now answers `403`
   (`route_protocol_admission`), as it already does for the other policies that
   cannot run on a protocol. Serve WebSocket traffic from a separate route. See

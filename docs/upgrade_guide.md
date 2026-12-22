@@ -470,7 +470,7 @@ circuit breakers and passive health starts fresh under it.
 ### WebSocket upgrades are refused on routes with a serverless function or AI request guard
 
 **Breaking for routes that serve WebSocket traffic beside one of these
-plugins.** `serverless_function` and `ai_request_guard` run on HTTP and gRPC
+plugins (#8149).** `serverless_function` and `ai_request_guard` run on HTTP and gRPC
 only. A WebSocket upgrade on their routes used to reach the backend without
 them. It is now refused before any plugin runs, with `403` and
 `{"error":"Request protocol not permitted on this route"}`, logged with
