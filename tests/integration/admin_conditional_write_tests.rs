@@ -4680,7 +4680,7 @@ async fn assert_deployment_cancellation_and_live_ack(db: Arc<dyn DatabaseBackend
             timeout,
         ));
         let mut state = admin_state(db.clone(), JWT_SECRET);
-        state.runtime_config_apply = Some(apply.clone());
+        state.runtime_config_apply = Some(apply.clone().into());
         let (base, _shutdown) = start_admin(state).await;
         let snapshot = get_ns(&base, "/deployment-snapshot", &namespace).await;
         let path = "/proxies/live?conditional=true&cleanup_orphaned_upstream=false";
@@ -5517,7 +5517,7 @@ async fn assert_mongo_deployment_raw_preservation(
     );
     let mut state = admin_state(db.clone(), JWT_SECRET);
     state.admin_audit_fallback_dir = Some(fallback.path().to_path_buf());
-    state.runtime_config_apply = Some(apply.clone());
+    state.runtime_config_apply = Some(apply.clone().into());
     let (final_base, _final_shutdown) = start_admin(state).await;
     let request = tokio::spawn({
         let namespace = namespace.clone();

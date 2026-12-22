@@ -330,9 +330,11 @@ impl TestGateway {
     /// This is how a test reads the effective value of a port the harness
     /// allocated per attempt via
     /// [`TestGatewayBuilder::env_ephemeral_port`] — the local variable a
-    /// caller-side reservation would have captured does not exist there.
+    /// caller-side reservation would have captured does not exist there. A
+    /// `host:port` value, such as the CP gRPC address, answers its port.
     pub fn env_port(&self, key: &str) -> Option<u16> {
-        self.launch_env.get(key)?.parse().ok()
+        let value = self.launch_env.get(key)?;
+        value.parse().ok().or_else(|| parse_listen_addr_port(value))
     }
 
     pub fn write_temp_file(&self, name: &str, contents: &str) -> Result<PathBuf, std::io::Error> {

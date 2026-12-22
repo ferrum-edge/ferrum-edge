@@ -18,6 +18,10 @@
 //! permit, a wake-up sleeps a short debounce window and then drains any permit
 //! stored during it, so a burst of committed mutations produces one reload and
 //! the wake rate can never exceed one poll per debounce window.
+//!
+//! Control-plane admin writes raise the same signal for the control plane's own
+//! poll loop. They never wait for the poll, so [`AdminWritePollPacer`] also
+//! keeps an idle gap between their polls.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -446,7 +450,8 @@ pub fn truncate_watch_error(text: &str) -> String {
 pub enum ConfigPollWake {
     /// The periodic backstop interval elapsed.
     Interval,
-    /// A backend watcher signalled a committed config change.
+    /// A backend watcher, or a control-plane admin write, signalled a committed
+    /// config change.
     ChangeStream,
     /// An in-process admin mutation is waiting for this reload (issue #3926).
     AdminWrite,
@@ -527,6 +532,63 @@ async fn wait_until_deadline_or_immediate(
                 }
             }
         }
+    }
+}
+
+/// Burst-coalescing window for a control-plane admin-write wake-up. Same value
+/// as the change-stream default.
+pub const ADMIN_WRITE_POLL_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Shortest idle time between a control-plane poll and the next woken one.
+pub const ADMIN_WRITE_POLL_MIN_GAP: Duration = Duration::from_secs(1);
+
+/// Idle time after a poll, as a multiple of how long that poll took: woken
+/// polls may use at most a fifth of the time.
+const ADMIN_WRITE_POLL_GAP_FACTOR: u32 = 4;
+
+/// Paces a control plane's poll loop between periodic ticks and admin-write
+/// wake-ups.
+///
+/// A fixed gap is not enough. A poll that carries Consumer changes is a full
+/// reload, whose cost grows with the whole config, and on a large PostgreSQL
+/// store a short fixed poll interval kept the poller in continuous reloads that
+/// starved the namespace admission-lease renewer (issue #4139). The gap
+/// therefore grows with the cost of the last poll, up to the periodic tick: a
+/// pending wake-up never runs later than the tick it replaces, apart from the
+/// debounce of a write that lands just before it.
+#[derive(Debug, Default)]
+pub struct AdminWritePollPacer {
+    last_poll_started: Option<tokio::time::Instant>,
+}
+
+impl AdminWritePollPacer {
+    /// Await the next poll. Call it when the previous poll has ended.
+    ///
+    /// Cancel-safe, like [`wait_for_config_poll_wake`].
+    pub async fn next_poll(
+        &mut self,
+        interval: &mut tokio::time::Interval,
+        wake: &Arc<ConfigChangeWakeSignal>,
+    ) -> ConfigPollWake {
+        let earliest_wake = self.last_poll_started.map(|started| {
+            let ended = tokio::time::Instant::now();
+            let gap = ended
+                .duration_since(started)
+                .saturating_mul(ADMIN_WRITE_POLL_GAP_FACTOR)
+                .max(ADMIN_WRITE_POLL_MIN_GAP);
+            // The debounce runs after this deadline.
+            let tick = started + interval.period().saturating_sub(ADMIN_WRITE_POLL_DEBOUNCE);
+            tick.min(ended + gap)
+        });
+        let source = wait_for_config_poll_wake(
+            interval,
+            Some(wake),
+            ADMIN_WRITE_POLL_DEBOUNCE,
+            earliest_wake,
+        )
+        .await;
+        self.last_poll_started = Some(tokio::time::Instant::now());
+        source
     }
 }
 

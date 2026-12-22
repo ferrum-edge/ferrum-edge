@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use ferrum_edge::config::EnvConfig;
 use ferrum_edge::config::config_change_watch::{
+    ADMIN_WRITE_POLL_DEBOUNCE, ADMIN_WRITE_POLL_MIN_GAP, AdminWritePollPacer,
     CONFIG_CHANGE_WATCH_DEGRADED_REASON_LABELS, ConfigChangeWakeSignal,
     ConfigChangeWatchDegradedReason, ConfigChangeWatchSettings, ConfigChangeWatcherHealth,
     ConfigPollWake, MONGO_ERR_CHANGE_STREAM_FATAL, MONGO_ERR_CHANGE_STREAM_HISTORY_LOST,
@@ -251,6 +252,116 @@ async fn admin_immediate_signal_skips_rejected_delta_backoff() {
 }
 
 // ── Bounded reconnect backoff ────────────────────────────────────────────────
+
+// ── Control-plane admin-write pacing ─────────────────────────────────────────
+
+/// Drives the pacer exactly as the control-plane poll loop does, with a poll
+/// that takes `poll_cost`, while a writer commits every 20 ms. Returns how many
+/// polls started within `window`.
+async fn polls_during_continuous_writes(
+    period: Duration,
+    poll_cost: Duration,
+    window: Duration,
+) -> u32 {
+    let signal = Arc::new(ConfigChangeWakeSignal::new());
+    let writer = tokio::spawn({
+        let signal = signal.clone();
+        async move {
+            loop {
+                signal.signal();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    });
+    let mut interval = armed_interval(period);
+    interval.tick().await;
+    let mut pacer = AdminWritePollPacer::default();
+    let deadline = tokio::time::Instant::now() + window;
+    let mut polls = 0;
+    while tokio::time::timeout_at(deadline, pacer.next_poll(&mut interval, &signal))
+        .await
+        .is_ok()
+    {
+        polls += 1;
+        tokio::time::sleep(poll_cost).await;
+    }
+    writer.abort();
+    polls
+}
+
+#[tokio::test(start_paused = true)]
+async fn continuous_admin_writes_produce_a_bounded_number_of_polls() {
+    let period = Duration::from_secs(30);
+    let window = Duration::from_secs(120);
+    // 6000 writes. A cheap poll is held to one per minimum gap plus debounce.
+    let cheap = polls_during_continuous_writes(period, Duration::from_millis(10), window).await;
+    assert!((90..=96).contains(&cheap), "cheap polls: {cheap}");
+    // A 2 s poll idles for 8 s, so polling takes at most a fifth of the time.
+    let slow = polls_during_continuous_writes(period, Duration::from_secs(2), window).await;
+    assert!((11..=12).contains(&slow), "2 s polls: {slow}");
+    // A 20 s poll would idle for 80 s; the periodic tick still caps the wait.
+    let slowest = polls_during_continuous_writes(period, Duration::from_secs(20), window).await;
+    assert!((4..=5).contains(&slowest), "20 s polls: {slowest}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn admin_write_during_a_running_poll_gets_a_poll_of_its_own() {
+    let signal = Arc::new(ConfigChangeWakeSignal::new());
+    let mut interval = armed_interval(Duration::from_secs(3600));
+    interval.tick().await;
+    let mut pacer = AdminWritePollPacer::default();
+
+    // The first write after an idle period waits only for the debounce.
+    signal.signal();
+    let started = tokio::time::Instant::now();
+    let wake = pacer.next_poll(&mut interval, &signal).await;
+    assert_eq!(wake, ConfigPollWake::ChangeStream);
+    assert_eq!(started.elapsed(), ADMIN_WRITE_POLL_DEBOUNCE);
+
+    // This one commits while the poll runs, after its cursor read.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    signal.signal();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let poll_ended = tokio::time::Instant::now();
+    let wake = pacer.next_poll(&mut interval, &signal).await;
+    assert_eq!(wake, ConfigPollWake::ChangeStream);
+    assert_eq!(
+        poll_ended.elapsed(),
+        ADMIN_WRITE_POLL_MIN_GAP + ADMIN_WRITE_POLL_DEBOUNCE
+    );
+
+    // Both writes are covered: the next poll is the periodic one.
+    let idle_from = tokio::time::Instant::now();
+    let wake = pacer.next_poll(&mut interval, &signal).await;
+    assert_eq!(wake, ConfigPollWake::Interval);
+    assert_eq!(idle_from.elapsed(), Duration::from_secs(3600));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_paced_admin_wake_never_runs_later_than_the_tick_it_replaces() {
+    for (period, poll_cost) in [
+        (Duration::from_secs(1), Duration::ZERO),
+        (Duration::from_secs(2), Duration::from_secs(1)),
+        (Duration::from_secs(30), Duration::from_secs(20)),
+    ] {
+        let signal = Arc::new(ConfigChangeWakeSignal::new());
+        let mut interval = armed_interval(period);
+        interval.tick().await;
+        let mut pacer = AdminWritePollPacer::default();
+        pacer.next_poll(&mut interval, &signal).await;
+        let poll_started = tokio::time::Instant::now();
+
+        signal.signal();
+        tokio::time::sleep(poll_cost).await;
+        pacer.next_poll(&mut interval, &signal).await;
+        assert!(
+            poll_started.elapsed() <= period,
+            "period {period:?}, poll {poll_cost:?}: next poll after {:?}",
+            poll_started.elapsed()
+        );
+    }
+}
 
 #[test]
 fn watch_backoff_starts_at_initial_doubles_and_caps() {

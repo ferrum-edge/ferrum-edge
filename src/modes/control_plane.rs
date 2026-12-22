@@ -29,8 +29,9 @@ use tonic::transport::server::Connected;
 use tracing::{debug, error, info, warn};
 
 use crate::admin::jwt_auth::create_jwt_manager_from_env;
-use crate::admin::{self, AdminState};
+use crate::admin::{self, AdminState, AdminWriteApply};
 use crate::config::EnvConfig;
+use crate::config::config_change_watch::{AdminWritePollPacer, ConfigChangeWakeSignal};
 use crate::config::db_backend::{self, DatabaseBackend, FullConfigLoadPurpose, IncrementalResult};
 use crate::config::db_loader::{DatabaseStore, DbPoolConfig};
 use crate::config::gateway_trust::{TrustPublicationScope, detect_gateway_trust_drift};
@@ -3171,6 +3172,9 @@ pub async fn run(
     );
 
     crate::admin::tls_management::set_process_env_config(Arc::new(env_config.clone()));
+    // Committed admin writes wake this process's database poll loop. Other CP
+    // replicas and direct database writers still wait for the periodic tick.
+    let admin_write_wake = Arc::new(ConfigChangeWakeSignal::new());
     let admin_state = AdminState {
         db: Some(db.clone()),
         jwt_manager,
@@ -3211,7 +3215,10 @@ pub async fn run(
                 dns_cache: None,
             },
         ),
-        runtime_config_apply: None,
+        runtime_config_apply: Some(AdminWriteApply::Wake {
+            scope: cp_scope.clone(),
+            signal: admin_write_wake.clone(),
+        }),
     };
     // Clone admin_state before the HTTP listener moves it, so we can reuse
     // the same JwtManager instance for the HTTPS listener (instead of calling
@@ -3813,6 +3820,7 @@ pub async fn run(
         // Match database mode: never burst catch-up full polls after a slow cycle.
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await; // skip first immediate tick
+        let mut poll_pacer = AdminWritePollPacer::default();
 
         // Track the last known set of resolved IPs for the DB hostname.
         let mut last_db_ips: Option<Vec<IpAddr>> = None;
@@ -3835,7 +3843,9 @@ pub async fn run(
             // last successful source sync (issue #7639).
             config_source_freshness.observe();
             tokio::select! {
-                _ = interval.tick() => {
+                // Periodic tick, or the coalesced wake of a local admin write.
+                // Both run the identical authoritative poll below.
+                _ = poll_pacer.next_poll(&mut interval, &admin_write_wake) => {
                     // Check if the database FQDN now resolves to different IPs
                     if let Some(ref hostname) = db_hostname
                         && let Ok(ips) = dns_cache_for_poll.resolve_all(hostname, None, None).await

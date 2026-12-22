@@ -9,17 +9,18 @@ use crate::scaffolding::port_registry::TestSocket;
 
 use arc_swap::ArcSwap;
 use ferrum_edge::admin::{
-    AdminState,
+    AdminState, AdminWriteApply,
     jwt_auth::{JwtConfig, JwtManager},
     serve_admin_on_listener,
 };
-use ferrum_edge::config::config_change_watch::wait_for_config_poll_wake;
+use ferrum_edge::config::config_change_watch::{ConfigChangeWakeSignal, wait_for_config_poll_wake};
 use ferrum_edge::config::db_backend::DatabaseBackend;
 use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
 use ferrum_edge::config::env_config::OperatingMode;
 use ferrum_edge::config::runtime_config_apply::{LiveApplyCursor, RuntimeConfigApply};
 use ferrum_edge::config::types::{GatewayConfig, default_namespace};
 use ferrum_edge::dns::{DnsCache, DnsConfig};
+use ferrum_edge::grpc::cp_server::CpScope;
 use ferrum_edge::proxy::{ConfigApplyOutcome, ProxyState};
 use ferrum_edge::time_compat::UtcTimestamp;
 use jsonwebtoken::{EncodingKey, Header, encode};
@@ -143,7 +144,7 @@ fn live_admin_state(
         external_ref_loader: std::sync::Arc::new(
             ferrum_edge::admin::api_specs::DefaultExternalDocumentLoader::default(),
         ),
-        runtime_config_apply: Some(apply),
+        runtime_config_apply: Some(apply.into()),
     }
 }
 
@@ -965,6 +966,106 @@ async fn deferred_without_poll_loop_stays_plain_success_and_status_is_absent() {
 
     let (status, _headers, body) = admin_request(
         reqwest::Method::GET,
+        &base,
+        "/config/apply-status?epoch=0&sequence=0",
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+}
+
+/// A control plane has no live apply to wait for: every kind of committed
+/// mutation answers as it does without a poll loop and raises one wake, and a
+/// deferred, refused, or read request raises none.
+#[tokio::test]
+async fn control_plane_mutations_wake_the_poll_loop_once_and_do_not_wait() {
+    let (store, _tmp) = sqlite_store().await;
+    let wake = Arc::new(ConfigChangeWakeSignal::new());
+    let mut state = live_admin_state(
+        store,
+        proxy_state(),
+        Arc::new(RuntimeConfigApply::at_epoch(default_namespace(), 0, 0)),
+    );
+    state.mode = "cp".to_string();
+    state.runtime_config_apply = Some(AdminWriteApply::Wake {
+        scope: CpScope::Single(default_namespace()),
+        signal: wake.clone(),
+    });
+    let (base, _shutdown) = start_admin(state).await;
+    let token = admin_token();
+
+    let proxy = |listen_path: &str| {
+        let mut body = proxy_payload(listen_path);
+        body["id"] = json!("cp-wake");
+        body
+    };
+    let batch = json!({"proxies": [proxy_payload("/batch-a"), proxy_payload("/batch-b")]});
+    let spec = json!({
+        "openapi": "3.1.0",
+        "info": {"title": "CP wake", "version": "1.0.0"},
+        "x-ferrum-proxy": {
+            "id": "cp-wake-spec",
+            "backend_host": "127.0.0.1",
+            "backend_port": 8080,
+            "listen_path": "/cp-wake-spec"
+        }
+    });
+    let consumer = json!({"id": "cp-wake-consumer", "username": "cp-wake-consumer"});
+    let credential = json!({"key": "cp-wake-consumer-key-0123456789abcdef"});
+    let (get, post, put, delete) = (
+        reqwest::Method::GET,
+        reqwest::Method::POST,
+        reqwest::Method::PUT,
+        reqwest::Method::DELETE,
+    );
+
+    for (method, path, body, expected_status, expected_wakes) in [
+        (&post, "/proxies", Some(proxy("/cp-wake")), 201, 1),
+        (&put, "/proxies/cp-wake", Some(proxy("/cp-wake-2")), 200, 1),
+        (&post, "/consumers", Some(consumer), 201, 1),
+        (
+            &put,
+            "/consumers/cp-wake-consumer/credentials/keyauth",
+            Some(credential),
+            200,
+            1,
+        ),
+        (&post, "/batch", Some(batch), 201, 1),
+        (&post, "/api-specs", Some(spec), 201, 1),
+        (
+            &put,
+            "/proxies/cp-wake?apply=async",
+            Some(proxy("/cp-wake-3")),
+            200,
+            0,
+        ),
+        (&post, "/proxies", Some(proxy("/duplicate-id")), 409, 0),
+        (&get, "/proxies/cp-wake", None, 200, 0),
+        (&delete, "/proxies/cp-wake", None, 204, 1),
+        (&delete, "/proxies/cp-wake", None, 404, 0),
+    ] {
+        let before = wake.signals_total();
+        let (status, headers, response) = tokio::time::timeout(
+            Duration::from_secs(5),
+            admin_request(method.clone(), &base, path, &token, body.as_ref()),
+        )
+        .await
+        .expect("a control-plane write must not wait for a poll");
+        assert_eq!(status, expected_status, "{method} {path}: {response}");
+        assert!(
+            headers.get("x-ferrum-config-cursor").is_none(),
+            "{method} {path}"
+        );
+        assert_eq!(
+            wake.signals_total() - before,
+            expected_wakes,
+            "{method} {path}"
+        );
+    }
+
+    let (status, _headers, body) = admin_request(
+        get,
         &base,
         "/config/apply-status?epoch=0&sequence=0",
         &token,

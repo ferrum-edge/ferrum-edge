@@ -57,6 +57,7 @@ use crate::admin::backup::{
     validate_backup_api_specs_resource_filter, validate_backup_resources_allowlist,
 };
 use crate::admin::jwt_auth::{AdminRole, JwtError, JwtManager};
+use crate::config::config_change_watch::ConfigChangeWakeSignal;
 use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::config::db_backend::{
     AtomicBatchGraph, BatchConfigWriteMode, DatabaseBackend, FullConfigLoadPurpose,
@@ -68,7 +69,7 @@ use crate::config::db_backend::{
 use crate::config::gateway_trust::GatewayTrustBundleRecord;
 use crate::config::runtime_config_apply::{
     ADMIN_WRITE_LIVE_APPLY_TIMEOUT, LiveApplyCursor, LiveApplyCursorState, LiveApplyFailure,
-    LiveApplyMode, PreparedLiveApply,
+    LiveApplyMode, PreparedLiveApply, RuntimeConfigApply,
 };
 use crate::config::types::{
     ApiSpec, Consumer, GatewayConfig, PluginConfig, PluginScope, Proxy, Upstream,
@@ -77,7 +78,7 @@ use crate::config::types::{
 use crate::config::validation_pipeline::{ValidationAction, ValidationPipeline};
 use crate::diagnostic_ref::DIAGNOSTICS_READ_SCOPE;
 use crate::grpc::backend_egress_attestation::{DataPlaneEgressSummary, attestation_label};
-use crate::grpc::cp_server::DpNodeRegistry;
+use crate::grpc::cp_server::{CpScope, DpNodeRegistry};
 use crate::grpc::dp_client::DpCpConnectionState;
 use crate::grpc::mesh_registry::MeshNodeRegistry;
 use crate::plugins;
@@ -540,11 +541,40 @@ pub struct AdminState {
     /// Serving modes install [`crate::admin::api_specs::DefaultExternalDocumentLoader`];
     /// tests substitute their own in-memory loader through the trait.
     pub external_ref_loader: std::sync::Arc<dyn crate::admin::api_specs::ExternalDocumentLoader>,
-    /// Database-mode coordinator that waits for the poll-loop reload to publish
-    /// a covering `config_changes` watermark before admin mutations return 2xx
-    /// (issue #3926). `None` in every other mode and in tests that do not run
-    /// a poll loop, so existing write handlers stay non-blocking.
-    pub runtime_config_apply: Option<Arc<crate::config::runtime_config_apply::RuntimeConfigApply>>,
+    /// How a committed config mutation reaches this process's poll loop.
+    /// `None` in modes without a poll loop and in tests that do not run one, so
+    /// existing write handlers stay non-blocking.
+    pub runtime_config_apply: Option<AdminWriteApply>,
+}
+
+/// What a committed config mutation does to the poll loop of the process that
+/// took it.
+#[derive(Clone)]
+pub enum AdminWriteApply {
+    /// Database mode: the mutation returns 2xx only after the poll loop
+    /// publishes a covering `config_changes` watermark (issue #3926).
+    Live(Arc<RuntimeConfigApply>),
+    /// Control plane: the mutation wakes the poll loop and never waits for it.
+    /// The response is the one a control plane gives without a wake.
+    Wake {
+        scope: CpScope,
+        signal: Arc<ConfigChangeWakeSignal>,
+    },
+}
+
+impl AdminWriteApply {
+    fn serves_namespace(&self, namespace: &str) -> bool {
+        match self {
+            Self::Live(apply) => apply.serves_namespace(namespace),
+            Self::Wake { scope, .. } => scope.includes(namespace),
+        }
+    }
+}
+
+impl From<Arc<RuntimeConfigApply>> for AdminWriteApply {
+    fn from(apply: Arc<RuntimeConfigApply>) -> Self {
+        Self::Live(apply)
+    }
 }
 
 impl AdminState {
@@ -601,8 +631,9 @@ impl AdminState {
     /// admission guard). A sequence-read failure is a truthful `503`
     /// `sequence_unavailable` after a durable commit.
     ///
-    /// No-ops when this process has no poll-loop coordinator (CP/DP/file/tests)
-    /// or when the write targeted a namespace this process does not serve.
+    /// No-ops when this process has no poll loop (DP/file/tests) or when the
+    /// write targeted a namespace this process does not serve. A control plane
+    /// captures no watermark: it only prepares a poll-loop wake.
     #[allow(clippy::result_large_err)]
     pub async fn prepare_live_apply_after_commit(
         &self,
@@ -615,6 +646,12 @@ impl AdminState {
         if !apply.serves_namespace(namespace) {
             return Ok(PreparedLiveApply::noop());
         }
+        let apply = match apply {
+            AdminWriteApply::Live(apply) => apply,
+            AdminWriteApply::Wake { signal, .. } => {
+                return Ok(PreparedLiveApply::wake_only(signal.clone()));
+            }
+        };
         let Some(db) = self.db.as_ref() else {
             warn_persistence_failure_redacted("admin_write_live_apply_store");
             return Err(live_apply_failure_response(
@@ -651,15 +688,19 @@ impl AdminState {
     /// Phase 2: wait on a covering watermark captured by
     /// [`Self::prepare_live_apply_after_commit`]. Call **after** releasing
     /// topology / namespace pins. Never re-queries `latest_change_sequence`.
+    ///
+    /// On a control plane this is where the poll-loop wake is raised: the commit
+    /// is durable and no pin can hold up the poll or a reconnect it needs.
     #[allow(clippy::result_large_err)]
     pub async fn await_prepared_live_apply(
         &self,
         prepared: &PreparedLiveApply,
     ) -> Result<(), Response<Full<Bytes>>> {
         let Some(cursor) = prepared.covering_cursor() else {
+            prepared.raise_wake();
             return Ok(());
         };
-        let Some(apply) = self.runtime_config_apply.as_ref() else {
+        let Some(AdminWriteApply::Live(apply)) = self.runtime_config_apply.as_ref() else {
             return Err(live_apply_failure_response(
                 LiveApplyFailure::SequenceUnavailable,
             ));
@@ -770,8 +811,13 @@ impl AdminState {
         let Some(cursor) = prepared.covering_cursor() else {
             // No poll-loop coordinator, or a namespace this process does not
             // serve: there is no local generation to wait for or defer, in
-            // either mode (documented in docs/admin_api.md).
-            return response;
+            // either mode (documented in docs/admin_api.md). A control plane's
+            // synchronous write still wakes its poll loop; a deferred one leaves
+            // the change to the periodic tick, for the reason given below.
+            return match mode {
+                LiveApplyMode::Sync => self.finish_prepared_live_apply(prepared, response).await,
+                LiveApplyMode::Deferred => response,
+            };
         };
         match mode {
             LiveApplyMode::Sync => {
@@ -15042,7 +15088,7 @@ async fn handle_config_apply_status(
             ));
         }
     };
-    let Some(apply) = state.runtime_config_apply.as_ref() else {
+    let Some(AdminWriteApply::Live(apply)) = state.runtime_config_apply.as_ref() else {
         return Ok(json_response(
             StatusCode::NOT_FOUND,
             &json!({"error": "Live-apply status is only available in database mode with an active poll loop"}),

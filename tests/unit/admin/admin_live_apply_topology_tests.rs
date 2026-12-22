@@ -18,15 +18,17 @@ use ferrum_edge::_test_support::{
     database_store_set_reconnect_transition_hooks_for_test,
 };
 use ferrum_edge::admin::{
-    AdminState,
+    AdminState, AdminWriteApply,
     jwt_auth::{JwtConfig, JwtManager},
 };
+use ferrum_edge::config::config_change_watch::ConfigChangeWakeSignal;
 use ferrum_edge::config::db_backend::DatabaseBackend;
 use ferrum_edge::config::db_loader::DatabaseStore;
 use ferrum_edge::config::runtime_config_apply::{
     LiveApplyCursor, LiveApplyFailure, LiveApplyMode, RuntimeConfigApply,
 };
 use ferrum_edge::config::types::{Proxy, default_namespace};
+use ferrum_edge::grpc::cp_server::CpScope;
 use http_body_util::{BodyExt, Full};
 use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
@@ -85,7 +87,7 @@ fn live_apply_state(
         external_ref_loader: Arc::new(
             ferrum_edge::admin::api_specs::DefaultExternalDocumentLoader::default(),
         ),
-        runtime_config_apply: apply,
+        runtime_config_apply: apply.map(Into::into),
     }
 }
 
@@ -157,6 +159,46 @@ async fn prepare_is_noop_without_coordinator_or_served_namespace() {
         .await
         .expect("unserved namespace must skip the sequence read");
     assert_eq!(other.covering_cursor(), None);
+}
+
+/// A control plane never waits for its poll loop, so the wake is the only thing
+/// a completed mutation may add: same response, no sequence read.
+#[tokio::test]
+async fn control_plane_mutation_only_wakes_the_poll_loop() {
+    let (store, _primary, _failover, _tmp) = sqlite_pair().await;
+    database_store_set_latest_change_sequence_fault_for_test(&store, true);
+    let db: Arc<dyn DatabaseBackend> = Arc::new(store);
+    let tenants = CpScope::from_env(&["a".to_string(), "b".to_string()], "ferrum");
+
+    for (scope, namespace, status, mode, wakes) in [
+        (&tenants, "b", StatusCode::CREATED, LiveApplyMode::Sync, 1),
+        (&CpScope::All, "new", StatusCode::OK, LiveApplyMode::Sync, 1),
+        // The namespace is not this control plane's to poll.
+        (&tenants, "c", StatusCode::CREATED, LiveApplyMode::Sync, 0),
+        // Bulk writes stay on the periodic tick.
+        (&tenants, "b", StatusCode::OK, LiveApplyMode::Deferred, 0),
+        // Nothing was committed.
+        (&tenants, "b", StatusCode::CONFLICT, LiveApplyMode::Sync, 0),
+    ] {
+        let signal = Arc::new(ConfigChangeWakeSignal::new());
+        let state = AdminState {
+            runtime_config_apply: Some(AdminWriteApply::Wake {
+                scope: scope.clone(),
+                signal: signal.clone(),
+            }),
+            ..live_apply_state(db.clone(), None)
+        };
+        let permit = state.admit_write().await.expect("admit on primary");
+        let mut committed = ok_response();
+        *committed.status_mut() = status;
+        let response = state
+            .complete_live_config_mutation_after_commit(namespace, permit, committed, mode)
+            .await;
+        let case = format!("{scope:?} {namespace} {status} {mode:?}");
+        assert_eq!(response.status(), status, "{case}");
+        assert!(response.headers().is_empty(), "{case}");
+        assert_eq!(signal.signals_total(), wakes, "{case}");
+    }
 }
 
 #[tokio::test]
