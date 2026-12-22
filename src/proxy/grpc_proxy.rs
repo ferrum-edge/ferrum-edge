@@ -256,6 +256,53 @@ pub struct GrpcStreamingNativePrefix {
     framing_guard: Option<GrpcStreamingFrameGuard>,
 }
 
+/// What an UNPUMPED native gRPC upload tells its dispatcher, which no longer
+/// holds the body once hyper's HTTP/2 request pipe owns it. One allocation per
+/// such upload; a gateway-owned upload pump keeps the same evidence itself.
+#[derive(Debug, Default)]
+pub struct GrpcUploadEvidence {
+    /// True while hyper's latest poll of the body found no frame: the backend
+    /// transport has taken everything the client sent and is waiting on the
+    /// CLIENT's upload, not holding unsent data of its own (hyper's HTTP/2
+    /// pipe polls the body first and reserves flow-control capacity for the
+    /// frame it got afterwards). Read when the response-header bound fires, so
+    /// a header timeout on a request whose upload is still open is not charged
+    /// to the backend.
+    waiting: AtomicBool,
+    /// Why the client's own body failed, if it did. Read when the send fails:
+    /// hyper resets the backend stream when the request body fails, and that
+    /// reset is the client's doing, not the backend's.
+    client_fault: crate::proxy::upload_pump::ClientUploadFaultLatch,
+}
+
+/// The evidence of an unpumped streaming upload, as the dispatcher reads it.
+pub(crate) enum UnpumpedGrpcUpload {
+    /// The transport body reads the client directly.
+    Client(Arc<GrpcUploadEvidence>),
+    /// The HTTP/3-to-gRPC bridge's channel. Its reader owns the client stream
+    /// and keeps its own typed record of why the upload ended, which the
+    /// bridge applies to the dispatch's error itself.
+    Channel(Arc<AtomicBool>),
+}
+
+impl UnpumpedGrpcUpload {
+    /// Whether the transport's latest poll of the body found no frame.
+    fn is_waiting(&self) -> bool {
+        match self {
+            Self::Client(evidence) => evidence.waiting.load(Ordering::Acquire),
+            Self::Channel(waiting) => waiting.load(Ordering::Acquire),
+        }
+    }
+
+    /// Why the client's own body failed, where this body read it directly.
+    fn client_fault(&self) -> Option<crate::proxy::upload_pump::ClientUploadFault> {
+        match self {
+            Self::Client(evidence) => evidence.client_fault.observed(),
+            Self::Channel(_) => None,
+        }
+    }
+}
+
 /// Sum type for gRPC request bodies: either pre-buffered or streaming from the
 /// client. This allows a single pool type (`SendRequest<GrpcBody>`) to handle
 /// both buffered (retries, plugins) and streaming (zero-copy fast path) bodies.
@@ -368,16 +415,12 @@ pub enum GrpcBody {
         /// request-trailer boundary `UploadSource` applies
         /// (`crate::proxy::body::strip_configured_credential_trailer_frame`).
         trailer_credential_header_names: Option<Arc<Vec<String>>>,
-        /// True while hyper's latest poll of this body found no frame: the
-        /// backend transport has taken everything the client sent and is
-        /// waiting on the CLIENT's upload, not holding unsent data of its own
-        /// (hyper's HTTP/2 pipe polls the body first and reserves flow-control
-        /// capacity for the frame it got afterwards). Read when the
-        /// response-header bound fires, so a header timeout on a request whose
-        /// upload is still open is not charged to the backend. `None` when a
-        /// gateway-owned upload pump carries the body: the pump's own evidence
-        /// (`UploadPumpJoin::client_upload_stalled`) is read instead.
-        client_wait: Option<Arc<AtomicBool>>,
+        /// Whether the transport is waiting on the client, and why the client's
+        /// upload failed if it did. `None` when a gateway-owned upload pump
+        /// carries the body: the pump's own evidence
+        /// (`UploadPumpJoin::client_upload_stalled`, `published_terminal`) is
+        /// read instead.
+        client_wait: Option<Arc<GrpcUploadEvidence>>,
     },
     /// Streaming body sourced from a channel rather than a hyper `Incoming`.
     ///
@@ -421,7 +464,7 @@ pub enum GrpcBody {
         /// `RequestContext.grpc_request_messages_observed`.
         grpc_messages: Option<Arc<AtomicU64>>,
         grpc_scanner: Option<crate::plugins::mesh::prometheus_helpers::GrpcLengthPrefixedScanner>,
-        /// Same evidence as [`GrpcBody::Streaming::client_wait`], always
+        /// Same evidence as [`GrpcUploadEvidence::waiting`], always
         /// present: no gateway-owned upload pump feeds a channel body. It
         /// says only that this body found the queue empty; the dispatcher
         /// also requires the channel's producer to be waiting on the client
@@ -528,13 +571,17 @@ impl GrpcBody {
         Some(signal)
     }
 
-    /// The streaming upload's "transport is waiting on the client" evidence.
+    /// The streaming upload's evidence about its client ([`UnpumpedGrpcUpload`]).
     /// `None` for a buffered body, and for a streaming body a gateway-owned
     /// upload pump carries (the pump keeps that evidence itself).
-    pub(crate) fn client_wait_flag(&self) -> Option<Arc<AtomicBool>> {
+    pub(crate) fn unpumped_upload(&self) -> Option<UnpumpedGrpcUpload> {
         match self {
-            GrpcBody::Streaming { client_wait, .. } => client_wait.as_ref().map(Arc::clone),
-            GrpcBody::Channel { client_wait, .. } => Some(Arc::clone(client_wait)),
+            GrpcBody::Streaming { client_wait, .. } => client_wait
+                .as_ref()
+                .map(|evidence| UnpumpedGrpcUpload::Client(Arc::clone(evidence))),
+            GrpcBody::Channel { client_wait, .. } => {
+                Some(UnpumpedGrpcUpload::Channel(Arc::clone(client_wait)))
+            }
             _ => None,
         }
     }
@@ -716,7 +763,8 @@ impl http_body::Body for GrpcBody {
                 // Single writer (this body), so a relaxed load reads its own
                 // last store; store only on change, so a flowing upload pays a
                 // load per poll and nothing else.
-                if let Some(flag) = client_wait.as_ref() {
+                if let Some(evidence) = client_wait.as_deref() {
+                    let flag = &evidence.waiting;
                     let waiting = polled.is_pending();
                     if flag.load(Ordering::Relaxed) != waiting {
                         flag.store(waiting, Ordering::Release);
@@ -769,6 +817,9 @@ impl http_body::Body for GrpcBody {
                         if let Some(accounting) = request_bytes.as_mut() {
                             accounting.publish(*bytes_seen as u64);
                         }
+                        if let Some(evidence) = client_wait.as_deref() {
+                            evidence.client_fault.record_error(e.as_ref());
+                        }
                         Poll::Ready(Some(Err(e)))
                     }
                     Poll::Ready(None) => {
@@ -782,6 +833,9 @@ impl http_body::Body for GrpcBody {
                         // original receive state before converting EOF into its
                         // own terminal; this check covers the bare Incoming.
                         if *require_end_stream && !incoming.is_end_stream() {
+                            if let Some(evidence) = client_wait.as_deref() {
+                                evidence.client_fault.record_truncation();
+                            }
                             let reset = crate::proxy::body::h2_upload_reset_error();
                             return Poll::Ready(Some(Err(reset)));
                         }
@@ -3032,6 +3086,15 @@ pub enum GrpcProxyError {
     /// incrementally on a streaming upload before backend response headers).
     /// Client-side — health-neutral, maps to gRPC `INVALID_ARGUMENT`.
     InvalidArgument(String),
+    /// The CLIENT's own request stream failed before the backend response
+    /// head, and hyper reset the backend stream because of it. Client-side:
+    /// health-neutral and never retried. `disconnected` is typed proof that
+    /// the client went away (`CANCELLED`); a stream that broke without that
+    /// proof is malformed input (`INVALID_ARGUMENT`), because its client may
+    /// still be reading.
+    ClientUploadFailed {
+        disconnected: bool,
+    },
     /// The BACKEND response payload exceeded `max_response_body_size_bytes`.
     /// Backend-side — the circuit breaker treats this as a 502-class failure,
     /// mirroring the HTTP path's `ErrorClass::ResponseBodyTooLarge`.
@@ -3227,6 +3290,9 @@ impl std::fmt::Display for GrpcProxyError {
             | Self::ResponseBufferCapacity(message)
             | Self::Internal(message) => write!(f, "{}", message),
             Self::ClientDeadlineExceeded(phase) => f.write_str(phase.message()),
+            Self::ClientUploadFailed { disconnected } => {
+                f.write_str(client_upload_failure_terminal(*disconnected).1)
+            }
             Self::BackendTimeout { message, .. } => write!(f, "{}", message),
             Self::AuthorizationExpired { termination, .. } => {
                 f.write_str(termination.grpc_message())
@@ -3348,6 +3414,14 @@ impl crate::pool::ShareablePoolCreateError for GrpcProxyError {
             // exhaustiveness only.
             Self::AuthorizationExpired { termination, .. } => SharedPoolCreateError::new(
                 termination.grpc_message(),
+                SharedPoolCreateKind::from_error_class(error_class),
+                error_class,
+                None,
+            ),
+            // Raised by the dispatch, never by a pool create; mapped for
+            // exhaustiveness only.
+            Self::ClientUploadFailed { disconnected } => SharedPoolCreateError::new(
+                client_upload_failure_terminal(*disconnected).1,
                 SharedPoolCreateKind::from_error_class(error_class),
                 error_class,
                 None,
@@ -5918,7 +5992,7 @@ pub async fn proxy_grpc_request_streaming(
         // the upload (a pump keeps its own).
         client_wait: upload_pump
             .is_none()
-            .then(|| Arc::new(AtomicBool::new(false))),
+            .then(|| Arc::new(GrpcUploadEvidence::default())),
         trailer_credential_header_names,
     };
     proxy_grpc_streaming_dispatch(
@@ -6460,9 +6534,9 @@ async fn proxy_grpc_streaming_dispatch(
     // defers the call to its first poll. A client RPC deadline or
     // authorization lifetime that elapsed while the sender was acquired is
     // therefore refused here, with nothing handed over.
-    // Read when the response-header bound fires; the body itself moves into
-    // hyper's pipe below.
-    let client_wait = grpc_body.client_wait_flag();
+    // Read when the response-header bound fires or the send fails; the body
+    // itself moves into hyper's pipe below.
+    let client_wait = grpc_body.unpumped_upload();
     // Latched by the upload's own termination (EOF, error, or hyper dropping
     // it), so the post-upload operator read bound can start then. Only a
     // client-deadline wait with an operator bound needs it.
@@ -6607,7 +6681,11 @@ async fn proxy_grpc_streaming_dispatch(
                 if e.is_canceled() {
                     transport.invalidate_on_pre_wire_cancel(proxy, inner_carrier.as_ref());
                 }
-                error!("gRPC backend request failed (streaming body): {}", e);
+                // A send the request's own upload ended is logged once it is
+                // attributed (`settle_client_ended_upload`).
+                if !crate::proxy::upload_pump::hyper_send_error_ended_by_gateway_upload(&e) {
+                    error!("gRPC backend request failed (streaming body): {}", e);
+                }
                 GrpcProxyError::backend_unavailable_with_source(
                     GrpcBackendUnavailableKind::BackendRequest,
                     format!("Backend request failed: {}", e),
@@ -6648,7 +6726,7 @@ async fn proxy_grpc_streaming_dispatch(
             None => {
                 client_wait
                     .as_ref()
-                    .is_some_and(|waiting| waiting.load(Ordering::Acquire))
+                    .is_some_and(UnpumpedGrpcUpload::is_waiting)
                     && channel_reader_waiting
                         .as_ref()
                         .is_none_or(|reader| reader.load(Ordering::Acquire))
@@ -6666,7 +6744,9 @@ async fn proxy_grpc_streaming_dispatch(
                 GrpcDeadlinePhase::StreamingResponseHeaders,
             ));
         }
-        Ok(result) => result?,
+        Ok(result) => result.map_err(|error| {
+            settle_client_ended_upload(&proxy.id, error, upload_pump.as_ref(), client_wait.as_ref())
+        })?,
         Err(()) => {
             if let Some(pump) = upload_pump.take() {
                 pump.cancel_and_join().await;
@@ -6761,6 +6841,69 @@ async fn proxy_grpc_streaming_dispatch(
         response_read_timeout_ms: operator_read_timeout_ms.unwrap_or(0),
         grpc_deadline_at,
     }))
+}
+
+/// Attribute a failed streaming dispatch that the request's own upload ended.
+///
+/// hyper resets the backend stream when the request body fails, so a client
+/// that abandons or breaks its upload surfaces here as a failed send. The
+/// typed local reset proves the gateway's side ended the exchange, and the
+/// upload's own evidence (its pump, or the body that read the client directly)
+/// says whether the client's stream was why. Both are needed: a backend reset
+/// that arrived first stays the backend's, and a body the gateway ended itself
+/// (an authorization expiry, or the HTTP/3 bridge's channel, which attributes
+/// its own reader's record) keeps its error.
+#[cold]
+#[inline(never)]
+fn settle_client_ended_upload(
+    proxy_id: &str,
+    error: GrpcProxyError,
+    upload_pump: Option<&crate::proxy::upload_pump::UploadPumpJoin>,
+    unpumped: Option<&UnpumpedGrpcUpload>,
+) -> GrpcProxyError {
+    let GrpcProxyError::BackendUnavailable {
+        kind: GrpcBackendUnavailableKind::BackendRequest,
+        source: Some(source),
+        ..
+    } = &error
+    else {
+        return error;
+    };
+    if !crate::proxy::upload_pump::wrapped_send_error_ended_by_gateway_upload(&**source) {
+        return error;
+    }
+    let fault = match upload_pump {
+        Some(pump) => pump.published_terminal().1,
+        None => unpumped.and_then(UnpumpedGrpcUpload::client_fault),
+    };
+    let Some(fault) = fault else {
+        error!("gRPC backend request failed (streaming body): {}", error);
+        return error;
+    };
+    let disconnected = fault == crate::proxy::upload_pump::ClientUploadFault::Disconnected;
+    debug!(
+        proxy_id = %proxy_id,
+        client_disconnected = disconnected,
+        "gRPC client upload failed before the backend response head"
+    );
+    GrpcProxyError::ClientUploadFailed { disconnected }
+}
+
+/// The gRPC status and fixed message for [`GrpcProxyError::ClientUploadFailed`]:
+/// the shared client-abort terminal for a client that is gone, and the shared
+/// malformed-upload refusal otherwise (issue #6772).
+pub(crate) const fn client_upload_failure_terminal(disconnected: bool) -> (u32, &'static str) {
+    if disconnected {
+        (
+            crate::proxy::client_abort::CLIENT_ABORT_GRPC_STATUS,
+            crate::proxy::client_abort::CLIENT_ABORT_MESSAGE,
+        )
+    } else {
+        (
+            grpc_status::INVALID_ARGUMENT,
+            crate::proxy::client_abort::MALFORMED_UPLOAD_GRPC_MESSAGE,
+        )
+    }
 }
 
 /// Await a streaming dispatch's response headers, bounded by the operator read
