@@ -1323,6 +1323,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Host: svc:80` got a 502. The listener now also accepts, as its authority
   port, a local Service port whose `targetPort` resolves to it.
 
+- **`graphql` accepts one request representation: a UTF-8 JSON body.** The
+  plugin measures the operation in the JSON body of a `POST`. It now also
+  refuses, with its usual HTTP 400, requests whose backend could read the
+  operation from somewhere else: a `query`, `operationName`, `variables` or
+  `extensions` parameter in the URL, a `Content-Type` that is not
+  `application/json` or a `+json` type (it used to be enough that the header
+  contained `json`), and a JSON `Content-Type` that declares a charset other
+  than UTF-8. The same checks run again on the request the backend receives,
+  after header and query transforms. See the
+  [upgrade guide](docs/upgrade_guide.md#graphql-accepts-only-a-utf-8-json-body).
+
 - **`openapi_validator` reports an unmatched request once (#7655).** In
   `log_only` with `fail_on_unknown_operation`, a request matching no operation
   was logged on the request side and then again on the response side, which
