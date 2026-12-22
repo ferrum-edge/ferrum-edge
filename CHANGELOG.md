@@ -53,6 +53,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **One invalid mesh object no longer holds back every other object.** A mesh
+  data plane validates its slice as one unit, so a translated Istio object that
+  failed those checks (for example a ServiceEntry with `endpoints[]` under a
+  `resolution` that cannot use them) made every data plane that could see it
+  refuse all of its updates. The Kubernetes translator now runs the data
+  plane's checks on each object and refuses only the one that fails, with the
+  reason in its `FerrumAccepted=False` condition. On the data plane,
+  `trafficPolicy.tls` a node cannot apply now fails closed for that
+  destination, port or subset alone, a `ServiceEntry` port that collides with a
+  gateway listener is skipped alone, and a `jwksUri` the node's egress policy
+  denies leaves only its issuer without a trusted key. See the
+  [upgrade guide](docs/upgrade_guide.md).
+- **`ServiceEntry` `resolution: DNS` with `endpoints[]` is supported, as in
+  Istio.** The declared addresses (DNS names, resolved at dial time, or IPs)
+  are dialed instead of the ServiceEntry host, for HTTP, TCP and UDP egress.
+
 - **DTLS sessions keep going when a record cannot be used.** A record that is
   malformed, repeated, plaintext after the handshake, or larger than the session's
   output buffer is now dropped, and only decrypted application data is relayed.
@@ -788,8 +804,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway SVID file bundle `run` cannot load (expired or CA leaf, key that does
   not match the leaf), for `FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`
   without UDP capture, and for a localized mesh document whose runtime
-  preparation fails (such as a DestinationRule `ISTIO_MUTUAL` with
-  `FERRUM_MESH_CA_BACKEND`). It now runs the same SVID loader (in every
+  preparation fails. It now runs the same SVID loader (in every
   proxy-serving mode), UDP capture parser and slice preparation as `run`,
   without binding anything. **Upgrade note:** `validate` now exits `1` where
   it used to pass for these configurations, including a pipeline that runs
@@ -1571,17 +1586,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Host: svc:80` got a 502. The listener now also accepts, as its authority
   port, a local Service port whose `targetPort` resolves to it.
 
-- **`openapi_validator` reads an object form field as that object.** In a
-  `multipart/form-data` body, a field with an object schema was parsed only when
-  the part declared a JSON or XML content type; any other part was compared
-  with the schema through its size and text. The field is now parsed as JSON
-  whatever content type the part declares, with the duplicate-member check, and
-  text that is not an object is refused unless the schema also admits a scalar.
-  The `filename` / `content_type` / `size` / `content` metadata object is kept
-  for parts with a file name, and only where the schema names no other member,
-  so a JSON `Blob` is validated as the object it holds. See the
-  [upgrade guide](docs/upgrade_guide.md#openapi_validator-reads-an-object-form-field-as-that-object)
-  and [Object fields and files](docs/openapi_validator.md#object-fields-and-files).
+- A client's own upload failure is no longer charged to the backend, on any
+  dispatcher. The direct HTTP/1.1 and HTTP/2 pools, reqwest, and native gRPC
+  answered `502` (gRPC `UNAVAILABLE`) and counted a circuit-breaker and
+  passive-health failure when an HTTP/1.1 client stopped partway through its
+  request body. They now follow the sidecar mesh-mTLS, HBONE, and Unix-socket
+  dispatchers: a client whose connection is gone is recorded as `499` (gRPC
+  `CANCELLED`), and a malformed or shortened upload is answered `400` (gRPC
+  `INVALID_ARGUMENT`), both with `error_class: client_disconnect` and no effect
+  on backend health. A buffered response cut by the client's upload is settled
+  the same way. A complete HTTP/1.1 chunked upload that ends with a trailer
+  section now reaches an HTTP/2 backend with its trailers and gets the
+  backend's answer; it could be answered `502` and charged to the backend.
 
 - **`graphql` accepts one request representation: a UTF-8 JSON body.** The
   plugin measures the operation in the JSON body of a `POST`. It now also
@@ -1766,6 +1782,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only gRPC-Web clients (and native HTTP/3 routes with a `retry` block) got
   them, so a browser on HTTP/3 saw a gateway error as an opaque CORS failure.
   Status, body and `X-Gateway-Error` are unchanged.
+
+- **Kubernetes API connections and AWS credential refreshes verify the server
+  certificate every time.** Both used clients that a library sets up and that
+  kept TLS sessions for as long as they lived. A resumed session does not check
+  the certificate again, so a certificate that expired while the gateway ran
+  could go unnoticed. Every new connection to a Kubernetes API server, and every
+  request of the AWS default credential chain
+  (`aws_credentials: default_chain`), now does a full handshake; an expired
+  certificate is refused, and a renewed one is accepted. The ACME client follows
+  the same expiration rule as backend connections. A kubeconfig that names a
+  cluster proxy, which was never supported, is refused with an error that no
+  longer prints the proxy URL. See
+  [Session resumption](docs/backend_mtls.md#session-resumption); for MongoDB see
+  [Server Certificate Expiration](docs/database_tls.md#server-certificate-expiration).
 
 - **Security: client-sent underscore spellings of the forwarding headers no longer reach
   the backend.** The always-on strip of `X-Forwarded-For`,
@@ -1979,6 +2009,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The message now reads `(0.0, 100.0]`, matching
   `docs/plugins/mesh_route_dispatch.md`. The rejected value stays withheld in
   rendered diagnostics, as for every other document value.
+
+- **`openapi_validator` reads an object form field as that object.** In a
+  `multipart/form-data` body, a field with an object schema was parsed only when
+  the part declared a JSON or XML content type; any other part was compared
+  with the schema through its size and text. The field is now parsed as JSON
+  whatever content type the part declares, with the duplicate-member check, and
+  text that is not an object is refused unless the schema also admits a scalar.
+  The `filename` / `content_type` / `size` / `content` metadata object is kept
+  for parts with a file name, and only where the schema names no other member,
+  so a JSON `Blob` is validated as the object it holds. See the
+  [upgrade guide](docs/upgrade_guide.md#openapi_validator-reads-an-object-form-field-as-that-object)
+  and [Object fields and files](docs/openapi_validator.md#object-fields-and-files).
 
 - **BREAKING: invalid TLS store limits and an invalid
   `FERRUM_TLS_STORE_INSTANCE_ID` now stop `validate` and startup (issue #7710).**

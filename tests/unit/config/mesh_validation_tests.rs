@@ -1138,34 +1138,45 @@ fn service_entry_rejects_empty_namespace() {
     );
 }
 
+/// `STATIC` and `DNS` both dial declared endpoints; `NONE` forwards to the
+/// address the client dialed, so endpoints could never be used there.
 #[test]
-fn service_entry_endpoints_only_with_static_resolution() {
-    let se = ServiceEntry {
-        name: "se".into(),
-        namespace: "default".into(),
-        hosts: vec!["api.example.com".into()],
+fn service_entry_endpoints_need_static_or_dns_resolution() {
+    let entry = |resolution, address: &str| ServiceEntry {
+        resolution,
         endpoints: vec![MeshEndpoint {
-            address: "10.0.0.1".into(),
+            address: address.into(),
             ports: HashMap::new(),
             labels: HashMap::new(),
             network: None,
             weight: None,
             locality: None,
         }],
-        // DNS resolution + endpoints = invalid.
-        resolution: Resolution::Dns,
-        location: ServiceEntryLocation::MeshExternal,
-        ports: Vec::new(),
-        export_to: Vec::new(),
-        workload_selector: None,
+        ..minimal_valid_service_entry()
     };
-    let errors = validate_mesh_config(&[], &[], &[], &[], &[se], &[], None);
+    for (resolution, address) in [
+        (Resolution::Static, "10.0.0.1"),
+        (Resolution::Dns, "10.0.0.1"),
+        (Resolution::Dns, "db-1.example.com"),
+    ] {
+        let errors =
+            validate_mesh_config(&[], &[], &[], &[], &[entry(resolution, address)], &[], None);
+        assert!(errors.is_empty(), "{resolution:?} {address}: {errors:?}");
+    }
+    let errors = validate_mesh_config(
+        &[],
+        &[],
+        &[],
+        &[],
+        &[entry(Resolution::None, "10.0.0.1")],
+        &[],
+        None,
+    );
     assert!(
         errors
             .iter()
             .any(|e| e.contains("endpoints are only valid")),
-        "expected resolution error, got: {:?}",
-        errors
+        "expected resolution error, got: {errors:?}"
     );
 }
 

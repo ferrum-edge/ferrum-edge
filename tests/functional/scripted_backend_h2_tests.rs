@@ -7595,3 +7595,287 @@ async fn native_grpc_unary_header_timeout_is_charged_to_the_backend() {
     );
     backend.release_test_signal();
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// HTTP/1.1 uploads onto an HTTP/2 backend.
+//
+// An HTTP/1.1 chunked body reports neither END_STREAM after its trailer
+// section nor a stream reset when its client goes away, so the direct-HTTP/2
+// dispatcher must settle both from what the client body itself yielded: a
+// trailer section completes the upload, and a client that ends its upload
+// early is the client's failure, never the backend's.
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Open a raw HTTP/1.1 chunked upload and send its first complete chunk.
+async fn start_h1_chunked_upload(
+    harness: &GatewayHarness,
+    path: &str,
+    content_type: &str,
+    first_chunk: &[u8],
+) -> tokio::net::TcpStream {
+    use tokio::io::AsyncWriteExt;
+
+    let port = reqwest::Url::parse(harness.proxy_base_url())
+        .expect("frontend URL")
+        .port()
+        .expect("frontend port");
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("H1 socket");
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Type: {content_type}\r\n\
+         Transfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+        first_chunk.len()
+    )
+    .into_bytes();
+    request.extend_from_slice(first_chunk);
+    request.extend_from_slice(b"\r\n");
+    socket
+        .write_all(&request)
+        .await
+        .expect("request head and first chunk");
+    socket
+}
+
+/// The lower-cased response head on a raw HTTP/1.1 connection.
+async fn read_h1_response_head(socket: &mut tokio::net::TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            assert!(head.len() < 16 * 1024, "bounded response head");
+            head.push(socket.read_u8().await.expect("response head byte"));
+        }
+        String::from_utf8(head)
+            .expect("response head text")
+            .to_ascii_lowercase()
+    })
+    .await
+    .expect("H1 response head timeout")
+}
+
+async fn direct_h2_settles_http1_uploads_from_the_client_body(
+    size_limited: bool,
+    write_timeout_ms: u64,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let case = format!("size_limited={size_limited} write_timeout_ms={write_timeout_ms}");
+    let ca = TestCa::new("h2-http1-upload").expect("ca");
+    let (cert, key) = ca.valid().expect("leaf");
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let backend = ScriptedH2Backend::builder_tls(reservation.into_listener(), &cert, &key)
+        .expect("h2 tls backend")
+        .repeat_script(true)
+        .steps(stalled_failing_or_answer_script(
+            "/abort",
+            vec![
+                H2Step::DrainRequestBody,
+                H2Step::RespondHeaders(vec![
+                    (":status", "200".into()),
+                    ("content-type", "text/plain".into()),
+                ]),
+                H2Step::RespondData {
+                    data: Bytes::from_static(b"ok"),
+                    end_stream: true,
+                },
+            ],
+        ))
+        .spawn()
+        .expect("spawn backend");
+    let yaml = file_mode_yaml_for_backend_with(
+        backend_port,
+        json!({
+            "backend_scheme": "https",
+            "backend_host": "localhost",
+            "backend_tls_verify_server_cert": false,
+            "pool_enable_http2": true,
+            "backend_read_timeout_ms": 20_000,
+            "backend_write_timeout_ms": write_timeout_ms,
+            "circuit_breaker": two_failure_circuit_breaker(),
+        }),
+    );
+    let max_request_body_bytes = if size_limited { "1048576" } else { "0" };
+    let harness = GatewayHarness::builder()
+        .file_config(yaml)
+        .log_level("warn")
+        .capture_output()
+        .pool_warmup_enabled(true)
+        .env("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", max_request_body_bytes)
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let _ = wait_for_h2_tls_supported(&harness, Duration::from_secs(15))
+        .await
+        .expect("backend must be classified h2_tls=supported for the direct-H2 arm");
+
+    // A complete upload whose trailer section ends it is an ordinary success.
+    let mut complete = start_h1_chunked_upload(
+        &harness,
+        "/api/ok",
+        "application/octet-stream",
+        b"0123456789",
+    )
+    .await;
+    complete
+        .write_all(b"0\r\nx-upload-digest: abc\r\n\r\n")
+        .await
+        .expect("last chunk and trailer section");
+    let head = read_h1_response_head(&mut complete).await;
+    assert!(
+        head.starts_with("http/1.1 200 "),
+        "{case}: a complete chunked upload with trailers must reach the backend whole: {head}"
+    );
+    assert!(
+        backend.received_streams().await.iter().any(|stream| {
+            stream.path == "/ok"
+                && stream.body == b"0123456789"
+                && stream
+                    .trailers
+                    .iter()
+                    .any(|(name, value)| name == "x-upload-digest" && value == "abc")
+        }),
+        "{case}: the backend must receive the body and its trailers"
+    );
+    drop(complete);
+
+    // One charged failure: the breaker stays closed with a streak of one, so a
+    // neutral outcome can be told from a failure and from a success.
+    let seeded = Http2Client::h2c_prior_knowledge()
+        .expect("h2c client")
+        .as_reqwest()
+        .post(format!("{}/api/fail", harness.proxy_base_url()))
+        .body("0123456789")
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("{case}: seeded failing request: {error}"));
+    assert_eq!(seeded.status(), StatusCode::SERVICE_UNAVAILABLE, "{case}");
+    assert_eq!(
+        proxy_breaker_streak(&harness, "scripted").await,
+        ("closed".to_owned(), 1),
+        "{case}: the seeded 503 is one charged failure"
+    );
+
+    // The client ends its upload mid-body and keeps reading: an incomplete
+    // request (`400`), while the backend is still correctly waiting for it.
+    let mut aborted = start_h1_chunked_upload(
+        &harness,
+        "/api/abort",
+        "application/octet-stream",
+        b"partial",
+    )
+    .await;
+    wait_for_backend_holding_stalled_stream(&backend).await;
+    aborted.shutdown().await.expect("half-close the upload");
+    let head = read_h1_response_head(&mut aborted).await;
+    assert!(
+        head.starts_with("http/1.1 400 "),
+        "{case}: an upload the client cut short is the client's failure, not a 502: {head}"
+    );
+    drop(aborted);
+    assert_eq!(
+        proxy_breaker_streak(&harness, "scripted").await,
+        ("closed".to_owned(), 1),
+        "{case}: a client that cut its upload short is neither a backend failure nor a success"
+    );
+    backend.release_test_signal();
+}
+
+/// Direct HTTP/2 passthrough arm: no request-size limit and no pump.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn direct_h2_passthrough_settles_http1_uploads_from_the_client_body() {
+    direct_h2_settles_http1_uploads_from_the_client_body(false, 0).await;
+}
+
+/// Direct HTTP/2 size-limited arm behind the gateway-owned upload pump.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn direct_h2_pumped_settles_http1_uploads_from_the_client_body() {
+    direct_h2_settles_http1_uploads_from_the_client_body(true, 5_000).await;
+}
+
+/// Direct HTTP/2 size-limited arm with `backend_write_timeout_ms: 0`: no pump.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn direct_h2_unpumped_settles_http1_uploads_from_the_client_body() {
+    direct_h2_settles_http1_uploads_from_the_client_body(true, 0).await;
+}
+
+/// Native gRPC is chosen by content type alone, so an HTTP/1.1 client reaches
+/// the same dispatcher. One that ends its request stream mid-upload is
+/// answered `INVALID_ARGUMENT`, not the backend's `UNAVAILABLE`, and a
+/// `failure_threshold: 1` breaker stays closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn native_grpc_http1_client_cut_upload_is_not_charged_to_the_backend() {
+    use tokio::io::AsyncWriteExt;
+
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let backend = ScriptedH2Backend::builder_plain(reservation.into_listener())
+        .repeat_script(true)
+        .steps(stalled_or_answer_script(
+            "/ferrum.Echo/Stall",
+            vec![
+                H2Step::DrainRequestBody,
+                H2Step::RespondHeaders(vec![
+                    (":status", "200".into()),
+                    ("content-type", "application/grpc".into()),
+                ]),
+                H2Step::RespondData {
+                    data: grpc_message_frame(b"pong"),
+                    end_stream: false,
+                },
+                H2Step::RespondTrailers(vec![("grpc-status", "0".into())]),
+            ],
+        ))
+        .spawn()
+        .expect("spawn backend");
+    let harness = spawn_grpc_harness(grpc_file_config(
+        backend_port,
+        json!({
+            "backend_read_timeout_ms": 20_000,
+            "circuit_breaker": one_failure_circuit_breaker(),
+        }),
+    ))
+    .await;
+
+    let mut aborted = start_h1_chunked_upload(
+        &harness,
+        "/grpc/ferrum.Echo/Stall",
+        "application/grpc",
+        &grpc_message_frame(b"first"),
+    )
+    .await;
+    wait_for_backend_holding_stalled_stream(&backend).await;
+    aborted.shutdown().await.expect("half-close the upload");
+    let head = read_h1_response_head(&mut aborted).await;
+    assert!(
+        head.starts_with("http/1.1 200 ") && head.contains("\r\ngrpc-status: 3\r\n"),
+        "a request stream the client cut short is INVALID_ARGUMENT, not UNAVAILABLE: {head}"
+    );
+    drop(aborted);
+    assert_eq!(
+        proxy_breaker_state(&harness, "grpc-scripted").await,
+        "closed",
+        "a client that cut its upload short must not open the breaker"
+    );
+    backend.release_test_signal();
+
+    let port = reqwest::Url::parse(harness.proxy_base_url())
+        .expect("frontend URL")
+        .port()
+        .expect("frontend port");
+    let follow_up = GrpcClient::h2c(format!("127.0.0.1:{port}"))
+        .unary("/grpc/ferrum.Echo/Ping", Bytes::from_static(b"ping"))
+        .await
+        .expect("follow-up RPC");
+    assert_eq!(
+        follow_up.grpc_status(),
+        Some(0),
+        "the healthy backend must keep serving: {follow_up:?}"
+    );
+}

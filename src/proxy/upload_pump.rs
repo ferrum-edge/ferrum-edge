@@ -257,6 +257,18 @@ const fn code_outcome(code: u8) -> Option<UploadPumpOutcome> {
     }
 }
 
+/// The [`ClientUploadFault`] a pump terminal records: `Some` exactly for the
+/// terminals [`code_outcome`] reports as [`UploadPumpOutcome::SourceError`].
+const fn code_client_fault(code: u8) -> Option<ClientUploadFault> {
+    match code {
+        PUMP_SOURCE_DISCONNECTED | PUMP_SOURCE_RESET_DISCONNECTED => {
+            Some(ClientUploadFault::Disconnected)
+        }
+        PUMP_SOURCE_ERROR | PUMP_SOURCE_RESET => Some(ClientUploadFault::Malformed),
+        _ => None,
+    }
+}
+
 /// Fixed, redacted termination message handed to the backend transport.
 ///
 /// A compiled-in literal from a closed set: no expiry instant, claim, subject,
@@ -322,9 +334,8 @@ pub(crate) const fn early_response_upload_refusal_error_class(
 
 /// Why the client's own upload failed (issue #6776), from the typed error the
 /// frontend body yielded. Recorded where that error is read (the gateway-owned
-/// pump, or an unpumped size-limit adapter's [`ClientUploadFaultLatch`]) and
-/// never retained beyond this verdict: the error may carry client-controlled
-/// detail.
+/// pump, or an unpumped body's [`ClientUploadFaultLatch`]) and never retained
+/// beyond this verdict: the error may carry client-controlled detail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ClientUploadFault {
     /// Typed proof the client went away: a stream reset or `GOAWAY` it sent
@@ -453,11 +464,18 @@ const CLIENT_FAULT_MALFORMED: u8 = 2;
 /// ([`Self::take_client_body`]): from then on hyper's pipe task owns it, and
 /// that task ends as soon as the response future is dropped, whatever it is
 /// parked on.
+///
+/// # The upload's typed failure
+///
+/// This is also where the upload's typed failure lands (issue #6776): the one
+/// object every unpumped upload already shares with its dispatcher, so
+/// recording why the client body failed costs no allocation of its own.
 #[derive(Debug, Default)]
 pub(crate) struct UnpumpedUploadWait {
     stalled: AtomicBool,
     ended: AtomicBool,
     released: AtomicBool,
+    client_fault: ClientUploadFaultLatch,
     /// The task that last polled the adapter: the transport's connection task.
     transport: futures_util::task::AtomicWaker,
     /// The client body, until it is released, taken, or its adapter is dropped.
@@ -492,6 +510,24 @@ impl UnpumpedUploadWait {
     #[inline]
     pub(crate) fn client_body_ended(&self) -> bool {
         self.ended.load(Ordering::Acquire)
+    }
+
+    /// The client's own body failed with `error`: record why (issue #6776).
+    /// Called where the body that reads the client directly sees its error, and
+    /// never for an upload the gateway released or bounded itself.
+    pub(crate) fn record_client_failure(&self, error: &(dyn std::error::Error + 'static)) {
+        self.client_fault.record_error(error);
+    }
+
+    /// The client's own body reported an end the client did not send
+    /// ([`ClientUploadFaultLatch::record_truncation`]).
+    pub(crate) fn record_client_truncation(&self) {
+        self.client_fault.record_truncation();
+    }
+
+    /// Why the client's own body failed, or `None` while it has not.
+    pub(crate) fn client_fault(&self) -> Option<ClientUploadFault> {
+        self.client_fault.observed()
     }
 
     /// Remember the task polling the adapter so [`Self::release_client_body`]
@@ -730,11 +766,10 @@ pub(crate) fn client_upload_stalled_at_header_bound(
     }
 }
 
-/// Where an UNPUMPED size-limit adapter records the [`ClientUploadFault`] of
-/// the client body it reads directly (issue #6776). A pumped upload records it
-/// in the pump's own terminal instead, so this exists only on the path an
-/// operator chose with `backend_write_timeout_ms = 0` and no authorization
-/// lifetime. First record wins.
+/// Where an UNPUMPED body records the [`ClientUploadFault`] of the client body
+/// it reads directly (issue #6776): part of [`UnpumpedUploadWait`], and of the
+/// native gRPC upload's own evidence. A pumped upload records it in the pump's
+/// own terminal instead. First record wins.
 #[derive(Debug, Default)]
 pub(crate) struct ClientUploadFaultLatch(AtomicU8);
 
@@ -747,6 +782,24 @@ impl ClientUploadFaultLatch {
         let _ =
             self.0
                 .compare_exchange(CLIENT_FAULT_NONE, code, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// The client body failed with `error`: record its typed fault
+    /// ([`client_upload_error_fault`]). Out of line: only a failed client
+    /// upload reaches it.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_error(&self, error: &(dyn std::error::Error + 'static)) {
+        self.record(client_upload_error_fault(error));
+    }
+
+    /// The client body reported an end without the client's own END_STREAM.
+    /// With no reset from the client, that is not proof that it left, so it is
+    /// recorded as malformed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn record_truncation(&self) {
+        self.record(ClientUploadFault::Malformed);
     }
 
     pub(crate) fn observed(&self) -> Option<ClientUploadFault> {
@@ -784,16 +837,18 @@ impl ProvenClientUploadAbort {
     }
 }
 
-/// What ended a sidecar mesh-mTLS, HBONE, or Unix-socket dispatch whose
-/// `send_request` failed before the backend response head (issue #6776).
+/// What ended a dispatch whose `send_request` failed before the backend
+/// response head (issue #6776).
 ///
-/// Those dispatchers hand the client body to a pooled hyper client. When the
-/// gateway ends that body with an error, hyper ends the backend exchange
-/// itself: an HTTP/1.1 client fails it with the body's error, and an HTTP/2
-/// client resets the backend stream and fails the response wait with that
-/// locally initiated reset. Without provenance, every such failure read as a
-/// backend `ProtocolError`, so a client that abandoned its upload was charged
-/// to the selected target's circuit breaker and passive health.
+/// Every HTTP/1.1 and HTTP/2 dispatcher (the direct HTTP/1.1 and HTTP/2 pools,
+/// reqwest, sidecar mesh-mTLS, HBONE, and Unix sockets) hands the client body
+/// to a hyper client. When the gateway ends that body with an error, hyper
+/// ends the backend exchange itself: an HTTP/1.1 client fails it with the
+/// body's error, and an HTTP/2 client resets the backend stream and fails the
+/// response wait with that locally initiated reset. Without provenance, every
+/// such failure reads as a backend fault, so a client that abandoned its
+/// upload was charged to the selected target's circuit breaker and passive
+/// health.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PreHeaderSendTermination {
     /// Not proven to be the gateway ending the upload, or the gateway ended it
@@ -816,10 +871,9 @@ pub(crate) enum PreHeaderSendTermination {
     AuthorizationExpired,
 }
 
-/// Attribute a pre-response-head `send_request` failure on the sidecar
-/// mesh-mTLS, HBONE, and Unix-socket dispatchers (issue #6776), from the same
-/// typed upload terminals the direct-H2 early-response refusal reads (issue
-/// #6314, [`early_response_upload_refusal_error_class`]).
+/// Attribute a pre-response-head `send_request` failure (issue #6776) from the
+/// same typed upload terminals the direct-H2 early-response refusal reads
+/// (issue #6314, [`early_response_upload_refusal_error_class`]).
 ///
 /// * `gateway_ended_upload`: the transport error is typed proof that the
 ///   gateway's request body ended the exchange
@@ -832,15 +886,16 @@ pub(crate) enum PreHeaderSendTermination {
 /// * `upload_pumped` / `pump_outcome`: whether a gateway-owned pump fed the
 ///   adapter, and that pump's joined terminal.
 /// * `client_fault`: the typed [`ClientUploadFault`] recorded where the
-///   client body was read (the pump's terminal, or the unpumped adapter's
-///   latch).
+///   client body was read (the pump's terminal, or the unpumped upload's
+///   [`UnpumpedUploadWait`]).
 ///
 /// A pump's `SourceError` terminal is the only client proof on a pumped
-/// upload. Without a pump, the size-limit adapter reads the client body
-/// directly and arms neither a cancellation nor an authorization timer (both
-/// install a pump), so once the caller has ruled out its size refusal the only
-/// way that body can fail is the client's own stream failing. Only a recorded
-/// [`ClientUploadFault::Disconnected`] makes that a client-closed request.
+/// upload. Without a pump, the transport's own body reads the client directly
+/// and no authorization timer is armed (that installs a pump), so once the
+/// caller has ruled out its size refusal and hyper's pipe write timeout the
+/// only way that body can fail before the response head is the client's own
+/// stream failing. Only a recorded [`ClientUploadFault::Disconnected`] makes
+/// that a client-closed request.
 pub(crate) const fn pre_header_send_termination(
     gateway_ended_upload: bool,
     authorization_ended: bool,
@@ -879,17 +934,19 @@ pub(crate) const fn pre_header_send_termination(
 ///
 /// Typed, and allocation-free:
 ///
-/// * HTTP/1.1 (HBONE's inner client, the Unix-socket pool): hyper fails the
-///   exchange with a user body error that carries the body's error as its
-///   source, and only when polling the request body failed. No other user
-///   error on the client path carries a source. A body that ended short of its
-///   declared length is excluded; it is not a failure of the body stream.
-/// * HTTP/2 (sidecar mesh-mTLS, the Unix h2c transport): hyper resets the
-///   backend stream when the body fails, and h2 records that reset as
-///   user-initiated, so the response wait fails with a reset that is neither
-///   received from the backend (`is_remote`) nor raised by h2 because the
-///   backend broke the protocol (`is_library`). Whichever side reset the
-///   stream first owns it: a backend reset that arrived first stays remote.
+/// * HTTP/1.1 (the direct pool, reqwest, HBONE's inner client, the Unix-socket
+///   pool): hyper fails the exchange with a user body error that carries the
+///   body's error as its source, and only when polling the request body
+///   failed. No other user error on the client path carries a source. A body
+///   that ended short of its declared length is excluded; it is not a failure
+///   of the body stream.
+/// * HTTP/2 (the direct pool, native gRPC, reqwest, sidecar mesh-mTLS, the
+///   Unix h2c transport): hyper resets the backend stream when the body fails,
+///   and h2 records that reset as user-initiated, so the response wait fails
+///   with a reset that is neither received from the backend (`is_remote`) nor
+///   raised by h2 because the backend broke the protocol (`is_library`).
+///   Whichever side reset the stream first owns it: a backend reset that
+///   arrived first stays remote.
 ///
 /// A backend close, a reset or `GOAWAY` the backend sent, a hyper-cancelled
 /// dispatch, and an I/O failure are all `false`.
@@ -905,6 +962,65 @@ pub(crate) fn hyper_send_error_ended_by_gateway_upload(err: &hyper::Error) -> bo
         current = node.source();
     }
     false
+}
+
+/// How far the error-chain walks below follow `source()`. A real chain is a
+/// handful of nodes; the bound only keeps a cyclic one from looping.
+const ERROR_CHAIN_WALK_LIMIT: usize = 16;
+
+/// [`hyper_send_error_ended_by_gateway_upload`] for a transport that wraps
+/// hyper's error (reqwest). The OUTERMOST hyper error in the chain is the
+/// exchange's own; one further in may be the client body's, carried as the
+/// source of the user body error.
+pub(crate) fn wrapped_send_error_ended_by_gateway_upload(
+    err: &(dyn std::error::Error + 'static),
+) -> bool {
+    let mut current = Some(err);
+    for _ in 0..ERROR_CHAIN_WALK_LIMIT {
+        let Some(node) = current else {
+            return false;
+        };
+        if let Some(hyper_err) = node.downcast_ref::<hyper::Error>() {
+            return hyper_send_error_ended_by_gateway_upload(hyper_err);
+        }
+        current = node.source();
+    }
+    false
+}
+
+/// Whether a failed read of the backend's RESPONSE body names the backend as
+/// its cause, for an exchange whose client upload also failed.
+///
+/// A backend may answer before it has read the whole upload. When the client
+/// then abandons that upload, hyper ends the exchange the same way it does
+/// before the response head, and the response body still being read fails with
+/// it: over HTTP/1.1 with a bare "connection error" that carries no cause,
+/// over HTTP/2 with the gateway's own locally initiated reset. Anything typed
+/// as the backend's (an I/O failure, a truncated or malformed message, a
+/// timeout, a reset or `GOAWAY` it sent or provoked) stays the backend's. An
+/// error chain longer than the walk is left with the backend too.
+pub(crate) fn response_read_error_names_the_backend(
+    err: &(dyn std::error::Error + 'static),
+) -> bool {
+    let mut current = Some(err);
+    for _ in 0..ERROR_CHAIN_WALK_LIMIT {
+        let Some(node) = current else {
+            return false;
+        };
+        if node.downcast_ref::<std::io::Error>().is_some() {
+            return true;
+        }
+        if let Some(h2_err) = node.downcast_ref::<h2::Error>() {
+            return !h2_err.is_reset() || h2_err.is_remote() || h2_err.is_library();
+        }
+        if let Some(hyper_err) = node.downcast_ref::<hyper::Error>()
+            && (hyper_err.is_incomplete_message() || hyper_err.is_timeout() || hyper_err.is_parse())
+        {
+            return true;
+        }
+        current = node.source();
+    }
+    true
 }
 
 /// Transport-side error for a non-clean pump terminal.
@@ -1119,10 +1235,10 @@ enum UploadFrames {
 /// One client frame relayed over the bridge.
 ///
 /// `last` is the client body's own `is_end_stream()` observed right after the
-/// pump read `frame`. It lets the transport side report a clean end of stream
-/// as soon as it takes that frame, so an HTTP/2 transport sets `END_STREAM` on
-/// the final DATA frame instead of following it with an empty one (issue
-/// #5588).
+/// pump read `frame`, or that `frame` is the trailer section, which nothing can
+/// follow. It lets the transport side report a clean end of stream as soon as
+/// it takes that frame, so an HTTP/2 transport sets `END_STREAM` on the final
+/// DATA frame instead of following it with an empty one (issue #5588).
 struct BridgedFrame {
     frame: Frame<Bytes>,
     last: bool,
@@ -1585,14 +1701,21 @@ impl UploadPumpJoin {
     ) -> (Option<UploadPumpOutcome>, Option<ClientUploadFault>) {
         self.cancel();
         let outcome = self.await_outcome().await;
-        let fault = match self.shared.terminal_code() {
-            PUMP_SOURCE_DISCONNECTED | PUMP_SOURCE_RESET_DISCONNECTED => {
-                Some(ClientUploadFault::Disconnected)
-            }
-            PUMP_SOURCE_ERROR | PUMP_SOURCE_RESET => Some(ClientUploadFault::Malformed),
-            _ => None,
-        };
-        (outcome, fault)
+        (outcome, code_client_fault(self.shared.terminal_code()))
+    }
+
+    /// The terminal this pump has ALREADY published, and the
+    /// [`ClientUploadFault`] it recorded, without waiting for one.
+    ///
+    /// Exact once the transport failed on the body this pump feeds: the pump
+    /// publishes its terminal before it closes the bridge, the transport's
+    /// error is read from that terminal, and only a still-running terminal is
+    /// ever overwritten. `(None, None)` while the pump is still relaying.
+    pub(crate) fn published_terminal(
+        &self,
+    ) -> (Option<UploadPumpOutcome>, Option<ClientUploadFault>) {
+        let code = self.shared.terminal_code();
+        (code_outcome(code), code_client_fault(code))
     }
 
     /// Resolve when — and only when — the pump ends on the backend write
@@ -2395,7 +2518,11 @@ where
             }
             None => break UploadPumpOutcome::Completed,
             Some(Ok(frame)) => {
-                let last = http_body::Body::is_end_stream(&body);
+                // Nothing can follow a trailer section. An HTTP/1.1 chunked
+                // body does not report end of stream after yielding it, and
+                // the transport drops the body once it has taken it, so the
+                // end is relayed with the frame itself.
+                let last = frame.is_trailers() || http_body::Body::is_end_stream(&body);
                 permit.send(BridgedFrame { frame, last });
             }
             Some(Err(error)) => {

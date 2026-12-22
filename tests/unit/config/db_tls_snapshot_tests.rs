@@ -6,6 +6,7 @@ use ferrum_edge::config::{DbTlsMode, EnvConfig, OperatingMode};
 use sqlx::mysql::{MySqlConnectOptions, MySqlSslMode};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
 
+use crate::session_ticket_server::{Exchange, SessionTicketServer};
 use crate::unit::env_lock::{EnvGuard, with_env_vars};
 
 fn material_path(snapshot: &SqlTlsSnapshot, key: &str) -> PathBuf {
@@ -523,4 +524,65 @@ fn sql_tls_offline_timeout_fences_abandoned_reads_without_pinning_runtime_teardo
     let scrubbed = std::fs::read(&observer).unwrap();
     assert_eq!(scrubbed.len() as u64, original_len);
     assert!(scrubbed.iter().all(|byte| *byte == 0));
+}
+
+fn assert_login_refused(error: sqlx::Error) {
+    let code = error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .map(|code| code.into_owned());
+    assert_eq!(code.as_deref(), Some("28P01"), "{error}");
+}
+
+/// A resumed handshake carries no certificate, so a pool that reused sessions
+/// could keep reaching a database whose certificate has expired. The Any driver
+/// parses the URL again for every connection, so each one has its own TLS
+/// configuration and nothing to resume.
+#[test]
+fn every_pooled_connection_verifies_the_database_server() {
+    // Sibling tests repoint TMPDIR; hold the lock for as long as files are made.
+    let _guard = EnvGuard::new(&[]);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = SessionTicketServer::start(Exchange::PostgresRefusedLogin).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.pem");
+        std::fs::write(&root, server.root_pem()).unwrap();
+        let backend = EnvConfig {
+            db_type: Some("postgres".into()),
+            db_url: Some(format!(
+                "postgres://user:password@127.0.0.1:{}/ferrum",
+                server.port()
+            )),
+            db_tls_mode: Some(DbTlsMode::VerifyFull),
+            db_tls_ca_cert_path: Some(root.to_str().unwrap().into()),
+            ..EnvConfig::default()
+        }
+        .effective_sql_backend()
+        .unwrap();
+
+        let pool = backend
+            .connect_lazy(sqlx::any::AnyPoolOptions::new().max_connections(1), 30)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            assert_login_refused(pool.acquire().await.expect_err("login is refused"));
+        }
+        assert_eq!(
+            server.resumed(),
+            [false, false],
+            "each connection must be a full handshake"
+        );
+
+        // The same server does resume a session for options that are shared.
+        let shared = PgConnectOptions::from_str(&backend.effective_url).unwrap();
+        for _ in 0..2 {
+            let refused = sqlx::ConnectOptions::connect(&shared).await;
+            assert_login_refused(refused.expect_err("login is refused"));
+        }
+        assert_eq!(server.resumed(), [false, false, false, true]);
+    });
 }
