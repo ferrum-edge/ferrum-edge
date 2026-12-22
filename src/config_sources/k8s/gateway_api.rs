@@ -6749,9 +6749,12 @@ fn http_route_resource_id(
             suffix,
         );
         // A long route name plus a per-listener or per-host suffix can pass
-        // `MAX_ID_LENGTH`, and a data plane refuses the whole snapshot over
-        // one such id. Past the budget, fall back to the length-bounded,
-        // digest-bound form (it contains `__`, which a plain id never does).
+        // `MAX_ID_LENGTH - reserved_len` (234 characters for HTTP/gRPC route
+        // proxy ids with the 20-byte derived plugin id prefix reservation, 254
+        // for upstream ids with `reserved_len == 0`), and a data plane refuses
+        // the whole snapshot over one oversized id. Past the budget, fall back
+        // to the length-bounded, digest-bound form (it contains `__`, which a
+        // plain id never does).
         if id.len().saturating_add(reserved_len) <= MAX_ID_LENGTH {
             return id;
         }
@@ -10205,8 +10208,10 @@ const GATEWAY_API_L4_PROXY_ID_DIGEST_HEX_LEN: usize = 16;
 const GATEWAY_API_L4_PROXY_ID_DIGEST_SUFFIX_LEN: usize = 2 + GATEWAY_API_L4_PROXY_ID_DIGEST_HEX_LEN;
 
 /// Longest id prefix the translator derives from an HTTP/gRPC route proxy id
-/// (`istio-vs-resp-xform-{proxy_id}`). Source-bound route proxy ids leave room
-/// for it so the derived plugin ids stay within `MAX_ID_LENGTH`.
+/// (`istio-vs-resp-xform-{proxy_id}`). Route proxy ids reserve `reserved_len`
+/// bytes for it so the derived plugin ids stay within `MAX_ID_LENGTH` (a
+/// 234-character threshold for plain route proxy ids vs 254 when
+/// `reserved_len == 0`).
 const GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN: usize = "istio-vs-resp-xform-".len();
 
 fn gateway_api_l4_proxy_id(
@@ -10219,7 +10224,8 @@ fn gateway_api_l4_proxy_id(
 }
 
 /// Resource id for a route object materialized OUTSIDE its own namespace, or
-/// whose plain same-namespace id would exceed `MAX_ID_LENGTH`.
+/// whose plain same-namespace id plus `reserved_len` would exceed
+/// `MAX_ID_LENGTH`.
 ///
 /// Cross-namespace routes are materialized in their parent Gateway's
 /// namespace, so distinct route owners share that namespace's proxy, upstream,

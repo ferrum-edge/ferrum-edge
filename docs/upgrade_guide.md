@@ -459,6 +459,15 @@ their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
 it, where 1.1.1 could merge them. To keep a route off a listener, give its
 parentRef a `sectionName` or `port`.
 
+**Proxy IDs change.** Such a route also gets a new proxy ID on the listener it
+already served. A route served on one listener uses the short ID
+`gwapi-route-<ns>-<name>-httproute-<rule>` (`grpcroute` for a GRPCRoute, plus
+the match index when a rule has several matches). A route served on several
+listeners adds `-host<n>-listener-<digest>` for each one, including the first.
+Dashboards, alerts and log queries that name the old ID (the `proxy_id` metric
+label and log field) need the new one, and per-proxy runtime state such as
+circuit breakers and passive health starts fresh under it.
+
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
 **Breaking.** When an enabled `response_transformer` instance that has body
@@ -598,11 +607,11 @@ handshake fields.
 
 **Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
 refuses these spellings as it already refused the hyphenated names, so a
-configuration with, for example, a `proxy_authorization` or `TE` upstream
-header now fails plugin construction (the OpenAPI bridge already refused them).
-Headers that a `serverless_function` `pre_proxy` response asks to add to the
-backend request are dropped under such names, as the hyphenated names already
-were.
+configuration with, for example, a `proxy_authorization` or `transfer_encoding`
+upstream header now fails plugin construction (the OpenAPI bridge already
+refused them). Headers that a `serverless_function` `pre_proxy` response asks to
+add to the backend request are dropped under such names, as the hyphenated names
+already were.
 
 **Who is affected.** Only a client or plugin that relied on sending such a
 field to the backend. CGI-style backends (Rack, WSGI, PHP-FPM) read these
