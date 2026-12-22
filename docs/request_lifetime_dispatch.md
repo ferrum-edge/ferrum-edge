@@ -196,7 +196,7 @@ as a client deadline (`DEADLINE_EXCEEDED`) or an authorization-lifetime expiry
 (`UNAUTHENTICATED`). A stream that ends without a terminal status while the client is still
 connected stays `UNKNOWN`, and so does one whose HTTP/3 connection the gateway itself closed
 (an idle-timeout expiry or a shutdown) or whose trailer section the gateway's HTTP/3 encoder
-refused. On HTTP/1.1 and HTTP/2 the backend's trailer counts once the response body yields it
+refused; the response stream is then reset, never finished without a status. On HTTP/1.1 and HTTP/2 the backend's trailer counts once the response body yields it
 to the frontend connection: a trailer still queued behind flow-controlled DATA when the client
 cancels (in the response coalescer, or in the client-deadline response pump) is not observed,
 so that call is recorded `CANCELLED`. After the request has ended, an HTTP/3 relay learns of
@@ -221,7 +221,8 @@ Per path, for a streamed upload:
   reset. The client's response is reset with `H3_REQUEST_CANCELLED`, and the request is recorded as
   `499` / `client_disconnect`.
 
-A malformed upload on these paths is `400` / `INVALID_ARGUMENT`, and a stream the gateway ended is
+A malformed upload on these paths is `400` / `INVALID_ARGUMENT` (once response headers are
+committed, the HTTP status stands and a gRPC call is logged `INVALID_ARGUMENT`), and a stream the gateway ended is
 `503` / `UNAVAILABLE`. Both are neutral for backend health. On the plain bridge both are logged
 without a write, and the response is reset because the stream has failed. The buffered plain and
 mesh bridges reset a departed plain-HTTP client's response too: they run the cancellation hooks and

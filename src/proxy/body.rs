@@ -3969,6 +3969,9 @@ pub enum DirectH2RequestBody {
     /// that actually configure a size cap, an upload gate or gRPC message
     /// counting, which already allocate their shared counters.
     Limited(Box<SizeLimitedIncoming>),
+    /// No body. Only the pool's capability probe builds it, for a request that
+    /// is never sent (`pool::pooled_h2_connection_accepts_streams`).
+    Empty,
 }
 
 impl Drop for DirectH2RequestBody {
@@ -4081,6 +4084,7 @@ impl http_body::Body for DirectH2RequestBody {
                 }
             }
             DirectH2RequestBody::Limited(limited) => Pin::new(limited).poll_frame(cx),
+            DirectH2RequestBody::Empty => Poll::Ready(None),
         }
     }
 
@@ -4091,6 +4095,7 @@ impl http_body::Body for DirectH2RequestBody {
                 None => latch.upload_wait().held_client_body_is_end_stream(),
             },
             DirectH2RequestBody::Limited(limited) => limited.is_end_stream(),
+            DirectH2RequestBody::Empty => true,
         }
     }
 
@@ -4101,6 +4106,7 @@ impl http_body::Body for DirectH2RequestBody {
                 None => latch.upload_wait().held_client_body_size_hint(),
             },
             DirectH2RequestBody::Limited(limited) => limited.size_hint(),
+            DirectH2RequestBody::Empty => http_body::SizeHint::with_exact(0),
         }
     }
 }

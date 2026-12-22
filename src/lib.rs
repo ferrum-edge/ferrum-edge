@@ -15990,6 +15990,15 @@ pub mod _test_support {
         }
     }
 
+    /// The error class of a native-H3 request whose stream the backend ended
+    /// with `code` before the response head, and whether that class is evidence
+    /// against the backend's cached HTTP/3 capability.
+    pub fn h3_stream_termination_for_test(code: u64) -> (crate::retry::ErrorClass, bool) {
+        let class =
+            crate::http3::client::h3_stream_termination_error_class(h3::error::Code::from(code));
+        (class, crate::proxy::is_h3_transport_error_class(class))
+    }
+
     /// The slice size each buffered native-H3 `send_data` write is bounded at
     /// (issue #4055).
     pub fn h3_buffered_send_chunk_bytes() -> usize {
@@ -17137,11 +17146,6 @@ pub mod _test_support {
     /// Largest `max_entry_bytes` whose own datagram still fits `limit`.
     pub fn udp_logging_max_deliverable_entry_bytes_for_test(max_datagram_bytes: usize) -> usize {
         crate::plugins::udp_logging::max_deliverable_entry_bytes(max_datagram_bytes)
-    }
-
-    /// Process-wide count of records rejected alone by the datagram gate.
-    pub fn udp_logging_local_record_drops_for_test() -> u64 {
-        crate::plugins::udp_logging::local_record_drops_for_test()
     }
 
     /// Lost-record total for injected split-batch retry sequences.
@@ -19747,7 +19751,7 @@ pub mod _test_support {
             eager.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager, name);
         }
         if let Some(u) = username {
             eager.insert("x-consumer-username".to_string(), u.to_string());
@@ -19864,7 +19868,7 @@ pub mod _test_support {
             eager_map.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager_map.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager_map, name);
         }
         if let Some(u) = username {
             eager_map.insert("x-consumer-username".to_string(), u.to_string());

@@ -319,10 +319,9 @@ pub fn try_load_frontend_tls(
 /// The client-trust binding scope the proxy frontend `ServerConfig` is built
 /// with (issue #3857), or `None` when no generation can ever be published.
 ///
-/// Binding a scope installs the live handshake verifier wrapper (which reports
-/// generation-neutral, i.e. empty, CertificateRequest CA-name hints) and
-/// disables TLS 1.3 resumption for mTLS listeners. Both are required once a
-/// withdrawal can land mid-life, and both are pure cost when it cannot.
+/// Binding a scope installs the live handshake verifier wrapper, which reports
+/// generation-neutral, i.e. empty, CertificateRequest CA-name hints. That is
+/// required once a withdrawal can land mid-life, and pure cost when it cannot.
 ///
 /// The predicate is therefore the SAME one `modes::tls_reload` arms on
 /// ([`crate::modes::tls_reload::proxy_frontend_live_reload_can_arm`]), not the
@@ -332,7 +331,7 @@ pub fn try_load_frontend_tls(
 /// wrapper — and so stripped the CertificateRequest CA-name hints a TLS 1.2
 /// client uses to select its certificate — on listeners where no generation
 /// could ever be published. A static mTLS listener keeps its pre-#3857
-/// CertificateRequest hints and session resumption exactly as before.
+/// CertificateRequest hints exactly as before.
 fn proxy_frontend_handshake_scope(env_config: &EnvConfig) -> Option<tls::ClientTrustScope> {
     crate::modes::tls_reload::proxy_frontend_live_reload_can_arm(env_config)
         .then_some(tls::ClientTrustScope::ProxyFrontend)

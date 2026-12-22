@@ -49,7 +49,10 @@ use crate::config::types::{BackendScheme, GatewayConfig, Proxy};
 use crate::dns::{DnsCache, DnsConfig};
 use crate::plugins::{BufferedInitialResponseHeaderPolicyState, Plugin};
 use crate::pool::shard_fill::{ShardCreateBackoff, ShardCreateGuard, ShardFill, ShardRing};
-use crate::pool::{CoalescedCreateAttempt, GenericPool, PoolCreateCaller, PoolManager};
+use crate::pool::{
+    CoalescedCreateAttempt, GenericPool, PoolCreateCaller, PoolManager, SenderOrigin,
+    pooled_h2_connection_accepts_streams,
+};
 use crate::proxy::client_abort::CLIENT_CLOSED_REQUEST_STATUS;
 use crate::proxy::hbone_pool::HbonePoolError;
 use crate::proxy::headers::{
@@ -1832,6 +1835,7 @@ impl GrpcConnectionPool {
     pub async fn get_sender(&self, proxy: &Proxy) -> Result<GrpcPooledSender, GrpcProxyError> {
         self.get_sender_with_purpose(proxy, GrpcEstablishmentPurpose::Request)
             .await
+            .map(|(sender, _)| sender)
     }
 
     /// Acquire a sender for startup/reload backend capability classification.
@@ -1840,19 +1844,41 @@ impl GrpcConnectionPool {
     /// only an expected HTTP/1.1 h2c miss, and only when no live request
     /// participates in the coalesced create. A request waiter on the same
     /// pool key upgrades that attempt to the request-time WARN/ERROR.
+    ///
+    /// As in the direct HTTP/2 pool's probe, a pooled connection the backend is
+    /// draining (`GOAWAY`) is dropped and the next is tried, so the verdict
+    /// never rests on a connection that can take no new request.
     pub async fn get_sender_for_capability_probe(
         &self,
         proxy: &Proxy,
     ) -> Result<GrpcPooledSender, GrpcProxyError> {
+        let pool_config = self.pool.manager().global_pool_config.for_proxy(proxy);
+        // A draining connection leaves the pool once it is checked, so each
+        // round looks at another shard and one more round always dials.
+        for _ in 0..pool_config.http2_connections_per_host.max(1) {
+            let (mut sender, origin) = self
+                .get_sender_with_purpose(proxy, GrpcEstablishmentPurpose::CapabilityProbe)
+                .await?;
+            if origin == SenderOrigin::Dialed
+                || pooled_h2_connection_accepts_streams(
+                    &mut sender.inner,
+                    GrpcBody::Buffered(Full::new(Bytes::new())),
+                )
+                .await
+            {
+                return Ok(sender);
+            }
+        }
         self.get_sender_with_purpose(proxy, GrpcEstablishmentPurpose::CapabilityProbe)
             .await
+            .map(|(sender, _)| sender)
     }
 
     async fn get_sender_with_purpose(
         &self,
         proxy: &Proxy,
         purpose: GrpcEstablishmentPurpose,
-    ) -> Result<GrpcPooledSender, GrpcProxyError> {
+    ) -> Result<(GrpcPooledSender, SenderOrigin), GrpcProxyError> {
         let future = self.get_sender_with_purpose_unprofiled(proxy, purpose);
         #[cfg(feature = "bench-pool-profile")]
         let future = crate::pool_profile::acquisition(
@@ -1872,7 +1898,7 @@ impl GrpcConnectionPool {
         &self,
         proxy: &Proxy,
         purpose: GrpcEstablishmentPurpose,
-    ) -> Result<GrpcPooledSender, GrpcProxyError> {
+    ) -> Result<(GrpcPooledSender, SenderOrigin), GrpcProxyError> {
         // A refused destination's TLS fails before the pool lookup and the
         // bounded TLS build queue; `get_tls_config` keeps the builder's own
         // check as a backstop. Cleartext h2c carries no TLS and is unaffected.
@@ -1991,7 +2017,7 @@ impl GrpcConnectionPool {
         let (selected_key, base_len, start, create_if_missing) = match phase1 {
             GrpcPhase1::Hit(sender) => {
                 crate::plugins::otel_tracing::note_backend_connection_reused();
-                return Ok(sender);
+                return Ok((sender, SenderOrigin::Pooled));
             }
             GrpcPhase1::Miss {
                 selected_key,
@@ -2045,7 +2071,7 @@ impl GrpcConnectionPool {
             )
         });
         match acquired {
-            Ok(sender) => Ok(sender),
+            Ok(sender) => Ok((sender, SenderOrigin::Dialed)),
             // Only a `maxConnections` refusal (the creator's, or a coalesced
             // waiter's rebuilt from `SharedPoolCreateKind::MaxConnections`)
             // reuses an already-established shard, so a cap below the shard
@@ -2084,7 +2110,7 @@ impl GrpcConnectionPool {
                     None
                 });
                 match recovered {
-                    Some(sender) => Ok(sender),
+                    Some(sender) => Ok((sender, SenderOrigin::Pooled)),
                     None => Err(err),
                 }
             }

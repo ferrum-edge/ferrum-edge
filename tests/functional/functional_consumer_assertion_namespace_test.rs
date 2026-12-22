@@ -22,6 +22,10 @@
 //! `basic_auth`'s `hide_credentials`. Native gRPC gets Trailers-Only status 3
 //! (`INVALID_ARGUMENT`) with no JSON body on all three frontends.
 //!
+//! It also keeps one spelling of the fields that describe the request body:
+//! `content_type` and `content_encoding` never reach a backend, so a backend
+//! reads the same `Content-Type` and `Content-Encoding` as the gateway.
+//!
 //! Run with:
 //!
 //! ```bash
@@ -68,6 +72,8 @@ fn hostile_client_headers() -> Vec<(&'static str, String)> {
         ("X_Consumer_Role", "admin".to_string()),
         ("x_consumer-groups", "admins".to_string()),
         ("x-consumer_username", FORGED_USERNAME.to_string()),
+        ("content_type", "text/plain".to_string()),
+        ("Content_Encoding", "gzip".to_string()),
         (APPLICATION_HEADER, "keep-me".to_string()),
     ]
 }
@@ -102,10 +108,34 @@ fn key_auth_config(proxies: Vec<Value>, proxy_ids: &[&str]) -> String {
     serde_yaml::to_string(&config).expect("serialize consumer namespace config")
 }
 
+/// Every field line a folding backend reads as `Content-Type` or
+/// `Content-Encoding`, as `(lowercase name, value)`, sorted.
+fn representation_field_lines(headers: &[(String, String)]) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .filter(|(name, _)| {
+            matches!(
+                name.replace('_', "-").as_str(),
+                "content-type" | "content-encoding"
+            )
+        })
+        .collect();
+    fields.sort_unstable();
+    fields
+}
+
 /// Assert one backend-received header list honours the namespace contract.
 /// `_` is folded to `-` so an underscore spelling that survived would show up
 /// as an unexpected name.
 fn assert_backend_consumer_namespace(label: &str, headers: &[(String, String)]) {
+    assert!(
+        representation_field_lines(headers)
+            .iter()
+            .all(|(name, _)| !name.contains('_')),
+        "{label}: an alternate spelling of a representation field reached the backend: \
+         {headers:?}"
+    );
     let consumer_headers: Vec<(String, &str)> = headers
         .iter()
         .map(|(name, value)| (name.to_ascii_lowercase(), value.as_str()))
@@ -458,6 +488,220 @@ async fn spawn_h3_grpc_gateway(backend_port: u16) -> (GatewayHarness, u16) {
         }
     }
     panic!("failed to spawn H3 gRPC gateway after retries: {last_err}");
+}
+
+// ---------------------------------------------------------------------------
+// One spelling of the fields that describe the request body
+// ---------------------------------------------------------------------------
+
+const UNDERSCORE_APPLICATION_HEADER: &str = "x_app_flag";
+
+/// Both spellings of both representation fields, beside an unrelated field
+/// whose name also has an underscore.
+const REPRESENTATION_SPELLINGS: &[(&str, &str)] = &[
+    ("content_type", "text/plain"),
+    ("content-type", "application/json"),
+    ("Content_Encoding", "gzip"),
+    ("content-encoding", "identity"),
+    (UNDERSCORE_APPLICATION_HEADER, "keep-me"),
+];
+
+/// Two routes to one backend: `/lane` has no plugin, so an ordinary request
+/// keeps the request-header passthrough lane, and `/plugin` adds a header, which
+/// needs the plugin-facing header map.
+fn representation_spelling_config(backend_port: u16) -> String {
+    let route = |id: &str, listen_path: &str, plugins: Value| {
+        json!({
+            "id": id,
+            "listen_path": listen_path,
+            "backend_scheme": "http",
+            "backend_host": "127.0.0.1",
+            "backend_port": backend_port,
+            "strip_listen_path": false,
+            "pool_enable_http2": false,
+            "plugins": plugins
+        })
+    };
+    let config = json!({
+        "version": "1",
+        "proxies": [
+            route("representation-lane", "/lane", json!([])),
+            route(
+                "representation-plugin",
+                "/plugin",
+                json!([{"plugin_config_id": "representation-transformer"}])
+            )
+        ],
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": [{
+            "id": "representation-transformer",
+            "plugin_name": "request_transformer",
+            "scope": "proxy",
+            "proxy_id": "representation-plugin",
+            "enabled": true,
+            "config": {"rules": [{
+                "operation": "add",
+                "target": "header",
+                "key": "x-route",
+                "value": "plugin"
+            }]}
+        }]
+    });
+    serde_yaml::to_string(&config).expect("serialize representation spelling config")
+}
+
+/// The backend reads the client's canonical representation fields and nothing
+/// else under those names, on every frontend and on both header paths.
+#[ignore]
+#[tokio::test]
+async fn alternate_representation_spellings_never_reach_http_or_websocket_backends() {
+    let backend = CapturingBackend::spawn().await;
+    let mut gateway = TestGateway::builder()
+        .mode_file(representation_spelling_config(backend.port))
+        .log_level("warn")
+        .env("FERRUM_ENABLE_HTTP3", "true")
+        .env_ephemeral_port("FERRUM_PROXY_HTTPS_PORT")
+        .env("FERRUM_FRONTEND_TLS_CERT_PATH", "tests/certs/server.crt")
+        .env("FERRUM_FRONTEND_TLS_KEY_PATH", "tests/certs/server.key")
+        .spawn()
+        .await
+        .expect("start representation spelling gateway");
+    gateway
+        .wait_for_proxy_port(Duration::from_secs(5))
+        .await
+        .expect("proxy port ready");
+    let port = gateway.proxy_port;
+    let https_port = gateway
+        .env_port("FERRUM_PROXY_HTTPS_PORT")
+        .expect("harness-allocated HTTPS port");
+
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect h2c");
+    let _ = stream.set_nodelay(true);
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(TokioExecutor::new(), io)
+        .await
+        .expect("h2 handshake");
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let h3 = Http3Client::insecure().expect("h3 client");
+
+    for route in ["lane", "plugin"] {
+        // HTTP/1.1, then a WebSocket upgrade on the same frontend. The backend
+        // answers the handshake with a plain 200, so only what it received
+        // matters for the WebSocket legs.
+        let mut fields = String::new();
+        for (name, value) in REPRESENTATION_SPELLINGS {
+            fields.push_str(&format!("{name}: {value}\r\n"));
+        }
+        let request = format!(
+            "GET /{route}/http1 HTTP/1.1\r\nHost: 127.0.0.1\r\n{fields}Connection: close\r\n\r\n"
+        );
+        assert_eq!(raw_http1_status(port, &request).await, 200);
+        let upgrade = format!(
+            "GET /{route}/ws-http1 HTTP/1.1\r\nHost: 127.0.0.1\r\n{fields}\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        raw_http1_status(port, &upgrade).await;
+
+        // HTTP/2 (h2c prior knowledge), then an Extended CONNECT WebSocket.
+        let mut request = Request::builder().uri(format!("http://127.0.0.1:{port}/{route}/http2"));
+        for (name, value) in REPRESENTATION_SPELLINGS {
+            request = request.header(*name, *value);
+        }
+        let response = sender
+            .send_request(request.body(Empty::<Bytes>::new()).expect("h2 request"))
+            .await
+            .expect("send h2 request");
+        assert_eq!(response.status(), StatusCode::OK, "/{route} over HTTP/2");
+        let _ = response.into_body().collect().await;
+        let mut request = Request::builder()
+            .method(Method::CONNECT)
+            .version(http::Version::HTTP_2)
+            .uri(format!("http://127.0.0.1:{port}/{route}/ws-http2"))
+            .extension(hyper::ext::Protocol::from_static("websocket"))
+            .header("sec-websocket-version", "13");
+        for (name, value) in REPRESENTATION_SPELLINGS {
+            request = request.header(*name, *value);
+        }
+        let response = sender
+            .send_request(request.body(Empty::<Bytes>::new()).expect("h2 websocket"))
+            .await
+            .expect("send h2 websocket");
+        drop(response);
+
+        // HTTP/3, then an Extended CONNECT WebSocket.
+        let url = format!("https://localhost:{https_port}/{route}/http3");
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            let mut options = GetOptions::default().method(Method::GET);
+            for (name, value) in REPRESENTATION_SPELLINGS {
+                options = options.header(*name, *value);
+            }
+            match h3.get_with_options(&url, options).await {
+                Ok(response) => break response.status,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(error) => panic!("H3 request did not complete: {error}"),
+            }
+        };
+        assert_eq!(status, StatusCode::OK, "/{route} over HTTP/3");
+        let websocket = h3
+            .websocket(
+                &format!("https://localhost:{https_port}/{route}/ws-http3"),
+                WebSocketOptions {
+                    headers: REPRESENTATION_SPELLINGS
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                    ..WebSocketOptions::default()
+                },
+            )
+            .await
+            .expect("H3 websocket response");
+        drop(websocket);
+
+        for leg in [
+            "http1", "ws-http1", "http2", "ws-http2", "http3", "ws-http3",
+        ] {
+            let path = format!("/{route}/{leg}");
+            let head = backend
+                .wait_for_target_prefix(&path, Duration::from_secs(5))
+                .await
+                .unwrap_or_else(|| panic!("the backend never received {path}"));
+            let headers = head_field_lines(&head);
+            assert_eq!(
+                representation_field_lines(&headers),
+                vec![
+                    ("content-encoding".to_string(), "identity".to_string()),
+                    ("content-type".to_string(), "application/json".to_string()),
+                ],
+                "{path}: the backend must read the client's canonical fields only:\n{head}"
+            );
+            assert!(
+                headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case(UNDERSCORE_APPLICATION_HEADER) && value == "keep-me"
+                }),
+                "{path}: an unrelated underscore header must still be forwarded:\n{head}"
+            );
+            assert_eq!(
+                headers
+                    .iter()
+                    .any(|(name, value)| name.eq_ignore_ascii_case("x-route") && value == "plugin"),
+                route == "plugin",
+                "{path}: only the transformer route adds its header:\n{head}"
+            );
+        }
+    }
+    drop(sender);
+    conn_task.abort();
+
+    gateway.shutdown();
 }
 
 // ---------------------------------------------------------------------------
