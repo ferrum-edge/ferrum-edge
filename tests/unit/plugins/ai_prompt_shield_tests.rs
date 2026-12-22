@@ -5596,7 +5596,10 @@ async fn mcp_arguments_mode_follows_the_mcp_gateway_media_types() {
         // Any other label is sniffed: it does not say what the server reads.
         ("text/plain", true),
         ("application/octet-stream", true),
-        ("application/grpc+json", false),
+        // A `+json` label declares JSON, whatever comes before the suffix.
+        ("application/grpc+json", true),
+        ("application/grpc", false),
+        ("application/grpc+proto", false),
     ] {
         ctx.headers
             .insert("content-type".to_string(), content_type.to_string());

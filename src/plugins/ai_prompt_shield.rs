@@ -340,7 +340,7 @@ enum ShieldAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BodyScope {
     /// Never inspected: a native gRPC label (including a `grpc_web`
-    /// translation).
+    /// translation). In `mcp_arguments` a `+json` one declares JSON instead.
     Out,
     /// A JSON media type (or, in `mcp_arguments`, no `Content-Type`). The body
     /// is inspected, and one the shield cannot read as UTF-8 JSON is
@@ -2280,10 +2280,11 @@ impl Plugin for AiPromptShield {
         }
 
         // Check content-type. In `mcp_arguments` mode, `+json` media types
-        // (including `application/grpc-web+json`) are declared JSON. Every mode
-        // skips a native gRPC label (a `grpc_web` translation, or a native
-        // request, which HTTP_ONLY_PROTOCOLS already excludes) and sniffs a body
-        // under any other label (see `body_scope`).
+        // (including `application/grpc-web+json` and `application/grpc+json`)
+        // are declared JSON. Any other native gRPC label (a `grpc_web`
+        // translation, or a native request, which HTTP_ONLY_PROTOCOLS already
+        // excludes) is skipped, and a body under any other label is sniffed
+        // (see `body_scope`).
         let scope = self.body_scope(headers.get("content-type").map(String::as_str));
         if scope == BodyScope::Out {
             return PluginResult::Continue;
