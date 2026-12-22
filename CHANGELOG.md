@@ -153,6 +153,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **PostgreSQL and MySQL TLS now use the process-default rustls provider
+  (#8098).** The SQL driver built its own crypto provider, so database
+  handshakes ignored Ferrum's pinned key-exchange group order (`X25519` first
+  on ordinary builds, `secp256r1` first on `fips` builds) and
+  `FERRUM_TLS_AEAD_BACKEND`. Vendored `sqlx-core` patch 003 makes it use the
+  installed provider. On a `fips` build, a PostgreSQL or MySQL TLS connection
+  is refused if an embedding application installed a non-FIPS provider. The
+  MongoDB driver has no such option; `docs/database_tls.md` documents what its
+  TLS connections use instead.
+
 - **Mesh: buffered gRPC-Web responses translated over a Sidecar mTLS hop now
   record their `grpc_status` (#8060).** When another response policy buffered
   a translated gRPC-Web response on the mesh-mTLS path, the gateway rebuilt the
@@ -952,6 +962,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with gRPC-Web framing now ends in `INTERNAL` after the frames ahead of its
   trailer frame, and the streaming paths count that as a backend failure.
 
+- **Sidecar ports left out of inbound capture are left out only in the address
+  families the sidecar serves them in.** The opt-in Sidecar scrape (#8057)
+  excluded TCP 9000 from both `iptables` and `ip6tables` even when the allowed
+  ranges were IPv4 only and the admin listener bound `0.0.0.0`. The exclusion
+  now follows the families of the allowed ranges, so on a dual-stack pod the
+  other family stays captured. A Sidecar `FERRUM_ADMIN_BIND_ADDRESS=::` now
+  serves IPv4 and IPv6 whatever `net.ipv6.bindv6only` says, and the
+  application-probe listener (15020) falls back to IPv4 only on a host without
+  IPv6: when the port is taken in one family the sidecar reports the bind error
+  and stops instead of serving the other. Re-create injected pods to pick up
+  the new rules.
+
 - **Resource string limits are reported and documented in UTF-8 bytes
   (#7666).** Names, paths, hosts, usernames, tags and similar fields are
   enforced in UTF-8 bytes, but the error said "characters" and
@@ -1146,6 +1168,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `HEAD` entry stored without `Content-Length` is now replayed without the
   field, on any route, instead of as `Content-Length: 0`. See
   [docs/upgrade_guide.md](docs/upgrade_guide.md#head-responses-lose-content-length-under-response_transformer-body-rules-7652).
+
+- **Cross-cluster mesh calls carry the destination principal on the caller's
+  metrics (#8094).** A cross-cluster target names no `mesh.spiffe_id`, so the
+  caller recorded `destination_principal="unknown"` and a Prometheus scraping
+  both clusters counted one Sidecar deny twice. The caller now reports the
+  SPIFFE ID that the peer proved in the mTLS handshake of the connection that
+  carried the call (Sidecar mesh-mTLS and HBONE, captured TCP and UDP egress
+  included). Pinned targets are unchanged, a relay is never named as the
+  destination, and a call that reached no connection stays `unknown`. See the
+  [upgrade guide](docs/upgrade_guide.md).
 
 - **The `POST /mesh/egress-scope/test` docs name its `operator` role
   (#7773).** `docs/admin_api.md`, `docs/mesh.md` and `openapi.yaml` described

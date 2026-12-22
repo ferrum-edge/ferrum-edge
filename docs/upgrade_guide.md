@@ -115,6 +115,23 @@ the injected pods. The chart's Sidecar PodMonitor selects pods by the
 value, so pods injected before the setting was enabled are not scraped until
 they are re-created.
 
+### Cross-cluster callers name the destination principal (#8094)
+
+A caller used to record `destination_principal="unknown"` for a call to a mesh
+target that carries no `mesh.spiffe_id`, which is every cross-cluster target.
+It now records the SPIFFE ID the remote workload proved in the mTLS handshake,
+on the request families and on the captured-egress TCP families, and
+`GET /mesh/service-graph` shows that edge under the same ID.
+
+**Who is affected.** Anyone with queries, recording rules or alerts that select
+`destination_principal="unknown"` to find cross-cluster calls. Each such series
+becomes one series per remote service account the caller reached.
+
+**What to do.** Select cross-cluster calls by the remote trust domain or by
+`destination_service` instead. The bundled dashboards and alerts need no change:
+a cross-cluster Sidecar deny now counts once even when one Prometheus scrapes
+both clusters.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -705,6 +722,30 @@ pins: it attaches its own links next to them and never releases them, and the
 two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
+
+### Sidecar admin and probe listeners serve both address families
+
+Inbound capture leaves out the ports the sidecar itself answers on: the
+application-probe port (15020), and the admin port (9000) when the opt-in
+metrics scrape is on. The sidecar now owns those ports in every address family
+that is left out:
+
+- `FERRUM_ADMIN_BIND_ADDRESS=::` in a mesh Sidecar accepts IPv4 and IPv6 even
+  where the pod sets `net.ipv6.bindv6only=1`. Before, that sysctl limited it to
+  IPv6. Other modes and topologies still follow the sysctl.
+- The application-probe listener falls back to `0.0.0.0` only on a host without
+  IPv6. When another socket holds the port in one address family, the sidecar
+  now stops with the bind error; before, it served IPv4 only.
+- Builds from `main` that already had the scrape setting: port 9000 is left out
+  of `iptables` or `ip6tables` only for the families of the allowed ranges. A
+  scrape over a family with no listed range was never admitted, so no scrape
+  configuration changes.
+
+**Operator action:** if a manually configured Sidecar relied on
+`net.ipv6.bindv6only=1` to keep admin off IPv4, bind a specific IPv6 address or
+set `FERRUM_ADMIN_ALLOWED_CIDRS`. If a sidecar reports port 15020 in use, move
+the application container that binds it to another port. Re-create injected pods
+to apply the new capture rules.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
