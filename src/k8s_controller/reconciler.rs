@@ -1308,7 +1308,7 @@ fn route_proxies_of_rejected_plugins(
         collect_rejecting_generated_plugin_config_errors(&generated)
     })
     .into_iter()
-        .filter_map(|rejected| generated.plugin_configs.get(rejected.index));
+    .filter_map(|rejected| generated.plugin_configs.get(rejected.index));
     generated
         .plugin_configs
         .iter()
