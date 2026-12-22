@@ -3458,7 +3458,7 @@ impl AiToolGovernor {
         &self,
         ctx: &RequestContext,
         content_type: &str,
-        response_headers: &HashMap<String, String>,
+        content_coded: bool,
         body: &[u8],
     ) -> Option<&'static str> {
         if !self.inspect.streaming_response_tool_calls || body.is_empty() {
@@ -3471,7 +3471,7 @@ impl AiToolGovernor {
         {
             return Some(EVENT_STREAM);
         }
-        if content_encoding_value(response_headers).is_some() {
+        if content_coded {
             return None;
         }
         (request_is_streaming(ctx) && is_binary_body(body)).then_some(OPAQUE)
@@ -4020,9 +4020,20 @@ impl Plugin for AiToolGovernor {
         // the label does not change the bytes: binary framing under an SSE
         // label yields no SSE events, and under a JSON label it is not
         // parseable JSON, so either route would forward it.
-        if let Some(reason) =
-            self.uninspectable_streamed_body_reason(ctx, content_type, response_headers, body)
-        {
+        //
+        // The coding is the one these bytes carry. The live header field can
+        // name one that is not there: the gateway compression plugin commits it
+        // in `after_proxy`, but transforms the body after this hook.
+        let wire_encoding =
+            super::response_representation::pre_transport_body_coding(ctx, response_headers)
+                .and_then(non_identity_coding)
+                .map(str::to_string);
+        if let Some(reason) = self.uninspectable_streamed_body_reason(
+            ctx,
+            content_type,
+            wire_encoding.is_some(),
+            body,
+        ) {
             return self.uninspectable_governed_response(ctx, reason);
         }
         // A buffered `text/event-stream` body means the stream inspector never
@@ -4040,15 +4051,11 @@ impl Plugin for AiToolGovernor {
             return self.govern_buffered_sse(ctx, body).await;
         }
         if is_event_stream_content_type(content_type) {
-            // SSE-labeled but not SSE-shaped plaintext.
-            // Try the plaintext JSON-shape route first even when the header
-            // already carries `Content-Encoding`: the gateway compression
-            // plugin commits that header in `after_proxy`, but its body
-            // transform runs after this hook, so the bytes are still plaintext
-            // here. A real upstream-encoded body will not look like JSON and
-            // continues to the bounded decode path below.
+            // SSE-labeled but not SSE-shaped plaintext. Try the plaintext
+            // JSON-shape route first. A real upstream-encoded body will not
+            // look like JSON and continues to the bounded decode path below.
             if !looks_like_json(body)
-                && let Some(encoding) = content_encoding_value(response_headers)
+                && let Some(encoding) = wire_encoding.as_deref()
             {
                 // An SSE label with a `Content-Encoding`: DECODE FIRST (the
                 // same gzip/br/zstd decode the final re-check uses) and govern the
@@ -4126,7 +4133,7 @@ impl Plugin for AiToolGovernor {
         if body.is_empty() {
             return PluginResult::Continue;
         }
-        let wire_encoding = content_encoding_value(response_headers);
+        let wire_encoding = wire_encoding.as_deref();
         if body.len() > MAX_PARSE_BYTES && wire_encoding.is_none() {
             // A padded PLAINTEXT response must not smuggle governed tool
             // calls past the parse limit: fail closed in enforce mode. The
@@ -4575,9 +4582,12 @@ impl Plugin for AiToolGovernor {
         // body that hook never judged: a synthetic response, or a transform or
         // relabel that changed the bytes (the unchanged backend body was
         // hash-skipped above).
-        if let Some(reason) =
-            self.uninspectable_streamed_body_reason(ctx, content_type, response_headers, body)
-        {
+        if let Some(reason) = self.uninspectable_streamed_body_reason(
+            ctx,
+            content_type,
+            content_encoding_value(response_headers).is_some(),
+            body,
+        ) {
             return self.uninspectable_governed_response(ctx, reason);
         }
 
@@ -8121,9 +8131,13 @@ fn correlation_principal(ctx: &RequestContext) -> Option<Value> {
 /// The non-identity `Content-Encoding` header value, trimmed, or `None` when
 /// absent/empty/`identity`.
 fn content_encoding_value(headers: &HashMap<String, String>) -> Option<&str> {
-    header_value(headers, "content-encoding")
-        .map(str::trim)
-        .filter(|enc| !enc.is_empty() && !enc.eq_ignore_ascii_case("identity"))
+    header_value(headers, "content-encoding").and_then(non_identity_coding)
+}
+
+/// `coding` trimmed, or `None` when it is empty or `identity`.
+fn non_identity_coding(coding: &str) -> Option<&str> {
+    let coding = coding.trim();
+    (!coding.is_empty() && !coding.eq_ignore_ascii_case("identity")).then_some(coding)
 }
 
 /// Whether `bytes` (after an optional BOM) is one complete, well-formed JSON

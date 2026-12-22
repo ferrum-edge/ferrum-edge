@@ -1777,6 +1777,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back to `FERRUM_NAMESPACE` when a slice carries none), as `file` and `dp`
   mode already did for theirs.
 
+- **Gateway compression no longer hides a response from the plugins that read
+  it.** `compression` announces `Content-Encoding` before the body is encoded,
+  and some plugins took that header for the state of the bytes they were given.
+  `ai_rate_limiter` and `ai_token_metrics` then tried to decode plain JSON, so a
+  call was charged its estimate (or refused under `on_unmetered_response:
+  reject`) and reported without usage whenever the client accepted gzip, Brotli,
+  or Zstandard. `body_validator` in `log_only` mode recorded such a response as
+  `uninspected`, and `ai_tool_governor` refused one that was not a single JSON
+  document. All of them now go by the coding the origin sent, and the reported
+  usage is charged for every `Accept-Encoding`.
+
 - **HTTP/3 and HTTP/2 backend pools handle draining and early-ended streams.**
   - A native HTTP/3 backend that refuses a request without processing it
     (`H3_REQUEST_REJECTED`) no longer moves the target to TCP until the next

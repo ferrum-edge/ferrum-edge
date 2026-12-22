@@ -661,6 +661,12 @@ output-policy phase between them (`GHSA-62jg-v563-4q23`,
 3. **Transport-encoding stage.** Plugins declaring
    `applies_response_transport_encoding` — `compression` (4050) — generate the
    wire representation last, after every security decision and rewrite.
+   `compression` commits `Content-Encoding` much earlier, in `after_proxy`, so
+   between that hook and this stage the live header names a coding the body does
+   not have. A hook in that window (`on_response_body`, the semantic transforms,
+   `finalize_client_visible_response_body`) takes the coding of its bytes from
+   `response_representation::pre_transport_body_coding`, not from the header.
+   `on_final_response_body` runs after this stage and reads the header.
 
 Why the split matters:
 
