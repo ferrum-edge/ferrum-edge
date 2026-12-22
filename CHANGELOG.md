@@ -1143,6 +1143,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too: the SPIFFE peer verifier needs a root for every trust domain, so such
   a bundle froze X.509 trust updates.
 
+- **NodeWaypoint matches captured connections per network namespace only.** The
+  eBPF bridge that carries a captured connection's original destination and
+  source pod from its connect side to its accept side now uses the network
+  namespace in every lookup. It also kept a second key without the namespace, so
+  two pods on one node that used the same source port could be matched to each
+  other's record, and the connection was then refused or handled without its
+  recorded destination. Applies to IPv4 and IPv6. The accept side now also
+  ignores sockets that were not accepted on the outbound capture port. The docs
+  now state that the NodeWaypoint topology needs Linux 5.15 or later, which the
+  bridge already required. See `docs/node_agent.md`.
+
 - **A mesh DestinationRule `portLevelSettings` entry for a port the Service does
   not declare now logs the documented warning (#7763).** Every mesh outbound
   upstream is per port, so any `portLevelSettings` key other than an upstream's
