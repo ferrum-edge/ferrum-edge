@@ -1629,14 +1629,14 @@ mod pin_scan_tests {
 mod live_kernel_tests {
     use super::{AyaEbpfBackend, FdLink};
     use crate::ebpf::kernel_probe::probe_kernel;
-    use crate::ebpf::{BPF_ORIG_DST4_PIN_PATH, EbpfBackend};
-    use aya::maps::{HashMap as BpfHashMap, Map, MapData};
+    use crate::ebpf::{BPF_ORIG_DST4_PIN_PATH, BPF_ORIG_DST6_PIN_PATH, EbpfBackend};
+    use aya::maps::{HashMap as BpfHashMap, Map, MapData, MapError};
     use aya::programs::{SchedClassifier, TcAttachType};
     use ferrum_ebpf_common::{OrigDst4, OrigDstKey, WorkloadIdentity};
     use std::fs;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, SocketAddr};
     use std::os::unix::fs::MetadataExt;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const CGROUP_ROOT: &str = "/sys/fs/cgroup";
     const BPF_FS: &str = "/sys/fs/bpf";
@@ -1773,6 +1773,7 @@ mod live_kernel_tests {
             run_tc_ingress_redirect_lifecycle_phase();
             run_tc_ingress_redirect_datapath_phase();
             run_pod_links_survive_restart_phase();
+            run_orig_dst_bridge_netns_phase();
         }
     }
 
@@ -2575,6 +2576,345 @@ mod live_kernel_tests {
             "after detach + scope clear the flow must no longer be steered into the capture \
              listener, got {post_detach_stdout:?}"
         );
+    }
+
+    /// One TCP connection whose sockets stay open until it is dropped.
+    struct HeldConnection {
+        accepted: std::net::TcpStream,
+        _client: socket2::Socket,
+        _listener: std::net::TcpListener,
+    }
+
+    impl HeldConnection {
+        /// Listen on `listen`, then dial `dst` from `source_port` on the same
+        /// loopback address, in the calling thread's network namespace.
+        fn open(listen: SocketAddr, source_port: u16, dst: SocketAddr) -> Result<Self, String> {
+            use socket2::{Domain, Protocol, Socket, Type};
+            use std::time::{Duration, Instant};
+
+            let listener = std::net::TcpListener::bind(listen)
+                .map_err(|e| format!("listen on {listen}: {e}"))?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| format!("make the {listen} listener nonblocking: {e}"))?;
+            let client = Socket::new(Domain::for_address(dst), Type::STREAM, Some(Protocol::TCP))
+                .map_err(|e| format!("create the client socket for {dst}: {e}"))?;
+            client
+                .bind(&SocketAddr::new(listen.ip(), source_port).into())
+                .map_err(|e| format!("bind source port {source_port}: {e}"))?;
+            client
+                .connect_timeout(&dst.into(), Duration::from_secs(5))
+                .map_err(|e| format!("connect to {dst}: {e}"))?;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let accepted = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(format!("accept the {dst} connection on {listen}: {e}")),
+                }
+            };
+            Ok(Self {
+                accepted,
+                _client: client,
+                _listener: listener,
+            })
+        }
+
+        /// The cookie the proxy resolves an accepted connection by.
+        fn accept_cookie(&self) -> u64 {
+            use std::os::fd::AsRawFd;
+            crate::socket_opts::socket_cookie_from_raw_fd(self.accepted.as_raw_fd())
+                .expect("read the accepted socket's cookie")
+        }
+    }
+
+    /// Open connections, given as `(listen address, source port, dialed
+    /// address)`, inside a new network namespace. The namespace lives as long as
+    /// the returned sockets.
+    fn open_in_new_netns(
+        connections: Vec<(SocketAddr, u16, SocketAddr)>,
+    ) -> Result<Vec<HeldConnection>, String> {
+        std::thread::spawn(move || -> Result<Vec<HeldConnection>, String> {
+            // Safety: `unshare` takes no pointers. CLONE_NEWNET moves only the
+            // calling thread, which ends with this closure.
+            if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+                return Err(format!(
+                    "create a network namespace: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            ip(&["link", "set", "lo", "up"])?;
+            connections
+                .into_iter()
+                .map(|(listen, source_port, dst)| HeldConnection::open(listen, source_port, dst))
+                .collect()
+        })
+        .join()
+        .map_err(|_| "the network namespace thread panicked".to_string())?
+    }
+
+    /// Move the test process into `cgroup`, and check that it really moved.
+    fn enter_cgroup(cgroup: &Path) -> Result<(), String> {
+        let pid = std::process::id().to_string();
+        let procs = cgroup.join("cgroup.procs");
+        fs::write(&procs, &pid).map_err(|e| format!("write {}: {e}", procs.display()))?;
+        let members =
+            fs::read_to_string(&procs).map_err(|e| format!("read {}: {e}", procs.display()))?;
+        if members.split_whitespace().any(|member| member == pid) {
+            Ok(())
+        } else {
+            Err(format!("the process did not move into {}", procs.display()))
+        }
+    }
+
+    /// Returns the test process to the cgroup root on drop, so the scratch
+    /// cgroups it was in can be removed.
+    struct ReturnToRootCgroup;
+
+    impl Drop for ReturnToRootCgroup {
+        fn drop(&mut self) {
+            let _ = fs::write(
+                format!("{CGROUP_ROOT}/cgroup.procs"),
+                std::process::id().to_string(),
+            );
+        }
+    }
+
+    /// The original-destination record the proxy would find for an accepted
+    /// socket, or `None`.
+    fn orig_dst_record<V: aya::Pod>(pin: &str, cookie: u64) -> Option<V> {
+        let data = MapData::from_pin(pin).unwrap_or_else(|e| panic!("open {pin}: {e}"));
+        let map = BpfHashMap::<MapData, OrigDstKey, V>::try_from(Map::LruHashMap(data))
+            .unwrap_or_else(|e| panic!("{pin} type mismatch: {e}"));
+        match map.get(&OrigDstKey { cookie }, 0) {
+            Ok(record) => Some(record),
+            Err(MapError::KeyNotFound) => None,
+            Err(e) => panic!("read {pin}: {e}"),
+        }
+    }
+
+    /// Accepted sockets still waiting for a connect-side record in `map_name`.
+    fn pending_accepts<K: aya::Pod>(backend: &AyaEbpfBackend, map_name: &str) -> Vec<(K, u64)> {
+        let map = backend
+            .bpf()
+            .expect("BPF programs are loaded")
+            .map(map_name)
+            .unwrap_or_else(|| panic!("map {map_name} is missing"));
+        let map = BpfHashMap::<&MapData, K, u64>::try_from(map)
+            .unwrap_or_else(|e| panic!("{map_name} type mismatch: {e}"));
+        map.iter()
+            .map(|entry| entry.unwrap_or_else(|e| panic!("iterate {map_name}: {e}")))
+            .collect()
+    }
+
+    /// The accept-side bridge keeps network namespaces apart, for IPv4 and IPv6.
+    ///
+    /// Not a `#[test]` of its own for the reason given on
+    /// [`run_tc_ingress_redirect_lifecycle_phase`].
+    ///
+    /// Every captured connection is a loopback connection to the capture port, so
+    /// two pods that use the same source port differ only by network namespace.
+    /// Three namespaces hold that same connection open at once: first one whose
+    /// cgroup has no connect hook, then two enrolled pods. Each enrolled pod's
+    /// accepted socket must resolve to that pod's own original destination and
+    /// identity, and the first namespace's socket must resolve to nothing.
+    fn run_orig_dst_bridge_netns_phase() {
+        use ferrum_ebpf_common::{
+            BpfCaptureConfig, ConnTuple4, ConnTuple6, IPV4_LOOPBACK_NBO, IPV6_LOOPBACK_NBO,
+            IncludePortsPolicy, OrigDst6,
+        };
+        use std::net::Ipv6Addr;
+
+        const CAPTURE_PORT: u16 = 15001;
+        const SOURCE_PORT: u16 = 40001;
+        // A listener that is not the capture listener.
+        const OTHER_PORT: u16 = 18080;
+        const OTHER_SOURCE_PORT: u16 = 40002;
+        const DST_PORT: u16 = 8443;
+
+        struct Pod {
+            uid: String,
+            identity: WorkloadIdentity,
+            dst4: Ipv4Addr,
+            dst6: Ipv6Addr,
+            cgroup: ScratchCgroup,
+        }
+
+        let listen4 = |port: u16| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let listen6 = |port: u16| SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        let pid = std::process::id();
+        let scratch_cgroup = |path: PathBuf| {
+            fs::create_dir_all(&path).expect("create a scratch bridge cgroup");
+            ScratchCgroup { path }
+        };
+        // `sock_ops` is attached here, over every socket the test opens. Declared
+        // before the pods so that their nested cgroups are removed first.
+        let node = scratch_cgroup(PathBuf::from(CGROUP_ROOT).join(format!("ferrum-bridge-{pid}")));
+        let pods = [1u8, 2].map(|n| Pod {
+            uid: format!("live-bridge-{n}-{pid}"),
+            identity: WorkloadIdentity::new([n; 16], u64::from(n)),
+            dst4: Ipv4Addr::new(192, 0, 2, n),
+            dst6: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, u16::from(n)),
+            cgroup: scratch_cgroup(node.path.join(format!("pod-{n}"))),
+        });
+
+        let mut backend = AyaEbpfBackend::new();
+        backend
+            .load_programs()
+            .expect("load + verify BPF programs on the running kernel");
+        backend
+            .update_capture_config(&BpfCaptureConfig::new(CAPTURE_PORT, 15008))
+            .expect("publish the capture config");
+        backend
+            .attach_sock_ops(&node.path_str())
+            .expect("attach sock_ops above the pod cgroups");
+        for pod in &pods {
+            for program in ["ferrum_connect4", "ferrum_connect6"] {
+                backend
+                    .attach_cgroup(&pod.uid, &pod.cgroup.path_str(), program)
+                    .expect("attach a connect hook to the pod cgroup");
+            }
+            let cgroup_id = pod.cgroup.cgroup_id();
+            backend
+                .maps
+                .as_mut()
+                .expect("maps loaded")
+                .insert_include_ports(cgroup_id, &IncludePortsPolicy::all())
+                .expect("capture every outbound port of the pod");
+            backend
+                .update_workload_identity(cgroup_id, &pod.identity)
+                .expect("stamp the pod's workload identity");
+        }
+
+        let opened = (|| -> Result<_, String> {
+            let _return_to_root = ReturnToRootCgroup;
+            enter_cgroup(&node.path)?;
+            let unenrolled = open_in_new_netns(vec![
+                (listen4(CAPTURE_PORT), SOURCE_PORT, listen4(CAPTURE_PORT)),
+                (listen6(CAPTURE_PORT), SOURCE_PORT, listen6(CAPTURE_PORT)),
+                (listen4(OTHER_PORT), OTHER_SOURCE_PORT, listen4(OTHER_PORT)),
+                (listen6(OTHER_PORT), OTHER_SOURCE_PORT, listen6(OTHER_PORT)),
+            ])?;
+            let mut enrolled = Vec::new();
+            for pod in &pods {
+                enter_cgroup(&pod.cgroup.path)?;
+                enrolled.push(open_in_new_netns(vec![
+                    (
+                        listen4(CAPTURE_PORT),
+                        SOURCE_PORT,
+                        SocketAddr::from((pod.dst4, DST_PORT)),
+                    ),
+                    (
+                        listen6(CAPTURE_PORT),
+                        SOURCE_PORT,
+                        SocketAddr::from((pod.dst6, DST_PORT)),
+                    ),
+                ])?);
+            }
+            Ok((unenrolled, enrolled))
+        })();
+
+        // Read everything while the connections are open, then clean up before
+        // asserting.
+        let observed = opened.map(|(unenrolled, enrolled)| {
+            let records = |connections: &[HeldConnection]| {
+                (
+                    orig_dst_record::<OrigDst4>(
+                        BPF_ORIG_DST4_PIN_PATH,
+                        connections[0].accept_cookie(),
+                    ),
+                    orig_dst_record::<OrigDst6>(
+                        BPF_ORIG_DST6_PIN_PATH,
+                        connections[1].accept_cookie(),
+                    ),
+                )
+            };
+            (
+                records(&unenrolled),
+                [unenrolled[0].accept_cookie(), unenrolled[1].accept_cookie()],
+                enrolled
+                    .iter()
+                    .map(|connections| records(connections))
+                    .collect::<Vec<_>>(),
+                pending_accepts::<ConnTuple4>(&backend, "FERRUM_ACCEPT_COOKIE_BY_TUPLE4"),
+                pending_accepts::<ConnTuple6>(&backend, "FERRUM_ACCEPT_COOKIE_BY_TUPLE6"),
+            )
+        });
+        for pod in &pods {
+            backend
+                .detach_pod(&pod.uid)
+                .expect("detach the scratch pod's links");
+        }
+        backend.cleanup_all().expect("cleanup BPF state");
+
+        let (unenrolled, unenrolled_cookies, enrolled, pending4, pending6) =
+            observed.unwrap_or_else(|e| panic!("open the bridge test connections: {e}"));
+        assert_eq!(
+            unenrolled,
+            (None, None),
+            "a connection in a namespace that is not enrolled must not receive a pod's record"
+        );
+        for (pod, records) in pods.iter().zip(&enrolled) {
+            let dst6 = pod.dst6.octets();
+            let expected4 = OrigDst4 {
+                addr: u32::from_ne_bytes(pod.dst4.octets()),
+                port: u32::from(DST_PORT),
+                pod_uid: pod.identity.pod_uid,
+                workload_spiffe_hash: pod.identity.workload_spiffe_hash,
+            };
+            let expected6 = OrigDst6 {
+                addr: std::array::from_fn(|word| {
+                    u32::from_ne_bytes(std::array::from_fn(|byte| dst6[word * 4 + byte]))
+                }),
+                port: u32::from(DST_PORT),
+                _pad: 0,
+                pod_uid: pod.identity.pod_uid,
+                workload_spiffe_hash: pod.identity.workload_spiffe_hash,
+            };
+            assert_eq!(
+                *records,
+                (Some(expected4), Some(expected6)),
+                "{}: the accepted sockets must resolve to this pod's own destinations",
+                pod.uid
+            );
+        }
+
+        // What is left waiting is the un-enrolled namespace's own connection to
+        // the capture port, once per family and under its namespace. The
+        // connections to the other listener left nothing.
+        let [(key4, cookie4)] = pending4.as_slice() else {
+            panic!("expected one waiting IPv4 accept, got {pending4:?}");
+        };
+        assert_ne!(key4.netns_cookie, 0);
+        assert_eq!(
+            *key4,
+            ConnTuple4::new(
+                key4.netns_cookie,
+                IPV4_LOOPBACK_NBO,
+                SOURCE_PORT,
+                IPV4_LOOPBACK_NBO,
+                CAPTURE_PORT
+            )
+        );
+        let [(key6, cookie6)] = pending6.as_slice() else {
+            panic!("expected one waiting IPv6 accept, got {pending6:?}");
+        };
+        assert_eq!(
+            *key6,
+            ConnTuple6::new(
+                key4.netns_cookie,
+                IPV6_LOOPBACK_NBO,
+                SOURCE_PORT,
+                IPV6_LOOPBACK_NBO,
+                CAPTURE_PORT
+            )
+        );
+        assert_eq!([*cookie4, *cookie6], unenrolled_cookies);
     }
 
     /// Layer-2 datapath verification: a real captured `connect()` is rewritten

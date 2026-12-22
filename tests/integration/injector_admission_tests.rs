@@ -437,7 +437,10 @@ fn admission_rewrites_application_probes_to_the_sidecar_probe_port() {
             }]
         }
     });
-    let ops = injected_patch_ops(pod, |_| {});
+    // Capture both address families: the sidecar binds the probe port in both.
+    let ops = injected_patch_ops(pod, |config| {
+        config.include_outbound_cidrs = vec!["0.0.0.0/0".to_string(), "::/0".to_string()];
+    });
 
     for (path, expected_probe_path) in [
         (
@@ -492,10 +495,14 @@ fn admission_rewrites_application_probes_to_the_sidecar_probe_port() {
     );
 
     let script = init_container_script(&ops);
-    assert!(
-        script.contains("-p tcp --dport 15020 -j RETURN"),
-        "the sidecar's own TCP probe port must be excluded:\n{script}"
-    );
+    for binary in ["iptables", "ip6tables"] {
+        assert!(
+            script.contains(&format!(
+                "{binary} -t nat -w 5 -A FERRUM_MESH_INBOUND -p tcp --dport 15020 -j RETURN"
+            )),
+            "the sidecar's own TCP probe port must be excluded by {binary}:\n{script}"
+        );
+    }
     assert!(
         !script.contains("-p udp --dport 15020 -j RETURN"),
         "the TCP-only probe server must not create a UDP capture bypass:\n{script}"
