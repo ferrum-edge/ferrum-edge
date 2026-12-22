@@ -2152,3 +2152,111 @@ async fn test_backend_dtls_client_hello_omits_use_srtp_and_keeps_offer_after_hel
         retry.extensions
     );
 }
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every client whose certificate the listener refuses is turned away, but they share
+/// one warning per second instead of writing one each.
+#[tokio::test]
+async fn test_frontend_dtls_refused_client_certificates_share_a_warning() {
+    const CLIENTS: usize = 12;
+
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    // The test runtime has one thread, so this covers the session drivers too.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+
+    let temp_dir = tempfile::TempDir::new().expect("temp dir");
+    let accepted_ca = generate_ca("DTLS accepted client CA");
+    let other_ca = generate_ca("DTLS other client CA");
+    let client = generate_client_auth_cert(&other_ca, "other-client", &["client-b"]);
+    let client_chain = ferrum_edge::dtls::load_dtls_certificate(
+        &write_pem(&temp_dir, "client.pem", &client.cert_pem),
+        &write_pem(&temp_dir, "client.key", &client.key_pem),
+    )
+    .expect("load client identity");
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(accepted_ca.cert_der.clone()))
+        .expect("add accepted client CA");
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .expect("build DTLS client verifier");
+
+    let server = Arc::new(
+        bind_dtls(
+            "127.0.0.1:0".parse().expect("server bind address"),
+            ferrum_edge::dtls::FrontendDtlsConfig {
+                dimpl_config: Arc::new(
+                    dimpl::Config::builder()
+                        .require_client_certificate(true)
+                        .build()
+                        .expect("build frontend DTLS config"),
+                ),
+                certificate: dimpl::certificate::generate_self_signed_certificate()
+                    .expect("generate server cert")
+                    .into(),
+                client_cert_verifier: Some(verifier),
+                client_trust: None,
+            },
+        )
+        .await
+        .expect("bind mTLS DTLS server"),
+    );
+    let server_addr = server.local_addr();
+    let server_runner = server.clone();
+    let run_task = tokio::spawn(async move { server_runner.run().await });
+
+    // All at once, so that they are refused within about the same second.
+    let outcomes = futures::future::join_all((0..CLIENTS).map(|_| {
+        dtls12_client_handshake(
+            server_addr,
+            client_chain.clone(),
+            Duration::from_secs(5),
+            None,
+        )
+    }))
+    .await;
+    for outcome in outcomes {
+        let outcome = outcome.expect("drive refused DTLS 1.2 client");
+        assert!(!outcome.connected, "the certificate must be refused");
+        assert!(
+            outcome.server_datagrams > 0,
+            "the listener must have answered: {:?}",
+            outcome.transport_error
+        );
+    }
+
+    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    let warnings = captured
+        .lines()
+        .filter(|line| line.contains("Client cert validation failed"))
+        .count();
+    assert!(
+        (1..CLIENTS).contains(&warnings),
+        "{CLIENTS} refusals wrote {warnings} warnings:\n{captured}"
+    );
+
+    server.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), run_task).await;
+}

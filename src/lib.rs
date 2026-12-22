@@ -17452,6 +17452,15 @@ pub mod _test_support {
         .await
     }
 
+    /// External coverage for the frontend DTLS opening-packet diagnostic: every
+    /// failure is counted while the warning is rate-limited. See
+    /// [`crate::dtls::dtls_unusable_client_hello_failures_for_test`].
+    pub async fn dtls_unusable_client_hello_failures_for_test(
+        sessions: u16,
+    ) -> Result<u64, String> {
+        crate::dtls::dtls_unusable_client_hello_failures_for_test(sessions).await
+    }
+
     /// Observe Ferrum-managed DTLS loader key DER after zeroization and before
     /// the backing allocation is released (issue #3224 loader ownership path).
     pub fn load_dtls_certificate_with_rustls_key_drop_hook_for_test(

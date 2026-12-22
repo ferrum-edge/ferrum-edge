@@ -49,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   namespace rule. The chart's messages and docs no longer say `extraEnv` can set
   `FERRUM_NAMESPACE`; the chart has always refused that. See the
   [upgrade guide](docs/upgrade_guide.md).
+- **Failed frontend DTLS handshakes share their warnings.** A DTLS listener wrote
+  one `WARN` record per session whose opening datagram it could not use, whose first
+  reply it could not send, or whose client certificate it refused. Each of these is
+  now written at most once per second and listener, with `failures` (the listener's
+  total) and `suppressed` (the records withheld since the last one). The messages
+  are unchanged.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
