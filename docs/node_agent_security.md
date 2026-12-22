@@ -36,7 +36,8 @@ mesh-mode topology see [`docs/mesh.md`](mesh.md).
 - Loads a static eBPF object (`ferrum-ebpf.o`) compiled at build time, attaches
   the programs to:
   - The **per-pod cgroup v2** for every enrolled pod on the node
-    (`connect4`, `connect6`, `getpeername4`, `getpeername6` — `cgroup_sock_addr`).
+    (`bind4`, `bind6`, `connect4`, `connect6`, `getpeername4`, `getpeername6` —
+    `cgroup_sock_addr`).
   - The **host-side veth ingress/egress** of every enrolled pod
     (`ferrum_tc_inbound` — `sched_cls` classifier on tc ingress/egress).
   - When `FERRUM_NODE_AGENT_INGRESS_REDIRECT_IFACES` is set, one additional

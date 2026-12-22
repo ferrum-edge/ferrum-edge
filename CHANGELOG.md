@@ -806,6 +806,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the refused provider is still rejected (deny-all), now with the
   entry's own reason (#7864).
 
+- **Injected sidecars capture IPv6 by default.** The injector rendered
+  `ip6tables` rules only when a capture include or exclude range was IPv6, so
+  with the default ranges a dual-stack pod was captured on IPv4 alone. Inbound
+  capture is now the same in both address families and no longer depends on the
+  outbound ranges, and the default outbound range is `0.0.0.0/0` plus `::/0`; an
+  explicit IPv4-only list still leaves outbound IPv6 alone.
+  `FERRUM_MESH_IP6TABLES_ENABLED=auto` skips the IPv6 rules only in a pod without
+  a routable IPv6 address, and otherwise fails the init container when they
+  cannot be installed. A sidecar with `FERRUM_MESH_CAPTURE_MODE=iptables` plans
+  listeners for both families. **Breaking** for dual-stack and IPv6-only pods;
+  `FERRUM_MESH_IP6TABLES_ENABLED=false` opts out. See the upgrade guide.
+
 - **ServiceWaypoint: stream-family CONNECTs now reach NodeWaypoint-enrolled pods (#7780).** The
   L4 byte-stream relay dialed the CONNECT authority directly, and the node-agent's direct-pod
   guard drops non-relay traffic to an enrolled pod, so the client got `504`
@@ -907,6 +919,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "missing". Count and per-entry glob errors (with the index), the
   `model_mapping` count and key errors, and missing versus out-of-range
   (1-128 bytes) tool-call ids are now reported separately.
+
+- **AI and MCP request policies read a body by its bytes and its charset, not
+  by its label.** `rate_limiting` (`mcp_tool_calls`), `ai_prompt_shield`
+  (`scan_fields: mcp_arguments`) and `ai_tool_governor` now read a `tools/call`
+  or tool definition sent under a non-JSON `Content-Type`, and
+  `ai_request_guard` no longer skips upload media types. `ai_rate_limiter`
+  counts a JSON prompt it cannot read as UTF-8 (UTF-16, UTF-32) against the
+  budget whatever its label. A JSON body whose `Content-Type` declares a
+  `charset` other than UTF-8 is uninspectable to `ai_request_guard`,
+  `ai_semantic_firewall`, `ai_tool_governor`, `ai_rate_limiter`, `a2a_gateway`
+  and a fail-closed `ai_transcript_audit`, and `ai_semantic_cache` does not
+  cache it. Enforcing instances also decode a `Content-Encoding`d body under a
+  non-JSON label before they judge it, and refuse a coding the gateway cannot
+  decode with `400`. **Breaking:** send JSON as UTF-8, and keep these plugins
+  off routes that carry large or `zstd`-coded uploads; see the
+  [upgrade guide](docs/upgrade_guide.md#ai-request-policies-judge-json-sent-without-a-json-content-type).
 
 - **Security: an injected sidecar now adopts the stricter inbound mTLS
   posture its own workload's policies select, once, when that workload is
@@ -1060,6 +1088,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generated proxies, so their reqwest clients do not load the backend CA
   bundle for a backend that never speaks TLS.
 
+- **`mcp_gateway` resource denies hold for every spelling of a resource.** A
+  `policy.resources` deny and a deny default were compared with the literal
+  upstream URI of a `resources/read`. They are now compared with the resource it
+  names: percent-encoding, scheme and authority case, dot and empty path
+  segments, and a fragment no longer matter. With a deny default, an allowed
+  template now covers only the resources below it, so a value such as
+  `../private/x` is refused. An allowed read is still forwarded unchanged.
+
 - **Gateway API: a route whose generated listen path the data plane refuses no
   longer stops configuration for the whole Gateway.** An HTTPRoute or GRPCRoute
   that translates to a listen path longer than 500 bytes, a non-canonical path,
@@ -1068,6 +1104,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   translator now applies the data plane's own listen-path rules and refuses
   only that route (`Accepted=False`, reason `UnsupportedValue`); every other
   route keeps applying.
+
+- **Outbound TLS sessions are reused only until the server's certificate chain
+  expires.** A resumed handshake carries no certificate, so a server whose
+  certificate had expired could keep getting new connections through sessions
+  from before the expiration. The gateway now records when each accepted chain
+  expires and does a full handshake afterwards: an expired certificate is
+  refused, a renewed one is verified and accepted. This covers backend traffic,
+  HTTPS and gRPC health probes, `tcp_logging`, `ws_logging`, `ldap_auth`, SMTP
+  notifications and plugin HTTP calls. Backends keep resuming while their
+  certificates are valid; clients with enforced CRLs still never resume, and
+  clients with verification off are unchanged. See
+  [Session resumption](docs/backend_mtls.md#session-resumption) and
+  [the upgrade guide](docs/upgrade_guide.md#backend-tls-sessions-end-with-the-server-certificate).
 
 - **A client `grpc-timeout` no longer replaces `backend_read_timeout_ms` on
   streamed native gRPC (#7810).** On the fully streamed path (no retry, no
@@ -1091,6 +1140,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client set a longer deadline, as it already was without one. Raise
   `backend_read_timeout_ms` (or set `0`) on routes that carry such idle
   server or bidirectional streams.
+
+- **`waf` form-decodes the `_charset_` field before it reads the charset.**
+  `FE-ENCODING-001` compared the field name and the charset label of a form as
+  raw bytes. Both are now decoded as a server decodes them. In a multipart form
+  the field is also recognized when another part header follows
+  `Content-Disposition`. A field whose name only ends in `_charset_`, and a
+  value that holds more than a label, are no longer recorded.
 
 - **Undirected mesh stream connections name the real source (#7830).** A
   stream accepted with no mesh direction (EgressGateway stream egress,
@@ -1198,6 +1254,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admission now record a decision whenever Redis is unavailable and the local
   limiter decided.
 
+- **Request header and query rules cover every spelling of a name.** A
+  `request_transformer` header rule, a route-level request header transform, and
+  a header returned by a `pre_proxy` `serverless_function` now also remove
+  request headers that differ only in `_` versus `-`, which CGI-style backends
+  read as the same field. Query `remove`, `update`, and `rename` rules cover a
+  parameter behind a raw `;` and a `+` in a name. A `pre_proxy` function no longer
+  runs when a `forward_headers` name also arrives in another spelling; the
+  request is rejected with `ambiguous_header_spelling`.
+
 - **HTTP/3 gRPC calls the gateway answers itself after a backend failure are
   logged with the status the client received (#7824).** When the HTTP/3 to
   gRPC bridge answered a refused, timed-out or deadline-expired backend call
@@ -1217,6 +1282,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget). Only a request racing that close gets the `421`. No request is
   admitted under the old class after the retirement; only the documented
   client outcome changed.
+
+- **Long VirtualService, TCPRoute, TLSRoute and UDPRoute names get bounded
+  ids.** The translator joined a route's namespace and name into the ids of the
+  proxies, upstreams and plugin configs it generates without checking their
+  length, so a long name could give an id above the 254-character limit. Such an
+  id now keeps its readable start and ends in a digest of the full identity, and
+  names that differ only in the part that was cut keep separate ids. The
+  per-destination upstreams a mesh data plane derives from a weighted split
+  follow the same rule. An id that fits is unchanged, with one exception: a
+  VirtualService `http[]` proxy id of 235 to 254 characters changes once on
+  upgrade, because it now leaves room for the ids of its plugin configs. The
+  per-object check also covers ids: an object with an invalid generated id
+  reports it in its own status.
 
 - **A request has one `Content-Type` and one `Content-Encoding` spelling, for
   plugins and backends alike.** CGI-style backends (Rack, WSGI, PHP-FPM) can
@@ -1289,6 +1367,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   authentication", but the route has always required an `operator` or `admin`
   token (a `viewer` gets `403`), as the role table already said. The docs now
   state the role; behaviour is unchanged.
+
+- **BREAKING: `FERRUM_FIPS_MODE=enforce` refuses a PostgreSQL or MySQL config
+  store that logs in with a password (issue #8110).** The SQL drivers compute
+  SCRAM, MD5, `mysql_native_password` and `caching_sha2_password` outside the
+  validated module, but such a store was admitted. Startup and `validate` now
+  require every configured store URL (primary, failover, read replica) to have
+  a client certificate and key and no password from any source the driver reads:
+  the URL, and for PostgreSQL `PGPASSWORD` and the password file.
+  `FERRUM_DB_TYPE` must also be exactly `postgres` or `mysql` and match the URL.
+  SQLite and `FERRUM_FIPS_MODE=off` are unchanged. See `docs/fips.md` and
+  `docs/upgrade_guide.md`.
 
 - **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
   (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
@@ -1642,6 +1731,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway has no opaque SNI passthrough on `HTTPS` or `TLS` ports, so a
   workload that originates its own TLS is not relayed through it, as before.
 
+- **The mesh DNS proxy answers a Service's name only from the Service's own
+  namespace.** A ServiceEntry host such as `payments.bank.svc.cluster.local`
+  was added to the answers wherever the entry was visible, whatever namespace
+  declared it. It is now used only from a ServiceEntry in `bank` or in the mesh
+  root namespace, and otherwise the query goes to the upstream resolver. The
+  same holds for pod names, `clusterset.local` names, wildcards over them, and
+  the two-label form of an existing Service. An external host declared in
+  several namespaces is answered from one of them (the workload's own, then the
+  mesh root namespace, then the oldest entry) instead of from all of them. The
+  ServiceEntry's status lists hosts the DNS proxy does not answer. See the
+  [upgrade guide](docs/upgrade_guide.md).
+
 - **The gateway's own `502` / `504` to an HTTP/3 client carry the reject-path
   decorators (#7743, #7857).** A backend dispatch failure answered by the
   gateway (backend refused, backend read timeout, backend closed the
@@ -1700,6 +1801,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   config built from a mesh slice now records the slice's namespace (falling
   back to `FERRUM_NAMESPACE` when a slice carries none), as `file` and `dp`
   mode already did for theirs.
+
+- **Gateway compression no longer hides a response from the plugins that read
+  it.** `compression` announces `Content-Encoding` before the body is encoded,
+  and some plugins took that header for the state of the bytes they were given.
+  `ai_rate_limiter` and `ai_token_metrics` then tried to decode plain JSON, so a
+  call was charged its estimate (or refused under `on_unmetered_response:
+  reject`) and reported without usage whenever the client accepted gzip, Brotli,
+  or Zstandard. `body_validator` in `log_only` mode recorded such a response as
+  `uninspected`, and `ai_tool_governor` refused one that was not a single JSON
+  document. All of them now go by the coding the origin sent, and the reported
+  usage is charged for every `Accept-Encoding`.
 
 - **HTTP/3 and HTTP/2 backend pools handle draining and early-ended streams.**
   - A native HTTP/3 backend that refuses a request without processing it
@@ -1763,6 +1875,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(total > 0) and (unhealthy / total)`, and `and` keeps its left operand, so a
   healthy two-target upstream showed 200%; it now divides unhealthy by the
   positive total.
+
+- **BREAKING: a route with `serverless_function` or `ai_request_guard` refuses
+  WebSocket upgrades (issue #8149).** Both plugins run on HTTP and gRPC only, and an upgrade
+  reached the backend without them. The gateway now answers `403`
+  (`route_protocol_admission`), as it already does for the other policies that
+  cannot run on a protocol. Serve WebSocket traffic from a separate route. See
+  the
+  [upgrade guide](docs/upgrade_guide.md#websocket-upgrades-are-refused-on-routes-with-a-serverless-function-or-ai-request-guard).
 
 - **`request_size_limiting` and `request_mirror` log metadata is no longer
   redacted (#7654).** The value-free fields these plugins document for
@@ -2004,6 +2124,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with mode `0700`, like `/data`. A volume an older image already created
   there keeps its root ownership; see `docs/docker.md`.
 
+- **`openapi_validator` reads multipart and form bodies one way only.** The
+  plugin validates a body and forwards the original bytes, and it accepted
+  multipart forms that servers read differently. It now refuses them with its
+  normal request error: RFC 2231 forms of `boundary` and `name`, a boundary
+  anywhere but on its own CRLF-delimited line, text before the first part or
+  after the last, bare CR or LF in part headers, escaped or encoded field
+  names, `filename=""` on a part with content, `filename*` on a JSON or XML
+  part, and a `Content-Transfer-Encoding` other than `7bit`, `8bit` or
+  `binary`. A backslash in a file name is now kept, as servers keep it. For
+  form and multipart bodies, an object property sent both as a single field and
+  as `deepObject` or exploded member fields is refused instead of dropping the
+  single field. Bodies from curl, browsers, `requests`, Go and common Java
+  clients are unaffected. See the
+  [upgrade guide](docs/upgrade_guide.md#openapi_validator-accepts-one-reading-of-a-multipart-or-form-body)
+  and [Multipart bodies](docs/openapi_validator.md#multipart-bodies).
+
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
   `json_schema` / `response_json_schema` deeper than 9 levels (a payload only
@@ -2112,6 +2248,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   probes must match it. The built-in `HEALTHCHECK` does not see a file passed
   to `run -s`; select the settings file with `FERRUM_CONF_PATH` so the probe
   uses the gateway's admin port. See `docs/upgrade_guide.md`.
+
+- **Applications in an enrolled pod can no longer take the outbound capture port
+  (eBPF capture).** The node-agent redirects a pod's outbound TCP to a port
+  inside the pod, `15001` by default. An application that bound the port first
+  kept the proxy's listener from opening there. The node-agent now also attaches
+  `bind4` and `bind6` hooks that refuse a TCP bind to that port with `EPERM`,
+  before the redirect becomes active and also while the proxy or the node-agent
+  restarts. This extends the rule of #8115 to eBPF capture. The gauge
+  `ferrum_mesh_node_waypoint_outbound_capture_port_conflicts` shows pods in which
+  another socket already holds the port. **Breaking** for an application that
+  listens on the capture port in an enrolled pod. See the upgrade guide.
 
 - **Node-agent: the admin listener's loopback warning is logged.** With `FERRUM_NODE_AGENT_ADMIN_ENABLED=true` and neither `FERRUM_ADMIN_ALLOWED_CIDRS` nor `FERRUM_ADMIN_BIND_ADDRESS`, the listener stayed on loopback without the documented `warn!` naming the two opt-ins, because the warning only fired when a non-loopback bind was pinned back. It now fires for every bind with neither opt-in. (#7785)
 

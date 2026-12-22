@@ -1253,6 +1253,15 @@ impl AiSemanticFirewall {
                     && self.has_response_rules))
     }
 
+    /// Whether this instance answers a governed request body it cannot inspect
+    /// with a refusal. Every other posture forwards the body and records why.
+    fn refuses_uninspectable_requests(&self) -> bool {
+        self.needs_governed_request_body()
+            && self.engine.mode == EnforcementMode::Enforce
+            && self.engine.on_error == OnErrorAction::Reject
+            && self.engine.fail_on_uninspectable_body
+    }
+
     /// Whether a streamed response to THIS request is governed by
     /// `streaming_response` even though it is not `text/event-stream` (Ollama
     /// NDJSON, Bedrock binary event streams): the request carried a governed AI
@@ -2727,10 +2736,7 @@ impl Plugin for AiSemanticFirewall {
     /// `on_error: reject`, `fail_on_uninspectable_body: true`), refuse it at
     /// collection instead of buffering past the inspection ceiling.
     fn request_body_buffer_limit(&self) -> Option<usize> {
-        (self.needs_governed_request_body()
-            && self.engine.mode == EnforcementMode::Enforce
-            && self.engine.on_error == OnErrorAction::Reject
-            && self.engine.fail_on_uninspectable_body)
+        self.refuses_uninspectable_requests()
             .then_some(MAX_INSPECTION_BODY_BYTES)
     }
 
@@ -2751,7 +2757,7 @@ impl Plugin for AiSemanticFirewall {
         }
         let json_content_type = content_type.is_some_and(declares_json_document);
         // Request decompression runs later in `transform_request_body`. Defer
-        // encoded JSON to the final backend-visible hook, where it is either
+        // an encoded body to the final backend-visible hook, where it is either
         // plaintext and inspectable or still encoded and failed closed.
         if has_non_identity_content_encoding(headers) {
             return PluginResult::Continue;
@@ -2797,6 +2803,16 @@ impl Plugin for AiSemanticFirewall {
             return self
                 .engine
                 .handle_uninspectable_body(ctx, Direction::Request, "empty_body");
+        }
+        // The packs score the body as UTF-8 text. Under any other declared
+        // charset the backend may decode another document from the same bytes
+        // (UTF-7 text is plain ASCII, so it parses here as something else).
+        if json_sniff::declares_unreadable_charset(content_type) {
+            return self.engine.handle_uninspectable_body(
+                ctx,
+                Direction::Request,
+                "unsupported_charset",
+            );
         }
         // Duplicate member names make the evaluated document and the forwarded
         // bytes two different documents: `serde_json` keeps the LAST value
@@ -2845,6 +2861,27 @@ impl Plugin for AiSemanticFirewall {
         self.needs_governed_request_body()
     }
 
+    /// Claim an encoded body whose label does not declare JSON, so the shared
+    /// representation gate decodes it before the hook below sniffs it, or
+    /// refuses the request when it cannot. An encoded body under a JSON label
+    /// is refused by that hook itself, and an instance that forwards what it
+    /// cannot inspect claims nothing.
+    fn enforces_final_request_body_policy(
+        &self,
+        ctx: &RequestContext,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> bool {
+        let content_type = header_value(headers, "content-type");
+        self.refuses_uninspectable_requests()
+            && is_inspected_request_method(&ctx.method)
+            && !body.is_empty()
+            && has_non_identity_content_encoding(headers)
+            && !content_type
+                .is_some_and(|value| is_native_grpc_label(value) || declares_json_document(value))
+            && self.request_hash(ctx).is_none()
+    }
+
     /// Reinspect the final backend-visible request after decompression and
     /// request transforms. An instance-scoped hash skips unchanged plaintext
     /// bodies, while an encoded/malformed/rewritten governed body cannot bypass
@@ -2865,6 +2902,16 @@ impl Plugin for AiSemanticFirewall {
 
         let was_governed = self.request_hash(ctx).is_some();
         let json_content_type = content_type.is_some_and(declares_json_document);
+        // The representation gate decoded an encoded body this instance (or a
+        // sibling) claimed; under a non-JSON label only that plaintext can be
+        // sniffed.
+        let decoded_view = if json_content_type || was_governed {
+            None
+        } else {
+            ctx.inspectable_final_request_body_owned()
+        };
+        let still_encoded = decoded_view.is_none() && has_non_identity_content_encoding(headers);
+        let body: &[u8] = decoded_view.as_deref().unwrap_or(body);
         if !json_content_type
             && !was_governed
             && !json_sniff::sniffed_body_may_be_json(content_type, body)
@@ -2882,6 +2929,15 @@ impl Plugin for AiSemanticFirewall {
                 "body_too_large",
             );
         }
+        // Also ahead of the hash skip: a header rule may have changed the
+        // declared charset of a body whose bytes did not change.
+        if !body.is_empty() && json_sniff::declares_unreadable_charset(content_type) {
+            return self.engine.handle_uninspectable_body(
+                ctx,
+                Direction::Request,
+                "unsupported_charset",
+            );
+        }
         let final_hash = sha256_hex_bytes(body);
         if self.request_hash(ctx) == Some(final_hash.as_str()) {
             return PluginResult::Continue;
@@ -2891,7 +2947,7 @@ impl Plugin for AiSemanticFirewall {
                 .engine
                 .handle_uninspectable_body(ctx, Direction::Request, "empty_body");
         }
-        if has_non_identity_content_encoding(headers) {
+        if still_encoded {
             return self
                 .engine
                 .handle_uninspectable_body(ctx, Direction::Request, "encoded_body");
@@ -3234,8 +3290,10 @@ impl Plugin for AiSemanticFirewall {
             return PluginResult::Continue;
         }
         let content_type = header_value(response_headers, "content-type").unwrap_or("");
-        let encoded_body = response_content_encoding_value(ctx, response_headers).is_some()
-            && !gateway_response_compression_planned(ctx, response_headers);
+        let encoded_body =
+            super::response_representation::pre_transport_body_coding(ctx, response_headers)
+                .and_then(non_identity_content_encoding_value)
+                .is_some();
         if !self.response_content_type_is_candidate(ctx, content_type)
             && (encoded_body || !looks_like_json(body))
         {

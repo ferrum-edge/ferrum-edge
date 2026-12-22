@@ -563,6 +563,14 @@ which is not a protection-mechanism failure and does not become a `400`.
 `ai_transcript_audit` claims candidate-shaped `POST`s only under a fail-closed
 sink policy (`sink.on_buffer_full: reject` or `sink.on_sink_error: reject`),
 because only then can it refuse a request it cannot audit.
+`ai_request_guard`, `ai_semantic_firewall`, `ai_rate_limiter`, and a
+`rate_limiting` instance with `mcp_tool_calls` claim an encoded `POST` (the
+firewall also `PUT` and `PATCH`) whose label does not declare JSON, because only
+its plaintext shows whether it is one they govern; under a JSON label each keeps
+its own rule for encoded bodies. `ai_tool_governor` claims every `POST` while it
+enforces a request surface. A guard or firewall configured to forward what it
+cannot inspect, and a `dry_run` governor, claim nothing. Each reads the staged
+plaintext in its final hook and leaves the body alone when it is not JSON.
 
 - **Nothing claims the request, or the finalized bytes are identity-coded.**
   Nothing changes. Ordinary compressed uploads keep flowing to backends that
@@ -661,6 +669,12 @@ output-policy phase between them (`GHSA-62jg-v563-4q23`,
 3. **Transport-encoding stage.** Plugins declaring
    `applies_response_transport_encoding` — `compression` (4050) — generate the
    wire representation last, after every security decision and rewrite.
+   `compression` commits `Content-Encoding` much earlier, in `after_proxy`, so
+   between that hook and this stage the live header names a coding the body does
+   not have. A hook in that window (`on_response_body`, the semantic transforms,
+   `finalize_client_visible_response_body`) takes the coding of its bytes from
+   `response_representation::pre_transport_body_coding`, not from the header.
+   `on_final_response_body` runs after this stage and reads the header.
 
 Why the split matters:
 
@@ -2276,6 +2290,9 @@ plugin scan, and the HBONE admission fence re-checks it on every reload, so a
 live tunnel admitted on a now-refused view is revoked. The composed gRPC-Web
 view below keeps every HTTP plugin, so it is refused only when it cannot run a
 gRPC-only admission instance (see below).
+
+`serverless_function` and `ai_request_guard` run on plain HTTP and native gRPC,
+so a route that carries one refuses WebSocket only, in every configuration.
 
 The same refusal protects a gRPC-intended route in the other direction. Plain
 HTTP is also chosen by the client, by leaving out the gRPC `Content-Type`, so a

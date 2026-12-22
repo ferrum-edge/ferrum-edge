@@ -9550,6 +9550,72 @@ async fn duplicate_json_members_bypass_lookup_and_storage() {
     assert_eq!(staged_status(&plugin, &ctx), Some("MISS"));
 }
 
+/// The key is derived from the prompt read as UTF-8. Under another declared
+/// charset the provider may decode a different prompt from the same bytes, so
+/// neither a lookup nor a store may use that key.
+#[tokio::test]
+async fn a_prompt_in_another_charset_is_neither_looked_up_nor_stored() {
+    let plugin = make_plugin(json!({"ttl_seconds": 300}));
+    let body = r#"{"model":"gpt-x","messages":[{"role":"user","content":"+AGg-i"}]}"#;
+    let request = |content_type: &str| {
+        let mut ctx = RequestContext::new(
+            "127.0.0.1".to_string(),
+            "POST".to_string(),
+            "/v1/chat/completions".to_string(),
+        );
+        set_response_presentation_policy_digest_for_test(
+            &mut ctx,
+            Some(TEST_PRESENTATION_POLICY_DIGEST),
+        );
+        ctx.metadata
+            .insert("request_body".to_string(), body.to_string());
+        let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        (ctx, headers)
+    };
+    let foreign = [
+        "application/json; charset=utf-7",
+        "application/json; charset*=utf-8''utf-7",
+        "application/json; charset=utf-16",
+    ];
+    for content_type in foreign {
+        let (mut ctx, headers) = request(content_type);
+        assert!(matches!(
+            drive_cache_lookup(&plugin, &mut ctx, &headers).await,
+            PluginResult::Continue
+        ));
+        assert_eq!(
+            staged_status(&plugin, &ctx),
+            Some("BYPASS"),
+            "{content_type}"
+        );
+        assert!(!has_staged_cache_key(&plugin, &ctx), "{content_type}");
+        let _ = plugin
+            .on_final_response_body(
+                &mut ctx,
+                200,
+                &json_request_headers(),
+                br#"{"answer":"to another prompt"}"#,
+            )
+            .await;
+        assert_eq!(plugin.tracked_keys_count(), Some(0), "{content_type}");
+    }
+
+    // A completion stored for the same bytes under UTF-8 is not served either.
+    store_response(&plugin, body, None, br#"{"answer":"to this prompt"}"#).await;
+    assert_eq!(plugin.tracked_keys_count(), Some(1));
+    assert!(run_lookup_get_status(&plugin, body, None).await);
+    for content_type in foreign {
+        let (mut ctx, headers) = request(content_type);
+        assert!(
+            matches!(
+                drive_cache_lookup(&plugin, &mut ctx, &headers).await,
+                PluginResult::Continue
+            ),
+            "{content_type}"
+        );
+    }
+}
+
 /// MUSE-3: origin retention directives and session-establishing responses are
 /// never retained; an ordinary freshness directive still caches.
 #[tokio::test]
