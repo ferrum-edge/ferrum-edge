@@ -38446,7 +38446,10 @@ components:
         GraphQL HTTP representations fail closed with HTTP 400 GraphQL-style
         JSON errors (non-POST methods including GraphQL GET/`?query=` and
         GraphQL-over-SSE GET, non-JSON content types including
-        `application/graphql`, missing or unparseable bodies, JSON batch arrays,
+        `application/graphql` and form bodies, JSON declared with a charset
+        other than UTF-8, `query`, `operationName`, `variables` or `extensions`
+        in the URL query of a POST, missing or unparseable bodies, JSON batch
+        arrays,
         APQ envelopes without an inline query document, and multipart
         `operations`). The plugin attaches to HTTP and WebSocket proxies so
         WebSocket upgrade handshakes are refused before uninspectable

@@ -1527,8 +1527,10 @@ admin listeners, backend connections, health probes, CP/DP and mesh, log
 sinks) and every library client that takes rustls's process-default provider.
 HTTP/3 is built from the same provider, but its packets are not protected by
 the selected implementation.
+PostgreSQL and MySQL config-database connections are among those clients.
 A dependency that names its own provider keeps `ring`'s suites regardless; the
-SQL config-database client (sqlx) is one.
+MongoDB config-database driver is one
+([details](database_tls.md#rustls-cryptoprovider-and-key-exchange-order)).
 
 Only the record layer of TLS over TCP moves: the AEAD and the HKDF/PRF hash a
 suite carries. Key exchange, signature verification, the private-key provider,

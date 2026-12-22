@@ -1,0 +1,273 @@
+diff --git a/src/net/tls/tls_rustls.rs b/src/net/tls/tls_rustls.rs
+index 462d55df2..efea854e0 100644
+--- a/src/net/tls/tls_rustls.rs
++++ b/src/net/tls/tls_rustls.rs
+@@ -107,25 +107,11 @@ pub struct RustlsConnector {
+ }
+ 
+ pub async fn connector(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Error> {
+-    #[cfg(all(
+-        any(
+-            feature = "_tls-rustls-aws-lc-rs",
+-            feature = "_tls-rustls-aws-lc-rs-native-roots"
+-        ),
+-        not(feature = "_tls-rustls-ring-webpki"),
+-        not(feature = "_tls-rustls-ring-native-roots")
+-    ))]
+-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+-    #[cfg(any(
+-        feature = "_tls-rustls-ring-webpki",
+-        feature = "_tls-rustls-ring-native-roots"
+-    ))]
+-    let provider = Arc::new(rustls::crypto::ring::default_provider());
++    let provider = resolve_crypto_provider()?;
+ 
+-    // Unwrapping is safe here because we use a default provider.
+     let config = ClientConfig::builder_with_provider(provider.clone())
+         .with_safe_default_protocol_versions()
+-        .unwrap();
++        .map_err(Error::tls)?;
+ 
+     // authentication using user's key and its associated certificate
+     let user_auth = match (tls_config.client_cert_path, tls_config.client_key_path) {
+@@ -234,6 +220,76 @@ where
+     Ok(socket)
+ }
+ 
++/// Select the rustls `CryptoProvider` for one SQL TLS connector (Ferrum patch 003).
++///
++/// Prefer the installed process-default provider so application-wide policy
++/// (pinned key-exchange group order, record-layer cipher suites, and FIPS
++/// constraints) reaches PostgreSQL and MySQL TLS handshakes. Fall back to
++/// the compile-time feature-selected default only when no process default has
++/// been installed (for example in library consumers or standalone tests that
++/// never ran application bootstrap).
++///
++/// Fail closed on a FIPS-enabled rustls build: when the compile-time fallback
++/// provider is FIPS-approved (which holds when `rustls/fips` and
++/// `aws-lc-rs/fips` are unified into the graph) and an installed process
++/// default is not FIPS-approved, refuse the connector rather than silently
++/// downgrading SQL TLS outside the validated module.
++fn resolve_crypto_provider() -> Result<Arc<CryptoProvider>, Error> {
++    if let Some(installed) = CryptoProvider::get_default() {
++        if !installed.fips() && fallback_requires_fips() {
++            return Err(Error::tls(
++                "installed process-default rustls CryptoProvider is not FIPS-approved",
++            ));
++        }
++        return Ok(Arc::clone(installed));
++    }
++
++    Ok(fallback_crypto_provider())
++}
++
++fn fallback_requires_fips() -> bool {
++    #[cfg(all(
++        any(
++            feature = "_tls-rustls-aws-lc-rs",
++            feature = "_tls-rustls-aws-lc-rs-native-roots"
++        ),
++        not(feature = "_tls-rustls-ring-webpki"),
++        not(feature = "_tls-rustls-ring-native-roots")
++    ))]
++    {
++        rustls::crypto::aws_lc_rs::default_provider().fips()
++    }
++    #[cfg(any(
++        feature = "_tls-rustls-ring-webpki",
++        feature = "_tls-rustls-ring-native-roots"
++    ))]
++    {
++        false
++    }
++}
++
++fn fallback_crypto_provider() -> Arc<CryptoProvider> {
++    #[cfg(all(
++        any(
++            feature = "_tls-rustls-aws-lc-rs",
++            feature = "_tls-rustls-aws-lc-rs-native-roots"
++        ),
++        not(feature = "_tls-rustls-ring-webpki"),
++        not(feature = "_tls-rustls-ring-native-roots")
++    ))]
++    let provider = rustls::crypto::aws_lc_rs::default_provider();
++    #[cfg(any(
++        feature = "_tls-rustls-ring-webpki",
++        feature = "_tls-rustls-ring-native-roots"
++    ))]
++    let provider = {
++        #[allow(deprecated)]
++        rustls::crypto::ring::default_provider()
++    };
++
++    Arc::new(provider)
++}
++
+ /// Failure building the handshake trust store.
+ #[derive(Debug)]
+ enum RootStoreError {
+@@ -670,4 +726,163 @@ EQ==
+             "the verify-ca name waiver must never waive the issuer check: {error:?}"
+         );
+     }
++
++    // Ferrum patch 003: prefer the installed process-default CryptoProvider
++    // and fall back to the feature-selected provider only when unset.
++
++    const PROVIDER_CHILD_ENV: &str = "SQLX_CORE_TLS_PROVIDER_TEST_CHILD";
++
++    fn run_provider_child(test_name: &str) {
++        let test_path = format!("net::tls::tls_rustls::tests::{test_name}");
++        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
++            .args(["--exact", test_path.as_str(), "--nocapture"])
++            .env(PROVIDER_CHILD_ENV, "1")
++            .output()
++            .expect("spawn child test process");
++        assert!(
++            output.status.success(),
++            "child {test_name} failed: {output:?}"
++        );
++        assert!(
++            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
++            "child {test_name} did not run: {output:?}"
++        );
++    }
++
++    fn build_connector_now(tls_config: TlsConfig<'_>) -> Result<RustlsConnector, Error> {
++        let mut cx = Context::from_waker(Waker::noop());
++        match pin!(connector(tls_config)).poll(&mut cx) {
++            Poll::Ready(result) => result,
++            Poll::Pending => panic!("`connector()` with inline/no files should be ready at once"),
++        }
++    }
++
++    #[test]
++    fn connector_falls_back_to_feature_provider_when_no_default_is_installed() {
++        if std::env::var_os(PROVIDER_CHILD_ENV).is_none() {
++            run_provider_child(
++                "connector_falls_back_to_feature_provider_when_no_default_is_installed",
++            );
++            return;
++        }
++
++        assert!(
++            CryptoProvider::get_default().is_none(),
++            "child process must start without a process-default provider"
++        );
++        let expected_groups: Vec<_> = fallback_crypto_provider()
++            .kx_groups
++            .iter()
++            .map(|group| group.name())
++            .collect();
++        let connector = build_connector_now(TlsConfig {
++            accept_invalid_certs: true,
++            accept_invalid_hostnames: true,
++            root_cert_path: None,
++            client_cert_path: None,
++            client_key_path: None,
++        })
++        .expect("connector falls back to feature provider");
++        let actual_groups: Vec<_> = connector
++            .config
++            .crypto_provider()
++            .kx_groups
++            .iter()
++            .map(|group| group.name())
++            .collect();
++        assert_eq!(actual_groups, expected_groups);
++    }
++
++    #[test]
++    fn connector_prefers_installed_process_default_provider() {
++        if std::env::var_os(PROVIDER_CHILD_ENV).is_none() {
++            run_provider_child("connector_prefers_installed_process_default_provider");
++            return;
++        }
++
++        let mut custom = (*fallback_crypto_provider()).clone();
++        assert!(
++            custom.kx_groups.len() >= 2,
++            "fallback provider must expose at least two groups so reversing changes the order"
++        );
++        let fallback_order: Vec<_> = custom.kx_groups.iter().map(|group| group.name()).collect();
++        custom.kx_groups.reverse();
++        let expected_order: Vec<_> = custom.kx_groups.iter().map(|group| group.name()).collect();
++        assert_ne!(expected_order, fallback_order);
++
++        CryptoProvider::install_default(custom).expect("install process-default provider");
++        let installed = CryptoProvider::get_default().expect("installed provider is readable");
++        let inline_ca =
++            crate::net::tls::CertificateInput::Inline(TEST_CA_A_PEM.as_bytes().to_vec());
++
++        // Exercise verify-full (inline CA), verify-ca (NoHostnameTlsVerifier),
++        // and require (DummyTlsVerifier).
++        let cases = [
++            TlsConfig {
++                accept_invalid_certs: false,
++                accept_invalid_hostnames: false,
++                root_cert_path: Some(&inline_ca),
++                client_cert_path: None,
++                client_key_path: None,
++            },
++            TlsConfig {
++                accept_invalid_certs: false,
++                accept_invalid_hostnames: true,
++                root_cert_path: Some(&inline_ca),
++                client_cert_path: None,
++                client_key_path: None,
++            },
++            TlsConfig {
++                accept_invalid_certs: true,
++                accept_invalid_hostnames: true,
++                root_cert_path: None,
++                client_cert_path: None,
++                client_key_path: None,
++            },
++        ];
++
++        for tls_config in cases {
++            let connector =
++                build_connector_now(tls_config).expect("connector builds with installed provider");
++            assert!(
++                Arc::ptr_eq(connector.config.crypto_provider(), installed),
++                "connector must reuse the installed process-default provider"
++            );
++            let actual_order: Vec<_> = connector
++                .config
++                .crypto_provider()
++                .kx_groups
++                .iter()
++                .map(|group| group.name())
++                .collect();
++            assert_eq!(actual_order, expected_order);
++        }
++    }
++
++    #[test]
++    fn connector_errors_without_panicking_when_installed_provider_has_no_suites() {
++        if std::env::var_os(PROVIDER_CHILD_ENV).is_none() {
++            run_provider_child(
++                "connector_errors_without_panicking_when_installed_provider_has_no_suites",
++            );
++            return;
++        }
++
++        let mut empty_suites = (*fallback_crypto_provider()).clone();
++        empty_suites.cipher_suites.clear();
++        CryptoProvider::install_default(empty_suites).expect("install empty-suites provider");
++
++        let err = build_connector_now(TlsConfig {
++            accept_invalid_certs: true,
++            accept_invalid_hostnames: true,
++            root_cert_path: None,
++            client_cert_path: None,
++            client_key_path: None,
++        })
++        .expect_err("empty cipher suites must return Error::Tls rather than panic");
++        assert!(
++            matches!(err, Error::Tls(_)),
++            "expected Error::Tls, got {err:?}"
++        );
++    }
+ }
