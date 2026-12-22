@@ -1235,20 +1235,6 @@ pub mod _test_support {
         crate::proxy::validate_mesh_route_dispatch_upstream_references(config)
     }
 
-    /// Release an xDS node permit through the production last-stream cleanup
-    /// fence. The closure runs while same-key registration is excluded, which
-    /// lets external tests prove a departing generation cannot delete its
-    /// successor's node-scoped state.
-    pub fn release_xds_node_with_cleanup_for_test<F>(
-        permit: &mut crate::xds::admission::XdsStreamPermit,
-        cleanup: F,
-    ) -> bool
-    where
-        F: FnOnce(),
-    {
-        permit.release_node_with_cleanup(cleanup)
-    }
-
     pub type TestSemaphorePermit = tokio::sync::OwnedSemaphorePermit;
 
     /// Hold the process-wide external CP-token read slot so tests can prove a

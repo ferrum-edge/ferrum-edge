@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use url::Url;
 
+use super::utils::grpc_method::canonical_grpc_method;
 use super::utils::policy_digest;
 use super::{
     A2aGatewayClaim, A2aGrpcCardRewriteState, A2aGrpcCardSchema, HTTP_GRPC_PROTOCOLS, Plugin,
@@ -766,6 +767,9 @@ impl A2aGateway {
         None
     }
 
+    /// Whether a request nothing classified still belongs to this instance's
+    /// deny-capable policy. A configured gRPC service counts wherever it stands
+    /// in the path: a listen prefix or a backend base path may precede it.
     fn request_in_scope(&self, ctx: &RequestContext) -> bool {
         let endpoint = self.endpoint.path.trim_end_matches('/');
         let path = ctx.path.as_str();
@@ -775,11 +779,9 @@ impl A2aGateway {
                 .strip_prefix(endpoint)
                 .is_some_and(|rest| rest.starts_with('/'))
             || path.ends_with(&self.endpoint.agent_card_path)
-            || self.endpoint.grpc_services.keys().any(|service| {
-                path.strip_prefix('/')
-                    .and_then(|path| path.strip_prefix(service))
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-            })
+            || path
+                .split('/')
+                .any(|segment| self.endpoint.grpc_services.contains_key(segment))
     }
 
     fn detect_jsonrpc(
@@ -1072,8 +1074,7 @@ impl A2aGateway {
         if !ctx.method.eq_ignore_ascii_case("POST") || !is_grpc_request(headers) {
             return None;
         }
-        let normalized = ctx.path.strip_prefix('/').unwrap_or(ctx.path.as_str());
-        let (service, grpc_method) = normalized.split_once('/')?;
+        let (service, grpc_method) = grpc_service_and_method(&ctx.path)?;
         // One lookup answers both "is this an A2A service?" and "which Agent
         // Card layout does it carry?", so a detected service always has a known
         // schema disposition and the response path never has to re-derive a
@@ -1093,6 +1094,70 @@ impl A2aGateway {
             oversized_body: false,
             inspection_failed: false,
         })
+    }
+
+    /// Whether this instance decides anything on the backend-effective path: a
+    /// policy that can deny, or an Agent Card rewrite set up at arrival for the
+    /// gRPC method the request then named.
+    fn backend_path_recheck_applies(&self) -> bool {
+        self.enabled && (self.policy_requires_inspection() || self.rewrites_grpc_agent_cards())
+    }
+
+    fn rewrites_grpc_agent_cards(&self) -> bool {
+        self.discovery.rewrite_agent_card_urls
+            && self.detection.bindings.contains(&A2aBinding::Grpc)
+    }
+
+    /// Classify the A2A gRPC method the backend-effective path names, whatever
+    /// the client path looked like.
+    ///
+    /// `grpc` says whether the request is gRPC or gRPC-Web. Other requests that
+    /// name a known method of a configured service (a server may accept JSON
+    /// there) are classified too; for them an unknown name is left alone,
+    /// because a REST path may end in the same shape. An unknown method of a
+    /// gRPC request is `inspection_failed`, exactly as at arrival, and only
+    /// where the policy can deny.
+    fn detect_backend_grpc(&self, backend_path: &str, grpc: bool) -> Option<A2aDetection> {
+        let (service, grpc_method) = grpc_service_and_method(backend_path)?;
+        let card_schema = *self.endpoint.grpc_services.get(service)?;
+        let operation = grpc_operation(grpc_method);
+        if operation.is_none() && !(grpc && self.policy_requires_inspection()) {
+            return None;
+        }
+        let (method, streaming_hint) = operation.unwrap_or(("unknown", false));
+        Some(A2aDetection {
+            binding: if grpc {
+                A2aBinding::Grpc
+            } else {
+                A2aBinding::Rest
+            },
+            method: method.to_string(),
+            jsonrpc_id: None,
+            jsonrpc_batch_response: false,
+            jsonrpc_batch_ids: None,
+            task_id_hint: None,
+            streaming_hint,
+            is_agent_card: is_agent_card_method(method),
+            grpc_card_schema: Some(card_schema),
+            oversized_body: false,
+            inspection_failed: operation.is_none(),
+        })
+    }
+
+    /// Whether the backend-effective gRPC method selects Agent Card handling
+    /// the arrival-time classification did not set up: a card nothing claimed
+    /// (no buffering, no admitted public origin), or a claimed card that is now
+    /// another method, or the reverse. A request a sibling instance claimed is
+    /// that instance's to judge.
+    fn backend_card_class_changed(&self, ctx: &RequestContext, detection: &A2aDetection) -> bool {
+        self.rewrites_grpc_agent_cards()
+            && match ctx.a2a_gateway_claim.as_deref() {
+                Some(claim) if claim.owner == self.instance_id => {
+                    claim.is_agent_card != detection.is_agent_card
+                }
+                Some(_) => false,
+                None => detection.is_agent_card,
+            }
     }
 
     /// Claim the request for this instance and emit the request-phase metadata.
@@ -2155,6 +2220,72 @@ impl Plugin for A2aGateway {
         PluginResult::Continue
     }
 
+    fn requires_backend_path_resolution(&self) -> bool {
+        self.backend_path_recheck_applies()
+    }
+
+    /// Re-decide A2A policy on the gRPC method the backend will execute.
+    ///
+    /// `before_proxy` reads the client path. Listen-path stripping is already
+    /// covered there (the method is the last two segments), but a route rewrite,
+    /// the proxy's `backend_path` or a target path can still name a different
+    /// method, so the bound path is decided again here, before any dispatch.
+    /// The response handling chosen at arrival cannot be changed from here, so a
+    /// method that needs different Agent Card handling is refused.
+    async fn on_backend_path_resolved(
+        &self,
+        ctx: &mut RequestContext,
+        backend_path: &str,
+    ) -> PluginResult {
+        if !self.backend_path_recheck_applies() {
+            return PluginResult::Continue;
+        }
+        // The `grpc_web` translation dispatches natively, so its requests carry
+        // an Agent Card claim like a native one; a gRPC-Web pass-through does
+        // not, and only the policy applies to it.
+        let native = ctx.is_native_grpc_request()
+            || crate::plugins::grpc_web::request_is_grpc_web_translated(ctx);
+        let Some(detection) =
+            self.detect_backend_grpc(backend_path, native || ctx.request_is_grpc_web())
+        else {
+            return PluginResult::Continue;
+        };
+        if self.policy_requires_inspection()
+            && let Some(terminal) = self.jsonrpc_policy_terminal(ctx, &detection)
+        {
+            return terminal;
+        }
+        if native && self.backend_card_class_changed(ctx, &detection) {
+            if self.observability.emit_metadata {
+                ctx.metadata
+                    .insert("a2a.policy_decision".to_string(), "deny".to_string());
+                ctx.metadata.insert(
+                    "a2a.error".to_string(),
+                    "operation_class_changed".to_string(),
+                );
+            }
+            warn_sampled!(
+                method = %detection.method,
+                "Refusing A2A gRPC request whose Agent Card handling changed with its backend path"
+            );
+            return PluginResult::Reject {
+                status_code: 403,
+                body: json!({"error": "A2A operation changed after gateway admission"}).to_string(),
+                headers: HashMap::new(),
+            };
+        }
+        if let Some(claim) = ctx.a2a_gateway_claim_mut(self.instance_id)
+            && claim.binding == A2aBinding::Grpc.as_str()
+        {
+            claim.grpc_card_schema = detection.grpc_card_schema;
+            if self.observability.emit_metadata {
+                ctx.metadata
+                    .insert("a2a.method".to_string(), detection.method);
+            }
+        }
+        PluginResult::Continue
+    }
+
     async fn after_proxy(
         &self,
         ctx: &mut RequestContext,
@@ -2409,8 +2540,9 @@ impl Plugin for A2aGateway {
     ///
     /// Only the JSON-RPC binding is re-checked, because it is the only binding
     /// whose operation lives in the body: REST and gRPC carry it in the request
-    /// path, which no body transform can reach. The full arrival-time ladder is
-    /// reapplied (oversized, uninspectable, per-method policy), so a transform
+    /// path, which no body transform can reach (`on_backend_path_resolved`
+    /// re-decides a gRPC method on the path the backend receives). The full
+    /// arrival-time ladder is reapplied (oversized, uninspectable, per-method policy), so a transform
     /// that turns an admitted request into an unclassifiable one also fails
     /// closed under a deny policy.
     ///
@@ -3483,6 +3615,14 @@ fn is_a2a_rest_route(rest: &str) -> bool {
 
 fn is_simple_path_id(value: &str) -> bool {
     !value.is_empty() && !value.contains('/')
+}
+
+/// The `(service, method)` a request path names: its last two segments, so a
+/// listen prefix or a backend base path in front of them does not matter.
+fn grpc_service_and_method(path: &str) -> Option<(&str, &str)> {
+    canonical_grpc_method(path)
+        .strip_prefix('/')?
+        .split_once('/')
 }
 
 fn grpc_operation(method: &str) -> Option<(&'static str, bool)> {
