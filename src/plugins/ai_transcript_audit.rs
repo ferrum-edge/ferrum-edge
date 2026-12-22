@@ -68,9 +68,8 @@
 //!
 //! The excerpt, the outcome, and `response_hash` describe the text a client reads,
 //! not its transport coding: a response under a `Content-Encoding` is decoded
-//! first ([`decode_response_body`]), within `limits.max_redaction_scan_bytes`. A
-//! body that cannot be decoded says so in the record instead of looking like an
-//! answer nobody could parse.
+//! first, within `limits.max_redaction_scan_bytes`. A body that cannot be decoded
+//! says so in the record instead of looking like an answer nobody could parse.
 //!
 //! This plugin is **not** a security boundary on its own — it observes and
 //! redacts, it does not enforce. Pair it with `ai_prompt_shield`,
