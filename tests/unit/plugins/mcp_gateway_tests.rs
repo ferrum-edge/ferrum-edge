@@ -19977,6 +19977,347 @@ fn malformed_template_resource_deny_keys_are_refused() {
     }
 }
 
+const TEAM_TEMPLATE_PUBLIC_URI: &str = "mcp://docs/docs%3A%2F%2Fteam%2F{name}";
+
+/// An upstream listing `resource_uris` and the `templates` URI templates.
+async fn start_mcp_resources_server(resource_uris: &[&str], templates: &[&str]) -> MockServer {
+    let server = MockServer::start().await;
+    let resources: Vec<Value> = resource_uris
+        .iter()
+        .map(|uri| json!({ "uri": uri, "name": uri }))
+        .collect();
+    let templates: Vec<Value> = templates
+        .iter()
+        .map(|template| json!({ "uriTemplate": template, "name": template }))
+        .collect();
+    for (list_method, result) in [
+        ("resources/list", json!({ "resources": resources })),
+        (
+            "resources/templates/list",
+            json!({ "resourceTemplates": templates }),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/mcp"))
+            .and(body_partial_json(json!({ "method": list_method })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": "list",
+                "result": result
+            })))
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+/// Reads `uri` and returns the JSON-RPC error code of a refusal, or `None` when
+/// the read is routed upstream.
+async fn resource_read_error(
+    plugin: &Arc<dyn Plugin>,
+    session_id: &str,
+    uri: &str,
+) -> Option<Value> {
+    let (result, ctx, _) = session_request(plugin, session_id, resource_read(1140, uri)).await;
+    if matches!(result, PluginResult::Continue) {
+        assert!(ctx.route_override_backend_host.is_some(), "{uri}");
+        return None;
+    }
+    assert!(ctx.route_override_backend_host.is_none(), "{uri}");
+    let (_, body, _) = reject_json(result);
+    Some(body["error"]["code"].clone())
+}
+
+/// A resource deny holds for the resource: a template value that names the same
+/// resource once decoded or resolved gets the decision its plain spelling gets.
+#[tokio::test]
+async fn resource_denies_hold_for_every_spelling_of_a_template_value() {
+    let server = start_mcp_resources_server(
+        &["docs://team/salaries", "docs://team/roadmap"],
+        &["docs://team/{name}"],
+    )
+    .await;
+    let config = resource_policy_config(
+        json!({ "docs": resource_server(&format!("{}/mcp", server.uri()), "docs") }),
+        json!({
+            "default_action": "deny",
+            "resources": {
+                (TEAM_TEMPLATE_PUBLIC_URI): { "action": "allow" },
+                "mcp://docs/docs%3A%2F%2Fteam%2Fsalaries": { "action": "deny" },
+                "mcp://docs/docs%3A%2F%2Fteam%2Fhr%2D{id}": { "action": "deny" }
+            }
+        }),
+    );
+    let plugin = create_plugin("mcp_gateway", &config).unwrap().unwrap();
+    let session_id = initialize(&plugin).await;
+    let _ = session_list(&plugin, &session_id, "resources/list", 1138).await;
+    let _ = session_list(&plugin, &session_id, "resources/templates/list", 1139).await;
+
+    let deep = format!("%{}73alaries", "25".repeat(12));
+    for name in [
+        // The configured exact deny.
+        "salaries",
+        "%73alaries",
+        "%2573alaries",
+        "%252573alaries",
+        "x%2F..%2Fsalaries",
+        "x%2F%252e%252E%2Fsalaries",
+        "x%253F%2F..%2Fsalaries",
+        "x%5C..%5Csalaries",
+        ".%2Fsalaries",
+        "%2Fsalaries",
+        "salaries%2F",
+        "salaries%23top",
+        "salaries%2523top",
+        "sal%250Aaries",
+        // The configured template deny.
+        "hr-42",
+        "%2568r-42",
+        "hr%252D42",
+        // A discovered resource the deny default covers.
+        "roadmap",
+        "%2572oadmap",
+        // Percent-encoding nested past the limit.
+        deep.as_str(),
+    ] {
+        let uri = TEAM_TEMPLATE_PUBLIC_URI.replace("{name}", name);
+        assert_eq!(
+            resource_read_error(&plugin, &session_id, &uri).await,
+            Some(json!(-32001)),
+            "{name}"
+        );
+    }
+    for name in [
+        "handbook",
+        "a%2520b",
+        "100%25",
+        "salaries-faq",
+        "roadmap%2Fq1",
+    ] {
+        let uri = TEAM_TEMPLATE_PUBLIC_URI.replace("{name}", name);
+        assert_eq!(
+            resource_read_error(&plugin, &session_id, &uri).await,
+            None,
+            "{name}"
+        );
+    }
+}
+
+/// With a deny default, an allowed template allows the resources below it. A
+/// value whose decoded and resolved URI lies elsewhere names a resource no entry
+/// allows, so the default decides.
+#[tokio::test]
+async fn an_allowed_template_covers_only_the_resources_below_it() {
+    let server = start_mcp_resources_server(
+        &["file:///srv/other/known"],
+        &[
+            "file:///srv/public/{path}",
+            "docs://team/{name}/public",
+            "docs://wiki/{name}",
+            "search://items?q={q}",
+        ],
+    )
+    .await;
+    const FILES: &str = "mcp://docs/file%3A%2F%2F%2Fsrv%2Fpublic%2F{path}";
+    const PUBLISHED: &str = "mcp://docs/docs%3A%2F%2Fteam%2F{name}%2Fpublic";
+    const WIKI: &str = "mcp://docs/docs%3A%2F%2Fwiki%2F{name}";
+    const SEARCH: &str = "mcp://docs/search%3A%2F%2Fitems%3Fq%3D{q}";
+    let config = resource_policy_config(
+        json!({ "docs": resource_server(&format!("{}/mcp", server.uri()), "docs") }),
+        json!({
+            "default_action": "deny",
+            "resources": {
+                (FILES): { "action": "allow" },
+                (PUBLISHED): { "action": "allow" },
+                (WIKI): { "action": "allow" },
+                (SEARCH): { "action": "allow" },
+                "mcp://docs/file%3A%2F%2F%2Fsrv%2Fother%2Fknown": { "action": "allow" }
+            }
+        }),
+    );
+    let plugin = create_plugin("mcp_gateway", &config).unwrap().unwrap();
+    let session_id = initialize(&plugin).await;
+    let _ = session_list(&plugin, &session_id, "resources/list", 1142).await;
+    let listed = session_list(&plugin, &session_id, "resources/templates/list", 1143).await;
+    let mut templates: Vec<&str> = listed["result"]["resourceTemplates"]
+        .as_array()
+        .expect("the templates are listed")
+        .iter()
+        .filter_map(|template| template["uriTemplate"].as_str())
+        .collect();
+    templates.sort_unstable();
+    assert_eq!(templates, vec![PUBLISHED, WIKI, FILES, SEARCH]);
+    let expand = |template: &str, value: &str| {
+        let (before, rest) = template.split_once('{').unwrap();
+        format!("{before}{value}{}", rest.split_once('}').unwrap().1)
+    };
+
+    for (template, value) in [
+        (FILES, "../private/x"),
+        (FILES, "..%2Fprivate%2Fx"),
+        (FILES, "%252e%252e/private/x"),
+        (FILES, "a/../../private/x"),
+        // A URL parser and a file system disagree on `//..`; both must hold.
+        (FILES, "/../private/x"),
+        (FILES, "..%5Cprivate%5Cx"),
+        (FILES, "x%3F/../../private/x"),
+        (FILES, ".."),
+        // The value cuts off the literal end of the template.
+        (PUBLISHED, "secret%3F"),
+        (PUBLISHED, "secret%23"),
+        (PUBLISHED, "secret%253F"),
+        (PUBLISHED, "../secret"),
+        // A server that opens what follows `scheme://` leaves the authority.
+        (WIKI, "../hr/salaries"),
+    ] {
+        assert_eq!(
+            resource_read_error(&plugin, &session_id, &expand(template, value)).await,
+            Some(json!(-32001)),
+            "{template} {value}"
+        );
+    }
+    for (template, value) in [
+        (FILES, ""),
+        (FILES, "notes.txt"),
+        (FILES, "dir/"),
+        (FILES, "dir/notes.txt"),
+        (FILES, "dir%2Fnotes.txt"),
+        (FILES, "dir//notes.txt"),
+        (FILES, "a/../b"),
+        (FILES, "a%20b"),
+        (FILES, "a%2520b"),
+        (FILES, "100%25"),
+        (FILES, "..notes"),
+        (FILES, "notes%23top"),
+        (FILES, "notes%3Fv%3D2"),
+        (PUBLISHED, "handbook"),
+        (PUBLISHED, "a/b"),
+        (WIKI, ""),
+        (WIKI, "Home"),
+        (SEARCH, ""),
+        (SEARCH, "a%2Fb"),
+        // Leaves its template for a resource with an allow entry of its own.
+        (FILES, "../other/known"),
+    ] {
+        assert_eq!(
+            resource_read_error(&plugin, &session_id, &expand(template, value)).await,
+            None,
+            "{template} {value}"
+        );
+    }
+}
+
+/// Scheme and authority case, and the local spellings of a `file` URI, do not
+/// change which resource a deny covers.
+#[tokio::test]
+async fn resource_denies_hold_for_every_spelling_of_the_authority() {
+    let server = start_mcp_resources_server(&[], &["{+uri}"]).await;
+    let config = resource_policy_config(
+        json!({ "docs": resource_server(&format!("{}/mcp", server.uri()), "docs") }),
+        json!({
+            "default_action": "allow",
+            "resources": {
+                "mcp://docs/docs%3A%2F%2Fteam%2Fsalaries": { "action": "deny" },
+                "mcp://docs/file%3A%2F%2F%2Fetc%2F{path}": { "action": "deny" }
+            }
+        }),
+    );
+    let plugin = create_plugin("mcp_gateway", &config).unwrap().unwrap();
+    let session_id = initialize(&plugin).await;
+    for uri in [
+        "DOCS://team/salaries",
+        "docs://Team/salaries",
+        "file:///etc/hosts",
+        "file:/etc/hosts",
+        "FILE://localhost/etc/hosts",
+        "file:///srv/../etc/hosts",
+    ] {
+        assert_eq!(
+            resource_read_error(&plugin, &session_id, &format!("mcp://docs/{uri}")).await,
+            Some(json!(-32001)),
+            "{uri}"
+        );
+    }
+    for uri in [
+        "docs://team/Salaries",
+        "file:///srv/etc/hosts",
+        "docs://other/salaries",
+    ] {
+        assert_eq!(
+            resource_read_error(&plugin, &session_id, &format!("mcp://docs/{uri}")).await,
+            None,
+            "{uri}"
+        );
+    }
+}
+
+/// A deny key may itself be written in another spelling. It then also hides the
+/// resource from `resources/list`.
+#[tokio::test]
+async fn a_resource_deny_key_covers_the_resource_it_names() {
+    let server = start_mcp_resources_server(
+        &["docs://team/pay%20roll", "docs://team/handbook"],
+        &["docs://team/{name}"],
+    )
+    .await;
+    let config = resource_policy_config(
+        json!({ "docs": resource_server(&format!("{}/mcp", server.uri()), "docs") }),
+        json!({
+            "default_action": "allow",
+            "resources": {
+                "mcp://docs/docs%3A%2F%2Fteam%2Fpay%20roll": { "action": "deny" }
+            }
+        }),
+    );
+    let plugin = create_plugin("mcp_gateway", &config).unwrap().unwrap();
+    let session_id = initialize(&plugin).await;
+    let listed =
+        sorted_resource_uris(&session_list(&plugin, &session_id, "resources/list", 1141).await);
+    assert_eq!(listed, vec!["mcp://docs/docs%3A%2F%2Fteam%2Fhandbook"]);
+    for name in ["pay%20roll", "pay%2520roll"] {
+        let uri = TEAM_TEMPLATE_PUBLIC_URI.replace("{name}", name);
+        assert_eq!(
+            resource_read_error(&plugin, &session_id, &uri).await,
+            Some(json!(-32001)),
+            "{name}"
+        );
+    }
+}
+
+/// Without any resource deny there is nothing to compare, so no spelling is
+/// refused.
+#[tokio::test]
+async fn an_open_resource_policy_routes_every_spelling() {
+    let server = start_mcp_resources_server(&[], &["docs://team/{name}"]).await;
+    let config = resource_policy_config(
+        json!({ "docs": resource_server(&format!("{}/mcp", server.uri()), "docs") }),
+        json!({ "default_action": "allow" }),
+    );
+    let plugin = create_plugin("mcp_gateway", &config).unwrap().unwrap();
+    let session_id = initialize(&plugin).await;
+    let deep = format!("%{}73alaries", "25".repeat(12));
+    let uri = TEAM_TEMPLATE_PUBLIC_URI.replace("{name}", &deep);
+    assert_eq!(resource_read_error(&plugin, &session_id, &uri).await, None);
+}
+
+#[test]
+fn resource_deny_keys_nested_past_the_limit_are_refused() {
+    let nested = format!("%{}41", "25".repeat(12));
+    for key in [
+        format!("mcp://a/docs%3A%2F%2Fteam%2F{nested}"),
+        format!("mcp://a/docs%3A%2F%2Fteam%2F{nested}{{name}}"),
+    ] {
+        let config = |action: &str| {
+            resource_policy_config(
+                json!({ "a": resource_server("http://127.0.0.1:9/mcp", "a") }),
+                json!({ "resources": { (key.clone()): { "action": action } } }),
+            )
+        };
+        assert!(create_plugin("mcp_gateway", &config("deny")).is_err());
+        assert!(create_plugin("mcp_gateway", &config("allow")).is_ok());
+    }
+}
+
 // ---- aggregate SSE listener under route response-size policy (SOL-2) ----
 
 /// Aggregate plugin with the session `GET` listener enabled and a one-second

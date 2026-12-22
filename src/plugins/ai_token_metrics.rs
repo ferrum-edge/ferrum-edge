@@ -44,6 +44,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tracing::{debug, warn};
 
+use super::response_representation::pre_transport_body_coding;
 use super::utils::ai_model_glob::{
     MAX_MODEL_PATTERNS_PER_PROVIDER, is_valid_model_pattern, matches_model_glob,
 };
@@ -982,8 +983,11 @@ impl Plugin for AiTokenMetrics {
             return PluginResult::Continue;
         }
 
+        // What the bytes carry, not the live header field: a co-located
+        // `compression` plugin has already announced a coding it applies after
+        // this hook.
         let inspection_body = match decode_content_encoding(
-            header_value(response_headers, "content-encoding"),
+            pre_transport_body_coding(ctx, response_headers),
             body,
             DecodeLimits {
                 max_decoded_bytes: MAX_INSPECTION_BYTES,

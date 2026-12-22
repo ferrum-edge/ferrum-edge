@@ -79,6 +79,7 @@ use super::utils::body_transform::{is_event_stream_content_type, is_json_content
 use super::utils::byte_budget::{ByteBudget, ByteLease};
 use super::utils::cache_headers::sanitize_cached_headers;
 use super::utils::content_encoding::{DecodeLimits, decode_content_encoding};
+use super::utils::json_sniff;
 use super::utils::redis_rate_limiter::{
     BoundedRedisValue, REDIS_PLUGIN_CONFIG_KEYS, RedisConfig, RedisRateLimitClient,
 };
@@ -5384,6 +5385,18 @@ impl Plugin for AiSemanticCache {
             Ok(v) => v,
             Err(_) => return PluginResult::Continue,
         };
+
+        // The key is derived from the body read as UTF-8. Under any other
+        // declared charset the provider may decode another prompt from the same
+        // bytes, so its completion must not be stored or served under this one.
+        if json_sniff::declares_unreadable_charset(Some(content_type)) {
+            debug!(
+                "ai_semantic_cache: skipping request body declared in a charset other than UTF-8"
+            );
+            self.clear_instance_staging(ctx);
+            self.set_cache_status(ctx, "BYPASS");
+            return PluginResult::Continue;
+        }
 
         // `serde_json` collapses duplicate object members to the LAST value,
         // while the original bytes are what a miss forwards to the provider —

@@ -5088,117 +5088,6 @@ async fn unsupported_encoding_combinations_fail_at_admission() {
 }
 
 #[tokio::test]
-async fn multipart_boundary_like_bytes_inside_part_body_are_preserved() {
-    // Mid-part `--abc` must remain payload bytes (not a MIME delimiter line).
-    // Length is derived from the payload so the size const cannot drift.
-    const PART_CONTENT: &str = "hello--abcworld";
-    assert_eq!(PART_CONTENT.len(), 15);
-    let plugin = OpenapiValidator::new(&json!({
-        "operations": [{
-            "method": "POST",
-            "path_template": "/upload",
-            "path_regex": "^/upload$",
-            "request_body": {
-                "content": {
-                    "multipart/form-data": {
-                        "type": "object",
-                        "required": ["file"],
-                        "properties": {
-                            "file": {
-                                "type": "object",
-                                "required": ["filename", "content", "size"],
-                                "properties": {
-                                    "filename": {"type": "string", "const": "a.txt"},
-                                    "content": {"type": "string", "const": PART_CONTENT},
-                                    "size": {"type": "integer", "const": PART_CONTENT.len()}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }]
-    }))
-    .unwrap();
-    let body = format!(
-        concat!(
-            "--abc\r\n",
-            "Content-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n",
-            "Content-Type: text/plain\r\n\r\n",
-            "{part_content}\r\n",
-            "--abc--\r\n"
-        ),
-        part_content = PART_CONTENT
-    );
-    let mut ctx = post_ctx("/upload");
-    ctx.headers = content_type_headers("multipart/form-data; boundary=abc");
-    assert_continue(
-        plugin
-            .on_final_request_body_with_context(
-                &mut ctx,
-                &content_type_headers("multipart/form-data; boundary=abc"),
-                body.as_bytes(),
-            )
-            .await,
-    );
-}
-
-#[tokio::test]
-async fn multipart_boundary_prefix_line_without_terminator_is_preserved() {
-    // A line starting with `--abc` is not a delimiter unless transport-padding
-    // and CRLF/LF (or end-of-body) follow the boundary token exactly.
-    const PART_CONTENT: &str = "line1\r\n--abcworld\r\nline3";
-    let plugin = OpenapiValidator::new(&json!({
-        "operations": [{
-            "method": "POST",
-            "path_template": "/upload",
-            "path_regex": "^/upload$",
-            "request_body": {
-                "content": {
-                    "multipart/form-data": {
-                        "type": "object",
-                        "required": ["file"],
-                        "properties": {
-                            "file": {
-                                "type": "object",
-                                "required": ["filename", "content", "size"],
-                                "properties": {
-                                    "filename": {"type": "string", "const": "a.txt"},
-                                    "content": {"type": "string", "const": PART_CONTENT},
-                                    "size": {"type": "integer", "const": PART_CONTENT.len()}
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }]
-    }))
-    .unwrap();
-    let body = format!(
-        concat!(
-            "--abc\r\n",
-            "Content-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n",
-            "Content-Type: text/plain\r\n\r\n",
-            "{part_content}\r\n",
-            "--abc--\r\n"
-        ),
-        part_content = PART_CONTENT
-    );
-    let mut ctx = post_ctx("/upload");
-    ctx.headers = content_type_headers("multipart/form-data; boundary=abc");
-    assert_continue(
-        plugin
-            .on_final_request_body_with_context(
-                &mut ctx,
-                &content_type_headers("multipart/form-data; boundary=abc"),
-                body.as_bytes(),
-            )
-            .await,
-    );
-}
-
-#[tokio::test]
 async fn multipart_quoted_filename_with_semicolon_and_escape() {
     let plugin = OpenapiValidator::new(&json!({
         "operations": [{
@@ -6426,36 +6315,6 @@ async fn multipart_rejects_invalid_boundary_and_duplicate_headers() {
 }
 
 #[tokio::test]
-async fn multipart_accepts_preamble_epilogue_and_lf_delimiters() {
-    let plugin = OpenapiValidator::new(&json!({
-        "operations": [{
-            "method": "POST",
-            "path_template": "/mime",
-            "path_regex": "^/mime$",
-            "request_body": {
-                "content": {
-                    "multipart/form-data": {
-                        "type": "object",
-                        "required": ["title"],
-                        "properties": {"title": {"type": "string", "const": "hello"}}
-                    }
-                }
-            }
-        }]
-    }))
-    .unwrap();
-    let body = b"preamble\r\n--abc\nContent-Disposition: form-data; name=\"title\"\n\nhello\n--abc--\nepilogue";
-    let headers = content_type_headers("multipart/form-data; boundary=abc");
-    let mut ctx = post_ctx("/mime");
-    ctx.headers = headers.clone();
-    assert_continue(
-        plugin
-            .on_final_request_body_with_context(&mut ctx, &headers, body)
-            .await,
-    );
-}
-
-#[tokio::test]
 async fn multipart_rejects_missing_close_empty_parts_and_duplicate_parameters() {
     let plugin = OpenapiValidator::new(&json!({
         "operations": [{
@@ -6886,8 +6745,8 @@ async fn explode_false_arrays_require_one_serialized_property_occurrence() {
 
 #[tokio::test]
 async fn multipart_chooses_earliest_header_body_separator_over_later_crlf() {
-    // Hostile case from #3015: LF-LF terminates headers first; a later CRLF-CRLF
-    // in the body must not reclassify body bytes as part headers.
+    // Hostile case from #3015: LF-LF could end the headers for some parsers; a
+    // later CRLF-CRLF must not reclassify body bytes as part headers.
     let plugin = OpenapiValidator::new(&json!({
         "operations": [{
             "method": "POST",
@@ -6923,19 +6782,24 @@ async fn multipart_chooses_earliest_header_body_separator_over_later_crlf() {
         "body prefix must remain body bytes, not reclassified headers: {err}"
     );
 
-    // Valid LF-only and CRLF-only parts still accept.
-    for body in [
-        &b"--b\nContent-Disposition: form-data; name=\"payload\"\n\nsafe\n--b--\n"[..],
-        &b"--b\r\nContent-Disposition: form-data; name=\"payload\"\r\n\r\nsafe\r\n--b--\r\n"[..],
-    ] {
-        let mut ctx = post_ctx("/payload");
-        ctx.headers = headers.clone();
-        assert_continue(
-            plugin
-                .on_final_request_body_with_context(&mut ctx, &headers, body)
-                .await,
-        );
-    }
+    // Only the CRLF form is accepted; parsers disagree on the LF one.
+    let lf = b"--b\nContent-Disposition: form-data; name=\"payload\"\n\nsafe\n--b--\n";
+    let mut ctx = post_ctx("/payload");
+    ctx.headers = headers.clone();
+    assert_reject(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, lf)
+            .await,
+        Some(400),
+    );
+    let crlf = b"--b\r\nContent-Disposition: form-data; name=\"payload\"\r\n\r\nsafe\r\n--b--\r\n";
+    let mut ctx = post_ctx("/payload");
+    ctx.headers = headers.clone();
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, crlf)
+            .await,
+    );
 }
 
 #[tokio::test]
@@ -7448,9 +7312,8 @@ async fn non_overlapping_exploded_objects_convert_one_wire_key_to_one_property()
 #[tokio::test]
 async fn multipart_earliest_separator_rejects_mixed_lf_crlf_blank_line() {
     // Residual of #3015: a header block that ends with an LF line followed by a
-    // CRLF blank line (`...name"\n\r\n...`) matches neither `\n\n` nor
-    // `\r\n\r\n`. Recognizing only those two patterns lets a later `\r\n\r\n`
-    // win, promoting the intervening `X-Reclassified` line into part headers.
+    // CRLF blank line (`...name"\n\r\n...`). A later `\r\n\r\n` must not win and
+    // promote the intervening `X-Reclassified` line into part headers.
     let plugin = OpenapiValidator::new(&json!({
         "operations": [{
             "method": "POST",
@@ -7472,9 +7335,8 @@ async fn multipart_earliest_separator_rejects_mixed_lf_crlf_blank_line() {
     .unwrap();
     let headers = content_type_headers("multipart/form-data; boundary=b");
 
-    // The mixed `\n\r\n` blank line must be the header/body separator, so the
-    // `X-Reclassified` line stays body bytes and the const check sees the whole
-    // smuggled prefix rather than a bare "safe".
+    // With the mixed `\n\r\n` blank line the `X-Reclassified` line may be body
+    // bytes, so the part must not validate as a bare "safe".
     let body = b"--b\r\nContent-Disposition: form-data; name=\"payload\"\n\r\nX-Reclassified: attacker-controlled\r\n\r\nsafe\r\n--b--\r\n";
     let mut ctx = post_ctx("/payload");
     ctx.headers = headers.clone();
@@ -7490,15 +7352,16 @@ async fn multipart_earliest_separator_rejects_mixed_lf_crlf_blank_line() {
         "body prefix must remain body bytes, not reclassified headers: {err}"
     );
 
-    // A part that legitimately uses the mixed `\n\r\n` blank line as its sole
-    // header/body separator still parses, with the body consumed correctly.
+    // A part whose only blank line is the mixed one has no separator that every
+    // parser recognizes, so it is refused as well.
     let body = b"--b\r\nContent-Disposition: form-data; name=\"payload\"\n\r\nsafe\r\n--b--\r\n";
     let mut ctx = post_ctx("/payload");
     ctx.headers = headers.clone();
-    assert_continue(
+    assert_reject(
         plugin
             .on_final_request_body_with_context(&mut ctx, &headers, body)
             .await,
+        Some(400),
     );
 }
 

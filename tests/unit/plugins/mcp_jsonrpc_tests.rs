@@ -2,9 +2,10 @@
 
 use ferrum_edge::plugins::utils::mcp_jsonrpc::{
     MAX_BATCH_BYTES, MAX_BATCH_ITEM_BYTES, MAX_BATCH_ITEMS, RequestScan,
-    content_type_charset_is_utf8, content_type_is_json, envelope_case_varies,
-    for_each_tool_call_arguments_mut, has_case_variant_call, has_case_variant_tool_call,
-    has_tool_call, may_carry_tool_call, scan_request_bytes, tool_calls_in_value,
+    content_type_charset_is_utf8, content_type_charset_keeps_openings_visible,
+    content_type_is_json, envelope_case_varies, for_each_tool_call_arguments_mut,
+    has_case_variant_call, has_case_variant_tool_call, has_tool_call, may_carry_tool_call,
+    scan_request_bytes, tool_calls_in_value, undeclared_body_may_carry_tool_call,
 };
 use serde_json::{Value, json};
 
@@ -311,6 +312,108 @@ fn only_utf8_charsets_are_admitted() {
         "application/json; charset=utf-8; charset*=utf-8''shift_jis",
     ] {
         assert!(!content_type_charset_is_utf8(refused), "{refused}");
+    }
+}
+
+#[test]
+fn only_known_charsets_keep_the_opening_of_a_document_visible() {
+    for visible in [
+        "text/plain",
+        "text/plain; boundary=x",
+        "text/plain; charset=utf-8",
+        "text/plain; charset=\"UTF-8\"",
+        "text/plain; charset=UTF-16LE",
+        "text/plain; charset=utf-32",
+        "text/plain; charset=ISO-8859-15",
+        "text/plain; charset=windows-1252",
+        "text/plain; charset=GBK",
+        "text/plain; charset=EUC-KR",
+        "image/png; charset=binary",
+    ] {
+        assert!(
+            content_type_charset_keeps_openings_visible(visible),
+            "{visible}"
+        );
+    }
+    for hidden in [
+        "text/plain; charset=utf-7",
+        "text/plain; charset=IBM037",
+        "text/plain; charset=cp037",
+        "text/plain; charset=iso-2022-jp",
+        "text/plain; charset=hz-gb-2312",
+        "text/plain; charset=unicode-1-1-utf-7",
+        "text/plain; charset=",
+        "text/plain; charset=\"utf-8",
+        "text/plain; charset*=utf-8''utf-8",
+        "text/plain; charset=utf-8; charset=utf-7",
+    ] {
+        assert!(
+            !content_type_charset_keeps_openings_visible(hidden),
+            "{hidden}"
+        );
+    }
+}
+
+/// Under a label that does not declare JSON, only a body that may be a JSON
+/// document and may name `tools/call` is MCP traffic.
+#[test]
+fn an_undeclared_body_is_mcp_traffic_only_when_it_may_name_the_method() {
+    let call = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a"}}"#;
+    let kept: Vec<(Option<&str>, Vec<u8>)> = vec![
+        (Some("text/plain"), call.as_bytes().to_vec()),
+        (
+            Some("text/plain; x=application/json"),
+            format!("[{call}]").into_bytes(),
+        ),
+        (
+            Some("application/octet-stream"),
+            r#"{"method":"t\u006fols/call"}"#.as_bytes().to_vec(),
+        ),
+        (Some("image/png"), utf16_be(call)),
+        (Some("text/csv"), utf32(call, u32::to_le_bytes)),
+        // The opening is visible but the method may be spelled in another
+        // charset, or the text is not UTF-8 at all.
+        (
+            Some("text/plain; charset=utf-7"),
+            b"+AHsAIg-method+ACI-".to_vec(),
+        ),
+        (
+            Some("text/plain; charset=iso-8859-1"),
+            br#"{"method":"other"}"#.to_vec(),
+        ),
+        (Some("text/plain"), b"{\"a\":\"caf\xE9\"}".to_vec()),
+    ];
+    for (label, body) in &kept {
+        assert!(
+            undeclared_body_may_carry_tool_call(*label, body),
+            "{label:?} {body:?}"
+        );
+    }
+    let released: Vec<(Option<&str>, Vec<u8>)> = vec![
+        (Some("text/plain"), Vec::new()),
+        (
+            Some("application/x-www-form-urlencoded"),
+            b"method=tools/call&id=1".to_vec(),
+        ),
+        (
+            Some("text/plain; charset=iso-8859-1"),
+            b"caf\xE9 tools/call".to_vec(),
+        ),
+        (Some("text/markdown"), b"# Title\n\nSome text.".to_vec()),
+        (
+            Some("text/plain"),
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#.to_vec(),
+        ),
+        (
+            Some("image/png"),
+            b"\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDR".to_vec(),
+        ),
+    ];
+    for (label, body) in &released {
+        assert!(
+            !undeclared_body_may_carry_tool_call(*label, body),
+            "{label:?} {body:?}"
+        );
     }
 }
 

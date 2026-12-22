@@ -56,9 +56,15 @@
 //! or the approval endpoint cannot be evaluated, unless the approval
 //! `fail_on_error` says `warn`/`allow`. Enforce mode also fails closed on
 //! governed bodies it cannot inspect: `Content-Encoding`d, oversized
-//! (> [`MAX_PARSE_BYTES`]), non-UTF-8, or unparseable JSON request bodies when
-//! request inspection is on; oversized JSON response bodies; and streaming
-//! holds past [`MAX_STREAM_HOLD_BYTES`].
+//! (> [`MAX_PARSE_BYTES`]), non-UTF-8, declared in another charset, or
+//! unparseable JSON request bodies when request inspection is on; oversized
+//! JSON response bodies; and streaming holds past [`MAX_STREAM_HOLD_BYTES`].
+//!
+//! The request `Content-Type` does not decide whether a body is governed. A
+//! JSON label declares one; under any other label, or none, the shared sniff
+//! (`utils::json_sniff`) decides from the bytes, and a body that may be a JSON
+//! document is governed exactly like a declared one. Forms, prose, uploads and
+//! gRPC frames are released.
 //!
 //! A buffered response body that yields NO extractable call while still
 //! carrying a live tool-call marker (see [`body_carries_tool_call_marker`]) is
@@ -146,6 +152,7 @@ use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::json_escape::escape_json_string;
 use super::utils::json_member_case::request_case_conflict;
+use super::utils::json_sniff;
 use super::utils::mcp_jsonrpc;
 use super::utils::plugin_secret_env::{resolve_plugin_secret_env, validate_plugin_secret_env_name};
 use super::utils::response_body::read_response_body_bounded;
@@ -322,6 +329,11 @@ const AMBIGUOUS_REQUEST_MEMBER_CASE: &str = "request body spells a JSON object m
 /// messages or the template. A backend then shows the model other definitions
 /// than the ones this plugin read.
 const REPLACED_REQUEST_MEMBER: &str = "request body replaces its messages, tools or chat template with a template argument and cannot be governed unambiguously";
+/// Fixed reason for a governed request body whose `Content-Type` declares a
+/// character encoding other than UTF-8. The backend may decode the same bytes
+/// into another document than the one this plugin would govern.
+const UNREADABLE_REQUEST_CHARSET: &str =
+    "request body declares a charset other than UTF-8 and cannot be inspected";
 /// Response-side counterpart of [`AMBIGUOUS_REQUEST_JSON`].
 const AMBIGUOUS_RESPONSE_JSON: &str = "response body contains duplicate JSON object member names and cannot be governed unambiguously";
 /// A governed tool call whose `arguments` JSON STRING carries duplicate member
@@ -2469,22 +2481,22 @@ impl AiToolGovernor {
         record_governed_identities(ctx, self.instance_id, &identities);
     }
 
-    /// Request media types this instance can govern. MCP/A2A gateways accept
-    /// JSON-RPC's registered-in-practice media type and absent Content-Type, so
-    /// their policy surface must do the same or the gateway can consume a call
-    /// before the governor ever sees it. An absent type is only a tentative
-    /// buffering signal here; `before_proxy` additionally requires a
-    /// JSON-shaped body before treating it as governed. Other request/streaming
-    /// inspection remains scoped to ordinary JSON media types.
-    fn governs_request_content_type(&self, content_type: Option<&str>) -> bool {
-        let governs_json_rpc = self.inspect.mcp_tool_calls || self.inspect.a2a_methods;
-        match content_type {
-            Some(content_type) => {
-                is_governable_json_request_content_type(content_type)
-                    || (governs_json_rpc && is_json_rpc_content_type(content_type))
-            }
-            None => governs_json_rpc,
-        }
+    /// Whether a request label declares a JSON document this instance governs:
+    /// an ordinary JSON media type, or JSON-RPC's registered-in-practice one
+    /// where an MCP/A2A surface is on (the gateways accept it).
+    ///
+    /// A declared body is governed as it stands, so one that is not readable
+    /// JSON is uninspectable. Under any other label, or none, the label says
+    /// nothing a server is bound by: the body is sniffed
+    /// (`json_sniff::sniffed_body_may_be_json`) and governed the same way once
+    /// it may be a JSON document. Forms, prose, uploads and genuine gRPC-Web
+    /// frames are released.
+    fn declares_governed_json(&self, content_type: Option<&str>) -> bool {
+        content_type.is_some_and(|content_type| {
+            is_governable_json_request_content_type(content_type)
+                || ((self.inspect.mcp_tool_calls || self.inspect.a2a_methods)
+                    && is_json_rpc_content_type(content_type))
+        })
     }
 
     /// Write aggregate decision metadata onto the request context.
@@ -3620,7 +3632,7 @@ impl AiToolGovernor {
         &self,
         ctx: &RequestContext,
         content_type: &str,
-        response_headers: &HashMap<String, String>,
+        content_coded: bool,
         body: &[u8],
     ) -> Option<&'static str> {
         if !self.inspect.streaming_response_tool_calls || body.is_empty() {
@@ -3633,7 +3645,7 @@ impl AiToolGovernor {
         {
             return Some(EVENT_STREAM);
         }
-        if content_encoding_value(response_headers).is_some() {
+        if content_coded {
             return None;
         }
         (request_is_streaming(ctx) && is_binary_body(body)).then_some(OPAQUE)
@@ -3706,14 +3718,17 @@ impl Plugin for AiToolGovernor {
         self.enabled && (self.inspect.any_request() || self.inspect.streaming_response_tool_calls)
     }
 
+    /// Every `POST` is buffered whatever its `Content-Type` says, because the
+    /// label does not decide whether a body is governed (see
+    /// `declares_governed_json`). Only a native gRPC label, whose body is
+    /// length-prefixed frames, stays on the streaming path.
     fn should_buffer_request_body(&self, ctx: &RequestContext) -> bool {
-        if !self.enabled
-            || !(self.inspect.any_request() || self.inspect.streaming_response_tool_calls)
-            || !ctx.method.eq_ignore_ascii_case("POST")
-        {
-            return false;
-        }
-        self.governs_request_content_type(ctx.headers.get("content-type").map(String::as_str))
+        self.enabled
+            && (self.inspect.any_request() || self.inspect.streaming_response_tool_calls)
+            && ctx.method.eq_ignore_ascii_case("POST")
+            && !json_sniff::is_native_grpc_label(
+                ctx.headers.get("content-type").map(String::as_str),
+            )
     }
 
     async fn before_proxy(
@@ -3729,13 +3744,23 @@ impl Plugin for AiToolGovernor {
         if !governs_request && !detects_streaming {
             return PluginResult::Continue;
         }
-        // Mirror `should_buffer_request_body`: ordinary JSON plus the
-        // JSON-RPC/absent media types accepted by MCP/A2A gateways are in
-        // scope. Framed gRPC/gRPC-Web `+json` variants are wire frames, not
-        // bare JSON — out of scope, never fail-closed.
+        // Mirror `should_buffer_request_body`.
         let content_type = header_value(headers, "content-type");
         if !ctx.method.eq_ignore_ascii_case("POST")
-            || !self.governs_request_content_type(content_type)
+            || json_sniff::is_native_grpc_label(content_type)
+        {
+            return PluginResult::Continue;
+        }
+
+        // A body whose label does not declare JSON enters governance only when
+        // it may be a JSON document. The proxy publishes no text view of bytes
+        // that are not UTF-8 (UTF-16 JSON, or a content-coded body); the final
+        // hook sees those bytes, or the plaintext the representation gate
+        // decodes for an enforcing instance, and decides there.
+        if !self.declares_governed_json(content_type)
+            && !ctx.metadata.get("request_body").is_some_and(|body| {
+                json_sniff::sniffed_body_may_be_json(content_type, body.as_bytes())
+            })
         {
             return PluginResult::Continue;
         }
@@ -3773,20 +3798,6 @@ impl Plugin for AiToolGovernor {
 
         let body = ctx.metadata.get("request_body");
 
-        // A missing Content-Type is accepted by MCP/A2A gateways, but it is
-        // not evidence that every POST on a mixed proxy is JSON-RPC. Body
-        // buffering is necessarily tentative (the body is unavailable when
-        // `should_buffer_request_body` runs); once available, only a JSON-shaped
-        // body enters fail-closed governance. Unrelated form/binary uploads are
-        // released instead of being rejected as malformed JSON.
-        if content_type.is_none()
-            && !body.is_some_and(|body| {
-                super::utils::json_sniff::sniffed_body_may_be_json(content_type, body.as_bytes())
-            })
-        {
-            return PluginResult::Continue;
-        }
-
         if header_value(headers, "content-encoding")
             .map(str::trim)
             .is_some_and(|enc| !enc.is_empty() && !enc.eq_ignore_ascii_case("identity"))
@@ -3801,6 +3812,8 @@ impl Plugin for AiToolGovernor {
             }
             if body_size > MAX_PARSE_BYTES || body.is_some_and(|b| b.len() > MAX_PARSE_BYTES) {
                 uninspectable = Some("request body exceeds the inspectable size limit");
+            } else if json_sniff::declares_unreadable_charset(content_type) {
+                uninspectable = Some(UNREADABLE_REQUEST_CHARSET);
             }
         }
 
@@ -3828,7 +3841,7 @@ impl Plugin for AiToolGovernor {
         }
         let Some(json) = json else {
             let reason = uninspectable
-                .unwrap_or("request body is not parseable JSON despite a JSON content-type");
+                .unwrap_or("request body may be JSON but is not one parseable JSON document");
             if enforce_request {
                 return self.reject_uninspectable(ctx, "request body", reason);
             }
@@ -3876,6 +3889,26 @@ impl Plugin for AiToolGovernor {
         self.enabled && (self.inspect.any_request() || self.inspect.streaming_response_tool_calls)
     }
 
+    /// Claim every `POST` an enforcing instance governs, so the shared request
+    /// representation gate decodes a content coding before the hook below
+    /// reads the body, or refuses the request when it cannot. Whether a coded
+    /// body is a tool call can only be told from its plaintext, so the
+    /// `Content-Type` does not decide the claim. Dry-run and streaming-only
+    /// configurations refuse nothing and never claim.
+    fn enforces_final_request_body_policy(
+        &self,
+        ctx: &RequestContext,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> bool {
+        self.enabled
+            && self.inspect.any_request()
+            && self.engine.mode == Mode::Enforce
+            && !body.is_empty()
+            && ctx.method.eq_ignore_ascii_case("POST")
+            && !json_sniff::is_native_grpc_label(header_value(headers, "content-type"))
+    }
+
     fn needs_final_request_body_context(&self) -> bool {
         // `govern_request` needs the real request context (consumer/proxy
         // correlation, `plugin_http_call_ns` for approval webhooks, metadata
@@ -3910,50 +3943,53 @@ impl Plugin for AiToolGovernor {
         if !ctx.method.eq_ignore_ascii_case("POST") {
             return PluginResult::Continue;
         }
+        // Read the plaintext the representation gate staged when the body
+        // carries a content coding this instance (or a sibling) claimed.
+        let decoded_view = ctx.inspectable_final_request_body_owned();
+        let still_encoded = decoded_view.is_none() && has_non_identity_content_encoding(headers);
+        let body: &[u8] = decoded_view.as_deref().unwrap_or(body);
         // An empty body has nothing to detect or govern (it is not
         // "uninspectable" in the fail-closed sense).
         if body.is_empty() {
             return PluginResult::Continue;
         }
-        // Only JSON bodies are in scope (mirror `should_buffer_request_body`). A
-        // `request_transformer` can strip/relabel `Content-Type` while still
-        // applying JSON body rules, so also inspect a JSON-shaped body — otherwise
-        // a request initially governed as safe JSON could be transformed into a
-        // denied MCP/A2A `tools/call` with the header removed and skip this
-        // re-check. A framed gRPC/gRPC-Web `+json` label is NOT a JSON label
-        // (the body is length-prefixed wire frames): such a request is out of
-        // scope rather than fail-closed as unparseable, and genuine framed wire
-        // bytes are left alone — while a transform that merely relabeled a
-        // still-JSON-shaped body is still caught by `json_sniff`.
+        // Decide scope as `before_proxy` does, from the FINAL label and bytes:
+        // a `request_transformer` can strip or relabel `Content-Type` while still
+        // applying JSON body rules. A framed gRPC/gRPC-Web `+json` label is NOT a
+        // JSON label (the body is length-prefixed wire frames): genuine frames
+        // are left alone, while a transform that merely relabeled a
+        // still-JSON-shaped body is caught by the sniff.
         let content_type = header_value(headers, "content-type");
-        let json_ct = content_type
-            .is_some_and(|content_type| self.governs_request_content_type(Some(content_type)));
-        let is_opaque_native_grpc = content_type.is_some_and(|ct| {
-            crate::proxy::backend_dispatch::is_native_grpc_content_type(ct.as_bytes())
-        }) && super::grpc_web::bytes_are_complete_grpc_frames(
-            body,
-            super::grpc_web::GrpcFramingRepresentation::Native,
-        ) && body
-            .get(..super::utils::json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN)
-            .map(|header| {
-                let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-                super::utils::json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN.saturating_add(len as usize)
-            })
-            .and_then(|end| {
-                (end <= super::utils::json_sniff::NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP)
-                    .then(|| body.get(..end))
-                    .flatten()
-            })
-            .and_then(super::utils::json_sniff::strict_framed_prefix_is_json_document)
-            .is_none();
-        let json_shaped = !is_opaque_native_grpc
-            && super::utils::json_sniff::sniffed_body_may_be_json(content_type, body);
+        let json_ct = self.declares_governed_json(content_type);
+        let is_opaque_native_grpc = json_sniff::is_native_grpc_label(content_type)
+            && super::grpc_web::bytes_are_complete_grpc_frames(
+                body,
+                super::grpc_web::GrpcFramingRepresentation::Native,
+            )
+            && body
+                .get(..json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN)
+                .map(|header| {
+                    let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+                    json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN.saturating_add(len as usize)
+                })
+                .and_then(|end| {
+                    (end <= json_sniff::NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP)
+                        .then(|| body.get(..end))
+                        .flatten()
+                })
+                .and_then(json_sniff::strict_framed_prefix_is_json_document)
+                .is_none();
+        let json_shaped =
+            !is_opaque_native_grpc && json_sniff::sniffed_body_may_be_json(content_type, body);
         if !json_ct && !json_shaped {
             return PluginResult::Continue;
         }
 
-        let inspectable =
-            !has_non_identity_content_encoding(headers) && body.len() <= MAX_PARSE_BYTES;
+        // Under a declared charset other than UTF-8 the bytes read here may be
+        // another document to the backend, even when they are the exact bytes
+        // `before_proxy` governed under a label a later rule rewrote.
+        let unreadable_charset = json_sniff::declares_unreadable_charset(content_type);
+        let inspectable = !still_encoded && !unreadable_charset && body.len() <= MAX_PARSE_BYTES;
         // Fast path: if `before_proxy` already parsed, stream-classified, and
         // governed these exact bytes, skip the duplicate duplicate-key scan and
         // `serde_json::Value` DOM parse completely.
@@ -3996,10 +4032,10 @@ impl Plugin for AiToolGovernor {
         if detects_streaming {
             let already_marked =
                 ctx.metadata.get(STREAM_REQUESTED_KEY).map(String::as_str) == Some("true");
-            // An uninspectable final body (encoded, oversized, non-JSON) cannot
-            // rule out `stream: true`, so treat it as streaming — reqwest
-            // dispatch is always valid, and this preserves the round-14
-            // transformer-adds-stream fix.
+            // An uninspectable final body (encoded, oversized, in another
+            // charset, non-JSON) cannot rule out `stream: true`, so treat it as
+            // streaming — reqwest dispatch is always valid, and this preserves
+            // the round-14 transformer-adds-stream fix.
             let is_stream = match &json {
                 Some(json) => json.get("stream").and_then(Value::as_bool) == Some(true),
                 None => true,
@@ -4050,13 +4086,14 @@ impl Plugin for AiToolGovernor {
         // Unchanged since `before_proxy` governed it: nothing new to check, and
         // re-governing would risk a duplicate approval webhook.
         let final_hash = precomputed_final_hash.unwrap_or_else(|| sha256_hex_bytes(body));
-        if self.request_hash(ctx) == Some(final_hash.as_str()) {
+        if !unreadable_charset && self.request_hash(ctx) == Some(final_hash.as_str()) {
             return PluginResult::Continue;
         }
 
-        // A still-encoded / oversized / unparseable final body cannot be
-        // inspected: fail closed in enforce mode so a transform (or a body
-        // `before_proxy` could not read) cannot smuggle a denied call past policy.
+        // A final body that is still encoded, oversized, declared in another
+        // charset or unparseable cannot be inspected: fail closed in enforce
+        // mode so a transform (or a body `before_proxy` could not read) cannot
+        // smuggle a denied call past policy.
         // Only fail closed for a request this plugin actually governs — a JSON
         // content type or one `before_proxy` already governed — so a non-JSON
         // request another plugin merely buffered is not rejected here.
@@ -4066,9 +4103,13 @@ impl Plugin for AiToolGovernor {
                 return self.reject_uninspectable(
                     ctx,
                     "request body",
-                    ambiguity.unwrap_or(
-                        "final request body cannot be inspected (encoded, oversized, or not JSON)",
-                    ),
+                    if let Some(reason) = ambiguity {
+                        reason
+                    } else if unreadable_charset {
+                        UNREADABLE_REQUEST_CHARSET
+                    } else {
+                        "final request body cannot be inspected (encoded, oversized, or not JSON)"
+                    },
                 );
             }
             if ambiguity.is_some() {
@@ -4191,9 +4232,20 @@ impl Plugin for AiToolGovernor {
         // the label does not change the bytes: binary framing under an SSE
         // label yields no SSE events, and under a JSON label it is not
         // parseable JSON, so either route would forward it.
-        if let Some(reason) =
-            self.uninspectable_streamed_body_reason(ctx, content_type, response_headers, body)
-        {
+        //
+        // The coding is the one these bytes carry. The live header field can
+        // name one that is not there: the gateway compression plugin commits it
+        // in `after_proxy`, but transforms the body after this hook.
+        let wire_encoding =
+            super::response_representation::pre_transport_body_coding(ctx, response_headers)
+                .and_then(non_identity_coding)
+                .map(str::to_string);
+        if let Some(reason) = self.uninspectable_streamed_body_reason(
+            ctx,
+            content_type,
+            wire_encoding.is_some(),
+            body,
+        ) {
             return self.uninspectable_governed_response(ctx, reason);
         }
         // A buffered `text/event-stream` body means the stream inspector never
@@ -4211,15 +4263,11 @@ impl Plugin for AiToolGovernor {
             return self.govern_buffered_sse(ctx, body).await;
         }
         if is_event_stream_content_type(content_type) {
-            // SSE-labeled but not SSE-shaped plaintext.
-            // Try the plaintext JSON-shape route first even when the header
-            // already carries `Content-Encoding`: the gateway compression
-            // plugin commits that header in `after_proxy`, but its body
-            // transform runs after this hook, so the bytes are still plaintext
-            // here. A real upstream-encoded body will not look like JSON and
-            // continues to the bounded decode path below.
+            // SSE-labeled but not SSE-shaped plaintext. Try the plaintext
+            // JSON-shape route first. A real upstream-encoded body will not
+            // look like JSON and continues to the bounded decode path below.
             if !looks_like_json(body)
-                && let Some(encoding) = content_encoding_value(response_headers)
+                && let Some(encoding) = wire_encoding.as_deref()
             {
                 // An SSE label with a `Content-Encoding`: DECODE FIRST (the
                 // same gzip/br/zstd decode the final re-check uses) and govern the
@@ -4297,7 +4345,7 @@ impl Plugin for AiToolGovernor {
         if body.is_empty() {
             return PluginResult::Continue;
         }
-        let wire_encoding = content_encoding_value(response_headers);
+        let wire_encoding = wire_encoding.as_deref();
         if body.len() > MAX_PARSE_BYTES && wire_encoding.is_none() {
             // A padded PLAINTEXT response must not smuggle governed tool
             // calls past the parse limit: fail closed in enforce mode. The
@@ -4746,9 +4794,12 @@ impl Plugin for AiToolGovernor {
         // body that hook never judged: a synthetic response, or a transform or
         // relabel that changed the bytes (the unchanged backend body was
         // hash-skipped above).
-        if let Some(reason) =
-            self.uninspectable_streamed_body_reason(ctx, content_type, response_headers, body)
-        {
+        if let Some(reason) = self.uninspectable_streamed_body_reason(
+            ctx,
+            content_type,
+            content_encoding_value(response_headers).is_some(),
+            body,
+        ) {
             return self.uninspectable_governed_response(ctx, reason);
         }
 
@@ -8364,9 +8415,13 @@ fn correlation_principal(ctx: &RequestContext) -> Option<Value> {
 /// The non-identity `Content-Encoding` header value, trimmed, or `None` when
 /// absent/empty/`identity`.
 fn content_encoding_value(headers: &HashMap<String, String>) -> Option<&str> {
-    header_value(headers, "content-encoding")
-        .map(str::trim)
-        .filter(|enc| !enc.is_empty() && !enc.eq_ignore_ascii_case("identity"))
+    header_value(headers, "content-encoding").and_then(non_identity_coding)
+}
+
+/// `coding` trimmed, or `None` when it is empty or `identity`.
+fn non_identity_coding(coding: &str) -> Option<&str> {
+    let coding = coding.trim();
+    (!coding.is_empty() && !coding.eq_ignore_ascii_case("identity")).then_some(coding)
 }
 
 /// Whether `bytes` (after an optional BOM) is one complete, well-formed JSON

@@ -91,6 +91,14 @@ async fn assert_clean(plugin: &Waf, content_type: &str, body: &[u8]) {
     );
 }
 
+/// `body` does not raise the encoding rule. Unlike [`assert_clean`] this says
+/// nothing about other rules, which may judge the punctuation of a test body.
+async fn assert_not_recorded(plugin: &Waf, content_type: &str, body: &[u8]) {
+    let (_, hit) = request(plugin, content_type, body).await;
+    let text = String::from_utf8_lossy(body);
+    assert!(!hit, "{content_type}: {text:?} must not be recorded");
+}
+
 #[tokio::test]
 async fn an_xml_declaration_is_read_like_the_content_type() {
     let plugin = waf();
@@ -245,6 +253,100 @@ async fn a_form_names_its_encoding_inside_the_body() {
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn a_form_charset_field_is_read_form_decoded() {
+    let plugin = waf();
+    for (body, readable) in [
+        ("a=b&%5Fcharset%5F=utf-7", "a=b&%5Fcharset%5F=utf-8"),
+        ("a=b&_%63harset_=utf-7", "a=b&_%63harset_=utf-8"),
+        ("a=b&_charset_=utf%2D7", "a=b&_charset_=utf%2D8"),
+        ("%5fcharset%5f=%75tf%2d7&a=b", "%5fcharset%5f=%75tf%2d8&a=b"),
+        (
+            "_charset_=%69%62%6D%30%33%37&a=b",
+            "_charset_=%69%62%6D%38%35%30&a=b",
+        ),
+        ("a=b;_charset_=+utf-7%20", "a=b;_charset_=+utf-8%20"),
+        ("a=b\r\n_charset_=utf-7\r\n", "a=b\r\n_charset_=utf-8\r\n"),
+        ("_charset_ = \"utf-7\"", "_charset_ = \"utf-8\""),
+        (
+            "a=b&_charset_=ISO%2d2022%2djp",
+            "a=b&_charset_=ISO%2d8859%2d1",
+        ),
+    ] {
+        for content_type in ["application/x-www-form-urlencoded", "text/plain"] {
+            assert_reported(&plugin, content_type, body.as_bytes()).await;
+            assert_not_recorded(&plugin, content_type, readable.as_bytes()).await;
+        }
+    }
+    let padded = format!("_charset_={}utf-7{}&a=b", "+".repeat(300), " ".repeat(300));
+    assert_reported(
+        &plugin,
+        "application/x-www-form-urlencoded",
+        padded.as_bytes(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn text_that_only_resembles_a_form_charset_field_is_not_reported() {
+    let plugin = waf();
+    for body in [
+        "a=b&charset=utf-7",
+        "a=b&my_charset_=utf-7",
+        "a=_charset_&b=utf-7",
+        "a=b&_charset_=",
+        "a=b&_charset_",
+        "a=b&_charset_=utf-8&note=utf-7",
+        "note=set+_charset_+to+utf-7",
+        "_charset_=utf-7+is+an+encoding",
+        "%5F=utf-7",
+        "=utf-7",
+        "=",
+        "",
+    ] {
+        assert_not_recorded(
+            &plugin,
+            "application/x-www-form-urlencoded",
+            body.as_bytes(),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_multipart_charset_field_is_read_wherever_its_value_stands() {
+    let plugin = waf();
+    let multipart = "multipart/form-data; boundary=abc";
+    let form = |headers: &str, value: &str| {
+        format!(
+            "--abc\r\n{headers}\r\n\r\n{value}\r\n\
+             --abc\r\nContent-Disposition: form-data; name=\"unit\"\r\n\r\nhz\r\n--abc--\r\n"
+        )
+    };
+    for headers in [
+        "Content-Disposition: form-data; name=\"_charset_\"",
+        "Content-Disposition: form-data; name=\"_charset_\"\r\nContent-Type: text/plain",
+        "Content-Disposition: form-data; name=\"_charset_\"\r\nContent-Type: text/plain\r\nX-A: b",
+        "Content-Type: text/plain\r\ncontent-disposition:form-data;name=_charset_",
+        "Content-Disposition: form-data;\r\n name=\"_charset_\"",
+        "Content-Disposition: form-data; name=\"%5Fcharset%5F\"",
+        "Content-Disposition: form-data; name=\"_char\\set_\"",
+        "Content-Disposition: form-data; name*=utf-8''%5Fcharset_",
+        "Content-Disposition: form-data; name*0=\"_char\"; name*1=\"set_\"",
+        "Content-Disposition: form-data; name=\"=?utf-8?Q?=5Fcharset=5F?=\"",
+    ] {
+        for label in ["utf-7", "utf%2D7", " ibm037 "] {
+            assert_reported(&plugin, multipart, form(headers, label).as_bytes()).await;
+        }
+        for label in ["utf-8", "ISO-8859-1", "", "utf-7 is an encoding"] {
+            assert_not_recorded(&plugin, multipart, form(headers, label).as_bytes()).await;
+        }
+    }
+    // The label alone says nothing in a field of another name.
+    let other = form("Content-Disposition: form-data; name=\"encoding\"", "utf-7");
+    assert_not_recorded(&plugin, multipart, other.as_bytes()).await;
 }
 
 #[tokio::test]
