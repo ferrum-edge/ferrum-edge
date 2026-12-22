@@ -53,6 +53,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **One invalid mesh object no longer holds back every other object.** A mesh
+  data plane validates its slice as one unit, so a translated Istio object that
+  failed those checks (for example a ServiceEntry with `endpoints[]` under a
+  `resolution` that cannot use them) made every data plane that could see it
+  refuse all of its updates. The Kubernetes translator now runs the data
+  plane's checks on each object and refuses only the one that fails, with the
+  reason in its `FerrumAccepted=False` condition. On the data plane,
+  `trafficPolicy.tls` a node cannot apply now fails closed for that
+  destination, port or subset alone, a `ServiceEntry` port that collides with a
+  gateway listener is skipped alone, and a `jwksUri` the node's egress policy
+  denies leaves only its issuer without a trusted key. See the
+  [upgrade guide](docs/upgrade_guide.md).
+- **`ServiceEntry` `resolution: DNS` with `endpoints[]` is supported, as in
+  Istio.** The declared addresses (DNS names, resolved at dial time, or IPs)
+  are dialed instead of the ServiceEntry host, for HTTP, TCP and UDP egress.
+
 - **DTLS sessions keep going when a record cannot be used.** A record that is
   malformed, repeated, plaintext after the handshake, or larger than the session's
   output buffer is now dropped, and only decrypted application data is relayed.
@@ -870,8 +886,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway SVID file bundle `run` cannot load (expired or CA leaf, key that does
   not match the leaf), for `FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`
   without UDP capture, and for a localized mesh document whose runtime
-  preparation fails (such as a DestinationRule `ISTIO_MUTUAL` with
-  `FERRUM_MESH_CA_BACKEND`). It now runs the same SVID loader (in every
+  preparation fails. It now runs the same SVID loader (in every
   proxy-serving mode), UDP capture parser and slice preparation as `run`,
   without binding anything. **Upgrade note:** `validate` now exits `1` where
   it used to pass for these configurations, including a pipeline that runs
@@ -1297,6 +1312,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or pins the route to another one. See the
   [upgrade guide](docs/upgrade_guide.md#connect-udp-routes-stay-inside-their-upstream-subset-and-port-lane).
 
+- **Oversized DTLS datagrams share one warning per second.** `DTLS dropping
+  oversized datagram` was written once for every datagram for a client that was
+  over `FERRUM_DTLS_MAX_PLAINTEXT_BYTES`. A listener now writes it at most once per
+  second, with `drops` (the listener's total) and `suppressed` (the records
+  withheld since the last one). The message, with the size and the maximum, is
+  unchanged.
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's
@@ -1661,6 +1683,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with Service `80 -> 8080` and `port.number: 8080` every mesh caller sending
   `Host: svc:80` got a 502. The listener now also accepts, as its authority
   port, a local Service port whose `targetPort` resolves to it.
+
+- A client's own upload failure is no longer charged to the backend, on any
+  dispatcher. The direct HTTP/1.1 and HTTP/2 pools, reqwest, and native gRPC
+  answered `502` (gRPC `UNAVAILABLE`) and counted a circuit-breaker and
+  passive-health failure when an HTTP/1.1 client stopped partway through its
+  request body. They now follow the sidecar mesh-mTLS, HBONE, and Unix-socket
+  dispatchers: a client whose connection is gone is recorded as `499` (gRPC
+  `CANCELLED`), and a malformed or shortened upload is answered `400` (gRPC
+  `INVALID_ARGUMENT`), both with `error_class: client_disconnect` and no effect
+  on backend health. A buffered response cut by the client's upload is settled
+  the same way. A complete HTTP/1.1 chunked upload that ends with a trailer
+  section now reaches an HTTP/2 backend with its trailers and gets the
+  backend's answer; it could be answered `502` and charged to the backend.
 
 - **`graphql` accepts one request representation: a UTF-8 JSON body.** The
   plugin measures the operation in the JSON body of a `POST`. It now also

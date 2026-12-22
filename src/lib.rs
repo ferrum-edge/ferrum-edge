@@ -17689,8 +17689,8 @@ pub mod _test_support {
     }
 
     /// Public mirror of the crate-private attribution of a pre-response-head
-    /// `send_request` failure on the sidecar mesh-mTLS, HBONE, and Unix-socket
-    /// dispatchers (issue #6776).
+    /// `send_request` failure on every HTTP/1.1 and HTTP/2 dispatcher (issue
+    /// #6776).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PreHeaderSendTerminationForTest {
         Transport,
@@ -17769,8 +17769,8 @@ pub mod _test_support {
         }
     }
 
-    /// How the sidecar mesh-mTLS, HBONE, and Unix-socket dispatchers attribute
-    /// a `send_request` failure before the backend response head: whether the
+    /// How every HTTP/1.1 and HTTP/2 dispatcher attributes a `send_request`
+    /// failure before the backend response head: whether the
     /// transport error proves the gateway's body ended the exchange, whether
     /// the authorization lifetime ended it, whether the transport read a
     /// streaming client body, whether a gateway-owned pump fed it, and the
@@ -17812,8 +17812,29 @@ pub mod _test_support {
         crate::proxy::upload_pump::hyper_send_error_ended_by_gateway_upload(err)
     }
 
-    /// The dispatch response the sidecar mesh-mTLS, HBONE, and Unix-socket
-    /// dispatchers return for an attributed pre-response-head send failure.
+    /// The same proof for a transport that wraps hyper's error (reqwest).
+    pub fn wrapped_send_error_ended_by_gateway_upload_for_test(
+        err: &(dyn std::error::Error + 'static),
+    ) -> bool {
+        crate::proxy::upload_pump::wrapped_send_error_ended_by_gateway_upload(err)
+    }
+
+    /// Whether a failed read of the backend's response body names the backend
+    /// as its cause, for an exchange whose client upload also failed.
+    pub fn response_read_error_names_the_backend_for_test(
+        err: &(dyn std::error::Error + 'static),
+    ) -> bool {
+        crate::proxy::upload_pump::response_read_error_names_the_backend(err)
+    }
+
+    /// The gRPC status and message a native gRPC dispatch answers when the
+    /// client's own upload failed before the backend response head.
+    pub fn grpc_client_upload_failure_terminal_for_test(disconnected: bool) -> (u32, &'static str) {
+        crate::proxy::grpc_proxy::client_upload_failure_terminal(disconnected)
+    }
+
+    /// The dispatch response every HTTP/1.1 and HTTP/2 dispatcher returns for
+    /// an attributed pre-response-head send failure.
     pub fn pre_header_upload_termination_response_for_test(
         termination: PreHeaderSendTerminationForTest,
         is_grpc_flavored: bool,

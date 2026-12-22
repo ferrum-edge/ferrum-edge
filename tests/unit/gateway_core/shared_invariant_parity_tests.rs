@@ -6219,6 +6219,50 @@ fn every_streamed_upload_header_bound_consults_the_client_stall_evidence() {
     );
 }
 
+/// A client that breaks its own upload fails the gateway's request body, and
+/// the transport then reports a failed send, or a failed read of a response the
+/// backend had already started. Every dispatcher that streams a client upload
+/// must ask the upload whose failure it was before it charges the backend.
+#[test]
+fn every_streamed_upload_dispatcher_attributes_a_client_upload_failure() {
+    let proxy = source("src/proxy/mod.rs");
+    for &(signature, _, _) in CLIENT_UPLOAD_STALL_DISPATCHERS {
+        let body = item_body(&proxy, signature, "\n}\n");
+        assert!(
+            body.contains("send_error_ended_by_gateway_upload(")
+                && (body.contains("gateway_ended_upload_response(")
+                    || body.contains("attribute_gateway_ended_upload(")),
+            "{signature}: a send its own upload ended must be attributed from the upload's evidence"
+        );
+        assert!(
+            body.contains("client_upload_ended_response_read(")
+                || body.contains("reattribute_failed_response_read("),
+            "{signature}: a buffered response cut by the client's upload must not be charged to the backend"
+        );
+    }
+
+    // The unpumped bodies record why the client failed them.
+    let body_rs = source("src/proxy/body.rs");
+    for adapter in [
+        "impl http_body::Body for SizeLimitedIncoming {",
+        "impl http_body::Body for CountingIncoming {",
+        "impl http_body::Body for DirectH2RequestBody {",
+    ] {
+        let adapter_body = item_body(&body_rs, adapter, "\n}\n");
+        assert!(
+            adapter_body.contains(".record_client_failure(")
+                && adapter_body.contains(".record_client_truncation()"),
+            "{adapter}: the unpumped adapter must record why the client body failed"
+        );
+    }
+    let grpc = source("src/proxy/grpc_proxy.rs");
+    assert!(
+        item_body(&grpc, "async fn proxy_grpc_streaming_dispatch(", "\n}\n")
+            .contains("settle_client_ended_upload("),
+        "native gRPC must attribute a streaming send its own upload ended"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // An unpumped upload is released when its dispatcher leaves the backend
 // attempt before the backend answered (issue #8062).
@@ -6366,6 +6410,19 @@ fn every_unpumped_upload_dispatcher_releases_the_body_when_it_gives_up() {
             flat.matches("wait.record_end();").count(),
             2,
             "{adapter}: the clean end is recorded on the last frame and on Ready(None)"
+        );
+        // A release can also land between the check and the poll. The error the
+        // poll then returns is the gateway's own, so the release is read again
+        // before a client failure is recorded.
+        let release_reread = flat
+            .find("wait.client_body_released()")
+            .unwrap_or_else(|| panic!("{adapter}: must tell its own release from a client fault"));
+        let recorded = flat
+            .find("wait.record_client_failure(")
+            .unwrap_or_else(|| panic!("{adapter}: records a client failure"));
+        assert!(
+            polled < release_reread && release_reread < recorded,
+            "{adapter}: a released upload must not be recorded as a client failure"
         );
     }
     // The transport task registers BEFORE the release is read, so a release

@@ -292,10 +292,10 @@ pub(crate) fn origin_matcher_spec_from_entry(origin: &Value) -> Option<OriginMat
 /// Istio translation deliberately screens with the reserved-name probe set
 /// only, not the host-pinning proof. A credentialed policy that is only
 /// unprovable (for example `^https://[a-z]{2,}\.com$`) is therefore still
-/// projected, and `cors` construction then refuses it. `cors` is registered
-/// fail-closed, so the reload is rejected and the last published policy keeps
-/// serving. Deferring it instead would publish the route with no CORS
-/// ownership, letting a backend's own permissive CORS headers through.
+/// projected, and the object checks on the translated mesh then refuse the
+/// VirtualService that declares it. Deferring it instead would publish the
+/// route with no CORS ownership, letting a backend's own permissive CORS
+/// headers through.
 pub(crate) fn allowed_origin_entry_is_non_strict(origin: &Value) -> bool {
     // Projected entries never carry a compiled regex; `RegexPattern` is the
     // only regex form `origin_matcher_spec_from_entry` returns.
