@@ -644,6 +644,25 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### mTLS listeners do a full handshake on every connection
+
+A listener that verifies client certificates no longer resumes TLS sessions. A
+resumed session restores the client certificate without running the certificate
+checks. Every new connection is now a full handshake that runs all of them,
+including the certificate's validity period, so a client whose certificate has
+expired is refused when it reconnects. Listeners with a CRL, frontend TLS live
+reload or a SPIFFE verifier already worked this way.
+
+**Who is affected.** Frontend HTTPS and HTTP/2, terminated TCP+TLS, HTTP/3,
+admin HTTPS, control-plane gRPC and mesh inbound listeners that have a client CA
+configured. Listeners without client certificates keep resuming sessions.
+
+**Operator action:** renew client certificates before they expire. If mTLS
+clients open many short connections, let them keep connections open (HTTP
+keep-alive, HTTP/2 or HTTP/3), because each new connection now costs a full
+handshake. See
+[Session Resumption](frontend_tls.md#session-resumption).
+
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
 **Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
