@@ -8,8 +8,9 @@
 //! state is dropped, so a re-added target starts clean, and no release can
 //! drive a count negative.
 
+use ferrum_edge::config::db_backend::NamespacedResourceId;
 use ferrum_edge::config::types::{GatewayConfig, LoadBalancerAlgorithm, Upstream, UpstreamTarget};
-use ferrum_edge::load_balancer::{LoadBalancer, LoadBalancerCache};
+use ferrum_edge::load_balancer::{LoadBalancer, LoadBalancerCache, target_host_port_key};
 use ferrum_edge::time_compat::UtcTimestamp;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -326,6 +327,101 @@ fn modified_upstream_delta_keeps_surviving_target_state() {
     assert!(new.target_runtime_state(&b).is_none());
     old.record_connection_end(&a);
     assert_eq!(connections(&new, &a), 0);
+}
+
+/// Targets of `id` in the upstream index, after checking that the balancer
+/// published beside it has the same ones.
+fn agreed_targets(cache: &LoadBalancerCache, id: &str) -> Vec<UpstreamTarget> {
+    let targets = cache
+        .get_upstream(&ns(), id)
+        .expect("upstream indexed")
+        .targets
+        .clone();
+    let mut indexed: Vec<String> = targets.iter().map(target_host_port_key).collect();
+    let mut balanced: Vec<String> = balancer(cache, id)
+        .active_connection_counts()
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect();
+    indexed.sort();
+    balanced.sort();
+    assert_eq!(
+        indexed, balanced,
+        "index and balancer must agree on `{id}`'s targets"
+    );
+    targets
+}
+
+/// A delta names only the upstreams that changed. Every other upstream keeps
+/// its balancer, so its index entry must keep the targets that balancer
+/// serves: the authored config knows nothing about discovered targets.
+#[test]
+fn delta_keeps_discovered_targets_of_upstreams_it_does_not_name() {
+    let algorithm = LoadBalancerAlgorithm::RoundRobin;
+    let seed = target("seed");
+    let discovered = upstream("discovered", algorithm, vec![seed.clone()]);
+    let drained = upstream("drained", algorithm, vec![seed.clone()]);
+    let edited = upstream("edited", algorithm, vec![target("before")]);
+    let removed = upstream("removed", algorithm, vec![target("gone")]);
+    let cache = cache_with(vec![
+        discovered.clone(),
+        drained.clone(),
+        edited.clone(),
+        removed,
+    ]);
+
+    // Discovery publishes a target with non-default fields for one upstream
+    // and an empty set for the other.
+    let mut pod = target("pod");
+    pod.service_port_policy_key = Some(80);
+    pod.weight = 7;
+    pod.tags.insert("zone".to_string(), "a".to_string());
+    let live = vec![seed.clone(), pod];
+    cache.update_targets(&ns(), "discovered", live.clone(), algorithm, None);
+    cache.update_targets(&ns(), "drained", Vec::new(), algorithm, None);
+    let discovered_balancer = balancer(&cache, "discovered");
+    let drained_balancer = balancer(&cache, "drained");
+
+    // One delta modifies, adds and removes other upstreams. The untouched
+    // upstream carries a new value in a field the delta does not compare.
+    let mut discovered_next = discovered;
+    discovered_next.k8s_service_uid = Some("uid-2".to_string());
+    let mut edited_next = edited;
+    edited_next.targets = vec![target("after")];
+    let added = upstream("added", algorithm, vec![target("new")]);
+    let next = GatewayConfig {
+        upstreams: vec![discovered_next, drained, edited_next.clone(), added.clone()],
+        ..GatewayConfig::default()
+    };
+    cache.apply_delta(
+        &next,
+        &[added],
+        &[NamespacedResourceId::new(ns(), "removed")],
+        &[edited_next],
+    );
+
+    assert_eq!(agreed_targets(&cache, "discovered"), live);
+    assert!(agreed_targets(&cache, "drained").is_empty());
+    assert!(Arc::ptr_eq(
+        &discovered_balancer,
+        &balancer(&cache, "discovered")
+    ));
+    assert!(Arc::ptr_eq(&drained_balancer, &balancer(&cache, "drained")));
+    assert_eq!(
+        cache
+            .get_upstream(&ns(), "discovered")
+            .expect("upstream indexed")
+            .k8s_service_uid
+            .as_deref(),
+        Some("uid-2"),
+        "every field except the targets comes from the new config"
+    );
+
+    // Named upstreams take the delta's value, and a removed one leaves both maps.
+    assert_eq!(agreed_targets(&cache, "edited"), [target("after")]);
+    assert_eq!(agreed_targets(&cache, "added"), [target("new")]);
+    assert!(cache.get_upstream(&ns(), "removed").is_none());
+    assert!(cache.load().get_balancer(&ns(), "removed").is_none());
 }
 
 #[test]

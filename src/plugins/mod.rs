@@ -3984,7 +3984,8 @@ pub struct RequestContext {
         Option<Arc<crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Context>>,
     /// The caller principal `mesh_authz` honored from the OUTER `CONNECT`'s
     /// trusted HBONE `source.principal` assertion for a ServiceWaypoint L7
-    /// inner request (issue #7501). Set ONLY by `mesh_authz`, and only when
+    /// inner request (issue #7501) or L4 relay (issues #7780, #8087). Set ONLY
+    /// by `mesh_authz`, and only when
     /// the assertion passed every assertor gate; `None` everywhere else. Read
     /// through [`RequestContext::mesh_source_principal`], which source-based
     /// routing (`match.sourceNamespace`) and the outbound HBONE asserted
@@ -9047,7 +9048,7 @@ impl RequestContext {
     }
 
     /// The mesh source principal this request acts as: the caller principal
-    /// `mesh_authz` honored from a ServiceWaypoint L7 tunnel's outer trusted
+    /// `mesh_authz` honored from a ServiceWaypoint tunnel's outer trusted
     /// HBONE assertion when there is one, else the verified peer
     /// (`peer_spiffe_id`). Source-based routing and the outbound HBONE
     /// asserted source read this, so they follow the principal authorization
@@ -9624,6 +9625,13 @@ pub trait ResponseStreamInspector: Send {
     /// must not carry backend bytes. The default ignores it.
     fn set_chained_client_line_open(&mut self, _open: bool) {}
 
+    /// Called once by a chain, before the first chunk, on a
+    /// [`ResponseStreamInspectorStage::Inspect`] inspector that a normalizer
+    /// runs ahead of. A normalizer releases uncoded text, so the backend's
+    /// `Content-Encoding` does not describe the bytes this inspector receives.
+    /// The default ignores it.
+    fn set_input_normalized(&mut self) {}
+
     /// Whether the last hook call cut the stream after clearing the bytes it
     /// returned in `Forward`. Only an inspector that a later one follows
     /// defers a cut. The chain then runs those bytes through every later
@@ -9670,6 +9678,14 @@ pub fn chain_response_stream_inspectors(
         1 => inspectors.pop(),
         _ => {
             inspectors.sort_by_key(|inspector| inspector.stage());
+            let normalizers = inspectors.partition_point(|inspector| {
+                inspector.stage() == ResponseStreamInspectorStage::Normalize
+            });
+            if normalizers > 0 {
+                for inspector in &mut inspectors[normalizers..] {
+                    inspector.set_input_normalized();
+                }
+            }
             Some(Box::new(ChainedResponseStreamInspector {
                 inspectors,
                 client_line_open: false,
@@ -9808,6 +9824,10 @@ impl ResponseStreamInspector for CompletionNotifyingInspector {
 
     fn set_chained_client_line_open(&mut self, open: bool) {
         self.inner.set_chained_client_line_open(open);
+    }
+
+    fn set_input_normalized(&mut self) {
+        self.inner.set_input_normalized();
     }
 
     fn has_deferred_cut(&self) -> bool {

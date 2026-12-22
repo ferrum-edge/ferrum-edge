@@ -128,8 +128,9 @@ pub struct Engine {
     /// appending to the current last buffer in queue_tx.
     datagram_sealed: bool,
 
-    /// The records that have been sent in the current flight.
-    flight_saved_records: ArrayVec<Entry, 12>,
+    /// The records that have been sent in the current flight. How many there are
+    /// depends on the size of the local certificate chain.
+    flight_saved_records: Vec<Entry>,
 
     /// Flight backoff
     flight_backoff: ExponentialBackoff,
@@ -142,6 +143,10 @@ pub struct Engine {
 
     /// Whether we are ready to release application data from poll_output.
     release_app_data: bool,
+
+    /// Set while parsing a datagram that repeats a plaintext handshake message
+    /// from an earlier flight of the peer.
+    resend_requested: bool,
 
     /// Exporter master secret for TLS 1.3 exporters (RFC 8446 Section 7.5).
     exporter_master_secret: Option<Buf>,
@@ -243,11 +248,12 @@ impl Engine {
             received_record_numbers: ArrayVec::new(),
             handshake_ack_deadline: None,
             datagram_sealed: false,
-            flight_saved_records: ArrayVec::new(),
+            flight_saved_records: Vec::new(),
             flight_backoff,
             flight_timeout: Timeout::Unarmed,
             connect_timeout: Timeout::Unarmed,
             release_app_data: false,
+            resend_requested: false,
             exporter_master_secret: None,
             app_send_record_count: 0,
             aead_encryption_threshold,
@@ -331,7 +337,17 @@ impl Engine {
 
     pub fn parse_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
         let cs = self.cipher_suite;
-        let incoming = Incoming::parse_packet(packet, self, cs)?;
+        let parsed = Incoming::parse_packet(packet, self, cs);
+
+        // Taken before looking at the result, so that a datagram that fails to
+        // parse cannot leave a request behind for the next one.
+        let resend_requested = mem::take(&mut self.resend_requested);
+        let incoming = parsed?;
+
+        if resend_requested {
+            self.flight_resend_on_dupe()?;
+        }
+
         if let Some(incoming) = incoming {
             self.insert_incoming(incoming)?;
         }
@@ -341,7 +357,7 @@ impl Engine {
 
     fn insert_incoming(&mut self, incoming: Incoming) -> Result<(), Error> {
         if self.queue_rx.len() >= self.config.max_queue_rx() {
-            warn!(
+            debug!(
                 "Receive queue full (max {}): {:?}",
                 self.config.max_queue_rx(),
                 self.queue_rx
@@ -376,7 +392,7 @@ impl Engine {
 
         if let Some(dupe_seq) = maybe_dupe_seq {
             if dupe_seq < self.peer_handshake_seq_no {
-                self.flight_resend("dupe triggers resend")?;
+                self.flight_resend_on_dupe()?;
             }
         }
 
@@ -442,8 +458,9 @@ impl Engine {
                     for record in incoming.records().iter() {
                         let seq = record.record().sequence;
                         if seq.epoch >= 2 {
-                            self.received_record_numbers
-                                .push((seq.epoch as u64, seq.sequence_number));
+                            let _ = self
+                                .received_record_numbers
+                                .try_push((seq.epoch as u64, seq.sequence_number));
                         }
                     }
                     self.queue_rx[index] = incoming;
@@ -553,32 +570,36 @@ impl Engine {
             return Err(buf);
         }
 
-        let mut unhandled = self
+        // Only authenticated records are ever released to the application.
+        let unhandled = self
             .queue_rx
             .iter()
             .flat_map(|i| i.records().iter())
             .filter(|r| r.record().content_type == ContentType::ApplicationData)
-            .skip_while(|r| r.is_handled());
+            .filter(|r| r.is_decrypted() && !r.is_handled());
 
-        let Some(next) = unhandled.next() else {
-            return Err(buf);
-        };
+        for next in unhandled {
+            next.set_handled();
 
-        let record_buffer = next.buffer();
-        let fragment = next.record().fragment(record_buffer);
-        let len = fragment.len();
+            let fragment = next.record().fragment(next.buffer());
+            let len = fragment.len();
 
-        assert!(
-            len <= buf.len(),
-            "Output buffer too small for application data {} > {}",
-            len,
-            buf.len()
-        );
+            // The peer chooses the record size, so one that does not fit is
+            // dropped like any other datagram that is too large to receive.
+            if len > buf.len() {
+                debug!(
+                    "Discarding application data larger than the output buffer: {} > {}",
+                    len,
+                    buf.len()
+                );
+                continue;
+            }
 
-        buf[..len].copy_from_slice(fragment);
-        next.set_handled();
+            buf[..len].copy_from_slice(fragment);
+            return Ok(&buf[..len]);
+        }
 
-        Ok(&buf[..len])
+        Err(buf)
     }
 
     fn purge_handled_queue_rx(&mut self) {
@@ -597,21 +618,23 @@ impl Engine {
     }
 
     fn poll_packet_tx<'a>(&mut self, buf: &'a mut [u8]) -> Result<&'a [u8], &'a mut [u8]> {
-        let Some(p) = self.queue_tx.pop_front() else {
-            return Err(buf);
-        };
+        while let Some(p) = self.queue_tx.pop_front() {
+            let len = p.len();
 
-        assert!(
-            p.len() <= buf.len(),
-            "Output buffer too small for packet {} > {}",
-            p.len(),
-            buf.len()
-        );
+            if len > buf.len() {
+                debug!(
+                    "Discarding packet larger than the output buffer: {} > {}",
+                    len,
+                    buf.len()
+                );
+                continue;
+            }
 
-        let len = p.len();
-        buf[..len].copy_from_slice(&p);
+            buf[..len].copy_from_slice(&p);
+            return Ok(&buf[..len]);
+        }
 
-        Ok(&buf[..len])
+        Err(buf)
     }
 
     /// Prevent subsequent records from being appended to the current last
@@ -680,45 +703,59 @@ impl Engine {
         // which causes duplicate handshake fragments at the receiver.
         self.seal_current_datagram();
 
-        for entry in &mut records {
+        let result = records
+            .iter_mut()
             // Selective retransmission: skip records that have been ACKed
-            if entry.acked {
-                continue;
-            }
+            .filter(|entry| !entry.acked)
+            .try_for_each(|entry| self.resend_entry(entry));
 
-            if entry.epoch == 0 {
-                // Capture the sequence number the retransmitted record will use
-                let new_seq = self.sequence_epoch_0.sequence_number;
-                self.create_plaintext_record(entry.content_type, false, |fragment| {
-                    fragment.extend_from_slice(&entry.fragment);
-                })?;
-                entry.send_seq = new_seq;
-            } else {
-                // Capture the sequence number the retransmitted record will use
-                let new_seq = if entry.epoch == 2 {
-                    self.hs_send_seq
-                } else if self.prev_app_send_keys.is_some()
-                    && entry.epoch == self.prev_app_send_epoch
-                {
-                    self.prev_app_send_seq
-                } else {
-                    self.app_send_seq
-                };
-                self.create_ciphertext_record(
-                    entry.content_type,
-                    entry.epoch,
-                    false,
-                    |fragment| {
-                        fragment.extend_from_slice(&entry.fragment);
-                    },
-                )?;
-                entry.send_seq = new_seq;
-            }
-        }
-
+        // Also put back when a record could not be created, so that a later resend
+        // still has the whole flight.
         self.flight_saved_records = records;
 
+        result
+    }
+
+    fn resend_entry(&mut self, entry: &mut Entry) -> Result<(), Error> {
+        // Capture the sequence number the retransmitted record will use
+        let new_seq = if entry.epoch == 0 {
+            self.sequence_epoch_0.sequence_number
+        } else if entry.epoch == 2 {
+            self.hs_send_seq
+        } else if self.prev_app_send_keys.is_some() && entry.epoch == self.prev_app_send_epoch {
+            self.prev_app_send_seq
+        } else {
+            self.app_send_seq
+        };
+
+        let fill = |fragment: &mut Buf| fragment.extend_from_slice(&entry.fragment);
+        if entry.epoch == 0 {
+            self.create_plaintext_record(entry.content_type, false, fill)?;
+        } else {
+            self.create_ciphertext_record(entry.content_type, entry.epoch, false, fill)?;
+        }
+
+        entry.send_seq = new_seq;
+
         Ok(())
+    }
+
+    /// Resend the current flight because the peer repeated an earlier one.
+    fn flight_resend_on_dupe(&mut self) -> Result<(), Error> {
+        // Once application data is released the peer has completed the handshake,
+        // so it has our flight and the repeated message is stale.
+        if self.release_app_data {
+            return Ok(());
+        }
+
+        match self.flight_resend("dupe triggers resend") {
+            Err(Error::TransmitQueueFull) => {
+                // The peer repeats its flight again if it still needs ours.
+                debug!("Not resending flight: transmit queue full");
+                Ok(())
+            }
+            result => result,
+        }
     }
 
     pub fn has_complete_handshake(&mut self, wanted: MessageType) -> bool {
@@ -726,6 +763,12 @@ impl Engine {
     }
 
     fn has_complete_handshake_with_seq(&mut self, wanted: MessageType, expected_seq: u16) -> bool {
+        // The last sequence number is never consumed, so advancing past a consumed
+        // message cannot overflow. See advance_peer_handshake_seq().
+        if expected_seq == u16::MAX {
+            return false;
+        }
+
         let mut skip_handled = self
             .queue_rx
             .iter()
@@ -838,7 +881,17 @@ impl Engine {
     /// AFTER all validation of the handshake body succeeds. This prevents stale
     /// retransmissions from advancing the counter before validation can reject them.
     pub fn advance_peer_handshake_seq(&mut self) {
+        // This cannot overflow, see has_complete_handshake_with_seq().
         self.peer_handshake_seq_no += 1;
+    }
+
+    /// Take the next handshake message sequence number for sending.
+    fn take_handshake_seq(&mut self) -> Result<u16, Error> {
+        let message_seq = self.next_handshake_seq_no;
+        self.next_handshake_seq_no = message_seq.checked_add(1).ok_or_else(|| {
+            Error::SecurityError("Handshake message sequence exhausted".to_string())
+        })?;
+        Ok(message_seq)
     }
 
     /// Create a DTLSPlaintext record (epoch 0, unencrypted).
@@ -878,7 +931,7 @@ impl Engine {
                 .unwrap_or(false);
 
         if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
-            warn!(
+            debug!(
                 "Transmit queue full (max {}): {:?}",
                 self.config.max_queue_tx(),
                 self.queue_tx
@@ -1031,7 +1084,7 @@ impl Engine {
                 .unwrap_or(false);
 
         if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
-            warn!(
+            debug!(
                 "Transmit queue full (max {}): {:?}",
                 self.config.max_queue_tx(),
                 self.queue_tx
@@ -1118,7 +1171,7 @@ impl Engine {
         let handshake_header = Header {
             msg_type,
             length: body_buffer.len() as u32,
-            message_seq: self.next_handshake_seq_no,
+            message_seq: self.take_handshake_seq()?,
             fragment_offset: 0,
             fragment_length: body_buffer.len() as u32,
         };
@@ -1129,8 +1182,6 @@ impl Engine {
             .extend_from_slice(&handshake_header.length.to_be_bytes()[1..]);
         self.transcript
             .extend_from_slice(&body_buffer[..handshake_header.length as usize]);
-
-        self.next_handshake_seq_no += 1;
 
         let epoch = epoch_for_message(msg_type);
         let total_len = body_buffer.len();
@@ -1792,6 +1843,7 @@ impl Engine {
 
     /// Rotate send keys: move current app send keys → prev, derive new ones.
     fn update_send_keys(&mut self) -> Result<(), Error> {
+        let new_epoch = next_epoch(self.app_send_epoch)?;
         let current_keys = self.app_send_keys.take().ok_or_else(|| {
             Error::CryptoError("No current app send keys for KeyUpdate".to_string())
         })?;
@@ -1806,7 +1858,7 @@ impl Engine {
 
         // Install new keys
         self.app_send_keys = Some(new_keys);
-        self.app_send_epoch += 1;
+        self.app_send_epoch = new_epoch;
         self.app_send_seq = 0;
         self.app_send_record_count = 0;
         self.aead_encryption_threshold =
@@ -1828,7 +1880,7 @@ impl Engine {
         })?;
 
         let next_secret = self.derive_next_traffic_secret(&latest.keys.traffic_secret)?;
-        let new_epoch = latest.epoch + 1;
+        let new_epoch = next_epoch(latest.epoch)?;
         let new_keys = self.derive_epoch_keys(&next_secret)?;
 
         // Evict oldest if full
@@ -1854,13 +1906,12 @@ impl Engine {
     /// the current app epoch, then send keys are rotated (old keys saved
     /// in `prev_app_send_*` for retransmission).
     pub fn create_key_update(&mut self, request: KeyUpdateRequest) -> Result<(), Error> {
+        let msg_seq = self.take_handshake_seq()?;
+
         // Set up retransmission
         self.flight_backoff.reset(&mut self.rng);
         self.flight_clear_resends();
         self.flight_timeout = Timeout::Unarmed;
-
-        let msg_seq = self.next_handshake_seq_no;
-        self.next_handshake_seq_no += 1;
 
         let epoch = self.app_send_epoch;
 
@@ -2074,28 +2125,31 @@ impl Engine {
     // Peer Encryption Management
     // =========================================================================
 
+    /// Expect every record from the peer to be protected from now on.
+    ///
+    /// Protected records that arrived early are decrypted here.
     pub fn enable_peer_encryption(&mut self) -> Result<(), Error> {
         debug!("Peer encryption enabled");
         self.peer_encryption_enabled = true;
 
-        // Re-parse any buffered epoch 2+ records
-        let maybe_index = self
-            .queue_rx
-            .iter()
-            .position(|i| i.records().iter().any(|r| r.record().sequence.epoch >= 2));
+        // Plaintext records still in the queue belong to the epoch that just ended.
+        let queued = mem::take(&mut *self.queue_rx);
 
-        let Some(index) = maybe_index else {
-            return Ok(());
-        };
-
-        let all = self.queue_rx.split_off(index);
-
-        for incoming in all {
-            let unhandled = incoming.into_records().filter(|r| !r.is_handled());
-
-            for record in unhandled {
+        for incoming in queued {
+            for record in incoming.into_records() {
+                let is_pending = !record.is_handled() && record.record().sequence.epoch >= 2;
                 let buf = record.into_buffer();
-                self.parse_packet(&buf)?;
+
+                if is_pending {
+                    match self.parse_packet(&buf) {
+                        Ok(()) => {}
+                        // A fatal alert that was authenticated.
+                        Err(e @ Error::SecurityError(_)) => return Err(e),
+                        // One bad record must not take the others with it.
+                        Err(e) => debug!("Discarding queued record: {}", e),
+                    }
+                }
+
                 self.buffers_free.push(buf);
             }
         }
@@ -2216,6 +2270,14 @@ fn jittered_aead_threshold(limit: u64, rng: &mut SeededRng) -> u64 {
     limit - quarter + offset
 }
 
+/// The epoch after a key update. Epochs are 16 bits and must not wrap
+/// (RFC 9147 Section 8).
+fn next_epoch(epoch: u16) -> Result<u16, Error> {
+    epoch
+        .checked_add(1)
+        .ok_or_else(|| Error::SecurityError("Key epochs exhausted".to_string()))
+}
+
 /// Determine the epoch for a handshake message type.
 ///
 /// In DTLS 1.3, ClientHello and ServerHello are sent as plaintext (epoch 0).
@@ -2257,7 +2319,27 @@ fn reconstruct_sequence(partial: u64, expected: u64, bits: u32) -> u64 {
 // =========================================================================
 
 impl RecordHandler for Engine {
+    fn pop_buffer(&mut self) -> Buf {
+        Engine::pop_buffer(self)
+    }
+
     fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
+        if self.peer_encryption_enabled && !record.is_decrypted() {
+            // The peer protects everything it sends in this phase, so a plaintext
+            // record is stale at best, whatever its type. A repeated ClientHello
+            // still tells us that the peer may be missing our flight.
+            if record
+                .first_handshake()
+                .and_then(|handshake| handshake.dupe_triggers_resend())
+                .is_some_and(|seq| seq < self.peer_handshake_seq_no)
+            {
+                self.resend_requested = true;
+            }
+
+            self.push_buffer(record.into_buffer());
+            return Ok(None);
+        }
+
         if let Some(cn_seq) = self.close_notify_sequence {
             if record.record().sequence > cn_seq {
                 self.push_buffer(record.into_buffer());
@@ -2296,12 +2378,34 @@ impl RecordHandler for Engine {
                     None => Ok(None),
                 }
             }
-            ContentType::ChangeCipherSpec => {
-                trace!("Discarding CCS record");
-                self.push_buffer(record.into_buffer());
-                Ok(None)
+            content_type => {
+                // Only queue what something consumes in the current phase.
+                let epoch = record.record().sequence.epoch;
+                let keep = match (content_type, self.peer_encryption_enabled) {
+                    (ContentType::Handshake, false) => record.first_handshake().is_some(),
+                    // Repeats of consumed messages are dropped one record at a time, so
+                    // that they do not take the rest of their datagram with them.
+                    (ContentType::Handshake, true) => record
+                        .handshakes()
+                        .iter()
+                        .any(|h| h.header.message_seq >= self.peer_handshake_seq_no),
+                    // Any protected record, queued for enable_peer_encryption(). The epoch
+                    // is the two bits of the unified header. Only the handshake and the
+                    // first application epoch can be in use this early.
+                    (ContentType::ApplicationData, false) => epoch >= 2,
+                    // Application data is only valid under the application traffic keys.
+                    (ContentType::ApplicationData, true) => epoch >= 3,
+                    _ => false,
+                };
+
+                if !keep {
+                    trace!("Discarding record: not valid in this phase");
+                    self.push_buffer(record.into_buffer());
+                    return Ok(None);
+                }
+
+                Ok(Some(record))
             }
-            _ => Ok(Some(record)),
         }
     }
 
