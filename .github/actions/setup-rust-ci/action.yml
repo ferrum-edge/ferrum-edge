@@ -77,6 +77,14 @@ outputs:
 runs:
   using: composite
   steps:
+    # First, so that no later step in the job can push memory into a swap file
+    # the kernel cannot write to. A no-op on hosts with an ordinary root disk
+    # and in jobs that add no swap file before this action.
+    - name: Prepare swap files on snapshot-root runners
+      if: runner.os == 'Linux'
+      shell: bash
+      run: bash .github/actions/setup-rust-ci/prewrite-snapshot-swap.sh
+
     - name: Opt pedagogical example plugins into CI/test builds
       shell: bash
       run: |

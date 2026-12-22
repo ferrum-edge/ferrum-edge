@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""ACME target/selection regressions, executed by verify_required_ci in CI."""
+"""ACME target/selection and swap setup regressions, executed by verify_required_ci in CI."""
 
 from __future__ import annotations
 
 import io
+import os
 import re
 import subprocess
 import tempfile
@@ -450,10 +451,112 @@ echo reporter-ran > reporter.marker
             self.assertFalse((Path(root) / "reporter.marker").exists())
 
 
+class SnapshotSwapTests(unittest.TestCase):
+    """Swap files on a dm-snapshot root are written out before a compile."""
+
+    SCRIPT = Path(".github/actions/setup-rust-ci/prewrite-snapshot-swap.sh").resolve()
+    HEADER = "Filename\tType\tSize\tUsed\tPriority\n"
+    SWAP_BYTES = 40 * 1024 * 1024
+
+    def run_script(self, *, device: str, target: str = "snapshot", kind: str = "file",
+                   failing: str = "") -> tuple[subprocess.CompletedProcess, list[str], bytes]:
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            swap = base / "swapfile"
+            with swap.open("wb") as stream:
+                stream.write(b"previous contents")
+                stream.truncate(self.SWAP_BYTES)
+            swaps = base / "swaps"
+            swaps.write_text(self.HEADER + f"{swap}\t{kind}\t40956\t0\t-1\n")
+            tools = base / "tools"
+            tools.mkdir()
+            log = base / "calls"
+            log.touch()
+            # `sudo` records the command. Only `dd` really runs, without the
+            # direct I/O flag that a tmpfs temp directory would refuse.
+            fakes = {
+                "findmnt": f"echo {device}\n",
+                "sudo": f"""echo "$*" >> '{log}'
+if [ "$1" = '{failing}' ]; then exit 1; fi
+case "$1" in
+  dmsetup) echo "0 312248287 {target} 1/2 3" ;;
+  dd)
+    args=()
+    for arg in "$@"; do
+      if [ "$arg" != oflag=direct ]; then args+=("$arg"); fi
+    done
+    exec "${{args[@]}}"
+    ;;
+esac
+""",
+            }
+            for name, body in fakes.items():
+                tool = tools / name
+                tool.write_text("#!/usr/bin/env bash\n" + body)
+                tool.chmod(0o755)
+            result = subprocess.run(
+                ["bash", str(self.SCRIPT), str(swaps)],
+                env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"},
+                capture_output=True, text=True, check=False, timeout=60,
+            )
+            commands = [line.split()[0] for line in log.read_text().splitlines()]
+            return result, commands, swap.read_bytes()
+
+    def test_swap_file_on_a_snapshot_is_written_in_full_and_reenabled(self):
+        result, commands, contents = self.run_script(device="/dev/mapper/cow-root")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(commands, ["dmsetup", "swapoff", "dd", "mkswap", "swapon"])
+        self.assertEqual(len(contents), self.SWAP_BYTES)
+        self.assertFalse(any(contents))
+        self.assertIn("Wrote out swap file", result.stdout)
+
+    def test_other_swap_layouts_are_left_alone(self):
+        untouched = (
+            ({"device": "/dev/nvme0n1p1"}, []),
+            ({"device": "/dev/mapper/cow-root", "kind": "partition"}, []),
+            ({"device": "/dev/mapper/vg-root", "target": "linear"}, ["dmsetup"]),
+        )
+        for arguments, expected in untouched:
+            with self.subTest(arguments):
+                result, commands, contents = self.run_script(**arguments)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(commands, expected)
+                self.assertTrue(contents.startswith(b"previous contents"))
+
+    def test_a_failed_command_fails_the_step(self):
+        for failing in ("dmsetup", "swapoff", "dd", "mkswap", "swapon"):
+            with self.subTest(failing):
+                result, commands, _ = self.run_script(
+                    device="/dev/mapper/cow-root", failing=failing,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(commands[-1], failing)
+                self.assertNotIn("Wrote out swap file", result.stdout)
+
+    def test_setup_action_prepares_swap_before_any_other_step(self):
+        action = Path(".github/actions/setup-rust-ci/action.yml").read_text()
+        steps = action.split("\n  steps:\n", 1)[1]
+        runs = re.findall(r"^ +(?:- )?(?:run|uses): (.+)$", steps, re.MULTILINE)
+        self.assertEqual(
+            runs[0], "bash .github/actions/setup-rust-ci/prewrite-snapshot-swap.sh",
+        )
+
+    def test_lint_prepares_the_swap_file_it_adds_after_setup(self):
+        workflow = Path(".github/workflows/ci.yml").read_text()
+        lint = re.search(r"(?ms)^  lint:\n(.*?)(?=^  [a-z][a-z0-9-]*:\n)", workflow)
+        self.assertIsNotNone(lint)
+        self.assertIn(
+            '&& sudo swapon "$ferrum_swap" \\\n'
+            "            && bash .github/actions/setup-rust-ci/prewrite-snapshot-swap.sh; then",
+            lint[1],
+        )
+
+
 def self_test() -> list[str]:
     suite = unittest.TestSuite(
         unittest.defaultTestLoader.loadTestsFromTestCase(case)
-        for case in (CompileTelemetryTests, SelectionTests, ContractTests, ReportTests, PipelineTests)
+        for case in (CompileTelemetryTests, SelectionTests, ContractTests, ReportTests, PipelineTests,
+                     SnapshotSwapTests)
     )
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     return [] if result.wasSuccessful() else ["unit CI selection/target self-tests failed"]
