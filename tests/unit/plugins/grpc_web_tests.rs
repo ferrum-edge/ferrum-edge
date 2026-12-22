@@ -660,11 +660,14 @@ async fn test_strips_client_supplied_x_grpc_web_mode_for_non_grpc_web() {
     let mut ctx = create_grpc_web_context("application/json");
     ctx.headers
         .insert("x-grpc-web-mode".to_string(), "text".to_string());
+    ctx.headers
+        .insert("x_grpc_web_mode".to_string(), "text".to_string());
 
     let result = plugin.on_request_received(&mut ctx).await;
     assert!(matches!(result, PluginResult::Continue));
     assert!(
-        !ctx.headers.contains_key("x-grpc-web-mode"),
+        !ctx.headers.contains_key("x-grpc-web-mode")
+            && !ctx.headers.contains_key("x_grpc_web_mode"),
         "client-supplied x-grpc-web-mode must be removed before backend dispatch"
     );
     assert!(
@@ -757,12 +760,14 @@ async fn test_before_proxy_rewrites_headers() {
         "application/grpc-web".to_string(),
     );
     headers.insert("x-grpc-web".to_string(), "1".to_string());
+    headers.insert("x_grpc_web".to_string(), "1".to_string());
 
     let result = plugin.before_proxy(&mut ctx, &mut headers).await;
     assert!(matches!(result, PluginResult::Continue));
     assert_eq!(headers.get("content-type").unwrap(), "application/grpc");
-    // x-grpc-web request header stripped
+    // x-grpc-web request header stripped, in every spelling a backend reads as it
     assert!(!headers.contains_key("x-grpc-web"));
+    assert!(!headers.contains_key("x_grpc_web"));
     // The mode stays in owner-scoped metadata; no wire marker is planted.
     assert!(!headers.contains_key("x-grpc-web-mode"));
     assert_eq!(ctx.metadata.get("grpc_web_mode").unwrap(), "binary");
@@ -1370,6 +1375,39 @@ fn split_request_trailer_frame_rejects_every_malicious_trailer_shape() {
             "{case}: must fail closed"
         );
     }
+}
+
+/// The gRPC-Web trailer frame refuses a reserved name in the underscore
+/// spelling a CGI-style backend reads as the same field, like the native
+/// trailer boundary, and keeps other underscore metadata.
+#[test]
+fn split_request_trailer_frame_rejects_underscore_spellings_of_reserved_names() {
+    let message = request_frame(0x00, b"ok");
+    for block in [
+        "x_api_key: k\r\n",
+        "content_type: application/grpc\r\n",
+        "content_encoding: gzip\r\n",
+        "user_agent: a\r\n",
+        "grpc_timeout: 1S\r\n",
+        "Grpc_Status: 0\r\n",
+        "x_grpc_web: 1\r\n",
+        "x_grpc_web_mode: text\r\n",
+        "early_data: 1\r\n",
+    ] {
+        let mut body = message.clone();
+        body.extend_from_slice(&request_frame(0x80, block.as_bytes()));
+        assert!(
+            ferrum_edge::_test_support::split_grpc_web_request_trailer_frame(&body).is_err(),
+            "{block:?} must be rejected in a gRPC-Web request trailer frame"
+        );
+    }
+
+    let mut valid = message;
+    valid.extend_from_slice(&request_frame(0x80, b"x_app_id: 42\r\n"));
+    assert!(matches!(
+        ferrum_edge::_test_support::split_grpc_web_request_trailer_frame(&valid),
+        Ok(Some(_))
+    ));
 }
 
 #[test]

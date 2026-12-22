@@ -19730,7 +19730,7 @@ pub mod _test_support {
             eager.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager, name);
         }
         if let Some(u) = username {
             eager.insert("x-consumer-username".to_string(), u.to_string());
@@ -19847,7 +19847,7 @@ pub mod _test_support {
             eager_map.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager_map.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager_map, name);
         }
         if let Some(u) = username {
             eager_map.insert("x-consumer-username".to_string(), u.to_string());
