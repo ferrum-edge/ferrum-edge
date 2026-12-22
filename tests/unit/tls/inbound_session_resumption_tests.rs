@@ -1,15 +1,18 @@
-//! Inbound CRL enforcement must survive session resumption (issue #6538).
+//! A listener that verifies client certificates must not resume sessions.
 //!
 //! A resumed TLS 1.2 or TLS 1.3 handshake restores the client certificate chain
 //! from the session and never calls the client-certificate verifier, so it also
-//! skips the verifier's CRL `nextUpdate` check. These tests drive the
-//! production frontend (proxy HTTPS/H2, TCP+TLS, admin HTTPS, CP gRPC) and mesh
-//! inbound builders: they prime a session while the CRL is valid, then move a
-//! controlled rustls clock past `nextUpdate` and reconnect with the same
-//! client session store. The reconnect must be refused. The controls show that
-//! a listener without CRLs still resumes, so the tests can tell a full
-//! handshake from a resumed one. The HTTP/3 builder is covered in
-//! `src/http3/server.rs`, because its rustls conversion is private.
+//! skips the certificate's validity period and the verifier's CRL `nextUpdate`
+//! check (issue #6538). These tests drive the production frontend (proxy
+//! HTTPS/H2, TCP+TLS, admin HTTPS, CP gRPC) and mesh inbound builders: they
+//! prime a session while the client is acceptable, then move a controlled
+//! rustls clock past the client certificate's `notAfter` or the CRL's
+//! `nextUpdate` and reconnect with the same client session store. The reconnect
+//! must be refused. The controls show that a listener without client
+//! certificates still resumes, so the tests can tell a full handshake from a
+//! resumed one. The HTTP/3 builder is covered in `src/http3/server.rs`, because
+//! its rustls conversion is private, and the running listeners in
+//! `tests/integration/frontend_tls_sessions/`.
 
 use std::io::{Cursor, Read, Write};
 use std::path::PathBuf;
@@ -32,7 +35,7 @@ use rustls::{CertificateError, ClientConnection, HandshakeKind, ServerConnection
 use tempfile::TempDir;
 use time::{Duration as TimeDuration, OffsetDateTime};
 
-const HOST: &str = "frontend.crl-resumption.test";
+const HOST: &str = "frontend.session-resumption.test";
 const VERSIONS: [&rustls::SupportedProtocolVersion; 2] =
     [&rustls::version::TLS12, &rustls::version::TLS13];
 
@@ -60,13 +63,16 @@ struct Pki {
 }
 
 impl Pki {
-    fn new() -> Self {
+    /// A client certificate that is valid now and expires after
+    /// `client_lifetime`.
+    fn new(client_lifetime: TimeDuration) -> Self {
+        let now = OffsetDateTime::now_utc();
         let dir = TempDir::new().expect("tempdir");
         let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("CA key");
         let mut ca = CertificateParams::new(Vec::<String>::new()).expect("CA params");
         ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         ca.distinguished_name
-            .push(DnType::CommonName, "inbound CRL resumption CA");
+            .push(DnType::CommonName, "inbound session resumption CA");
         ca.key_usages = vec![
             KeyUsagePurpose::KeyCertSign,
             KeyUsagePurpose::CrlSign,
@@ -82,8 +88,10 @@ impl Pki {
             .expect("server cert");
         let client_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client key");
         let mut client_params =
-            CertificateParams::new(vec!["client.crl-resumption.test".to_string()])
+            CertificateParams::new(vec!["client.session-resumption.test".to_string()])
                 .expect("client params");
+        client_params.not_before = now - TimeDuration::hours(1);
+        client_params.not_after = now + client_lifetime;
         client_params
             .distinguished_name
             .push(DnType::CommonName, "resuming client");
@@ -107,7 +115,7 @@ impl Pki {
             client_chain: vec![client_cert.der().clone()],
             client_key: client_key.serialize_der(),
             issuer,
-            now: OffsetDateTime::now_utc(),
+            now,
         }
     }
 
@@ -162,15 +170,18 @@ impl Pki {
         Arc::new(config)
     }
 
+    /// The static (no live reload) frontend builder. `client_auth` configures
+    /// the client CA bundle.
     fn frontend(
         &self,
         version: &'static rustls::SupportedProtocolVersion,
+        client_auth: bool,
         crls: &[CertificateRevocationListDer<'static>],
     ) -> (Arc<rustls::ServerConfig>, Arc<Clock>) {
         let built = load_tls_config_with_client_auth(
             Self::path(&self.server_cert),
             Self::path(&self.server_key),
-            Some(Self::path(&self.client_ca)),
+            client_auth.then(|| Self::path(&self.client_ca)),
             false,
             &Self::policy(version),
             30,
@@ -216,7 +227,8 @@ impl Pki {
         (Arc::new(config), clock)
     }
 
-    fn expire(&self, clock: &Clock) {
+    /// Past the CRL's `nextUpdate` and the end of a few-seconds certificate.
+    fn two_minutes_later(&self, clock: &Clock) {
         clock.0.store(
             (self.now + TimeDuration::minutes(2)).unix_timestamp() as u64,
             Ordering::Relaxed,
@@ -266,27 +278,34 @@ fn connect(
     Ok((client, server))
 }
 
-fn assert_expired_crl(error: rustls::Error, surface: &str) {
-    assert!(
-        matches!(
-            error,
-            rustls::Error::InvalidCertificate(
-                CertificateError::ExpiredRevocationListContext { .. }
-            ) | rustls::Error::InvalidCertificate(CertificateError::ExpiredRevocationList)
-        ),
-        "{surface}: a reconnect after the CRL's nextUpdate must fail the CRL expiry check, got {error:?}"
-    );
+fn is_expired_crl(error: &rustls::Error) -> bool {
+    matches!(
+        error,
+        rustls::Error::InvalidCertificate(
+            CertificateError::ExpiredRevocationList
+                | CertificateError::ExpiredRevocationListContext { .. }
+        )
+    )
 }
 
-/// Prime a session before `nextUpdate`, then reconnect after it. A resumed
-/// session would skip the verifier, so the reconnect must instead be a full
-/// handshake that the expired CRL refuses. A connection established before the
-/// expiry keeps working.
-fn assert_crl_expiry_refuses_reconnect(
+fn is_expired_certificate(error: &rustls::Error) -> bool {
+    matches!(
+        error,
+        rustls::Error::InvalidCertificate(
+            CertificateError::Expired | CertificateError::ExpiredContext { .. }
+        )
+    )
+}
+
+/// Prime a session while the client is acceptable, then reconnect two minutes
+/// later. A resumed session would skip the verifier, so the reconnect must
+/// instead be a full handshake that the verifier refuses for `expected`. A
+/// connection established before then keeps working.
+fn assert_late_reconnect_is_refused(
     pki: &Pki,
     version: &'static rustls::SupportedProtocolVersion,
-    server: Arc<rustls::ServerConfig>,
-    clock: &Clock,
+    (server, clock): (Arc<rustls::ServerConfig>, Arc<Clock>),
+    expected: fn(&rustls::Error) -> bool,
     surface: &str,
 ) {
     let client = pki.client(version);
@@ -296,18 +315,21 @@ fn assert_crl_expiry_refuses_reconnect(
     assert_eq!(
         second.handshake_kind(),
         Some(HandshakeKind::Full),
-        "{surface} {version:?}: a CRL-enforcing listener must not resume sessions"
+        "{surface} {version:?}: a listener that verifies client certificates must not resume"
     );
 
-    pki.expire(clock);
-    let error = connect(client, server).expect_err("expired CRL refuses the reconnect");
-    assert_expired_crl(error, surface);
+    pki.two_minutes_later(&clock);
+    let error = connect(client, server).expect_err("the late reconnect must be refused");
+    assert!(
+        expected(&error),
+        "{surface} {version:?}: the late reconnect was refused for the wrong reason: {error:?}"
+    );
 
     established
         .writer()
         .write_all(b"in-flight")
         .expect("existing write");
-    exchange(&mut established, &mut peer).expect("existing session survives CRL expiry");
+    exchange(&mut established, &mut peer).expect("the existing session keeps working");
     let mut payload = [0u8; 9];
     peer.reader()
         .read_exact(&mut payload)
@@ -315,8 +337,7 @@ fn assert_crl_expiry_refuses_reconnect(
     assert_eq!(&payload, b"in-flight");
 }
 
-/// Without enforced CRLs nothing can expire, so the listener keeps resuming.
-/// This also proves the client above was able to resume had the server let it.
+/// The control: the same client does resume when the listener lets it.
 fn assert_resumes(
     pki: &Pki,
     version: &'static rustls::SupportedProtocolVersion,
@@ -329,26 +350,60 @@ fn assert_resumes(
     assert_eq!(
         resumed.handshake_kind(),
         Some(HandshakeKind::Resumed),
-        "{surface} {version:?}: a listener without CRLs keeps session resumption"
+        "{surface} {version:?}: a listener without client certificates keeps session resumption"
     );
+}
+
+#[test]
+fn frontend_mtls_reconnect_after_the_client_certificate_expired_is_refused() {
+    for version in VERSIONS {
+        let pki = Pki::new(TimeDuration::seconds(5));
+        assert_late_reconnect_is_refused(
+            &pki,
+            version,
+            pki.frontend(version, true, &[]),
+            is_expired_certificate,
+            "frontend mTLS",
+        );
+    }
 }
 
 #[test]
 fn frontend_mtls_reconnect_after_crl_next_update_is_refused_without_live_reload() {
     for version in VERSIONS {
-        let pki = Pki::new();
-        let crls = pki.crls();
-        let (server, clock) = pki.frontend(version, &crls);
-        assert_crl_expiry_refuses_reconnect(&pki, version, server, &clock, "frontend mTLS");
+        let pki = Pki::new(TimeDuration::days(1));
+        assert_late_reconnect_is_refused(
+            &pki,
+            version,
+            pki.frontend(version, true, &pki.crls()),
+            is_expired_crl,
+            "frontend mTLS",
+        );
     }
 }
 
 #[test]
-fn frontend_mtls_without_crls_still_resumes() {
+fn frontend_without_client_certificates_still_resumes() {
     for version in VERSIONS {
-        let pki = Pki::new();
-        let (server, _clock) = pki.frontend(version, &[]);
-        assert_resumes(&pki, version, server, "frontend mTLS");
+        let pki = Pki::new(TimeDuration::days(1));
+        let (server, _clock) = pki.frontend(version, false, &[]);
+        assert_resumes(&pki, version, server, "frontend");
+    }
+}
+
+#[test]
+fn mesh_operator_ca_reconnect_after_the_client_certificate_expired_is_refused() {
+    for version in VERSIONS {
+        for client_auth in [MeshClientAuth::Required, MeshClientAuth::Optional] {
+            let pki = Pki::new(TimeDuration::seconds(5));
+            assert_late_reconnect_is_refused(
+                &pki,
+                version,
+                pki.mesh(version, &[], client_auth),
+                is_expired_certificate,
+                "mesh operator-CA",
+            );
+        }
     }
 }
 
@@ -356,21 +411,63 @@ fn frontend_mtls_without_crls_still_resumes() {
 fn mesh_operator_ca_reconnect_after_crl_next_update_is_refused() {
     for version in VERSIONS {
         for client_auth in [MeshClientAuth::Required, MeshClientAuth::Optional] {
-            let pki = Pki::new();
-            let crls = pki.crls();
-            let (server, clock) = pki.mesh(version, &crls, client_auth);
-            assert_crl_expiry_refuses_reconnect(&pki, version, server, &clock, "mesh operator-CA");
+            let pki = Pki::new(TimeDuration::days(1));
+            assert_late_reconnect_is_refused(
+                &pki,
+                version,
+                pki.mesh(version, &pki.crls(), client_auth),
+                is_expired_crl,
+                "mesh operator-CA",
+            );
         }
     }
 }
 
 #[test]
-fn mesh_operator_ca_without_crls_still_resumes() {
+fn mesh_without_client_certificates_still_resumes() {
     for version in VERSIONS {
-        let pki = Pki::new();
-        let (server, _clock) = pki.mesh(version, &[], MeshClientAuth::Required);
-        assert_resumes(&pki, version, server, "mesh operator-CA");
+        let pki = Pki::new(TimeDuration::days(1));
+        let (server, _clock) = pki.mesh(version, &[], MeshClientAuth::None);
+        assert_resumes(&pki, version, server, "mesh inbound");
     }
+}
+
+/// Every function that installs a client-certificate verifier in a
+/// `ServerConfig` must also turn session resumption off, so a new listener
+/// cannot leave it on.
+#[test]
+fn every_client_certificate_verifier_install_disables_resumption() {
+    const INSTALL: &str = ".with_client_cert_verifier(";
+    let mut installs = 0;
+    let mut stack = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read source directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|extension| extension != "rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("read source file");
+            for (at, _) in source.match_indices(INSTALL) {
+                installs += 1;
+                let rest = &source[at..];
+                let body = &rest[..rest.find("\n}\n").expect("end of the function")];
+                assert!(
+                    body.contains("disable_server_session_resumption("),
+                    "{} installs a client-certificate verifier without calling \
+                     tls::disable_server_session_resumption in the same function",
+                    path.display()
+                );
+            }
+        }
+    }
+    assert!(
+        installs >= 4,
+        "the scan found only {installs} verifier installs, so it no longer matches the source"
+    );
 }
 
 /// The SPIFFE verifier reads the enforced CRL records and peer trust bundles
@@ -379,7 +476,7 @@ fn mesh_operator_ca_without_crls_still_resumes() {
 /// enforced at build time.
 #[test]
 fn mesh_spiffe_verifier_listener_disables_every_resumption_mechanism() {
-    let pki = Pki::new();
+    let pki = Pki::new(TimeDuration::days(1));
     let identity =
         load_mesh_server_identity(Pki::path(&pki.server_cert), Pki::path(&pki.server_key), 30)
             .expect("mesh server identity");
@@ -416,7 +513,7 @@ fn mesh_spiffe_verifier_listener_disables_every_resumption_mechanism() {
 /// cert-less client complete the handshake.
 #[test]
 fn mesh_required_client_auth_refuses_a_verifier_that_admits_cert_less_clients() {
-    let pki = Pki::new();
+    let pki = Pki::new(TimeDuration::days(1));
     let identity =
         load_mesh_server_identity(Pki::path(&pki.server_cert), Pki::path(&pki.server_key), 30)
             .expect("mesh server identity");

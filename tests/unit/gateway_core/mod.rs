@@ -132,6 +132,7 @@ mod http3_shutdown_budget_tests;
 mod http3_shutdown_goaway_tests;
 mod http3_websocket_tests;
 mod https_to_plaintext_tests;
+mod ingress_request_header_spelling_tests;
 mod injector_sidecar_image_tests;
 mod injector_sidecar_metrics_tests;
 mod injector_workload_identity_tests;

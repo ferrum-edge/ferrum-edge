@@ -43,7 +43,9 @@ pub struct PoolConfig {
     pub idle_timeout_seconds: u64,
     pub enable_http_keep_alive: bool,
     /// Controls HTTP/2 keep-alive PING frames on backend connections.
-    /// When true, reqwest sends periodic PING frames to keep HTTP/2 connections alive.
+    /// When true, every pooled backend HTTP/2 connection is pinged at the
+    /// keep-alive interval, idle connections included, and closed when the
+    /// PING goes unanswered for the keep-alive timeout.
     /// HTTP/2 itself is auto-negotiated via ALPN on HTTPS connections — this does NOT
     /// force h2c (cleartext HTTP/2) via http2_prior_knowledge().
     pub enable_http2: bool,

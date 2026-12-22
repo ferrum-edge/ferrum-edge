@@ -2512,6 +2512,7 @@ fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate
         "error.lifetime_expired()",
         "error.is_stream_credit_timeout()",
         "error.route_deadline_expiry().is_some()",
+        "error.is_request_rejected_by_backend()",
         "H3RequestStreamOpenFailure::HeaderSectionTooLarge",
         "H3RequestStreamOpenFailure::StreamTerminatedByBackend",
     ] {
@@ -4644,6 +4645,11 @@ fn streaming_h2_arm_uses_the_tested_body_regime() {
 // would let a client name one of those assertions and have the gateway strip
 // it. Each raw-header capture therefore confines the nominations first
 // (`proxy::headers::confine_connection_nominated_request_headers`).
+//
+// The same step normalizes the fields the gateway reads by one exact name:
+// alternate spellings of `Content-Type` and `Content-Encoding` are dropped, and
+// `Early-Data` is owned by the frontend. Both run on the block that is stored,
+// after the confinement, so every later reader of the request sees the result.
 
 /// `(frontend, source file, function-body raw-header capture)`.
 const RAW_HEADER_INGRESS_SITES: &[(&str, &str, &str)] = &[
@@ -4660,10 +4666,17 @@ const RAW_HEADER_INGRESS_SITES: &[(&str, &str, &str)] = &[
 ];
 
 /// How many lines above the capture the confinement call may sit.
-const CONNECTION_CONFINEMENT_WINDOW_LINES: usize = 8;
+const CONNECTION_CONFINEMENT_WINDOW_LINES: usize = 20;
+
+/// The calls every raw-header capture makes on the client block, in order.
+const RAW_HEADER_INGRESS_NORMALIZATION: &[&str] = &[
+    "confine_connection_nominated_request_headers(",
+    "drop_request_representation_header_aliases(",
+    "_early_data_request_header(",
+];
 
 #[test]
-fn every_raw_header_ingress_confines_connection_nominations_first() {
+fn every_raw_header_ingress_normalizes_the_client_block_first() {
     for (frontend, file, capture) in RAW_HEADER_INGRESS_SITES {
         let text = source(file);
         let needle = format!("    {capture}");
@@ -4680,13 +4693,21 @@ fn every_raw_header_ingress_confines_connection_nominations_first() {
             "{frontend}: `{file}` must capture the client header block exactly once"
         );
         let start = sites[0].saturating_sub(CONNECTION_CONFINEMENT_WINDOW_LINES);
-        let window = &lines[start..sites[0]];
-        assert!(
-            window
+        let window: Vec<&str> = lines[start..sites[0]]
+            .iter()
+            .copied()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        let mut next = 0;
+        for call in RAW_HEADER_INGRESS_NORMALIZATION {
+            let found = window[next..]
                 .iter()
-                .any(|line| line.contains("confine_connection_nominated_request_headers(")),
-            "{frontend}: `{file}` must confine `Connection` nominations before the capture"
-        );
+                .position(|line| line.contains(call))
+                .unwrap_or_else(|| {
+                    panic!("{frontend}: `{file}` must call `{call}..)` in order before the capture")
+                });
+            next += found + 1;
+        }
     }
 
     // Every function-body capture in production sources is listed above.
@@ -4869,6 +4890,22 @@ fn h1_h2_early_data_method_gate_matches_the_wire_method() {
     assert!(
         !body.contains("early_data_methods.contains(&method)"),
         "H1/H2 must not gate 0-RTT on the policy method, which is `GET` for an RFC 8441 WebSocket"
+    );
+    // The relayed field is classified once, at ingress. Reading it again at the
+    // gate would bring back a second rule about its value or its spelling.
+    let classify_needle = "own_upstream_early_data_request_header(req.headers_mut())";
+    assert_eq!(
+        body.matches(classify_needle).count(),
+        1,
+        "H1/H2 must classify a relayed `Early-Data` field exactly once"
+    );
+    assert!(
+        !body.contains(".get(\"early-data\")"),
+        "H1/H2 must not read `Early-Data` by name after the ingress classification"
+    );
+    assert!(
+        body.find(classify_needle) < body.find(gate_needle),
+        "H1/H2 must classify early data before the method gate"
     );
     let rewrite = body.find(rewrite_needle).unwrap_or(usize::MAX);
     let wire = body.find(wire_needle).unwrap_or(0);

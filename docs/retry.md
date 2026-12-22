@@ -11,6 +11,7 @@ Ferrum Edge provides configurable retry logic for failed backend requests. Retri
   - [Connection Failures](#connection-failures)
   - [Reqwest Protocol NACKs (HTTP/2, buffered uploads)](#reqwest-protocol-nacks-http2-buffered-uploads)
   - [Native gRPC Protocol NACKs](#native-grpc-protocol-nacks)
+  - [HTTP/3 Rejected Requests](#http3-rejected-requests)
   - [HTTP Status Code Failures](#http-status-code-failures)
   - [Method Filtering](#method-filtering)
 - [Backoff Strategies](#backoff-strategies)
@@ -125,6 +126,19 @@ independent protocol replay, no gRPC replay occurs without effective retries or
 when `retry_on_connect_failure` is false. Unreplayable streaming uploads, failures
 after response headers, and other resets such as `INTERNAL_ERROR` after request
 DATA was accepted do not qualify for this pre-wire exception.
+
+### HTTP/3 Rejected Requests
+
+A native HTTP/3 backend that ends a request's stream with `H3_REQUEST_REJECTED`
+before the response head did not process the request (RFC 9114 §4.1.1): it is
+HTTP/3's counterpart of `REFUSED_STREAM`, and usually means the backend is
+draining or at its request limit. When the gateway still holds the whole request
+body, the failure is the pre-wire `connection_pool_error` class, so
+`retry_on_connect_failure` permits replay of any method without adding it to
+`retryable_methods`. Replays consume the proxy's `max_retries` budget and
+configured backoff and may rotate upstream targets. The connection stays pooled,
+and the target keeps its HTTP/3 capability. A streamed upload is not replayed,
+and no other stream error code qualifies.
 
 ### HTTP Status Code Failures
 

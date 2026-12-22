@@ -1086,6 +1086,34 @@ async fn test_kafka_logging_rejects_oversize_entry_when_channel_has_capacity() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_kafka_logging_shortens_an_oversize_entry_and_a_long_key() {
+    let plugin = KafkaLogging::new(
+        &json!({
+            "broker_list": "localhost:19092",
+            "topic": "test",
+            "buffer_capacity": 16,
+            "max_entry_bytes": 4096,
+            "buffer_max_bytes": 16384,
+            "key_field": "consumer_username",
+            "flush_timeout_seconds": 1
+        }),
+        &default_http_client(),
+    )
+    .unwrap();
+    start_kafka_logging(&plugin);
+
+    let mut huge = create_test_transaction_summary();
+    huge.request_path = format!("/{}", "\"".repeat(8192));
+    huge.consumer_username = Some("é".repeat(8192));
+    plugin.log(&huge).await;
+
+    let snap = plugin.snapshot();
+    assert_eq!(snap.entry_oversize_total, 0, "{snap:?}");
+    assert_eq!(snap.ferrum_dropped_total, 0, "{snap:?}");
+    plugin.finalize().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_kafka_logging_byte_budget_saturation_and_release() {
     let plugin = KafkaLogging::new(
         &json!({
@@ -1094,7 +1122,10 @@ async fn test_kafka_logging_byte_budget_saturation_and_release() {
             "buffer_capacity": 32,
             "max_entry_bytes": 512,
             "buffer_max_bytes": 512,
-            "flush_timeout_seconds": 1
+            // No broker answers: the admitted record must expire inside the
+            // flush budget for its lease to come back.
+            "message_timeout_ms": 1000,
+            "flush_timeout_seconds": 5
         }),
         &default_http_client(),
     )

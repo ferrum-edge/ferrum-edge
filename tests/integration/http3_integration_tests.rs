@@ -176,6 +176,12 @@ mod backend_stream_credit;
 #[path = "http3_backend_client/request_fault_pool_retention_tests.rs"]
 mod backend_request_fault_pool_retention;
 
+// A native-H3 backend that ends one request early (an early answer, a request it
+// rejects) or drains its connection. A submodule so the existing
+// `http3_integration_tests` shard filter runs it.
+#[path = "http3_backend_client/early_stream_end_and_drain_tests.rs"]
+mod backend_early_stream_end_and_drain;
+
 // Request header sections exceeding a native HTTP/3 backend's advertised
 // `SETTINGS_MAX_FIELD_SECTION_SIZE` return 431 (or gRPC RESOURCE_EXHAUSTED)
 // and leave the circuit breaker closed across every native-H3 dispatch path.
@@ -186,6 +192,13 @@ mod backend_header_section_too_large;
 // submodule so the existing `http3_integration_tests` shard filter runs it.
 #[path = "http3_frontend/client_write_stall_tests.rs"]
 mod frontend_client_write_stall;
+
+// Native gRPC over the HTTP/3 frontend, on both the native HTTP/3 backend relay
+// and the HTTP/2 bridge: the logged terminal status and `ai_request_guard`'s
+// prefix peek. A submodule so the existing `http3_integration_tests` shard
+// filter runs it.
+#[path = "http3_backend_client/grpc_relay_tests.rs"]
+mod backend_grpc_relay;
 
 // The opt-in post-quantum hybrid group on the HTTPS and HTTP/3 listeners
 // (issue #8097). A submodule so the existing `http3_integration_tests` shard
