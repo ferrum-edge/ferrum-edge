@@ -219,7 +219,9 @@ pub const INVENTORY: &[CryptoOperation] = &[
         disposition: Disposition::ModuleRoutable,
         rationale: "the `fips` feature selects sqlx/tls-rustls-aws-lc-rs and the `crypto-ring` \
                     feature that would otherwise keep sqlx-core on ring is mutually exclusive \
-                    with it",
+                    with it; vendored sqlx-core patch 003 also routes through \
+                    CryptoProvider::get_default() and refuses a non-FIPS process default on a \
+                    fips build",
     },
     CryptoOperation {
         operation: "MongoDB config database",

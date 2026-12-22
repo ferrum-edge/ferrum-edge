@@ -819,36 +819,186 @@ async fn test_canonical_post_json_still_enforces_policy() {
     assert_reject(result, Some(400));
 }
 
-#[tokio::test]
-async fn test_graphql_enforces_limits_for_json_substring_content_types() {
-    let plugin = create_plugin("graphql", &json!({"max_depth": 1}))
+/// Runs `before_proxy` for one otherwise acceptable request sent with
+/// `content_type`.
+async fn evaluate_with_content_type(content_type: &str) -> (bool, PluginResult) {
+    let plugin = create_plugin("graphql", &json!({"max_depth": 10}))
         .unwrap()
         .unwrap();
-    let query = "{ user { posts { comments { text } } } }";
+    let mut ctx = create_graphql_context("{ user { id } }", None);
+    ctx.headers
+        .insert("content-type".to_string(), content_type.to_string());
+    let mut headers = ctx.headers.clone();
+    let buffers = plugin.should_buffer_request_body(&ctx);
+    (buffers, plugin.before_proxy(&mut ctx, &mut headers).await)
+}
 
+#[tokio::test]
+async fn only_json_media_types_are_inspectable() {
     for content_type in [
+        "application/x-www-form-urlencoded; x=json",
+        "application/x-www-form-urlencoded x+json",
+        "multipart/form-data; boundary=json",
+        "application/graphql; x=json",
+        "text/plain; note=application/json",
         "application/jsonp",
         "application/notjson",
         "text/application/json",
         "application/json-seq",
+        "text/json",
+        "+json",
+        "json",
+        "",
     ] {
-        let mut ctx = create_graphql_context(query, None);
-        ctx.headers
-            .insert("content-type".to_string(), content_type.to_string());
-        let mut headers = HashMap::new();
-        headers.insert("content-type".to_string(), content_type.to_string());
-
-        assert!(
-            plugin.should_buffer_request_body(&ctx),
-            "{content_type} must trigger GraphQL request-body buffering"
-        );
-        let result = plugin.before_proxy(&mut ctx, &mut headers).await;
-        assert_reject(result, Some(400));
-        assert!(
-            ctx.metadata.contains_key("graphql_depth"),
-            "{content_type} must be parsed as GraphQL JSON"
-        );
+        let (buffers, result) = evaluate_with_content_type(content_type).await;
+        assert!(!buffers, "{content_type:?} must not enable buffering");
+        assert_uninspectable_reject(result);
     }
+}
+
+#[tokio::test]
+async fn json_media_types_with_utf8_parameters_are_inspectable() {
+    for content_type in [
+        "application/json",
+        "Application/JSON",
+        "application/json;",
+        "application/json; charset=utf-8",
+        "application/json; charset=\"UTF-8\"",
+        "application/json; x=y",
+        "application/graphql+json",
+        "application/vnd.api+json; charset=utf8",
+    ] {
+        let (buffers, result) = evaluate_with_content_type(content_type).await;
+        assert!(buffers, "{content_type:?} must enable buffering");
+        assert_continue(result);
+    }
+}
+
+#[tokio::test]
+async fn json_under_another_charset_is_uninspectable() {
+    for content_type in [
+        "application/json; charset=utf-7",
+        "application/json; charset=utf-16",
+        "application/json; x=y; charset=shift_jis",
+    ] {
+        let (_, result) = evaluate_with_content_type(content_type).await;
+        assert_uninspectable_reject(result);
+    }
+}
+
+/// Runs `before_proxy` for an acceptable JSON body sent with `query` in the URL.
+async fn evaluate_with_url_query(query: &str) -> PluginResult {
+    let plugin = create_plugin("graphql", &json!({"max_depth": 10}))
+        .unwrap()
+        .unwrap();
+    let mut ctx = create_graphql_context("{ ping }", None);
+    ctx.set_raw_query_string(query.to_string());
+    let mut headers = make_graphql_headers();
+    plugin.before_proxy(&mut ctx, &mut headers).await
+}
+
+#[tokio::test]
+async fn graphql_parameters_in_the_url_of_a_post_are_refused() {
+    for query in [
+        "query=%7Bping%7D",
+        "operationName=A",
+        "variables=%7B%7D",
+        "extensions=%7B%7D",
+        "query",
+        "%71uery=x",
+        "Query=x",
+        "operationname=A",
+        "+query=x",
+        "query+=x",
+        "a=1&query=x",
+        "a=1;query=x",
+        "a;query=x",
+        "query;a=1",
+        "variables[id]=1",
+        "variables%5Bid%5D=1",
+        "%5Bquery%5D=x",
+        "query%00a=x",
+        "que%7=x",
+    ] {
+        assert_uninspectable_reject(evaluate_with_url_query(query).await);
+    }
+}
+
+#[tokio::test]
+async fn unrelated_url_parameters_on_a_post_are_accepted() {
+    for query in [
+        "",
+        "&",
+        "op=GetUser",
+        "opname=GetUser&trace=1",
+        "query_id=1",
+        "myquery=1",
+        "note=query",
+        "note=query%3Dx",
+        "a%20b=1&c+d=2",
+        "rate=100%",
+    ] {
+        assert_continue(evaluate_with_url_query(query).await);
+    }
+}
+
+/// A query rule runs after `before_proxy`, so the final phase reads the query
+/// the backend receives even when the envelope is unchanged.
+#[tokio::test]
+async fn a_query_rule_that_adds_a_graphql_parameter_is_refused_in_the_final_phase() {
+    for (rule_key, refused) in [("query", true), ("tenant", false)] {
+        let graphql = create_plugin("graphql", &json!({"max_depth": 10}))
+            .unwrap()
+            .unwrap();
+        let transformer = create_plugin(
+            "request_transformer",
+            &json!({"rules": [{
+                "operation": "add",
+                "target": "query",
+                "key": rule_key,
+                "value": "x"
+            }]}),
+        )
+        .unwrap()
+        .unwrap();
+        let mut ctx = create_graphql_context("{ ping }", None);
+        ctx.set_raw_query_string("a=1".to_string());
+        let mut headers = make_graphql_headers();
+        assert_continue(graphql.before_proxy(&mut ctx, &mut headers).await);
+        assert_continue(transformer.before_proxy(&mut ctx, &mut headers).await);
+
+        let envelope = ctx.metadata.get("request_body").cloned().unwrap();
+        let result = graphql
+            .on_final_request_body_with_context(&mut ctx, &headers, envelope.as_bytes())
+            .await;
+        if refused {
+            assert_uninspectable_reject(result);
+        } else {
+            assert_continue(result);
+        }
+    }
+}
+
+/// The same for the media type: an unchanged envelope under a changed
+/// `Content-Type` is not the representation that was inspected.
+#[tokio::test]
+async fn an_unchanged_envelope_under_another_content_type_is_refused_in_the_final_phase() {
+    let plugin = create_plugin("graphql", &json!({"max_depth": 10}))
+        .unwrap()
+        .unwrap();
+    let mut ctx = create_graphql_context("{ ping }", None);
+    let mut headers = make_graphql_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+
+    headers.insert(
+        "content-type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    );
+    let envelope = ctx.metadata.get("request_body").cloned().unwrap();
+    let result = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, envelope.as_bytes())
+        .await;
+    assert_uninspectable_reject(result);
 }
 
 #[tokio::test]

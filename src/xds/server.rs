@@ -1,9 +1,9 @@
 use crate::fips::approved::Sha256;
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use tokio_stream::StreamExt;
@@ -80,6 +80,108 @@ impl XdsStreamConfig {
     }
 }
 
+/// What one ADS stream learned from its client's `Node.metadata`: the workload
+/// identity, the waypoint name, and the negotiated capabilities.
+///
+/// Owned by the SotW/Delta stream task, never by a map keyed by node: two
+/// streams of one node can overlap (an old and a new data plane during a
+/// rollout, a reconnect racing its predecessor's teardown, SotW beside Delta),
+/// and each must keep the wire contract it declared itself (issue #8088).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct XdsStreamNodeMetadata {
+    /// Needed for Sidecar narrowing and the un-narrowed local-inbound-service
+    /// view when `Node.id` is not a SPIFFE id.
+    workload_spiffe_id: Option<String>,
+    waypoint_name: Option<String>,
+    /// One value rather than parallel booleans: the flags select different
+    /// inventories and wire shapes, so applying some and dropping others would
+    /// serve a slice this data plane did not ask for.
+    scoping: XdsNodeScoping,
+}
+
+impl From<crate::xds::carrier::XdsNodeMetadata> for XdsStreamNodeMetadata {
+    fn from(metadata: crate::xds::carrier::XdsNodeMetadata) -> Self {
+        let scoping = XdsNodeScoping::from(&metadata);
+        Self {
+            workload_spiffe_id: metadata
+                .workload_spiffe_id
+                .filter(|value| !value.trim().is_empty()),
+            waypoint_name: metadata
+                .waypoint_name
+                .filter(|value| !value.trim().is_empty()),
+            scoping,
+        }
+    }
+}
+
+/// The per-stream inputs every ADS response is built from.
+#[derive(Clone, Copy)]
+struct XdsStreamContext<'a> {
+    /// [`xds_snapshot_cache_key`] of this stream.
+    cache_key: &'a str,
+    /// This stream's own key in the shared nonce tracker.
+    nonce_key: &'a str,
+    node_id: &'a str,
+    metadata: &'a XdsStreamNodeMetadata,
+}
+
+#[cfg(test)]
+impl<'a> XdsStreamContext<'a> {
+    fn for_test_node(node_id: &'a str, metadata: &'a XdsStreamNodeMetadata) -> Self {
+        Self {
+            cache_key: node_id,
+            nonce_key: node_id,
+            node_id,
+            metadata,
+        }
+    }
+}
+
+/// Snapshot cache key: the node state key (the tenant and principal boundary)
+/// plus everything the stream declared that shapes its snapshot.
+///
+/// Streams with equal inputs share one cached snapshot, so a large fleet pays
+/// for one per node and capability set, not one per stream. The exhaustive
+/// destructuring makes a new capability flag a compile error here until it is
+/// part of the key.
+fn xds_snapshot_cache_key(state_key: &str, metadata: &XdsStreamNodeMetadata) -> String {
+    let XdsStreamNodeMetadata {
+        workload_spiffe_id,
+        waypoint_name,
+        scoping:
+            XdsNodeScoping {
+                ambient_udp_source_scoping,
+                node_waypoint_capture_scoping,
+                sidecar_http_routes,
+                service_waypoint_http_routes,
+                service_waypoint_l7_termination,
+                egress_admitted_workload_import,
+            },
+    } = metadata;
+    let mut hasher = Sha256::new();
+    for value in [
+        Some(state_key),
+        workload_spiffe_id.as_deref(),
+        waypoint_name.as_deref(),
+    ] {
+        // Presence and length prefixes keep client-supplied values from
+        // running into each other.
+        hasher.update([u8::from(value.is_some())]);
+        let value = value.unwrap_or_default();
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    }
+    hasher.update([
+        u8::from(*ambient_udp_source_scoping),
+        u8::from(*node_waypoint_capture_scoping),
+        u8::from(*sidecar_http_routes),
+        u8::from(*service_waypoint_http_routes),
+        u8::from(*service_waypoint_l7_termination),
+        u8::from(*egress_admitted_workload_import),
+    ]);
+    hex::encode(hasher.finalize())
+}
+
 /// Envoy ADS implementation for Phase B.
 #[derive(Clone)]
 pub struct XdsAdsServer {
@@ -98,24 +200,16 @@ pub struct XdsAdsServer {
     stream_channel_capacity: usize,
     snapshot_cache: Arc<XdsSnapshotCache>,
     nonce_tracker: Arc<XdsNonceTracker>,
+    /// Source of the per-stream `nonce_tracker` keys. xDS nonces are scoped to
+    /// one stream, so concurrent streams of one node must not share them: the
+    /// ACK of one would otherwise be refused as stale because the other was
+    /// sent a response in between.
+    next_stream_id: Arc<AtomicU64>,
     /// Shared ADS admission accounting (issue #3741). One controller per CP
     /// process, cloned by reference into every SotW and Delta stream so the two
     /// methods draw from ONE aggregate budget and cannot be split against each
     /// other.
     admission: XdsAdmissionController,
-    /// Per-node workload SPIFFE identities learned from the DP's `Node.metadata`
-    /// on the ADS stream. The CP keys snapshots by state key (namespace +
-    /// authenticated-principal digest + `Node.id`), so the workload SPIFFE —
-    /// needed to compute Sidecar-aware narrowing and the un-narrowed
-    /// local-inbound-service view — is recorded here when first seen and read
-    /// at snapshot-build time. Cleared when the node's last stream ends.
-    workload_identities: Arc<DashMap<String, String>>,
-    waypoint_names: Arc<DashMap<String, String>>,
-    /// Per-node cross-namespace inventory scoping learned from the DP's
-    /// `Node.metadata`. One entry per node that asked for ANY of the
-    /// cross-namespace inventories (Ambient UDP source evidence, NodeWaypoint
-    /// capture destinations); absent means the node asked for none.
-    node_scoping: Arc<DashMap<String, XdsNodeScoping>>,
     /// Per-stream bearer boundary. Network handlers set this on their cloned
     /// server after JWT verification; an explicit `ns` claim restricts the
     /// Ambient UDP source workload/policy superset to the claim's namespaces.
@@ -138,42 +232,44 @@ pub struct XdsAdsServer {
 /// Per-stream cleanup owner (issue #3741).
 ///
 /// Holds the [`XdsStreamPermit`] that carries this stream's total /
-/// namespace / principal reservation, and owns every node-scoped map entry the
-/// stream created. Dropping the guard releases the node registration first
-/// (cleaning node-scoped state when this was the node's last stream) and then
-/// drops the permit, which releases the aggregate reservation exactly once.
+/// namespace / principal reservation and node registration, this stream's
+/// share of its snapshot cache entry, and its nonce key. Dropping the guard
+/// removes exactly this stream's state: the shared snapshot only when no other
+/// stream uses the same cache key, never anything of a concurrent stream of
+/// the same node (issue #8088). It then drops the permit, which releases the
+/// aggregate reservation exactly once.
 ///
 /// The guard lives inside the spawned relay task, so an abort, a panic, a
 /// client disconnect, a receiver drop, and process shutdown all unwind through
 /// this `Drop` — no termination path needs an explicit release.
 struct XdsStreamGuard {
     node_state_key: Option<String>,
+    snapshot_cache_key: Option<String>,
+    nonce_key: String,
     permit: XdsStreamPermit,
     snapshot_cache: Arc<XdsSnapshotCache>,
     nonce_tracker: Arc<XdsNonceTracker>,
-    workload_identities: Arc<DashMap<String, String>>,
-    waypoint_names: Arc<DashMap<String, String>>,
-    node_scoping: Arc<DashMap<String, XdsNodeScoping>>,
 }
 
 impl XdsStreamGuard {
     fn new(
         permit: XdsStreamPermit,
+        nonce_key: String,
         snapshot_cache: Arc<XdsSnapshotCache>,
         nonce_tracker: Arc<XdsNonceTracker>,
-        workload_identities: Arc<DashMap<String, String>>,
-        waypoint_names: Arc<DashMap<String, String>>,
-        node_scoping: Arc<DashMap<String, XdsNodeScoping>>,
     ) -> Self {
         Self {
             node_state_key: None,
+            snapshot_cache_key: None,
+            nonce_key,
             permit,
             snapshot_cache,
             nonce_tracker,
-            workload_identities,
-            waypoint_names,
-            node_scoping,
         }
+    }
+
+    fn nonce_key(&self) -> &str {
+        &self.nonce_key
     }
 
     /// Register the stream's resolved node state key against the innermost
@@ -191,22 +287,26 @@ impl XdsStreamGuard {
         Ok(())
     }
 
-    fn clear_current(&mut self) {
-        let Some(state_key) = self.node_state_key.take() else {
+    /// Move this stream to the snapshot cache entry `cache_key`, giving up the
+    /// entry it used before its metadata changed.
+    fn set_snapshot_cache_key(&mut self, cache_key: &str) {
+        if self.snapshot_cache_key.as_deref() == Some(cache_key) {
             return;
-        };
-        let snapshot_cache = Arc::clone(&self.snapshot_cache);
-        let nonce_tracker = Arc::clone(&self.nonce_tracker);
-        let workload_identities = Arc::clone(&self.workload_identities);
-        let waypoint_names = Arc::clone(&self.waypoint_names);
-        let node_scoping = Arc::clone(&self.node_scoping);
-        let _ = self.permit.release_node_with_cleanup(|| {
-            snapshot_cache.remove(&state_key);
-            nonce_tracker.remove_node(&state_key);
-            workload_identities.remove(&state_key);
-            waypoint_names.remove(&state_key);
-            node_scoping.remove(&state_key);
-        });
+        }
+        if let Some(previous) = self.snapshot_cache_key.replace(cache_key.to_string()) {
+            self.snapshot_cache.release_key(&previous);
+        }
+        self.snapshot_cache.retain_key(cache_key);
+    }
+
+    fn clear_current(&mut self) {
+        if let Some(cache_key) = self.snapshot_cache_key.take() {
+            self.snapshot_cache.release_key(&cache_key);
+        }
+        if self.node_state_key.take().is_some() {
+            self.nonce_tracker.remove_node(&self.nonce_key);
+            let _ = self.permit.release_node();
+        }
     }
 }
 
@@ -260,10 +360,8 @@ impl XdsAdsServer {
             stream_channel_capacity: stream_channel_capacity.max(1),
             snapshot_cache: Arc::new(XdsSnapshotCache::new()),
             nonce_tracker: Arc::new(XdsNonceTracker::new()),
+            next_stream_id: Arc::new(AtomicU64::new(0)),
             admission: XdsAdmissionController::new(XdsAdmissionLimits::default()),
-            workload_identities: Arc::new(DashMap::new()),
-            waypoint_names: Arc::new(DashMap::new()),
-            node_scoping: Arc::new(DashMap::new()),
             ambient_udp_source_bearer_namespaces: None,
             sidecar_enforced,
             sidecar_enforced_dry_run: false,
@@ -542,31 +640,27 @@ impl XdsAdsServer {
 
     #[cfg(test)]
     fn rebuild_snapshot_from_config(&self, node_id: &str, config: &GatewayConfig) -> XdsSnapshot {
-        self.rebuild_snapshot_from_config_for_node(node_id, node_id, config)
+        self.rebuild_snapshot_from_config_for_node(
+            node_id,
+            &XdsStreamNodeMetadata::default(),
+            config,
+        )
     }
 
     fn rebuild_snapshot_from_config_for_node(
         &self,
-        metadata_key: &str,
         node_id: &str,
+        metadata: &XdsStreamNodeMetadata,
         config: &GatewayConfig,
     ) -> XdsSnapshot {
         let namespace = self.snapshot_namespace_for_config(config);
-        let scoping = self.node_scoping_for_state_key(metadata_key);
+        let scoping = metadata.scoping;
         let request = MeshSliceRequest::from_xds_node(node_id.to_string(), namespace)
             // The workload SPIFFE (from `Node.metadata`) takes precedence over
             // the `node_id`-derived one so Sidecar narrowing / the local-inbound
             // view are computed for the right workload even with a hostname node.
-            .with_workload_spiffe_id(
-                self.workload_identities
-                    .get(metadata_key)
-                    .map(|entry| entry.value().clone()),
-            )
-            .with_waypoint_name(
-                self.waypoint_names
-                    .get(metadata_key)
-                    .map(|entry| entry.value().clone()),
-            )
+            .with_workload_spiffe_id(metadata.workload_spiffe_id.clone())
+            .with_waypoint_name(metadata.waypoint_name.clone())
             .with_cluster_domain(self.cluster_domain.clone())
             .with_enforce_sidecar_egress(self.sidecar_enforced)
             .with_sidecar_egress_dry_run(self.sidecar_enforced_dry_run)
@@ -589,7 +683,13 @@ impl XdsAdsServer {
         // Non-stream helper for tests and one-off callers. ADS streams carry
         // XdsStreamConfig so request/ACK cache hits do not rehash config.
         let fingerprint = config_fingerprint(config);
-        self.snapshot_for_config_with_fingerprint(node_id, node_id, config, &fingerprint)
+        self.snapshot_for_config_with_fingerprint(
+            node_id,
+            node_id,
+            &XdsStreamNodeMetadata::default(),
+            config,
+            &fingerprint,
+        )
     }
 
     #[cfg(test)]
@@ -598,18 +698,25 @@ impl XdsAdsServer {
         node_id: &str,
         stream_config: &XdsStreamConfig,
     ) -> Arc<XdsSnapshot> {
-        self.snapshot_for_stream_config_with_cache_key(node_id, node_id, stream_config)
+        self.snapshot_for_stream_config_with_cache_key(
+            node_id,
+            node_id,
+            &XdsStreamNodeMetadata::default(),
+            stream_config,
+        )
     }
 
     fn snapshot_for_stream_config_with_cache_key(
         &self,
         cache_key: &str,
         node_id: &str,
+        metadata: &XdsStreamNodeMetadata,
         stream_config: &XdsStreamConfig,
     ) -> Arc<XdsSnapshot> {
         self.snapshot_for_config_with_fingerprint(
             cache_key,
             node_id,
+            metadata,
             &stream_config.config,
             &stream_config.fingerprint,
         )
@@ -619,6 +726,7 @@ impl XdsAdsServer {
         &self,
         cache_key: &str,
         node_id: &str,
+        metadata: &XdsStreamNodeMetadata,
         config: &GatewayConfig,
         fingerprint: &XdsConfigFingerprint,
     ) -> Arc<XdsSnapshot> {
@@ -629,7 +737,7 @@ impl XdsAdsServer {
             return snapshot;
         }
 
-        let next = self.rebuild_snapshot_from_config_for_node(cache_key, node_id, config);
+        let next = self.rebuild_snapshot_from_config_for_node(node_id, metadata, config);
         self.snapshot_cache.insert_with_fingerprint_for_key(
             cache_key.to_string(),
             next,
@@ -637,116 +745,53 @@ impl XdsAdsServer {
         )
     }
 
-    fn invalidate_snapshot_for_config_update(&self, node_id: &str) {
-        self.snapshot_cache.remove(node_id);
-    }
-
-    fn reconcile_node_metadata(
-        &self,
-        state_key: &str,
-        metadata: crate::xds::carrier::XdsNodeMetadata,
-    ) -> bool {
-        // Snapshot the scoping flags BEFORE the string fields are moved out of
-        // `metadata` below.
-        let next_scoping = XdsNodeScoping::from(&metadata);
-        let identity_changed = Self::reconcile_optional_string_state(
-            &self.workload_identities,
-            state_key,
-            metadata.workload_spiffe_id,
-        );
-        let waypoint_changed = Self::reconcile_optional_string_state(
-            &self.waypoint_names,
-            state_key,
-            metadata.waypoint_name,
-        );
-        // Both cross-namespace inventory flags reconcile as ONE value: the two
-        // select different inventories, so recording only one would leave the
-        // other's snapshot stale (a NodeWaypoint would keep serving a slice
-        // built with no capture inventory).
-        let scoping_changed = if next_scoping.is_default() {
-            self.node_scoping.remove(state_key).is_some()
-        } else {
-            self.node_scoping
-                .insert(state_key.to_string(), next_scoping)
-                != Some(next_scoping)
-        };
-        if identity_changed || waypoint_changed || scoping_changed {
-            self.invalidate_snapshot_for_config_update(state_key);
-        }
-        identity_changed || waypoint_changed || scoping_changed
-    }
-
-    /// Reconcile a request's `Node.metadata` and, when it changed OR this is
-    /// the stream's first node-identified request, rebuild the stream config
-    /// from the authoritative shared config under the node's scoping.
+    /// Reconcile a request's `Node.metadata` into this stream's own metadata
+    /// and, when it changed OR this is the stream's first node-identified
+    /// request, rebuild the stream config from the authoritative shared config
+    /// under that metadata. Returns `true` when the metadata changed.
     ///
     /// Every stream starts from a placeholder filtered with default scoping
     /// (the node is unknown before its first request). That placeholder is
     /// narrowed without a NodeWaypoint capture inventory, and a narrowed config
-    /// can never yield one later. Another stream for the same node (a reconnect
-    /// racing the predecessor's teardown, or SotW beside Delta) finds the
-    /// node's metadata already recorded, so "metadata changed" alone would
-    /// leave this stream on the placeholder and serve an empty inventory until
-    /// the next full config update. Binding on the first identified request
-    /// closes that.
+    /// can never yield one later, so the refilter must start from the shared
+    /// config, not from the placeholder.
     fn bind_stream_config_to_node(
         &self,
         stream_config: &mut XdsStreamConfig,
+        stream_metadata: &mut XdsStreamNodeMetadata,
         namespace: &str,
-        state_key: &str,
         node: Option<&super::proto::Node>,
         first_identified_request: bool,
-    ) {
+    ) -> bool {
         let metadata_changed = node.is_some_and(|node| {
-            self.reconcile_node_metadata(
-                state_key,
-                crate::xds::carrier::decode_node_metadata(&node.metadata),
-            )
+            let next = XdsStreamNodeMetadata::from(crate::xds::carrier::decode_node_metadata(
+                &node.metadata,
+            ));
+            if *stream_metadata != next {
+                *stream_metadata = next;
+                true
+            } else {
+                false
+            }
         });
         if metadata_changed || first_identified_request {
             self.refresh_stream_config_from_current(
                 stream_config,
                 namespace,
-                self.waypoint_name_for_state_key(state_key),
-                self.node_scoping_for_state_key(state_key),
+                stream_metadata.waypoint_name.clone(),
+                stream_metadata.scoping,
             );
         }
-    }
-
-    fn reconcile_optional_string_state(
-        values: &DashMap<String, String>,
-        key: &str,
-        value: Option<String>,
-    ) -> bool {
-        match value.filter(|value| !value.trim().is_empty()) {
-            Some(value) => {
-                values.insert(key.to_string(), value.clone()).as_deref() != Some(value.as_str())
-            }
-            None => values.remove(key).is_some(),
-        }
-    }
-
-    fn waypoint_name_for_state_key(&self, state_key: &str) -> Option<String> {
-        self.waypoint_names
-            .get(state_key)
-            .map(|entry| entry.value().clone())
-    }
-
-    fn node_scoping_for_state_key(&self, state_key: &str) -> XdsNodeScoping {
-        self.node_scoping
-            .get(state_key)
-            .map(|entry| *entry.value())
-            .unwrap_or_default()
+        metadata_changed
     }
 
     fn stream_guard(&self, permit: XdsStreamPermit) -> XdsStreamGuard {
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed) + 1;
         XdsStreamGuard::new(
             permit,
+            format!("stream:{stream_id}"),
             self.snapshot_cache.clone(),
             self.nonce_tracker.clone(),
-            self.workload_identities.clone(),
-            self.waypoint_names.clone(),
-            self.node_scoping.clone(),
         )
     }
 
@@ -971,9 +1016,9 @@ impl XdsAdsServer {
         previous: Option<&XdsSnapshot>,
     ) -> (Arc<XdsSnapshot>, Vec<DiscoveryResponse>) {
         let fingerprint = config_fingerprint(config);
+        let default_metadata = XdsStreamNodeMetadata::default();
         self.sotw_responses_for_subscriptions_from_config_with_fingerprint(
-            node_id,
-            node_id,
+            XdsStreamContext::for_test_node(node_id, &default_metadata),
             subscriptions,
             config,
             &fingerprint,
@@ -983,15 +1028,13 @@ impl XdsAdsServer {
 
     fn sotw_responses_for_stream_config_with_previous_key(
         &self,
-        cache_key: &str,
-        node_id: &str,
+        ctx: XdsStreamContext<'_>,
         subscriptions: &HashMap<String, XdsSubscription>,
         stream_config: &XdsStreamConfig,
         previous: Option<&XdsSnapshot>,
     ) -> (Arc<XdsSnapshot>, Vec<DiscoveryResponse>) {
         self.sotw_responses_for_subscriptions_from_config_with_fingerprint(
-            cache_key,
-            node_id,
+            ctx,
             subscriptions,
             &stream_config.config,
             &stream_config.fingerprint,
@@ -1001,15 +1044,19 @@ impl XdsAdsServer {
 
     fn sotw_responses_for_subscriptions_from_config_with_fingerprint(
         &self,
-        cache_key: &str,
-        node_id: &str,
+        ctx: XdsStreamContext<'_>,
         subscriptions: &HashMap<String, XdsSubscription>,
         config: &GatewayConfig,
         fingerprint: &XdsConfigFingerprint,
         previous: Option<&XdsSnapshot>,
     ) -> (Arc<XdsSnapshot>, Vec<DiscoveryResponse>) {
-        let snapshot =
-            self.snapshot_for_config_with_fingerprint(cache_key, node_id, config, fingerprint);
+        let snapshot = self.snapshot_for_config_with_fingerprint(
+            ctx.cache_key,
+            ctx.node_id,
+            ctx.metadata,
+            config,
+            fingerprint,
+        );
         let force_required_refresh = required_mesh_slice_resources_changed(previous, &snapshot);
         let responses = subscriptions
             .values()
@@ -1019,7 +1066,7 @@ impl XdsAdsServer {
                         && is_required_mesh_slice_sotw_type_url(&subscription.type_url))
             })
             .map(|subscription| {
-                self.sotw_response_with_nonce_key(&snapshot, subscription, cache_key)
+                self.sotw_response_with_nonce_key(&snapshot, subscription, ctx.nonce_key)
             })
             .collect();
         (snapshot, responses)
@@ -1034,9 +1081,9 @@ impl XdsAdsServer {
         request: &DiscoveryRequest,
     ) -> Option<(Arc<XdsSnapshot>, DiscoveryResponse)> {
         let fingerprint = config_fingerprint(config);
+        let default_metadata = XdsStreamNodeMetadata::default();
         self.sotw_response_for_request_with_fingerprint(
-            node_id,
-            node_id,
+            XdsStreamContext::for_test_node(node_id, &default_metadata),
             config,
             &fingerprint,
             subscriptions,
@@ -1052,9 +1099,9 @@ impl XdsAdsServer {
         subscriptions: &mut HashMap<String, XdsSubscription>,
         request: &DiscoveryRequest,
     ) -> Option<(Arc<XdsSnapshot>, DiscoveryResponse)> {
+        let default_metadata = XdsStreamNodeMetadata::default();
         self.sotw_response_for_stream_request_key(
-            node_id,
-            node_id,
+            XdsStreamContext::for_test_node(node_id, &default_metadata),
             stream_config,
             subscriptions,
             request,
@@ -1063,15 +1110,13 @@ impl XdsAdsServer {
 
     fn sotw_response_for_stream_request_key(
         &self,
-        cache_key: &str,
-        node_id: &str,
+        ctx: XdsStreamContext<'_>,
         stream_config: &XdsStreamConfig,
         subscriptions: &mut HashMap<String, XdsSubscription>,
         request: &DiscoveryRequest,
     ) -> Option<(Arc<XdsSnapshot>, DiscoveryResponse)> {
         self.sotw_response_for_request_with_fingerprint(
-            cache_key,
-            node_id,
+            ctx,
             &stream_config.config,
             &stream_config.fingerprint,
             subscriptions,
@@ -1081,23 +1126,22 @@ impl XdsAdsServer {
 
     fn sotw_response_for_request_with_fingerprint(
         &self,
-        cache_key: &str,
-        node_id: &str,
+        ctx: XdsStreamContext<'_>,
         config: &GatewayConfig,
         fingerprint: &XdsConfigFingerprint,
         subscriptions: &mut HashMap<String, XdsSubscription>,
         request: &DiscoveryRequest,
     ) -> Option<(Arc<XdsSnapshot>, DiscoveryResponse)> {
         if !request.response_nonce.is_empty() {
-            match self.record_sotw_ack(cache_key, request) {
+            match self.record_sotw_ack(ctx.nonce_key, request) {
                 AckOutcome::Acked => debug!(
-                    node = %redacted_identifier(node_id),
+                    node = %redacted_identifier(ctx.node_id),
                     type_url = xds_type_url_log_label(&request.type_url),
                     "xDS ACK accepted"
                 ),
                 AckOutcome::Nacked { message } => {
                     warn!(
-                        node = %redacted_identifier(node_id),
+                        node = %redacted_identifier(ctx.node_id),
                         type_url = xds_type_url_log_label(&request.type_url),
                         error = %message,
                         "xDS NACK received"
@@ -1105,7 +1149,7 @@ impl XdsAdsServer {
                 }
                 outcome => {
                     warn!(
-                        node = %redacted_identifier(node_id),
+                        node = %redacted_identifier(ctx.node_id),
                         type_url = xds_type_url_log_label(&request.type_url),
                         outcome = ?outcome,
                         "xDS ACK ignored"
@@ -1117,7 +1161,7 @@ impl XdsAdsServer {
         let previous_subscription = subscriptions.get(&request.type_url).cloned();
         let subscription = build_sotw_subscription(
             previous_subscription.as_ref(),
-            node_id,
+            ctx.node_id,
             &request.type_url,
             &request.resource_names,
         );
@@ -1126,8 +1170,13 @@ impl XdsAdsServer {
             .is_none_or(|previous| previous != &subscription);
         subscriptions.insert(request.type_url.clone(), subscription.clone());
         if should_send_sotw_response(request, resource_names_changed) {
-            let snapshot =
-                self.snapshot_for_config_with_fingerprint(cache_key, node_id, config, fingerprint);
+            let snapshot = self.snapshot_for_config_with_fingerprint(
+                ctx.cache_key,
+                ctx.node_id,
+                ctx.metadata,
+                config,
+                fingerprint,
+            );
             if !request.response_nonce.is_empty()
                 && !subscription_change_affects_resources(
                     &snapshot,
@@ -1137,7 +1186,8 @@ impl XdsAdsServer {
             {
                 return None;
             }
-            let response = self.sotw_response_with_nonce_key(&snapshot, &subscription, cache_key);
+            let response =
+                self.sotw_response_with_nonce_key(&snapshot, &subscription, ctx.nonce_key);
             Some((snapshot, response))
         } else {
             None
@@ -1153,7 +1203,7 @@ impl XdsAdsServer {
         request: &DeltaDiscoveryRequest,
         previous: Option<&XdsSnapshot>,
     ) -> Option<(Arc<XdsSnapshot>, DeltaDiscoveryResponse)> {
-        let _ = self.record_and_log_delta_ack(node_id, request);
+        let _ = self.record_and_log_delta_ack(node_id, node_id, request);
         self.delta_response_for_stream_request_without_ack(
             node_id,
             stream_config,
@@ -1172,9 +1222,9 @@ impl XdsAdsServer {
         request: &DeltaDiscoveryRequest,
         previous: Option<&XdsSnapshot>,
     ) -> Option<(Arc<XdsSnapshot>, DeltaDiscoveryResponse)> {
+        let default_metadata = XdsStreamNodeMetadata::default();
         self.delta_response_for_stream_request_without_ack_key(
-            node_id,
-            node_id,
+            XdsStreamContext::for_test_node(node_id, &default_metadata),
             stream_config,
             subscriptions,
             request,
@@ -1184,16 +1234,14 @@ impl XdsAdsServer {
 
     fn delta_response_for_stream_request_without_ack_key(
         &self,
-        cache_key: &str,
-        node_id: &str,
+        ctx: XdsStreamContext<'_>,
         stream_config: &XdsStreamConfig,
         subscriptions: &mut HashMap<String, XdsSubscription>,
         request: &DeltaDiscoveryRequest,
         previous: Option<&XdsSnapshot>,
     ) -> Option<(Arc<XdsSnapshot>, DeltaDiscoveryResponse)> {
         self.delta_response_for_request_with_fingerprint_without_ack(
-            cache_key,
-            node_id,
+            ctx,
             &stream_config.config,
             &stream_config.fingerprint,
             subscriptions,
@@ -1202,11 +1250,9 @@ impl XdsAdsServer {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn delta_response_for_request_with_fingerprint_without_ack(
         &self,
-        cache_key: &str,
-        node_id: &str,
+        ctx: XdsStreamContext<'_>,
         config: &GatewayConfig,
         fingerprint: &XdsConfigFingerprint,
         subscriptions: &mut HashMap<String, XdsSubscription>,
@@ -1217,7 +1263,7 @@ impl XdsAdsServer {
         let (subscription, resource_names_changed, explicit_subscription_request) =
             build_delta_subscription(
                 previous_subscription,
-                node_id,
+                ctx.node_id,
                 &request.type_url,
                 &request.resource_names_subscribe,
                 &request.resource_names_unsubscribe,
@@ -1228,8 +1274,13 @@ impl XdsAdsServer {
             resource_names_changed,
             explicit_subscription_request,
         ) {
-            let snapshot =
-                self.snapshot_for_config_with_fingerprint(cache_key, node_id, config, fingerprint);
+            let snapshot = self.snapshot_for_config_with_fingerprint(
+                ctx.cache_key,
+                ctx.node_id,
+                ctx.metadata,
+                config,
+                fingerprint,
+            );
             let response = self.delta_response_with_nonce_key(
                 &snapshot,
                 previous,
@@ -1237,7 +1288,7 @@ impl XdsAdsServer {
                 &request.initial_resource_versions,
                 &request.resource_names_subscribe,
                 &request.resource_names_unsubscribe,
-                cache_key,
+                ctx.nonce_key,
             );
             Some((snapshot, response))
         } else {
@@ -1247,13 +1298,14 @@ impl XdsAdsServer {
 
     fn record_and_log_delta_ack(
         &self,
+        nonce_key: &str,
         node_id: &str,
         request: &DeltaDiscoveryRequest,
     ) -> Option<AckOutcome> {
         if request.response_nonce.is_empty() {
             return None;
         }
-        let outcome = self.record_delta_ack(node_id, request);
+        let outcome = self.record_delta_ack(nonce_key, request);
         match &outcome {
             AckOutcome::Acked | AckOutcome::VersionDrift { .. } => debug!(
                 node = %redacted_identifier(node_id),
@@ -1282,14 +1334,17 @@ impl XdsAdsServer {
 
     fn delta_responses_for_stream_config_with_previous_by_type_key(
         &self,
-        cache_key: &str,
-        node_id: &str,
+        ctx: XdsStreamContext<'_>,
         subscriptions: &HashMap<String, XdsSubscription>,
         stream_config: &XdsStreamConfig,
         previous_by_type: &HashMap<String, Arc<XdsSnapshot>>,
     ) -> (Arc<XdsSnapshot>, Vec<DeltaDiscoveryResponse>) {
-        let snapshot =
-            self.snapshot_for_stream_config_with_cache_key(cache_key, node_id, stream_config);
+        let snapshot = self.snapshot_for_stream_config_with_cache_key(
+            ctx.cache_key,
+            ctx.node_id,
+            ctx.metadata,
+            stream_config,
+        );
         let responses = subscriptions
             .values()
             .filter_map(|subscription| {
@@ -1304,7 +1359,7 @@ impl XdsAdsServer {
                         &HashMap::new(),
                         &[],
                         &[],
-                        cache_key,
+                        ctx.nonce_key,
                     )
                 })
             })
@@ -1312,14 +1367,14 @@ impl XdsAdsServer {
         (snapshot, responses)
     }
 
-    fn record_sotw_ack(&self, node_id: &str, request: &DiscoveryRequest) -> AckOutcome {
+    fn record_sotw_ack(&self, nonce_key: &str, request: &DiscoveryRequest) -> AckOutcome {
         let error_message = request
             .error_detail
             .as_ref()
             .filter(|detail| detail.code != 0 || !detail.message.is_empty())
             .map(|detail| detail.message.as_str());
         self.nonce_tracker.record_response(
-            node_id,
+            nonce_key,
             &request.type_url,
             &request.response_nonce,
             &request.version_info,
@@ -1327,14 +1382,14 @@ impl XdsAdsServer {
         )
     }
 
-    fn record_delta_ack(&self, node_id: &str, request: &DeltaDiscoveryRequest) -> AckOutcome {
+    fn record_delta_ack(&self, nonce_key: &str, request: &DeltaDiscoveryRequest) -> AckOutcome {
         let error_message = request
             .error_detail
             .as_ref()
             .filter(|detail| detail.code != 0 || !detail.message.is_empty())
             .map(|detail| detail.message.as_str());
         self.nonce_tracker.record_response(
-            node_id,
+            nonce_key,
             &request.type_url,
             &request.response_nonce,
             "",
@@ -1387,11 +1442,10 @@ impl XdsAdsServer {
         scoping: XdsNodeScoping,
     ) {
         // Catch-up runs on the request path before a stream has emitted its
-        // first response. We intentionally do not invalidate the per-node
-        // snapshot cache here: the next snapshot lookup compares the updated
-        // XdsStreamConfig fingerprint and rebuilds on mismatch. The live
-        // update branches below still invalidate explicitly because they may
-        // already have sent a cached snapshot to this node.
+        // first response. Neither it nor the live update branches invalidate
+        // the shared snapshot cache: the next lookup compares the updated
+        // XdsStreamConfig fingerprint and rebuilds on mismatch. Dropping the
+        // entry would only make streams that share it build it again.
         loop {
             match updates.try_recv() {
                 Ok(update) => {
@@ -1640,6 +1694,8 @@ impl AggregatedDiscoveryService for XdsAdsServer {
             tokio::pin!(first_request_deadline);
             let mut node_id: Option<String> = None;
             let mut node_state_key: Option<String> = None;
+            let mut stream_metadata = XdsStreamNodeMetadata::default();
+            let mut snapshot_cache_key: Option<String> = None;
             let mut subscriptions: HashMap<String, XdsSubscription> = HashMap::new();
             let mut stream_config = XdsStreamConfig::new(server.filter_config_for_xds_request(
                 server.config.load_full().as_ref(),
@@ -1763,20 +1819,29 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                             node_state_key = Some(current_state_key.clone());
                         };
 
-                        // Reconcile this node's workload identity from
-                        // `Node.metadata` before any snapshot is built, so Sidecar
-                        // narrowing / the local-inbound view are computed for the
-                        // right workload. A snapshot is cached by (node id, config
-                        // fingerprint) only, so any identity CHANGE must drop the
-                        // cached slice. ACKs carry `node: None` and don't reach
-                        // here, preserving the identity mid-stream.
-                        server.bind_stream_config_to_node(
+                        // Record what this stream's `Node.metadata` declares
+                        // before any snapshot is built, so Sidecar narrowing /
+                        // the local-inbound view are computed for the right
+                        // workload, and use the snapshot cache entry that
+                        // matches it. ACKs carry `node: None` and keep what the
+                        // stream already declared.
+                        let metadata_changed = server.bind_stream_config_to_node(
                             &mut stream_config,
+                            &mut stream_metadata,
                             &stream_namespace,
-                            &current_state_key,
                             request.node.as_ref(),
                             first_identified_request,
                         );
+                        let current_cache_key = match snapshot_cache_key.as_ref() {
+                            Some(existing) if !metadata_changed => existing.clone(),
+                            _ => {
+                                let next_key =
+                                    xds_snapshot_cache_key(&current_state_key, &stream_metadata);
+                                stream_guard.set_snapshot_cache_key(&next_key);
+                                snapshot_cache_key = Some(next_key.clone());
+                                next_key
+                            }
+                        };
 
                         if let Err(status) = ensure_supported_type_url(&request.type_url) {
                             warn_xds_request_rejected(
@@ -1811,18 +1876,24 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                                 &mut updates,
                                 &mut stream_config,
                                 &stream_namespace,
-                                server.waypoint_name_for_state_key(&current_state_key),
-                                server.node_scoping_for_state_key(&current_state_key),
+                                stream_metadata.waypoint_name.clone(),
+                                stream_metadata.scoping,
                             );
                         }
 
-                        let send_failed = if let Some((snapshot, response)) = server.sotw_response_for_stream_request_key(
-                            &current_state_key,
-                            &current_node_id,
-                            &stream_config,
-                            &mut subscriptions,
-                            &request,
-                        )
+                        let stream_ctx = XdsStreamContext {
+                            cache_key: &current_cache_key,
+                            nonce_key: stream_guard.nonce_key(),
+                            node_id: &current_node_id,
+                            metadata: &stream_metadata,
+                        };
+                        let send_failed = if let Some((snapshot, response)) = server
+                            .sotw_response_for_stream_request_key(
+                                stream_ctx,
+                                &stream_config,
+                                &mut subscriptions,
+                                &request,
+                            )
                         {
                             last_snapshot = Some(snapshot);
                             tx.send(Ok(response)).await.is_err()
@@ -1836,15 +1907,9 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                     update = updates.recv() => {
                         match update {
                             Ok(update) => {
-                                let Some(current_node_id) = node_id.as_ref() else {
-                                    server.apply_pre_node_xds_update_to_stream_config(
-                                        &mut stream_config,
-                                        &update,
-                                        &stream_namespace,
-                                    );
-                                    continue;
-                                };
-                                let Some(current_state_key) = node_state_key.as_ref() else {
+                                let (Some(current_node_id), Some(current_cache_key)) =
+                                    (node_id.as_ref(), snapshot_cache_key.as_ref())
+                                else {
                                     server.apply_pre_node_xds_update_to_stream_config(
                                         &mut stream_config,
                                         &update,
@@ -1856,22 +1921,27 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                                     &mut stream_config,
                                     &update,
                                     &stream_namespace,
-                                    server.waypoint_name_for_state_key(current_state_key),
-                                    server.node_scoping_for_state_key(current_state_key),
+                                    stream_metadata.waypoint_name.clone(),
+                                    stream_metadata.scoping,
                                 ) {
                                     continue;
                                 }
-                                server.invalidate_snapshot_for_config_update(current_state_key);
                                 if subscriptions.is_empty() {
                                     continue;
                                 }
-                                let (snapshot, responses) = server.sotw_responses_for_stream_config_with_previous_key(
-                                    current_state_key,
-                                    current_node_id,
-                                    &subscriptions,
-                                    &stream_config,
-                                    last_snapshot.as_deref(),
-                                );
+                                let stream_ctx = XdsStreamContext {
+                                    cache_key: current_cache_key,
+                                    nonce_key: stream_guard.nonce_key(),
+                                    node_id: current_node_id,
+                                    metadata: &stream_metadata,
+                                };
+                                let (snapshot, responses) = server
+                                    .sotw_responses_for_stream_config_with_previous_key(
+                                        stream_ctx,
+                                        &subscriptions,
+                                        &stream_config,
+                                        last_snapshot.as_deref(),
+                                    );
                                 last_snapshot = Some(snapshot);
                                 for response in responses {
                                     if tx.send(Ok(response)).await.is_err() {
@@ -1881,16 +1951,9 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                             }
                             Err(broadcast::error::RecvError::Lagged(n)) => {
                                 warn!("xDS ADS stream lagged by {} config updates; sending fresh snapshots", n);
-                                let Some(current_node_id) = node_id.as_ref() else {
-                                    server.refresh_stream_config_from_current(
-                                        &mut stream_config,
-                                        &stream_namespace,
-                                        None,
-                                        XdsNodeScoping::default(),
-                                    );
-                                    continue;
-                                };
-                                let Some(current_state_key) = node_state_key.as_ref() else {
+                                let (Some(current_node_id), Some(current_cache_key)) =
+                                    (node_id.as_ref(), snapshot_cache_key.as_ref())
+                                else {
                                     server.refresh_stream_config_from_current(
                                         &mut stream_config,
                                         &stream_namespace,
@@ -1902,20 +1965,25 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                                 server.refresh_stream_config_from_current(
                                     &mut stream_config,
                                     &stream_namespace,
-                                    server.waypoint_name_for_state_key(current_state_key),
-                                    server.node_scoping_for_state_key(current_state_key),
+                                    stream_metadata.waypoint_name.clone(),
+                                    stream_metadata.scoping,
                                 );
-                                server.invalidate_snapshot_for_config_update(current_state_key);
                                 if subscriptions.is_empty() {
                                     continue;
                                 }
-                                let (snapshot, responses) = server.sotw_responses_for_stream_config_with_previous_key(
-                                    current_state_key,
-                                    current_node_id,
-                                    &subscriptions,
-                                    &stream_config,
-                                    last_snapshot.as_deref(),
-                                );
+                                let stream_ctx = XdsStreamContext {
+                                    cache_key: current_cache_key,
+                                    nonce_key: stream_guard.nonce_key(),
+                                    node_id: current_node_id,
+                                    metadata: &stream_metadata,
+                                };
+                                let (snapshot, responses) = server
+                                    .sotw_responses_for_stream_config_with_previous_key(
+                                        stream_ctx,
+                                        &subscriptions,
+                                        &stream_config,
+                                        last_snapshot.as_deref(),
+                                    );
                                 last_snapshot = Some(snapshot);
                                 for response in responses {
                                     if tx.send(Ok(response)).await.is_err() {
@@ -2026,6 +2094,8 @@ impl AggregatedDiscoveryService for XdsAdsServer {
             tokio::pin!(first_request_deadline);
             let mut node_id: Option<String> = None;
             let mut node_state_key: Option<String> = None;
+            let mut stream_metadata = XdsStreamNodeMetadata::default();
+            let mut snapshot_cache_key: Option<String> = None;
             let mut subscriptions: HashMap<String, XdsSubscription> = HashMap::new();
             let mut stream_config = XdsStreamConfig::new(server.filter_config_for_xds_request(
                 server.config.load_full().as_ref(),
@@ -2144,20 +2214,29 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                             node_state_key = Some(current_state_key.clone());
                         };
 
-                        // Reconcile this node's workload identity from
-                        // `Node.metadata` before any snapshot is built, so Sidecar
-                        // narrowing / the local-inbound view are computed for the
-                        // right workload. A snapshot is cached by (node id, config
-                        // fingerprint) only, so any identity CHANGE must drop the
-                        // cached slice. ACKs carry `node: None` and don't reach
-                        // here, preserving the identity mid-stream.
-                        server.bind_stream_config_to_node(
+                        // Record what this stream's `Node.metadata` declares
+                        // before any snapshot is built, so Sidecar narrowing /
+                        // the local-inbound view are computed for the right
+                        // workload, and use the snapshot cache entry that
+                        // matches it. ACKs carry `node: None` and keep what the
+                        // stream already declared.
+                        let metadata_changed = server.bind_stream_config_to_node(
                             &mut stream_config,
+                            &mut stream_metadata,
                             &stream_namespace,
-                            &current_state_key,
                             request.node.as_ref(),
                             first_identified_request,
                         );
+                        let current_cache_key = match snapshot_cache_key.as_ref() {
+                            Some(existing) if !metadata_changed => existing.clone(),
+                            _ => {
+                                let next_key =
+                                    xds_snapshot_cache_key(&current_state_key, &stream_metadata);
+                                stream_guard.set_snapshot_cache_key(&next_key);
+                                snapshot_cache_key = Some(next_key.clone());
+                                next_key
+                            }
+                        };
 
                         if let Err(status) = ensure_supported_type_url(&request.type_url) {
                             warn_xds_request_rejected(
@@ -2192,12 +2271,16 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                                 &mut updates,
                                 &mut stream_config,
                                 &stream_namespace,
-                                server.waypoint_name_for_state_key(&current_state_key),
-                                server.node_scoping_for_state_key(&current_state_key),
+                                stream_metadata.waypoint_name.clone(),
+                                stream_metadata.scoping,
                             );
                         }
 
-                        let ack_outcome = server.record_and_log_delta_ack(&current_state_key, &request);
+                        let ack_outcome = server.record_and_log_delta_ack(
+                            stream_guard.nonce_key(),
+                            &current_node_id,
+                            &request,
+                        );
                         remember_delta_accepted_snapshot(
                             ack_outcome.as_ref(),
                             &request.type_url,
@@ -2207,14 +2290,21 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                         let previous = last_accepted_snapshot_by_type
                             .get(&request.type_url)
                             .cloned();
-                        if let Some((snapshot, response)) = server.delta_response_for_stream_request_without_ack_key(
-                            &current_state_key,
-                            &current_node_id,
-                            &stream_config,
-                            &mut subscriptions,
-                            &request,
-                            previous.as_deref(),
-                        ) {
+                        let stream_ctx = XdsStreamContext {
+                            cache_key: &current_cache_key,
+                            nonce_key: stream_guard.nonce_key(),
+                            node_id: &current_node_id,
+                            metadata: &stream_metadata,
+                        };
+                        if let Some((snapshot, response)) = server
+                            .delta_response_for_stream_request_without_ack_key(
+                                stream_ctx,
+                                &stream_config,
+                                &mut subscriptions,
+                                &request,
+                                previous.as_deref(),
+                            )
+                        {
                             let response_type_url = response.type_url.clone();
                             if tx.send(Ok(response)).await.is_err() {
                                 return;
@@ -2225,15 +2315,9 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                     update = updates.recv() => {
                         match update {
                             Ok(update) => {
-                                let Some(current_node_id) = node_id.as_ref() else {
-                                    server.apply_pre_node_xds_update_to_stream_config(
-                                        &mut stream_config,
-                                        &update,
-                                        &stream_namespace,
-                                    );
-                                    continue;
-                                };
-                                let Some(current_state_key) = node_state_key.as_ref() else {
+                                let (Some(current_node_id), Some(current_cache_key)) =
+                                    (node_id.as_ref(), snapshot_cache_key.as_ref())
+                                else {
                                     server.apply_pre_node_xds_update_to_stream_config(
                                         &mut stream_config,
                                         &update,
@@ -2245,22 +2329,27 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                                     &mut stream_config,
                                     &update,
                                     &stream_namespace,
-                                    server.waypoint_name_for_state_key(current_state_key),
-                                    server.node_scoping_for_state_key(current_state_key),
+                                    stream_metadata.waypoint_name.clone(),
+                                    stream_metadata.scoping,
                                 ) {
                                     continue;
                                 }
-                                server.invalidate_snapshot_for_config_update(current_state_key);
                                 if subscriptions.is_empty() {
                                     continue;
                                 }
-                                let (snapshot, responses) = server.delta_responses_for_stream_config_with_previous_by_type_key(
-                                    current_state_key,
-                                    current_node_id,
-                                    &subscriptions,
-                                    &stream_config,
-                                    &last_accepted_snapshot_by_type,
-                                );
+                                let stream_ctx = XdsStreamContext {
+                                    cache_key: current_cache_key,
+                                    nonce_key: stream_guard.nonce_key(),
+                                    node_id: current_node_id,
+                                    metadata: &stream_metadata,
+                                };
+                                let (snapshot, responses) = server
+                                    .delta_responses_for_stream_config_with_previous_by_type_key(
+                                        stream_ctx,
+                                        &subscriptions,
+                                        &stream_config,
+                                        &last_accepted_snapshot_by_type,
+                                    );
                                 for response in responses {
                                     let response_type_url = response.type_url.clone();
                                     if tx.send(Ok(response)).await.is_err() {
@@ -2272,16 +2361,9 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                             }
                             Err(broadcast::error::RecvError::Lagged(n)) => {
                                 warn!("xDS delta ADS stream lagged by {} config updates; sending fresh snapshots", n);
-                                let Some(current_node_id) = node_id.as_ref() else {
-                                    server.refresh_stream_config_from_current(
-                                        &mut stream_config,
-                                        &stream_namespace,
-                                        None,
-                                        XdsNodeScoping::default(),
-                                    );
-                                    continue;
-                                };
-                                let Some(current_state_key) = node_state_key.as_ref() else {
+                                let (Some(current_node_id), Some(current_cache_key)) =
+                                    (node_id.as_ref(), snapshot_cache_key.as_ref())
+                                else {
                                     server.refresh_stream_config_from_current(
                                         &mut stream_config,
                                         &stream_namespace,
@@ -2293,20 +2375,25 @@ impl AggregatedDiscoveryService for XdsAdsServer {
                                 server.refresh_stream_config_from_current(
                                     &mut stream_config,
                                     &stream_namespace,
-                                    server.waypoint_name_for_state_key(current_state_key),
-                                    server.node_scoping_for_state_key(current_state_key),
+                                    stream_metadata.waypoint_name.clone(),
+                                    stream_metadata.scoping,
                                 );
-                                server.invalidate_snapshot_for_config_update(current_state_key);
                                 if subscriptions.is_empty() {
                                     continue;
                                 }
-                                let (snapshot, responses) = server.delta_responses_for_stream_config_with_previous_by_type_key(
-                                    current_state_key,
-                                    current_node_id,
-                                    &subscriptions,
-                                    &stream_config,
-                                    &last_accepted_snapshot_by_type,
-                                );
+                                let stream_ctx = XdsStreamContext {
+                                    cache_key: current_cache_key,
+                                    nonce_key: stream_guard.nonce_key(),
+                                    node_id: current_node_id,
+                                    metadata: &stream_metadata,
+                                };
+                                let (snapshot, responses) = server
+                                    .delta_responses_for_stream_config_with_previous_by_type_key(
+                                        stream_ctx,
+                                        &subscriptions,
+                                        &stream_config,
+                                        &last_accepted_snapshot_by_type,
+                                    );
                                 for response in responses {
                                     let response_type_url = response.type_url.clone();
                                     if tx.send(Ok(response)).await.is_err() {
@@ -2910,11 +2997,9 @@ mod tests {
             .expect("aggregate capacity available");
         XdsStreamGuard::new(
             permit,
+            "test-stream".to_string(),
             snapshot_cache,
             nonce_tracker,
-            Arc::new(DashMap::new()),
-            Arc::new(DashMap::new()),
-            Arc::new(DashMap::new()),
         )
     }
 
@@ -3190,13 +3275,14 @@ mod tests {
             egress_admitted_workload_import: false,
         };
         let capture_carriers = |server: &XdsAdsServer| {
-            server
-                .workload_identities
-                .insert("node-a".to_string(), this_waypoint.to_string());
-            server.node_scoping.insert("node-a".to_string(), scoping);
+            let metadata = XdsStreamNodeMetadata {
+                workload_spiffe_id: Some(this_waypoint.to_string()),
+                waypoint_name: None,
+                scoping,
+            };
             let filtered = server.filter_config_for_xds_request(&config, "ferrum", None, scoping);
             let snapshot =
-                server.rebuild_snapshot_from_config_for_node("node-a", "node-a", &filtered);
+                server.rebuild_snapshot_from_config_for_node("node-a", &metadata, &filtered);
             let mut destinations = Vec::new();
             let mut policies = None;
             for resource in snapshot.resources(super::super::translator::ECDS_TYPE_URL) {
@@ -3341,21 +3427,35 @@ mod tests {
 
         // First stream: metadata is new.
         let mut first = placeholder();
+        let mut first_metadata = XdsStreamNodeMetadata::default();
         assert_eq!(
             state(&first).0,
             NodeWaypointCaptureInventoryState::NotResolved,
             "precondition: the placeholder is narrowed without an inventory"
         );
-        server.bind_stream_config_to_node(&mut first, "ferrum", "node-a", Some(&node), true);
+        assert!(server.bind_stream_config_to_node(
+            &mut first,
+            &mut first_metadata,
+            "ferrum",
+            Some(&node),
+            true,
+        ));
         assert_eq!(
             state(&first),
             (NodeWaypointCaptureInventoryState::Resolved, 1)
         );
 
-        // Second stream: identical metadata is already recorded, so nothing
-        // "changed" — the first identified request must still bind.
+        // Second stream of the same node: it owns its metadata, so its first
+        // identified request binds its own placeholder too.
         let mut second = placeholder();
-        server.bind_stream_config_to_node(&mut second, "ferrum", "node-a", Some(&node), true);
+        let mut second_metadata = XdsStreamNodeMetadata::default();
+        assert!(server.bind_stream_config_to_node(
+            &mut second,
+            &mut second_metadata,
+            "ferrum",
+            Some(&node),
+            true,
+        ));
         assert_eq!(
             state(&second),
             (NodeWaypointCaptureInventoryState::Resolved, 1)
@@ -3363,7 +3463,13 @@ mod tests {
 
         // A later request with unchanged metadata does not refilter.
         let fingerprint = second.fingerprint.clone();
-        server.bind_stream_config_to_node(&mut second, "ferrum", "node-a", Some(&node), false);
+        assert!(!server.bind_stream_config_to_node(
+            &mut second,
+            &mut second_metadata,
+            "ferrum",
+            Some(&node),
+            false,
+        ));
         assert_eq!(second.fingerprint, fingerprint);
     }
 
@@ -3488,25 +3594,31 @@ mod tests {
     fn xds_state_keys_partition_same_node_id_by_namespace() {
         let server = test_server(gateway_config_with_service(true, 0));
         let stream_config = XdsStreamConfig::new(gateway_config_with_service(true, 0));
+        let metadata = XdsStreamNodeMetadata::default();
         let tenant_a_key = xds_state_key("tenant-a", "principal-a", "node-a");
         let tenant_b_key = xds_state_key("tenant-b", "principal-a", "node-a");
+        let tenant_a_cache_key = xds_snapshot_cache_key(&tenant_a_key, &metadata);
+        let tenant_b_cache_key = xds_snapshot_cache_key(&tenant_b_key, &metadata);
 
         let tenant_a_snapshot = server.snapshot_for_stream_config_with_cache_key(
-            &tenant_a_key,
+            &tenant_a_cache_key,
             "node-a",
+            &metadata,
             &stream_config,
         );
         let tenant_b_snapshot = server.snapshot_for_stream_config_with_cache_key(
-            &tenant_b_key,
+            &tenant_b_cache_key,
             "node-a",
+            &metadata,
             &stream_config,
         );
 
         assert_ne!(tenant_a_key, tenant_b_key);
+        assert_ne!(tenant_a_cache_key, tenant_b_cache_key);
         assert_eq!(tenant_a_snapshot.node_id, "node-a");
         assert_eq!(tenant_b_snapshot.node_id, "node-a");
-        assert!(server.snapshot_cache.get(&tenant_a_key).is_some());
-        assert!(server.snapshot_cache.get(&tenant_b_key).is_some());
+        assert!(server.snapshot_cache.get(&tenant_a_cache_key).is_some());
+        assert!(server.snapshot_cache.get(&tenant_b_cache_key).is_some());
         assert!(server.snapshot_cache.get("node-a").is_none());
     }
 
@@ -3516,33 +3628,30 @@ mod tests {
         let server = test_server(config.clone());
         let tenant_key = xds_state_key("infra", "principal-a", "node-a");
         let bare_node_key = "node-a";
-
-        assert!(server.reconcile_node_metadata(
-            &tenant_key,
-            crate::xds::carrier::XdsNodeMetadata {
-                workload_spiffe_id: None,
-                waypoint_name: Some("waypoint".to_string()),
-                ambient_udp_source_scoping: false,
-                node_waypoint_capture_scoping: false,
-                sidecar_http_routes: false,
-                service_waypoint_http_routes: false,
-                service_waypoint_l7_termination: false,
-                egress_admitted_workload_import: false,
-            },
-        ));
-        assert!(server.waypoint_names.get(&tenant_key).is_some());
-        assert!(server.waypoint_names.get(bare_node_key).is_none());
+        let metadata = XdsStreamNodeMetadata::from(crate::xds::carrier::XdsNodeMetadata {
+            workload_spiffe_id: None,
+            waypoint_name: Some("waypoint".to_string()),
+            ambient_udp_source_scoping: false,
+            node_waypoint_capture_scoping: false,
+            sidecar_http_routes: false,
+            service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
+        });
+        let tenant_cache_key = xds_snapshot_cache_key(&tenant_key, &metadata);
+        let bare_cache_key = xds_snapshot_cache_key(bare_node_key, &metadata);
 
         let filtered = server.filter_config_for_xds_request(
             &config,
             "infra",
-            Some("waypoint".to_string()),
-            XdsNodeScoping::default(),
+            metadata.waypoint_name.clone(),
+            metadata.scoping,
         );
         let stream_config = XdsStreamConfig::new(filtered);
         let snapshot = server.snapshot_for_stream_config_with_cache_key(
-            &tenant_key,
+            &tenant_cache_key,
             bare_node_key,
+            &metadata,
             &stream_config,
         );
 
@@ -3551,6 +3660,8 @@ mod tests {
             snapshot_cluster_names(&snapshot),
             vec!["cluster/default/reviews/8080".to_string()]
         );
+        assert!(server.snapshot_cache.get(&tenant_cache_key).is_some());
+        assert!(server.snapshot_cache.get(&bare_cache_key).is_none());
     }
 
     #[test]
@@ -3692,21 +3803,23 @@ mod tests {
             XdsNodeScoping::default(),
         ));
         let state_key = xds_state_key("infra", "principal-a", "node-a");
-        server.reconcile_node_metadata(
-            &state_key,
-            crate::xds::carrier::XdsNodeMetadata {
-                workload_spiffe_id: None,
-                waypoint_name: Some("waypoint".to_string()),
-                ambient_udp_source_scoping: false,
-                node_waypoint_capture_scoping: false,
-                sidecar_http_routes: false,
-                service_waypoint_http_routes: false,
-                service_waypoint_l7_termination: false,
-                egress_admitted_workload_import: false,
-            },
+        let metadata = XdsStreamNodeMetadata::from(crate::xds::carrier::XdsNodeMetadata {
+            workload_spiffe_id: None,
+            waypoint_name: Some("waypoint".to_string()),
+            ambient_udp_source_scoping: false,
+            node_waypoint_capture_scoping: false,
+            sidecar_http_routes: false,
+            service_waypoint_http_routes: false,
+            service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
+        });
+        let cache_key = xds_snapshot_cache_key(&state_key, &metadata);
+        let snapshot = server.snapshot_for_stream_config_with_cache_key(
+            &cache_key,
+            "node-a",
+            &metadata,
+            &stream_config,
         );
-        let snapshot =
-            server.snapshot_for_stream_config_with_cache_key(&state_key, "node-a", &stream_config);
 
         assert_eq!(
             snapshot_cluster_names(&snapshot),
@@ -4285,7 +4398,6 @@ mod tests {
 
         let old_snapshot = server.snapshot_for_stream_config("node-a", &stream_config);
         assert!(stream_config.apply_update(&full_config_update(&new_config)));
-        server.invalidate_snapshot_for_config_update("node-a");
         let new_snapshot = server.snapshot_for_stream_config("node-a", &stream_config);
 
         assert_eq!(
@@ -4293,6 +4405,69 @@ mod tests {
             "cluster/default/new/8080"
         );
         assert_ne!(old_snapshot.version, new_snapshot.version);
+    }
+
+    #[test]
+    fn snapshot_cache_shares_one_snapshot_across_streams_after_a_config_update() {
+        let old_config = gateway_config_with_named_service("old", 0);
+        let update = full_config_update(&gateway_config_with_named_service("new", 1));
+        let server = test_server(old_config.clone());
+        let mut first_stream = XdsStreamConfig::new(old_config.clone());
+        let mut second_stream = XdsStreamConfig::new(old_config);
+        let before = server.snapshot_for_stream_config("node-a", &first_stream);
+
+        assert!(first_stream.apply_update(&update));
+        let first = server.snapshot_for_stream_config("node-a", &first_stream);
+        assert!(second_stream.apply_update(&update));
+        let second = server.snapshot_for_stream_config("node-a", &second_stream);
+
+        assert!(!Arc::ptr_eq(&before, &first));
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    /// Issue #8088: whatever a stream declares that shapes its snapshot must be
+    /// part of the key, or two streams of one node serve each other's snapshot.
+    #[test]
+    fn snapshot_cache_key_covers_the_state_key_and_every_declared_input() {
+        let base = XdsStreamNodeMetadata {
+            workload_spiffe_id: Some("spiffe://cluster.local/ns/default/sa/client".to_string()),
+            ..XdsStreamNodeMetadata::default()
+        };
+        let changed = |change: fn(&mut XdsStreamNodeMetadata)| {
+            let mut metadata = base.clone();
+            change(&mut metadata);
+            metadata
+        };
+        let declared = [
+            base.clone(),
+            changed(|metadata| metadata.workload_spiffe_id = None),
+            changed(|metadata| {
+                metadata.workload_spiffe_id =
+                    Some("spiffe://cluster.local/ns/default/sa/other".to_string());
+            }),
+            changed(|metadata| metadata.waypoint_name = Some("waypoint".to_string())),
+            changed(|metadata| metadata.waypoint_name = metadata.workload_spiffe_id.take()),
+            changed(|metadata| metadata.scoping.ambient_udp_source_scoping = true),
+            changed(|metadata| metadata.scoping.node_waypoint_capture_scoping = true),
+            changed(|metadata| metadata.scoping.sidecar_http_routes = true),
+            changed(|metadata| metadata.scoping.service_waypoint_http_routes = true),
+            changed(|metadata| metadata.scoping.service_waypoint_l7_termination = true),
+            changed(|metadata| metadata.scoping.egress_admitted_workload_import = true),
+        ];
+
+        let mut keys = HashSet::new();
+        for state_key in ["state-a", "state-b"] {
+            for metadata in &declared {
+                assert!(
+                    keys.insert(xds_snapshot_cache_key(state_key, metadata)),
+                    "{state_key} {metadata:?} must not share a key with another input"
+                );
+            }
+        }
+        assert!(
+            keys.contains(&xds_snapshot_cache_key("state-a", &base)),
+            "equal inputs must share one key"
+        );
     }
 
     /// Resend a Delta generation exactly as the live stream does after a config
@@ -4305,10 +4480,9 @@ mod tests {
         accepted_by_type: &HashMap<String, Arc<XdsSnapshot>>,
     ) -> (Arc<XdsSnapshot>, Vec<DeltaDiscoveryResponse>) {
         let stream_config = XdsStreamConfig::new(config);
-        server.invalidate_snapshot_for_config_update("node-a");
+        let default_metadata = XdsStreamNodeMetadata::default();
         server.delta_responses_for_stream_config_with_previous_by_type_key(
-            "node-a",
-            "node-a",
+            XdsStreamContext::for_test_node("node-a", &default_metadata),
             subscriptions,
             &stream_config,
             accepted_by_type,
@@ -4730,50 +4904,107 @@ mod tests {
     #[test]
     fn stream_guard_cleans_node_state_when_last_stream_exits() {
         let server = test_server(gateway_config_with_service(true, 0));
-        let snapshot = server.rebuild_snapshot("node-a");
-        server.snapshot_cache.insert(snapshot);
-        server
-            .nonce_tracker
-            .issue_nonce("node-a", super::super::translator::CDS_TYPE_URL, "v1");
+        let stream_config = XdsStreamConfig::new(gateway_config_with_service(true, 0));
+        let metadata = XdsStreamNodeMetadata::default();
+        let cache_key = xds_snapshot_cache_key("node-a", &metadata);
 
         {
             let mut guard = server.stream_guard(server.test_permit());
             guard
                 .set_node_state_key("node-a")
                 .expect("stream registers");
-            assert!(server.snapshot_cache.get("node-a").is_some());
+            guard.set_snapshot_cache_key(&cache_key);
+            let _ = server.snapshot_for_stream_config_with_cache_key(
+                &cache_key,
+                "node-a",
+                &metadata,
+                &stream_config,
+            );
+            server.nonce_tracker.issue_nonce(
+                guard.nonce_key(),
+                super::super::translator::CDS_TYPE_URL,
+                "v1",
+            );
+            assert!(server.snapshot_cache.get(&cache_key).is_some());
             assert_eq!(server.nonce_tracker.len(), 1);
         }
 
-        assert!(server.snapshot_cache.get("node-a").is_none());
+        assert!(server.snapshot_cache.get(&cache_key).is_none());
         assert!(server.nonce_tracker.is_empty());
+        assert_eq!(server.admission.active_nodes(), 0);
+        assert_eq!(server.admission.active_streams(), 0);
     }
 
+    /// Three streams of one node, two of them with the same metadata: each exit
+    /// takes only what no other stream uses (issue #8088).
     #[test]
-    fn stream_guard_keeps_node_state_until_all_streams_exit() {
+    fn stream_guard_removes_only_its_own_state_of_a_shared_node() {
+        const CDS: &str = super::super::translator::CDS_TYPE_URL;
         let server = test_server(gateway_config_with_service(true, 0));
-        let snapshot = server.rebuild_snapshot("node-a");
-        server.snapshot_cache.insert(snapshot);
-        server
-            .nonce_tracker
-            .issue_nonce("node-a", super::super::translator::CDS_TYPE_URL, "v1");
+        let stream_config = XdsStreamConfig::new(gateway_config_with_service(true, 0));
+        let open = |metadata: &XdsStreamNodeMetadata| {
+            let mut guard = server.stream_guard(server.test_permit());
+            guard
+                .set_node_state_key("node-a")
+                .expect("stream registers within the per-node cap");
+            let cache_key = xds_snapshot_cache_key("node-a", metadata);
+            guard.set_snapshot_cache_key(&cache_key);
+            server.snapshot_for_stream_config_with_cache_key(
+                &cache_key,
+                "node-a",
+                metadata,
+                &stream_config,
+            );
+            let nonce = server
+                .nonce_tracker
+                .issue_nonce(guard.nonce_key(), CDS, "v1");
+            (guard, nonce)
+        };
+        let ack = |guard: &XdsStreamGuard, nonce: &str| {
+            server
+                .nonce_tracker
+                .record_response(guard.nonce_key(), CDS, nonce, "v1", None)
+        };
+        let cached = |metadata: &XdsStreamNodeMetadata| {
+            server
+                .snapshot_cache
+                .get(&xds_snapshot_cache_key("node-a", metadata))
+                .is_some()
+        };
+        let old = XdsStreamNodeMetadata::default();
+        let mut new = old.clone();
+        new.scoping.egress_admitted_workload_import = true;
 
-        let mut first = server.stream_guard(server.test_permit());
-        first
-            .set_node_state_key("node-a")
-            .expect("first stream registers");
-        let mut second = server.stream_guard(server.test_permit());
-        second
-            .set_node_state_key("node-a")
-            .expect("second stream within default cap registers");
+        let (old_first, old_first_nonce) = open(&old);
+        let (old_second, old_second_nonce) = open(&old);
+        let (mut upgraded, upgraded_nonce) = open(&new);
+        assert_eq!(server.snapshot_cache.len(), 2, "one per capability set");
+        assert_eq!(server.admission.active_nodes(), 1);
+        // Each stream was sent a response after the previous one, and none of
+        // that made another stream's ACK stale.
+        assert_eq!(ack(&old_first, &old_first_nonce), AckOutcome::Acked);
+        assert_eq!(ack(&old_second, &old_second_nonce), AckOutcome::Acked);
+        assert_eq!(ack(&upgraded, &upgraded_nonce), AckOutcome::Acked);
 
-        drop(first);
-        assert!(server.snapshot_cache.get("node-a").is_some());
-        assert_eq!(server.nonce_tracker.len(), 1);
+        drop(old_first);
+        assert!(cached(&old), "the second stream still uses it");
+        assert_eq!(server.nonce_tracker.len(), 2);
+        assert_eq!(ack(&old_second, &old_second_nonce), AckOutcome::Acked);
 
-        drop(second);
-        assert!(server.snapshot_cache.get("node-a").is_none());
+        drop(old_second);
+        assert!(!cached(&old));
+        assert!(cached(&new));
+        assert_eq!(ack(&upgraded, &upgraded_nonce), AckOutcome::Acked);
+
+        // A stream whose metadata changes gives up the entry it used before.
+        upgraded.set_snapshot_cache_key(&xds_snapshot_cache_key("node-a", &old));
+        assert!(!cached(&new));
+
+        drop(upgraded);
+        assert!(server.snapshot_cache.is_empty());
         assert!(server.nonce_tracker.is_empty());
+        assert_eq!(server.admission.active_nodes(), 0);
+        assert_eq!(server.admission.active_streams(), 0);
     }
 
     // ── Delta wire-byte reduction (GAP-2L.2) ──

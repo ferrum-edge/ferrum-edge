@@ -23645,6 +23645,7 @@ async fn arm_mesh_runtime_startup(
         startup_signals: admin_startup_signals,
     } = start_mesh_admin_listeners(
         env_config,
+        runtime.topology,
         &shutdown_tx,
         proxy_state.clone(),
         mesh_state.clone(),
@@ -24116,7 +24117,7 @@ async fn arm_mesh_runtime_startup(
     // binds and then fails every handshake. Absent material is not an error: a
     // mesh proxy with no DTLS ports never needs it, and one that has them keeps
     // the visible `FrontendDtlsDeferred` readiness entry.
-    startup_security::validate_dtls_material(env_config)?;
+    startup_security::validate_dtls_material(env_config, &tls_policy)?;
     if let (Some(cert_path), Some(key_path)) = (
         env_config.dtls_cert_path.as_ref(),
         env_config.dtls_key_path.as_ref(),
@@ -24485,9 +24486,49 @@ struct MeshServingSignals {
     listener_failures: Arc<crate::startup::ServingListenerFailures>,
 }
 
+/// Accept backlog of a mesh admin listener bound here, the value
+/// `tokio::net::TcpListener::bind` uses.
+const MESH_ADMIN_LISTEN_BACKLOG: i32 = 1024;
+
+/// Bind one mesh admin listener and signal `started_tx` once it is bound.
+///
+/// A Sidecar shares its network namespace with the application containers, and
+/// an opted-in metrics scrape leaves the admin port out of inbound capture
+/// (issue #8057), so the sidecar has to own that port in every address family
+/// its wildcard bind stands for. A `::` bind therefore turns `IPV6_V6ONLY` off
+/// explicitly: inheriting `net.ipv6.bindv6only=1` would leave the IPv4 half of
+/// the port unowned. A conflict in either family fails the bind; it never
+/// degrades to one family. Every other address and topology keeps the ordinary
+/// bind.
+pub async fn bind_mesh_admin_listener(
+    addr: SocketAddr,
+    topology: MeshTopology,
+    started_tx: tokio::sync::oneshot::Sender<()>,
+) -> Result<tokio::net::TcpListener, anyhow::Error> {
+    let listener = if topology == MeshTopology::Sidecar
+        && addr.ip() == std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+    {
+        proxy::create_proxy_socket(
+            addr,
+            MESH_ADMIN_LISTEN_BACKLOG,
+            None,
+            proxy::ProxyListenerBind {
+                transparent: false,
+                dual_stack: true,
+            },
+        )?
+    } else {
+        tokio::net::TcpListener::bind(addr).await?
+    };
+    info!("Admin API listener started on {}", addr);
+    let _ = started_tx.send(());
+    Ok(listener)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_mesh_admin_listeners(
     env_config: &EnvConfig,
+    topology: MeshTopology,
     shutdown_tx: &crate::overload::ShutdownSender,
     proxy_state: ProxyState,
     mesh_state: MeshRuntimeState,
@@ -24627,16 +24668,20 @@ fn start_mesh_admin_listeners(
                     &admin_http_addr.to_string()
                 ))
             );
-            if let Err(err) = admin::start_admin_listener_with_tls_and_signal(
-                admin_http_addr,
-                admin_state,
-                shutdown,
-                None,
-                Some(started_tx),
-                admin_http_limiter,
-            )
-            .await
-            {
+            let result = async {
+                let listener =
+                    bind_mesh_admin_listener(admin_http_addr, topology, started_tx).await?;
+                admin::serve_admin_on_listener(
+                    listener,
+                    admin_state,
+                    shutdown,
+                    None,
+                    admin_http_limiter,
+                )
+                .await
+            }
+            .await;
+            if let Err(err) = result {
                 crate::startup::record_post_start_listener_failure(
                     &admin_startup_ready,
                     &admin_serving_degraded,
@@ -24677,27 +24722,30 @@ fn start_mesh_admin_listeners(
                     &admin_https_addr.to_string()
                 ))
             );
-            let result = if let Some(slot) = admin_tls_slot {
-                admin::start_admin_listener_with_dynamic_tls_and_signal(
-                    admin_https_addr,
-                    admin_state_for_https,
-                    shutdown,
-                    slot,
-                    Some(started_tx),
-                    admin_https_limiter,
-                )
-                .await
-            } else {
-                admin::start_admin_listener_with_tls_and_signal(
-                    admin_https_addr,
-                    admin_state_for_https,
-                    shutdown,
-                    Some(admin_tls_config),
-                    Some(started_tx),
-                    admin_https_limiter,
-                )
-                .await
-            };
+            let result = async {
+                let listener =
+                    bind_mesh_admin_listener(admin_https_addr, topology, started_tx).await?;
+                if let Some(slot) = admin_tls_slot {
+                    admin::serve_admin_on_listener_with_dynamic_tls(
+                        listener,
+                        admin_state_for_https,
+                        shutdown,
+                        slot,
+                        admin_https_limiter,
+                    )
+                    .await
+                } else {
+                    admin::serve_admin_on_listener(
+                        listener,
+                        admin_state_for_https,
+                        shutdown,
+                        Some(admin_tls_config),
+                        admin_https_limiter,
+                    )
+                    .await
+                }
+            }
+            .await;
             if let Err(err) = result {
                 crate::startup::record_post_start_listener_failure(
                     &admin_startup_ready,
