@@ -134,6 +134,10 @@ aws-lc-rs = { version = "1.16", default-features = false, features = ["alloc", "
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
 webpki-roots = "1.0"
+# The verifier reqwest already installs when no CA bundle is configured. Plugin
+# HTTP clients build it themselves so the rustls config around it can bound
+# session reuse by the server certificate (`tls::client_sessions`).
+rustls-platform-verifier = "0.7"
 zeroize = "1"
 
 # Serialization

@@ -37,6 +37,7 @@
 
 use async_trait::async_trait;
 use futures_util::SinkExt;
+use rustls::client::danger::ServerCertVerifier;
 use serde_json::Value;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -72,6 +73,7 @@ use crate::config::BackendEgressPolicy;
 use crate::dns::{DnsCache, DnsConfig};
 use crate::observability_delivery::DeliveryWorkerControl;
 use crate::plugins::utils::log_sampling::warn_sampled;
+use crate::tls::client_sessions::{OutboundClientConfigBuilder, SessionReuse};
 use crate::tls::source::{CertSource, MaterialKind, load_material_blocking};
 use crate::util::unknown_keys::reject_unknown_keys;
 
@@ -1301,11 +1303,10 @@ fn build_tls_connector(
     )))
 }
 
-/// A rustls `ClientConfig` builder with the provider named explicitly, so the
-/// sink does not depend on a process-default provider having been installed.
-fn tls_client_config_builder()
--> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, String> {
-    crate::tls::backend_client_config_builder(None)
+/// A client config builder with the provider named explicitly, so the sink does
+/// not depend on a process-default provider having been installed.
+fn tls_client_config_builder() -> Result<OutboundClientConfigBuilder, String> {
+    crate::tls::auxiliary_client_config_builder()
         .map_err(|_| "ws_logging: failed to build TLS client configuration".to_string())
 }
 
@@ -1339,52 +1340,38 @@ pub(crate) fn build_tls_client_config(
         rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
     };
 
-    let mut client_config = if tls_no_verify {
-        // No-verify path bypasses CRL checking entirely; warn below on first build.
-        tls_client_config_builder()?
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
-    } else {
-        // Apply gateway CRL list via `build_server_verifier_with_crls`, which
-        // applies the shared `tls::crl_policy`. With a live source the
-        // verifier follows CRL generations after a backend TLS reload
-        // (#6651) instead of freezing the snapshot list.
-        match live_source {
-            Some(client) => {
-                let verifier = client
-                    .crl_server_verifier(root_store)
-                    .map_err(|_| "ws_logging: failed to build TLS verifier".to_string())?;
-                let mut config = tls_client_config_builder()?
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier)
-                    .with_no_client_auth();
-                if client.enforces_gateway_crls() {
-                    config.resumption = rustls::client::Resumption::disabled();
-                }
-                config
-            }
-            None => {
-                let verifier = crate::tls::build_server_verifier_with_crls(root_store, crls)
-                    .map_err(|_| "ws_logging: failed to build TLS verifier".to_string())?;
-                let mut config = tls_client_config_builder()?
-                    .with_webpki_verifier(verifier)
-                    .with_no_client_auth();
-                // The connector is reused across reconnects; resumption would skip the
-                // CRL expiration check on a resumed handshake.
-                crate::tls::apply_crl_enforced_client_resumption(&mut config, crls);
-                config
-            }
-        }
-    };
-
     if tls_no_verify {
+        // No-verify path bypasses CRL checking entirely. A declared custom
+        // bundle was still materialized above, so a broken one is reported.
         warn!("WebSocket logging TLS certificate verification DISABLED (FERRUM_TLS_NO_VERIFY)");
-        client_config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(crate::tls::NoVerifier));
+        return Ok(tls_client_config_builder()?
+            .without_server_verification()
+            .with_no_client_auth());
     }
 
-    Ok(client_config)
+    // Apply gateway CRL list via `build_server_verifier_with_crls`, which
+    // applies the shared `tls::crl_policy`. With a live source the verifier
+    // follows CRL generations after a backend TLS reload (#6651) instead of
+    // freezing the snapshot list.
+    //
+    // The connector is reused across reconnects: enforced CRLs disable
+    // resumption, which would skip the CRL expiration check.
+    let (verifier, reuse): (Arc<dyn ServerCertVerifier>, _) = match live_source {
+        Some(client) => (
+            client
+                .crl_server_verifier(root_store)
+                .map_err(|_| "ws_logging: failed to build TLS verifier".to_string())?,
+            SessionReuse::for_revocation(client.enforces_gateway_crls()),
+        ),
+        None => (
+            crate::tls::build_server_verifier_with_crls(root_store, crls)
+                .map_err(|_| "ws_logging: failed to build TLS verifier".to_string())?,
+            SessionReuse::for_crls(crls),
+        ),
+    };
+    Ok(tls_client_config_builder()?
+        .with_server_verifier(verifier, reuse)
+        .with_no_client_auth())
 }
 
 #[async_trait]

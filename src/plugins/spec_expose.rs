@@ -63,7 +63,9 @@ use tokio::time::Instant;
 use url::{Host, Url};
 
 use crate::dns::DnsCacheResolver;
-use crate::plugins::utils::http_client::{DedicatedClientAlpn, DedicatedPluginClient};
+use crate::plugins::utils::http_client::{
+    DedicatedClientAlpn, DedicatedPluginClient, DedicatedVerification,
+};
 use crate::retry::classify_reqwest_error;
 use crate::tls::source::{CertSource, MaterialKind, load_material_blocking};
 
@@ -389,7 +391,7 @@ impl SpecExpose {
         };
 
         // Load custom CA bundle when not skipping verification.
-        let mut ca_bundle: Option<(Vec<u8>, Vec<reqwest::Certificate>)> = None;
+        let mut custom_ca_pem: Option<Vec<u8>> = None;
         if !tls_no_verify && let Some(ca_path) = plugin_http_client.tls_ca_bundle_path() {
             let source = CertSource::parse(ca_path, MaterialKind::CaBundle);
             let source_id = source.redacted_source_id();
@@ -415,32 +417,32 @@ impl SpecExpose {
                     ca_material.display_source_id
                 ));
             }
-            ca_bundle = Some((ca_material.bytes.expose_secret().to_vec(), certificates));
+            custom_ca_pem = Some(ca_material.bytes.expose_secret().to_vec());
         }
 
-        // With gateway CRLs enforced (and verification on), the client trusts
-        // the same CA bundle (or the bundled webpki roots) through a verifier
-        // that applies the live CRL generation (issue #6651). Otherwise
-        // reqwest 0.13 `tls_certs_only` replaces the trust store entirely (CA
-        // exclusivity). All load/parse failures above abort construction.
-        let custom_ca_pem = ca_bundle.as_ref().map(|(pem, _)| pem.clone());
-        let certificates = ca_bundle.map(|(_, certificates)| certificates);
+        // The client trusts exactly the CA bundle when one is configured (CA
+        // exclusivity). With gateway CRLs enforced (and verification on) its
+        // verifier also applies the live CRL generation (issue #6651). All
+        // load/parse failures above abort construction.
+        let verification = if tls_no_verify {
+            DedicatedVerification::Disabled
+        } else {
+            DedicatedVerification::Full
+        };
         let http_client = plugin_http_client
             .dedicated_client(
-                !tls_no_verify,
+                verification,
                 custom_ca_pem.as_deref(),
                 None,
                 DedicatedClientAlpn::Negotiated,
-                move |crl_tls| {
-                    let builder = base_builder();
-                    let builder = match (crl_tls, &certificates) {
-                        (Some(tls), _) => builder.use_preconfigured_tls(tls),
-                        (None, Some(certificates)) => builder.tls_certs_only(certificates.clone()),
-                        (None, None) => builder,
+                move |verified_tls| {
+                    let builder = match verified_tls {
+                        Some(tls) => base_builder().use_preconfigured_tls(tls),
+                        None => base_builder(),
                     };
                     builder
                         .build()
-                        .map_err(|_| "spec_expose: failed to build HTTP client".to_string())
+                        .map_err(|_| "failed to build HTTP client".to_string())
                 },
             )
             .map_err(|error| format!("spec_expose: {error}"))?;

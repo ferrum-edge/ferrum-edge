@@ -1822,6 +1822,7 @@ fn health_request_tls(
     no_verify: bool,
     deadline: std::time::Instant,
 ) -> Result<HealthResponse, String> {
+    use crate::tls::client_sessions::{OutboundClientConfigBuilder, SessionReuse};
     use std::io::Write;
     use std::sync::Arc;
 
@@ -1835,19 +1836,19 @@ fn health_request_tls(
     // `FERRUM_TLS_AEAD_BACKEND` is deliberately not read here, as documented.
     let provider = Arc::new(crate::fips::base_crypto_provider());
 
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("Failed to build rustls client config: {}", e))?
-        .with_root_certificates(root_store);
-    let mut tls_config = builder.with_no_client_auth();
-    if no_verify {
-        tls_config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(crate::tls::NoVerifier));
-    }
+    let builder = OutboundClientConfigBuilder::new(provider, rustls::DEFAULT_VERSIONS)
+        .map_err(|e| format!("Failed to build rustls client config: {}", e))?;
+    let builder = if no_verify {
+        builder.without_server_verification()
+    } else {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let verifier = crate::tls::build_server_verifier_with_crls(root_store, &[])
+            .map_err(|e| format!("Failed to build rustls client config: {}", e))?;
+        // One connection per run: there is no session to resume.
+        builder.with_server_verifier(verifier, SessionReuse::Never)
+    };
+    let tls_config = builder.with_no_client_auth();
 
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| "Invalid health TLS server name".to_string())?;

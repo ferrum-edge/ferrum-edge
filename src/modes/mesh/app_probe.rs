@@ -58,6 +58,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::conf_file::resolve_ferrum_var;
 use crate::plugins::prometheus_metrics::escape_label_value;
+use crate::tls::client_sessions::{OutboundClientConfigBuilder, SessionReuse};
 use crate::util::conn_limit::{ConnLimiter, ConnPermit, ConnRejectReason};
 
 /// Default sidecar port kubelet probes after the rewrite. Matches Istio's
@@ -1321,12 +1322,9 @@ fn loopback_tls_connector() -> Option<&'static tokio_rustls::TlsConnector> {
         .get_or_init(|| {
             let provider = rustls::crypto::CryptoProvider::get_default()?.clone();
             let verifier = LoopbackNoVerifier::for_provider(&provider);
-            let builder = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .ok()?;
-            let config = builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier))
+            let config = OutboundClientConfigBuilder::new(provider, rustls::DEFAULT_VERSIONS)
+                .ok()?
+                .with_server_verifier(Arc::new(verifier), SessionReuse::UntilChainExpires)
                 .with_no_client_auth();
             Some(tokio_rustls::TlsConnector::from(Arc::new(config)))
         })

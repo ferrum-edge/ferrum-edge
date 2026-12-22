@@ -907,6 +907,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only that route (`Accepted=False`, reason `UnsupportedValue`); every other
   route keeps applying.
 
+- **Outbound TLS sessions are reused only until the server's certificate chain
+  expires.** A resumed handshake carries no certificate, so a server whose
+  certificate had expired could keep getting new connections through sessions
+  from before the expiration. The gateway now records when each accepted chain
+  expires and does a full handshake afterwards: an expired certificate is
+  refused, a renewed one is verified and accepted. This covers backend traffic,
+  HTTPS and gRPC health probes, `tcp_logging`, `ws_logging`, `ldap_auth`, SMTP
+  notifications and plugin HTTP calls. Backends keep resuming while their
+  certificates are valid; clients with enforced CRLs still never resume, and
+  clients with verification off are unchanged. See
+  [Session resumption](docs/backend_mtls.md#session-resumption) and
+  [the upgrade guide](docs/upgrade_guide.md#backend-tls-sessions-end-with-the-server-certificate).
+
 - **A client `grpc-timeout` no longer replaces `backend_read_timeout_ms` on
   streamed native gRPC (#7810).** On the fully streamed path (no retry, no
   body plugins) a client RPC deadline disarmed the operator's read bound, so

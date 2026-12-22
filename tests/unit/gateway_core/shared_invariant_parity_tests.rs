@@ -5433,7 +5433,9 @@ fn no_production_certificate_verifier_hard_codes_its_signature_schemes() {
         !cli.contains("ServerCertVerifier for"),
         "src/cli.rs must use crate::tls::NoVerifier instead of a private verifier"
     );
-    assert!(cli.contains("crate::tls::NoVerifier"));
+    assert!(cli.contains(".without_server_verification()"));
+    let sessions = source("src/tls/client_sessions.rs");
+    assert!(sessions.contains("Arc::new(crate::tls::NoVerifier)"));
 }
 
 /// The final-request-body hook-context hand-back lives in one
