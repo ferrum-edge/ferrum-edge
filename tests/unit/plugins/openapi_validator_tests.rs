@@ -4063,7 +4063,7 @@ async fn multipart_content_validation_preserved_when_schema_requires_it() {
     .unwrap();
     let valid = concat!(
         "--abc\r\n",
-        "Content-Disposition: form-data; name=\"doc\"\r\n\r\n",
+        "Content-Disposition: form-data; name=\"doc\"; filename=\"doc.txt\"\r\n\r\n",
         "ok: ready\r\n",
         "--abc--\r\n"
     );

@@ -1229,6 +1229,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Host: svc:80` got a 502. The listener now also accepts, as its authority
   port, a local Service port whose `targetPort` resolves to it.
 
+- **`openapi_validator` reads an object form field as that object.** In a
+  `multipart/form-data` body, a field with an object schema was parsed only when
+  the part declared a JSON or XML content type; any other part was compared
+  with the schema through its size and text. The field is now parsed as JSON
+  whatever content type the part declares, with the duplicate-member check, and
+  text that is not an object is refused unless the schema also admits a scalar.
+  The `filename` / `content_type` / `size` / `content` metadata object is kept
+  for parts with a file name, and only where the schema names no other member,
+  so a JSON `Blob` is validated as the object it holds. See the
+  [upgrade guide](docs/upgrade_guide.md#openapi_validator-reads-an-object-form-field-as-that-object)
+  and [Object fields and files](docs/openapi_validator.md#object-fields-and-files).
+
 - **`openapi_validator` reports an unmatched request once (#7655).** In
   `log_only` with `fail_on_unknown_operation`, a request matching no operation
   was logged on the request side and then again on the response side, which
