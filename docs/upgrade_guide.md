@@ -962,6 +962,12 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### `a2a_gateway` checks the final JSON-RPC body on rewritten routes
+
+**Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
+
+**Action.** None, unless a body transform on such a route changes the JSON-RPC method on purpose. Allow the resulting method in `policy.methods`.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's

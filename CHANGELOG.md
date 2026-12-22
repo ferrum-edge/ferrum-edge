@@ -1711,6 +1711,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   force reconnects, and a `close_notify` behind application data does), and
   reconnects when the peer has closed it.
 
+- **`a2a_gateway` keeps its final request-body check on a route that rewrites
+  the path.** The check now matches `endpoint.path` against the path the client
+  addressed, not only against the backend path the route selected. A rewritten
+  Agent Card names the client's path too.
+
 - **`mesh_route_dispatch` fault percentage errors state the documented
   range (#7789).** An out-of-range `delay.percentage` / `abort.percentage`
   was refused with "must be in [0.0, 100.0]", although `0.0` is refused too.
