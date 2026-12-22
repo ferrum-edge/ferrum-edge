@@ -174,8 +174,9 @@ serializers.
 including source, tests, README, changelog, both licenses, and
 `.cargo_vcs_info.json`. `dimpl-0.6.1-ferrum.patch` is the unified diff against
 the unmodified registry package and also creates Cargo's non-source
-`.cargo-ok` cache marker. Applying it and then patch 002's
-`dimpl-0.6.1-offer-srtp.patch` reproduces the complete governed vendor
+`.cargo-ok` cache marker. Applying it, then patch 002's
+`dimpl-0.6.1-offer-srtp.patch` and patch 003's
+`dimpl-0.6.1-record-handling.patch` reproduces the complete governed vendor
 directory. The committed crate-local `Cargo.lock` pins the dependency
 graph for the hosted standalone credential-security regression (`cargo test
 --manifest-path vendor/dimpl-0.6.1-ferrum-patched/Cargo.toml ...`).
@@ -199,6 +200,8 @@ patch -d "$audit_dir/dimpl-0.6.1" -p1 \
   < docs/upstream-dimpl-patches/001-certificate-chain-and-key-zeroization/dimpl-0.6.1-ferrum.patch
 patch -d "$audit_dir/dimpl-0.6.1" -p1 \
   < docs/upstream-dimpl-patches/002-optional-use-srtp-offer/dimpl-0.6.1-offer-srtp.patch
+patch -d "$audit_dir/dimpl-0.6.1" -p1 \
+  < docs/upstream-dimpl-patches/003-record-handling/dimpl-0.6.1-record-handling.patch
 diff -rq "$audit_dir/dimpl-0.6.1" vendor/dimpl-0.6.1-ferrum-patched
 ```
 
@@ -277,7 +280,9 @@ and later), the #163 key-share fix (0.7.4 and later) and the #184 retry fix
 (0.8.0 and later), so the backports add no retirement condition of their own.
 Patch 002 (`use_srtp` offer) shares this vendor directory and has its own
 retirement condition; see
-[its README](../002-optional-use-srtp-offer/README.md).
+[its README](../002-optional-use-srtp-offer/README.md). Patch 003 (record
+handling) shares it too and retires together with this patch; see
+[its README](../003-record-handling/README.md).
 
 Then remove the `[patch.crates-io]` rows (root `Cargo.toml`, `fuzz/Cargo.toml`
 and `tests/performance/mesh/Cargo.toml`), regenerate the three lockfiles while

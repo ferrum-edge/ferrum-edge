@@ -1161,6 +1161,9 @@ pub struct MockEbpfBackend {
     /// exists to recover from. Flip it back to `false` to model the transient
     /// condition clearing so a re-driven enrollment can succeed.
     pub fail_attach_tc: bool,
+    /// Name of a cgroup program whose `attach_cgroup` calls fail, letting tests
+    /// stop an enrollment in the middle of the per-pod cgroup attach sequence.
+    pub fail_attach_cgroup_program: Option<&'static str>,
     /// When `true`, `attach_ingress_redirect` fails, letting tests prove the
     /// node-agent fails closed (capture unavailable) rather than reporting a
     /// redirect that is not installed.
@@ -1253,6 +1256,11 @@ impl EbpfBackend for MockEbpfBackend {
         cgroup_path: &str,
         program: &str,
     ) -> Result<(), String> {
+        if self.fail_attach_cgroup_program == Some(program) {
+            return Err(format!(
+                "injected cgroup attach failure for {cgroup_path}/{program}"
+            ));
+        }
         self.operations.push(format!("attach_cgroup:{program}"));
         self.cgroup_attachments
             .push((cgroup_path.to_string(), program.to_string()));

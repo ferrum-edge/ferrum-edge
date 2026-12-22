@@ -132,6 +132,35 @@ becomes one series per remote service account the caller reached.
 a cross-cluster Sidecar deny now counts once even when one Prometheus scrapes
 both clusters.
 
+### Validators refuse a body in an encoding they cannot read
+
+**Breaking for clients that declare another charset.** `openapi_validator` and
+`body_validator` read bodies as UTF-8 and forward the original bytes. They now
+refuse a request (`400`) or response (`502`) that declares an encoding with a
+different reading, in the `Content-Type` `charset`, an XML declaration, a
+multipart part, or a form's `_charset_` field. These forms were accepted and are
+now refused:
+
+- `charset=` UTF-16, UTF-7, ISO-2022, EBCDIC, Shift_JIS, or a label the gateway
+  does not know;
+- `charset=ISO-8859-1` (or another ASCII-compatible charset) when the body holds
+  non-ASCII text that happens to be valid UTF-8, or `%80` to `%FF` in a form;
+- an XML declaration such as `encoding="UTF-16"` on a document sent as UTF-8.
+  .NET code that writes XML through a `StringWriter` produces this; set the
+  writer's encoding to UTF-8;
+- `charset*=`, or two `charset` parameters of which one is not accepted.
+
+No `charset`, `charset=utf-8`, and ASCII bodies labelled `ISO-8859-1`,
+`US-ASCII` or `windows-1252` work as before.
+
+`waf` records `FE-ENCODING-001` for an encoding it cannot read in the same
+places, not only in `Content-Type`. The rule still monitors by default. If it is
+set to `enforce`, expect it to block XML documents and multipart parts that
+declare one.
+
+**How to check.** Run the validators with `enforcement_mode: log_only`, and
+`FE-ENCODING-001` in `monitor`, before enforcing.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -314,6 +343,29 @@ To keep passing bodies the plugins cannot inspect, set
 `fail_on_uninspectable_body: false` on the plugin (the request is then not
 inspected).
 
+### `ai_transcript_audit` hashes the decoded text of a compressed response
+
+**Behavior change.** `response_hash` and `response_hash_bytes` of a response
+under `Content-Encoding: gzip`, `br` or `zstd` now cover the decoded text, for
+buffered and streamed responses. They used to cover the compressed bytes, so
+the same answer had one digest per coding, and the excerpt and the MCP outcome
+of a compressed answer were unusable. Uncompressed responses keep their
+digests.
+
+Records can carry new values:
+
+- `response_hash_scope`: `coded` or `coded_partial` when the response could not
+  be decoded; the digest then covers the compressed bytes.
+- `response_body_omitted_reason`: `undecodable_content_encoding`,
+  `decoded_size_limit` or `decode_capacity`.
+- `mcp.calls[].result`: `undecodable`. It counts as an error for
+  `sampling.always_capture_on_error`, as does an MCP error inside a compressed
+  answer, so routes that compress MCP answers can emit more records.
+
+**What to do.** Teach collectors that validate these fields the new values. If
+one recomputes `response_hash` from a stored compressed response, decompress it
+first unless the scope starts with `coded`.
+
 ### `graphql` accepts only a UTF-8 JSON body
 
 **Behavior change.** On a route with the `graphql` plugin, these `POST` requests
@@ -336,6 +388,16 @@ the request, so a rule that adds one of these query parameters or rewrites
 **What to do.** Send the whole GraphQL request in the body with
 `Content-Type: application/json`. Other URL parameters, such as `?op=GetUser`,
 are unaffected.
+
+### `request_transformer` body rules refuse a JSON body they cannot read
+
+**Change.** An instance with `target: "body"` rules used to forward a body unchanged when it could not parse it. It now answers `400` when the body's `Content-Type` is JSON or absent and the body has a `Content-Encoding` other than `identity`, declares a charset other than UTF-8, or does not parse as one UTF-8 JSON document. Bytes with no `Content-Type` that are not JSON-shaped, bodies with a declared non-JSON type, empty bodies and genuine gRPC frames are still forwarded. Instances with only header or query rules are not affected.
+
+Request body rules now also apply to the labels `text/json` and `application/x-json`. Such a body used to be forwarded unchanged.
+
+A request is also refused when its JSON has a member that differs from the path of a `remove`, `update` or `rename` rule only in letter case, such as `Role` with a rule for `role`. The rule used to leave that member in place.
+
+**Action.** If clients send compressed JSON to such a route, add `compression` with `decompress_request: true` to the same proxy, so the body is decoded before the rules run. Clients that send UTF-16 or UTF-32 JSON must send UTF-8. If clients spell a member in more than one way, add a rule for each spelling.
 
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
@@ -388,6 +450,28 @@ place until the acme build has renewed each certificate (see
 **Change.** The A2A method of a gRPC request is now the last two path segments, so a listen prefix in front of `/<service>/<method>` no longer keeps the request out of method policy and Agent Card rewriting. The decision is repeated on the path the backend receives, after `strip_listen_path`, route rewrites, `backend_path` and the target's path. A call that is an Agent Card call on only one of the two paths is refused while `discovery.rewrite_agent_card_urls` is on.
 
 **Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
+
+### Backend TLS sessions end with the server certificate
+
+**Behaviour change.** A TLS session with a backend is now reused only until the
+certificate chain the gateway accepted for it expires (see
+[Session resumption](backend_mtls.md#session-resumption)). On 1.1.1 a session
+could be resumed after that, and a resumed handshake does not check the
+certificate again.
+
+**Who is affected.** Backends and other TLS servers (health-check targets, log
+sinks, LDAP, SMTP and plugin HTTP endpoints) that keep serving an expired
+certificate while verification is on. New connections to them now fail as soon
+as the certificate expires; before, they could keep working until the sessions
+ran out or the gateway restarted. Established connections are not closed.
+
+**What else changes.** When a server renews its certificate, new connections to
+it do full handshakes from the moment the old certificate expires until the
+gateway rebuilds that client's TLS config (a backend TLS reload, a change of
+the backend's TLS settings, or a restart).
+
+**Operator action:** renew server certificates before they expire. None if they
+already are.
 
 ### Consistent hashing honours target weights (#8058)
 
@@ -600,6 +684,22 @@ or `/api/generate`, set `supported_schema: ollama` in `ai_request_guard`, so tha
 requests without an `options` object receive the default cap too. Do the same for
 routes to Ollama's OpenAI-compatible API under `/v1`, so that the caps apply. Raise
 `max_tokens_limit` where clients rely on a larger or unlimited `num_predict`.
+
+### WebSocket upgrades are refused on routes with a serverless function or AI request guard
+
+**Breaking for routes that serve WebSocket traffic beside one of these
+plugins (#8149).** `serverless_function` and `ai_request_guard` run on HTTP and gRPC
+only. A WebSocket upgrade on their routes used to reach the backend without
+them. It is now refused before any plugin runs, with `403` and
+`{"error":"Request protocol not permitted on this route"}`, logged with
+`rejection_phase: "route_protocol_admission"`. This applies to every
+configuration of both plugins, and a global instance applies it to every
+HTTP-family route. HTTP and gRPC requests are unaffected.
+
+**What to do.** Serve WebSocket traffic from a separate route that does not
+carry these plugins, and attach a policy that supports WebSocket there (an
+authentication plugin, `opa`, `access_control`). Replace a global instance with
+proxy or proxy-group instances if some routes serve WebSocket.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
@@ -845,6 +945,39 @@ upstream header that uses one of these names to an application-specific name.
 If an application genuinely needs one of these values, send it under an
 application-specific name.
 
+### Underscore spellings are matched in request trailers and credential strips
+
+**Behaviour change.** The comparison described in the previous section (any
+ASCII case, `_` read as `-`) now also covers:
+
+- **Request trailers.** Every name the trailer boundary refuses is refused in
+  those spellings (for example `x_api_key`, `content_type` and `grpc_*`). A
+  native trailer is dropped; a gRPC-Web request whose trailer frame carries one
+  is refused, as it already was for the hyphenated name. Other application
+  trailers are unaffected.
+- **Credential headers a plugin removes from the backend request.** `key_auth`
+  and `jwt_auth` with `hide_credentials`, `jwks_auth` and
+  `oauth2_introspection` with `forward_original_token: false`, the credential
+  strip of `mcp_gateway` and the route credentials `request_mirror` withholds.
+  `X_Api_Key` is now removed together with `X-API-Key`.
+- **Gateway-owned request headers.** `x-ratelimit-identity` (`rate_limiting`)
+  and `x-grpc-web` (`grpc_web` translation).
+
+An HTTP/1.1 or HTTP/2 request accepted as early data
+(`FERRUM_TLS_EARLY_DATA_METHODS`) reaches the backend with exactly one
+`Early-Data: 1` on every route, whichever spellings it arrived with.
+
+**Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
+refuses two names that differ only in `_` versus `-` (`x-key` and `x_key`), and
+a session header name in either spelling (`mcp_session_id`).
+
+**Who is affected.** Only a client or backend that relied on one of these
+underscore spellings, or an `mcp_gateway` server that configures such a pair.
+
+**How to fix:** for traffic, nothing to configure. Send an application value
+under an application-specific name, and keep one spelling per `mcp_gateway`
+upstream header.
+
 ### Buffered gRPC-Web responses log the backend's `grpc-message` (#8099)
 
 `metadata.grpc_message` of a buffered response translated by the `grpc_web`
@@ -989,6 +1122,30 @@ SSRF/scheme validation` instead of a repeated poll failure).
 **How to fix.** Point the URL at the real federation bundle endpoint or remote
 control plane, by hostname or by a unicast address. Loopback stays accepted.
 
+### eBPF capture keeps the outbound capture port for the proxy
+
+**Breaking for an application that listens on the outbound capture port** (the
+port of `FERRUM_MESH_OUTBOUND_LISTEN_ADDR`, default `15001`) in a pod enrolled by
+the node-agent with `captureMode: ebpf`. Its TCP `bind()` to that port, on any
+address, now fails with `EPERM` ("Operation not permitted"). Before, it succeeded
+or failed depending on whether the proxy already had the port. This extends the
+rule that injected sidecars with `iptables` capture follow (#8115) to eBPF
+capture.
+
+**Action.** Before upgrading, look for containers in enrolled pods that listen on
+the port, and move them to another one, or change the capture port on the
+node-agent and the proxy together. Do not run an application container as
+`FERRUM_MESH_PROXY_UID` (default `1337`). If a pod sets
+`net.ipv4.ip_local_port_range` to a range that contains the capture port, add the
+port to the pod's `net.ipv4.ip_local_reserved_ports`.
+
+Running pods get the rule when the upgraded node-agent enrolls them again. An
+application that already listens on the port keeps it until the pod is recreated;
+in NodeWaypoint, alert on
+`ferrum_mesh_node_waypoint_outbound_capture_port_conflicts` staying above zero to
+find such pods. See "The outbound capture port belongs to the proxy" in
+`docs/mesh.md`.
+
 ### Gateway API data planes: Secret RBAC, a withdrawn-listener metric, and retries while disconnected (#8061)
 
 Not breaking. Three changes for data planes that serve Kubernetes Gateway API
@@ -1033,6 +1190,28 @@ The chart also checks `ferrumNamespace` against the gateway's own namespace rule
 (at most 254 letters, digits, `.`, `_` and `-`, starting with a letter or digit)
 (#8095). A value outside it now fails `helm upgrade`; before, it was rendered and
 the pod refused to start.
+
+### CONNECT-UDP routes stay inside their upstream subset and port lane
+
+**Breaking.** With `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true`, a CONNECT-UDP
+request on an upstream-backed route now reaches only the targets that ordinary
+requests on the route are balanced over:
+
+- A route with `upstream_subset` admits only the targets of that subset. While
+  the subset has no healthy member, it admits none.
+- A route whose first pick is governed by a port override (`port_overrides` for
+  its `backend_port`) admits only the targets on that port.
+
+**What 1.1.1 did.** Admission considered the upstream's whole target list.
+
+**Who is affected.** Clients that open tunnels to a target outside the route's
+subset or port lane. They now get `403`, logged with the reason
+`connect_udp_target_not_allowed`. Routes without a subset or such an override
+do not change. After a reload that moves a target out of the subset, or pins the
+route to another one, open tunnels to that target end.
+
+**How to fix.** Label the target into the route's subset, or give the clients a
+route on the subset that holds it.
 
 ### Conflicting Kubernetes routes are refused instead of published (#8052)
 

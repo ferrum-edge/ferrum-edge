@@ -951,15 +951,15 @@ before the trailer section reaches a backend:
   predicate when it is staged, and re-validated when a dispatch path reads it
   back; anything unprovable fails closed and no trailer block is sent.
 
+Every name below is matched in every ASCII case and `_` spelling a CGI-style
+backend reads as the same field (`Transfer_Encoding`, `x_geo_country`,
+`x_api_key`, `grpc_timeout`), exactly as on the initial header block.
+
 Removed from the trailer section: RFC 9110 §7.6.1 request-direction hop-by-hop
 and framing fields (`connection`, `expect`, `keep-alive`, `proxy-authorization`,
 `proxy-connection`, `te`, `trailer`, `transfer-encoding`, `upgrade`,
-`content-length`, in every ASCII case and `_` spelling a CGI-style backend
-reads as the same field, such as `Transfer_Encoding`, exactly as on the
-initial header block); reserved gateway assertions (the whole `x-consumer-*`
-namespace and `x-geo-country`, matched with the same ASCII-case-insensitive,
-`_`-equals-`-` predicate as the initial header block, so `x_geo_country`,
-`x_geo-country`, and `x-geo_country` are removed too); Ferrum-owned names
+`content-length`); reserved gateway assertions (the whole `x-consumer-*`
+namespace and `x-geo-country`); Ferrum-owned names
 (`x-ferrum-*`, `x-path-param-*`); credentials (`authorization`, `cookie`,
 `x-api-key`, plus every credential header location the route's auth plugins
 configure — a `key_auth` `header:<name>`, a custom `jwt_auth` / `jwks_auth` /
@@ -969,8 +969,7 @@ every gateway-asserted request header a plugin on the route owns, whatever
 that instance's execution trigger decides (`claim_headers` /
 `output_claim_headers` destinations of `jwks_auth`, `oauth2_introspection`,
 and `oidc_relying_party`, `opa` `decision_request_headers`, and
-`spiffe_identity` `x-ferrum-peer-spiffe-id`; route-configured names are matched
-ASCII-case-insensitively with `_` read as `-`). Untranslated gRPC-Web carries
+`spiffe_identity` `x-ferrum-peer-spiffe-id`). Untranslated gRPC-Web carries
 its trailers inside the body, where only the `grpc_web` translator parses
 them, so it is refused with `415` on a route that owns such a header;
 forwarding identity the gateway regenerates (`x-forwarded-*`, `forwarded`);
@@ -2278,6 +2277,9 @@ live tunnel admitted on a now-refused view is revoked. The composed gRPC-Web
 view below keeps every HTTP plugin, so it is refused only when it cannot run a
 gRPC-only admission instance (see below).
 
+`serverless_function` and `ai_request_guard` run on plain HTTP and native gRPC,
+so a route that carries one refuses WebSocket only, in every configuration.
+
 The same refusal protects a gRPC-intended route in the other direction. Plain
 HTTP is also chosen by the client, by leaving out the gRPC `Content-Type`, so a
 route whose OWN chain (proxy or proxy-group scope) carries a
@@ -2475,7 +2477,7 @@ Non-string JSON values (numbers, booleans, objects, arrays) in the config are us
 
 ### Content-Type Awareness
 
-Body transformation only applies to JSON bodies (detected by `Content-Type` containing `application/json` or `+json`). A body whose `Content-Type` is present and non-JSON is passed through unchanged.
+Body transformation only applies to JSON bodies (detected by `Content-Type` containing `application/json` or `+json`). A body whose `Content-Type` is present and non-JSON is passed through unchanged. `request_transformer` also treats the request labels `text/json` and `application/x-json` as JSON. It refuses a JSON request body it cannot read (a content coding other than `identity`, a charset other than UTF-8, or bytes that are not one JSON document) with `400`; see [`request_transformer`](plugins.md#request_transformer).
 
 An **absent** `Content-Type` is treated as JSON, and the representation gate's claim predicate matches that exactly. The two must agree: if the gate declined untyped responses while the transform still tried to parse them, an untyped `gzip`, `206`, or malformed body would skip inspection, fail to parse inside the transform, and be forwarded with the protected field intact — the same `None`-conflation bypass the gate exists to close. The consequence is deliberate and fail-closed: with a body policy configured, an untyped response that is not parseable JSON is rejected rather than forwarded.
 

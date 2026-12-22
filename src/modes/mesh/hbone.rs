@@ -85,6 +85,30 @@ impl UdpSourceIdentity {
     }
 }
 
+/// The source a datagram-over-HBONE CONNECT asserts in its `baggage` header.
+///
+/// The receiver treats every variant as untrusted until the authenticated peer
+/// passes the shared HBONE assertor and trust-domain gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpSourceAssertion<'a> {
+    /// The dialing gateway's own SVID identity: no captured workload stands
+    /// behind the session.
+    Gateway,
+    /// The caller a ServiceWaypoint authorized before it relays the tunnel to
+    /// the destination pod's NodeWaypoint (issue #8087). Principal only, like
+    /// the byte-stream relay's assertion: the pod UID is Ambient capture
+    /// evidence for source-pod policy scoping, which a NodeWaypoint does not do.
+    Principal(&'a SpiffeId),
+    /// The captured workload an Ambient UDP capture manager serves.
+    Workload(&'a UdpSourceIdentity),
+}
+
+impl<'a> From<Option<&'a UdpSourceIdentity>> for UdpSourceAssertion<'a> {
+    fn from(source: Option<&'a UdpSourceIdentity>) -> Self {
+        source.map_or(Self::Gateway, Self::Workload)
+    }
+}
+
 /// Per-stream identity metadata carried by ambient HBONE requests.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HboneIdentity {

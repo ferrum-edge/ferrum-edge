@@ -789,6 +789,37 @@
       ]
     },
     {
+      "id": "dimpl-003-record-handling",
+      "label": "dimpl record handling",
+      "crate": "dimpl",
+      "vendored_version": "0.6.1",
+      "vendor_path": "vendor/dimpl-0.6.1-ferrum-patched",
+      "docs_path": "docs/upstream-dimpl-patches/003-record-handling/",
+      "owner": "@jeremyjpj0916",
+      "owner_github": "jeremyjpj0916",
+      "reason": "Published 0.6.1 does not discard every record that is malformed, out of phase or repeated, which RFC 6347 and RFC 9147 ask an endpoint to do while it keeps the session. Newer releases do most of it, but patches 001 and 002 keep Ferrum on 0.6.1.",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "algesten/dimpl",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": "37bb0fa83f4167420729de5ea71c61852f82e9ed"
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "Ferrum adopts a dimpl release that meets patch 001's trigger, and the Ferrum record-handling tests pass against it.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "failed",
+          "notes": "Reviewed 2026-12-21: dimpl 0.9.0 has its own version of most of these changes, but it does not meet the triggers of patches 001 and 002, so it cannot replace the vendored copy yet."
+        }
+      },
+      "regression_tests": [
+        "tests/unit/gateway_core/dtls_engine_record_tests.rs",
+        "tests/integration/dtls_integration_tests.rs (test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer)"
+      ]
+    },
+    {
       "id": "hyper-util-001-release-h1-sender-on-dispatch-close",
       "label": "hyper-util legacy client releases a closed HTTP/1 sender",
       "crate": "hyper-util",

@@ -20,6 +20,7 @@ mod acme_final_publication_tests;
 #[cfg(test)]
 mod acme_renewal_resume_tests;
 pub mod backend;
+pub mod client_sessions;
 pub mod client_trust;
 pub mod crl_policy;
 pub mod events;
@@ -2255,44 +2256,6 @@ pub fn enable_early_data(_config: &mut Arc<ServerConfig>, tls_policy: &TlsPolicy
     }
 }
 
-/// Configure outbound resumption for the CRLs actually enforced by the verifier.
-///
-/// Resumed TLS 1.2/1.3 handshakes skip certificate reverification, so a ticket
-/// could outlive a CRL's `nextUpdate`. Disable resumption for a nonempty enforced
-/// set; each new connection must reach the verifier's expiration check. This
-/// also costs full handshakes for uncovered issuers sharing the config, whose
-/// chains are unknown until the handshake. Established connections are intact.
-///
-/// Pass an empty slice when verification is disabled. Without enforced CRLs,
-/// retain `FERRUM_TLS_SESSION_CACHE_SIZE` (4096 when no policy is set).
-pub fn apply_client_session_resumption(
-    config: &mut rustls::ClientConfig,
-    tls_policy: Option<&TlsPolicy>,
-    enforced_crls: &[CertificateRevocationListDer<'static>],
-) {
-    if !enforced_crls.is_empty() {
-        apply_crl_enforced_client_resumption(config, enforced_crls);
-        return;
-    }
-    let cache_size = tls_policy.map(|p| p.session_cache_size).unwrap_or(4096);
-    config.resumption = rustls::client::Resumption::in_memory_sessions(cache_size);
-}
-
-/// Disable outbound resumption when the verifier enforces a nonempty CRL set.
-///
-/// The one resumption policy every cached CRL-enforcing `ClientConfig` shares
-/// (backend builder, health probes, rustls logging sinks, LDAP, SMTP). With no
-/// enforced CRLs, the config's existing resumption setting is left untouched.
-/// Pass an empty slice when verification is disabled.
-pub fn apply_crl_enforced_client_resumption(
-    config: &mut rustls::ClientConfig,
-    enforced_crls: &[CertificateRevocationListDer<'static>],
-) {
-    if !enforced_crls.is_empty() {
-        config.resumption = rustls::client::Resumption::disabled();
-    }
-}
-
 /// A ticketer that never issues a ticket and never decrypts one.
 ///
 /// rustls keeps its own equivalent private. Setting `send_tls13_tickets` to 0
@@ -2367,8 +2330,7 @@ pub fn validate_backend_tls_policy_for_quic(policy: &TlsPolicy) -> Result<(), an
     }
 
     let config = backend_client_config_builder(Some(policy))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerifier))
+        .without_server_verification()
         .with_no_client_auth();
 
     quinn::crypto::rustls::QuicClientConfig::try_from(config)
@@ -2376,38 +2338,49 @@ pub fn validate_backend_tls_policy_for_quic(policy: &TlsPolicy) -> Result<(), an
         .map_err(|e| anyhow::anyhow!("Failed to create QUIC client config: {}", e))
 }
 
-/// Build a rustls `ClientConfig` builder for backend/outbound connections
-/// using the TLS policy's cipher suites, key exchange groups, and protocol versions.
+/// Build a client config builder for backend/outbound connections using the TLS
+/// policy's cipher suites, key exchange groups, and protocol versions.
 ///
 /// This ensures outbound connections enforce the same TLS settings (cipher suites,
-/// min/max protocol versions, key exchange groups) as inbound listeners.
+/// min/max protocol versions, key exchange groups) as inbound listeners. The
+/// policy also sizes the session cache (`FERRUM_TLS_SESSION_CACHE_SIZE`); see
+/// [`client_sessions`] for how long a session may be reused.
 ///
-/// With no `TlsPolicy` this is rustls's `ClientConfig` builder with the provider
-/// named explicitly: the seam's provider and rustls's safe default protocol
-/// versions. Ferrum-owned clients that take the build defaults (log sinks,
-/// health probes) call it that way instead of the provider-less builder, which
-/// reads rustls's process-default provider and, when none is installed, the one
-/// its crate features name. The ordinary build links both of rustls's
+/// With no `TlsPolicy` the builder names the seam's provider and rustls's safe
+/// default protocol versions explicitly. A provider-less rustls builder reads
+/// rustls's process-default provider and, when none is installed, the one its
+/// crate features name. The ordinary build links both of rustls's
 /// providers (see `fips::aead_backend`), so that fallback is ambiguous there
 /// and the provider-less call panics. Naming the provider keeps these
 /// constructors independent of process-global state; it is the same provider
 /// bootstrap installs as the process default.
 pub fn backend_client_config_builder(
     tls_policy: Option<&TlsPolicy>,
-) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, anyhow::Error> {
+) -> Result<client_sessions::OutboundClientConfigBuilder, anyhow::Error> {
     match tls_policy {
-        Some(policy) => rustls::ClientConfig::builder_with_provider(policy.crypto_provider.clone())
-            .with_protocol_versions(&policy.protocol_versions)
-            .map_err(|e| anyhow::anyhow!("Failed to set TLS protocol versions for backend: {}", e)),
-        None => {
-            // Use the build-selected provider explicitly so this works even
-            // when no global CryptoProvider is installed (e.g., in unit tests).
-            let provider = Arc::new(crate::fips::base_crypto_provider());
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| anyhow::anyhow!("Failed to set default TLS protocol versions: {}", e))
-        }
+        Some(policy) => client_sessions::OutboundClientConfigBuilder::new(
+            policy.crypto_provider.clone(),
+            &policy.protocol_versions,
+        )
+        .map(|builder| builder.with_session_cache_size(policy.session_cache_size))
+        .map_err(|e| anyhow::anyhow!("Failed to set TLS protocol versions for backend: {}", e)),
+        None => auxiliary_client_config_builder()
+            .map(|builder| {
+                builder.with_session_cache_size(client_sessions::DEFAULT_BACKEND_SESSION_CACHE_SIZE)
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to set default TLS protocol versions: {}", e)),
     }
+}
+
+/// [`backend_client_config_builder`] for the gateway's own clients that take the
+/// build defaults and talk to a few servers: log sinks, LDAP, SMTP, plugin HTTP.
+/// It differs only in keeping a smaller session cache.
+pub fn auxiliary_client_config_builder()
+-> Result<client_sessions::OutboundClientConfigBuilder, rustls::Error> {
+    // Use the build-selected provider explicitly so this works even when no
+    // global CryptoProvider is installed (e.g., in unit tests).
+    let provider = Arc::new(crate::fips::base_crypto_provider());
+    client_sessions::OutboundClientConfigBuilder::new(provider, rustls::DEFAULT_VERSIONS)
 }
 
 /// Build a `WebPkiServerVerifier` with optional CRL checking.
