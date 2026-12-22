@@ -1814,6 +1814,8 @@ impl PlainExchangeFailure {
             &state.backend_capabilities,
             proxy,
             target,
+            crate::proxy::backend_dispatch::Http1Exchange::Unrecorded,
+            None,
             &error,
             transport_class,
         );
@@ -11083,9 +11085,9 @@ where
                     grpc_proxy::grpc_status::INTERNAL,
                     grpc_proxy::GRPC_INTERNAL_GATEWAY_ERROR_MESSAGE,
                 ),
-                grpc_proxy::GrpcProxyError::BackendUnavailable { .. } => {
-                    (grpc_proxy::grpc_status::UNAVAILABLE, "Service unavailable")
-                }
+                grpc_proxy::GrpcProxyError::BackendUnavailable { .. } => err
+                    .protocol_mismatch_status()
+                    .unwrap_or((grpc_proxy::grpc_status::UNAVAILABLE, "Service unavailable")),
                 grpc_proxy::GrpcProxyError::AuthorizationExpired { termination, .. } => (
                     grpc_proxy::grpc_status::UNAUTHENTICATED,
                     termination.grpc_message(),
@@ -12067,9 +12069,9 @@ pub(crate) async fn dispatch_grpc_streaming(
                         grpc_proxy::grpc_status::INTERNAL,
                         grpc_proxy::GRPC_INTERNAL_GATEWAY_ERROR_MESSAGE,
                     ),
-                    grpc_proxy::GrpcProxyError::BackendUnavailable { .. } => {
-                        (grpc_proxy::grpc_status::UNAVAILABLE, "Service unavailable")
-                    }
+                    grpc_proxy::GrpcProxyError::BackendUnavailable { .. } => err
+                        .protocol_mismatch_status()
+                        .unwrap_or((grpc_proxy::grpc_status::UNAVAILABLE, "Service unavailable")),
                     grpc_proxy::GrpcProxyError::AuthorizationExpired { termination, .. } => (
                         grpc_proxy::grpc_status::UNAUTHENTICATED,
                         termination.grpc_message(),

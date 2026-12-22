@@ -10,7 +10,7 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper::Request;
 use tracing::{debug, warn};
@@ -1239,13 +1239,14 @@ pub(crate) fn record_backend_outcome_no_conn_end(
 ///   published verifier and succeeds) and gateway policy rather than evidence
 ///   about the destination. Counting it would open breakers across every mesh
 ///   destination live at the instant of a revocation.
-/// * `BackendProtocolMismatch` — the backend answered, in the other HTTP
-///   version than the one the client's request selected (gRPC to an HTTP/1.1
-///   backend, or a request without a gRPC `Content-Type` to a backend that
-///   serves only HTTP/2). The request chose the protocol, so the failure
-///   describes the request and not the target. Assigned only on evidence of an
-///   answer: refused, reset and timed-out connections keep their own classes
-///   and still count.
+/// * `BackendProtocolMismatch` — the backend accepted the connection and could
+///   not serve the HTTP version the client's request selected (gRPC to an
+///   HTTP/1.1 backend, or a WebSocket upgrade or a request without a gRPC
+///   `Content-Type` to a backend that serves only HTTP/2), and it has never
+///   shown that it serves that version. The request chose the protocol, so the
+///   failure describes the request and not the target. Refused and timed-out
+///   connections, DNS and certificate failures keep their own classes and still
+///   count.
 #[inline]
 pub(crate) fn client_side_no_backend_signal(error_class: Option<ErrorClass>) -> bool {
     matches!(
@@ -1384,17 +1385,47 @@ pub(crate) fn error_class_is_post_wire_backend_failure(error_class: Option<Error
     )
 }
 
+/// The HTTP/1.1 exchange a dispatcher ran, which decides what a connection the
+/// backend ended without an answer says ([`attribute_http1_dispatch_failure`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Http1Exchange {
+    /// A request on a transport that does not record HTTP/1.1 answers (reqwest),
+    /// or a connection that was still being set up. A missing answer keeps its
+    /// transport class: nothing here could have shown that the target serves
+    /// HTTP/1.1.
+    Unrecorded,
+    /// A plain request on the direct HTTP/1.1 pool or inside an HBONE tunnel.
+    Request,
+    /// A WebSocket upgrade. An HTTP/2-only server that a TLS client offers no
+    /// ALPN protocol completes the TLS handshake and then closes, so a missing
+    /// answer is what this request gets from a healthy gRPC server.
+    WebSocketUpgrade,
+}
+
 /// Attribute a failed HTTP/1.1 dispatch that its transport classified as
 /// `transport_class`.
 ///
-/// Returns [`ErrorClass::BackendProtocolMismatch`] when the backend refused the
-/// ALPN offer or answered with bytes that are not HTTP/1.x, and the target has
-/// completed an HTTP/2 handshake and has never answered HTTP/1.1
-/// ([`crate::proxy::backend_capabilities::ObservedHttpVersions`]). The request
-/// (no gRPC `Content-Type`, or a WebSocket upgrade) selected a protocol the
-/// target does not serve, which says nothing about its health. Every other
-/// failure, and the same answers from a target not known to be HTTP/2-only,
-/// keeps `transport_class` and still counts.
+/// The TCP connection was accepted, and the request (no gRPC `Content-Type`, or
+/// a WebSocket upgrade) selected HTTP/1.1. The failure is the target's only if
+/// the target has shown that it serves HTTP/1.1
+/// ([`crate::proxy::backend_capabilities::ServedHttpVersions`]); otherwise it
+/// becomes [`ErrorClass::BackendProtocolMismatch`], which counts against nobody:
+///
+/// * The backend refused the ALPN offer or answered with bytes that are not
+///   HTTP/1.x: charged only if the target has answered HTTP/1.1 before. It then
+///   no longer counts as serving HTTP/1.1, so the next such failure counts
+///   against nobody. That needs `dial_started`, the time the connection was
+///   dialled: a target that has answered HTTP/1.1 since then keeps the mark, and
+///   so does one whose failing connection is of unknown age (`None`: reqwest, or
+///   a connection from the idle set).
+/// * The backend closed or reset the connection without an answer: a
+///   [`Http1Exchange::WebSocketUpgrade`] follows the same test. A plain
+///   [`Http1Exchange::Request`] stays charged, because that is also how a
+///   crashed HTTP/1.1 backend looks, unless the target has completed HTTP/2 and
+///   never answered HTTP/1.1.
+///
+/// Every other failure keeps `transport_class` and still counts: a refused or
+/// timed-out connection, DNS, certificates, read timeouts, port exhaustion.
 ///
 /// Only the class changes. The request head may already be on the wire, so
 /// callers derive `connection_error`, `request_on_wire`, and the client status
@@ -1404,19 +1435,75 @@ pub(crate) fn attribute_http1_dispatch_failure(
     registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
     proxy: &Proxy,
     upstream_target: Option<&UpstreamTarget>,
+    exchange: Http1Exchange,
+    dial_started: Option<Instant>,
     error: &(dyn std::error::Error + 'static),
     transport_class: ErrorClass,
 ) -> ErrorClass {
-    let answered_in_another_protocol = crate::retry::error_is_non_http1_answer(error)
-        || crate::retry::error_is_alpn_refusal(error);
-    if answered_in_another_protocol
-        && crate::proxy::get_backend_capability_for_target(registry, proxy, upstream_target)
-            .is_some_and(|record| record.observed.only_http2())
+    // The client or the gateway itself ended it: already nobody's failure.
+    if client_side_no_backend_signal(Some(transport_class)) {
+        return transport_class;
+    }
+    let served =
+        || crate::proxy::served_http_versions_for_backend_target(registry, proxy, upstream_target);
+    let mismatch = if crate::retry::error_is_non_http1_answer(error)
+        || crate::retry::error_is_alpn_refusal(error)
     {
+        let shown = match dial_started {
+            Some(dial_started) => crate::proxy::note_http1_refusal_for_backend_target(
+                registry,
+                proxy,
+                upstream_target,
+                dial_started,
+            ),
+            None => served(),
+        };
+        !shown.http1
+    } else {
+        match exchange {
+            Http1Exchange::Unrecorded => false,
+            Http1Exchange::Request => {
+                crate::retry::error_is_unanswered_close(error) && served().only_http2()
+            }
+            Http1Exchange::WebSocketUpgrade => {
+                crate::retry::error_is_unanswered_close(error) && !served().http1
+            }
+        }
+    };
+    if mismatch {
         ErrorClass::BackendProtocolMismatch
     } else {
         transport_class
     }
+}
+
+/// [`attribute_http1_dispatch_failure`] for a failed WebSocket upgrade.
+///
+/// A backend that answered the upgrade with an ordinary HTTP response refused
+/// it in HTTP/1.1, so this also records that the target serves HTTP/1.1. The
+/// dispatch loops record a completed upgrade themselves.
+#[inline(never)]
+pub(crate) fn attribute_websocket_dial_failure(
+    registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+    dial_started: Instant,
+    error: &(dyn std::error::Error + 'static),
+    transport_class: ErrorClass,
+) -> ErrorClass {
+    if crate::retry::error_is_websocket_http_refusal(error) {
+        crate::proxy::note_http1_answer_for_backend_target(registry, proxy, upstream_target);
+        return transport_class;
+    }
+    attribute_http1_dispatch_failure(
+        registry,
+        proxy,
+        upstream_target,
+        Http1Exchange::WebSocketUpgrade,
+        Some(dial_started),
+        error,
+        transport_class,
+    )
 }
 
 /// Settle the circuit breaker for a failed attempt that a retry supersedes or

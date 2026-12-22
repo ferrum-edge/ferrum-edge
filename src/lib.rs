@@ -5983,17 +5983,48 @@ pub mod _test_support {
         )
     }
 
-    /// Whose failure an HTTP/1.1 dispatch that ended with `error` is.
+    /// Whose failure a plain HTTP/1.1 request that ended with `error` is.
+    /// `dial_started` is when its connection was dialled on a transport that
+    /// records the HTTP/1.1 answers it sees (the direct pool, HBONE), and `None`
+    /// for reqwest.
     pub fn attribute_http1_dispatch_failure_for_test(
         registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
         proxy: &crate::config::types::Proxy,
+        target: Option<&crate::config::types::UpstreamTarget>,
+        dial_started: Option<std::time::Instant>,
         error: &(dyn std::error::Error + 'static),
         transport_class: crate::retry::ErrorClass,
     ) -> crate::retry::ErrorClass {
+        use crate::proxy::backend_dispatch::Http1Exchange;
         crate::proxy::backend_dispatch::attribute_http1_dispatch_failure(
             registry,
             proxy,
-            None,
+            target,
+            if dial_started.is_some() {
+                Http1Exchange::Request
+            } else {
+                Http1Exchange::Unrecorded
+            },
+            dial_started,
+            error,
+            transport_class,
+        )
+    }
+
+    /// Whose failure a WebSocket upgrade that ended with `error` is.
+    pub fn attribute_websocket_dial_failure_for_test(
+        registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+        proxy: &crate::config::types::Proxy,
+        target: Option<&crate::config::types::UpstreamTarget>,
+        dial_started: std::time::Instant,
+        error: &(dyn std::error::Error + 'static),
+        transport_class: crate::retry::ErrorClass,
+    ) -> crate::retry::ErrorClass {
+        crate::proxy::backend_dispatch::attribute_websocket_dial_failure(
+            registry,
+            proxy,
+            target,
+            dial_started,
             error,
             transport_class,
         )

@@ -1736,6 +1736,26 @@ impl LoadBalancerCacheInner {
         &self.upstreams
     }
 
+    /// Every target the balancers can select, authored and discovered.
+    ///
+    /// Reads the balancers, which are what requests are sent to. Cold path.
+    pub fn selectable_targets(&self) -> impl Iterator<Item = &UpstreamTarget> {
+        self.balancers
+            .values()
+            .flat_map(|balancer| balancer.targets.iter().map(Arc::as_ref))
+    }
+
+    /// The targets one upstream's balancer can select. Cold path.
+    pub(crate) fn selectable_targets_of(
+        &self,
+        namespace: &str,
+        upstream_id: &str,
+    ) -> impl Iterator<Item = &UpstreamTarget> {
+        self.balancer(namespace, upstream_id)
+            .into_iter()
+            .flat_map(|balancer| balancer.targets.iter().map(Arc::as_ref))
+    }
+
     /// Zero-allocation balancer lookup by namespace-qualified runtime key.
     ///
     /// The returned reference borrows from `self`, not from the thread-local

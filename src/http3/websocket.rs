@@ -1328,8 +1328,7 @@ pub(crate) async fn handle_h3_websocket(
         match ws_dial_result {
             Ok(handshake) => {
                 ctx.record_backend_attempt(None, true, handshake.backend_upgrade_status());
-                // A direct upgrade is an HTTP/1.1 exchange the backend answered.
-                if matches!(handshake, crate::proxy::WsBackendHandshake::Direct(_)) {
+                if handshake.backend_answered_http1() {
                     crate::proxy::note_http1_answer_for_backend_target(
                         &state.backend_capabilities,
                         &proxy,
@@ -1354,10 +1353,11 @@ pub(crate) async fn handle_h3_websocket(
                 // As on the H1/H2 path: the upgrade is an HTTP/1.1 request, so a
                 // backend that serves only HTTP/2 cannot answer it.
                 let ws_error_class =
-                    crate::proxy::backend_dispatch::attribute_http1_dispatch_failure(
+                    crate::proxy::backend_dispatch::attribute_websocket_dial_failure(
                         &state.backend_capabilities,
                         &proxy,
                         current_target.as_deref(),
+                        backend_admission_start,
                         e.as_ref(),
                         ws_transport_class,
                     );

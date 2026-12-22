@@ -7,9 +7,11 @@
 
 use dashmap::DashMap;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt::{self, Write};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Instant;
 use tokio::sync::Notify;
 
 use crate::config::types::{BackendScheme, Proxy, UpstreamTarget};
@@ -128,52 +130,122 @@ impl Default for GrpcTransportCapabilities {
 /// Separate from the [`ProtocolSupport`] verdicts, which steer dispatch and say
 /// what a target is expected to support: an unreachable target is probed as
 /// `Unsupported`, and a plaintext one is `h1: Supported` by configuration,
-/// before anything was sent. This is evidence for failure attribution only: a
-/// request whose `Content-Type` selected the version the target has never
-/// served fails because of the request, not because of the target. A version it
-/// has served before is no excuse, so a target observed to serve both is always
-/// charged.
+/// before anything was sent. This is evidence for failure attribution only. A
+/// request that needs a version the target has never served says nothing about
+/// the target's health when it fails. A version the target has served before is
+/// no excuse, so a target that has served both is always charged.
 ///
-/// Set-only, and shared by every version of a target's record, so noting it
-/// takes no shard write lock and never makes a probe's compare-and-commit
-/// stale.
-#[derive(Debug, Default)]
-pub struct ObservedHttpVersions {
-    http1: AtomicBool,
-    http2: AtomicBool,
+/// A target loses a version again when it gives a definite answer in another
+/// protocol to an attempt that needed it ([`BackendCapabilityRegistry::note_http1_refusal`],
+/// [`BackendCapabilityRegistry::note_http2_refusal`]), as after a redeployment
+/// that changed what the address serves.
+///
+/// Kept apart from [`BackendCapabilityRecord`], which exists only for targets
+/// enrolled for probing: a target found by service discovery or behind a remote
+/// cluster has no record, and is judged by the same rule.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ServedHttpVersions {
+    /// The target has answered an HTTP/1.1 request, and has not refused one in
+    /// another protocol since.
+    pub http1: bool,
+    /// The target has completed an HTTP/2 handshake, and has not refused one in
+    /// another protocol since.
+    pub http2: bool,
 }
 
-impl ObservedHttpVersions {
-    pub fn note_http1(&self) {
-        Self::note(&self.http1);
-    }
-
-    pub fn note_http2(&self) {
-        Self::note(&self.http2);
-    }
-
-    fn note(flag: &AtomicBool) {
-        if !flag.load(Ordering::Relaxed) {
-            flag.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// The target has completed an HTTP/2 handshake.
-    pub fn served_http2(&self) -> bool {
-        self.http2.load(Ordering::Relaxed)
-    }
-
+impl ServedHttpVersions {
     /// The target has answered HTTP/1.1 and has never completed an HTTP/2
     /// handshake.
-    pub fn only_http1(&self) -> bool {
-        self.http1.load(Ordering::Relaxed) && !self.served_http2()
+    pub fn only_http1(self) -> bool {
+        self.http1 && !self.http2
     }
 
     /// The target has completed an HTTP/2 handshake and has never answered
     /// HTTP/1.1.
-    pub fn only_http2(&self) -> bool {
-        self.served_http2() && !self.http1.load(Ordering::Relaxed)
+    pub fn only_http2(self) -> bool {
+        self.http2 && !self.http1
     }
+}
+
+/// Stored form of [`ServedHttpVersions`]: when each version was last shown, in
+/// [`BackendCapabilityRegistry::http_evidence_tick`]s, or 0 for a version the
+/// target does not serve as far as is known.
+///
+/// The time orders a refusal against a newer handshake. Connections to one
+/// target end in any order, and a pooled one is noted only when it is opened, so
+/// a late refusal that erased a newer handshake would not be corrected for as
+/// long as that connection lives.
+#[derive(Debug, Default)]
+struct HttpEvidence {
+    http1: AtomicU64,
+    http2: AtomicU64,
+}
+
+impl HttpEvidence {
+    fn shown_at(&self, version: HttpEvidenceVersion) -> &AtomicU64 {
+        match version {
+            HttpEvidenceVersion::Http1 => &self.http1,
+            HttpEvidenceVersion::Http2 => &self.http2,
+        }
+    }
+
+    fn note(&self, version: HttpEvidenceVersion, now: u64) {
+        self.shown_at(version).fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// Forget `version` unless the target has shown it since `attempt_started`.
+    fn refuse(&self, version: HttpEvidenceVersion, attempt_started: u64) {
+        let shown_at = self.shown_at(version);
+        let last = shown_at.load(Ordering::Relaxed);
+        if last != 0 && last < attempt_started {
+            // A handshake noted in the meantime is newer, and wins.
+            let _ = shown_at.compare_exchange(last, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
+    fn served(&self) -> ServedHttpVersions {
+        ServedHttpVersions {
+            http1: self.http1.load(Ordering::Relaxed) != 0,
+            http2: self.http2.load(Ordering::Relaxed) != 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HttpEvidenceVersion {
+    Http1,
+    Http2,
+}
+
+/// Most targets the registry holds [`ServedHttpVersions`] for. Concurrent first
+/// notes may exceed it by the number of threads that make them.
+///
+/// A target beyond it is not noted. It stays a target that has shown nothing:
+/// refused, timed-out and certificate failures count against it as always, and
+/// so does a plain HTTP/1.1 request it drops, but a gRPC or WebSocket request it
+/// drops counts against nobody. Targets already noted keep their evidence, so a
+/// full map never changes how a known target is judged. Room comes back when
+/// service discovery withdraws targets and with every capability refresh, and
+/// the next connection to an unnoted target then notes it.
+pub const MAX_HTTP_EVIDENCE_TARGETS: usize = 65_536;
+
+/// The `host|port` part of a capability key. The host cannot contain a raw
+/// `|`: [`append_pool_key_component`] escapes it.
+fn capability_key_address(key: &str) -> &str {
+    let after_scheme = key.split_once('|').map_or(key, |(_, rest)| rest);
+    let end = after_scheme
+        .match_indices('|')
+        .nth(1)
+        .map_or(after_scheme.len(), |(index, _)| index);
+    &after_scheme[..end]
+}
+
+/// `host` and `port` as [`capability_key_address`] returns them.
+fn capability_address(host: &str, port: u16) -> String {
+    let mut address = String::with_capacity(host.len() + 6);
+    append_pool_key_component(&mut address, host);
+    let _ = write!(address, "|{port}");
+    address
 }
 
 #[derive(Debug, Clone)]
@@ -181,7 +253,6 @@ pub struct BackendCapabilityRecord {
     pub plain_http: PlainHttpCapabilities,
     pub grpc_transport: GrpcTransportCapabilities,
     pub hbone: ProtocolSupport,
-    pub observed: Arc<ObservedHttpVersions>,
     pub last_probe_at_unix_secs: u64,
     pub last_probe_error: Option<String>,
 }
@@ -192,7 +263,6 @@ impl Default for BackendCapabilityRecord {
             plain_http: PlainHttpCapabilities::default(),
             grpc_transport: GrpcTransportCapabilities::default(),
             hbone: ProtocolSupport::Unknown,
-            observed: Arc::default(),
             last_probe_at_unix_secs: now_unix_secs(),
             last_probe_error: None,
         }
@@ -519,12 +589,29 @@ fn mark_record_h2_tls_unsupported(record: &mut BackendCapabilityRecord) {
 #[derive(Debug)]
 pub struct BackendCapabilityRegistry {
     entries: DashMap<String, Arc<BackendCapabilityRecord>>,
+    /// What each target has served ([`ServedHttpVersions`]), under the same key
+    /// as `entries` and created when a version is first noted. Not a field of
+    /// the record: a record inserted for a target without one would make the
+    /// target's first full probe lose its commit.
+    ///
+    /// Bounded by the targets in use ([`Self::drop_unserved_http_evidence`],
+    /// [`Self::forget_withdrawn_targets`]) and by [`MAX_HTTP_EVIDENCE_TARGETS`].
+    http_evidence: DashMap<String, HttpEvidence>,
+    /// Origin of the times in `http_evidence`.
+    http_evidence_origin: Instant,
+    http_evidence_limit: usize,
+    /// The full map has been reported and has not been evicted from since.
+    http_evidence_full: AtomicBool,
 }
 
 impl Default for BackendCapabilityRegistry {
     fn default() -> Self {
         Self {
             entries: DashMap::new(),
+            http_evidence: DashMap::new(),
+            http_evidence_origin: Instant::now(),
+            http_evidence_limit: MAX_HTTP_EVIDENCE_TARGETS,
+            http_evidence_full: AtomicBool::new(false),
         }
     }
 }
@@ -537,6 +624,18 @@ impl BackendCapabilityRegistry {
     pub fn with_shard_amount(shard_amount: usize) -> Self {
         Self {
             entries: DashMap::with_shard_amount(shard_amount),
+            http_evidence: DashMap::with_shard_amount(shard_amount),
+            ..Self::default()
+        }
+    }
+
+    /// Hold evidence for at most `limit` targets instead of
+    /// [`MAX_HTTP_EVIDENCE_TARGETS`], so a test can fill the map.
+    #[doc(hidden)]
+    pub fn with_http_evidence_limit_for_test(limit: usize) -> Self {
+        Self {
+            http_evidence_limit: limit,
+            ..Self::default()
         }
     }
 
@@ -784,27 +883,229 @@ impl BackendCapabilityRegistry {
     }
 
     /// Note that a target answered an HTTP/1.1 request
-    /// ([`ObservedHttpVersions`]).
+    /// ([`ServedHttpVersions`]).
     ///
-    /// Callers report it once per new backend connection, not per request. One
-    /// lookup in the reused thread-local key buffer; no-op when the target has
-    /// no record yet.
+    /// Callers report it once per new backend connection, not per request: one
+    /// lookup in the reused thread-local key buffer, and an insert only for the
+    /// first version a target is seen to serve.
     pub fn note_http1_answer(&self, proxy: &Proxy, target: Option<&UpstreamTarget>) {
-        if let Some(record) = self.get(proxy, target) {
-            record.observed.note_http1();
-        }
+        self.note_http_version(proxy, target, HttpEvidenceVersion::Http1);
     }
 
     /// Note that a target completed an HTTP/2 handshake
-    /// ([`ObservedHttpVersions`]). Same rules as [`Self::note_http1_answer`].
+    /// ([`ServedHttpVersions`]). Same rules as [`Self::note_http1_answer`].
     pub fn note_http2_handshake(&self, proxy: &Proxy, target: Option<&UpstreamTarget>) {
-        if let Some(record) = self.get(proxy, target) {
-            record.observed.note_http2();
-        }
+        self.note_http_version(proxy, target, HttpEvidenceVersion::Http2);
     }
 
-    pub fn retain_keys(&self, active_keys: &std::collections::HashSet<String>) {
+    /// [`Self::note_http2_handshake`] for a probe, which already holds the
+    /// target's key.
+    pub fn note_http2_handshake_for_key(&self, key: &str) {
+        self.note_http_version_for_key(key, HttpEvidenceVersion::Http2);
+    }
+
+    fn note_http_version(
+        &self,
+        proxy: &Proxy,
+        target: Option<&UpstreamTarget>,
+        version: HttpEvidenceVersion,
+    ) {
+        CAPABILITY_KEY_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            buf.clear();
+            write_capability_key(&mut buf, proxy, target);
+            self.note_http_version_for_key(&buf, version);
+        });
+    }
+
+    fn note_http_version_for_key(&self, key: &str, version: HttpEvidenceVersion) {
+        let now = self.http_evidence_tick(Instant::now());
+        if let Some(evidence) = self.http_evidence.get(key) {
+            evidence.note(version, now);
+            return;
+        }
+        // No shard guard is held here: `len` and `entry` take their own.
+        if self.http_evidence.len() >= self.http_evidence_limit {
+            if !self.http_evidence_full.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    limit = self.http_evidence_limit,
+                    "Backend HTTP version evidence is full; new targets are not recorded until \
+                     other targets are withdrawn or the next capability refresh, and their \
+                     gRPC and WebSocket handshake failures do not count against them"
+                );
+            }
+            return;
+        }
+        self.http_evidence
+            .entry(key.to_string())
+            .or_default()
+            .note(version, now);
+    }
+
+    /// `at` as [`HttpEvidence`] stores it, never 0.
+    fn http_evidence_tick(&self, at: Instant) -> u64 {
+        let since_origin = at.saturating_duration_since(self.http_evidence_origin);
+        u64::try_from(since_origin.as_nanos())
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+    }
+
+    /// Note that a target answered an attempt that needed HTTP/1.1 in another
+    /// protocol, on a connection opened at `attempt_started` or later. Returns
+    /// what the target had shown until then.
+    ///
+    /// The target no longer counts as serving HTTP/1.1, unless it has answered
+    /// an HTTP/1.1 request since `attempt_started`. Only for a definite answer: a
+    /// closed, reset or silent connection says nothing. Error path only, one
+    /// lookup.
+    pub fn note_http1_refusal(
+        &self,
+        proxy: &Proxy,
+        target: Option<&UpstreamTarget>,
+        attempt_started: Instant,
+    ) -> ServedHttpVersions {
+        self.note_http_refusal(proxy, target, HttpEvidenceVersion::Http1, attempt_started)
+    }
+
+    /// Note that a target refused an attempt to open HTTP/2. Same rules as
+    /// [`Self::note_http1_refusal`]; the next completed handshake makes it count
+    /// as serving HTTP/2 again.
+    pub fn note_http2_refusal(
+        &self,
+        proxy: &Proxy,
+        target: Option<&UpstreamTarget>,
+        attempt_started: Instant,
+    ) -> ServedHttpVersions {
+        self.note_http_refusal(proxy, target, HttpEvidenceVersion::Http2, attempt_started)
+    }
+
+    /// [`Self::note_http2_refusal`] for a probe, which already holds the
+    /// target's key.
+    pub fn note_http2_refusal_for_key(&self, key: &str, attempt_started: Instant) {
+        self.note_http_refusal_for_key(key, HttpEvidenceVersion::Http2, attempt_started);
+    }
+
+    fn note_http_refusal(
+        &self,
+        proxy: &Proxy,
+        target: Option<&UpstreamTarget>,
+        version: HttpEvidenceVersion,
+        attempt_started: Instant,
+    ) -> ServedHttpVersions {
+        CAPABILITY_KEY_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            buf.clear();
+            write_capability_key(&mut buf, proxy, target);
+            self.note_http_refusal_for_key(&buf, version, attempt_started)
+        })
+    }
+
+    fn note_http_refusal_for_key(
+        &self,
+        key: &str,
+        version: HttpEvidenceVersion,
+        attempt_started: Instant,
+    ) -> ServedHttpVersions {
+        let Some(evidence) = self.http_evidence.get(key) else {
+            return ServedHttpVersions::default();
+        };
+        let served = evidence.served();
+        evidence.refuse(version, self.http_evidence_tick(attempt_started));
+        served
+    }
+
+    /// What the target has served so far. Error path only: read once after a
+    /// dispatch or a handshake failed.
+    pub fn served_http_versions(
+        &self,
+        proxy: &Proxy,
+        target: Option<&UpstreamTarget>,
+    ) -> ServedHttpVersions {
+        CAPABILITY_KEY_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            buf.clear();
+            write_capability_key(&mut buf, proxy, target);
+            self.served_http_versions_for_key(&buf)
+        })
+    }
+
+    /// [`Self::served_http_versions`] by the target's key.
+    pub fn served_http_versions_for_key(&self, key: &str) -> ServedHttpVersions {
+        self.http_evidence
+            .get(key)
+            .map(|evidence| evidence.served())
+            .unwrap_or_default()
+    }
+
+    pub fn retain_keys(&self, active_keys: &HashSet<String>) {
         self.entries.retain(|key, _| active_keys.contains(key));
+    }
+
+    /// Drop the evidence of targets that are neither enrolled for probing
+    /// (`active_keys`) nor among `served`, the addresses that requests can
+    /// currently be sent to. Runs with every capability refresh.
+    ///
+    /// Compared by address and not by key: a target keeps what it has shown
+    /// when it leaves the probe set and stays in use, as when service discovery
+    /// takes over an authored target.
+    pub fn drop_unserved_http_evidence<'a>(
+        &self,
+        active_keys: &HashSet<String>,
+        served: impl Iterator<Item = (&'a str, u16)>,
+    ) {
+        if self.http_evidence.is_empty() {
+            return;
+        }
+        let enrolled: HashSet<&str> = active_keys
+            .iter()
+            .map(|key| capability_key_address(key))
+            .collect();
+        let served: HashSet<String> = served
+            .map(|(host, port)| capability_address(host, port))
+            .collect();
+        self.retain_http_evidence(|address| enrolled.contains(address) || served.contains(address));
+    }
+
+    /// Forget what `withdrawn` targets have served, except those that are also
+    /// in `served`. Service discovery calls this when it publishes a target
+    /// set, so an address that is handed to another workload later starts
+    /// without evidence.
+    ///
+    /// A dial that finishes after its target was withdrawn can note it again.
+    /// That evidence goes with the next refresh unless the address is served
+    /// again by then.
+    pub fn forget_withdrawn_targets<'a>(
+        &self,
+        withdrawn: impl Iterator<Item = (&'a str, u16)>,
+        served: impl Iterator<Item = (&'a str, u16)>,
+    ) {
+        if self.http_evidence.is_empty() {
+            return;
+        }
+        let mut gone: HashSet<(&str, u16)> = withdrawn.collect();
+        for address in served {
+            if gone.is_empty() {
+                break;
+            }
+            gone.remove(&address);
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let gone: HashSet<String> = gone
+            .into_iter()
+            .map(|(host, port)| capability_address(host, port))
+            .collect();
+        self.retain_http_evidence(|address| !gone.contains(address));
+    }
+
+    /// Keep the evidence of the targets whose `host|port` address passes `keep`.
+    fn retain_http_evidence(&self, keep: impl Fn(&str) -> bool) {
+        self.http_evidence
+            .retain(|key, _| keep(capability_key_address(key)));
+        if self.http_evidence.len() < self.http_evidence_limit {
+            self.http_evidence_full.store(false, Ordering::Relaxed);
+        }
     }
 
     /// Snapshot of every registry entry as `(key, record)` pairs.

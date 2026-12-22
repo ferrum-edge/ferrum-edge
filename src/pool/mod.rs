@@ -79,6 +79,15 @@ pub enum SharedPoolCreateKind {
     /// `ErrorClass::BackendConnectionLimit` (pre-wire AND backend-health
     /// neutral).
     MaxConnections,
+    /// The gRPC pool reached a target that answered in another protocol and has
+    /// never completed an HTTP/2 handshake. Structural because the client's
+    /// status depends on it. Carries `ErrorClass::BackendProtocolMismatch`.
+    ProtocolMismatch,
+    /// The gRPC pool reached a target that ended the connection before HTTP/2
+    /// was established and has never completed an HTTP/2 handshake. Structural
+    /// for the same reason, and carries the same `ErrorClass`, as
+    /// [`Self::ProtocolMismatch`].
+    ProtocolUnproven,
     /// Generic backend unreachable / pool acquire failure.
     Unavailable,
     /// Pool-internal / configuration failure.
@@ -104,7 +113,8 @@ impl SharedPoolCreateKind {
             // Connect-phase pool creates treat RST like refusal for the
             // structural kind; the stored ErrorClass remains authoritative.
             ErrorClass::ConnectionReset => Self::ConnectionRefused,
-            ErrorClass::ProtocolError | ErrorClass::BackendProtocolMismatch => Self::Protocol,
+            ErrorClass::ProtocolError => Self::Protocol,
+            ErrorClass::BackendProtocolMismatch => Self::ProtocolMismatch,
             ErrorClass::PortExhaustion => Self::PortExhaustion,
             ErrorClass::DispatchPolicyRejected => Self::DispatchPolicyRejected,
             ErrorClass::BackendConnectionLimit => Self::MaxConnections,

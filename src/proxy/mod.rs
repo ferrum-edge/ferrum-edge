@@ -1054,6 +1054,12 @@ struct H3ProbeOutcome {
 }
 
 struct H2TlsProbeTarget<'a> {
+    /// The target's capability key.
+    key: &'a str,
+    /// The earliest moment the connection that answers this probe can have been
+    /// dialled: a probe may join a request's dial that is already running.
+    /// `None` when that moment cannot be represented.
+    earliest_dial: Option<Instant>,
     probe_proxy: &'a Proxy,
     probe_timeout: Duration,
     host: &'a str,
@@ -3832,6 +3838,44 @@ pub(crate) fn note_http2_handshake_for_backend_target(
 ) {
     let capability_proxy = resolve_backend_capability_proxy_for_target(proxy, upstream_target);
     registry.note_http2_handshake(capability_proxy.as_ref(), upstream_target);
+}
+
+/// The target answered an attempt that needed HTTP/1.1 in another protocol. See
+/// [`BackendCapabilityRegistry::note_http1_refusal`]. Error path only.
+#[inline(never)]
+pub(crate) fn note_http1_refusal_for_backend_target(
+    registry: &BackendCapabilityRegistry,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+    attempt_started: Instant,
+) -> backend_capabilities::ServedHttpVersions {
+    let capability_proxy = resolve_backend_capability_proxy_for_target(proxy, upstream_target);
+    registry.note_http1_refusal(capability_proxy.as_ref(), upstream_target, attempt_started)
+}
+
+/// Counterpart of [`note_http1_refusal_for_backend_target`] for an attempt to
+/// open HTTP/2. Error path only.
+#[inline(never)]
+pub(crate) fn note_http2_refusal_for_backend_target(
+    registry: &BackendCapabilityRegistry,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+    attempt_started: Instant,
+) -> backend_capabilities::ServedHttpVersions {
+    let capability_proxy = resolve_backend_capability_proxy_for_target(proxy, upstream_target);
+    registry.note_http2_refusal(capability_proxy.as_ref(), upstream_target, attempt_started)
+}
+
+/// Which HTTP versions the target has served so far. See
+/// [`BackendCapabilityRegistry::served_http_versions`]. Error path only.
+#[inline(never)]
+pub(crate) fn served_http_versions_for_backend_target(
+    registry: &BackendCapabilityRegistry,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+) -> backend_capabilities::ServedHttpVersions {
+    let capability_proxy = resolve_backend_capability_proxy_for_target(proxy, upstream_target);
+    registry.served_http_versions(capability_proxy.as_ref(), upstream_target)
 }
 
 /// True when an `ErrorClass` represents an H3 / QUIC transport-level
@@ -12247,6 +12291,7 @@ impl ProxyState {
             plugin_http_client,
             Some(request_epoch.clone()),
         ));
+        service_discovery_manager.attach_backend_capabilities(backend_capabilities.clone());
 
         let config_arc = Arc::new(ArcSwap::new(Arc::new(config)));
         health_check_handles.push(spawn_backend_svid_rotation_task(
@@ -12958,6 +13003,15 @@ impl ProxyState {
         );
 
         self.backend_capabilities.retain_keys(&seen);
+        // Discovered targets are not enrolled for probing, so they are read
+        // from the balancers.
+        let load_balancer = self.load_balancer_cache.load_inner();
+        self.backend_capabilities.drop_unserved_http_evidence(
+            &seen,
+            load_balancer
+                .selectable_targets()
+                .map(|target| (target.host.as_str(), target.port)),
+        );
 
         // Screen denied-literal probe targets: capability classification dials
         // backends with reqwest/H2/H3 probes that skip the DnsCacheResolver for
@@ -13391,10 +13445,6 @@ impl ProxyState {
         let previous_tcp_verdict_unconfirmed =
             previous.map(|record| record.plain_http.tcp_verdict_unconfirmed);
         let previous_h3 = previous.map(|record| record.plain_http.h3);
-        // Evidence from earlier probes and live traffic outlives this probe.
-        if let Some(previous) = previous {
-            record.observed = Arc::clone(&previous.observed);
-        }
 
         match scheme {
             BackendScheme::Http => {
@@ -13405,6 +13455,11 @@ impl ProxyState {
                 // so only the expected HTTP/1.1 classification miss is quiet.
                 self.probe_h2c(&probe_proxy, probe_timeout, host, port, &mut record)
                     .await;
+                // `record` started empty, so this verdict is the probe's own.
+                if record.grpc_transport.h2c.is_supported() {
+                    self.backend_capabilities
+                        .note_http2_handshake_for_key(&target.key);
+                }
             }
             BackendScheme::Https => {
                 // Run the H2 and H3 probes concurrently against the same
@@ -13444,6 +13499,10 @@ impl ProxyState {
                 let h3_outcome_before_h2 = {
                     let h2_fut = self.probe_h2_tls(
                         H2TlsProbeTarget {
+                            key: &target.key,
+                            earliest_dial: Instant::now().checked_sub(Duration::from_millis(
+                                target.proxy.backend_connect_timeout_ms,
+                            )),
                             probe_proxy: &probe_proxy,
                             probe_timeout,
                             host,
@@ -13576,7 +13635,6 @@ impl ProxyState {
         {
             Ok(Ok(_)) => {
                 record.grpc_transport.h2c = ProtocolSupport::Supported;
-                record.observed.note_http2();
             }
             Ok(Err(err)) => {
                 record.grpc_transport.h2c = ProtocolSupport::Unsupported;
@@ -13610,6 +13668,8 @@ impl ProxyState {
         record: &mut BackendCapabilityRecord,
     ) {
         let H2TlsProbeTarget {
+            key,
+            earliest_dial,
             probe_proxy,
             probe_timeout,
             host,
@@ -13629,9 +13689,13 @@ impl ProxyState {
                 record.plain_http.h2_tls = ProtocolSupport::Supported;
                 record.grpc_transport.h2_tls = ProtocolSupport::Supported;
                 record.plain_http.tcp_verdict_unconfirmed = false;
-                record.observed.note_http2();
+                self.backend_capabilities.note_http2_handshake_for_key(key);
             }
             Ok(Err(http2_pool::Http2PoolError::BackendSelectedHttp1 { .. })) => {
+                if let Some(earliest_dial) = earliest_dial {
+                    self.backend_capabilities
+                        .note_http2_refusal_for_key(key, earliest_dial);
+                }
                 record.plain_http.h1 = ProtocolSupport::Supported;
                 record.plain_http.h2_tls = ProtocolSupport::Unsupported;
                 record.grpc_transport.h2_tls = ProtocolSupport::Unsupported;
@@ -18792,8 +18856,7 @@ async fn handle_websocket_request_authenticated(
         match ws_dial_result {
             Ok(handshake) => {
                 ctx.record_backend_attempt(None, true, handshake.backend_upgrade_status());
-                // A direct upgrade is an HTTP/1.1 exchange the backend answered.
-                if matches!(handshake, WsBackendHandshake::Direct(_)) {
+                if handshake.backend_answered_http1() {
                     note_http1_answer_for_backend_target(
                         &state.backend_capabilities,
                         &proxy,
@@ -18827,10 +18890,11 @@ async fn handle_websocket_request_authenticated(
                 // The upgrade is an HTTP/1.1 request, so a backend that serves
                 // only HTTP/2 cannot answer it. The wire facts below stay those
                 // of the transport class.
-                let ws_error_class = backend_dispatch::attribute_http1_dispatch_failure(
+                let ws_error_class = backend_dispatch::attribute_websocket_dial_failure(
                     &state.backend_capabilities,
                     &proxy,
                     current_target.as_deref(),
+                    backend_admission_start,
                     e.as_ref(),
                     ws_transport_class,
                 );
@@ -21180,6 +21244,10 @@ pub(crate) struct MeshBackendWsHandshake {
     pub negotiated_subprotocol: Option<hyper::header::HeaderValue>,
     pub backend_extensions: Option<hyper::header::HeaderValue>,
     pub backend_response_headers: HashMap<String, String>,
+    /// The destination app itself answered an HTTP/1.1 upgrade inside the tunnel
+    /// (Ambient HBONE). `false` for Sidecar mesh-mTLS, whose peer answers the
+    /// Extended CONNECT.
+    pub app_answered_http1: bool,
 }
 
 /// Backend WebSocket transport for a sidecar-ingress Unix-domain backend
@@ -21246,6 +21314,19 @@ impl WsBackendHandshake {
                 UnixBackendWsTransport::Http1 { .. } => Some(101),
                 UnixBackendWsTransport::H2c { upgrade_status, .. } => Some(*upgrade_status),
             },
+        }
+    }
+
+    /// Whether this upgrade was an HTTP/1.1 exchange the backend itself
+    /// answered.
+    pub(crate) fn backend_answered_http1(&self) -> bool {
+        match self {
+            Self::Direct(_) => true,
+            Self::Mesh(handshake) => handshake.app_answered_http1,
+            #[cfg(unix)]
+            Self::Unix(handshake) => {
+                matches!(handshake.transport, UnixBackendWsTransport::Http1 { .. })
+            }
         }
     }
 
@@ -22171,6 +22252,7 @@ pub(crate) async fn connect_mesh_websocket_backend(
                 negotiated_subprotocol: ws_tunnel.negotiated_subprotocol,
                 backend_extensions: ws_tunnel.backend_extensions,
                 backend_response_headers: ws_tunnel.backend_response_headers,
+                app_answered_http1: false,
             })
         }
         MeshWsEgress::AmbientHbone => {
@@ -22400,6 +22482,7 @@ pub(crate) async fn connect_mesh_websocket_backend(
                 negotiated_subprotocol,
                 backend_extensions,
                 backend_response_headers,
+                app_answered_http1: true,
             })
         }
     }
@@ -48777,13 +48860,15 @@ async fn handle_proxy_request_inner(
                 if grpc_error_class == retry::ErrorClass::PortExhaustion {
                     state.overload.record_port_exhaustion();
                 }
+                // A backend that did not serve HTTP/2 has its own status and
+                // fixed message.
+                let protocol_mismatch = e.protocol_mismatch_status();
                 let grpc_code = match &e {
                     GrpcProxyError::ClientDeadlineExceeded(_) => {
                         grpc_proxy::grpc_status::DEADLINE_EXCEEDED
                     }
-                    GrpcProxyError::BackendUnavailable { .. } => {
-                        grpc_proxy::grpc_status::UNAVAILABLE
-                    }
+                    GrpcProxyError::BackendUnavailable { .. } => protocol_mismatch
+                        .map_or(grpc_proxy::grpc_status::UNAVAILABLE, |(code, _)| code),
                     GrpcProxyError::BackendTimeout { .. } => {
                         grpc_proxy::grpc_status::DEADLINE_EXCEEDED
                     }
@@ -48821,7 +48906,7 @@ async fn handle_proxy_request_inner(
                     _ if grpc_code == grpc_proxy::grpc_status::RESOURCE_EXHAUSTED => {
                         "Resource exhausted"
                     }
-                    _ => "Backend unavailable",
+                    _ => protocol_mismatch.map_or("Backend unavailable", |(_, message)| message),
                 };
 
                 // Log with error_class for gRPC backend failures
@@ -54732,6 +54817,8 @@ pub(crate) async fn proxy_to_backend_retry(
                 &state.backend_capabilities,
                 proxy,
                 upstream_target,
+                backend_dispatch::Http1Exchange::Unrecorded,
+                None,
                 &e,
                 transport_class,
             );
@@ -59349,6 +59436,8 @@ async fn proxy_to_backend(
                 &state.backend_capabilities,
                 proxy,
                 upstream_target,
+                backend_dispatch::Http1Exchange::Unrecorded,
+                None,
                 &e,
                 transport_class,
             );
@@ -59784,6 +59873,8 @@ async fn direct_h1_bounded_checkout<H: RequestHeaderLookup + ?Sized>(
                 &state.backend_capabilities,
                 proxy,
                 upstream_target,
+                backend_dispatch::Http1Exchange::Unrecorded,
+                Some(*backend_admission_started_at),
                 &e,
                 transport_class,
             );
@@ -60602,6 +60693,8 @@ async fn proxy_to_backend_direct_h1(
                     &state.backend_capabilities,
                     proxy,
                     upstream_target,
+                    backend_dispatch::Http1Exchange::Request,
+                    (!reused).then_some(*backend_admission_started_at),
                     &err,
                     transport_class,
                 );
@@ -63257,6 +63350,7 @@ fn hbone_inner_h1_send_error_response(
     state: &ProxyState,
     proxy: &Proxy,
     target: &UpstreamTarget,
+    dial_started: Option<Instant>,
     err: hyper::Error,
     resolved_ip: Option<String>,
     request_body_replayable: bool,
@@ -63265,6 +63359,8 @@ fn hbone_inner_h1_send_error_response(
         &state.backend_capabilities,
         proxy,
         Some(target),
+        backend_dispatch::Http1Exchange::Request,
+        dial_started,
         &err,
         retry::ErrorClass::ProtocolError,
     );
@@ -66427,6 +66523,7 @@ async fn open_hbone_inner_h1(
     // hazard `get_tunnel_via`'s own insert refusal names.
     let drain_generation = state.hbone_pool.inner_pool().drain_generation();
     let dial_fence = state.hbone_pool.source_dial_fence();
+    let dial_started = Instant::now();
     // The outer dial stays boxed inside this coroutine too: without it this
     // frame would hold the TLS + CONNECT handshake AND the inner HTTP/1.1
     // handshake at once. See `boxed_hbone_pool_get_tunnel_via`.
@@ -66468,7 +66565,7 @@ async fn open_hbone_inner_h1(
             debug!("hbone_pool: tunneled HTTP/1 connection closed: {}", e);
         }
     });
-    Ok(match plan {
+    let checkout = match plan {
         Some(plan) => state.hbone_pool.inner_pool().fresh_h1(
             &plan.key_parts(hbone_inner_pool::HboneInnerProtocol::Http1),
             sender,
@@ -66478,7 +66575,8 @@ async fn open_hbone_inner_h1(
             drain_generation,
         ),
         None => hbone_inner_pool::HboneInnerConnectionPool::unpooled_h1(sender),
-    })
+    };
+    Ok(checkout.dialed_at(dial_started))
 }
 
 type BoxedHboneInnerH1OpenFuture<'a> = std::pin::Pin<
@@ -67364,6 +67462,7 @@ async fn proxy_to_backend_hbone_after_ready(
             }
         };
         let reused = checkout.reused();
+        let dial_started = checkout.dial_started();
         // The response wait OWNS the lease (issue #5720). If the inner
         // connection stops reading requests while this one may still be queued
         // on it — the destination reset or closed it at the moment tokio's
@@ -67646,6 +67745,7 @@ async fn proxy_to_backend_hbone_after_ready(
                         state,
                         proxy,
                         target,
+                        dial_started,
                         try_err.into_error(),
                         resolved_ip,
                         request_body_replayable || never_sent,
