@@ -115,13 +115,22 @@ impl TestCa {
     pub fn client_auth(
         &self,
     ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
+        self.client_auth_until(OffsetDateTime::now_utc() + Duration::days(365))
+    }
+
+    /// [`Self::client_auth`] with a chosen `notAfter`, for a client certificate
+    /// that expires during the test.
+    pub fn client_auth_until(
+        &self,
+        not_after: OffsetDateTime,
+    ) -> Result<(String, String), Box<dyn std::error::Error + Send + Sync>> {
         let mut params = CertificateParams::new(vec!["localhost".to_string()])?;
         params.distinguished_name = DistinguishedName::new();
         params
             .distinguished_name
             .push(DnType::CommonName, "localhost");
         params.not_before = OffsetDateTime::now_utc() - Duration::days(1);
-        params.not_after = OffsetDateTime::now_utc() + Duration::days(365);
+        params.not_after = not_after;
         params.is_ca = IsCa::NoCa;
         params.key_usages = vec![
             KeyUsagePurpose::DigitalSignature,

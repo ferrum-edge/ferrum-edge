@@ -416,21 +416,11 @@ are listed at the end of this section.
   A CRL that expires while the gateway is running therefore stops authorizing
   **new** handshakes on every surface it is installed on, without a reload and
   without a restart. Keep the CRL refreshed ahead of its own `nextUpdate`.
-- **No session resumption while a CRL is enforced.** A resumed TLS 1.2 or
-  TLS 1.3 session restores the client certificate from the session and skips
-  the verifier, including its `nextUpdate` check. Every inbound listener whose
-  client-certificate verifier enforces at least one CRL therefore disables TLS
-  1.3 tickets, TLS 1.2 session tickets and the TLS 1.2 session-ID cache:
-  frontend HTTPS/H2 and TCP+TLS, HTTP/3, admin HTTPS, CP gRPC, and the mesh
-  inbound listener. This holds with or without
-  `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED`, so a client admitted before a CRL
-  expired cannot keep reconnecting after it (issue #6538). Every new connection
-  to such a listener pays a full handshake; established connections are not
-  affected. A frontend, admin, CP gRPC or mesh operator-CA mTLS listener
-  without a CRL and without live reload keeps normal resumption. A
-  live-reload (scope-bound) listener disables it, and so does any listener
-  that installs the live SPIFFE peer verifier: that verifier reads CRLs and
-  trust bundles on every handshake.
+- **Every handshake reaches the CRL check.** A resumed TLS session would skip
+  the client-certificate verifier, including its `nextUpdate` check, so no
+  listener that verifies client certificates resumes sessions. A client admitted
+  before a CRL expired therefore cannot keep reconnecting after it
+  (issue #6538). See [Session Resumption](#session-resumption).
 - **CRL refresh is a restart-blocking dependency.** The same refusal applies at
   **startup**, not only at reload: `FERRUM_TLS_CRL_FILE_PATH` /
   `FERRUM_TLS_CRL_SOURCE` is loaded during startup in every serving mode
@@ -880,23 +870,17 @@ credential an operator could withdraw. It therefore:
   live reload — arming is what declines the TCP+TLS kTLS handoff, and an unarmed
   listener never does.
 
-The two rustls-level changes this control makes to a `ServerConfig` — the live
-handshake verifier wrapper (whose CertificateRequest CA-name hints are
-deliberately empty) and the suppression of TLS 1.3 session tickets and the
-stateful session cache — are likewise applied **only where a client-trust
-generation can actually be published**: an mTLS listener built without
+The one rustls-level change this control makes to a `ServerConfig` — the live
+handshake verifier wrapper, whose CertificateRequest CA-name hints are
+deliberately empty — is likewise applied **only where a client-trust generation
+can actually be published**: an mTLS listener built without
 `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED` keeps its `certificate_authorities`
-hints and its session resumption exactly as before. The one independent
-exception is resumption on a listener whose verifier enforces a CRL: that is
-disabled with or without live reload, so the CRL `nextUpdate` check runs on
-every handshake (see "No session resumption while a CRL is enforced" above). Suppressing resumption is
-required once a withdrawal can land mid-life, because a session ticket does not
-re-run client-certificate verification; where no generation can ever advance,
-there is no withdrawn generation for a ticket to outlive. The one exception is
-HTTP/3 under a data plane, whose reload channel is CP-delivered rather than
-operator-file-driven: there the QUIC listener binds the wrapper whenever it has
-a reload channel at all, which is the same condition under which it arms
-`proxy_h3`.
+hints. The one exception is HTTP/3 under a data plane, whose reload channel is
+CP-delivered rather than operator-file-driven: there the QUIC listener binds the
+wrapper whenever it has a reload channel at all, which is the same condition
+under which it arms `proxy_h3`. A withdrawal also relies on every new connection
+reaching the verifier, which holds because no mTLS listener resumes sessions,
+with or without live reload (see [Session Resumption](#session-resumption)).
 
 Certificate/key-only live reload is unaffected on such a listener: it rotates
 normally, simply without a trust generation. A listener's authentication mode is
@@ -1125,7 +1109,8 @@ For production frontend TLS settings, see [Hardening → Frontend TLS](hardening
 
 ### Client-Certificate Authorization Lifetime
 
-The TLS handshake proves the client certificate was valid **at handshake time**.
+The TLS handshake proves the client certificate was valid **at handshake time**;
+an mTLS listener never resumes a session, so this holds for every connection.
 That is necessary but not sufficient for the gateway's authorization contract:
 HTTP/2 and HTTP/3 multiplex new request streams over one transport connection
 for a long time without repeating the handshake, HTTP/1.1 reuses a connection
@@ -1369,7 +1354,7 @@ The gateway supports fine-grained control over TLS protocol versions, cipher sui
 | `FERRUM_TLS_CIPHER_SUITES` | *(see defaults below)* | Comma-separated cipher suites (inbound + outbound) |
 | `FERRUM_TLS_KEY_EXCHANGE_GROUPS` | *(see defaults below)* | Comma-separated key exchange groups (inbound + outbound) |
 | `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` | `true` | Server cipher-suite preference (inbound only; TLS 1.2 and 1.3) |
-| `FERRUM_TLS_SESSION_CACHE_SIZE` | `4096` | Inbound stateful session cache for TLS 1.2 session IDs and HTTP/3 server 0-RTT sessions, and the session cache of each backend client config (see [Session resumption](backend_mtls.md#session-resumption)) |
+| `FERRUM_TLS_SESSION_CACHE_SIZE` | `4096` | Inbound stateful session cache for TLS 1.2 session IDs and HTTP/3 server 0-RTT sessions. Not used by listeners that verify client certificates, which do not resume sessions. Also the session cache of each backend client config (see [Session resumption](backend_mtls.md#session-resumption)) |
 
 ### Protocol Version Examples
 
@@ -1719,7 +1704,40 @@ When using load balancers:
 
 ## Session Resumption
 
-Enabled by default. TLS 1.3 normally uses stateless auto-rotating tickets; HTTP/3 uses the bounded stateful cache sized by `FERRUM_TLS_SESSION_CACHE_SIZE` when server 0-RTT is explicitly enabled on a non-mTLS listener, because rustls requires stateful resumption for early data. TLS 1.2 uses the same bound for its stateful session ID cache. Resumption (TLS 1.3 tickets, TLS 1.2 tickets and the TLS 1.2 session-ID cache) is disabled on an mTLS listener whose client verifier enforces a CRL, so every handshake reaches the CRL `nextUpdate` check, and on an mTLS listener whose client-trust scope can advance under `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED=true`, so a session cannot outlive an accepted client-CA or CRL withdrawal. Static mTLS listeners without a CRL retain normal resumption. Resumption otherwise saves 1 RTT on reconnections. 0-RTT remains disabled by default because of replay risk.
+Session resumption saves one round trip when a client reconnects. Whether an
+inbound listener offers it depends on client-certificate verification:
+
+| Listener | Resumption |
+|---|---|
+| Does not verify client certificates | Enabled |
+| Verifies client certificates (required, or optional on a permissive mesh listener) | Disabled; every new connection is a full handshake |
+
+A resumed TLS 1.2 or TLS 1.3 session restores the client certificate from the
+session and never runs the client-certificate verifier. That verifier is what
+checks, for each new connection, the validity period of the client certificate
+and its intermediates, the enforced CRLs and their `nextUpdate`, and the
+currently accepted client CA. Every listener that verifies client certificates
+therefore disables TLS 1.3 tickets, TLS 1.2 session tickets and the TLS 1.2
+session-ID cache, whatever its CRL and live-reload settings: frontend HTTPS and
+HTTP/2, terminated TCP+TLS, HTTP/3, admin HTTPS, control-plane gRPC, and mesh
+inbound with either a SPIFFE or an operator CA. DTLS listeners do not implement
+resumption at all.
+
+The cost is one full handshake for each new mTLS connection. Requests on an
+established connection do not pay it, so keep connections open (HTTP keep-alive,
+HTTP/2, HTTP/3) where clients connect often.
+[Client-Certificate Authorization Lifetime](#client-certificate-authorization-lifetime)
+describes how authorization on a long-lived connection is bounded.
+
+Where resumption is enabled:
+
+- TLS 1.3 uses stateless tickets whose keys rotate automatically.
+- TLS 1.2 uses the same tickets and a stateful session-ID cache bounded by
+  `FERRUM_TLS_SESSION_CACHE_SIZE`.
+- HTTP/3 with server 0-RTT enabled uses the bounded stateful cache instead of
+  tickets, because rustls requires stateful resumption for early data. 0-RTT is
+  disabled by default because of replay risk, and is never used on an mTLS
+  listener.
 
 ## Migration Guide
 
