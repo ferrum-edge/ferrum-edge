@@ -723,6 +723,49 @@ A steady rate means tunnels are reaching the maximum.
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
 
+### Underscore spellings of `Content-Type` and `Content-Encoding` are no longer forwarded
+
+**Behaviour change.** A client request field named `content_type` or
+`content_encoding`, in any case, is now removed on every frontend (HTTP/1.1,
+HTTP/2, HTTP/3, WebSocket and gRPC) before the first plugin runs. CGI-style
+backends (Rack, WSGI, PHP-FPM) can read these names as `Content-Type` and
+`Content-Encoding`, while the gateway and its plugins read only the hyphenated
+names, so the two could describe one request body differently. The value is not moved to the hyphenated field: a request that sent
+only `content_type` now reaches plugins and the backend with no content type.
+
+**Who is affected.** Only a client that sends one of these two underscore names
+and a backend that reads it. `Content-Type` and `Content-Encoding`, including
+repeated `Content-Encoding` lines, and all other underscore fields
+(`X_Request_Id`, `content_digest`) are forwarded as before. Headers that an
+operator's own rules add to the backend request are not changed.
+
+**How to fix:** send `Content-Type` and `Content-Encoding`. There is no setting
+that restores the old behaviour.
+
+### Any `Early-Data` field marks an HTTP/1.1 or HTTP/2 request as early data
+
+**Behaviour change, only with `FERRUM_TLS_EARLY_DATA_METHODS` set.** On HTTP/1.1
+and HTTP/2 the gateway learns about 0-RTT from the `Early-Data` field an
+upstream proxy or CDN adds. It used to recognize only a first field line whose
+value was exactly `1`. Now the presence of the field decides: `Early-Data: 0`, an
+empty value, a comma-joined list, repeated lines and the spelling `early_data`
+all mean early data. `1` is the only valid value, and RFC 8470 section 5.1 has a
+server read several instances or an invalid one as `1`. Such a request with a
+method outside the list is answered `425 Too Early`; an admitted one reaches the
+backend with exactly one `Early-Data: 1`.
+
+A `Connection` header that lists `Early-Data` no longer removes the field,
+whether or not the setting is on. Without the setting, the field is otherwise
+forwarded as the client sent it, as before.
+
+**Who is affected.** A client or upstream proxy that sends `Early-Data: 0` to
+say that a request is *not* early data. RFC 8470 has no such form: a request
+that is not early data carries no `Early-Data` field.
+
+**How to fix:** make the upstream omit the field on requests that did not arrive
+in early data, or add the method to `FERRUM_TLS_EARLY_DATA_METHODS` if it is
+safe to replay.
+
 ### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
 
 **Behaviour change.** A request field whose name is a non-exact spelling of a
@@ -993,6 +1036,26 @@ a ClusterIP Service (or split large endpoint sets across Services/routes so
 each upstream has at most 1000 targets), or split large merged rule sets across
 distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
 stays within 1 MiB.
+
+### Idle pooled HTTP/2 connections are pinged
+
+HTTP/2 keep-alive (`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS`, default 30 s)
+now also runs on idle pooled backend connections, so a peer that disappeared is
+detected before a request is sent to it. Each idle connection costs one PING and
+one acknowledgement per interval until it is evicted.
+
+**Who is affected.** Deployments with a very large number of idle backend
+connections, and backends that close a connection for receiving PINGs while no
+stream is open. Some gRPC servers do this with `ENHANCE_YOUR_CALM`
+(`too_many_pings`), but with the default 90 s idle timeout the gateway evicts
+the connection before it reaches their usual limit.
+
+**What to do.** Usually nothing. If you raised the pool idle timeout for such a
+backend, raise `pool_http2_keep_alive_interval_seconds` on its proxies as well,
+or permit keep-alive without calls on the server. An interval of `0`
+(`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS=0`) never pings an idle
+connection. See
+[connection_pooling.md](connection_pooling.md#http2-keep-alive-application-layer).
 
 ## Upgrading to 1.1.1
 

@@ -118,15 +118,30 @@ pub fn classify_http3_error(err: &(dyn std::error::Error + 'static)) -> crate::r
 
     let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(node) = current {
-        if let Some(pool_err) = node.downcast_ref::<H3PoolError>()
-            && pool_err.is_request_header_section_too_large()
-        {
-            return ErrorClass::RequestHeaderTooLarge;
+        if let Some(pool_err) = node.downcast_ref::<H3PoolError>() {
+            if pool_err.is_request_header_section_too_large() {
+                return ErrorClass::RequestHeaderTooLarge;
+            }
+            if let Some(code) = pool_err.backend_stream_termination() {
+                return h3_stream_termination_error_class(code);
+            }
         }
-        if let Some(open_failed) = node.downcast_ref::<H3RequestStreamOpenFailed>()
-            && open_failed.kind == H3RequestStreamOpenFailure::HeaderSectionTooLarge
-        {
-            return ErrorClass::RequestHeaderTooLarge;
+        if let Some(open_failed) = node.downcast_ref::<H3RequestStreamOpenFailed>() {
+            match open_failed.kind {
+                H3RequestStreamOpenFailure::HeaderSectionTooLarge => {
+                    return ErrorClass::RequestHeaderTooLarge;
+                }
+                H3RequestStreamOpenFailure::StreamTerminatedByBackend { code } => {
+                    return h3_stream_termination_error_class(code);
+                }
+                H3RequestStreamOpenFailure::ConnectionUnusable => {}
+            }
+        }
+        // The backend ended this one request stream. What that says is in the
+        // error code, not in the text: `h3_` in the message would match the
+        // protocol-error fallback below for every code.
+        if let Some(terminated) = node.downcast_ref::<H3BackendStreamTerminated>() {
+            return h3_stream_termination_error_class(terminated.code);
         }
         if node.is::<H3RequestTrailersTooLarge>() {
             return ErrorClass::RequestHeaderTooLarge;
@@ -241,6 +256,39 @@ pub fn classify_http3_error(err: &(dyn std::error::Error + 'static)) -> crate::r
     } else {
         ErrorClass::RequestError
     }
+}
+
+/// The error class of a request the backend ended by terminating its stream
+/// with `code` before the response head.
+///
+/// - `H3_REQUEST_REJECTED`: the backend did no processing of the request, so it
+///   is safe to send again (RFC 9114 §4.1.1). It is HTTP/3's `REFUSED_STREAM`
+///   and has the class the native gRPC protocol NACK has,
+///   [`ConnectionPoolError`](crate::retry::ErrorClass::ConnectionPoolError).
+/// - `H3_NO_ERROR`, and any code HTTP/3 does not define: the backend is done
+///   with the stream and reports no fault. RFC 9114 §8 makes an unknown code
+///   equivalent to `H3_NO_ERROR`; a QUIC stack that drops a stream sends `0`.
+/// - Every other code reports a fault: a protocol error.
+///
+/// Only the last is evidence that HTTP/3 does not work for this target, so only
+/// the last may downgrade the cached capability (`is_h3_transport_error_class`).
+pub(crate) fn h3_stream_termination_error_class(code: h3::error::Code) -> crate::retry::ErrorClass {
+    use crate::retry::ErrorClass;
+    use h3::error::Code;
+
+    if code == Code::H3_REQUEST_REJECTED {
+        ErrorClass::ConnectionPoolError
+    } else if code == Code::H3_NO_ERROR || !is_defined_h3_error_code(code.value()) {
+        ErrorClass::GracefulRemoteClose
+    } else {
+        ErrorClass::ProtocolError
+    }
+}
+
+/// Whether HTTP/3 (RFC 9114 §8.1), QPACK (RFC 9204 §8.3) or HTTP datagrams
+/// (RFC 9297 §5.2) define `code`.
+const fn is_defined_h3_error_code(code: u64) -> bool {
+    matches!(code, 0x33 | 0x0100..=0x0110 | 0x0200..=0x0202)
 }
 
 /// Cap on Content-Length-driven `Vec` pre-allocation for buffered H3 response
@@ -674,16 +722,14 @@ async fn await_h3_client_write_with_timeout<F, T, E>(
 ) -> H3PoolResult<T>
 where
     F: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
+    E: std::error::Error + 'static,
 {
     if backend_write_timeout_ms == 0 {
-        return fut
-            .await
-            .map_err(|e| H3PoolError::post_wire(anyhow::anyhow!("{op} failed: {e}")));
+        return fut.await.map_err(|e| h3_write_stream_error(op, e));
     }
     match tokio::time::timeout(Duration::from_millis(backend_write_timeout_ms), fut).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(e)) => Err(H3PoolError::post_wire(anyhow::anyhow!("{op} failed: {e}"))),
+        Ok(Err(e)) => Err(h3_write_stream_error(op, e)),
         Err(_) => Err(H3PoolError::write_timeout(anyhow::anyhow!(
             "backend request body write timeout after {backend_write_timeout_ms}ms"
         ))),
@@ -852,12 +898,6 @@ pub(crate) fn collect_h3_response_headers(source: &http::HeaderMap) -> HashMap<S
 /// `GOAWAY` (RFC 9114 §5.1, §5.2). Stream-level resets (`RemoteTerminate`)
 /// are intentionally NOT considered graceful — the server aborted the stream.
 ///
-/// The `RemoteClosing` (GOAWAY) variant is `#[non_exhaustive]` and h3 marks
-/// the unit variant itself unconstructible from outside the crate, so it
-/// cannot be matched by name. We fall back to its `Display` string (stable
-/// in h3 0.0.8 and 0.0.9); any future wording change is caught by
-/// `h3_goaway_after_complete_body_is_treated_as_graceful`.
-///
 /// h3 0.0.9's `StreamError::is_h3_no_error()` also matches
 /// `RemoteTerminate { code: H3_NO_ERROR }` (0.0.8 did not), so the stream
 /// reset is excluded explicitly before that predicate runs. Pinned by
@@ -876,7 +916,7 @@ pub(crate) fn is_h3_graceful_close(e: &h3::error::StreamError) -> bool {
     if matches!(e, h3::error::StreamError::RemoteTerminate { .. }) {
         return false;
     }
-    e.is_h3_no_error() || e.to_string() == "Remote is closing the connection"
+    e.is_h3_no_error() || matches!(e, h3::error::StreamError::RemoteClosing)
 }
 
 /// Map an h3 [`StreamError`](h3::error::StreamError) returned by
@@ -893,6 +933,9 @@ pub(crate) fn is_h3_graceful_close(e: &h3::error::StreamError) -> bool {
 ///   tear down without an error code; gateway dispatch sites suppress
 ///   `mark_h3_unsupported`. The 502 still propagates because no headers
 ///   are available to forward.
+/// - A reset of this one response stream → [`H3BackendStreamTerminated`],
+///   post-wire. Its code decides the class and whether the request may be
+///   sent again (see `h3_stream_termination_error_class`).
 /// - Otherwise → [`H3PoolError::post_wire`]: a real transport / protocol
 ///   failure that should drive the H3 capability downgrade.
 #[inline]
@@ -908,7 +951,7 @@ fn recv_response_err(e: h3::error::StreamError) -> H3PoolError {
             e
         ))
     } else {
-        H3PoolError::post_wire(anyhow::anyhow!("recv_response failed: {}", e))
+        h3_request_stream_failure(format!("recv_response failed: {e}"), &e)
     }
 }
 
@@ -1130,6 +1173,13 @@ impl H3PooledConnection {
     fn is_closed(&self) -> bool {
         self.connection.close_reason().is_some()
     }
+
+    /// Returns `true` once the backend sent `GOAWAY`: requests already open on
+    /// the connection finish, but it takes no new one (RFC 9114 §5.2). One
+    /// relaxed atomic load.
+    fn is_draining(&self) -> bool {
+        h3::ConnectionState::is_closing(&self.send_request)
+    }
 }
 
 /// An opened backend stream owns the session sender until the stream is dropped.
@@ -1191,6 +1241,36 @@ impl<'a, S: h3::quic::SendStream<bytes::Bytes>> H3UploadResetGuard<'a, S> {
             stream,
             completed: false,
         }
+    }
+
+    /// Settle how the upload ended. `Ok` means the response is to be read next.
+    ///
+    /// A backend may answer before it has read the whole request and then stop
+    /// the upload (`STOP_SENDING`), and a client must not discard that response
+    /// because of it (RFC 9114 §4.1). So a stopped upload is not a failed
+    /// request: the send side is closed with the backend's own code (RFC 9000
+    /// §3.5) and the response side decides. If the backend gave up on the
+    /// request altogether it reset that side too, and reading the response
+    /// reports the reset.
+    ///
+    /// `H3_REQUEST_REJECTED` is the exception: the backend never processed the
+    /// request, so no response follows.
+    fn settle(&mut self, uploaded: H3PoolResult<()>) -> H3PoolResult<()> {
+        if let Err(error) = uploaded {
+            let Some(code) = error
+                .backend_stream_termination()
+                .filter(|code| *code != h3::error::Code::H3_REQUEST_REJECTED)
+            else {
+                return Err(error);
+            };
+            debug!(
+                code = %code,
+                "HTTP/3 backend stopped the request upload early; reading its response"
+            );
+            self.stream.stop_stream(code);
+        }
+        self.completed = true;
+        Ok(())
     }
 }
 
@@ -1740,6 +1820,39 @@ impl H3PoolError {
             .is_some()
     }
 
+    /// The code with which the backend ended this request's stream, when that
+    /// is what ended the attempt: a reset of the response, or a stop of the
+    /// request upload or of its HEADERS.
+    fn backend_stream_termination(&self) -> Option<h3::error::Code> {
+        if let Some(terminated) = self.inner.downcast_ref::<H3BackendStreamTerminated>() {
+            return Some(terminated.code);
+        }
+        match self.request_stream_open_failure() {
+            Some(H3RequestStreamOpenFailure::StreamTerminatedByBackend { code }) => Some(code),
+            _ => None,
+        }
+    }
+
+    /// The backend refused this request without processing it
+    /// (`H3_REQUEST_REJECTED`, RFC 9114 §4.1.1).
+    fn is_request_rejected_by_backend(&self) -> bool {
+        self.backend_stream_termination() == Some(h3::error::Code::H3_REQUEST_REJECTED)
+    }
+
+    /// Settle the failure of a request whose whole body the caller still holds.
+    ///
+    /// Such a request can be sent again when the backend proves that it did not
+    /// process it, so a rejected one counts as never having reached the
+    /// backend's application layer: `retry_on_connect_failure` may replay any
+    /// method, within `max_retries`. A streamed upload keeps its post-wire
+    /// handoff, because the client's body is gone.
+    fn with_replayable_body(mut self) -> Self {
+        if self.is_request_rejected_by_backend() {
+            self.handoff = H3AttemptHandoff::PreWire;
+        }
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn request_header_section_too_large_for_test() -> Self {
         h3_request_stream_open_error(
@@ -1782,9 +1895,9 @@ enum H3RequestStreamOpenFailure {
     /// §4.2.2).
     HeaderSectionTooLarge,
     /// Request-scoped: the backend stopped or reset the new request stream
-    /// (for example `H3_REQUEST_REJECTED`) before its HEADERS were fully
-    /// written.
-    StreamTerminatedByBackend,
+    /// with `code` (for example `H3_REQUEST_REJECTED`) before its HEADERS were
+    /// fully written.
+    StreamTerminatedByBackend { code: h3::error::Code },
     /// Connection-level: a connection error, the backend's `GOAWAY`, or a
     /// QUIC-layer failure of the open.
     ConnectionUnusable,
@@ -1803,6 +1916,41 @@ impl std::fmt::Display for H3RequestStreamOpenFailed {
 }
 
 impl std::error::Error for H3RequestStreamOpenFailed {}
+
+/// The backend ended one open request stream with an HTTP/3 error code: it
+/// reset its response, or stopped reading the request (`STOP_SENDING`). `h3`
+/// reports both as `StreamError::RemoteTerminate`.
+///
+/// Typed so the code decides what the failure means for the request and for the
+/// target's cached HTTP/3 capability (`h3_stream_termination_error_class`). The
+/// connection, and every other request on it, is unaffected.
+#[derive(Debug)]
+struct H3BackendStreamTerminated {
+    code: h3::error::Code,
+    message: String,
+}
+
+impl std::fmt::Display for H3BackendStreamTerminated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for H3BackendStreamTerminated {}
+
+/// The post-wire error for a failure on an open request stream, keeping the
+/// code when the backend itself ended the stream.
+fn h3_request_stream_failure(message: String, error: &h3::error::StreamError) -> H3PoolError {
+    match error {
+        h3::error::StreamError::RemoteTerminate { code, .. } => {
+            H3PoolError::post_wire(H3BackendStreamTerminated {
+                code: *code,
+                message,
+            })
+        }
+        _ => H3PoolError::post_wire(anyhow::anyhow!(message)),
+    }
+}
 
 /// Client-supplied request trailers on an open backend stream exceeded the
 /// backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2).
@@ -1834,27 +1982,28 @@ pub(crate) fn h3_request_trailers_too_large_error(message: String) -> H3PoolErro
 /// Map a backend request-stream write error (`send_data`, `send_trailers`,
 /// `finish`) onto [`H3PoolError`]. A typed `h3::error::StreamError::HeaderTooBig`
 /// from `send_trailers` becomes the health-neutral client refusal
-/// ([`h3_request_trailers_too_large_error`]); every other write error stays a
-/// generic post-wire failure.
+/// ([`h3_request_trailers_too_large_error`]), and a stream the backend stopped
+/// keeps its code ([`H3BackendStreamTerminated`]); every other write error stays
+/// a generic post-wire failure.
 fn h3_write_stream_error<E>(op: &'static str, error: E) -> H3PoolError
 where
     E: std::error::Error + 'static,
 {
     let message = format!("{op} failed: {error}");
     let err_ref: &(dyn std::error::Error + 'static) = &error;
-    if matches!(
-        err_ref.downcast_ref::<h3::error::StreamError>(),
-        Some(h3::error::StreamError::HeaderTooBig { .. })
-    ) {
-        return h3_request_trailers_too_large_error(message);
+    match err_ref.downcast_ref::<h3::error::StreamError>() {
+        Some(h3::error::StreamError::HeaderTooBig { .. }) => {
+            h3_request_trailers_too_large_error(message)
+        }
+        Some(stream_error) => h3_request_stream_failure(message, stream_error),
+        None => H3PoolError::post_wire(anyhow::anyhow!(message)),
     }
-    H3PoolError::post_wire(anyhow::anyhow!(message))
 }
 
 fn h3_request_stream_open_error(kind: H3RequestStreamOpenFailure, message: String) -> H3PoolError {
     let handoff = match kind {
         H3RequestStreamOpenFailure::HeaderSectionTooLarge => H3AttemptHandoff::RefusedPreWire,
-        H3RequestStreamOpenFailure::StreamTerminatedByBackend
+        H3RequestStreamOpenFailure::StreamTerminatedByBackend { .. }
         | H3RequestStreamOpenFailure::ConnectionUnusable => H3AttemptHandoff::PreWire,
     };
     let mut err = H3PoolError::pre_wire(H3RequestStreamOpenFailed { kind, message });
@@ -1876,8 +2025,8 @@ fn h3_send_request_error(error: h3::error::StreamError) -> H3PoolError {
         h3::error::StreamError::HeaderTooBig { .. } => {
             H3RequestStreamOpenFailure::HeaderSectionTooLarge
         }
-        h3::error::StreamError::RemoteTerminate { .. } => {
-            H3RequestStreamOpenFailure::StreamTerminatedByBackend
+        h3::error::StreamError::RemoteTerminate { code, .. } => {
+            H3RequestStreamOpenFailure::StreamTerminatedByBackend { code }
         }
         _ => H3RequestStreamOpenFailure::ConnectionUnusable,
     };
@@ -1900,8 +2049,9 @@ fn h3_send_request_error(error: h3::error::StreamError) -> H3PoolError {
 /// body or trailers, a body over the limit, a gateway-closed client stream),
 /// the request's authorization lifetime or client deadline, a route deadline,
 /// a stream-credit wait, a header section over the backend's advertised
-/// limit, a backend stop or reset of the new stream, a request the gateway
-/// could not build, and any post-wire stream error (a backend reset of that
+/// limit, a backend stop or reset of the new stream, a request the backend
+/// rejected unprocessed (`H3_REQUEST_REJECTED`), a request the gateway could
+/// not build, and any post-wire stream error (a backend reset of that
 /// one stream, a read or write timeout) on a connection that is still open.
 /// Such a failure says nothing about the connection the other requests
 /// share, so it stays warm for them.
@@ -1910,8 +2060,8 @@ fn h3_send_request_error(error: h3::error::StreamError) -> H3PoolError {
 /// being reported: the buffered and streaming-response callers reopen the
 /// request on another connection whenever this returns `true`, and a
 /// request-scoped failure goes back to the gateway's retry policy instead. The
-/// closed connection does not linger: every pool lookup checks
-/// `close_reason()` and drops it.
+/// closed connection does not linger: every pool lookup drops a closed or
+/// draining connection.
 fn cached_h3_failure_evicts_connection(
     error: &H3PoolError,
     connection: &quinn::Connection,
@@ -1934,11 +2084,12 @@ fn cached_h3_failure_is_request_scoped(error: &H3PoolError) -> bool {
         || error.is_stream_credit_timeout()
         || error.route_deadline_expiry().is_some()
         || error.is_request_trailers_too_large()
+        || error.is_request_rejected_by_backend()
         || matches!(
             error.request_stream_open_failure(),
             Some(
                 H3RequestStreamOpenFailure::HeaderSectionTooLarge
-                    | H3RequestStreamOpenFailure::StreamTerminatedByBackend
+                    | H3RequestStreamOpenFailure::StreamTerminatedByBackend { .. }
             )
         )
 }
@@ -2932,11 +3083,23 @@ pub struct Http3ConnectionPool {
     backend_conn_limit: OnceLock<crate::backend_conn_limit::SharedBackendConnectionLimiter>,
 }
 
+/// How long after the pool dropped a draining connection a create refused by
+/// `maxConnections` waits for that connection's slot. It covers one scheduling
+/// of the connection's driver task and bounds the delay when requests still
+/// open on the connection keep the slot.
+const H3_DRAINED_SLOT_RELEASE_WINDOW: Duration = Duration::from_millis(50);
+
+/// Pause between two attempts within [`H3_DRAINED_SLOT_RELEASE_WINDOW`].
+const H3_DRAINED_SLOT_RETRY_INTERVAL: Duration = Duration::from_millis(1);
+
 #[derive(Clone)]
 struct Http3PoolManager {
     backend_svid_generation: BackendSvidGeneration,
     global_backend_client_cert_path: Option<String>,
     workload_svid_cert_path: Option<String>,
+    /// Monotonic tick of the last draining connection the pool dropped, `0` for
+    /// never. See [`Http3ConnectionPool::acquire_connection_slot`].
+    draining_dropped_at_ms: Arc<AtomicU64>,
 }
 
 #[async_trait]
@@ -2965,16 +3128,25 @@ impl PoolManager for Http3PoolManager {
     }
 
     /// Reject pool entries whose underlying QUIC connection has already
-    /// terminated. The shared cleanup task in `pool::GenericPool` evicts
-    /// any entry where `is_healthy` returns `false` on its next pass, so
-    /// dead handles no longer survive until `idle_timeout_seconds`.
+    /// terminated, or that the backend is draining (`GOAWAY`). The shared
+    /// cleanup task in `pool::GenericPool` evicts any entry where `is_healthy`
+    /// returns `false` on its next pass, so dead handles no longer survive
+    /// until `idle_timeout_seconds`, and every lookup evicts such an entry and
+    /// moves on to another shard or a new connection. Requests already open on
+    /// a draining connection hold their own sender and finish on it.
     /// Mirrors `Http2PoolManager::is_healthy` (which calls
     /// `!conn.is_closed()` on the hyper H2 sender).
     fn is_healthy(&self, conn: &Self::Connection) -> bool {
-        !conn.is_closed()
+        !conn.is_closed() && !conn.is_draining()
     }
 
     fn destroy(&self, conn: Self::Connection) {
+        if conn.is_draining() {
+            self.draining_dropped_at_ms.store(
+                crate::socket_opts::monotonic_now_ms().max(1),
+                Ordering::Relaxed,
+            );
+        }
         drop(conn);
     }
 
@@ -2984,6 +3156,15 @@ impl PoolManager for Http3PoolManager {
 }
 
 impl Http3PoolManager {
+    /// Whether the pool dropped a draining connection within the last
+    /// [`H3_DRAINED_SLOT_RELEASE_WINDOW`].
+    fn dropped_a_draining_connection_recently(&self) -> bool {
+        let dropped_at_ms = self.draining_dropped_at_ms.load(Ordering::Relaxed);
+        dropped_at_ms != 0
+            && u128::from(crate::socket_opts::monotonic_now_ms().saturating_sub(dropped_at_ms))
+                <= H3_DRAINED_SLOT_RELEASE_WINDOW.as_millis()
+    }
+
     fn current_svid_generation(&self) -> u64 {
         self.backend_svid_generation.load(Ordering::Acquire)
     }
@@ -3027,6 +3208,7 @@ impl Http3ConnectionPool {
                         .backend_tls_client_cert_path
                         .clone(),
                     workload_svid_cert_path: env_config.gateway_svid_cert_path.clone(),
+                    draining_dropped_at_ms: Arc::new(AtomicU64::new(0)),
                 }),
                 pool_cfg,
                 cleanup_interval,
@@ -3518,6 +3700,36 @@ impl Http3ConnectionPool {
             .await
     }
 
+    /// Reserve the destination's `maxConnections` slot for one new connection.
+    ///
+    /// A connection keeps its slot until its driver task has closed it, also
+    /// after the pool dropped it. When the pool has just dropped a draining
+    /// connection (`GOAWAY`) that no request was using, that is a matter of
+    /// scheduling the task once, but a create for its replacement would still be
+    /// refused. So within [`H3_DRAINED_SLOT_RELEASE_WINDOW`] of such a drop a
+    /// refused create tries again before it reports the refusal. A connection
+    /// with requests still open on it keeps the slot past the window, and the
+    /// refusal stands: the cap is never exceeded.
+    async fn acquire_connection_slot(
+        &self,
+        admission: crate::backend_conn_limit::PooledConnectionAdmission<'_>,
+    ) -> Result<crate::backend_conn_limit::SharedBackendConnectionGuard, anyhow::Error> {
+        let refusal = match admission.acquire_or_typed_error("HTTP/3 pool") {
+            Ok(slot) => return Ok(slot),
+            Err(refusal) => refusal,
+        };
+        if self.pool.manager().dropped_a_draining_connection_recently() {
+            let give_up_at = tokio::time::Instant::now() + H3_DRAINED_SLOT_RELEASE_WINDOW;
+            while tokio::time::Instant::now() < give_up_at {
+                tokio::time::sleep(H3_DRAINED_SLOT_RETRY_INTERVAL).await;
+                if let Ok(slot) = admission.acquire() {
+                    return Ok(slot);
+                }
+            }
+        }
+        Err(refusal)
+    }
+
     /// Evict the pooled connection at `key` after a request on it failed, only
     /// when the failure is connection-level ([`cached_h3_failure_evicts_connection`]).
     /// A request-scoped failure leaves the connection serving the requests
@@ -3568,7 +3780,8 @@ impl Http3ConnectionPool {
     ///   TLS, refused, timeout) still surfaces to the caller unchanged; and
     /// * only ALREADY-CACHED shards are considered, via `GenericPool::cached`,
     ///   which returns a connection only when the manager reports it healthy
-    ///   (and evicts it otherwise). Nothing is created and no cap is bypassed.
+    ///   (and evicts it otherwise), so a shard the backend is draining is
+    ///   skipped for a live one. Nothing is created and no cap is bypassed.
     ///
     /// Replay safety is unchanged: every caller reaches its create only after
     /// proving every prior attempt was PRE-wire (each cached attempt returns
@@ -4152,7 +4365,7 @@ impl Http3ConnectionPool {
             // structurally so it can fall back to an already-established shard
             // instead of failing a destination that is healthy but at its
             // ceiling.
-            Some(admission) => Some(admission.acquire_or_typed_error("HTTP/3 pool")?),
+            Some(admission) => Some(self.acquire_connection_slot(admission).await?),
             None => None,
         };
         let candidates = resolve_backend_addrs_cached(
@@ -4316,7 +4529,7 @@ impl Http3ConnectionPool {
             // structurally so it can fall back to an already-established shard
             // instead of failing a destination that is healthy but at its
             // ceiling.
-            Some(admission) => Some(admission.acquire_or_typed_error("HTTP/3 pool")?),
+            Some(admission) => Some(self.acquire_connection_slot(admission).await?),
             None => None,
         };
         let candidates = resolve_backend_addrs_cached(
@@ -4464,19 +4677,27 @@ impl Http3ConnectionPool {
         .await?;
 
         let mut upload = H3UploadResetGuard::new(&mut stream);
-        send_h3_buffered_request_body(upload.stream, body, proxy.backend_write_timeout_ms).await?;
-        await_h3_client_write_with_timeout(
-            proxy.backend_write_timeout_ms,
-            upload.stream.finish(),
-            "finish",
-        )
-        .await?;
-
-        upload.completed = true;
+        let uploaded = async {
+            send_h3_buffered_request_body(upload.stream, body, proxy.backend_write_timeout_ms)
+                .await?;
+            await_h3_client_write_with_timeout(
+                proxy.backend_write_timeout_ms,
+                upload.stream.finish(),
+                "finish",
+            )
+            .await?;
+            upload.completed = true;
+            Ok::<(), H3PoolError>(())
+        }
+        .await;
+        upload
+            .settle(uploaded)
+            .map_err(H3PoolError::with_replayable_body)?;
         drop(upload);
 
-        let response =
-            recv_h3_response_with_timeout(&mut stream, proxy.backend_read_timeout_ms).await?;
+        let response = recv_h3_response_with_timeout(&mut stream, proxy.backend_read_timeout_ms)
+            .await
+            .map_err(H3PoolError::with_replayable_body)?;
         let status = response.status().as_u16();
 
         let response_headers = collect_h3_response_headers(response.headers());
@@ -4572,27 +4793,34 @@ impl Http3ConnectionPool {
             open_h3_backend_request_stream(send_request, req, proxy.backend_read_timeout_ms, auth)
                 .await?;
         let mut upload = H3UploadResetGuard::new(&mut stream);
-        send_h3_buffered_body_under_authorization(
-            upload.stream,
-            body,
-            proxy.backend_write_timeout_ms,
-            auth,
-        )
-        .await?;
-        await_h3_write_under_authorization(
-            auth,
-            proxy.backend_write_timeout_ms,
-            upload.stream.finish(),
-            "finish",
-        )
-        .await?;
-
-        upload.completed = true;
+        let uploaded = async {
+            send_h3_buffered_body_under_authorization(
+                upload.stream,
+                body,
+                proxy.backend_write_timeout_ms,
+                auth,
+            )
+            .await?;
+            await_h3_write_under_authorization(
+                auth,
+                proxy.backend_write_timeout_ms,
+                upload.stream.finish(),
+                "finish",
+            )
+            .await?;
+            upload.completed = true;
+            Ok::<(), H3PoolError>(())
+        }
+        .await;
+        upload
+            .settle(uploaded)
+            .map_err(H3PoolError::with_replayable_body)?;
         drop(upload);
 
         let response =
             recv_h3_response_under_authorization(&mut stream, proxy.backend_read_timeout_ms, auth)
-                .await?;
+                .await
+                .map_err(H3PoolError::with_replayable_body)?;
         let status = response.status().as_u16();
 
         let response_headers = collect_h3_response_headers(response.headers());
@@ -4697,130 +4925,135 @@ impl Http3ConnectionPool {
         let auth = auth.bounding_upload(header_read_timeout_ms);
         let upload_timer: Option<tokio::time::Sleep> = None;
         tokio::pin!(upload_timer);
-        loop {
-            let recv_res = await_h3_client_upload(auth, upload_timer.as_mut(), async {
-                frontend_stream.recv_data().await
-            })
-            .await?;
-            // Only a read failure the client caused (a reset or a lost
-            // connection) is a client abort; anything else is input the gateway
-            // refused (issue #6772), exactly as the buffered drains decide.
-            let chunk_opt = match recv_res {
-                Ok(c) => c,
-                Err(e) => {
-                    return Err(h3_client_upload_read_error(
-                        &e,
-                        H3ClientRequestFault::MalformedBody,
-                    ));
+        let uploaded = async {
+            loop {
+                let recv_res = await_h3_client_upload(auth, upload_timer.as_mut(), async {
+                    frontend_stream.recv_data().await
+                })
+                .await?;
+                // Only a read failure the client caused (a reset or a lost
+                // connection) is a client abort; anything else is input the gateway
+                // refused (issue #6772), exactly as the buffered drains decide.
+                let chunk_opt = match recv_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return Err(h3_client_upload_read_error(
+                            &e,
+                            H3ClientRequestFault::MalformedBody,
+                        ));
+                    }
+                };
+                let Some(mut chunk) = chunk_opt else { break };
+                let len = chunk.remaining();
+                // Before the chunk reaches the backend: an overrun of the declared
+                // `content-length` is malformed (RFC 9114 §4.1.2, issue #7679), and
+                // the upload guard resets the backend stream.
+                if let Err(mismatch) = declared_length.on_data(len) {
+                    crate::http3::stream_util::refuse_malformed_request_body(frontend_stream);
+                    return Err(h3_client_content_length_error(mismatch));
                 }
-            };
-            let Some(mut chunk) = chunk_opt else { break };
-            let len = chunk.remaining();
-            // Before the chunk reaches the backend: an overrun of the declared
-            // `content-length` is malformed (RFC 9114 §4.1.2, issue #7679), and
-            // the upload guard resets the backend stream.
-            if let Err(mismatch) = declared_length.on_data(len) {
+                if max_request_body_size > 0 {
+                    total_sent += len;
+                    if total_sent > max_request_body_size {
+                        return Err(h3_request_body_too_large_error());
+                    }
+                }
+                if len == 0 {
+                    auth.refuse_elapsed_upload()?;
+                    continue;
+                }
+                let data = chunk.copy_to_bytes(len);
+                let metric_data = grpc_tap.as_ref().map(|_| data.clone());
+                await_h3_write_under_authorization(
+                    auth,
+                    proxy.backend_write_timeout_ms,
+                    upload.stream.send_data(data),
+                    "send_data",
+                )
+                .await?;
+                if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
+                    tap.push(metric_data);
+                }
+                bytes_seen.fetch_add(len as u64, Ordering::Release);
+            }
+            // The DATA frames have ended: a body short of its declared length is
+            // malformed too, and must never FIN the backend stream.
+            if let Err(mismatch) = declared_length.on_end() {
                 crate::http3::stream_util::refuse_malformed_request_body(frontend_stream);
                 return Err(h3_client_content_length_error(mismatch));
             }
-            if max_request_body_size > 0 {
-                total_sent += len;
-                if total_sent > max_request_body_size {
-                    return Err(h3_request_body_too_large_error());
+            // Forward client REQUEST trailers (trailing metadata) the client sent after
+            // the final DATA frame, before FINishing the backend stream — client- /
+            // bidi-streaming gRPC RPCs may carry them, and the H2 streaming gRPC path
+            // forwards them too. A trailer DECODE error means the inbound request is
+            // malformed (oversized / undecodable HEADERS block), so abort the request
+            // rather than silently dropping the trailing metadata and finishing the
+            // backend stream as if the client had sent none. Classified as a client
+            // request-body fault (post-wire, neutral for backend health — see
+            // `is_h3_client_request_body_disconnect`). Absent trailers are fine.
+            //
+            // `recv_trailers` also reads on to the request stream's own end, so the
+            // backend stream is FINished only after the client's clean FIN. A reset
+            // or a lost connection after the trailers is the client cancelling the
+            // request (issue #6022): it takes the client-disconnect arm, and the
+            // upload guard resets the backend stream instead of finishing it.
+            let trailers = await_h3_client_upload(auth, upload_timer.as_mut(), async {
+                frontend_stream.recv_trailers().await
+            })
+            .await?;
+            match trailers {
+                Ok(Some(mut trailers)) if !trailers.is_empty() => {
+                    // Client request trailers are read AFTER the initial headers were
+                    // stripped/sanitized, so a malicious client can smuggle hop-by-hop
+                    // fields (`connection`, `te`, ...) or reserved gateway metadata
+                    // (`x-consumer-*`, `x-geo-country`, `x-path-param-*`) here that
+                    // the gateway removed from the initial header block. Apply the
+                    // same backend-request strip + reserved-name filter before
+                    // forwarding. HTTP/3 header names are always lowercase, so exact
+                    // lowercase comparisons suffice.
+                    sanitize_backend_request_trailers(&mut trailers);
+                    crate::proxy::headers::strip_configured_credential_request_trailers(
+                        &mut trailers,
+                        trailer_credential_header_names,
+                    );
+                    // Only forward a still-non-empty block; an all-reserved trailer set
+                    // collapses to nothing and must not emit an empty trailer frame.
+                    if !trailers.is_empty() {
+                        await_h3_write_under_authorization(
+                            auth,
+                            proxy.backend_write_timeout_ms,
+                            upload.stream.send_trailers(trailers),
+                            "send request trailers",
+                        )
+                        .await?;
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(h3_client_upload_read_error(
+                        &e,
+                        H3ClientRequestFault::MalformedTrailers,
+                    ));
                 }
             }
-            if len == 0 {
-                auth.refuse_elapsed_upload()?;
-                continue;
-            }
-            let data = chunk.copy_to_bytes(len);
-            let metric_data = grpc_tap.as_ref().map(|_| data.clone());
             await_h3_write_under_authorization(
                 auth,
                 proxy.backend_write_timeout_ms,
-                upload.stream.send_data(data),
-                "send_data",
+                upload.stream.finish(),
+                "finish",
             )
             .await?;
-            if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
-                tap.push(metric_data);
-            }
-            bytes_seen.fetch_add(len as u64, Ordering::Release);
+            upload.completed = true;
+            Ok::<(), H3PoolError>(())
         }
-        // The DATA frames have ended: a body short of its declared length is
-        // malformed too, and must never FIN the backend stream.
-        if let Err(mismatch) = declared_length.on_end() {
-            crate::http3::stream_util::refuse_malformed_request_body(frontend_stream);
-            return Err(h3_client_content_length_error(mismatch));
-        }
-        // Forward client REQUEST trailers (trailing metadata) the client sent after
-        // the final DATA frame, before FINishing the backend stream — client- /
-        // bidi-streaming gRPC RPCs may carry them, and the H2 streaming gRPC path
-        // forwards them too. A trailer DECODE error means the inbound request is
-        // malformed (oversized / undecodable HEADERS block), so abort the request
-        // rather than silently dropping the trailing metadata and finishing the
-        // backend stream as if the client had sent none. Classified as a client
-        // request-body fault (post-wire, neutral for backend health — see
-        // `is_h3_client_request_body_disconnect`). Absent trailers are fine.
-        //
-        // `recv_trailers` also reads on to the request stream's own end, so the
-        // backend stream is FINished only after the client's clean FIN. A reset
-        // or a lost connection after the trailers is the client cancelling the
-        // request (issue #6022): it takes the client-disconnect arm, and the
-        // upload guard resets the backend stream instead of finishing it.
-        let trailers = await_h3_client_upload(auth, upload_timer.as_mut(), async {
-            frontend_stream.recv_trailers().await
-        })
-        .await?;
-        match trailers {
-            Ok(Some(mut trailers)) if !trailers.is_empty() => {
-                // Client request trailers are read AFTER the initial headers were
-                // stripped/sanitized, so a malicious client can smuggle hop-by-hop
-                // fields (`connection`, `te`, ...) or reserved gateway metadata
-                // (`x-consumer-*`, `x-geo-country`, `x-path-param-*`) here that
-                // the gateway removed from the initial header block. Apply the
-                // same backend-request strip + reserved-name filter before
-                // forwarding. HTTP/3 header names are always lowercase, so exact
-                // lowercase comparisons suffice.
-                sanitize_backend_request_trailers(&mut trailers);
-                crate::proxy::headers::strip_configured_credential_request_trailers(
-                    &mut trailers,
-                    trailer_credential_header_names,
-                );
-                // Only forward a still-non-empty block; an all-reserved trailer set
-                // collapses to nothing and must not emit an empty trailer frame.
-                if !trailers.is_empty() {
-                    await_h3_write_under_authorization(
-                        auth,
-                        proxy.backend_write_timeout_ms,
-                        upload.stream.send_trailers(trailers),
-                        "send request trailers",
-                    )
-                    .await?;
-                }
-            }
-            Ok(_) => {}
-            Err(e) => {
-                return Err(h3_client_upload_read_error(
-                    &e,
-                    H3ClientRequestFault::MalformedTrailers,
-                ));
-            }
-        }
-        await_h3_write_under_authorization(
-            auth,
-            proxy.backend_write_timeout_ms,
-            upload.stream.finish(),
-            "finish",
-        )
-        .await?;
-        // The client upload (body + trailers) is fully forwarded and the backend
-        // send side is FINished — any timeout from here on is the backend being slow
-        // to return response headers, NOT a stalled client upload.
-        upload_complete.store(true, Ordering::Release);
-
-        upload.completed = true;
+        .await;
+        upload.settle(uploaded)?;
         drop(upload);
+        // The client upload (body + trailers) is fully forwarded and the backend
+        // send side is FINished, or the backend wants no more of it — any timeout
+        // from here on is the backend being slow to return response headers, NOT a
+        // stalled client upload.
+        upload_complete.store(true, Ordering::Release);
 
         let response = recv_h3_response_under_authorization(
             &mut backend_stream,
@@ -5215,58 +5448,63 @@ impl Http3ConnectionPool {
         let auth = auth.bounding_upload(proxy.backend_read_timeout_ms);
         let upload_timer: Option<tokio::time::Sleep> = None;
         tokio::pin!(upload_timer);
-        while let Some(frame_result) =
-            await_h3_client_upload(auth, upload_timer.as_mut(), frontend_body.frame()).await?
-        {
-            let frame = frame_result.map_err(|e| h1h2_client_upload_read_error(&e))?;
-            let Ok(mut chunk) = frame.into_data() else {
-                continue;
-            };
-            let len = chunk.remaining();
-            if max_request_body_size > 0 {
-                total_sent += len;
-                if total_sent > max_request_body_size {
-                    return Err(h3_request_body_too_large_error());
+        let uploaded = async {
+            while let Some(frame_result) =
+                await_h3_client_upload(auth, upload_timer.as_mut(), frontend_body.frame()).await?
+            {
+                let frame = frame_result.map_err(|e| h1h2_client_upload_read_error(&e))?;
+                let Ok(mut chunk) = frame.into_data() else {
+                    continue;
+                };
+                let len = chunk.remaining();
+                if max_request_body_size > 0 {
+                    total_sent += len;
+                    if total_sent > max_request_body_size {
+                        return Err(h3_request_body_too_large_error());
+                    }
                 }
+                if len == 0 {
+                    auth.refuse_elapsed_upload()?;
+                    continue;
+                }
+                let data = chunk.copy_to_bytes(len);
+                let metric_data = grpc_tap.as_ref().map(|_| data.clone());
+                await_h3_write_under_authorization(
+                    auth,
+                    proxy.backend_write_timeout_ms,
+                    upload.stream.send_data(data),
+                    "send_data",
+                )
+                .await?;
+                if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
+                    tap.push(metric_data);
+                }
+                bytes_seen.fetch_add(len as u64, Ordering::Release);
             }
-            if len == 0 {
-                auth.refuse_elapsed_upload()?;
-                continue;
+            if require_h2_end_stream && !hyper::body::Body::is_end_stream(&frontend_body) {
+                // A reset hyper reported as a clean end carries no proof the
+                // client left (issue #6776): an incomplete upload, `400`, never a
+                // client-closed request.
+                return Err(H3PoolError::client_request(
+                    H3ClientRequestFault::MalformedBody,
+                    anyhow::anyhow!(
+                        "incomplete client request body: HTTP/2 stream ended before END_STREAM"
+                    ),
+                ));
             }
-            let data = chunk.copy_to_bytes(len);
-            let metric_data = grpc_tap.as_ref().map(|_| data.clone());
             await_h3_write_under_authorization(
                 auth,
                 proxy.backend_write_timeout_ms,
-                upload.stream.send_data(data),
-                "send_data",
+                upload.stream.finish(),
+                "finish",
             )
             .await?;
-            if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
-                tap.push(metric_data);
-            }
-            bytes_seen.fetch_add(len as u64, Ordering::Release);
-        }
-        if require_h2_end_stream && !hyper::body::Body::is_end_stream(&frontend_body) {
-            // A reset hyper reported as a clean end carries no proof the
-            // client left (issue #6776): an incomplete upload, `400`, never a
-            // client-closed request.
-            return Err(H3PoolError::client_request(
-                H3ClientRequestFault::MalformedBody,
-                anyhow::anyhow!(
-                    "incomplete client request body: HTTP/2 stream ended before END_STREAM"
-                ),
-            ));
-        }
-        await_h3_write_under_authorization(
-            auth,
-            proxy.backend_write_timeout_ms,
-            upload.stream.finish(),
-            "finish",
-        )
-        .await?;
 
-        upload.completed = true;
+            upload.completed = true;
+            Ok::<(), H3PoolError>(())
+        }
+        .await;
+        upload.settle(uploaded)?;
         drop(upload);
 
         let response = recv_h3_response_under_authorization(
@@ -7062,6 +7300,7 @@ mod h3_pool_health_tests {
             backend_svid_generation: Arc::new(AtomicU64::new(0)),
             global_backend_client_cert_path: None,
             workload_svid_cert_path: None,
+            draining_dropped_at_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
