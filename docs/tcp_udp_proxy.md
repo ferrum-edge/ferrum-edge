@@ -1164,8 +1164,8 @@ Notes:
 | `FERRUM_DTLS_KEY_PATH` | (none) | PEM private key for frontend DTLS termination |
 | `FERRUM_DTLS_CLIENT_CA_CERT_PATH` | (none) | PEM CA certificate for verifying DTLS client certs (frontend mTLS). Separate from `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH` used for TCP. |
 | `FERRUM_DTLS_CERT_SOURCE` / `FERRUM_DTLS_KEY_SOURCE` / `FERRUM_DTLS_CLIENT_CA_CERT_SOURCE` | (none) | Source overrides for the three DTLS path variables (path, `file://`, inline PEM, or provider URI); see [configuration.md](configuration.md) |
-| `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` | `16384` | Maximum plaintext payload bytes per DTLS record |
-| `FERRUM_DTLS_RECORD_OVERHEAD_BYTES` | `64` | DTLS record overhead budget for per-session output buffers |
+| `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` | `16384` | Maximum plaintext payload bytes per DTLS record. Larger datagrams are dropped, and so are records from a peer that do not fit the per-session output buffer |
+| `FERRUM_DTLS_RECORD_OVERHEAD_BYTES` | `64` | DTLS record overhead budget for per-session output buffers. The buffer is this value plus `FERRUM_DTLS_MAX_PLAINTEXT_BYTES`, and at least 2,048 bytes |
 | `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED` | `false` | Enables live reload for frontend TCP TLS, admin TLS, and frontend DTLS source changes |
 | `FERRUM_FRONTEND_TLS_HANDSHAKE_TIMEOUT_SECONDS` | `10` | Seconds allowed for frontend TCP+TLS and UDP+DTLS handshakes, and for the opaque-TLS SNI ClientHello peek. `0` disables; use only when an upstream load balancer enforces an equivalent pre-handshake deadline |
 | `FERRUM_STREAM_SNI_PLAINTEXT_FALLBACK` | `false` | Whether an [opaque-TLS SNI listener](#opaque-tls-sni-routing) may send provably non-TLS opening bytes to its declared catch-all route instead of closing the connection. Enable only for a port deliberately shared with direct plaintext TCP clients. Never applies to a ClientHello that timed out, exceeded the 16 KiB peek bound, ended early, was malformed, or named an unrepresentable host — those always fail closed |

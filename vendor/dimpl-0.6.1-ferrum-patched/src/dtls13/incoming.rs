@@ -171,6 +171,8 @@ pub struct Record {
     // Box is here to reduce the size of the Record struct
     // to be passed in register instead of using memmove.
     parsed: Box<ParsedRecord>,
+    /// Whether the content was decrypted, i.e. authenticated, by this engine.
+    decrypted: bool,
 }
 
 impl Record {
@@ -182,7 +184,7 @@ impl Record {
         cs: Option<Dtls13CipherSuite>,
     ) -> Result<Option<Record>, Error> {
         // ONLY COPY: UDP packet slice -> pooled buffer
-        let mut buffer = Buf::new();
+        let mut buffer = decrypt.pop_buffer();
         buffer.extend_from_slice(record_slice);
 
         let is_ciphertext = Dtls13Record::is_ciphertext_header(buffer[0]);
@@ -222,7 +224,11 @@ impl Record {
             }
         };
         let parsed = Box::new(parsed);
-        let record = Record { buffer, parsed };
+        let record = Record {
+            buffer,
+            parsed,
+            decrypted: false,
+        };
 
         // Plaintext records (epoch 0) are not encrypted
         if !is_ciphertext || !decrypt.is_peer_encryption_enabled() {
@@ -303,7 +309,11 @@ impl Record {
         );
         let parsed = Box::new(parsed);
 
-        Ok(Some(Record { buffer, parsed }))
+        Ok(Some(Record {
+            buffer,
+            parsed,
+            decrypted: true,
+        }))
     }
 
     pub fn record(&self) -> &Dtls13Record {
@@ -316,6 +326,11 @@ impl Record {
 
     pub fn first_handshake(&self) -> Option<&Handshake> {
         self.parsed.handshakes.first()
+    }
+
+    /// Whether the content was decrypted, i.e. authenticated, by this engine.
+    pub fn is_decrypted(&self) -> bool {
+        self.decrypted
     }
 
     pub fn is_handled(&self) -> bool {
@@ -396,6 +411,8 @@ impl ParsedRecord {
 /// to decrypt records, classify control records, and queue only the records that
 /// should survive into `Incoming`.
 pub trait RecordHandler {
+    /// Take a buffer from the pool that consumed records return their buffer to.
+    fn pop_buffer(&mut self) -> Buf;
     fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error>;
     fn is_peer_encryption_enabled(&self) -> bool;
     fn resolve_epoch(&self, epoch_bits: u8) -> u16;
@@ -525,6 +542,10 @@ mod tests {
     }
 
     impl RecordHandler for TestHandler {
+        fn pop_buffer(&mut self) -> Buf {
+            Buf::new()
+        }
+
         fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
             self.classify_calls += 1;
             if record.record().content_type == ContentType::Ack {

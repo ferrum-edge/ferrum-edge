@@ -36,18 +36,40 @@ const DEFAULT_DTLS_RECORD_OVERHEAD: usize = 64;
 
 /// Default maximum plaintext payload per DTLS record: 2^14 (16,384) bytes per the DTLS
 /// spec (RFC 9147 §4.1). Datagrams exceeding this are dropped with a warning before
-/// reaching dimpl (which would panic on buffer overflow).
+/// reaching dimpl. In the other direction, dimpl drops a record from the peer that
+/// does not fit the output buffer.
 ///
 /// Override: `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` (default: 16384).
 const DEFAULT_DTLS_MAX_PLAINTEXT: usize = 16_384;
+
+/// Smallest output buffer, whatever the two settings above say. Handshake flights
+/// leave through the same buffer in datagrams of up to dimpl's MTU (1,150 bytes), and
+/// dimpl drops a datagram that does not fit, so a smaller buffer would never complete
+/// a handshake.
+const MIN_DTLS_OUTPUT_BUF_SIZE: usize = 2_048;
+
 const DEFAULT_DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Cached DTLS buffer configuration, initialized from `EnvConfig` at startup.
 struct DtlsBufConfig {
     /// Max plaintext payload that can be encrypted.
     max_plaintext: usize,
-    /// Output buffer size = max_plaintext + record_overhead.
+    /// See [`output_buf_size`].
     output_buf_size: usize,
+}
+
+/// Output buffer size = max_plaintext + record_overhead, but at least
+/// [`MIN_DTLS_OUTPUT_BUF_SIZE`].
+fn output_buf_size(max_plaintext: usize, record_overhead: usize) -> usize {
+    max_plaintext
+        .saturating_add(record_overhead)
+        .max(MIN_DTLS_OUTPUT_BUF_SIZE)
+}
+
+/// Pin the output buffer size for external hosted tests.
+#[allow(dead_code)] // used through library `_test_support`
+pub(crate) fn output_buf_size_for_test(max_plaintext: usize, record_overhead: usize) -> usize {
+    output_buf_size(max_plaintext, record_overhead)
 }
 
 static DTLS_BUF_CONFIG: std::sync::OnceLock<DtlsBufConfig> = std::sync::OnceLock::new();
@@ -58,7 +80,7 @@ static DTLS_BUF_CONFIG: std::sync::OnceLock<DtlsBufConfig> = std::sync::OnceLock
 pub fn init_dtls_buf_config(max_plaintext: usize, record_overhead: usize) {
     let _ = DTLS_BUF_CONFIG.set(DtlsBufConfig {
         max_plaintext,
-        output_buf_size: max_plaintext.saturating_add(record_overhead),
+        output_buf_size: output_buf_size(max_plaintext, record_overhead),
     });
 }
 
@@ -77,8 +99,10 @@ fn dtls_buf_config() -> &'static DtlsBufConfig {
         // Fallback if init_dtls_buf_config() was never called (e.g. tests).
         DtlsBufConfig {
             max_plaintext: DEFAULT_DTLS_MAX_PLAINTEXT,
-            output_buf_size: DEFAULT_DTLS_MAX_PLAINTEXT
-                .saturating_add(DEFAULT_DTLS_RECORD_OVERHEAD),
+            output_buf_size: output_buf_size(
+                DEFAULT_DTLS_MAX_PLAINTEXT,
+                DEFAULT_DTLS_RECORD_OVERHEAD,
+            ),
         }
     })
 }

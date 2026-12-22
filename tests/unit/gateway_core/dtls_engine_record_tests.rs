@@ -1,0 +1,957 @@
+//! What the DTLS engine does with records it cannot use.
+//!
+//! Each test drives two `dimpl::Dtls` endpoints in memory and puts extra or
+//! rewritten records next to the genuine ones. A record that is malformed, out of
+//! phase or repeated must be dropped or reported as an error; it must never stop
+//! the process, reach the application, or keep the genuine session from working.
+//!
+//! The engine is the vendored one. `docs/upstream-dimpl-patches/003-record-handling/`
+//! describes the changes these tests cover.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dimpl::certificate::generate_self_signed_certificate;
+use dimpl::{Config, ConfigBuilder, Dtls, DtlsCertificateChain, Output};
+use ferrum_edge::_test_support::{
+    dtls_output_buf_size_for_test, dtls_packet_error_is_droppable_for_test,
+};
+use ring::agreement::{Algorithm, ECDH_P256, ECDH_P384, EphemeralPrivateKey, X25519};
+
+/// The size of Ferrum's per-session output buffer with the default settings.
+const OUTPUT_BUFFER: usize = 16_384 + 64;
+
+const CHANGE_CIPHER_SPEC: u8 = 20;
+const ALERT: u8 = 21;
+const HANDSHAKE: u8 = 22;
+const APPLICATION_DATA: u8 = 23;
+const ACK: u8 = 26;
+
+const CLIENT_HELLO: u8 = 1;
+const SERVER_HELLO: u8 = 2;
+const CERTIFICATE_REQUEST: u8 = 13;
+const FINISHED: u8 = 20;
+
+const EXT_SUPPORTED_GROUPS: u16 = 10;
+const EXT_EC_POINT_FORMATS: u16 = 11;
+const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
+const EXT_USE_SRTP: u16 = 14;
+const EXT_EXTENDED_MASTER_SECRET: u16 = 23;
+const EXT_SUPPORTED_VERSIONS: u16 = 43;
+const EXT_COOKIE: u16 = 44;
+const EXT_KEY_SHARE: u16 = 51;
+
+const GROUP_P256: u16 = 0x0017;
+const GROUP_P384: u16 = 0x0018;
+const GROUP_X25519: u16 = 0x001D;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Version {
+    Dtls12,
+    Dtls13,
+    Auto,
+}
+
+const VERSIONS: [Version; 2] = [Version::Dtls12, Version::Dtls13];
+
+fn config_builder() -> ConfigBuilder {
+    Config::builder().use_server_cookie(false)
+}
+
+fn certificate_chain(length: usize) -> DtlsCertificateChain {
+    let leaf = generate_self_signed_certificate().expect("generate certificate");
+    DtlsCertificateChain::new(
+        vec![leaf.certificate.clone(); length],
+        leaf.private_key.clone(),
+    )
+    .expect("build certificate chain")
+}
+
+/// One side of a session and what it has reported so far.
+struct Endpoint {
+    dtls: Dtls,
+    connected: bool,
+    closed: bool,
+    app_data: Vec<Vec<u8>>,
+}
+
+impl Endpoint {
+    fn new(
+        version: Version,
+        is_client: bool,
+        config: Arc<Config>,
+        chain: DtlsCertificateChain,
+        now: Instant,
+    ) -> Self {
+        let mut dtls = match version {
+            Version::Dtls12 => Dtls::new_12(config, chain, now),
+            Version::Dtls13 => Dtls::new_13(config, chain, now),
+            Version::Auto => Dtls::new_auto(config, chain, now),
+        };
+        if is_client {
+            dtls.set_active(true);
+        }
+        Self {
+            dtls,
+            connected: false,
+            closed: false,
+            app_data: Vec::new(),
+        }
+    }
+
+    fn client(version: Version, now: Instant) -> Self {
+        let config = Arc::new(config_builder().build().expect("build config"));
+        Self::new(version, true, config, certificate_chain(1), now)
+    }
+
+    fn server(version: Version, now: Instant) -> Self {
+        let config = Arc::new(config_builder().build().expect("build config"));
+        Self::new(version, false, config, certificate_chain(1), now)
+    }
+
+    fn tick(&mut self, now: Instant) {
+        self.dtls.handle_timeout(now).expect("run timers");
+    }
+
+    /// Hand over one datagram the way Ferrum's session drivers do: only an error
+    /// they do not drop the datagram for ends the session.
+    fn deliver(&mut self, datagram: &[u8]) {
+        if let Err(error) = self.dtls.handle_packet(datagram)
+            && !dtls_packet_error_is_droppable_for_test(&error)
+        {
+            panic!("the session must survive this datagram: {error}");
+        }
+    }
+
+    fn poll(&mut self) -> Vec<Vec<u8>> {
+        self.poll_into(OUTPUT_BUFFER)
+    }
+
+    /// Run one poll cycle and return the datagrams to send.
+    fn poll_into(&mut self, buffer_size: usize) -> Vec<Vec<u8>> {
+        let mut buf = vec![0; buffer_size];
+        let mut datagrams = Vec::new();
+        loop {
+            match self.dtls.poll_output(&mut buf) {
+                Output::Timeout(_) => return datagrams,
+                Output::Packet(datagram) => datagrams.push(datagram.to_vec()),
+                Output::Connected => self.connected = true,
+                Output::ApplicationData(data) => self.app_data.push(data.to_vec()),
+                Output::CloseNotify => self.closed = true,
+                _ => {}
+            }
+        }
+    }
+}
+
+struct Pair {
+    client: Endpoint,
+    server: Endpoint,
+    now: Instant,
+    sent_by_client: Vec<Vec<u8>>,
+}
+
+impl Pair {
+    fn new(version: Version) -> Self {
+        let now = Instant::now();
+        Self {
+            client: Endpoint::client(version, now),
+            server: Endpoint::server(version, now),
+            now,
+            sent_by_client: Vec::new(),
+        }
+    }
+
+    fn connected(version: Version) -> Self {
+        let mut pair = Self::new(version);
+        pair.connect(|_| Vec::new());
+        pair
+    }
+
+    /// Run the timers of both sides, then deliver what each one sent. `extra`
+    /// arrives at both sides ahead of the genuine datagrams.
+    fn round(&mut self, extra: &[Vec<u8>]) {
+        self.client.tick(self.now);
+        self.server.tick(self.now);
+        let from_client = self.client.poll();
+        let from_server = self.server.poll();
+        for datagram in extra.iter().chain(&from_client) {
+            self.server.deliver(datagram);
+        }
+        for datagram in extra.iter().chain(&from_server) {
+            self.client.deliver(datagram);
+        }
+        self.sent_by_client.extend(from_client);
+        self.now += Duration::from_millis(10);
+    }
+
+    fn connect(&mut self, mut extra: impl FnMut(u16) -> Vec<Vec<u8>>) {
+        for round in 0..40 {
+            if self.client.connected && self.server.connected {
+                return;
+            }
+            self.round(&extra(round));
+        }
+        panic!(
+            "handshake did not complete: client {}, server {}",
+            self.client.connected, self.server.connected
+        );
+    }
+
+    /// Send one message each way and check that it is the next one to arrive.
+    fn exchange(&mut self, message: &str) {
+        let (at_client, at_server) = (self.client.app_data.len(), self.server.app_data.len());
+        for endpoint in [&mut self.client, &mut self.server] {
+            endpoint
+                .dtls
+                .send_application_data(message.as_bytes())
+                .expect("send application data");
+        }
+        self.round(&[]);
+        self.round(&[]);
+        assert_eq!(self.client.app_data[at_client..], [message.as_bytes()]);
+        assert_eq!(self.server.app_data[at_server..], [message.as_bytes()]);
+    }
+}
+
+/// A record with the 13-byte header, used for every DTLS 1.2 record and for the
+/// plaintext ones of DTLS 1.3.
+fn record(content_type: u8, epoch: u16, sequence: u64, fragment: &[u8]) -> Vec<u8> {
+    let mut out = vec![content_type, 0xFE, 0xFD];
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&sequence.to_be_bytes()[2..]);
+    out.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
+    out.extend_from_slice(fragment);
+    out
+}
+
+/// A DTLS 1.3 protected record: a unified header with a 16-bit sequence number and
+/// a length.
+fn unified_record(epoch_bits: u8, sequence: u16, fragment: &[u8]) -> Vec<u8> {
+    let mut out = vec![0b0010_1100 | epoch_bits];
+    out.extend_from_slice(&sequence.to_be_bytes());
+    out.extend_from_slice(&(fragment.len() as u16).to_be_bytes());
+    out.extend_from_slice(fragment);
+    out
+}
+
+/// A protected record in the epoch that application data uses. Its content is not
+/// something either side encrypted.
+fn application_epoch_record(version: Version, sequence: u16, fragment: &[u8]) -> Vec<u8> {
+    match version {
+        Version::Dtls13 => unified_record(3, sequence, fragment),
+        _ => record(APPLICATION_DATA, 1, sequence.into(), fragment),
+    }
+}
+
+/// An unfragmented plaintext handshake record.
+fn handshake_record(msg_type: u8, sequence: u64, message_seq: u16, body: &[u8]) -> Vec<u8> {
+    let length = (body.len() as u32).to_be_bytes();
+    let mut fragment = vec![msg_type];
+    fragment.extend_from_slice(&length[1..]);
+    fragment.extend_from_slice(&message_seq.to_be_bytes());
+    fragment.extend_from_slice(&[0; 3]);
+    fragment.extend_from_slice(&length[1..]);
+    fragment.extend_from_slice(body);
+    record(HANDSHAKE, 0, sequence, &fragment)
+}
+
+/// Split a datagram that only holds records with the 13-byte header.
+fn split_records(mut datagram: &[u8]) -> Vec<Vec<u8>> {
+    let mut records = Vec::new();
+    while !datagram.is_empty() {
+        let length = 13 + usize::from(u16::from_be_bytes([datagram[11], datagram[12]]));
+        let (first, rest) = datagram.split_at(length);
+        records.push(first.to_vec());
+        datagram = rest;
+    }
+    records
+}
+
+fn is_plaintext_handshake(record: &[u8]) -> bool {
+    record[0] == HANDSHAKE && record[3..5] == [0, 0]
+}
+
+type Extensions = Vec<(u16, Vec<u8>)>;
+
+/// A vector with a 16-bit length prefix.
+fn vector16(content: &[u8]) -> Vec<u8> {
+    let mut out = (content.len() as u16).to_be_bytes().to_vec();
+    out.extend_from_slice(content);
+    out
+}
+
+fn extension_block(extensions: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for (extension_type, data) in extensions {
+        list.extend_from_slice(&extension_type.to_be_bytes());
+        list.extend_from_slice(&vector16(data));
+    }
+    vector16(&list)
+}
+
+fn client_hello(extensions: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut body = vec![0xFE, 0xFD];
+    body.extend_from_slice(&[0x42; 32]);
+    body.extend_from_slice(&[0, 0]); // no session id, no cookie
+    body.extend_from_slice(&vector16(&[0x13, 0x01, 0xC0, 0x2B]));
+    body.extend_from_slice(&[1, 0]); // null compression
+    body.extend_from_slice(&extension_block(extensions));
+    handshake_record(CLIENT_HELLO, 0, 0, &body)
+}
+
+fn server_hello(cipher_suite: [u8; 2], extensions: &[u8]) -> Vec<u8> {
+    let mut body = vec![0xFE, 0xFD];
+    body.extend_from_slice(&[0x24; 32]);
+    body.push(0); // no session id
+    body.extend_from_slice(&cipher_suite);
+    body.push(0); // null compression
+    body.extend_from_slice(extensions);
+    handshake_record(SERVER_HELLO, 0, 0, &body)
+}
+
+fn public_key(algorithm: &'static Algorithm) -> Vec<u8> {
+    let rng = ring::rand::SystemRandom::new();
+    EphemeralPrivateKey::generate(algorithm, &rng)
+        .and_then(|key| key.compute_public_key())
+        .expect("generate key share")
+        .as_ref()
+        .to_vec()
+}
+
+fn key_shares(shares: &[(u16, &'static Algorithm)]) -> Vec<u8> {
+    let mut list = Vec::new();
+    for &(group, algorithm) in shares {
+        list.extend_from_slice(&group.to_be_bytes());
+        list.extend_from_slice(&vector16(&public_key(algorithm)));
+    }
+    vector16(&list)
+}
+
+/// The extensions a server needs to answer with a ServerHello.
+fn offer(version: Version) -> Extensions {
+    let mut extensions = vec![
+        (EXT_SUPPORTED_GROUPS, vector16(&GROUP_P256.to_be_bytes())),
+        (EXT_SIGNATURE_ALGORITHMS, vector16(&[4, 3])),
+    ];
+    if version == Version::Dtls13 {
+        extensions.push((EXT_SUPPORTED_VERSIONS, vec![2, 0xFE, 0xFC]));
+        extensions.push((EXT_KEY_SHARE, key_shares(&[(GROUP_P256, &ECDH_P256)])));
+    } else {
+        extensions.push((EXT_EXTENDED_MASTER_SECRET, Vec::new()));
+    }
+    extensions
+}
+
+/// `offer` with some extensions added, or replaced if they are already there.
+fn offer_with(version: Version, changes: Extensions) -> Extensions {
+    let mut extensions = offer(version);
+    extensions.retain(|(existing, _)| changes.iter().all(|(changed, _)| changed != existing));
+    extensions.extend(changes);
+    extensions
+}
+
+/// Run `f` for a named input and turn a panic into a failure that names it.
+fn assert_no_panic(name: &str, f: impl FnOnce()) {
+    assert!(
+        catch_unwind(AssertUnwindSafe(f)).is_ok(),
+        "the engine must not panic on this input: {name}"
+    );
+}
+
+#[test]
+fn a_record_shorter_than_its_protection_is_dropped() {
+    for version in VERSIONS {
+        let mut pair = Pair::connected(version);
+        pair.exchange("before");
+
+        for length in 0..=24u16 {
+            let datagram =
+                application_epoch_record(version, 0x4000 + length, &vec![0xA5; length.into()]);
+            for endpoint in [&mut pair.client, &mut pair.server] {
+                endpoint
+                    .dtls
+                    .handle_packet(&datagram)
+                    .unwrap_or_else(|error| panic!("{version:?}, {length} bytes: {error}"));
+            }
+        }
+
+        pair.exchange("after");
+    }
+}
+
+#[test]
+fn protected_records_that_arrive_early_do_not_disturb_the_handshake() {
+    for version in VERSIONS {
+        let mut pair = Pair::new(version);
+        pair.connect(|_| {
+            let long = application_epoch_record(version, 5, &[0xA5; 40]);
+            let short = application_epoch_record(version, 6, &[0xA5; 4]);
+            // The same record number twice, as a network that duplicates datagrams
+            // delivers it.
+            vec![long.clone(), long, short.clone(), short]
+        });
+        // The genuine records with the same numbers are still accepted.
+        for message in 0..8 {
+            pair.exchange(&format!("message {message}"));
+        }
+    }
+}
+
+#[test]
+fn only_authenticated_application_data_is_delivered() {
+    const INJECTED: &[u8] = b"injected, not sent by the peer of this session";
+
+    for version in VERSIONS {
+        for epoch in 0..4u8 {
+            // Every epoch a record can name, before, during and after the handshake.
+            // DTLS 1.3 has both the plaintext header and the two epoch bits of the
+            // unified one.
+            let extra = |round: u16| {
+                let sequence = 0x1000 + round;
+                let mut datagrams = vec![record(
+                    APPLICATION_DATA,
+                    epoch.into(),
+                    sequence.into(),
+                    INJECTED,
+                )];
+                if version == Version::Dtls13 {
+                    datagrams.push(unified_record(epoch, sequence, INJECTED));
+                }
+                datagrams
+            };
+
+            let mut pair = Pair::new(version);
+            pair.connect(extra);
+            for round in 100..103 {
+                pair.round(&extra(round));
+            }
+            pair.exchange("genuine");
+
+            for endpoint in [&pair.client, &pair.server] {
+                assert_eq!(
+                    endpoint.app_data,
+                    [b"genuine"],
+                    "{version:?}, epoch {epoch}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn plaintext_records_after_the_handshake_do_not_affect_the_session() {
+    let kinds: [(&str, fn(u64) -> Vec<u8>); 6] = [
+        ("ChangeCipherSpec", |sequence| {
+            record(CHANGE_CIPHER_SPEC, 0, sequence, &[1])
+        }),
+        ("fatal alert", |sequence| {
+            record(ALERT, 0, sequence, &[2, 40])
+        }),
+        ("close_notify", |sequence| {
+            record(ALERT, 0, sequence, &[1, 0])
+        }),
+        ("ACK", |sequence| record(ACK, 0, sequence, &[0, 0])),
+        ("application data", |sequence| {
+            record(APPLICATION_DATA, 0, sequence, b"plaintext")
+        }),
+        ("handshake message", |sequence| {
+            handshake_record(FINISHED, sequence, 50, &[0; 12])
+        }),
+    ];
+
+    for version in VERSIONS {
+        for (name, build) in &kinds {
+            let mut pair = Pair::connected(version);
+            pair.exchange("before");
+
+            // More than the receive queue holds, so that one entry left behind per
+            // record would stop the session.
+            for sequence in 0x2000..0x2028 {
+                let datagram = build(sequence);
+                for endpoint in [&mut pair.client, &mut pair.server] {
+                    endpoint
+                        .dtls
+                        .handle_packet(&datagram)
+                        .unwrap_or_else(|error| panic!("{version:?}, {name}: {error}"));
+                }
+            }
+
+            for message in 0..40 {
+                pair.exchange(&format!("message {message}"));
+            }
+            assert!(
+                !pair.client.closed && !pair.server.closed,
+                "{version:?}, {name}: the session must stay open"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_record_larger_than_the_output_buffer_is_dropped() {
+    const SMALL_BUFFER: usize = 2048;
+    let large = [7u8; 5000];
+
+    for version in VERSIONS {
+        let mut pair = Pair::connected(version);
+        let queue_both = |client: &mut Endpoint| {
+            for message in [&large[..], &b"fits"[..]] {
+                client
+                    .dtls
+                    .send_application_data(message)
+                    .expect("send application data");
+            }
+        };
+
+        // Received: the peer decides how large its records are.
+        queue_both(&mut pair.client);
+        for datagram in pair.client.poll() {
+            pair.server.deliver(&datagram);
+        }
+        pair.server.poll_into(SMALL_BUFFER);
+        assert_eq!(pair.server.app_data, [b"fits"], "{version:?}");
+
+        // Sent.
+        queue_both(&mut pair.client);
+        assert_eq!(
+            pair.client.poll_into(SMALL_BUFFER).len(),
+            1,
+            "{version:?}: only the datagram that fits is handed out"
+        );
+
+        pair.exchange("after");
+    }
+}
+
+#[test]
+fn the_output_buffer_always_fits_a_handshake_datagram() {
+    let mtu = config_builder().build().expect("build config").mtu();
+    assert_eq!(dtls_output_buf_size_for_test(16_384, 64), OUTPUT_BUFFER);
+    for (max_plaintext, record_overhead) in [(0, 0), (1, 64), (1_000, 64)] {
+        assert!(dtls_output_buf_size_for_test(max_plaintext, record_overhead) > mtu);
+    }
+    assert_eq!(dtls_output_buf_size_for_test(usize::MAX, 64), usize::MAX);
+}
+
+#[test]
+fn a_server_answers_a_client_hello_without_an_earlier_timer_call() {
+    for version in VERSIONS {
+        for server_version in [version, Version::Auto] {
+            let mut server = Endpoint::server(server_version, Instant::now());
+            server.deliver(&client_hello(&offer(version)));
+            assert_starts_with_server_hello(&server.poll(), &format!("{server_version:?}"));
+        }
+    }
+}
+
+fn assert_starts_with_server_hello(datagrams: &[Vec<u8>], name: &str) {
+    let first = datagrams
+        .first()
+        .unwrap_or_else(|| panic!("{name}: the server must answer the ClientHello"));
+    assert!(is_plaintext_handshake(first), "{name}: handshake record");
+    assert_eq!(first[13], SERVER_HELLO, "{name}: ServerHello message");
+    // The random of a HelloRetryRequest starts with cf 21 ad 74.
+    assert_ne!(first[27..31], [0xCF, 0x21, 0xAD, 0x74], "{name}: no retry");
+}
+
+#[test]
+fn a_client_hello_with_long_but_ordinary_lists_is_accepted() {
+    let groups: Vec<u8> = [0x0A0A, GROUP_X25519, GROUP_P256, GROUP_P384, 0x0100, 0x11EC]
+        .iter()
+        .flat_map(|group: &u16| group.to_be_bytes())
+        .collect();
+    let signature_algorithms = [8, 4, 4, 3, 8, 7, 5, 3, 8, 5, 8, 6, 4, 1, 5, 1, 6, 1];
+
+    let shares = key_shares(&[
+        (GROUP_X25519, &X25519),
+        (GROUP_P256, &ECDH_P256),
+        (GROUP_P384, &ECDH_P384),
+    ]);
+    // Two values that are not versions around the three that are.
+    let versions = vec![
+        10, 0x1A, 0x1A, 0xFE, 0xFC, 0xFE, 0xFD, 0xFE, 0xFF, 0x2A, 0x2A,
+    ];
+    let lists = vec![
+        (EXT_SUPPORTED_GROUPS, vector16(&groups)),
+        (EXT_SIGNATURE_ALGORITHMS, vector16(&signature_algorithms)),
+    ];
+
+    for (version, more) in [
+        (
+            Version::Dtls12,
+            vec![(EXT_EC_POINT_FORMATS, vec![5, 0, 1, 2, 9, 10])],
+        ),
+        (
+            Version::Dtls13,
+            vec![(EXT_KEY_SHARE, shares), (EXT_SUPPORTED_VERSIONS, versions)],
+        ),
+    ] {
+        let extensions = offer_with(version, [lists.clone(), more].concat());
+
+        for server_version in [version, Version::Auto] {
+            let name = format!("{version:?} offer to {server_version:?} server");
+            let now = Instant::now();
+            let mut server = Endpoint::server(server_version, now);
+            server.tick(now);
+            server.deliver(&client_hello(&extensions));
+            assert_starts_with_server_hello(&server.poll(), &name);
+        }
+    }
+}
+
+#[test]
+fn a_client_hello_with_malformed_lists_is_refused() {
+    let mut cases: Vec<(String, Extensions)> = Vec::new();
+    for version in VERSIONS {
+        let mut add = |name: &str, extensions: Extensions| {
+            cases.push((format!("{version:?} offer, {name}"), extensions));
+        };
+
+        for repeated in [
+            EXT_SUPPORTED_GROUPS,
+            EXT_EC_POINT_FORMATS,
+            EXT_SIGNATURE_ALGORITHMS,
+            EXT_USE_SRTP,
+            EXT_EXTENDED_MASTER_SECRET,
+            EXT_SUPPORTED_VERSIONS,
+            EXT_COOKIE,
+            EXT_KEY_SHARE,
+        ] {
+            let mut extensions = offer(version);
+            extensions.extend(vec![(repeated, Vec::new()); 20]);
+            add(&format!("extension {repeated} 20 times"), extensions);
+        }
+
+        let repeat = |value: u16, count: usize| value.to_be_bytes().repeat(count);
+        for (name, extension_type, data) in [
+            (
+                "a group repeated",
+                EXT_SUPPORTED_GROUPS,
+                vector16(&repeat(GROUP_P256, 40)),
+            ),
+            (
+                "an odd group list",
+                EXT_SUPPORTED_GROUPS,
+                vector16(&[0, 0x17, 0]),
+            ),
+            (
+                "a signature algorithm repeated",
+                EXT_SIGNATURE_ALGORITHMS,
+                vector16(&repeat(0x0403, 64)),
+            ),
+            (
+                "an odd signature algorithm list",
+                EXT_SIGNATURE_ALGORITHMS,
+                vector16(&[4, 3, 4]),
+            ),
+            (
+                "a one-byte signature algorithm list",
+                EXT_SIGNATURE_ALGORITHMS,
+                vector16(&[4]),
+            ),
+            (
+                "an SRTP profile repeated",
+                EXT_USE_SRTP,
+                [vector16(&repeat(1, 32)), vec![0]].concat(),
+            ),
+            (
+                "a point format repeated",
+                EXT_EC_POINT_FORMATS,
+                [vec![200], vec![0; 200]].concat(),
+            ),
+            (
+                "a version repeated",
+                EXT_SUPPORTED_VERSIONS,
+                [vec![200], repeat(0xFEFC, 100)].concat(),
+            ),
+            (
+                "an odd version list",
+                EXT_SUPPORTED_VERSIONS,
+                vec![3, 0xFE, 0xFC, 0xFE],
+            ),
+            (
+                "a key share repeated",
+                EXT_KEY_SHARE,
+                key_shares(&[(GROUP_P256, &ECDH_P256); 20]),
+            ),
+            (
+                "a truncated key share",
+                EXT_KEY_SHARE,
+                vector16(&[0, 0x17, 0, 65, 4]),
+            ),
+        ] {
+            add(name, offer_with(version, vec![(extension_type, data)]));
+        }
+    }
+
+    for (name, extensions) in &cases {
+        let datagram = client_hello(extensions);
+        for server_version in [Version::Dtls12, Version::Dtls13, Version::Auto] {
+            assert_no_panic(&format!("{name}, {server_version:?} server"), || {
+                let now = Instant::now();
+                let mut server = Endpoint::server(server_version, now);
+                server.tick(now);
+                // Whether the list is refused or skipped is up to the extension.
+                let _ = server.dtls.handle_packet(&datagram);
+                let _ = server.dtls.handle_timeout(now + Duration::from_millis(10));
+                server.poll();
+            });
+        }
+    }
+}
+
+#[test]
+fn a_server_hello_with_malformed_extensions_is_refused() {
+    let repeated = |extension_type: u16, data: &[u8]| {
+        extension_block(&vec![(extension_type, data.to_vec()); 12])
+    };
+    let cases: [(&str, Vec<u8>); 7] = [
+        ("extended_master_secret repeated", repeated(23, &[])),
+        (
+            "use_srtp repeated",
+            repeated(EXT_USE_SRTP, &[0, 2, 0, 1, 0]),
+        ),
+        (
+            "supported_versions repeated",
+            repeated(EXT_SUPPORTED_VERSIONS, &[0xFE, 0xFC]),
+        ),
+        ("key_share repeated", repeated(EXT_KEY_SHARE, &[0, 0x17])),
+        // The extension declares two bytes, but the message ends before them.
+        (
+            "supported_versions cut off",
+            vec![0, 4, 0, EXT_SUPPORTED_VERSIONS as u8, 0, 2],
+        ),
+        (
+            "supported_versions cut off after one byte",
+            vec![0, 5, 0, EXT_SUPPORTED_VERSIONS as u8, 0, 2, 0xFE],
+        ),
+        ("extension block cut off", vec![0, 40, 0, 23, 0, 0]),
+    ];
+
+    for (name, extensions) in &cases {
+        for (client_version, suite) in [
+            (Version::Dtls12, [0xC0, 0x2B]),
+            (Version::Dtls13, [0x13, 0x01]),
+            (Version::Auto, [0xC0, 0x2B]),
+            (Version::Auto, [0x13, 0x01]),
+        ] {
+            assert_no_panic(&format!("{name}, {client_version:?} client"), || {
+                let now = Instant::now();
+                let mut client = Endpoint::client(client_version, now);
+                client.tick(now);
+                client.poll();
+                let _ = client.dtls.handle_packet(&server_hello(suite, extensions));
+                // The instance stays usable, whatever the answer was.
+                let _ = client.dtls.handle_timeout(now + Duration::from_millis(10));
+                client.poll();
+            });
+        }
+    }
+}
+
+#[test]
+fn an_auto_client_still_connects_after_a_cut_off_server_hello() {
+    for version in VERSIONS {
+        let mut pair = Pair::new(version);
+        pair.client = Endpoint::client(Version::Auto, pair.now);
+        pair.client.tick(pair.now);
+
+        let cut_off = server_hello([0x13, 0x01], &[0, 4, 0, EXT_SUPPORTED_VERSIONS as u8, 0, 2]);
+        assert!(
+            pair.client.dtls.handle_packet(&cut_off).is_err(),
+            "the response does not identify a version"
+        );
+
+        pair.connect(|_| Vec::new());
+        pair.exchange("connected");
+    }
+}
+
+#[test]
+fn a_certificate_request_with_long_lists_is_refused() {
+    let types = |list: &[u8]| [vec![list.len() as u8], list.to_vec()].concat();
+    let algorithms = |count: usize| vector16(&[4, 3].repeat(count));
+    let authorities = |count: usize| vector16(&[0, 2, 0x30, 0].repeat(count));
+    let cases = [
+        (
+            "certificate types",
+            [types(&[64; 200]), algorithms(1), authorities(0)].concat(),
+        ),
+        (
+            "signature algorithms",
+            [types(&[64]), algorithms(200), authorities(0)].concat(),
+        ),
+        (
+            "certificate authorities",
+            [types(&[64]), algorithms(1), authorities(200)].concat(),
+        ),
+    ];
+
+    for (name, body) in &cases {
+        assert_no_panic(name, || {
+            let mut pair = Pair::new(Version::Dtls12);
+            pair.client.tick(pair.now);
+            pair.server.tick(pair.now);
+            for datagram in pair.client.poll() {
+                pair.server.deliver(&datagram);
+            }
+
+            let mut rewritten = 0;
+            for datagram in pair.server.poll() {
+                for mut record in split_records(&datagram) {
+                    if is_plaintext_handshake(&record) && record[13] == CERTIFICATE_REQUEST {
+                        let sequence = u16::from_be_bytes([record[9], record[10]]);
+                        let message_seq = u16::from_be_bytes([record[17], record[18]]);
+                        record = handshake_record(
+                            CERTIFICATE_REQUEST,
+                            sequence.into(),
+                            message_seq,
+                            body,
+                        );
+                        rewritten += 1;
+                    }
+                    let _ = pair.client.dtls.handle_packet(&record);
+                }
+            }
+            assert_eq!(rewritten, 1, "the server asks for a client certificate");
+            pair.client.poll();
+        });
+    }
+}
+
+#[test]
+fn fragments_of_different_messages_can_be_interleaved() {
+    let now = Instant::now();
+    let config = Arc::new(config_builder().mtu(200).build().expect("build config"));
+    let endpoint = |is_client| {
+        Endpoint::new(
+            Version::Dtls12,
+            is_client,
+            config.clone(),
+            certificate_chain(1),
+            now,
+        )
+    };
+    let (mut client, mut server) = (endpoint(true), endpoint(false));
+
+    let mut swapped = 0;
+    for round in 0..20 {
+        let round_start = now + Duration::from_millis(10 * round);
+        client.tick(round_start);
+        server.tick(round_start);
+        let from_client = client.poll();
+        let from_server = server.poll();
+        for datagram in &from_client {
+            server.deliver(datagram);
+        }
+
+        // Deliver the server's messages in one datagram in which the last fragment
+        // of a message trades places with the first one of the next message.
+        let mut records: Vec<Vec<u8>> = from_server
+            .iter()
+            .flat_map(|datagram| split_records(datagram))
+            .collect();
+        if records.iter().all(|record| is_plaintext_handshake(record)) {
+            assert!(records.len() <= 16, "one datagram holds 16 records");
+            let mut at = 1;
+            while at < records.len() {
+                let is_later_fragment = records[at - 1][19..22] != [0, 0, 0];
+                let is_other_message = records[at - 1][17..19] != records[at][17..19];
+                if is_later_fragment && is_other_message {
+                    records.swap(at - 1, at);
+                    swapped += 1;
+                    at += 1;
+                }
+                at += 1;
+            }
+            if !records.is_empty() {
+                client.deliver(&records.concat());
+            }
+        } else {
+            for record in &records {
+                client.deliver(record);
+            }
+        }
+    }
+
+    assert!(swapped > 0, "the server's certificate must be fragmented");
+    assert!(client.connected && server.connected);
+}
+
+#[test]
+fn a_long_certificate_chain_is_sent_in_as_many_records_as_it_needs() {
+    for version in VERSIONS {
+        let now = Instant::now();
+        let config = Arc::new(
+            config_builder()
+                .mtu(200)
+                .max_queue_rx(100)
+                .max_queue_tx(100)
+                .build()
+                .expect("build config"),
+        );
+        let mut pair = Pair::new(version);
+        pair.client = Endpoint::new(version, true, config.clone(), certificate_chain(1), now);
+        pair.server = Endpoint::new(version, false, config, certificate_chain(9), now);
+        pair.connect(|_| Vec::new());
+        pair.exchange("connected");
+    }
+}
+
+#[test]
+fn a_server_resends_its_lost_final_flight() {
+    let mut pair = Pair::new(Version::Dtls12);
+    for _ in 0..40 {
+        if pair.server.connected {
+            break;
+        }
+        pair.client.tick(pair.now);
+        pair.server.tick(pair.now);
+        for datagram in pair.client.poll() {
+            pair.server.deliver(&datagram);
+        }
+        let from_server = pair.server.poll();
+        // Everything arrives except the flight that completes the handshake.
+        if !pair.server.connected {
+            for datagram in from_server {
+                pair.client.deliver(&datagram);
+            }
+        }
+        pair.now += Duration::from_millis(10);
+    }
+    assert!(pair.server.connected && !pair.client.connected);
+
+    // The client repeats its own flight, starting with a plaintext message.
+    pair.now += Duration::from_secs(5);
+    pair.connect(|_| Vec::new());
+    pair.exchange("connected");
+}
+
+#[test]
+fn a_repeated_handshake_message_is_not_answered_after_the_handshake() {
+    for version in VERSIONS {
+        let mut pair = Pair::connected(version);
+        // The server knows from this that the client has completed as well.
+        pair.exchange("connected");
+
+        let handshake: Vec<Vec<u8>> = pair
+            .sent_by_client
+            .iter()
+            .filter(|datagram| is_plaintext_handshake(datagram))
+            .cloned()
+            .collect();
+        assert!(!handshake.is_empty());
+        pair.server.poll();
+        for datagram in handshake.iter().cycle().take(20) {
+            pair.server.deliver(datagram);
+        }
+        assert_eq!(
+            pair.server.poll(),
+            Vec::<Vec<u8>>::new(),
+            "{version:?}: a stale message must not cause a retransmission"
+        );
+        pair.exchange("after");
+    }
+}
