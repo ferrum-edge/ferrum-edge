@@ -120,6 +120,16 @@ pub enum H3Step {
     /// Prefer `CloseConnectionWithCode` for downgrade tests that must not
     /// race with a graceful `H3_NO_ERROR` teardown on Linux.
     SendStreamReset(u64),
+    /// Reset the current response and stop reading its request, both with the
+    /// given code, and go on with the script: the backend gives up on this one
+    /// request and keeps serving the connection. `0x10b`
+    /// (`H3_REQUEST_REJECTED`) says that it did not process the request.
+    TerminateStream(u64),
+    /// Send `STOP_SENDING` with the given code for the request of the current
+    /// stream, or of the last finished one, and leave the response alone. After
+    /// `RespondHeadersEndStream`, `0x100` (`H3_NO_ERROR`) is a backend that
+    /// answered before it read the whole request (RFC 9114 §4.1).
+    StopRequestBody(u64),
     /// Send an H3 GOAWAY with the given max-stream-id, then end the
     /// script. GOAWAY / H3_NO_ERROR is a graceful shutdown signal; use
     /// `SendStreamReset` or `CloseConnectionWithCode` for downgrade tests.
@@ -870,6 +880,22 @@ async fn run_h3_script(
                 // downgrade under test.
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 return Ok(());
+            }
+            H3Step::TerminateStream(code) => {
+                let mut stream = response_stream
+                    .take()
+                    .ok_or_else(|| "TerminateStream without an accepted stream".to_string())?;
+                let code = h3::error::Code::from(code);
+                stream.stop_sending(code);
+                stream.stop_stream(code);
+                finished_response_streams.push(stream);
+            }
+            H3Step::StopRequestBody(code) => {
+                let stream = response_stream
+                    .as_mut()
+                    .or_else(|| finished_response_streams.last_mut())
+                    .ok_or_else(|| "StopRequestBody without an accepted stream".to_string())?;
+                stream.stop_sending(h3::error::Code::from(code));
             }
             H3Step::SendGoaway(max_requests) => {
                 // h3's shutdown helper sends a GOAWAY control frame that

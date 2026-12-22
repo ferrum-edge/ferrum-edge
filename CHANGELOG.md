@@ -128,6 +128,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declares both gRPC and WebSocket support, naming the plugin, omitted
   protocols, and how to opt in without changing which plugins run.
 
+- **The HTTP/3 to HTTP/2 gRPC bridge ends a failed call like the native HTTP/3
+  relay (#8104).** When the client's `SETTINGS_MAX_FIELD_SECTION_SIZE` made the
+  gateway refuse to send the response trailers, the bridge ended the stream
+  with a clean FIN and no `grpc-status`; it now resets it. A malformed request
+  body or trailer section refused after the response headers is now logged with
+  `grpc_status` `INVALID_ARGUMENT` instead of `UNKNOWN`.
+
 - **Kubernetes mesh: a refused `targetRefs` AuthorizationPolicy no longer
   cuts off every sidecar in its namespace (#7863).** Its fail-closed marker
   used to cover the policy's whole namespace (the whole mesh from the Istio
@@ -1090,6 +1097,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **ferrum-mesh chart: turning CNI off with `helm upgrade` now removes the chain.** Setting `nodeAgent.cni.enabled=false` on an existing release removed the installer and the node-agent's CNI socket but left the Ferrum conflist on every node, so every new pod there failed CNI ADD. While CNI is off, the node-agent now runs `ferrum-cni uninstall` (this release's artifacts only) as the `ferrum-cni-disabled-cleanup` init container, and the `helm uninstall` hook stays rendered. New `nodeAgent.cni.cleanupWhenDisabled` (`auto` default: only when the installed DaemonSet had CNI or this cleanup; `always`; `never`). (#7853)
 
+- **CONNECT-UDP routes stay inside their upstream subset and port lane.**
+  Destination admission now uses the load balancer's own pool for the route: the
+  targets of its `upstream_subset` and, when a port override governs the route,
+  the targets on that port. Any other target gets the same `403` as one that is
+  not configured, and a subset with no healthy member admits none.
+  An open tunnel ends when a reload moves its target out of the route's subset
+  or pins the route to another one. See the
+  [upgrade guide](docs/upgrade_guide.md#connect-udp-routes-stay-inside-their-upstream-subset-and-port-lane).
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's
@@ -1409,18 +1425,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a duplicate `response_error`. The response side now records
   `skip_reason=no_match` when the request side already reported it.
 
-- **The AI request plugins read the same documents, tool results, and batches.**
-  `ai_prompt_shield`, `ai_semantic_firewall`, and `ai_request_guard` each knew
-  their own list of request shapes. They now share one: Anthropic document and
-  search-result blocks and server-side tool results, Bedrock Converse documents,
-  search results, and structured tool results, Gemini function responses and
-  code parts, Cohere v2 documents and v1 tool results, and the tool items of the
-  OpenAI Responses API. The shield reads and redacts tool arguments at any
-  depth. Anthropic Message Batches and Gemini `batchGenerateContent` bodies are
-  now read request by request by the shield, by the tool-definition policy of
-  `ai_tool_governor`, and by `ai_transcript_audit`. `ai_rate_limiter` reserves
-  the sum of a batch, keeps it charged once the provider accepts the batch, and
-  refuses a batch that mixes `model_limits` budgets. See the upgrade guide.
+- **Request trailers and credential strips match a name the way backends read
+  it.** CGI-style backends (Rack, WSGI, PHP-FPM) read `X_Api_Key` and
+  `X-API-Key` as the same field. The request-trailer boundary now matches every
+  reserved name in any ASCII case and `_` spelling, on every protocol path.
+  `hide_credentials` (`key_auth`, `jwt_auth`), `forward_original_token: false`
+  (`jwks_auth`, `oauth2_introspection`), the `mcp_gateway` and `request_mirror`
+  credential strips, and the removal of `x-ratelimit-identity` and
+  `x-grpc-web` use the same comparison. An early-data request reaches the
+  backend with exactly one `Early-Data: 1` on every route. `mcp_gateway`
+  `servers.*.headers` refuses two names that differ only in `_` versus `-`. See
+  the
+  [upgrade guide](docs/upgrade_guide.md#underscore-spellings-are-matched-in-request-trailers-and-credential-strips).
 
 - **Security: a Gateway API listener whose certificate cannot be loaded no
   longer freezes the data plane.** A data plane used to refuse a whole configuration
@@ -1513,6 +1529,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `proxy_alerts` see it as on HTTP/1.1 and HTTP/2. Before, the `413` was
   counted but never logged and carried no CORS header.
 
+- **UDP and DTLS listeners sample the warnings for refused and failed sessions.**
+  Each listener now writes at most one record per second for each kind: a failed
+  plain-UDP session setup, an open circuit breaker, a destination that mesh
+  `REGISTRY_ONLY` refuses, an error on the listening socket, and a reply that
+  could not be sent (Linux). Before, each one wrote a record, and a plain-UDP
+  session refused by an open breaker wrote two. The messages are the same and now
+  carry a running total and `suppressed`, the number of events not logged since
+  the previous record. Log alerts that count these lines should use those fields
+  instead.
+
 - **An Istio `ServiceEntry` port declared `protocol: HTTPS` gets TLS at the
   EgressGateway.** The Kubernetes Istio translator classified `HTTPS` as an
   unrecognized protocol, so the EgressGateway dialed such a port in plaintext
@@ -1588,6 +1614,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back to `FERRUM_NAMESPACE` when a slice carries none), as `file` and `dp`
   mode already did for theirs.
 
+- **HTTP/3 and HTTP/2 backend pools handle draining and early-ended streams.**
+  - A native HTTP/3 backend that refuses a request without processing it
+    (`H3_REQUEST_REJECTED`) no longer moves the target to TCP until the next
+    capability refresh. The failure is now replayable under
+    `retry_on_connect_failure`, for every method, when the gateway holds the
+    whole request body.
+  - When an HTTP/3 backend answers before it has read the whole upload and then
+    stops the upload (`STOP_SENDING`), the client now receives that response
+    instead of a `502`, and the target stays on HTTP/3.
+  - The HTTP/3 pool no longer hands out a connection on which the backend sent
+    `GOAWAY`. It uses another live connection or opens a new one, also when the
+    destination is at its `maxConnections` limit and the draining connection is
+    idle.
+  - The HTTP/2 and gRPC capability probes no longer record a verdict from a
+    pooled connection that is draining or dead: they probe a connection that
+    accepts new streams.
+  - HTTP/2 keep-alive pings now also run on idle pooled connections, so a
+    connection to a peer that disappeared is closed before a request is sent to
+    it. See the upgrade guide for the cost.
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the
@@ -1631,6 +1677,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[REDACTED]`; the three `request_mirror` names only on the mirror's own
   summary. `ai_token_metrics` with a non-default `metadata_prefix` is
   documented to need `FERRUM_LOG_SAFE_METADATA_KEYS`.
+
+- **The AI request plugins read the same documents, tool results, and batches.**
+  `ai_prompt_shield`, `ai_semantic_firewall`, and `ai_request_guard` each knew
+  their own list of request shapes. They now share one: Anthropic document and
+  search-result blocks and server-side tool results, Bedrock Converse documents,
+  search results, and structured tool results, Gemini function responses and
+  code parts, Cohere v2 documents and v1 tool results, and the tool items of the
+  OpenAI Responses API. The shield reads and redacts tool arguments at any
+  depth. Anthropic Message Batches and Gemini `batchGenerateContent` bodies are
+  now read request by request by the shield, by the tool-definition policy of
+  `ai_tool_governor`, and by `ai_transcript_audit`. `ai_rate_limiter` reserves
+  the sum of a batch, keeps it charged once the provider accepts the batch, and
+  refuses a batch that mixes `model_limits` budgets. See the upgrade guide.
 
 - **Mesh: DestinationRule `consistentHash.maglev`, `ringHash` and
   `minimumRingSize` are reported as deferred (#7815).** Ferrum hashes onto its
@@ -1693,6 +1752,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   any buffered bytes through rustls for TLS (so TLS 1.3 session tickets do not
   force reconnects, and a `close_notify` behind application data does), and
   reconnects when the peer has closed it.
+
+- **`a2a_gateway` keeps its final request-body check on a route that rewrites
+  the path.** The check now matches `endpoint.path` against the path the client
+  addressed, not only against the backend path the route selected. A rewritten
+  Agent Card names the client's path too.
 
 - **`mesh_route_dispatch` fault percentage errors state the documented
   range (#7789).** An out-of-range `delay.percentage` / `abort.percentage`

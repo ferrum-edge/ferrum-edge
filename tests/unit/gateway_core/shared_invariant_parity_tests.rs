@@ -2512,6 +2512,7 @@ fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate
         "error.lifetime_expired()",
         "error.is_stream_credit_timeout()",
         "error.route_deadline_expiry().is_some()",
+        "error.is_request_rejected_by_backend()",
         "H3RequestStreamOpenFailure::HeaderSectionTooLarge",
         "H3RequestStreamOpenFailure::StreamTerminatedByBackend",
     ] {
@@ -4370,7 +4371,7 @@ const CONSUMER_ASSERTION_NAMESPACE_SITES: &[(&str, &str, &str)] = &[
     (
         "raw native-gRPC / direct-H2 / mesh replay merge base",
         "src/proxy/headers.rs",
-        ".filter(|name| is_consumer_assertion_header(name.as_str()))",
+        ".filter(|name| is_gateway_assertion_header(name.as_str()))",
     ),
     (
         // The folded gateway predicate, so underscore spellings of
