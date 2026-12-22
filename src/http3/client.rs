@@ -20,7 +20,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use bytes::Buf;
-use futures_util::StreamExt as _;
+use futures_util::{FutureExt as _, StreamExt as _};
 use http::Request;
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
@@ -29,6 +29,10 @@ use tracing::debug;
 
 use crate::config::PoolConfig;
 use crate::config::types::Proxy;
+use crate::http3::stream_util::H3RequestBodyLength;
+use crate::http3::upload_batch::{
+    H3BackendData, H3UploadBatch, H3UploadProgress, may_join_batch, owned_request_data,
+};
 use crate::pool::{GenericPool, PoolCreateCaller, PoolManager};
 use crate::proxy::client_abort::ProvenClientAbort;
 use crate::proxy::headers::{
@@ -661,7 +665,7 @@ const H3_MAX_INTERIM_RESPONSES: usize = 32;
 /// loop inside one poll past that bound, and more than
 /// [`H3_MAX_INTERIM_RESPONSES`] fail the request.
 async fn recv_h3_final_response<S>(
-    stream: &mut h3::client::RequestStream<S, bytes::Bytes>,
+    stream: &mut h3::client::RequestStream<S, H3BackendData>,
 ) -> H3PoolResult<http::Response<()>>
 where
     S: h3::quic::RecvStream,
@@ -691,7 +695,7 @@ where
 /// request stream (the drain-then-read streaming paths) and the `split()` recv
 /// half used by the full-duplex native-H3 gRPC bridge.
 async fn recv_h3_response_with_timeout<S>(
-    stream: &mut h3::client::RequestStream<S, bytes::Bytes>,
+    stream: &mut h3::client::RequestStream<S, H3BackendData>,
     backend_read_timeout_ms: u64,
 ) -> H3PoolResult<http::Response<()>>
 where
@@ -789,14 +793,14 @@ impl Iterator for H3BufferedBodyChunks {
 /// the wrapper still reports a stall as [`H3PoolError::write_timeout`] and a
 /// transport failure as post-wire.
 async fn send_h3_buffered_request_body<S>(
-    stream: &mut h3::client::RequestStream<S, bytes::Bytes>,
+    stream: &mut h3::client::RequestStream<S, H3BackendData>,
     body: bytes::Bytes,
     backend_write_timeout_ms: u64,
 ) -> H3PoolResult<()>
 where
-    S: h3::quic::SendStream<bytes::Bytes>,
+    S: h3::quic::SendStream<H3BackendData>,
 {
-    for chunk in H3BufferedBodyChunks::new(body) {
+    for chunk in H3BufferedBodyChunks::new(body).map(H3BackendData::from) {
         await_h3_client_write_with_timeout(
             backend_write_timeout_ms,
             stream.send_data(chunk),
@@ -1001,7 +1005,7 @@ pub(crate) fn is_response_body_complete_after_fin(
 }
 
 /// Type alias for the h3 send request handle.
-type H3SendRequest = h3::client::SendRequest<H3BackendOpenStreams, bytes::Bytes>;
+type H3SendRequest = h3::client::SendRequest<H3BackendOpenStreams, H3BackendData>;
 
 tokio::task_local! {
     /// Raised by [`H3BackendOpenStreams`] the moment QUIC grants a request
@@ -1029,30 +1033,30 @@ impl H3BackendQuicConnection {
     }
 }
 
-impl h3::quic::OpenStreams<bytes::Bytes> for H3BackendQuicConnection {
-    type BidiStream = h3_quinn::BidiStream<bytes::Bytes>;
-    type SendStream = h3_quinn::SendStream<bytes::Bytes>;
+impl h3::quic::OpenStreams<H3BackendData> for H3BackendQuicConnection {
+    type BidiStream = h3_quinn::BidiStream<H3BackendData>;
+    type SendStream = h3_quinn::SendStream<H3BackendData>;
 
     fn poll_open_bidi(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Self::BidiStream, h3::quic::StreamErrorIncoming>> {
-        h3::quic::OpenStreams::<bytes::Bytes>::poll_open_bidi(&mut self.inner, cx)
+        h3::quic::OpenStreams::<H3BackendData>::poll_open_bidi(&mut self.inner, cx)
     }
 
     fn poll_open_send(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Self::SendStream, h3::quic::StreamErrorIncoming>> {
-        h3::quic::OpenStreams::<bytes::Bytes>::poll_open_send(&mut self.inner, cx)
+        h3::quic::OpenStreams::<H3BackendData>::poll_open_send(&mut self.inner, cx)
     }
 
     fn close(&mut self, code: h3::error::Code, reason: &[u8]) {
-        h3::quic::OpenStreams::<bytes::Bytes>::close(&mut self.inner, code, reason);
+        h3::quic::OpenStreams::<H3BackendData>::close(&mut self.inner, code, reason);
     }
 }
 
-impl h3::quic::Connection<bytes::Bytes> for H3BackendQuicConnection {
+impl h3::quic::Connection<H3BackendData> for H3BackendQuicConnection {
     type RecvStream = h3_quinn::RecvStream;
     type OpenStreams = H3BackendOpenStreams;
 
@@ -1060,19 +1064,19 @@ impl h3::quic::Connection<bytes::Bytes> for H3BackendQuicConnection {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Self::RecvStream, h3::quic::ConnectionErrorIncoming>> {
-        h3::quic::Connection::<bytes::Bytes>::poll_accept_recv(&mut self.inner, cx)
+        h3::quic::Connection::<H3BackendData>::poll_accept_recv(&mut self.inner, cx)
     }
 
     fn poll_accept_bidi(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Self::BidiStream, h3::quic::ConnectionErrorIncoming>> {
-        h3::quic::Connection::<bytes::Bytes>::poll_accept_bidi(&mut self.inner, cx)
+        h3::quic::Connection::<H3BackendData>::poll_accept_bidi(&mut self.inner, cx)
     }
 
     fn opener(&self) -> H3BackendOpenStreams {
         H3BackendOpenStreams {
-            inner: h3::quic::Connection::<bytes::Bytes>::opener(&self.inner),
+            inner: h3::quic::Connection::<H3BackendData>::opener(&self.inner),
         }
     }
 }
@@ -1083,15 +1087,15 @@ pub struct H3BackendOpenStreams {
     inner: h3_quinn::OpenStreams,
 }
 
-impl h3::quic::OpenStreams<bytes::Bytes> for H3BackendOpenStreams {
-    type BidiStream = h3_quinn::BidiStream<bytes::Bytes>;
-    type SendStream = h3_quinn::SendStream<bytes::Bytes>;
+impl h3::quic::OpenStreams<H3BackendData> for H3BackendOpenStreams {
+    type BidiStream = h3_quinn::BidiStream<H3BackendData>;
+    type SendStream = h3_quinn::SendStream<H3BackendData>;
 
     fn poll_open_bidi(
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Self::BidiStream, h3::quic::StreamErrorIncoming>> {
-        let opened = std::task::ready!(h3::quic::OpenStreams::<bytes::Bytes>::poll_open_bidi(
+        let opened = std::task::ready!(h3::quic::OpenStreams::<H3BackendData>::poll_open_bidi(
             &mut self.inner,
             cx
         ));
@@ -1107,11 +1111,11 @@ impl h3::quic::OpenStreams<bytes::Bytes> for H3BackendOpenStreams {
         &mut self,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Result<Self::SendStream, h3::quic::StreamErrorIncoming>> {
-        h3::quic::OpenStreams::<bytes::Bytes>::poll_open_send(&mut self.inner, cx)
+        h3::quic::OpenStreams::<H3BackendData>::poll_open_send(&mut self.inner, cx)
     }
 
     fn close(&mut self, code: h3::error::Code, reason: &[u8]) {
-        h3::quic::OpenStreams::<bytes::Bytes>::close(&mut self.inner, code, reason);
+        h3::quic::OpenStreams::<H3BackendData>::close(&mut self.inner, code, reason);
     }
 }
 
@@ -1213,7 +1217,7 @@ impl<S> std::ops::DerefMut for H3BackendStream<S> {
 
 /// Guarded native h3 client request stream (bidirectional).
 pub type H3RequestStream =
-    H3BackendStream<h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>>;
+    H3BackendStream<h3::client::RequestStream<h3_quinn::BidiStream<H3BackendData>, H3BackendData>>;
 
 impl H3RequestStream {
     /// Both independently driven directions retain the established session.
@@ -1230,13 +1234,13 @@ impl H3RequestStream {
 /// Quinn finishes a send stream on drop. Until the entire upload is finished,
 /// every error or cancelled future must instead reset it, including cancellation
 /// while waiting for the next frontend DATA frame after a successful write.
-struct H3UploadResetGuard<'a, S: h3::quic::SendStream<bytes::Bytes>> {
-    stream: &'a mut h3::client::RequestStream<S, bytes::Bytes>,
+struct H3UploadResetGuard<'a, S: h3::quic::SendStream<H3BackendData>> {
+    stream: &'a mut h3::client::RequestStream<S, H3BackendData>,
     completed: bool,
 }
 
-impl<'a, S: h3::quic::SendStream<bytes::Bytes>> H3UploadResetGuard<'a, S> {
-    fn new(stream: &'a mut h3::client::RequestStream<S, bytes::Bytes>) -> Self {
+impl<'a, S: h3::quic::SendStream<H3BackendData>> H3UploadResetGuard<'a, S> {
+    fn new(stream: &'a mut h3::client::RequestStream<S, H3BackendData>) -> Self {
         Self {
             stream,
             completed: false,
@@ -1274,7 +1278,7 @@ impl<'a, S: h3::quic::SendStream<bytes::Bytes>> H3UploadResetGuard<'a, S> {
     }
 }
 
-impl<S: h3::quic::SendStream<bytes::Bytes>> Drop for H3UploadResetGuard<'_, S> {
+impl<S: h3::quic::SendStream<H3BackendData>> Drop for H3UploadResetGuard<'_, S> {
     fn drop(&mut self) {
         if !self.completed {
             self.stream
@@ -2604,16 +2608,51 @@ where
     }
 }
 
+/// [`await_h3_write_under_authorization`] for streamed upload DATA, where
+/// `timeout_ms` bounds how long the backend accepts nothing at all.
+///
+/// A batch is much larger than the packet-sized chunk it replaces. Each byte the
+/// transport accepts from it starts a new idle wait, so a backend that grants
+/// flow-control credit slowly is not timed out for the size of the batch. The
+/// absolute bounds in `auth` are not extended.
+pub(crate) async fn await_h3_upload_write_under_authorization<F, E>(
+    auth: H3Authorization<'_>,
+    timeout_ms: u64,
+    progress: &H3UploadProgress,
+    write: F,
+) -> H3PoolResult<()>
+where
+    F: std::future::Future<Output = Result<(), E>>,
+    E: std::error::Error + 'static,
+{
+    use std::task::Poll;
+
+    tokio::pin!(write);
+    loop {
+        let accepted = progress.accepted();
+        let written_or_advanced = std::future::poll_fn(|cx| match write.as_mut().poll(cx) {
+            Poll::Ready(result) => Poll::Ready(result.map(|()| true)),
+            Poll::Pending if progress.accepted() != accepted => Poll::Ready(Ok(false)),
+            Poll::Pending => Poll::Pending,
+        });
+        if await_h3_write_under_authorization(auth, timeout_ms, written_or_advanced, "send_data")
+            .await?
+        {
+            return Ok(());
+        }
+    }
+}
+
 async fn send_h3_buffered_body_under_authorization<S>(
-    stream: &mut h3::client::RequestStream<S, bytes::Bytes>,
+    stream: &mut h3::client::RequestStream<S, H3BackendData>,
     body: bytes::Bytes,
     timeout_ms: u64,
     auth: H3Authorization<'_>,
 ) -> H3PoolResult<()>
 where
-    S: h3::quic::SendStream<bytes::Bytes>,
+    S: h3::quic::SendStream<H3BackendData>,
 {
-    for chunk in H3BufferedBodyChunks::new(body) {
+    for chunk in H3BufferedBodyChunks::new(body).map(H3BackendData::from) {
         await_h3_write_under_authorization(auth, timeout_ms, stream.send_data(chunk), "send_data")
             .await?;
     }
@@ -2888,11 +2927,11 @@ pub struct H3StreamingResponse {
 
 /// Send half of a `split()` native-H3 backend request stream.
 pub type H3BackendSendStream =
-    H3BackendStream<h3::client::RequestStream<h3_quinn::SendStream<bytes::Bytes>, bytes::Bytes>>;
+    H3BackendStream<h3::client::RequestStream<h3_quinn::SendStream<H3BackendData>, H3BackendData>>;
 
 /// Receive half of a `split()` native-H3 backend request stream.
 pub type H3BackendRecvStream =
-    H3BackendStream<h3::client::RequestStream<h3_quinn::RecvStream, bytes::Bytes>>;
+    H3BackendStream<h3::client::RequestStream<h3_quinn::RecvStream, H3BackendData>>;
 
 /// A native-H3 backend request stream whose HEADERS are on the wire but whose
 /// request body has NOT been written yet, already split into independently
@@ -4912,12 +4951,13 @@ impl Http3ConnectionPool {
         stream_opened.store(true, Ordering::Release);
 
         let mut upload = H3UploadResetGuard::new(&mut backend_stream);
-        // Stream request body: read chunks from frontend, forward to backend.
-        // Uses Buf::copy_to_bytes() which is zero-copy when the underlying
-        // buffer is already bytes::Bytes (common with h3-quinn).
+        // Stream request body: read what the frontend has delivered, forward it
+        // to the backend. `carried` is the read that ended the last batch,
+        // handled once that batch is sent.
+        let mut carried = None;
+        let progress = H3UploadProgress::default();
         let mut total_sent: usize = 0;
-        let mut declared_length =
-            crate::http3::stream_util::H3RequestBodyLength::new(declared_content_length);
+        let mut declared_length = H3RequestBodyLength::new(declared_content_length);
         let mut grpc_tap = grpc_messages;
         // The upload phase ends within the response-header bound; the wait for
         // the response head after it keeps its own.
@@ -4928,7 +4968,10 @@ impl Http3ConnectionPool {
         let uploaded = async {
             loop {
                 let recv_res = await_h3_client_upload(auth, upload_timer.as_mut(), async {
-                    frontend_stream.recv_data().await
+                    match carried.take() {
+                        Some(read) => read,
+                        None => owned_request_data(frontend_stream.recv_data().await),
+                    }
                 })
                 .await?;
                 // Only a read failure the client caused (a reset or a lost
@@ -4943,8 +4986,8 @@ impl Http3ConnectionPool {
                         ));
                     }
                 };
-                let Some(mut chunk) = chunk_opt else { break };
-                let len = chunk.remaining();
+                let Some(chunk) = chunk_opt else { break };
+                let len = chunk.len();
                 // Before the chunk reaches the backend: an overrun of the declared
                 // `content-length` is malformed (RFC 9114 §4.1.2, issue #7679), and
                 // the upload guard resets the backend stream.
@@ -4962,13 +5005,37 @@ impl Http3ConnectionPool {
                     auth.refuse_elapsed_upload()?;
                     continue;
                 }
-                let data = chunk.copy_to_bytes(len);
+                let mut batch = H3UploadBatch::new(chunk);
+                carried = batch.top_up(
+                    || {
+                        let read = frontend_stream.recv_data().now_or_never()?;
+                        Some(owned_request_data(read))
+                    },
+                    |read, room| match read {
+                        Ok(Some(chunk))
+                            if may_join_batch(
+                                chunk.len(),
+                                room,
+                                &mut declared_length,
+                                &mut total_sent,
+                                max_request_body_size,
+                            ) =>
+                        {
+                            Ok(chunk)
+                        }
+                        read => Err(read),
+                    },
+                );
+                let data = batch.into_bytes();
+                let len = data.len();
                 let metric_data = grpc_tap.as_ref().map(|_| data.clone());
-                await_h3_write_under_authorization(
+                await_h3_upload_write_under_authorization(
                     auth,
                     proxy.backend_write_timeout_ms,
-                    upload.stream.send_data(data),
-                    "send_data",
+                    &progress,
+                    upload
+                        .stream
+                        .send_data(H3BackendData::tracked(data, &progress)),
                 )
                 .await?;
                 if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
@@ -5440,6 +5507,9 @@ impl Http3ConnectionPool {
         auth: H3Authorization<'_>,
     ) -> H3PoolResult<H3StreamingResponse> {
         let mut upload = H3UploadResetGuard::new(&mut backend_stream);
+        // The read that ended the last batch, handled once that batch is sent.
+        let mut carried = None;
+        let progress = H3UploadProgress::default();
         let mut total_sent: usize = 0;
         let mut grpc_tap = grpc_messages;
         // The upload phase ends within the response-header bound; the wait for
@@ -5450,13 +5520,19 @@ impl Http3ConnectionPool {
         tokio::pin!(upload_timer);
         let uploaded = async {
             while let Some(frame_result) =
-                await_h3_client_upload(auth, upload_timer.as_mut(), frontend_body.frame()).await?
+                await_h3_client_upload(auth, upload_timer.as_mut(), async {
+                    match carried.take() {
+                        Some(read) => read,
+                        None => frontend_body.frame().await,
+                    }
+                })
+                .await?
             {
                 let frame = frame_result.map_err(|e| h1h2_client_upload_read_error(&e))?;
-                let Ok(mut chunk) = frame.into_data() else {
+                let Ok(chunk) = frame.into_data() else {
                     continue;
                 };
-                let len = chunk.remaining();
+                let len = chunk.len();
                 if max_request_body_size > 0 {
                     total_sent += len;
                     if total_sent > max_request_body_size {
@@ -5467,13 +5543,42 @@ impl Http3ConnectionPool {
                     auth.refuse_elapsed_upload()?;
                     continue;
                 }
-                let data = chunk.copy_to_bytes(len);
+                let mut batch = H3UploadBatch::new(chunk);
+                carried = batch.top_up(
+                    || frontend_body.frame().now_or_never(),
+                    |read, room| {
+                        let Some(Ok(frame)) = read else {
+                            return Err(read);
+                        };
+                        // hyper already held the client to its declared length.
+                        let mut undeclared = H3RequestBodyLength::new(None);
+                        match frame.into_data() {
+                            Ok(chunk)
+                                if may_join_batch(
+                                    chunk.len(),
+                                    room,
+                                    &mut undeclared,
+                                    &mut total_sent,
+                                    max_request_body_size,
+                                ) =>
+                            {
+                                Ok(chunk)
+                            }
+                            Ok(chunk) => Err(Some(Ok(hyper::body::Frame::data(chunk)))),
+                            Err(frame) => Err(Some(Ok(frame))),
+                        }
+                    },
+                );
+                let data = batch.into_bytes();
+                let len = data.len();
                 let metric_data = grpc_tap.as_ref().map(|_| data.clone());
-                await_h3_write_under_authorization(
+                await_h3_upload_write_under_authorization(
                     auth,
                     proxy.backend_write_timeout_ms,
-                    upload.stream.send_data(data),
-                    "send_data",
+                    &progress,
+                    upload
+                        .stream
+                        .send_data(H3BackendData::tracked(data, &progress)),
                 )
                 .await?;
                 if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
@@ -6713,10 +6818,11 @@ impl Http3Client {
             .map_err(|e| anyhow::anyhow!("QUIC connection failed: {}", e))?;
 
         // Integration-test / standalone client: no EnvConfig, not a
-        // production pooled backend path. Keep stock `h3::client::new`
-        // defaults here rather than widening this API for symmetry.
-        let (mut driver, mut send_request) =
-            h3::client::new(H3BackendQuicConnection::new(connection)).await?;
+        // production pooled backend path. Keep the stock h3 builder defaults
+        // here rather than widening this API for symmetry.
+        let (mut driver, mut send_request): (_, H3SendRequest) = h3::client::builder()
+            .build(H3BackendQuicConnection::new(connection))
+            .await?;
 
         // Drive the connection in background. The driver future completes when
         // the connection is closed, so we spawn it and let it clean up naturally.
@@ -7476,8 +7582,10 @@ mod h3_pool_health_tests {
         // to drive it because is_healthy() inspects only the QUIC
         // close_reason — h3 protocol state is irrelevant.
         let h3_conn = H3BackendQuicConnection::new(client_conn.clone());
-        let (mut driver, send_request) =
-            h3::client::new(h3_conn).await.expect("h3 client handshake");
+        let (mut driver, send_request): (_, H3SendRequest) = h3::client::builder()
+            .build(h3_conn)
+            .await
+            .expect("h3 client handshake");
         let driver_handle = tokio::spawn(async move {
             let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
@@ -7498,8 +7606,10 @@ mod h3_pool_health_tests {
         let (client_conn, _server_conn, _client_ep, _server_ep) = handshake_pair().await;
 
         let h3_conn = H3BackendQuicConnection::new(client_conn.clone());
-        let (mut driver, send_request) =
-            h3::client::new(h3_conn).await.expect("h3 client handshake");
+        let (mut driver, send_request): (_, H3SendRequest) = h3::client::builder()
+            .build(h3_conn)
+            .await
+            .expect("h3 client handshake");
         let driver_handle = tokio::spawn(async move {
             let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });
@@ -7567,8 +7677,10 @@ mod h3_pool_health_tests {
         let (client_conn, _server_conn, _client_ep, _server_ep) = handshake_pair().await;
 
         let h3_conn = H3BackendQuicConnection::new(client_conn.clone());
-        let (mut driver, send_request) =
-            h3::client::new(h3_conn).await.expect("h3 client handshake");
+        let (mut driver, send_request): (_, H3SendRequest) = h3::client::builder()
+            .build(h3_conn)
+            .await
+            .expect("h3 client handshake");
         let driver_handle = tokio::spawn(async move {
             let _ = futures_util::future::poll_fn(|cx| driver.poll_close(cx)).await;
         });

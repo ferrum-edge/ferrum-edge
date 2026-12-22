@@ -1623,7 +1623,10 @@ adapter, and buffered uploads (retries, body-processing policy, retry replays)
 by handing the collected buffer to the same pump in bounded slices. `0` disables
 the write bound. Because the bound is idle rather than total, a buffered body is
 written in bounded slices and every slice that the backend takes re-arms it, so a
-large upload that is slow but continuously progressing is not timed out.
+large upload that is slow but continuously progressing is not timed out. A plain
+streaming upload to a native HTTP/3 backend is written in
+[batches](http3.md#upload-batching), and every byte the backend's stream accepts
+re-arms the bound.
 Streaming pass-through uploads are otherwise unaffected by the buffered-upload collection
 deadline above.
 

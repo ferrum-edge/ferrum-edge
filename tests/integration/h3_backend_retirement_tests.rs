@@ -677,7 +677,7 @@ async fn run_retirement_matrix() {
             .unwrap()
             .conn;
         bidi.send
-            .send_data(bytes::Bytes::from_static(b"before-"))
+            .send_data(bytes::Bytes::from_static(b"before-").into())
             .await
             .unwrap();
         cap_pool.force_drain_all();
@@ -685,7 +685,7 @@ async fn run_retirement_matrix() {
         if drop_receive {
             drop(bidi.recv);
             bidi.send
-                .send_data(bytes::Bytes::from_static(b"after"))
+                .send_data(bytes::Bytes::from_static(b"after").into())
                 .await
                 .unwrap();
             assert_eq!(limiter.current("127.0.0.1", oa.port), 1);
@@ -701,7 +701,7 @@ async fn run_retirement_matrix() {
             drop(bidi.send);
         } else {
             bidi.send
-                .send_data(bytes::Bytes::from_static(b"after"))
+                .send_data(bytes::Bytes::from_static(b"after").into())
                 .await
                 .unwrap();
             bidi.send.finish().await.unwrap();

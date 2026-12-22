@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Streamed uploads to an HTTP/3 backend use fewer, larger DATA frames.** The
+  gateway joins the request chunks a client has already delivered into one frame
+  of up to 16 KiB instead of relaying each QUIC packet on its own. It never waits
+  for more data, so a small interactive message is still relayed at once.
+  For uploads other than gRPC, `backend_write_timeout_ms` now restarts on every
+  byte such a backend accepts, so it stays a limit on an idle backend and not on
+  the size of a frame. See [Upload batching](docs/http3.md#upload-batching).
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It

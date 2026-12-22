@@ -14842,6 +14842,60 @@ pub mod _test_support {
         Other,
     }
 
+    fn native_h3_upload_end(
+        relayed: crate::http3::client::H3PoolResult<()>,
+    ) -> NativeH3UploadEndForTest {
+        match relayed {
+            Ok(()) => NativeH3UploadEndForTest::Relayed,
+            Err(error) if error.authorization_expiry().is_some() => {
+                NativeH3UploadEndForTest::AuthorizationLifetime
+            }
+            Err(error) if error.client_deadline_expired() => {
+                NativeH3UploadEndForTest::ClientDeadline
+            }
+            Err(error)
+                if error.client_request_fault()
+                    == Some(crate::http3::client::H3ClientRequestFault::UploadStalled) =>
+            {
+                NativeH3UploadEndForTest::ClientStalled
+            }
+            Err(error) if error.is_read_timeout() => NativeH3UploadEndForTest::BackendTimeout,
+            Err(_) => NativeH3UploadEndForTest::Other,
+        }
+    }
+
+    /// Drive the production bound of one coalesced upload write: the backend's
+    /// stream accepts one more part of the batch after each gap in `accepts`.
+    pub async fn drive_native_h3_upload_write_for_test(
+        client_at: Option<tokio::time::Instant>,
+        auth: Option<&RequestAuthLifetimePlanForTest>,
+        upload_timeout_ms: u64,
+        write_timeout_ms: u64,
+        accepts: &[std::time::Duration],
+    ) -> NativeH3UploadEndForTest {
+        let progress = crate::http3::upload_batch::H3UploadProgress::default();
+        let mut batch = crate::http3::upload_batch::H3BackendData::tracked(
+            bytes::Bytes::from(vec![0; accepts.len()]),
+            &progress,
+        );
+        native_h3_upload_end(
+            crate::http3::client::await_h3_upload_write_under_authorization(
+                crate::http3::client::H3Authorization::new(client_at, auth)
+                    .bounding_upload(upload_timeout_ms),
+                write_timeout_ms,
+                &progress,
+                async {
+                    for &gap in accepts {
+                        tokio::time::sleep(gap).await;
+                        bytes::Buf::advance(&mut batch, 1);
+                    }
+                    Ok::<(), std::io::Error>(())
+                },
+            )
+            .await,
+        )
+    }
+
     /// Drive the production bounds of the native-H3 upload relay loops: each
     /// `(client_gap, backend_gap)` frame takes that long to arrive and then
     /// that long to relay. Returns how the upload ended and whether it armed
@@ -14870,37 +14924,21 @@ pub mod _test_support {
                     pause(client_gap),
                 )
                 .await?;
-                crate::http3::client::await_h3_write_under_authorization(
+                crate::http3::client::await_h3_upload_write_under_authorization(
                     auth,
                     write_timeout_ms,
+                    &crate::http3::upload_batch::H3UploadProgress::default(),
                     async {
                         pause(backend_gap).await;
                         Ok::<(), std::io::Error>(())
                     },
-                    "send_data",
                 )
                 .await?;
             }
             Ok(())
         }
         .await;
-        let end = match relayed {
-            Ok(()) => NativeH3UploadEndForTest::Relayed,
-            Err(error) if error.authorization_expiry().is_some() => {
-                NativeH3UploadEndForTest::AuthorizationLifetime
-            }
-            Err(error) if error.client_deadline_expired() => {
-                NativeH3UploadEndForTest::ClientDeadline
-            }
-            Err(error)
-                if error.client_request_fault()
-                    == Some(crate::http3::client::H3ClientRequestFault::UploadStalled) =>
-            {
-                NativeH3UploadEndForTest::ClientStalled
-            }
-            Err(error) if error.is_read_timeout() => NativeH3UploadEndForTest::BackendTimeout,
-            Err(_) => NativeH3UploadEndForTest::Other,
-        };
+        let end = native_h3_upload_end(relayed);
         (end, timer.is_some())
     }
 

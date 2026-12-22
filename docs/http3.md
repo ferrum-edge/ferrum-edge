@@ -229,11 +229,20 @@ Because every path enforces the rule's timeouts, HTTP/3 stays advertised (`Alt-S
 
 When the matched proxy has `backend_scheme: https`, the concrete backend target has already been classified as H3-capable, and the request flavor is `Plain`, the gateway keeps the request entirely on QUIC:
 
-- Request body: streamed frame-by-frame via `Http3ConnectionPool::request_streaming_body_under_authorization()`, reading from `RequestStream::recv_data()` on the frontend and `send_data()` on the backend-side stream. The admitted authorization plan bounds acquisition, HEADERS, upload, and response headers; cancellation resets an unfinished backend upload with `H3_REQUEST_CANCELLED`. No buffering. See [dispatch authorization lifetime](request_lifetime_dispatch.md).
+- Request body: streamed via `Http3ConnectionPool::request_streaming_body_under_authorization()`, reading from `RequestStream::recv_data()` on the frontend and `send_data()` on the backend-side stream. The chunks the client has already delivered go to the backend in one DATA frame of up to 16 KiB (see [Upload batching](#upload-batching)). The admitted authorization plan bounds acquisition, HEADERS, upload, and response headers; cancellation resets an unfinished backend upload with `H3_REQUEST_CANCELLED`. No buffering beyond that one batch. See [dispatch authorization lifetime](request_lifetime_dispatch.md).
 - Response body: written straight to the client stream with the shared H3 coalescing window (see [Coalescing and frame cadence](#coalescing-and-frame-cadence)).
-- Request DATA chunks are passed to h3 as `Bytes`. On responses, chunks large enough to bypass coalescing are passed through, while smaller chunks are copied into the coalescing accumulator before being sent; this path is not universally zero-copy.
+- A lone request DATA chunk is passed to h3 as `Bytes`, uncopied; two or more are copied into one batch. On responses, chunks large enough to bypass coalescing are passed through, while smaller chunks are copied into the coalescing accumulator before being sent; this path is not universally zero-copy.
 
 The same native QUIC fast path also serves **`Grpc`** flavor via `dispatch_grpc_native_h3()`, and it is **fully bidirectional**. The response body streams back through the shared QUIC coalescer, and the terminal `grpc-status` / `grpc-message` trailer is forwarded after response-direction hop-by-hop stripping and response-header-policy reconciliation of its application metadata (the reserved status fields always survive — see [Native gRPC terminal metadata](#native-grpc-terminal-metadata)). This is the **only** path that can reach an H3-only gRPC backend, because the gRPC pool (`GrpcConnectionPool`) speaks only HTTP/2 (h2 TLS / h2c). It is gated to the streamable case (no retry / body-plugin buffering, no reqwest-forcing plugin); unary, server-streaming, client-streaming, and bidirectional RPCs are all supported. Retry / body-buffering gRPC still falls through to the H2 gRPC bridge. Every downstream DATA/coalescer write is deadline-biased: expiry before the first client-visible DATA completes with `grpc-status: 4`, including simultaneous readiness, while expiry after any visible DATA resets because a length-prefixed message may be partial. CB / passive-health key off the HTTP transport status (gRPC failures ride on HTTP 200); the adaptive-concurrency sample maps a non-OK backend `grpc-status` to a 5xx, matching the H2 streaming gRPC bridge.
+
+### Upload batching
+
+QUIC delivers a request body one packet at a time, about 1.4 KB. The three upload relays to a native HTTP/3 backend (from an HTTP/3 client, from an HTTP/1.1 or HTTP/2 client, and the gRPC upload pump) join the chunks that have already arrived into one DATA frame of up to 16 KiB:
+
+- **No added wait.** A batch is topped up only while the next read is ready at once, and is sent as soon as it is not. A small interactive message is relayed immediately and on its own.
+- **The same checks, per chunk.** The declared `content-length`, the request-body ceiling and the gRPC framing are checked for each chunk before it joins a batch.
+- **The same order.** An end, a reset or a violation found behind the batch is handled after the batch is sent, so the backend still gets the valid bytes that came first.
+- **Write timeout.** On the two plain relays `backend_write_timeout_ms` is an idle bound: every byte the backend's stream accepts restarts it, so a slow but progressing backend is not timed out for the size of a batch. The gRPC upload pump arms no write timeout.
 
 ### Committed streaming responses always reset on a non-clean exit (issue #4112 / #4363)
 
@@ -314,7 +323,7 @@ gone in those cases, so this is not observable; it matches `cross_protocol.rs`.
 
 The relay takes OWNERSHIP of the frontend QUIC stream and `split()`s it, and opens the backend stream already split through `Http3ConnectionPool::open_bidi_backend_stream()` / `open_bidi_backend_stream_with_target()`:
 
-- A spawned **request-upload pump** owns the frontend receive half plus the backend send half. It forwards request DATA frame by frame, enforces the effective gRPC receive ceiling incrementally, sanitizes and forwards client trailing metadata, then FINs the backend send side. QUIC flow control is the backpressure; there is no queue between the directions, so at most one in-flight chunk is held.
+- A spawned **request-upload pump** owns the frontend receive half plus the backend send half. It forwards request DATA in [batches](#upload-batching), enforces the effective gRPC receive ceiling incrementally, sanitizes and forwards client trailing metadata, then FINs the backend send side. QUIC flow control is the backpressure; there is no queue between the directions, so at most one batch and the read that ended it are held.
 - The **response relay** (the request task) owns the frontend send half plus the backend receive half and runs the deadline-biased coalescer loop.
 
 Because the two directions progress concurrently, a server that answers before the client half-closes completes normally instead of deadlocking. Ordering and accounting properties worth keeping:

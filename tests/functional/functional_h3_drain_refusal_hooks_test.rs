@@ -62,7 +62,7 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
 
 use crate::scaffolding::port_registry::TestSocket;
@@ -326,6 +326,17 @@ pub(super) async fn spawn_native_h3_backend(
     name: &str,
     steps: Vec<H3Step>,
 ) -> (u16, ScriptedH3Backend) {
+    let (backend_port, udp, tls) = reserve_native_h3_backend(name).await;
+    let h3_backend = ScriptedH3Backend::builder(udp, tls)
+        .steps(steps)
+        .spawn()
+        .expect("spawn h3 backend");
+    (backend_port, h3_backend)
+}
+
+/// The UDP socket and certificate for an HTTP/3 backend, with a TLS listener on
+/// the same TCP port for the capability probe.
+pub(super) async fn reserve_native_h3_backend(name: &str) -> (u16, UdpSocket, H3TlsConfig) {
     let ca = TestCa::new(name).expect("ca");
     let (cert, key) = ca.valid().expect("leaf");
     let (tcp_res, udp_res) = reserve_colocated_tcp_udp()
@@ -343,11 +354,11 @@ pub(super) async fn spawn_native_h3_backend(
     .spawn()
     .expect("spawn tls probe backend");
     Box::leak(Box::new(probe_backend));
-    let h3_backend = ScriptedH3Backend::builder(udp_res.into_socket(), H3TlsConfig::new(cert, key))
-        .steps(steps)
-        .spawn()
-        .expect("spawn h3 backend");
-    (backend_port, h3_backend)
+    (
+        backend_port,
+        udp_res.into_socket(),
+        H3TlsConfig::new(cert, key),
+    )
 }
 
 // ────────────────────────────────────────────────────────────────────────────

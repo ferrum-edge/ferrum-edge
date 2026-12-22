@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
+use futures_util::FutureExt as _;
 use h3::quic::{RecvStream, SendStream};
 use h3::server::RequestStream;
 use http::{Response, StatusCode};
@@ -42,6 +43,9 @@ use crate::config::types::{HttpFlavor, Proxy, UpstreamTarget};
 use crate::consumer_index::ConsumerIndex;
 use crate::http3::client::H3AttemptHandoff;
 use crate::http3::frontend_stream::{H3FrontendConnection, H3FrontendStream};
+use crate::http3::upload_batch::{
+    H3BackendData, H3UploadBatch, may_join_batch, owned_request_data,
+};
 use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, PluginResult, ProxyProtocol,
     RELEASE_INFLIGHT_ON_COMMIT_METADATA_KEY, RequestContext, ResponseStreamAction,
@@ -15999,6 +16003,8 @@ async fn run_h3_grpc_upload_pump(
     });
     let mut grpc_tap = grpc_messages;
     let mut peeked_prefix = peeked_prefix.filter(|p| !p.is_empty());
+    // The read that ended the last batch, handled once that batch is sent.
+    let mut carried = None;
     // Every `break` carries the exit reason, so there is no initial value that
     // teardown could read by accident. `blocked_on_backend` is published around
     // the backend awaits (and only those) so a response-header wait that expires
@@ -16009,10 +16015,15 @@ async fn run_h3_grpc_upload_pump(
         let data = if let Some(prefix) = peeked_prefix.take() {
             prefix
         } else {
-            let mut chunk = match h3_grpc_upload_await_until_authorization(
+            let chunk = match h3_grpc_upload_await_until_authorization(
                 auth_deadline_plan,
                 shutdown.as_ref(),
-                frontend_recv.recv_data(),
+                async {
+                    match carried.take() {
+                        Some(read) => read,
+                        None => owned_request_data(frontend_recv.recv_data().await),
+                    }
+                },
             )
             .await
             {
@@ -16052,13 +16063,10 @@ async fn run_h3_grpc_upload_pump(
                     }
                 },
             };
-            let len = chunk.remaining();
-            if len == 0 {
+            if chunk.is_empty() {
                 continue;
             }
-            // `Buf::copy_to_bytes` is zero-copy when the buffer is already
-            // `bytes::Bytes` (always true with h3-quinn).
-            chunk.copy_to_bytes(len)
+            chunk
         };
         let len = data.len();
         // Before the chunk reaches the backend: an overrun of the declared
@@ -16079,10 +16087,44 @@ async fn run_h3_grpc_upload_pump(
                 break 'pump H3UploadPumpExit::Halted;
             }
         }
+        let mut batch = H3UploadBatch::new(data);
+        carried = batch.top_up(
+            || {
+                let read = frontend_recv.recv_data().now_or_never()?;
+                Some(owned_request_data(read))
+            },
+            |read, room| {
+                let Ok(Some(chunk)) = read else {
+                    return Err(read);
+                };
+                // A copy, so that a chunk handed back is validated afresh.
+                let mut framing = grpc_framing.clone();
+                let framed = framing
+                    .as_mut()
+                    .is_none_or(|validator| validator.push(&chunk).is_ok());
+                if framed
+                    && may_join_batch(
+                        chunk.len(),
+                        room,
+                        &mut declared_length,
+                        &mut total_sent,
+                        max_request_body_size,
+                    )
+                {
+                    grpc_framing = framing;
+                    Ok(chunk)
+                } else {
+                    Err(Ok(Some(chunk)))
+                }
+            },
+        );
+        let data = batch.into_bytes();
+        let len = data.len();
         // Cloning a `Bytes` is a refcount bump, and only when the metric is
         // actually observed: `send_data` moves the buffer, but a complete
         // message may only be counted AFTER the forward succeeds.
         let metric_data = grpc_tap.as_ref().map(|_| data.clone());
+        let data = H3BackendData::from(data);
         upload.set_blocked_on_backend(true);
         let sent = match h3_grpc_upload_await_until_authorization(
             auth_deadline_plan,
