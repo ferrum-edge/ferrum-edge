@@ -7,6 +7,7 @@ usage() {
     'Usage: dispatch-agent.sh --worktree ABS_PATH --prompt-file ABS_PATH' \
     '                         [--model alibaba-token-plan/qwen3.8-max]' \
     '                         [--effort medium|high|xhigh|max]' \
+    '                         [--allow-agent-config-changes]' \
     '' \
     'Pinned to alibaba-token-plan/qwen3.8-max. --model is accepted only when' \
     'it names that exact model; any other value is refused. The dated snapshot' \
@@ -21,6 +22,7 @@ usage() {
 }
 
 worktree=''
+allow_config_changes='false'
 prompt_file=''
 model='alibaba-token-plan/qwen3.8-max'
 effort=''
@@ -62,6 +64,10 @@ while (($#)); do
       fi
       effort=${2-}
       shift 2
+      ;;
+    --allow-agent-config-changes)
+      allow_config_changes='true'
+      shift
       ;;
     -h|--help)
       usage
@@ -136,6 +142,8 @@ fi
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=../../_lib/resolve-agent-bin.sh
 . "$script_dir/../../_lib/resolve-agent-bin.sh"
+# shellcheck source=../../_lib/worktree-isolation.sh
+. "$script_dir/../../_lib/worktree-isolation.sh"
 
 repo_root=$(git -C "$worktree" rev-parse --show-toplevel)
 physical_worktree=$(cd "$worktree" && pwd -P)
@@ -145,6 +153,8 @@ if [[ "$physical_worktree" != "$physical_root" ]]; then
   printf 'Launch path must be the git worktree root: %s\n' "$physical_root" >&2
   exit 2
 fi
+require_unchanged_agent_config "$physical_root" "$allow_config_changes" || exit 2
+isolate_opencode_project_config
 
 # Resolve the operator's own opencode install. Conductor's bundled ACP-provider
 # copy under agent-binaries/acp-providers/opencode is deliberately NOT a fallback:
@@ -154,14 +164,19 @@ opencode_bin=$(resolve_agent_bin opencode OPENCODE_BIN \
   /opt/homebrew/bin/opencode \
   /usr/local/bin/opencode)
 
+# Refuse an opencode that cannot run without external plugins.
+require_opencode_run_pure "$opencode_bin" || exit 2
+
 cd "$physical_worktree"
 
 printf '[qwen-agents] dispatch model=%s worktree=%s bin=%s\n' \
   "$model" "$physical_worktree" "$opencode_bin" >&2
 
 # `run` reads the prompt from stdin; --auto bypasses permission prompts (worktree
-# isolation is the safety boundary); --agent build selects the write-enabled agent.
+# isolation is the safety boundary); --agent build selects the write-enabled agent;
+# --pure loads no external plugins.
 exec "$opencode_bin" run \
+  --pure \
   --model "$model" \
   --agent build \
   --auto \

@@ -106,6 +106,7 @@ adding, removing, or materially changing a workflow.
 | `sqlite-volume-smoke.yml` | SQLite Volume Smoke | PRs on `scripts/smoke_sqlite_volume.sh`, `scripts/smoke_sqlite_volume_verify.py`, `Dockerfile.release`, and the workflow itself; manual | Runs `scripts/smoke_sqlite_volume.sh` anonymously against the published release image on Ubuntu with Docker. Optional. |
 | `h2-cpu-profile.yml` | H2 and gRPC CPU Profile | PRs on its own paths, manual | H2/gRPC CPU profile contracts on PRs; manual dispatch runs the profile campaign; see [h2_cpu_profile.md](h2_cpu_profile.md). Optional. |
 | `mesh-runtime-benchmark.yml` | Mesh Runtime Benchmark | Manual | Mesh data-plane head-to-head; see [mesh_runtime_benchmark.md](mesh_runtime_benchmark.md). |
+| `agent-launcher-tests.yml` | Agent Launcher Tests | PRs and push to `main` on `.agents/skills/**` and the workflow itself, manual | Resolver and launcher tests for `.agents/skills`, with stub executables only. Optional. |
 | `mesh-runtime-harness-tests.yml` | Mesh Runtime Harness Tests | PRs and push to `main` on `tests/performance/mesh_runtime/**` and its harness scripts, manual | Standalone harness tests/contracts. Optional. |
 
 ### CI Pipeline Flow

@@ -419,12 +419,20 @@ reload) and applied to the DTLS configuration before any listener can serve.
 | TLS 1.3 cipher suites | `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384` and `TLS_CHACHA20_POLY1305_SHA256` map exactly onto their DTLS 1.3 counterparts |
 | TLS 1.2 cipher suites | `ECDHE-ECDSA-AES128-GCM-SHA256`, `ECDHE-ECDSA-AES256-GCM-SHA384` and `ECDHE-ECDSA-CHACHA20-POLY1305` map exactly onto their DTLS 1.2 counterparts |
 | `ECDHE-RSA-*` | No DTLS counterpart. DTLS authenticates with ECDSA P-256/P-384 certificates only, so an RSA-authenticated suite could never be negotiated on a DTLS surface. Naming one alongside its ECDSA sibling costs nothing; a selection whose **entire** TLS 1.2 half is `ECDHE-RSA-*` is refused at startup rather than silently losing DTLS 1.2 |
-| Key-exchange groups | One-for-one. X25519, secp256r1 and secp384r1 are exactly the groups the DTLS stack implements |
+| Key-exchange groups | One-for-one for X25519, secp256r1 and secp384r1, which are exactly the groups the DTLS stack implements |
+| `X25519MLKEM768` | No DTLS counterpart, so DTLS has no post-quantum key exchange. Beside a classical group it is skipped on every DTLS surface and the gateway logs that once per process. A list with no classical group is refused |
 
 Nothing is dropped silently. A policy that leaves a DTLS surface with no usable cipher
-suite for any enabled version, or that names a suite or group with no DTLS equivalent, is
-a startup (or reload) failure whose message names both the offending value and the DTLS
-surface — a listener that can never complete a handshake is not a listener.
+suite for any enabled version, or with no usable key-exchange group, is a startup (or
+reload) failure whose message names both the setting and the DTLS surface — a listener that
+can never complete a handshake is not a listener.
+
+- **Frontend.** With `FERRUM_DTLS_CERT_PATH` and `FERRUM_DTLS_KEY_PATH` set, such a policy
+  stops startup and `ferrum-edge validate` in every mode that serves DTLS.
+- **Backend.** A proxy with a `dtls` backend is not given a listener: file, database and
+  mesh mode refuse to start, a data plane logs the failure and serves its other listeners,
+  and a reload reports [`backend_tls_invalid`](overload_manager.md). `ferrum-edge validate`
+  checks the proxies of a file-mode config.
 
 One DTLS client is deliberately not covered: the `udp_logging` plugin's DTLS log-sink
 client (`src/plugins/udp_logging.rs`). It is a plugin-owned observability egress rather
