@@ -55,7 +55,9 @@
     },
     "ferrumNamespace": {
       "type": "string",
-      "description": "Logical Ferrum namespace selector (FERRUM_NAMESPACE)."
+      "description": "Logical Ferrum namespace selector (FERRUM_NAMESPACE). Empty uses the binary default. Same grammar as the binary; it need not be a Kubernetes namespace name.",
+      "maxLength": 254,
+      "pattern": "^([a-zA-Z0-9][a-zA-Z0-9._-]*)?$"
     },
     "shutdownDrainSeconds": { "type": ["integer", "null"], "minimum": 0 },
     "shutdownPreStopSeconds": { "type": ["integer", "null"], "minimum": 0, "description": "Seconds of native lifecycle.preStop.sleep before SIGTERM, covering Service endpoint-removal lag. Requires Kubernetes 1.29+; 0 omits the hook. Counts against terminationGracePeriodSeconds." },
@@ -330,7 +332,7 @@
                   },
                   "resourceNames": {
                     "type": "array",
-                    "description": "Secret names to grant. Empty grants get on every Secret in the namespace.",
+                    "description": "Secret names to grant. Must not be empty unless allowAllSecrets is true.",
                     "uniqueItems": true,
                     "items": {
                       "type": "string",
@@ -338,6 +340,10 @@
                       "maxLength": 253,
                       "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
                     }
+                  },
+                  "allowAllSecrets": {
+                    "type": "boolean",
+                    "description": "Explicit opt-in to get on every Secret in the namespace. Requires an empty resourceNames."
                   }
                 }
               }
