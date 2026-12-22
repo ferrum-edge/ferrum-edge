@@ -431,6 +431,41 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### A TLS policy that DTLS cannot use stops startup (#8097)
+
+**Breaking.** The DTLS stack signs with ECDSA certificates only and has no
+post-quantum group, so some `FERRUM_TLS_*` policies leave DTLS with nothing to
+negotiate. The documentation already called that a startup failure, but 1.1.1
+started anyway: a DTLS listener was never opened (one warning, and a
+`frontend_dtls_build_failed` entry in `/overload`), and a proxy with a `dtls`
+backend opened its listener and then failed every session.
+
+**Who is affected.** A deployment that uses DTLS, and either
+
+- enables TLS 1.2 while every TLS 1.2 suite in `FERRUM_TLS_CIPHER_SUITES` is
+  `ECDHE-RSA-*`, or
+- has no suite in `FERRUM_TLS_CIPHER_SUITES` for any enabled version.
+
+The defaults are not affected. Whether DTLS is in use is decided like this:
+
+| DTLS use | What happens now |
+|----------|------------------|
+| `FERRUM_DTLS_CERT_PATH` and `FERRUM_DTLS_KEY_PATH` are both set, with or without a DTLS proxy | `file`, `database`, `dp` and `mesh` refuse to start with ``Invalid TLS policy for DTLS`` |
+| A `udp` proxy has a `dtls` backend | `file`, `database` and `mesh` refuse to start. A `dp` logs the failure and does not open that listener. A config reload reports `backend_tls_invalid` for it |
+
+**How to check before upgrading.** Run the new binary's `ferrum-edge validate`
+with the production settings. It covers the certificate case in every mode, and
+the backend case for a file-mode config. For `database` and `dp` with `dtls`
+backends, compare `FERRUM_TLS_CIPHER_SUITES` with the two conditions above.
+
+**How to fix.** Add the matching `ECDHE-ECDSA-*` suite, set
+`FERRUM_TLS_MIN_VERSION=1.3` with a TLS 1.3 suite in the list, or unset the DTLS
+certificate if nothing uses it. See
+[DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy).
+
+The same check covers the new opt-in group: a list with only `X25519MLKEM768`
+is refused where DTLS is in use.
+
 ### A hostless HTTPRoute is served on every listener it attaches to (#7845)
 
 **Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
@@ -684,6 +719,36 @@ pins: it attaches its own links next to them and never releases them, and the
 two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
+
+### AI token budgets cover more stream forms and unreported output
+
+**Behavior change.** `ai_rate_limiter` and `ai_token_metrics` now read token
+usage from Gemini's `streamGenerateContent` without `alt=sse` (one JSON array of
+stream frames), Ollama's native responses and `application/x-ndjson` streams, and
+Cohere v1 streams. `ai_rate_limiter` also charges for output that no usage report
+covers.
+
+**Who is affected.**
+
+- Routes to those providers. Calls that used to be charged the pre-request
+  estimate, or refused under `on_unmetered_response: reject`, are now charged the
+  tokens the provider reports. `application/stream+json` responses are no longer
+  collected for these plugins; they are read as they stream.
+- `count_mode: completion_tokens` and `total_tokens` under `charge_estimate` (the
+  default) or `reject`. When a response ends without a usage report for the
+  output it delivered, the charge is now the larger of the previous charge and an
+  estimate of that output. In `completion_tokens` mode a request without an
+  output cap reserves nothing, so such a response used to cost nothing.
+- `charge_estimate` in `completion_tokens` mode, when the upstream content-codes
+  a model stream or 4,096 streams are already being read. The stream cannot be
+  read, so a request that reserved nothing now gets a `502` before the response
+  headers are sent.
+
+**What to do.** For exact counts, have OpenAI-compatible clients send
+`stream_options.include_usage: true`. To avoid the `502`, send an output cap
+(`max_tokens`, or `default_max_tokens` in `ai_request_guard`), or stop the
+upstream from compressing streams. `on_unmetered_response: warn` still charges
+reported usage only.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
