@@ -5398,6 +5398,57 @@ async fn spawn_blackhole_relay(
     (addr, blackhole, handle)
 }
 
+/// A TCP relay in front of a CP that can be told to refuse service.
+///
+/// While `broken`, it cuts every relayed connection and closes each new one as
+/// soon as it accepts it: a load balancer or port forward that lost the CP
+/// behind it. `closed` counts the connections it closed that way.
+async fn spawn_closing_relay(
+    upstream: SocketAddr,
+) -> (
+    SocketAddr,
+    tokio::sync::watch::Sender<bool>,
+    Arc<std::sync::atomic::AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::net::TcpStream;
+
+    let (broken_tx, broken_rx) = tokio::sync::watch::channel(false);
+    let closed = Arc::new(AtomicUsize::new(0));
+    let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let closed_count = closed.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = listener.accept().await else {
+                return;
+            };
+            if *broken_rx.borrow() {
+                drop(inbound);
+                closed_count.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let Ok(mut outbound) = TcpStream::connect(upstream).await else {
+                continue;
+            };
+            let mut broken = broken_rx.clone();
+            tokio::spawn(async move {
+                let cut = async move {
+                    let _ = broken.wait_for(|broken| *broken).await;
+                };
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound) => {}
+                    () = cut => {}
+                }
+            });
+        }
+    });
+    (addr, broken_tx, closed, handle)
+}
+
 /// Wait until the DP's applied config holds exactly `count` proxies.
 async fn wait_for_proxy_count(state: &ProxyState, count: usize, budget: Duration) -> bool {
     let deadline = std::time::Instant::now() + budget;
@@ -5576,6 +5627,150 @@ async fn dp_blackholed_configsync_stream_fails_over_to_fallback_cp() {
     assert!(
         !state.is_primary,
         "the fallback CP must not be reported as primary"
+    );
+
+    client_handle.abort();
+    relay_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dp_fails_over_from_a_cp_that_never_answers_subscribe() {
+    // The primary's path accepts TCP and then stays silent. The client side of
+    // an HTTP/2 handshake does not wait for the peer, so the DP counts as
+    // connected and waits for the Subscribe answer. Only that bound is
+    // compressed: at its production value the stream-silence bound (150s), like
+    // the HTTP/2 keepalive (40s), ends the wait after this test's budget.
+    let silent = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .unwrap();
+    let silent_url = format!("http://{}", silent.local_addr().unwrap());
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let accepted_count = accepted.clone();
+    let silent_handle = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            held.push(socket);
+            accepted_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+
+    let (fallback_addr, _fallback_tx, _fallback_handle) =
+        start_test_cp_server(create_test_config(3)).await;
+    let fallback_url = format!("http://{fallback_addr}");
+
+    let proxy_state = create_test_proxy_state();
+    let connection_state = Arc::new(ArcSwap::new(Arc::new(
+        DpCpConnectionState::new_disconnected(&silent_url),
+    )));
+    let ps = proxy_state.clone();
+    let cs = connection_state.clone();
+    let urls = vec![silent_url, fallback_url.clone()];
+    let timings = ferrum_edge::grpc::configsync_lifecycle::ConfigSyncStreamTimings {
+        subscribe_answer: Duration::from_secs(1),
+        ..ferrum_edge::grpc::configsync_lifecycle::ConfigSyncStreamTimings::production()
+    };
+    let client_handle = tokio::spawn(async move {
+        dp_client::start_dp_client_with_stream_timings(
+            urls,
+            test_secret(),
+            ps,
+            None,
+            None,
+            None,
+            None,
+            "ferrum".to_string(),
+            0,
+            Some(cs),
+            None,
+            timings,
+        )
+        .await;
+    });
+
+    assert!(
+        wait_for_proxy_count(&proxy_state, 3, Duration::from_secs(25)).await,
+        "an unanswered Subscribe must not keep the DP from the fallback CP"
+    );
+    assert_eq!(connection_state.load().cp_url, fallback_url);
+    assert!(
+        accepted.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "the DP must have tried the silent primary first"
+    );
+
+    client_handle.abort();
+    silent_handle.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dp_reconnects_once_a_path_that_accepts_and_closes_heals() {
+    // A single CP behind a path that breaks: the stream is cut, and each
+    // reconnect is accepted and closed at once. Every such attempt must fail
+    // promptly, so that the DP is back within its backoff once the path heals.
+    // An attempt that hung would hold it for the Subscribe-answer bound, which
+    // keeps its production value here, or longer.
+    let (cp_addr, update_tx, _cp_handle) = start_test_cp_server(create_test_config(1)).await;
+    let (relay_addr, broken, closed, relay_handle) = spawn_closing_relay(cp_addr).await;
+    let cp_url = format!("http://{relay_addr}");
+
+    let proxy_state = create_test_proxy_state();
+    let connection_state = Arc::new(ArcSwap::new(Arc::new(
+        DpCpConnectionState::new_disconnected(&cp_url),
+    )));
+    let ps = proxy_state.clone();
+    let cs = connection_state.clone();
+    let client_handle = tokio::spawn(async move {
+        dp_client::start_dp_client_with_stream_timings(
+            vec![cp_url],
+            test_secret(),
+            ps,
+            None,
+            None,
+            None,
+            None,
+            "ferrum".to_string(),
+            0,
+            Some(cs),
+            None,
+            ferrum_edge::grpc::configsync_lifecycle::ConfigSyncStreamTimings::production(),
+        )
+        .await;
+    });
+    assert!(
+        wait_for_proxy_count(&proxy_state, 1, Duration::from_secs(10)).await,
+        "the DP applies the CP's snapshot through the relay"
+    );
+
+    broken.send_replace(true);
+    let refused = timeout(Duration::from_secs(20), async {
+        while closed.load(std::sync::atomic::Ordering::Relaxed) < 3
+            || connection_state.load().connected
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        refused.is_ok(),
+        "the DP must keep retrying a path that closes its connections, saw {} attempts",
+        closed.load(std::sync::atomic::Ordering::Relaxed)
+    );
+
+    broken.send_replace(false);
+    let healed = timeout(Duration::from_secs(25), async {
+        while !connection_state.load().connected {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(healed.is_ok(), "the DP must reconnect once the path heals");
+
+    // The new stream is live, not only accepted.
+    let mut update = create_test_config(2);
+    update.loaded_at = UtcTimestamp::now();
+    CpGrpcServer::broadcast_update(&update_tx, &update);
+    assert!(
+        wait_for_proxy_count(&proxy_state, 2, Duration::from_secs(10)).await,
+        "an update must reach the DP on the new stream"
     );
 
     client_handle.abort();

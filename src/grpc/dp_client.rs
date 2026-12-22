@@ -1016,7 +1016,7 @@ pub async fn start_dp_client_with_shutdown_and_startup_ready(
 ///
 /// Production callers use the wrapper above, which always passes
 /// [`ConfigSyncStreamTimings::production`]. Tests use this entry point to
-/// compress the silent-partition bound so blackhole→failover is provable in
+/// compress the liveness bounds so blackhole→failover is provable in
 /// bounded hosted CI. The policy is a plain stack argument, so a test value has
 /// no path into a production DP.
 #[allow(clippy::too_many_arguments)]
@@ -3146,16 +3146,17 @@ async fn connect_and_subscribe_with_startup_ready_inner(
         backend_egress_policy: Some(report_for_policy(&proxy_state.env_config.backend_allow_ips)),
     });
 
-    // Bound the wait for the Subscribe response headers by the same silence
-    // budget as the stream itself: a CP that accepts the connection but never
-    // answers must end this attempt like a silent stream, not hold the DP in
-    // `reconnecting` forever (issue #7829).
-    let mut stream = tokio::time::timeout(timings.max_silence, client.subscribe(request))
+    // Bound the wait for the Subscribe response headers: a CP that accepts the
+    // connection but never answers must end this attempt, not hold the DP in
+    // `reconnecting` forever (issue #7829). A CP answers in one step, so this
+    // is shorter than the silence bound of an established stream, which has to
+    // outlast the CP's heartbeat interval.
+    let mut stream = tokio::time::timeout(timings.subscribe_answer, client.subscribe(request))
         .await
         .map_err(|_elapsed| {
             anyhow::anyhow!(
                 "ConfigSync Subscribe was not answered within {}s",
-                timings.max_silence.as_secs()
+                timings.subscribe_answer.as_secs()
             )
         })??
         .into_inner();

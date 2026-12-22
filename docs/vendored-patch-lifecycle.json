@@ -1274,6 +1274,48 @@
       ]
     },
     {
+      "id": "hyper-013-h2-drain-dispatch-on-close",
+      "label": "hyper HTTP/2 client dispatcher cancels queued requests before it ends",
+      "crate": "hyper",
+      "vendored_version": "1.10.0",
+      "vendor_path": "vendor/hyper-1.10.0-ferrum-patched",
+      "docs_path": "docs/upstream-hyper-patches/013-h2-drain-dispatch-on-close/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "In hyper 1.10.0 proto::h2::client::ClientTask returned as soon as its connection ended, dropping the receiver of the request channel. tokio's UnboundedSender::send checks that the channel is open and publishes the message in two steps, so a request sent at that moment could be published after the receiver's drain. Its callback then failed only once every sender was gone, and callers that hold a sender while they wait (tonic's channel worker, Ferrum's HTTP/2, gRPC and mesh pools) never got an answer: a data plane waited for its ConfigSync.Subscribe answer until that wait's bound, and a proxied HTTP/2 or gRPC request until backend_read_timeout_ms. Backports upstream hyperium/hyper#4242 and the Receiver::poll_close helper of hyperium/hyper#4222 (both shipped in hyper 1.13.0). The HTTP/1 half of #4222 is not included; hyper-util patch 001 and src/proxy/h1_send_release.rs cover HTTP/1.",
+      "upstream": {
+        "filing": "filed",
+        "github_repo": "hyperium/hyper",
+        "pr_number": 4242,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "Retire when the vendored hyper 1.10.0 patch stack (patches 001-012) is rebased onto hyper >= 1.13.0 (which ships hyperium/hyper#4242), or when the vendored hyper crate is retired.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "blocked",
+          "notes": "Reviewed 2026-12-22: upstream hyperium/hyper#4242 merged and shipped in hyper 1.13.0 (latest stable 1.13.1), but adopting a newer hyper requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-012) and re-verifying the pinned crates.io archive manifest."
+        },
+        "merged_release_hold": {
+          "reviewed_on": "2026-12-22",
+          "expires_on": "2027-01-21",
+          "owner": "Ferrum Edge maintainers",
+          "latest_release": "1.13.1",
+          "merge_commit": "5634b91d607ba1b781699765b22f16fd6ec1c8b7",
+          "reason": "Upstream PR #4242 merged and shipped in hyper 1.13.0 (latest stable 1.13.1), but adopting a newer hyper requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-012) and re-verifying the pinned crates.io archive manifest.",
+          "evidence": [
+            "https://github.com/hyperium/hyper/pull/4242",
+            "https://github.com/hyperium/hyper/releases/tag/v1.13.0"
+          ]
+        }
+      },
+      "regression_tests": [
+        "tests/unit/gateway_core/h2_dispatch_close_tests.rs"
+      ]
+    },
+    {
       "id": "h2-001-coalesce-data-frame-writes",
       "label": "h2 writes several DATA frames per write call",
       "crate": "h2",

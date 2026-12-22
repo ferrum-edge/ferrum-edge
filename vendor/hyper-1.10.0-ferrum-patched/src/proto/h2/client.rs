@@ -202,6 +202,7 @@ where
         h2_tx,
         req_rx,
         fut_ctx: None,
+        closing: None,
         marker: PhantomData,
     })
 }
@@ -445,6 +446,8 @@ where
     h2_tx: SendRequest<SendBuf<B::Data>>,
     req_rx: ClientRx<B>,
     fut_ctx: Option<FutCtx<B>>,
+    // FERRUM PATCH 013: the dispatch result, held while queued requests drain.
+    closing: Option<crate::Result<Dispatched>>,
     marker: PhantomData<T>,
 }
 
@@ -723,6 +726,27 @@ where
     type Output = crate::Result<Dispatched>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.closing.is_none() {
+            let res = ready!(self.poll_dispatch(cx));
+            self.closing = Some(res);
+        }
+        // FERRUM PATCH 013: a request whose send had started when the
+        // connection ended is still being published. Cancel it here, or it
+        // stays queued with nobody to read it until every sender is dropped.
+        ready!(self.req_rx.poll_close(cx));
+        Poll::Ready(self.closing.take().expect("Future polled twice"))
+    }
+}
+
+impl<B, E, T> ClientTask<B, E, T>
+where
+    B: Body + 'static + Unpin,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    E: Http2ClientConnExec<B, T> + Clone + Unpin,
+    T: Read + Write + Unpin,
+{
+    fn poll_dispatch(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<Dispatched>> {
         loop {
             match ready!(self.h2_tx.poll_ready(cx)) {
                 Ok(()) => (),

@@ -15,12 +15,13 @@ use ferrum_edge::config::types::GatewayConfig;
 use ferrum_edge::grpc::configsync_lifecycle::{
     AppliedSnapshotAuthority, CONFIGSYNC_HTTP2_KEEPALIVE_INTERVAL_SECS,
     CONFIGSYNC_HTTP2_KEEPALIVE_TIMEOUT_SECS, CONFIGSYNC_MAX_FUTURE_SKEW_SECS,
-    CONFIGSYNC_MAX_SILENCE_SECS, CONFIGSYNC_TCP_KEEPALIVE_SECS, ConfigSyncAttemptOutcome,
-    ConfigSyncDivergenceMetrics, CpConfigSourceFreshness, CpSourceFailoverState, DeltaRefuse,
-    DeltaRejectionKind, DeltaRejectionStreamDisposition, FullSnapshotStreamDisposition,
-    GatewayTrustEquivalenceState, MultiCpBackoffState, SnapshotFailureStreamDisposition,
-    StaleSnapshotReject, SubscriberSnapshotCursor, SubscriptionApplyState, VersionCompatError,
-    VersionReconcileError, advance_authority_from_committed, advance_multi_cp_backoff,
+    CONFIGSYNC_MAX_SILENCE_SECS, CONFIGSYNC_SUBSCRIBE_ANSWER_TIMEOUT_SECS,
+    CONFIGSYNC_TCP_KEEPALIVE_SECS, ConfigSyncAttemptOutcome, ConfigSyncDivergenceMetrics,
+    CpConfigSourceFreshness, CpSourceFailoverState, DeltaRefuse, DeltaRejectionKind,
+    DeltaRejectionStreamDisposition, FullSnapshotStreamDisposition, GatewayTrustEquivalenceState,
+    MultiCpBackoffState, SnapshotFailureStreamDisposition, StaleSnapshotReject,
+    SubscriberSnapshotCursor, SubscriptionApplyState, VersionCompatError, VersionReconcileError,
+    advance_authority_from_committed, advance_multi_cp_backoff,
     authoritative_snapshot_payload_matches, check_config_sync_build_identity,
     check_peer_version_compatibility, config_sync_build_identity, connection_error_outcome,
     cp_endpoints_same_source, delta_rejection_stream_disposition,
@@ -385,7 +386,8 @@ fn dp_client_connect_failure_arm_consults_the_failover_round() {
         .expect("backoff advances after each attempt");
     assert!(finish < advance);
     assert!(
-        compact.contains("tokio::time::timeout(timings.max_silence,client.subscribe(request))"),
+        compact
+            .contains("tokio::time::timeout(timings.subscribe_answer,client.subscribe(request))"),
         "a CP that never answers Subscribe must not hold the DP in reconnecting"
     );
     // Issue #8061: nor may a CP that accepts TCP and then stalls the TLS or
@@ -1952,6 +1954,13 @@ fn configsync_stream_timings_default_to_the_shipped_production_policy() {
         production.max_silence,
         std::time::Duration::from_secs(CONFIGSYNC_MAX_SILENCE_SECS)
     );
+    assert_eq!(
+        production.subscribe_answer,
+        std::time::Duration::from_secs(CONFIGSYNC_SUBSCRIBE_ANSWER_TIMEOUT_SECS)
+    );
+    // An unanswered Subscribe is given up before a silent established stream,
+    // whose bound has to outlast the CP's heartbeat interval.
+    assert!(production.subscribe_answer < production.max_silence);
     assert_eq!(ConfigSyncStreamTimings::default(), production);
 }
 
