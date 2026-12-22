@@ -355,14 +355,14 @@ fn two_instances_cannot_exceed_the_shared_ceiling_between_them() {
 
 #[test]
 fn serialize_under_byte_budget_releases_the_ceiling_reservation_on_rejection() {
-    // A record refused for exceeding `max_entry_bytes` must leave *neither*
-    // counter charged: rejection happens before the payload is retained, and
+    // A record refused because even its shortened form exceeds
+    // `max_entry_bytes` must leave *neither* counter charged: rejection happens before the payload is retained, and
     // the provisional ceiling reservation is handed back.
     let ceiling = test_ceiling(1 << 20);
     let budget = ByteBudget::with_ceiling("probe", 1_048_576, ceiling);
     let hostile = "x".repeat(8_192);
 
-    let rejected = serialize_under_byte_budget(&budget, 1_024, &json!({ "ua": hostile }));
+    let rejected = serialize_under_byte_budget(&budget, 128, &json!({ "ua": hostile }));
     assert!(rejected.is_none(), "oversize record must be refused");
     assert_eq!(budget.used(), 0);
     assert_eq!(

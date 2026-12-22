@@ -1522,8 +1522,15 @@ async fn hide_credentials_strips_custom_header_and_query_token() {
     let mut ctx = make_ctx();
     let mut headers = HashMap::new();
     headers.insert("x-token".to_string(), "raw.jwt.value".to_string());
+    // Spellings a backend reads as the same header go with it.
+    headers.insert("x_token".to_string(), "copy".to_string());
+    headers.insert("X-Token".to_string(), "copy".to_string());
+    headers.insert("x_tokens".to_string(), "kept".to_string());
     assert_continue(header_plugin.before_proxy(&mut ctx, &mut headers).await);
-    assert!(!headers.contains_key("x-token"));
+    assert_eq!(
+        headers,
+        HashMap::from([("x_tokens".to_string(), "kept".to_string())])
+    );
 
     let query_plugin = JwtAuth::new(&json!({
         "token_lookup": "query:jwt",

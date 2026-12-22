@@ -21,7 +21,9 @@ use ferrum_edge::_test_support::{
 use ferrum_edge::config::EnvConfig;
 use ferrum_edge::config::types::{BackendScheme, BackendTlsConfig, DispatchKind, Proxy};
 use ferrum_edge::dns::{DnsCache, DnsConfig};
-use ferrum_edge::http3::client::Http3ConnectionPool;
+use ferrum_edge::http3::client::{Http3ConnectionPool, classify_http3_error};
+use ferrum_edge::retry::ErrorClass;
+use h3::error::Code;
 use http::header::{HeaderName, HeaderValue};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -39,13 +41,32 @@ use crate::scaffolding::ports::reserve_udp_port;
 /// The backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`.
 const ORIGIN_MAX_FIELD_SECTION_SIZE: u64 = 1024;
 
-/// An HTTP/3 origin that counts the QUIC connections it accepts. Every request
+/// The origin answers `413` with [`EARLY_RESPONSE_BODY`] without reading the
+/// request, then stops the upload with `H3_NO_ERROR` (RFC 9114 §4.1).
+pub(super) const STOP_UPLOAD_PATH: &str = "/stop-upload";
+pub(super) const EARLY_RESPONSE_BODY: &[u8] = b"too large";
+/// The origin ends the request stream unprocessed: `H3_REQUEST_REJECTED`.
+pub(super) const REJECT_PATH: &str = "/reject";
+/// The origin fails the request stream: `H3_INTERNAL_ERROR`.
+pub(super) const FAIL_PATH: &str = "/fail";
+/// The origin answers `200`, sends `GOAWAY`, and keeps the connection open.
+pub(super) const DRAIN_PATH: &str = "/drain";
+/// Like [`DRAIN_PATH`], but the response body never ends, so the request stays
+/// open on the draining connection.
+pub(super) const DRAIN_BUSY_PATH: &str = "/drain-busy";
+
+/// The origin's receive window for one request stream. An upload larger than
+/// this stays unfinished until the origin reads it or stops it.
+const ORIGIN_STREAM_RECEIVE_WINDOW: u32 = 64 * 1024;
+
+/// An HTTP/3 origin that counts the QUIC connections it accepts. A request on
+/// one of the paths above behaves as documented there; every other request
 /// drains its body (ignoring a reset) and answers `200`.
-struct CountingOrigin {
-    port: u16,
-    connections: Arc<AtomicUsize>,
+pub(super) struct CountingOrigin {
+    pub(super) port: u16,
+    pub(super) connections: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
-    client_tls: Arc<rustls::ClientConfig>,
+    pub(super) client_tls: Arc<rustls::ClientConfig>,
 }
 
 impl Drop for CountingOrigin {
@@ -54,7 +75,14 @@ impl Drop for CountingOrigin {
     }
 }
 
-async fn counting_origin() -> CountingOrigin {
+fn origin_response(status: u16) -> http::Response<()> {
+    http::Response::builder()
+        .status(status)
+        .body(())
+        .expect("response")
+}
+
+pub(super) async fn counting_origin() -> CountingOrigin {
     let _ = crate::ring_provider::provider().install_default();
 
     let ca = TestCa::new("h3-request-fault-pool").expect("test CA");
@@ -68,6 +96,7 @@ async fn counting_origin() -> CountingOrigin {
     transport.max_idle_timeout(Some(
         Duration::from_secs(30).try_into().expect("idle timeout"),
     ));
+    transport.stream_receive_window(ORIGIN_STREAM_RECEIVE_WINDOW.into());
     server_config.transport_config(Arc::new(transport));
 
     let udp = reserve_udp_port().await.expect("reserve udp port");
@@ -99,18 +128,49 @@ async fn counting_origin() -> CountingOrigin {
                     return;
                 };
                 while let Ok(Some(resolver)) = h3.accept().await {
-                    let Ok((_request, mut stream)) = resolver.resolve_request().await else {
+                    let Ok((request, mut stream)) = resolver.resolve_request().await else {
                         continue;
                     };
+                    let path = request.uri().path().to_string();
+                    if path == DRAIN_PATH || path == DRAIN_BUSY_PATH {
+                        let _ = stream.send_response(origin_response(200)).await;
+                        if path == DRAIN_PATH {
+                            let _ = stream.finish().await;
+                        }
+                        let _ = h3.shutdown(0).await;
+                        // Hold the connection, and a response that has not
+                        // ended, until the test is over.
+                        return std::future::pending().await;
+                    }
                     tokio::spawn(async move {
-                        while let Ok(Some(_)) = stream.recv_data().await {}
-                        let response = http::Response::builder()
-                            .status(200)
-                            .header("content-length", "0")
-                            .body(())
-                            .expect("response");
-                        let _ = stream.send_response(response).await;
-                        let _ = stream.finish().await;
+                        match path.as_str() {
+                            STOP_UPLOAD_PATH => {
+                                let _ = stream.send_response(origin_response(413)).await;
+                                let _ = stream
+                                    .send_data(Bytes::from_static(EARLY_RESPONSE_BODY))
+                                    .await;
+                                let _ = stream.finish().await;
+                                stream.stop_sending(Code::H3_NO_ERROR);
+                            }
+                            REJECT_PATH => {
+                                stream.stop_sending(Code::H3_REQUEST_REJECTED);
+                                stream.stop_stream(Code::H3_REQUEST_REJECTED);
+                            }
+                            FAIL_PATH => {
+                                stream.stop_sending(Code::H3_INTERNAL_ERROR);
+                                stream.stop_stream(Code::H3_INTERNAL_ERROR);
+                            }
+                            _ => {
+                                while let Ok(Some(_)) = stream.recv_data().await {}
+                                let response = http::Response::builder()
+                                    .status(200)
+                                    .header("content-length", "0")
+                                    .body(())
+                                    .expect("response");
+                                let _ = stream.send_response(response).await;
+                                let _ = stream.finish().await;
+                            }
+                        }
                     });
                 }
             });
@@ -139,7 +199,7 @@ async fn counting_origin() -> CountingOrigin {
 
 /// One pooled connection per backend, so every request uses the same pool
 /// entry.
-fn proxy(port: u16) -> Proxy {
+pub(super) fn proxy(port: u16) -> Proxy {
     let mut proxy: Proxy = serde_json::from_value(serde_json::json!({
         "id": "h3-request-fault-pool",
         "namespace": "default",
@@ -159,14 +219,14 @@ fn proxy(port: u16) -> Proxy {
     proxy
 }
 
-fn host_header(port: u16) -> Vec<(HeaderName, HeaderValue)> {
+pub(super) fn host_header(port: u16) -> Vec<(HeaderName, HeaderValue)> {
     vec![(
         http::header::HOST,
         HeaderValue::from_str(&format!("127.0.0.1:{port}")).expect("host"),
     )]
 }
 
-fn new_pool() -> Arc<Http3ConnectionPool> {
+pub(super) fn new_pool() -> Arc<Http3ConnectionPool> {
     Arc::new(Http3ConnectionPool::new(
         Arc::new(EnvConfig::default()),
         DnsCache::new(DnsConfig::default()),
@@ -175,7 +235,7 @@ fn new_pool() -> Arc<Http3ConnectionPool> {
 
 /// A plain request on the pool's buffered entry point (proxy backend or the
 /// explicit target), which must succeed.
-async fn plain_request(
+pub(super) async fn plain_request(
     pool: &Http3ConnectionPool,
     proxy: &Proxy,
     origin: &CountingOrigin,
@@ -202,19 +262,41 @@ async fn plain_request(
     assert_eq!(response.status, 200);
 }
 
-/// Forward an HTTP/1.1 client's upload (`raw_request`, written verbatim) to
-/// the native-H3 backend through the pool's `Incoming` streaming entry point.
-/// With `close_client` the client's write side ends right after the bytes, as
-/// when the client goes away mid-upload. Returns the dispatch outcome.
-async fn incoming_upload(
+/// One HTTP/1.1 client upload and how the gateway forwards it.
+pub(super) struct Upload {
+    /// The backend path.
+    pub(super) path: &'static str,
+    /// The client's request, written verbatim.
+    pub(super) raw_request: Vec<u8>,
+    /// End the client's write side right after the bytes, as when the client
+    /// goes away mid-upload.
+    pub(super) close_client: bool,
+    pub(super) max_request_body_size: usize,
+}
+
+/// Why forwarding an upload failed.
+#[derive(Debug, PartialEq)]
+pub(super) struct UploadFailure {
+    pub(super) on_wire: bool,
+    pub(super) class: ErrorClass,
+    pub(super) message: String,
+}
+
+/// Forward an HTTP/1.1 client's upload to the native-H3 backend through the
+/// pool's `Incoming` streaming entry point. Returns the dispatch outcome.
+pub(super) async fn incoming_upload(
     pool: Arc<Http3ConnectionPool>,
     proxy: Arc<Proxy>,
     origin: &CountingOrigin,
     explicit_target: bool,
-    raw_request: Vec<u8>,
-    close_client: bool,
-    max_request_body_size: usize,
-) -> Result<u16, String> {
+    upload: Upload,
+) -> Result<u16, UploadFailure> {
+    let Upload {
+        path,
+        raw_request,
+        close_client,
+        max_request_body_size,
+    } = upload;
     let port = origin.port;
     let tls = origin.client_tls.clone();
     let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -230,7 +312,7 @@ async fn incoming_upload(
                     &proxy,
                     target,
                     "POST",
-                    &format!("https://127.0.0.1:{port}/upload"),
+                    &format!("https://127.0.0.1:{port}{path}"),
                     &host_header(port),
                     req.into_body(),
                     max_request_body_size,
@@ -238,7 +320,11 @@ async fn incoming_upload(
                 )
                 .await
                 .map(|response| response.status)
-                .map_err(|e| e.to_string());
+                .map_err(|error| UploadFailure {
+                    on_wire: error.request_on_wire(),
+                    class: classify_http3_error(&error),
+                    message: error.to_string(),
+                });
                 let _ = outcome_tx.send(outcome);
                 Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::new())))
             }
@@ -247,51 +333,65 @@ async fn incoming_upload(
             .serve_connection(TokioIo::new(server_io), service)
             .await;
     });
-    client_io
-        .write_all(&raw_request)
-        .await
-        .expect("write client request");
-    if close_client {
-        client_io.shutdown().await.expect("end client upload");
-    }
-    let outcome = tokio::time::timeout(Duration::from_secs(10), outcome_rx.recv())
-        .await
-        .expect("upload dispatch finished")
-        .expect("upload outcome");
-    drop(client_io);
+    // Concurrent with the dispatch: the gateway may answer without reading the
+    // rest of the request, and then this write never completes or fails.
+    let client = async {
+        let _ = client_io.write_all(&raw_request).await;
+        if close_client {
+            let _ = client_io.shutdown().await;
+        }
+        std::future::pending::<()>().await
+    };
+    let outcome = tokio::select! {
+        outcome = tokio::time::timeout(Duration::from_secs(10), outcome_rx.recv()) => outcome,
+        () = client => unreachable!("the client keeps its connection open"),
+    };
     outcome
+        .expect("upload dispatch finished")
+        .expect("upload outcome")
 }
 
-fn upload_head(extra: &str) -> Vec<u8> {
+pub(super) fn upload_head(extra: &str) -> Vec<u8> {
     format!("POST /upload HTTP/1.1\r\nhost: client.test\r\n{extra}\r\n").into_bytes()
 }
 
 /// A client that stops mid-upload (declared length not reached).
-fn aborted_upload() -> (Vec<u8>, bool, usize) {
-    let mut raw = upload_head("content-length: 4096\r\n");
-    raw.extend_from_slice(&[b'a'; 64]);
-    (raw, true, 0)
+fn aborted_upload() -> Upload {
+    let mut raw_request = upload_head("content-length: 4096\r\n");
+    raw_request.extend_from_slice(&[b'a'; 64]);
+    Upload {
+        path: "/upload",
+        raw_request,
+        close_client: true,
+        max_request_body_size: 0,
+    }
 }
 
 /// A client whose chunked framing is invalid.
-fn malformed_upload() -> (Vec<u8>, bool, usize) {
-    let mut raw = upload_head("transfer-encoding: chunked\r\n");
-    raw.extend_from_slice(b"4\r\nabcd\r\nzz\r\n");
-    (raw, false, 0)
+fn malformed_upload() -> Upload {
+    let mut raw_request = upload_head("transfer-encoding: chunked\r\n");
+    raw_request.extend_from_slice(b"4\r\nabcd\r\nzz\r\n");
+    Upload {
+        path: "/upload",
+        raw_request,
+        close_client: false,
+        max_request_body_size: 0,
+    }
 }
 
 /// A client upload over the request body limit.
-fn oversized_upload() -> (Vec<u8>, bool, usize) {
-    let mut raw = upload_head("content-length: 256\r\n");
-    raw.extend_from_slice(&[b'b'; 256]);
-    (raw, false, 32)
+fn oversized_upload() -> Upload {
+    let mut raw_request = upload_head("content-length: 256\r\n");
+    raw_request.extend_from_slice(&[b'b'; 256]);
+    Upload {
+        path: "/upload",
+        raw_request,
+        close_client: false,
+        max_request_body_size: 32,
+    }
 }
 
-async fn assert_upload_fault_keeps_connection(
-    explicit_target: bool,
-    case: &str,
-    upload: (Vec<u8>, bool, usize),
-) {
+async fn assert_upload_fault_keeps_connection(explicit_target: bool, case: &str, upload: Upload) {
     let origin = counting_origin().await;
     let proxy = Arc::new(proxy(origin.port));
     let pool = new_pool();
@@ -299,15 +399,12 @@ async fn assert_upload_fault_keeps_connection(
     plain_request(&pool, &proxy, &origin, explicit_target).await;
     assert_eq!(origin.connections.load(Ordering::SeqCst), 1);
 
-    let (raw, close_client, limit) = upload;
     let outcome = incoming_upload(
         pool.clone(),
         proxy.clone(),
         &origin,
         explicit_target,
-        raw,
-        close_client,
-        limit,
+        upload,
     )
     .await;
     assert!(
@@ -354,9 +451,15 @@ async fn complete_client_upload_reuses_pooled_connection() {
     let pool = new_pool();
 
     plain_request(&pool, &proxy, &origin, false).await;
-    let mut raw = upload_head("content-length: 16\r\n");
-    raw.extend_from_slice(&[b'c'; 16]);
-    let outcome = incoming_upload(pool.clone(), proxy.clone(), &origin, false, raw, false, 0).await;
+    let mut raw_request = upload_head("content-length: 16\r\n");
+    raw_request.extend_from_slice(&[b'c'; 16]);
+    let upload = Upload {
+        path: "/upload",
+        raw_request,
+        close_client: false,
+        max_request_body_size: 0,
+    };
+    let outcome = incoming_upload(pool.clone(), proxy.clone(), &origin, false, upload).await;
     assert_eq!(outcome, Ok(200));
     assert_eq!(origin.connections.load(Ordering::SeqCst), 1);
 }

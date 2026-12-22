@@ -54,6 +54,7 @@ pub fn bind_quinn_server_endpoint(
 /// [`Http1Client::insecure`].
 pub struct Http3Client {
     endpoint: Endpoint,
+    max_field_section_size: Option<u64>,
 }
 
 impl Http3Client {
@@ -134,7 +135,18 @@ impl Http3Client {
         // which matches the gateway's IPv4 bind in test mode.
         let mut endpoint = bind_quinn_client_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
         endpoint.set_default_client_config(client_config);
-        Ok(Self { endpoint })
+        Ok(Self {
+            endpoint,
+            max_field_section_size: None,
+        })
+    }
+
+    /// Advertise `limit` as this client's `SETTINGS_MAX_FIELD_SECTION_SIZE` on
+    /// the streams [`Self::open_grpc_stream`] and its siblings open, so a peer
+    /// must refuse to send a larger response header or trailer section.
+    pub fn with_max_field_section_size(mut self, limit: u64) -> Self {
+        self.max_field_section_size = Some(limit);
+        self
     }
 
     /// Close every QUIC connection owned by this client.
@@ -494,7 +506,12 @@ impl Http3Client {
         .map_err(|_| "QUIC handshake timed out")??;
         let connection = conn.clone();
         let h3_conn = h3_quinn::Connection::new(conn);
-        let (mut driver, mut send_request) = h3::client::new(h3_conn)
+        let mut h3_builder = h3::client::builder();
+        if let Some(limit) = self.max_field_section_size {
+            h3_builder.max_field_section_size(limit);
+        }
+        let (mut driver, mut send_request) = h3_builder
+            .build::<_, _, Bytes>(h3_conn)
             .await
             .map_err(|e| format!("h3 new: {e}"))?;
         let driver_task = tokio::spawn(async move {
@@ -910,6 +927,18 @@ impl Http3GrpcStream {
     /// Dropping the stream instead would let quinn FIN its send half first.
     pub fn close_connection(&self) {
         self.connection.close(0u32.into(), b"test-client-gone");
+    }
+
+    /// Wait until the QUIC connection has ended and return why. An
+    /// `ApplicationClosed` reason proves the gateway processed its own close.
+    pub async fn connection_closed(
+        &self,
+    ) -> Result<quinn::ConnectionError, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(
+            tokio::time::timeout(Duration::from_secs(15), self.connection.closed())
+                .await
+                .map_err(|_| "connection close timed out")?,
+        )
     }
 
     /// Cancel only the response-download direction while leaving the request

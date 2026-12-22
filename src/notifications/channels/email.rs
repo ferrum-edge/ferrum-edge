@@ -35,6 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
+use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateRevocationListDer, ServerName};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -45,6 +46,7 @@ use tokio_rustls::TlsConnector;
 use crate::config::BackendEgressPolicy;
 use crate::plugins::utils::http_client::PluginHttpClient;
 use crate::plugins::utils::{parse_socket_host, resolve_socket_endpoint};
+use crate::tls::client_sessions::SessionReuse;
 
 use super::super::notification::{Notification, NotificationField};
 use super::super::templating::{render_template_bounded, validate_template};
@@ -877,42 +879,36 @@ pub(crate) fn build_client_config(
         None => rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()),
     };
 
-    // Pin the build-selected provider explicitly so the channel does not depend
-    // on a globally installed default (unit tests build channels without startup).
+    // The builder names the build-selected provider explicitly so the channel does
+    // not depend on a globally installed default (unit tests build channels
+    // without startup).
     let builder =
-        rustls::ClientConfig::builder_with_provider(Arc::new(crate::fips::base_crypto_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| SmtpFailure::TlsSetup)?;
+        crate::tls::auxiliary_client_config_builder().map_err(|_| SmtpFailure::TlsSetup)?;
     // With a live source the verifier follows CRL generations after a
     // backend TLS reload (#6651) instead of freezing the snapshot list; the
     // cached config still serves every later send through that verifier.
-    let config = match &live_source {
-        Some(client) => {
-            let verifier = client
+    //
+    // The config is cached across sends: enforced CRLs disable resumption, which
+    // would skip the CRL expiration check.
+    let (verifier, reuse): (Arc<dyn ServerCertVerifier>, _) = match &live_source {
+        Some(client) => (
+            client
                 .crl_server_verifier(root_store)
-                .map_err(|_| SmtpFailure::TlsSetup)?;
-            let mut config = builder
-                .dangerous()
-                .with_custom_certificate_verifier(verifier)
-                .with_no_client_auth();
+                .map_err(|_| SmtpFailure::TlsSetup)?,
             // SMTP always verifies, even under gateway FERRUM_TLS_NO_VERIFY,
             // so its resumption posture follows the CRLs it actually
             // enforces here, not the shared client's enforcement flag.
-            if client.enforces_gateway_crls() || !crls.is_empty() {
-                config.resumption = rustls::client::Resumption::disabled();
-            }
-            config
-        }
-        None => {
-            let verifier = crate::tls::build_server_verifier_with_crls(root_store, &crls)
-                .map_err(|_| SmtpFailure::TlsSetup)?;
-            let mut config = builder.with_webpki_verifier(verifier).with_no_client_auth();
-            // The config is cached across sends; resumption would skip the CRL
-            // expiration check on a resumed handshake.
-            crate::tls::apply_crl_enforced_client_resumption(&mut config, &crls);
-            config
-        }
+            SessionReuse::for_revocation(client.enforces_gateway_crls() || !crls.is_empty()),
+        ),
+        None => (
+            crate::tls::build_server_verifier_with_crls(root_store, &crls)
+                .map_err(|_| SmtpFailure::TlsSetup)?,
+            SessionReuse::for_crls(&crls),
+        ),
     };
+    let config = builder
+        .with_server_verifier(verifier, reuse)
+        .with_no_client_auth();
     Ok(Arc::new(config))
 }
 

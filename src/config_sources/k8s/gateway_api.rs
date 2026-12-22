@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::config::types::{
     BackendScheme, FrontendTlsCertificateSource, MAX_BACKOFF_MS,
     MAX_FRONTEND_TLS_CERTIFICATE_SOURCES, MAX_ID_LENGTH, MAX_PLUGIN_CONFIG_SIZE, MAX_RETRIES,
-    MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, RetryConfig,
+    MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, RetryConfig, digest_bound_resource_id,
 };
 use crate::modes::mesh::config::{
     AppProtocol, MeshService, MeshWaypointBinding, MeshWaypointServiceRef, ServicePort,
@@ -56,8 +56,8 @@ pub(super) use dispatch_budget::{
 
 // Use an absolute DNS name (trailing dot) so resolvers must query this exact
 // label and cannot append search domains from resolv.conf.
-const ZERO_WEIGHT_BACKEND_HOST: &str = "ferrum-zero-weight.invalid.";
-const ZERO_WEIGHT_BACKEND_PORT: u16 = 65535;
+pub(super) const ZERO_WEIGHT_BACKEND_HOST: &str = "ferrum-zero-weight.invalid.";
+pub(super) const ZERO_WEIGHT_BACKEND_PORT: u16 = 65535;
 const GATEWAY_API_DISPATCH_PRECEDENCE_KEY: &str = "_ferrum_gateway_api_precedence";
 const GATEWAY_API_REDIRECT_REPLACE_PREFIX_MATCH_KEY: &str =
     "_ferrum_gateway_api_replace_prefix_match";
@@ -2319,6 +2319,12 @@ pub(crate) fn finalize_frontend_tls_certificates(acc: &mut K8sAccumulator) {
                     )
                 }
             };
+            acc.granted_references.record_listener_certificate(
+                &listener.key,
+                &namespace,
+                &owner,
+                cert_path,
+            );
             sources.push(FrontendTlsCertificateSource {
                 namespace,
                 gateway: owner,
@@ -3027,9 +3033,10 @@ pub(crate) fn route_conflicts<'a>(
             continue;
         }
         if object.kind == "TLSRoute" {
-            // TLSRoute arbitration is per physical listen_port + SNI hostname
-            // claim (matching `validate_stream_proxies()` uniqueness rules so
-            // competing TLSRoutes never invalidate the entire DP snapshot).
+            // TLSRoute arbitration is per serving namespace, listen_port and
+            // SNI hostname claim (matching `validate_stream_proxies()`
+            // uniqueness rules so competing TLSRoutes never invalidate the
+            // entire DP snapshot).
             tls_entries.push(TlsRouteConflictEntry {
                 candidate,
                 claims: tls_route_conflict_claims(object, acc),
@@ -3770,7 +3777,8 @@ fn tls_sni_hostnames_conflict(left: &str, right: &str) -> bool {
     }
 }
 
-/// Resolve competing `TLSRoute` SNI claims per numeric `listen_port`:
+/// Resolve competing `TLSRoute` SNI claims per `(serving namespace,
+/// listen_port)`:
 /// 1. Gateway API v1.5.1 listener hostname specificity (exact listener beats
 ///    wildcard listener beats catch-all listener, longer wildcard suffix wins
 ///    ties).
@@ -3779,9 +3787,14 @@ fn tls_sni_hostnames_conflict(left: &str, right: &str) -> bool {
 ///
 /// Mirrors `validate_stream_proxies()` uniqueness rules so two competing
 /// TLSRoutes never produce an overlapping DP snapshot, while preserving
-/// unaffected hostnames and listener attachments on partial overlap.
+/// unaffected hostnames and listener attachments on partial overlap. A data
+/// plane applies those rules to its own namespace's proxies only, so claims
+/// that materialize in different namespaces
+/// ([`route_effective_serving_namespace`]) never compete: a route must not lose
+/// a port to a route that another namespace's data plane serves.
 fn tls_route_conflicts(entries: &[TlsRouteConflictEntry]) -> Vec<GatewayApiRouteConflict> {
     struct TlsClaimGroup<'a> {
+        serving_namespace: &'a str,
         port: u16,
         hostname: String,
         best_listener_specificity: ListenerHostnameSpecificity,
@@ -3791,27 +3804,34 @@ fn tls_route_conflicts(entries: &[TlsRouteConflictEntry]) -> Vec<GatewayApiRoute
 
     let mut groups: Vec<TlsClaimGroup<'_>> = Vec::new();
     for entry in entries {
-        // Group one route's claims by `(port, hostname)` so multiple parentRef
-        // spellings reaching the same `(port, hostname)` win or lose together,
-        // taking the route's most specific listener for arbitration while
-        // reporting every losing parentRef key in status.
-        let mut by_port_host: BTreeMap<
-            (u16, String),
+        // Group one route's claims by `(serving namespace, port, hostname)` so
+        // multiple parentRef spellings reaching the same SNI slot win or lose
+        // together, taking the route's most specific listener for arbitration
+        // while reporting every losing parentRef key in status.
+        let mut by_sni_slot: BTreeMap<
+            (&str, u16, String),
             (ListenerHostnameSpecificity, Vec<GatewayApiRouteConflictKey>),
         > = BTreeMap::new();
         for (conflict_key, claim) in &entry.claims {
-            let slot = by_port_host
-                .entry((claim.port, claim.hostname.clone()))
+            let slot = by_sni_slot
+                .entry((
+                    claim.serving_namespace.as_str(),
+                    claim.port,
+                    claim.hostname.clone(),
+                ))
                 .or_insert_with(|| (claim.listener_specificity, Vec::new()));
             if claim.listener_specificity < slot.0 {
                 slot.0 = claim.listener_specificity;
             }
             slot.1.push(conflict_key.clone());
         }
-        for ((port, hostname), (best_listener_specificity, mut keys)) in by_port_host {
+        for ((serving_namespace, port, hostname), (best_listener_specificity, mut keys)) in
+            by_sni_slot
+        {
             keys.sort();
             keys.dedup();
             groups.push(TlsClaimGroup {
+                serving_namespace,
                 port,
                 hostname,
                 best_listener_specificity,
@@ -3827,17 +3847,25 @@ fn tls_route_conflicts(entries: &[TlsRouteConflictEntry]) -> Vec<GatewayApiRoute
             .then_with(|| compare_conflict_candidates(left.candidate, right.candidate))
             .then_with(|| left.candidate.resource.cmp(&right.candidate.resource))
             .then_with(|| {
-                (left.port, left.hostname.as_str()).cmp(&(right.port, right.hostname.as_str()))
+                (left.serving_namespace, left.port, left.hostname.as_str()).cmp(&(
+                    right.serving_namespace,
+                    right.port,
+                    right.hostname.as_str(),
+                ))
             })
     });
 
-    // Per physical listen_port: accepted `(hostname, owning_route)` claims.
-    let mut accepted_by_port: BTreeMap<u16, Vec<(String, K8sResourceKey)>> = BTreeMap::new();
+    // Per `(serving namespace, listen_port)`: accepted `(hostname,
+    // owning_route)` claims.
+    let mut accepted_by_port: BTreeMap<(&str, u16), Vec<(String, K8sResourceKey)>> =
+        BTreeMap::new();
     let mut conflicts = Vec::new();
 
     for group in groups {
         let route_key = &group.candidate.resource;
-        let port_claims = accepted_by_port.entry(group.port).or_default();
+        let port_claims = accepted_by_port
+            .entry((group.serving_namespace, group.port))
+            .or_default();
         if let Some((_, winner)) = port_claims.iter().find(|(existing_host, owner)| {
             owner != route_key && tls_sni_hostnames_conflict(existing_host, &group.hostname)
         }) {
@@ -4305,6 +4333,11 @@ fn upsert_http_route_resources(
             continue;
         }
         if let Some(merged_into) = merge_http_route_proxy(acc, &proxy, &route_plugins, route_kind) {
+            // A merged claim that has a default backend replaces the proxy's.
+            if contribution.has_default {
+                acc.gateway_api_route_proxy_default_owners
+                    .insert(merged_into.clone(), route_key.clone());
+            }
             // The claim materializes through the proxy it collapsed into, so
             // credit that proxy: withdrawing the survivor must take the merged
             // claim's status down with it.
@@ -4632,14 +4665,33 @@ fn append_dispatch_rules(plugin: &mut PluginConfig, rules: Vec<Value>) {
     }
 }
 
-pub(super) fn finalize_dispatch_plugin_precedence(plugins: &mut [PluginConfig]) {
+/// Put the rules of every `mesh_route_dispatch` plugin in their final order.
+pub(super) fn sort_dispatch_plugins(plugins: &mut [PluginConfig]) {
     for plugin in plugins {
-        if plugin.plugin_name != "mesh_route_dispatch" {
-            continue;
+        if plugin.plugin_name == "mesh_route_dispatch" {
+            sort_dispatch_rules(plugin);
         }
-        sort_dispatch_rules(plugin);
-        strip_dispatch_rule_precedence(plugin);
     }
+}
+
+/// Remove the ordering metadata from every `mesh_route_dispatch` rule. Call
+/// after [`sort_dispatch_plugins`].
+pub(super) fn strip_dispatch_plugin_precedence(plugins: &mut [PluginConfig]) {
+    for plugin in plugins {
+        if plugin.plugin_name == "mesh_route_dispatch" {
+            strip_dispatch_rule_precedence(plugin);
+        }
+    }
+}
+
+/// `(namespace, name)` of the route a dispatch rule was translated from, while
+/// the rule still carries its ordering metadata.
+pub(super) fn dispatch_rule_source_route(rule: &Value) -> Option<(&str, &str)> {
+    let metadata = rule.get(GATEWAY_API_DISPATCH_PRECEDENCE_KEY)?;
+    Some((
+        metadata.get("namespace")?.as_str()?,
+        metadata.get("name")?.as_str()?,
+    ))
 }
 
 pub(super) fn dispatch_rule_internal_metadata_present(plugins: &[PluginConfig]) -> bool {
@@ -6715,12 +6767,13 @@ fn resource_suffix_component(value: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// HTTPRoute/GRPCRoute proxy or upstream id materialized in `config_namespace`.
+/// Id of a proxy or upstream that the route-owning `object` (a Gateway API
+/// route or a VirtualService) materializes in `config_namespace`.
 ///
-/// A route materialized in its own namespace keeps the readable
+/// An object materialized in its own namespace keeps the readable
 /// [`resource_id`]; one materialized in its parent's namespace gets a
 /// source-bound id so another tenant's route cannot claim the same key.
-fn http_route_resource_id(
+pub(super) fn route_resource_id(
     readable_prefix: &str,
     object: &K8sObject,
     config_namespace: &str,
@@ -6734,13 +6787,13 @@ fn http_route_resource_id(
             &object.metadata.name,
             suffix,
         );
-        // A long route name plus a per-listener or per-host suffix can pass
-        // `MAX_ID_LENGTH - reserved_len` (234 characters for HTTP/gRPC route
+        // A long object name plus a per-listener, per-host or per-match suffix
+        // can pass `MAX_ID_LENGTH - reserved_len` (234 characters for HTTP/gRPC
         // proxy ids with the 20-byte derived plugin id prefix reservation, 254
-        // for upstream ids with `reserved_len == 0`), and a data plane refuses
-        // the whole snapshot over one oversized id. Past the budget, fall back
-        // to the length-bounded, digest-bound form (it contains `__`, which a
-        // plain id never does).
+        // for L4 proxy and upstream ids with `reserved_len == 0`), and a data
+        // plane refuses the whole snapshot over one oversized id. Past the
+        // budget, fall back to the length-bounded, digest-bound form (it
+        // contains `__`, which a plain id never does).
         if id.len().saturating_add(reserved_len) <= MAX_ID_LENGTH {
             return id;
         }
@@ -7954,7 +8007,7 @@ fn http_route_resources(
                     None,
                     route_namespace_suffix.as_deref(),
                 );
-                let upstream_id = http_route_resource_id(
+                let upstream_id = route_resource_id(
                     "gwapi-route-upstream",
                     object,
                     config_namespace,
@@ -8039,7 +8092,7 @@ fn http_route_resources(
                         || suffix.clone(),
                         |host_suffix| format!("{suffix}-{host_suffix}"),
                     );
-                    let proxy_id = http_route_resource_id(
+                    let proxy_id = route_resource_id(
                         "gwapi-route",
                         object,
                         config_namespace,
@@ -9364,6 +9417,11 @@ fn gateway_match_path_prefix(match_entry: &Value) -> Option<&str> {
     Some(path.get("value").and_then(Value::as_str).unwrap_or("/"))
 }
 
+/// The action of a rule none of whose backends a `ReferenceGrant` permits.
+pub(super) fn backend_ref_not_permitted_fault() -> Value {
+    backend_ref_fault_value_with_percentage(BackendRefFaultReason::RefNotPermitted, 100.0)
+}
+
 fn backend_ref_fault_value_with_percentage(
     reason: BackendRefFaultReason,
     percentage: f64,
@@ -9644,6 +9702,15 @@ fn route_backends(
                 ),
             )
         })?;
+        acc.record_granted_backends(
+            object,
+            backend_kind,
+            &backend_namespace,
+            backend_name,
+            endpoint_backends
+                .iter()
+                .map(|backend| (backend.host.as_str(), backend.port)),
+        );
         if pin_session_endpoints
             && backend_kind == super::backend_ref::BackendKind::Service
             && endpoint_backends
@@ -10048,23 +10115,13 @@ fn l4_route_proxies_for_namespace(
                 &format!("rules[{rule_index}].backendRefs"),
                 resolved.backends.len(),
             )?;
-            let upstream_id = if config_namespace == object.metadata.namespace {
-                resource_id(
-                    "gwapi-l4-upstream",
-                    &object.metadata.namespace,
-                    &object.metadata.name,
-                    &rule_suffix,
-                )
-            } else {
-                gateway_api_source_bound_id(
-                    "gwapi-l4-upstream",
-                    &object.kind,
-                    &object.metadata.namespace,
-                    &object.metadata.name,
-                    &rule_suffix,
-                    0,
-                )
-            };
+            let upstream_id = route_resource_id(
+                "gwapi-l4-upstream",
+                object,
+                config_namespace,
+                &rule_suffix,
+                0,
+            );
             // A second route object deriving this key must not replace the
             // owner's weighted backend set.
             if let Some(key) = namespaced_resource_key(config_namespace, upstream_id.as_str())
@@ -10108,21 +10165,7 @@ fn l4_route_proxies_for_namespace(
             );
             // Every L4 route kind shares one id rule: readable in its own
             // namespace, source-bound when materialized in a parent's.
-            let id = if config_namespace == object.metadata.namespace {
-                resource_id(
-                    "gwapi-l4",
-                    &object.metadata.namespace,
-                    &object.metadata.name,
-                    &suffix,
-                )
-            } else {
-                gateway_api_l4_proxy_id(
-                    &object.kind,
-                    &object.metadata.namespace,
-                    &object.metadata.name,
-                    &suffix,
-                )
-            };
+            let id = route_resource_id("gwapi-l4", object, config_namespace, &suffix, 0);
             // A second route object deriving this key must not replace the
             // owner's proxy (`upsert_proxy` would, silently).
             if let Some(key) = namespaced_resource_key(config_namespace, id.as_str())
@@ -10190,24 +10233,13 @@ fn l4_route_proxies_for_namespace(
     Ok(proxies)
 }
 
-const GATEWAY_API_L4_PROXY_ID_DIGEST_HEX_LEN: usize = 16;
-const GATEWAY_API_L4_PROXY_ID_DIGEST_SUFFIX_LEN: usize = 2 + GATEWAY_API_L4_PROXY_ID_DIGEST_HEX_LEN;
-
 /// Longest id prefix the translator derives from an HTTP/gRPC route proxy id
-/// (`istio-vs-resp-xform-{proxy_id}`). Route proxy ids reserve `reserved_len`
-/// bytes for it so the derived plugin ids stay within `MAX_ID_LENGTH` (a
-/// 234-character threshold for plain route proxy ids vs 254 when
-/// `reserved_len == 0`).
-const GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN: usize = "istio-vs-resp-xform-".len();
-
-fn gateway_api_l4_proxy_id(
-    route_kind: &str,
-    namespace: &str,
-    route_name: &str,
-    suffix: &str,
-) -> String {
-    gateway_api_source_bound_id("gwapi-l4", route_kind, namespace, route_name, suffix, 0)
-}
+/// (`istio-vs-resp-xform-{proxy_id}`), a VirtualService `http[]` proxy id
+/// included. Route proxy ids reserve `reserved_len` bytes for it so the derived
+/// plugin ids stay within `MAX_ID_LENGTH` (a 234-character threshold for plain
+/// route proxy ids vs 254 when `reserved_len == 0`).
+pub(super) const GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN: usize =
+    "istio-vs-resp-xform-".len();
 
 /// Resource id for a route object materialized OUTSIDE its own namespace, or
 /// whose plain same-namespace id plus `reserved_len` would exceed
@@ -10241,21 +10273,10 @@ fn gateway_api_source_bound_id(
         suffix.len(),
         suffix
     );
-    let digest = hex::encode(crate::fips::approved::Sha256::digest(identity.as_bytes()));
-    let mut readable = resource_id(readable_prefix, namespace, route_name, suffix);
-    let readable_budget = MAX_ID_LENGTH
-        .saturating_sub(GATEWAY_API_L4_PROXY_ID_DIGEST_SUFFIX_LEN)
-        .saturating_sub(reserved_len);
-    if readable.len() > readable_budget {
-        let mut end = readable_budget;
-        while end > 0 && !readable.is_char_boundary(end) {
-            end -= 1;
-        }
-        readable.truncate(end);
-    }
-    format!(
-        "{readable}__{}",
-        &digest[..GATEWAY_API_L4_PROXY_ID_DIGEST_HEX_LEN]
+    digest_bound_resource_id(
+        resource_id(readable_prefix, namespace, route_name, suffix),
+        &identity,
+        reserved_len,
     )
 }
 
@@ -10638,15 +10659,23 @@ fn l4_rule_backends(
             })?
         }
     };
+    let host = super::backend_ref::backend_dns_name(
+        backend_kind,
+        backend_name,
+        &backend_namespace,
+        &acc.options.cluster_domain,
+    );
+    acc.record_granted_backends(
+        object,
+        backend_kind,
+        &backend_namespace,
+        backend_name,
+        [(host.as_str(), backend_port)],
+    );
     Ok(Some(L4RuleBackends {
         fallback_listen_port: backend_port,
         backends: vec![RouteBackend {
-            host: super::backend_ref::backend_dns_name(
-                backend_kind,
-                backend_name,
-                &backend_namespace,
-                &acc.options.cluster_domain,
-            ),
+            host,
             port: backend_port,
             weight: 1,
             service_namespace: None,
@@ -10747,7 +10776,7 @@ fn udp_rule_backends(
         // `classify_backend_kind_for_route`: UDPRoute rejects ServiceImport
         // (and every other non-Service kind) as InvalidKind before any
         // ReferenceGrant can authorize it, matching `ResolvedRefs` status.
-        let (_, backend_namespace) =
+        let (backend_kind, backend_namespace) =
             checked_backend_namespace(object, backend_ref, acc, object.kind.as_str())?;
         if weight == 0 {
             skipped_zero += 1;
@@ -10765,12 +10794,20 @@ fn udp_rule_backends(
             || (acc.service_exists(&backend_namespace, backend_name)
                 && acc.service_port_exists(&backend_namespace, backend_name, backend_port));
         if serviceable {
+            let host = service_dns_name(
+                backend_name,
+                &backend_namespace,
+                &acc.options.cluster_domain,
+            );
+            acc.record_granted_backends(
+                object,
+                backend_kind,
+                &backend_namespace,
+                backend_name,
+                [(host.as_str(), backend_port)],
+            );
             backends.push(RouteBackend {
-                host: service_dns_name(
-                    backend_name,
-                    &backend_namespace,
-                    &acc.options.cluster_domain,
-                ),
+                host,
                 port: backend_port,
                 weight,
                 service_namespace: Some(backend_namespace.clone()),

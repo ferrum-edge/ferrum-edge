@@ -157,6 +157,12 @@ impl Handshake {
         first_handshake.set_handled();
 
         for (handshake, source_buf) in iter {
+            // A datagram can hold fragments of several messages, so one of the next
+            // message can come before the last one of this message.
+            if handshake.header.message_seq != first_handshake.header.message_seq {
+                continue;
+            }
+
             if handshake.header.msg_type != first_handshake.header.msg_type {
                 break;
             }

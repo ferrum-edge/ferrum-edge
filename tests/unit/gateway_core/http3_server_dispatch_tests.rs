@@ -4851,20 +4851,36 @@ const H3_STANDALONE_FIN: &str = concat!(
     "stream.finish(),\"finish\").await.map_err(anyhow::Error::new)?;"
 );
 
-const H3_REQUEST_FIN_ENTRY_POINTS: [(&str, &str, &str, &str, &str); 5] = [
+/// The end of a pooled upload: the FIN landed, so the upload is complete.
+const H3_UPLOAD_COMPLETED: &str = "upload.completed=true;Ok::<(),H3PoolError>(())";
+
+/// A pooled upload runs in one `uploaded` future and this settles its result: a
+/// backend that stopped the upload early may have answered, every other failure
+/// propagates. A request whose body the caller still holds may be replayed.
+const H3_BUFFERED_UPLOAD_SETTLED: &str =
+    "upload.settle(uploaded).map_err(H3PoolError::with_replayable_body)?;drop(upload);";
+
+const H3_STREAMED_UPLOAD_SETTLED: &str = "upload.settle(uploaded)?;drop(upload);";
+
+/// `(label, region start, region end, FIN, what follows the FIN, how the upload
+/// future is settled)`. The standalone client has no upload future.
+#[allow(clippy::type_complexity)]
+const H3_REQUEST_FIN_ENTRY_POINTS: [(&str, &str, &str, &str, &str, Option<&str>); 5] = [
     (
         "pooled buffered request",
         "async fn do_request(",
         "fn construct_streaming_request<'a>(",
         H3_BUFFERED_UPLOAD_FIN,
-        "upload.completed=true;drop(upload);",
+        H3_UPLOAD_COMPLETED,
+        Some(H3_BUFFERED_UPLOAD_SETTLED),
     ),
     (
         "pooled streaming-response request",
         "async fn do_request_streaming(",
         "async fn do_request_streaming_body(",
         H3_AUTHORIZED_UPLOAD_FIN,
-        "upload.completed=true;drop(upload);",
+        H3_UPLOAD_COMPLETED,
+        Some(H3_BUFFERED_UPLOAD_SETTLED),
     ),
     (
         "standalone Http3Client::request",
@@ -4872,23 +4888,26 @@ const H3_REQUEST_FIN_ENTRY_POINTS: [(&str, &str, &str, &str, &str); 5] = [
         "\n}\n\n/// Create a shared QUIC endpoint",
         H3_STANDALONE_FIN,
         "letresponse=recv_h3_final_response(&mutstream).await?;",
+        None,
     ),
     (
         "streaming request body",
         "async fn do_request_streaming_body(",
         "async fn do_open_bidi_backend_stream(",
         H3_AUTHORIZED_UPLOAD_FIN,
-        concat!(
-            "upload_complete.store(true,Ordering::Release);",
-            "upload.completed=true;drop(upload);"
-        ),
+        H3_UPLOAD_COMPLETED,
+        Some(concat!(
+            "upload.settle(uploaded)?;drop(upload);",
+            "upload_complete.store(true,Ordering::Release);"
+        )),
     ),
     (
         "incoming request body",
         "async fn forward_incoming_body_and_read_response(",
         "pub(crate) async fn request_streaming_body_under_authorization<",
         H3_AUTHORIZED_UPLOAD_FIN,
-        "upload.completed=true;drop(upload);",
+        H3_UPLOAD_COMPLETED,
+        Some(H3_STREAMED_UPLOAD_SETTLED),
     ),
 ];
 
@@ -4896,6 +4915,7 @@ fn h3_request_fin_is_awaited_before_completion(
     function: &str,
     fin: &str,
     completion: &str,
+    settled: Option<&str>,
 ) -> bool {
     let compact = compact_code(function);
     let Some(open_at) = compact.find('{') else {
@@ -4905,14 +4925,38 @@ fn h3_request_fin_is_awaited_before_completion(
         return false;
     };
     let completed_fin = format!("{fin}{completion}");
+    // Where the FIN is a direct statement: the upload future when the entry
+    // point has one, which must then be awaited and settled as a direct
+    // statement of the function itself.
+    let upload_scope = match settled {
+        Some(settled) => {
+            let upload = "letuploaded=async";
+            let Some(upload_at) = body.find(upload) else {
+                return false;
+            };
+            let Some((scope, _)) = source_group(body, upload_at + upload.len()) else {
+                return false;
+            };
+            let settled_upload = format!("{upload}{{{scope}}}.await;{settled}");
+            if !scope.ends_with(&completed_fin) || !direct_source_statement(body, &settled_upload) {
+                return false;
+            }
+            scope
+        }
+        None => body,
+    };
     body.matches(".finish()").count() == 1
-        && direct_source_statement(body, &completed_fin)
+        && direct_source_statement(upload_scope, &completed_fin)
         && [
             "upload.completed=true;",
             "upload_complete.store(true,Ordering::Release);",
         ]
         .iter()
-        .all(|&marker| body.matches(marker).count() == completion.matches(marker).count())
+        .all(|&marker| {
+            body.matches(marker).count()
+                == completion.matches(marker).count()
+                    + settled.map_or(0, |settled| settled.matches(marker).count())
+        })
 }
 
 #[test]
@@ -4987,10 +5031,10 @@ fn every_h3_request_fin_is_awaited_and_error_propagated_before_upload_completion
     // All three buffered entrypoints plus both streaming-upload siblings.
     // Match a complete statement in each function's own body, including the
     // await/error chain and completion, so `let _` cannot drop either result.
-    for (label, start, end, fin, completion) in H3_REQUEST_FIN_ENTRY_POINTS {
+    for (label, start, end, fin, completion, settled) in H3_REQUEST_FIN_ENTRY_POINTS {
         let function = source_region(client, start, end);
         assert!(
-            h3_request_fin_is_awaited_before_completion(function, fin, completion),
+            h3_request_fin_is_awaited_before_completion(function, fin, completion, settled),
             "{label} must await its watermark/authorization-bound FIN, propagate failure, \
              and only then complete its upload"
         );
@@ -5000,10 +5044,10 @@ fn every_h3_request_fin_is_awaited_and_error_propagated_before_upload_completion
 #[test]
 fn the_h3_fin_source_guard_rejects_watermark_await_and_completion_bypasses() {
     let client = include_str!("../../../src/http3/client.rs");
-    for (label, start, end, fin, completion) in H3_REQUEST_FIN_ENTRY_POINTS {
+    for (label, start, end, fin, completion, settled) in H3_REQUEST_FIN_ENTRY_POINTS {
         let function = compact_code(source_region(client, start, end));
         assert!(h3_request_fin_is_awaited_before_completion(
-            &function, fin, completion
+            &function, fin, completion, settled
         ));
         let future = fin.split(".await").next().expect("FIN future");
         for (mutation, replacement) in [
@@ -5019,7 +5063,7 @@ fn the_h3_fin_source_guard_rejects_watermark_await_and_completion_bypasses() {
             let mutated = function.replacen(fin, &replacement, 1);
             assert_ne!(mutated, function, "mutation must change {mutation}");
             assert!(
-                !h3_request_fin_is_awaited_before_completion(&mutated, fin, completion),
+                !h3_request_fin_is_awaited_before_completion(&mutated, fin, completion, settled),
                 "{label}: the source guard must reject {mutation}"
             );
         }
@@ -5028,7 +5072,7 @@ fn the_h3_fin_source_guard_rejects_watermark_await_and_completion_bypasses() {
                 function.replacen(fin, &fin.replace("(auth,", "(H3Authorization::none(),"), 1);
             assert_ne!(mutated, function);
             assert!(!h3_request_fin_is_awaited_before_completion(
-                &mutated, fin, completion
+                &mutated, fin, completion, settled
             ));
         }
         let mutated = function.replacen(
@@ -5038,12 +5082,27 @@ fn the_h3_fin_source_guard_rejects_watermark_await_and_completion_bypasses() {
         );
         assert_ne!(mutated, function);
         assert!(!h3_request_fin_is_awaited_before_completion(
-            &mutated, fin, completion
+            &mutated, fin, completion, settled
         ));
+        if let Some(settled) = settled {
+            // An upload that failed must not go on to the response read.
+            let mutated = function.replacen(
+                settled,
+                &format!("let_=upload.settle(uploaded);{settled}"),
+                1,
+            );
+            assert_ne!(mutated, function);
+            assert!(!h3_request_fin_is_awaited_before_completion(
+                &mutated,
+                fin,
+                completion,
+                Some(settled)
+            ));
+        }
         if completion.contains("upload.completed=true;") {
             let mutated = function.replacen(fin, &format!("upload.completed=true;{fin}"), 1);
             assert!(!h3_request_fin_is_awaited_before_completion(
-                &mutated, fin, completion
+                &mutated, fin, completion, settled
             ));
         }
     }

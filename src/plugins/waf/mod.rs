@@ -26,6 +26,7 @@ mod rules;
 mod scan;
 mod stream;
 mod websocket;
+mod xml_text;
 
 use crate::plugins::utils::log_sampling::warn_sampled;
 

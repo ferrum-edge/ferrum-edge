@@ -32,6 +32,9 @@ The script performs these checks:
    bounded topology metrics and recover only after the original routes are
    restored.
 4. **BPF evidence** — collects BPF program/link/map evidence with `bpftool`.
+   Once the workload pods are enrolled, a process in `dst-a` must get `EPERM`
+   when it binds the outbound capture port, on loopback and on the wildcard
+   address, while another port still binds.
 5. **Policy datapath** — creates same-node and cross-node source/destination
    pods, verifies `src-a` Service ClusterIP traffic is admitted, and verifies
    `src-b` Service ClusterIP and direct Pod-IP attempts are rejected by the live
