@@ -73,10 +73,14 @@ fn passthrough_listener(hostname: Option<&str>) -> Value {
 }
 
 fn gateway(namespace: &str, listener_hostname: Option<&str>) -> K8sObject {
+    named_gateway(namespace, "edge", listener_hostname)
+}
+
+fn named_gateway(namespace: &str, name: &str, listener_hostname: Option<&str>) -> K8sObject {
     object(
         "Gateway",
         namespace,
-        "edge",
+        name,
         "2026-01-01T00:00:00Z",
         json!({
             "gatewayClassName": "ferrum",
@@ -134,7 +138,9 @@ fn row(namespace: &str, hosts: &[&str], backend: &str) -> (String, Vec<String>, 
     )
 }
 
-/// The status of one condition on the route parent in `parent_namespace`.
+/// One condition of the route parent in `parent_namespace`, as
+/// `"{status}/{reason}"`: a route that never attached is not programmed either,
+/// and only the reason tells it from one that lost a conflict.
 fn parent_condition(
     objects: &[K8sObject],
     translation: &K8sTranslation,
@@ -155,12 +161,16 @@ fn parent_condition(
         .find(|parent| parent["parentRef"]["namespace"] == parent_namespace)
         .unwrap_or_else(|| panic!("no parent in {parent_namespace}: {parents:?}"));
     let conditions = parent["conditions"].as_array().expect("parent conditions");
-    conditions
+    let condition = conditions
         .iter()
         .find(|condition| condition["type"] == condition_type)
-        .and_then(|condition| condition["status"].as_str())
-        .unwrap_or_else(|| panic!("no {condition_type} in {conditions:?}"))
-        .to_string()
+        .unwrap_or_else(|| panic!("no {condition_type} in {conditions:?}"));
+    let field = |name: &str| {
+        condition[name]
+            .as_str()
+            .unwrap_or_else(|| panic!("no {name} in {condition:?}"))
+    };
+    format!("{}/{}", field("status"), field("reason"))
 }
 
 fn reversed(objects: &[K8sObject]) -> Vec<K8sObject> {
@@ -223,7 +233,7 @@ fn tls_routes_of_two_serving_namespaces_keep_the_same_port_and_hostname() {
             for route in [("team-a", "older"), ("team-b", "newer")] {
                 assert_eq!(
                     parent_condition(&objects, &translation, route, route.0, "Programmed"),
-                    "True",
+                    "True/Programmed",
                     "{label}, {order}: {route:?}"
                 );
             }
@@ -269,9 +279,10 @@ fn a_tls_route_that_loses_in_one_serving_namespace_keeps_the_other() {
             "{order}"
         );
         let spanning = ("team-b", "spanning");
-        for (parent, programmed, conflicted) in
-            [("team-b", "True", "False"), ("infra", "False", "True")]
-        {
+        for (parent, programmed, conflicted) in [
+            ("team-b", "True/Programmed", "False/NoConflicts"),
+            ("infra", "False/Conflicted", "True/Conflicted"),
+        ] {
             assert_eq!(
                 parent_condition(&objects, &translation, spanning, parent, "Programmed"),
                 programmed,
@@ -288,9 +299,11 @@ fn a_tls_route_that_loses_in_one_serving_namespace_keeps_the_other() {
 
 #[test]
 fn a_listenerset_tls_route_still_competes_in_its_gateways_namespace() {
-    // The ListenerSet lives in `team-a`, but its listener is served by the
-    // `infra` Gateway, so its route shares that data plane's port with the
-    // Gateway's own route.
+    // The ListenerSet lives in `team-a`, but a Gateway in `infra` serves its
+    // listener, so its route shares that data plane's port with a route of
+    // another `infra` Gateway. It has to be another Gateway: a ListenerSet
+    // listener that overlaps its own parent Gateway's hostname is refused with
+    // `HostnameConflict`, and its routes never attach.
     let listenerset = object(
         "ListenerSet",
         "team-a",
@@ -300,23 +313,17 @@ fn a_listenerset_tls_route_still_competes_in_its_gateways_namespace() {
             "parentRef": {
                 "group": "gateway.networking.k8s.io",
                 "kind": "Gateway",
-                "name": "edge",
+                "name": "shared",
                 "namespace": "infra"
             },
             "listeners": [passthrough_listener(Some("*.example.com"))]
         }),
     );
-    let objects = vec![
+    let without_rival = vec![
         gateway_class(),
         gateway("infra", Some("db.example.com")),
+        named_gateway("infra", "shared", Some("shared.example.net")),
         listenerset,
-        tls_route(
-            "infra",
-            "gateway-route",
-            "2026-01-03T00:00:00Z",
-            json!([gateway_parent("infra")]),
-            &["db.example.com"],
-        ),
         tls_route(
             "team-a",
             "set-route",
@@ -331,7 +338,33 @@ fn a_listenerset_tls_route_still_competes_in_its_gateways_namespace() {
             &["db.example.com"],
         ),
     ];
+    let set_route = ("team-a", "set-route");
 
+    // On its own, the route is attached and served by `infra`.
+    let translation = translate_k8s_objects(&without_rival, options()).expect("translation");
+    assert_eq!(
+        served(&translation),
+        vec![row("infra", &["db.example.com"], "svc-set-route.team-a")]
+    );
+    assert_eq!(
+        parent_condition(
+            &without_rival,
+            &translation,
+            set_route,
+            "team-a",
+            "Programmed"
+        ),
+        "True/Programmed"
+    );
+
+    let mut objects = without_rival;
+    objects.push(tls_route(
+        "infra",
+        "gateway-route",
+        "2026-01-03T00:00:00Z",
+        json!([gateway_parent("infra")]),
+        &["db.example.com"],
+    ));
     for (order, objects) in [
         ("forward", objects.clone()),
         ("reversed", reversed(&objects)),
@@ -344,16 +377,25 @@ fn a_listenerset_tls_route_still_competes_in_its_gateways_namespace() {
             "{order}"
         );
         assert_eq!(translation.config.validate_stream_proxies(), Ok(()));
-        let set_route = ("team-a", "set-route");
-        assert_eq!(
-            parent_condition(&objects, &translation, set_route, "team-a", "Programmed"),
-            "False",
-            "{order}"
-        );
-        assert_eq!(
-            parent_condition(&objects, &translation, set_route, "team-a", "Conflicted"),
-            "True",
-            "{order}"
-        );
+        for (route, parent, programmed, conflicted) in [
+            (
+                ("infra", "gateway-route"),
+                "infra",
+                "True/Programmed",
+                "False/NoConflicts",
+            ),
+            (set_route, "team-a", "False/Conflicted", "True/Conflicted"),
+        ] {
+            assert_eq!(
+                parent_condition(&objects, &translation, route, parent, "Programmed"),
+                programmed,
+                "{order}: {route:?}"
+            );
+            assert_eq!(
+                parent_condition(&objects, &translation, route, parent, "Conflicted"),
+                conflicted,
+                "{order}: {route:?}"
+            );
+        }
     }
 }
