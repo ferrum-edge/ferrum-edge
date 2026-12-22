@@ -1065,7 +1065,9 @@ fn udp_route_two_weighted_backends_materialize_one_weighted_upstream() {
     );
 }
 
-/// A `TCPRoute`, `TLSRoute` or `UDPRoute` dials its backends directly.
+/// A `TCPRoute`, `TLSRoute` or `UDPRoute` dials its backends directly. Only a
+/// `UDPRoute` rule becomes an upstream; the other two dial one backend, so no
+/// target can ask them for another transport.
 #[test]
 fn weighted_l4_routes_hold_only_targets_a_stream_proxy_dials() {
     let legs = json!([
@@ -1077,19 +1079,30 @@ fn weighted_l4_routes_hold_only_targets_a_stream_proxy_dials() {
         "hostnames": ["db.example.com"],
         "rules": [{"backendRefs": legs.clone()}]
     });
-    for objects in [
-        vec![l4_route("TCPRoute", "tcp", tcp)],
-        vec![l4_route("TLSRoute", "tls", tls)],
-        udp_lab(weighted_rule(legs)).to_vec(),
+    for route in [
+        l4_route("TCPRoute", "tcp", tcp),
+        l4_route("TLSRoute", "tls", tls),
     ] {
-        let result = translate_k8s_objects(&objects, options()).expect("translation succeeds");
-        let targets = ferrum_edge::_test_support::stream_proxy_targets_for_test(&result.config);
-        assert_eq!(targets.len(), 2, "one proxy with two targets: {targets:?}");
-        assert!(
-            targets.iter().all(|(_, refusal)| refusal.is_none()),
-            "{targets:?}"
+        let kind = route.kind.clone();
+        let result = translate_k8s_objects(&[route], options()).expect("translation succeeds");
+        assert_eq!(result.config.proxies.len(), 1, "{kind}");
+        let proxy = &result.config.proxies[0];
+        assert_eq!(
+            proxy.backend_host, "backend-a.default.svc.cluster.local",
+            "{kind}"
         );
+        assert_eq!(proxy.upstream_id, None, "{kind}");
+        assert!(result.config.upstreams.is_empty(), "{kind}");
     }
+
+    let udp = udp_lab(weighted_rule(legs));
+    let result = translate_k8s_objects(&udp, options()).expect("translation succeeds");
+    let targets = ferrum_edge::_test_support::stream_proxy_targets_for_test(&result.config);
+    assert_eq!(targets.len(), 2, "one proxy with two targets: {targets:?}");
+    assert!(
+        targets.iter().all(|(_, refusal)| refusal.is_none()),
+        "{targets:?}"
+    );
 }
 
 #[test]
