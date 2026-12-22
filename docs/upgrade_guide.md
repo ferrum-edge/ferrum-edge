@@ -386,6 +386,68 @@ set equal weights before upgrading and shift them afterwards. To keep a
 discovered endpoint in rotation for new keys, publish a positive weight for it
 instead of `0`.
 
+### TCP and TLS VirtualService routes apply in their own namespace
+
+**Breaking.** A VirtualService `tcp[]` or `tls[]` route opens a listening port
+in the data plane that serves it. 1.1.1 applied such a route in every namespace
+its `exportTo` admits, which is every namespace when `exportTo` is omitted. It
+now applies:
+
+- on the `mesh` gateway (the default): only in the VirtualService's own
+  namespace. `exportTo` can still withhold it, but no longer extends it.
+- on a named gateway (`gateways: [infra/edge]`): only in that gateway's
+  namespace, on data planes with `FERRUM_STREAM_GATEWAY_REF=infra/edge`. When it
+  cannot share a port with a route of that namespace, that namespace's route is
+  kept, whichever is older.
+
+A route to a destination in another namespace is unaffected; what matters is
+where the clients are. `http[]` routes are unaffected.
+
+A stream route that cannot be served no longer affects the rest of a mesh data
+plane. These routes are left out one by one, where 1.1.1 refused the complete
+configuration or did not start:
+
+- a route on a port the data plane uses or reserves. This includes `8000`,
+  `8443`, `9000` and `9443` unless you moved `FERRUM_PROXY_HTTP_PORT`,
+  `FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` or
+  `FERRUM_ADMIN_HTTPS_PORT`;
+- a VirtualService route on a port of the sidecar's own workload, on that
+  workload's sidecar only. A `mysql:3306` route keeps working from every other
+  pod of the namespace and no longer competes with mysql for its port;
+- a VirtualService route on a port another listener of the data plane serves;
+- a NodeWaypoint DTLS Service while the node has no DTLS certificate, or while
+  its PeerAuthentication is `STRICT` and the node has no DTLS client CA. A
+  listener that was running for it stops;
+- a route whose port cannot be opened. It is retried in the background, and
+  the pod is ready without it. An east-west gateway still needs its own
+  listener to be ready. A `dp` mode gateway is also ready without a
+  VirtualService `tcp[]`/`tls[]` listener it cannot open; every other listener
+  still decides its readiness.
+
+A route whose `gateways` do not include the process's
+`FERRUM_STREAM_GATEWAY_REF` used to open a port and refuse every connection. It
+now opens none, in every mode.
+
+**Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
+routes and clients in another namespace, and monitoring that relied on a mesh
+pod being unready while a stream port could not be opened.
+
+**How to check.** Before the upgrade, list VirtualServices with `spec.tcp` or
+`spec.tls` and look for clients in other namespaces. After it,
+`status.ferrum.translation.mesh_l4_routes` says where the `mesh` routes apply
+(`own_namespace`, or `none` when `exportTo` names only other namespaces), and
+`ferrum_mesh_stream_listeners_unopened` counts, by reason, the routes a data
+plane opens no listener for; each is named in its log.
+
+**How to fix.** Create the VirtualService in each namespace whose workloads use
+the route. Declare your workloads' `containerPort`s, so that their sidecars know
+which ports are theirs. Move a route that is refused with `own_port` to another
+port.
+
+**Upgrade order.** Where a route applies is decided by the control plane, so
+that part changes when the control plane is upgraded. Leaving out a route that
+cannot be served is decided by each data plane, with any control plane version.
+
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
 **Who is affected:** a deployment in any mode that sets one of these keys (in

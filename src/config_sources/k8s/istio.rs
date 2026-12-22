@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -5241,12 +5241,11 @@ fn expand_istio_sni_hosts(
     Ok(expanded)
 }
 
-fn l4_export_namespaces(
-    object: &K8sObject,
-    acc: &K8sAccumulator,
-) -> Result<(BTreeSet<String>, bool), K8sTranslateError> {
+/// The namespaces `spec.exportTo` makes a VirtualService's L4 routes visible
+/// in. `None` is public visibility (omitted, empty, or `*`).
+fn l4_export_namespaces(object: &K8sObject) -> Result<Option<BTreeSet<String>>, K8sTranslateError> {
     let Some(value) = object.spec.get("exportTo") else {
-        return Ok((acc.known_namespaces.iter().cloned().collect(), true));
+        return Ok(None);
     };
     let Some(entries) = value.as_array() else {
         return Err(invalid_resource(
@@ -5257,7 +5256,7 @@ fn l4_export_namespaces(
     // Istio treats an omitted/empty exportTo as public. Keep that distinction
     // from the mesh model's native empty-list convention at this boundary.
     if entries.is_empty() {
-        return Ok((acc.known_namespaces.iter().cloned().collect(), true));
+        return Ok(None);
     }
     if entries.len() > crate::proxy::stream_match::MAX_STREAM_MATCH_GATEWAYS {
         return Err(invalid_resource(
@@ -5278,10 +5277,7 @@ fn l4_export_namespaces(
             ));
         };
         match namespace {
-            "*" => {
-                public = true;
-                namespaces.extend(acc.known_namespaces.iter().cloned());
-            }
+            "*" => public = true,
             "." => {
                 namespaces.insert(object.metadata.namespace.clone());
             }
@@ -5296,66 +5292,63 @@ fn l4_export_namespaces(
             }
         }
     }
-    Ok((namespaces, public))
+    Ok((!public).then_some(namespaces))
 }
 
 /// Upper bound on how many L4 stream-proxy *candidates* one VirtualService may
-/// materialize from its `tcp[]` / `tls[]` routes **before** `exportTo`
-/// namespace projection.
+/// materialize from its `tcp[]` / `tls[]` routes **before** they are projected
+/// into the namespaces that serve them.
 ///
-/// This is the CRD-controlled fan-out: a hostile VirtualService author governs
-/// how many match ports / TLS matches a single resource expands into. The
-/// namespace count that projection later multiplies by is environmental
-/// (omitted/empty/`*` `exportTo` resolves to `known_namespaces`) rather than
-/// attacker-set. Kept at 64 as a conservative per-VS candidate ceiling,
+/// The author of one VirtualService sets how many match ports / TLS matches it
+/// expands into. Kept at 64 as a conservative per-VS candidate ceiling,
 /// independently tunable from
 /// [`crate::proxy::stream_match::MAX_STREAM_MATCH_ARMS`] (per-proxy arm
 /// criteria) and from [`MAX_PROJECTED_L4_PROXIES`] (post-projection product).
 pub const MAX_L4_CANDIDATE_PROXIES: usize = 64;
 
 /// Upper bound on how many stream proxies one VirtualService may materialize
-/// after L4 `exportTo` namespace projection (`candidates × export namespaces`).
+/// once each L4 candidate is projected into the namespaces that serve it: its
+/// own for `mesh`, and the namespace of every named gateway.
 ///
-/// Public or wildcard visibility expands each L4 candidate across every known
-/// export namespace. That namespace factor is environmental — omitted or empty
-/// `exportTo` (Istio's default) resolves to `known_namespaces`, which grows
-/// with every watched namespaced object — not a quantity a single CRD author
-/// directly sets. Without a product backstop, translation still owes
-/// O(candidates × namespaces) clones through validation and reload. 1024 is a
-/// conservative cluster-scale ceiling that still admits large but realistic
-/// multi-namespace meshes for ordinary single-route VirtualServices while
+/// How many namespaces are known or named in `exportTo` does not count: only a
+/// namespace a route is projected into does. Both remaining factors (match
+/// ports and named gateways) come from the one resource, so the product needs
+/// its own ceiling. 1024 admits large but realistic multi-gateway routes while
 /// remaining independently tunable from [`MAX_L4_CANDIDATE_PROXIES`].
 pub const MAX_PROJECTED_L4_PROXIES: usize = 1024;
 
 /// Project each L4 candidate (a stream proxy and the one match arm it was
-/// built from) into every namespace the VirtualService is visible to.
+/// built from) into the namespaces whose data planes serve it.
+///
+/// An L4 route opens a listener on its match port in every data plane it
+/// reaches, so `spec.exportTo` alone does not decide where it goes:
+///
+/// * the `mesh` arm goes only into the VirtualService's **own** namespace, as
+///   `http[]` routes do. Another namespace does not have to agree to a listener
+///   in its sidecars, and `exportTo` cannot stand in for that agreement: it is
+///   written by the exporting side;
+/// * a named-gateway arm goes only into that gateway's namespace, where only
+///   the data plane bound to that gateway opens it.
+///
+/// `spec.exportTo` narrows both and widens neither.
 fn project_l4_proxy_visibility(
     object: &K8sObject,
-    acc: &K8sAccumulator,
     proxies: Vec<(Proxy, crate::proxy::stream_match::StreamMatchArm)>,
     upstream_templates: Vec<crate::config::types::Upstream>,
 ) -> Result<(Vec<Proxy>, Vec<crate::config::types::Upstream>), K8sTranslateError> {
-    let (mut export_namespaces, public) = l4_export_namespaces(object, acc)?;
-    if public {
-        export_namespaces.insert(object.metadata.namespace.clone());
-        // A public VirtualService must reach a named gateway even when no
-        // other watched object happened to make that gateway namespace part of
-        // `known_namespaces` yet.
-        for gateway in proxies
-            .iter()
-            .flat_map(|(_, arm)| arm.gateways.iter())
-            .filter(|gateway| gateway.as_str() != crate::proxy::stream_match::MESH_GATEWAY_TOKEN)
-        {
-            if let Some((namespace, _)) = gateway.split_once('/') {
-                export_namespaces.insert(namespace.to_string());
-            }
-        }
-    }
+    use crate::proxy::stream_match::{MESH_GATEWAY_TOKEN, StreamMatchArm, StreamMatchCriteria};
+
+    let export_namespaces = l4_export_namespaces(object)?;
+    let visible_in = |namespace: &str| {
+        export_namespaces
+            .as_ref()
+            .is_none_or(|namespaces| namespaces.contains(namespace))
+    };
 
     // Bound the CRD-controlled candidate fan-out before multiplying by the
-    // environmental namespace set. `virtual_service_l4_candidate_count` already
-    // enforces the same ceiling pre-materialization; this is the projection-
-    // site fail-closed backstop on `proxies.len()`.
+    // serving namespaces. `virtual_service_l4_candidate_count` already enforces
+    // the same ceiling pre-materialization; this is the projection-site
+    // fail-closed backstop on `proxies.len()`.
     if proxies.len() > MAX_L4_CANDIDATE_PROXIES {
         return Err(invalid_resource(
             object,
@@ -5366,81 +5359,78 @@ fn project_l4_proxy_visibility(
         ));
     }
 
-    let projected_proxy_count = proxies
-        .len()
-        .checked_mul(export_namespaces.len())
-        .ok_or_else(|| invalid_resource(object, "VirtualService L4 projection count overflow"))?;
-    if projected_proxy_count > MAX_PROJECTED_L4_PROXIES {
-        return Err(invalid_resource(
-            object,
-            format!(
-                "VirtualService L4 visibility may project at most {} stream proxies",
-                MAX_PROJECTED_L4_PROXIES
-            ),
-        ));
-    }
-
-    let mut projected = Vec::with_capacity(projected_proxy_count);
+    let mut projected = Vec::with_capacity(proxies.len());
     let mut projected_upstreams = Vec::new();
     let mut emitted_upstream_keys = HashSet::new();
     for (proxy, arm) in proxies {
-        for namespace in &export_namespaces {
-            let mut criteria = crate::proxy::stream_match::StreamMatchCriteria {
-                arms: vec![arm.clone()],
-            };
-            let mut projected_arms = Vec::with_capacity(criteria.arms.len().saturating_mul(2));
-            for arm in criteria.arms.drain(..) {
-                if arm
-                    .gateways
-                    .iter()
-                    .any(|gateway| gateway == crate::proxy::stream_match::MESH_GATEWAY_TOKEN)
-                {
-                    let mut mesh_arm = arm.clone();
-                    mesh_arm.gateways =
-                        vec![crate::proxy::stream_match::MESH_GATEWAY_TOKEN.to_string()];
-                    projected_arms.push(mesh_arm);
-                }
+        // `BTreeMap` keeps the projected order deterministic, whatever order
+        // the gateways are listed in.
+        let mut arms_by_namespace: BTreeMap<&str, Vec<StreamMatchArm>> = BTreeMap::new();
+        let own_namespace = object.metadata.namespace.as_str();
+        if visible_in(own_namespace)
+            && arm
+                .gateways
+                .iter()
+                .any(|gateway| gateway == MESH_GATEWAY_TOKEN)
+        {
+            let mut mesh_arm = arm.clone();
+            mesh_arm.gateways = vec![MESH_GATEWAY_TOKEN.to_string()];
+            arms_by_namespace
+                .entry(own_namespace)
+                .or_default()
+                .push(mesh_arm);
+        }
+        let mut named_gateways: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for gateway in &arm.gateways {
+            if let Some((gateway_namespace, _)) = gateway.split_once('/')
+                && visible_in(gateway_namespace)
+            {
+                named_gateways
+                    .entry(gateway_namespace)
+                    .or_default()
+                    .push(gateway.clone());
+            }
+        }
+        for (gateway_namespace, gateways) in named_gateways {
+            let mut gateway_arm = arm.clone();
+            gateway_arm.gateways = gateways;
+            // Istio defines sourceLabels/sourceNamespace as workload
+            // selectors, not runtime gateway predicates; match-level
+            // gateways are explicitly independent of sourceLabels.
+            // They remain enforced on the mesh arm above and are
+            // removed only from this named-gateway projection.
+            gateway_arm.source_labels.clear();
+            gateway_arm.source_namespace = None;
+            arms_by_namespace
+                .entry(gateway_namespace)
+                .or_default()
+                .push(gateway_arm);
+        }
 
-                let named_gateways: Vec<String> = arm
-                    .gateways
-                    .iter()
-                    .filter(|gateway| {
-                        gateway
-                            .split_once('/')
-                            .is_some_and(|(gateway_namespace, _)| gateway_namespace == namespace)
-                    })
-                    .cloned()
-                    .collect();
-                if !named_gateways.is_empty() {
-                    let mut gateway_arm = arm;
-                    gateway_arm.gateways = named_gateways;
-                    // Istio defines sourceLabels/sourceNamespace as workload
-                    // selectors, not runtime gateway predicates; match-level
-                    // gateways are explicitly independent of sourceLabels.
-                    // They remain enforced on the mesh arm above and are
-                    // removed only from this named-gateway projection.
-                    gateway_arm.source_labels.clear();
-                    gateway_arm.source_namespace = None;
-                    projected_arms.push(gateway_arm);
-                }
-            }
-            criteria.arms = projected_arms;
-            if criteria.arms.is_empty() {
-                continue;
-            }
+        if projected.len().saturating_add(arms_by_namespace.len()) > MAX_PROJECTED_L4_PROXIES {
+            return Err(invalid_resource(
+                object,
+                format!(
+                    "VirtualService L4 visibility may project at most {} stream proxies",
+                    MAX_PROJECTED_L4_PROXIES
+                ),
+            ));
+        }
+
+        for (namespace, arms) in arms_by_namespace {
             let mut projected_proxy = proxy.clone();
-            projected_proxy.namespace = namespace.clone();
-            projected_proxy.stream_match = Some(criteria);
+            projected_proxy.namespace = namespace.to_string();
+            projected_proxy.stream_match = Some(StreamMatchCriteria { arms });
             projected_proxy.compiled_stream_match = None;
             if let Some(upstream_id) = projected_proxy.upstream_id.as_deref() {
-                let upstream_key = (namespace.clone(), upstream_id.to_string());
+                let upstream_key = (namespace.to_string(), upstream_id.to_string());
                 if emitted_upstream_keys.insert(upstream_key)
                     && let Some(template) = upstream_templates
                         .iter()
                         .find(|upstream| upstream.id == upstream_id)
                 {
                     let mut projected_upstream = template.clone();
-                    projected_upstream.namespace = namespace.clone();
+                    projected_upstream.namespace = namespace.to_string();
                     projected_upstreams.push(projected_upstream);
                 }
             }
@@ -5637,7 +5627,7 @@ fn virtual_service_l4_proxies(
         }
     }
 
-    project_l4_proxy_visibility(object, acc, proxies, upstream_templates)
+    project_l4_proxy_visibility(object, proxies, upstream_templates)
 }
 
 /// The mesh `exportTo` of a VirtualService: the validated, normalized
@@ -5695,6 +5685,41 @@ pub(crate) fn virtual_service_binds_mesh(object: &K8sObject) -> bool {
         gateways
             .iter()
             .any(|gateway| gateway == crate::proxy::stream_match::MESH_GATEWAY_TOKEN)
+    })
+}
+
+/// Which data planes apply the `mesh` binding of a VirtualService's `tcp[]` /
+/// `tls[]` routes: those of its own namespace, or none when `exportTo` leaves
+/// that namespace out (see [`project_l4_proxy_visibility`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VirtualServiceMeshL4Scope {
+    OwnNamespace,
+    Nowhere,
+}
+
+/// The [`VirtualServiceMeshL4Scope`] of a VirtualService, or `None` when no
+/// L4 route of it binds the mesh. Shared with the Istio status writer.
+pub(crate) fn virtual_service_mesh_l4_scope(
+    object: &K8sObject,
+) -> Option<VirtualServiceMeshL4Scope> {
+    // `match[].gateways` overrides `spec.gateways` for L4 routes as it does for
+    // `http[]` ones.
+    let vs_binds_mesh = virtual_service_binds_mesh(object);
+    let binds_mesh = ["tls", "tcp"]
+        .into_iter()
+        .filter_map(|kind| object.spec.get(kind).and_then(Value::as_array))
+        .flatten()
+        .any(|route| http_entry_applies_to_sidecars(route, vs_binds_mesh));
+    if !binds_mesh {
+        return None;
+    }
+    let applies = l4_export_namespaces(object).is_ok_and(|namespaces| {
+        namespaces.is_none_or(|namespaces| namespaces.contains(&object.metadata.namespace))
+    });
+    Some(if applies {
+        VirtualServiceMeshL4Scope::OwnNamespace
+    } else {
+        VirtualServiceMeshL4Scope::Nowhere
     })
 }
 
@@ -15635,34 +15660,56 @@ extensionProviders:
     }
 
     #[test]
-    fn virtual_service_l4_export_to_projects_runtime_namespace() {
-        let translated = translate_k8s_objects(
-            &[object(
-                "VirtualService",
-                serde_json::json!({
-                    "hosts": ["db.example.com"],
-                    "exportTo": ["consumer"],
-                    "tcp": [{
-                        "match": [{"port": 3306, "gateways": ["mesh"]}],
-                        "route": [{"destination": {"host": "mysql", "port": {"number": 3306}}}]
-                    }]
-                }),
-            )],
-            options(),
-        )
-        .expect("explicit exportTo recipient receives the L4 proxy");
-        let proxies: Vec<&Proxy> = translated
-            .config
-            .proxies
-            .iter()
-            .filter(|proxy| proxy.listen_port == Some(3306))
-            .collect();
-        assert_eq!(proxies.len(), 1);
-        assert_eq!(proxies[0].namespace, "consumer");
-        assert_eq!(
-            proxies[0].backend_host, "mysql.default.svc.cluster.local",
-            "short destinations remain relative to the VirtualService namespace"
-        );
+    fn virtual_service_l4_mesh_routes_stay_in_their_own_namespace() {
+        // Whatever `exportTo` says, a `mesh` L4 route opens a listener only in
+        // the VirtualService's own namespace. A named gateway of another
+        // namespace that `exportTo` admits still receives its route.
+        for (export_to, expected) in [
+            (serde_json::json!(null), vec!["consumer", "default"]),
+            (serde_json::json!(["*"]), vec!["consumer", "default"]),
+            (
+                serde_json::json!(["consumer", "."]),
+                vec!["consumer", "default"],
+            ),
+            (serde_json::json!(["consumer"]), vec!["consumer"]),
+            (serde_json::json!(["."]), vec!["default"]),
+        ] {
+            let mut spec = serde_json::json!({
+                "hosts": ["db.example.com"],
+                "gateways": ["mesh", "consumer/ingress"],
+                "tcp": [{
+                    "match": [{"port": 3306}],
+                    "route": [{"destination": {"host": "mysql", "port": {"number": 3306}}}]
+                }]
+            });
+            if !export_to.is_null() {
+                spec["exportTo"] = export_to.clone();
+            }
+            let translated =
+                translate_k8s_objects(&[object("VirtualService", spec)], options()).unwrap();
+            let mut proxies: Vec<&Proxy> = translated
+                .config
+                .proxies
+                .iter()
+                .filter(|proxy| proxy.listen_port == Some(3306))
+                .collect();
+            proxies.sort_by(|a, b| a.namespace.cmp(&b.namespace));
+            let namespaces: Vec<&str> = proxies.iter().map(|p| p.namespace.as_str()).collect();
+            assert_eq!(namespaces, expected, "exportTo {export_to}");
+            for proxy in proxies {
+                let gateway = match proxy.namespace.as_str() {
+                    "default" => "mesh",
+                    _ => "consumer/ingress",
+                };
+                let arms = &proxy.stream_match.as_ref().unwrap().arms;
+                assert_eq!(arms.len(), 1, "exportTo {export_to}");
+                assert_eq!(arms[0].gateways, vec![gateway.to_string()]);
+                assert_eq!(
+                    proxy.backend_host, "mysql.default.svc.cluster.local",
+                    "short destinations remain relative to the VirtualService namespace"
+                );
+            }
+        }
     }
 
     #[test]

@@ -2030,6 +2030,93 @@ fn mesh_bound_virtual_service_status_reports_where_http_routes_apply() {
     assert!(!message.contains(VIRTUAL_SERVICE_MESH_HTTP_ROUTES_NOTE));
 }
 
+/// A mesh-bound VirtualService's `tcp[]`/`tls[]` routes open listeners only in
+/// its own namespace, so its status says so whatever `exportTo` asks for, and
+/// says when `exportTo` leaves no data plane at all. A VirtualService whose L4
+/// routes bind only a gateway carries no such note.
+#[test]
+fn mesh_bound_virtual_service_status_reports_where_l4_routes_apply() {
+    use ferrum_edge::k8s_controller::istio_status::{
+        VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE, VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE_NOTE,
+        VIRTUAL_SERVICE_MESH_L4_ROUTES_NOTE, VIRTUAL_SERVICE_MESH_L4_ROUTES_OWN_NAMESPACE,
+    };
+    let own = Some((
+        VIRTUAL_SERVICE_MESH_L4_ROUTES_OWN_NAMESPACE,
+        VIRTUAL_SERVICE_MESH_L4_ROUTES_NOTE,
+    ));
+    let none = Some((
+        VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE,
+        VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE_NOTE,
+    ));
+    for (name, gateways, match_gateways, export_to, expected) in [
+        ("defaults", json!(null), json!(null), json!(null), own),
+        ("public", json!(null), json!(null), json!(["*"]), own),
+        (
+            "elsewhere",
+            json!(null),
+            json!(null),
+            json!(["other"]),
+            none,
+        ),
+        ("edge", json!(["edge/gw"]), json!(null), json!(null), None),
+        (
+            "edge-match",
+            json!(null),
+            json!(["edge/gw"]),
+            json!(null),
+            None,
+        ),
+        (
+            "mesh-match",
+            json!(["edge/gw"]),
+            json!(["mesh"]),
+            json!(null),
+            own,
+        ),
+    ] {
+        let mut l4_match = json!({"port": 9000});
+        if !match_gateways.is_null() {
+            l4_match["gateways"] = match_gateways;
+        }
+        let mut spec = json!({
+            "hosts": ["reviews.default.svc.cluster.local"],
+            "tcp": [{
+                "match": [l4_match],
+                "route": [{"destination": {
+                    "host": "reviews.default.svc.cluster.local",
+                    "port": {"number": 9000}
+                }}]
+            }]
+        });
+        if !gateways.is_null() {
+            spec["gateways"] = gateways;
+        }
+        if !export_to.is_null() {
+            spec["exportTo"] = export_to;
+        }
+        let obj = object("networking.istio.io/v1", "VirtualService", name, spec);
+        let updates = plan_istio_status_updates(&[obj], options());
+        let update = update_for(&updates, "VirtualService", name);
+        let condition = find_condition(
+            update.status["conditions"].as_array().unwrap(),
+            "FerrumAccepted",
+        );
+        assert_eq!(condition["status"].as_str(), Some("True"), "{name}");
+        let message = condition["message"].as_str().unwrap();
+        let scope = &update.ferrum_detail.as_ref().unwrap()["translation"]["mesh_l4_routes"];
+        match expected {
+            Some((expected_scope, note)) => {
+                assert_eq!(scope, &json!(expected_scope), "{name}");
+                assert!(message.contains(note), "{name}: {message}");
+            }
+            None => {
+                assert_eq!(scope, &Value::Null, "{name}");
+                assert!(!message.contains("tcp[]/tls[]"), "{name}: {message}");
+            }
+        }
+    }
+}
+
 /// `(FerrumAccepted status, reason, message, translation detail)` of a
 /// VirtualService named `name` with `spec`, planned under `options` with no
 /// ReferenceGrant in the snapshot.

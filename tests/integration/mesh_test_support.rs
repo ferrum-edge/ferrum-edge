@@ -124,6 +124,32 @@ pub fn runtime_for_topology(topology: MeshTopology) -> MeshRuntimeConfig {
     }
 }
 
+static GATEWAY_RESERVED_PORTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Publishes the process-wide gateway-reserved port set and restores the empty
+/// one on drop. Holders are serialized, but every other preparation in this
+/// process refuses a stream route on a published port too, so publish only
+/// ports no other test uses.
+pub struct GatewayReservedPortsGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl GatewayReservedPortsGuard {
+    pub fn publish(ports: &[u16]) -> Self {
+        let lock = GATEWAY_RESERVED_PORTS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(ports.iter().copied().collect());
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for GatewayReservedPortsGuard {
+    fn drop(&mut self) {
+        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(Default::default());
+    }
+}
+
 /// Build a minimal `Workload` for the default trust domain. The `service_account`
 /// is `default` so the SPIFFE ID encodes a realistic Istio path.
 pub fn workload_for(

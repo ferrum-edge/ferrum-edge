@@ -101,14 +101,15 @@ use tracing::warn;
 
 use crate::config_sources::k8s::{
     K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
-    RefusedTargetRefsReach, SidecarOutboundPolicy, classify_sidecar_outbound_traffic_policy,
-    refused_sidecar, route_local_fault_delay_for_rule,
+    RefusedTargetRefsReach, SidecarOutboundPolicy, VirtualServiceMeshL4Scope,
+    classify_sidecar_outbound_traffic_policy, refused_sidecar, route_local_fault_delay_for_rule,
     service_entry_endpoint_is_network_gateway_only, service_entry_spec_has_udp_exact_host,
     service_entry_spec_has_udp_wildcard_host,
     service_entry_spec_has_unresolvable_static_http_wildcard_host,
     service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count,
     sidecar_selector_from_istio, translate_k8s_objects_collecting_skips,
-    workload_entry_service_key_from_host, workload_selector_from_istio,
+    virtual_service_mesh_l4_scope, workload_entry_service_key_from_host,
+    workload_selector_from_istio,
 };
 use crate::k8s_controller::metrics::ControllerMetrics;
 use crate::k8s_controller::status::StatusTranslationReuse;
@@ -1494,6 +1495,25 @@ pub const VIRTUAL_SERVICE_MESH_HTTP_ROUTES_NOTE: &str = "control plane supports 
      them once upgraded to L7 termination); Ambient data planes (the L4 data plane) ignore them \
      and route to the destination Service";
 
+/// `status.ferrum.translation.mesh_l4_routes` for a VirtualService whose
+/// `tcp[]` / `tls[]` routes bind the mesh: each opens a listener in the data
+/// planes it reaches, so only the VirtualService's own namespace applies them.
+pub const VIRTUAL_SERVICE_MESH_L4_ROUTES_OWN_NAMESPACE: &str = "own_namespace";
+/// The same field when `exportTo` leaves the VirtualService's own namespace out.
+pub const VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE: &str = "none";
+
+/// The `FerrumAccepted` message note for
+/// [`VIRTUAL_SERVICE_MESH_L4_ROUTES_OWN_NAMESPACE`].
+pub const VIRTUAL_SERVICE_MESH_L4_ROUTES_NOTE: &str = "mesh tcp[]/tls[] routes open a listener \
+     only in the data planes of this VirtualService's own namespace, whatever exportTo says, and \
+     not on a port such a data plane or its workload already uses; declare the route in each \
+     namespace that needs it";
+/// The `FerrumAccepted` message note for
+/// [`VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE`].
+pub const VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE_NOTE: &str = "no data plane applies the mesh \
+     tcp[]/tls[] routes: they apply only in this VirtualService's own namespace, which exportTo \
+     leaves out";
+
 /// The `FerrumAccepted` message note for a mesh-bound VirtualService whose
 /// `http[]` routes reach Services in other namespaces (issues #7499, #7501). Those
 /// destinations passed ReferenceGrant, Service and EndpointSlice admission;
@@ -1574,6 +1594,16 @@ fn virtual_service_status(
             let mesh_http_routes = (http_route_count > 0
                 && crate::config_sources::k8s::virtual_service_binds_mesh(object))
             .then_some(VIRTUAL_SERVICE_MESH_HTTP_ROUTES_SCOPE);
+            let mesh_l4_routes = virtual_service_mesh_l4_scope(object).map(|scope| match scope {
+                VirtualServiceMeshL4Scope::OwnNamespace => (
+                    VIRTUAL_SERVICE_MESH_L4_ROUTES_OWN_NAMESPACE,
+                    VIRTUAL_SERVICE_MESH_L4_ROUTES_NOTE,
+                ),
+                VirtualServiceMeshL4Scope::Nowhere => (
+                    VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE,
+                    VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE_NOTE,
+                ),
+            });
             // Issue #7500: a Service this VirtualService routes is bound to a
             // ServiceWaypoint that will not carry its routes (owner or
             // `exportTo` rule). Never a silent drop: report each one.
@@ -1599,6 +1629,9 @@ fn virtual_service_status(
             if mesh_http_routes.is_some() {
                 notes.push(VIRTUAL_SERVICE_MESH_HTTP_ROUTES_NOTE.to_string());
             }
+            if let Some((_, note)) = mesh_l4_routes {
+                notes.push(note.to_string());
+            }
             if !cross_namespace_destinations.is_empty() {
                 notes.push(VIRTUAL_SERVICE_CROSS_NAMESPACE_DESTINATIONS_NOTE.to_string());
             }
@@ -1622,6 +1655,9 @@ fn virtual_service_status(
             });
             if let Some(scope) = mesh_http_routes {
                 detail["translation"]["mesh_http_routes"] = json!(scope);
+            }
+            if let Some((scope, _)) = mesh_l4_routes {
+                detail["translation"]["mesh_l4_routes"] = json!(scope);
             }
             if !cross_namespace_destinations.is_empty() {
                 detail["translation"]["cross_namespace_destinations"] =

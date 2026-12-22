@@ -228,6 +228,40 @@ fn early_scalar_helpers_withhold_unregistered_values_and_preserve_secret_placeho
     );
 }
 
+/// A route an operator has to find is named by its resource id; text that is no
+/// resource id is withheld.
+#[test]
+fn resource_ids_are_shown_only_in_their_admitted_shape() {
+    use ferrum_edge::startup::sanitize_resource_identifier;
+
+    let longest = "a".repeat(254);
+    for shown in [
+        "istio-vs-l4_tcp__default__db__0-0",
+        "__mesh-egress-default-redis",
+        "Proxy_1.v2",
+        longest.as_str(),
+    ] {
+        assert_eq!(sanitize_resource_identifier(shown), shown);
+    }
+    let too_long = "a".repeat(255);
+    for withheld in [
+        "",
+        "-leading",
+        ".leading",
+        "a b",
+        "a/b",
+        "a\nforged=1",
+        "'UNREGISTERED",
+        too_long.as_str(),
+    ] {
+        assert_eq!(
+            sanitize_resource_identifier(withheld),
+            "<redacted scalar>",
+            "{withheld:?}"
+        );
+    }
+}
+
 /// Issue #7819: Kubernetes identifiers and interface names are logged as is;
 /// anything off-grammar is withheld exactly like `sanitize_startup_scalar`.
 #[test]

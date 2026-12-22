@@ -257,11 +257,13 @@ reconciliation the listener can wait non-fatally for material, and loading the
 material re-triggers reconciliation. During initial serving-mode startup,
 however, the deferred listener remains in the desired set and the startup wait
 does not complete until it binds; missing material can therefore still make
-`database`, `file`, or `mesh` startup time out. An actual frontend TLS/DTLS
+`database` or `file` startup time out. `mesh` startup waits only for an
+east-west gateway's own listener. An actual frontend TLS/DTLS
 socket bind failure remains a hard `bind_failed` failure (and is fatal during
 `database`/`file` startup).
 
-In **data-plane (DP) mode** these binds are intentionally **non-fatal**: the DP
+In **mesh mode** and **data-plane (DP) mode** these binds are intentionally
+**non-fatal**, except an east-west gateway's own listener: the data plane
 does not own its config (it comes from the control plane), so a single
 unbindable CP-pushed stream proxy must not prevent the DP from starting or brick
 the other listeners. Only the affected listener is skipped; it is retried on the

@@ -89,6 +89,55 @@ fn stream_match_criteria_round_trips_through_json() {
     assert!(!compiled.is_empty());
 }
 
+/// The listener planner opens a port for a route only when one of its arms can
+/// match this process's gateway binding, so the answer must agree with what the
+/// runtime matcher would decide for every binding.
+#[test]
+fn applies_to_gateway_agrees_with_the_runtime_matcher() {
+    let arm = |gateways: &[&str]| StreamMatchArm {
+        source_subnets: vec!["10.0.0.0/8".to_string()],
+        gateways: gateways.iter().map(|name| name.to_string()).collect(),
+        ..Default::default()
+    };
+    let criteria = |arms: Vec<StreamMatchArm>| StreamMatchCriteria { arms };
+    let cases = [
+        (criteria(vec![]), [true, true, true]),
+        (criteria(vec![arm(&[])]), [true, true, true]),
+        (criteria(vec![arm(&["mesh"])]), [false, true, false]),
+        (criteria(vec![arm(&["edge/ingress"])]), [false, false, true]),
+        (
+            criteria(vec![arm(&["mesh", "edge/ingress"])]),
+            [false, true, true],
+        ),
+        (
+            criteria(vec![arm(&["mesh"]), arm(&["edge/ingress"])]),
+            [false, true, true],
+        ),
+    ];
+    for (criteria, expected) in cases {
+        for (binding, expected) in [None, Some("mesh"), Some("edge/ingress")]
+            .into_iter()
+            .zip(expected)
+        {
+            assert_eq!(
+                criteria.applies_to_gateway(binding),
+                expected,
+                "{criteria:?} on {binding:?}"
+            );
+            let evidence = StreamMatchEvidence {
+                source_ip: Some("10.1.2.3".parse().unwrap()),
+                trusted_gateway_ref: binding,
+                ..Default::default()
+            };
+            assert_eq!(
+                criteria.compile().unwrap().matches(&evidence),
+                expected,
+                "runtime matcher: {criteria:?} on {binding:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn missing_evidence_denies_each_predicate() {
     let criteria = StreamMatchCriteria {

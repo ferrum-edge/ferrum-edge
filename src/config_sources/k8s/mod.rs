@@ -62,6 +62,8 @@ pub(crate) use istio::virtual_service_route_subset_is_deferred;
 // Same for the mesh binding of a VirtualService's `http[]` routes (issue #7390):
 // the status writer reports where they apply from the predicate that decides it.
 pub(crate) use istio::virtual_service_binds_mesh;
+// And for its `tcp[]`/`tls[]` routes, which only its own namespace applies.
+pub(crate) use istio::{VirtualServiceMeshL4Scope, virtual_service_mesh_l4_scope};
 // The status writer names the reach of a refused security resource's
 // fail-closed marker from the scope the translator gives it (issue #7863).
 pub use istio::RefusedTargetRefsReach;

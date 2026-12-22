@@ -6071,6 +6071,12 @@ pub struct MeshConfig {
     #[serde(skip)]
     pub service_waypoint_authoritative_service_identities:
         std::collections::BTreeSet<(String, String)>,
+    /// Runtime-only: the stream routes this data plane opens no listener for,
+    /// with the reason. Their proxies are already gone from this generation.
+    /// Rebuilt on every preparation. `serde(skip)`.
+    #[serde(skip)]
+    pub stream_listener_refusals:
+        Vec<crate::modes::mesh::stream_listener_scope::StreamListenerRefusal>,
 }
 
 /// One destination the authenticated inbound CONNECT terminator may relay to,
@@ -7305,6 +7311,7 @@ impl Default for MeshConfig {
             service_waypoint_l7_bindings: Vec::new(),
             service_waypoint_l7_inventory: Default::default(),
             service_waypoint_authoritative_service_identities: std::collections::BTreeSet::new(),
+            stream_listener_refusals: Vec::new(),
         }
     }
 }

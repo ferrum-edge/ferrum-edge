@@ -1910,6 +1910,7 @@ fn mesh_config_fields_are_accounted_for_in_overlay_ownership() {
         // narrowing for ServiceWaypoint multi-host VirtualService host pruning
         // (issue #7501): runtime-only, never serialized or Kubernetes-owned.
         service_waypoint_authoritative_service_identities: _,
+        stream_listener_refusals: _,
     } = MeshConfig::default();
 
     // Every namespaced collection is visible to the ownership accounting.

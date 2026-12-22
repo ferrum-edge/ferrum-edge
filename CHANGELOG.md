@@ -1471,6 +1471,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Keep HTTP/3 backend connections alive while a request waits** (#7856). Backend QUIC connections now send keep-alive PINGs every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`, so a backend that takes longer than the QUIC idle timeout to send its response head, or a streamed body (SSE) that goes quiet that long, is bounded by `backend_read_timeout_ms` instead of failing with a 504 after 30 s. Unused pooled backend connections are now retired by `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` rather than the QUIC idle timer.
 
+- **Mesh: one TCP, TLS or UDP route on a port that is taken no longer stops the
+  data plane or freezes its configuration.** A VirtualService `tcp[]`/`tls[]`
+  route opens its port in the data plane that serves it. It was projected into
+  every namespace its `exportTo` admits, and a route on a port the sidecar or
+  gateway uses failed validation of the complete slice, or the whole startup.
+  Such a route is now applied only in the VirtualService's own namespace, or in
+  the namespace of the gateway it names, and never displaces that namespace's
+  own routes. A route on a port of the data plane, of the sidecar's own
+  workload, or of another listener is left out, logged and counted in the new
+  gauge `ferrum_mesh_stream_listeners_unopened`, while everything else applies.
+  The same now holds for a TCP ServiceEntry on an egress gateway, a stream
+  `Sidecar` `ingress[]` bind on a reserved port, a NodeWaypoint DTLS Service this
+  node has no certificate or client CA for, and a socket that cannot be opened,
+  which is retried without withdrawing readiness. A route for a gateway other
+  than `FERRUM_STREAM_GATEWAY_REF` no longer opens a listener that refuses every
+  connection. **Breaking** for `tcp[]`/`tls[]` routes that served another
+  namespace: see the
+  [upgrade guide](docs/upgrade_guide.md#tcp-and-tls-virtualservice-routes-apply-in-their-own-namespace).
+
 - **DestinationRule `h2UpgradePolicy: DO_NOT_UPGRADE` now applies when the same
   rule sets `tls.sni` (#7762).** The dispatch fork let a backend TLS SNI
   override win over `DO_NOT_UPGRADE`, a leftover from before the reqwest/HTTP/1.1

@@ -16,14 +16,17 @@
 //! object owns (a GAMMA Service proxy, say) are kept. Owning objects (Istio
 //! VirtualServices and Gateway API routes) are admitted in one conflict order
 //! across all failing namespaces: oldest `creationTimestamp`, then
-//! `{namespace}/{name}`, then kind. Each object whose proxies make a
-//! namespace fail on top of the older admitted ones is refused as a whole with
+//! `{namespace}/{name}`, then kind. A VirtualService that serves in a failing
+//! namespace other than its own (through a gateway of that namespace) comes
+//! after every owner that does not, whatever its age, so it never displaces a
+//! route of the namespace it reaches into. Each object whose proxies make a
+//! namespace fail on top of the earlier admitted ones is refused as a whole with
 //! `invalid_resource`. The translation loop
 //! (`translate_k8s_objects_collecting_skips`) then retranslates once without
 //! every refused object, so a refusal is atomic, independent of object order,
 //! and visible in status: `FerrumAccepted=False` on a VirtualService,
-//! `Accepted=False` on a Gateway API route. A newer object never displaces an
-//! older one's routes.
+//! `Accepted=False` on a Gateway API route. Among the others, a newer object
+//! never displaces an older one's routes.
 //!
 //! Performance: every namespace is normalized and validated once up front.
 //! Healthy namespaces finish in that single pass. Failing namespaces compute
@@ -177,8 +180,14 @@ struct OwnedRoutes<'a> {
 }
 
 impl OwnedRoutes<'_> {
+    fn reaches_another_namespace(&self) -> bool {
+        virtual_service_reaches_another_namespace(self.object, self.proxies.keys().copied())
+    }
+
     fn conflict_order(&self, other: &Self) -> Ordering {
-        compare_creation_timestamps(&self.created, &other.created)
+        self.reaches_another_namespace()
+            .cmp(&other.reaches_another_namespace())
+            .then_with(|| compare_creation_timestamps(&self.created, &other.created))
             .then_with(|| {
                 (&self.object.metadata.namespace, &self.object.metadata.name).cmp(&(
                     &other.object.metadata.namespace,
@@ -193,6 +202,36 @@ impl OwnedRoutes<'_> {
             "{} {:?}/{:?}",
             self.object.kind, self.object.metadata.namespace, self.object.metadata.name
         )
+    }
+}
+
+/// Whether a VirtualService materialized a route in one of `namespaces` that is
+/// not its own. Only a named gateway of that namespace takes it there.
+///
+/// Gateway API routes are left out: a Gateway's listener lists the namespaces
+/// it accepts routes from, so a route in another namespace is there by that
+/// namespace's own choice.
+fn virtual_service_reaches_another_namespace<'n>(
+    object: &K8sObject,
+    mut namespaces: impl Iterator<Item = &'n str>,
+) -> bool {
+    object.kind == "VirtualService"
+        && namespaces.any(|namespace| namespace != object.metadata.namespace)
+}
+
+/// The refusal reason naming the admitted owner a candidate conflicts with.
+fn owner_conflict_reason(
+    candidate_reaches_another_namespace: bool,
+    admitted_reaches_another_namespace: bool,
+    admitted: &str,
+) -> String {
+    if candidate_reaches_another_namespace && !admitted_reaches_another_namespace {
+        format!(
+            "its routes conflict with {admitted}, and a VirtualService that serves in another \
+             namespace ranks after the routes that do not"
+        )
+    } else {
+        format!("its routes conflict with the older {admitted}")
     }
 }
 
@@ -1255,9 +1294,11 @@ fn run_incremental_admission(
                     .to_string()
             }
             NamespaceRejection::Conflict(Some(ConflictOwner::Owner(older_idx))) => {
-                format!(
-                    "its routes conflict with the older {}",
-                    owners[older_idx].describe()
+                let older = &owners[older_idx];
+                owner_conflict_reason(
+                    candidate.reaches_another_namespace(),
+                    older.reaches_another_namespace(),
+                    &older.describe(),
                 )
             }
             NamespaceRejection::Conflict(None) => {
@@ -1268,8 +1309,8 @@ fn run_incremental_admission(
             candidate.object,
             format!(
                 "{} routes are refused in namespace {:?}: {reason}. A data plane refuses the \
-                 whole snapshot of a namespace that fails its checks, so an older resource \
-                 keeps its routes",
+                 whole snapshot of a namespace that fails its checks, so the resource that \
+                 ranks first keeps its routes",
                 candidate.object.kind, namespace
             ),
         ));
@@ -1491,8 +1532,14 @@ fn run_naive_reference_admission(
         proxies: BTreeMap<&'a str, Vec<&'a Proxy>>,
     }
     impl NaiveOwnedRoutes<'_> {
+        fn reaches_another_namespace(&self) -> bool {
+            virtual_service_reaches_another_namespace(self.object, self.proxies.keys().copied())
+        }
+
         fn conflict_order(&self, other: &Self) -> Ordering {
-            compare_creation_timestamps(&self.created, &other.created)
+            self.reaches_another_namespace()
+                .cmp(&other.reaches_another_namespace())
+                .then_with(|| compare_creation_timestamps(&self.created, &other.created))
                 .then_with(|| {
                     (&self.object.metadata.namespace, &self.object.metadata.name).cmp(&(
                         &other.object.metadata.namespace,
@@ -1651,7 +1698,11 @@ fn run_naive_reference_admission(
                             pair.extend(older_proxies.iter().copied());
                         }
                         (!view_errors(&pair, &view.mesh).is_empty()).then(|| {
-                            format!("its routes conflict with the older {}", older.describe())
+                            owner_conflict_reason(
+                                candidate.reaches_another_namespace(),
+                                older.reaches_another_namespace(),
+                                &older.describe(),
+                            )
                         })
                     })
                     .unwrap_or_else(|| {
@@ -1663,8 +1714,8 @@ fn run_naive_reference_admission(
             candidate.object,
             format!(
                 "{} routes are refused in namespace {:?}: {reason}. A data plane refuses the \
-                 whole snapshot of a namespace that fails its checks, so an older resource \
-                 keeps its routes",
+                 whole snapshot of a namespace that fails its checks, so the resource that \
+                 ranks first keeps its routes",
                 candidate.object.kind, namespace
             ),
         ));

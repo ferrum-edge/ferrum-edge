@@ -795,6 +795,12 @@ fn representative_exposition() -> String {
     // credential path. Seeds the issue-#3854 family so representative
     // exposition matches the inventory even when no sibling test has counted.
     prometheus_helpers::increment_mesh_config_stream_attempt("stock_xds", "remote_clean_eof");
+    // Emitted once a mesh data plane has accepted a generation, at zero for
+    // every reason when it opened all its stream listeners.
+    ferrum_edge::modes::mesh::stream_listener_scope::RefusalCounts::of(
+        &ferrum_edge::config::types::GatewayConfig::default(),
+    )
+    .publish();
 
     let mut output = registry.render_uncached();
     output.push_str(&ferrum_edge::plugins::utils::jwks_cache::render_prometheus());
@@ -1169,6 +1175,7 @@ fn representative_metrics_exposition_matches_contract() {
         "ferrum_mesh_remote_discovery_poll_successes_total",
         "ferrum_mesh_remote_discovery_last_success_timestamp_seconds",
         "ferrum_mesh_remote_discovery_endpoint_age_seconds",
+        "ferrum_mesh_stream_listeners_unopened",
         "ferrum_mesh_bpf_tcp_events_total",
         "ferrum_api_chargeable_calls_total",
         "ferrum_api_charges_total",

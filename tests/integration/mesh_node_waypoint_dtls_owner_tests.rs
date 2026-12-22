@@ -1,10 +1,12 @@
 //! Owner-scoped NodeWaypoint DTLS candidate-build contract (issue #3858).
 //!
-//! A generated listener that resolves to Strict PeerAuthentication with no
-//! `FERRUM_DTLS_CLIENT_CA_CERT_PATH` is a candidate-build error. The complete
-//! candidate slice is rejected before `update_mesh_config`, and the last-good
-//! routing plus owner-scoped DTLS generation are retained. Omitting that
-//! listener and still returning `Ok` would accept routing while
+//! A generated listener this node is not configured for (no DTLS identity,
+//! Strict PeerAuthentication with no `FERRUM_DTLS_CLIENT_CA_CERT_PATH`, a
+//! client-side mode) loses its route before the DTLS configs are built, so only
+//! its own Service is affected and an already-running listener stops. The
+//! builder itself never omits a listener that is still in the candidate: it
+//! rejects the complete slice and the last-good routing plus owner-scoped DTLS
+//! generation are retained. Returning `Ok` without it would accept routing while
 //! `publish_mesh_node_waypoint_dtls_generation` skipped the already-running
 //! listener, leaving a Permissive verifier in place after a Strict policy
 //! advance.
@@ -14,6 +16,7 @@ use crate::scaffolding::port_registry::TestSocket;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use ferrum_edge::capture::NodeWaypointUdpSteerDestination;
 use ferrum_edge::config::EnvConfig;
 use ferrum_edge::config::db_backend::NamespacedResourceId;
 use ferrum_edge::config::types::{BackendScheme, DispatchKind, GatewayConfig};
@@ -23,14 +26,21 @@ use ferrum_edge::modes::mesh::config::{
     WorkloadRef, WorkloadSelector,
 };
 use ferrum_edge::modes::mesh::slice::MeshSlice;
+use ferrum_edge::modes::mesh::stream_listener_scope::{
+    StreamListenerRefusalReason, refuse_unservable_node_waypoint_dtls_listeners,
+};
 use ferrum_edge::modes::mesh::{
     MeshRuntimeConfig, MeshTopology, build_node_waypoint_dtls_owner_configs,
-    node_waypoint_udp_proxy_id, publish_initial_node_waypoint_dtls_generation,
+    node_waypoint_udp_proxy_id, node_waypoint_udp_upstream_id,
+    publish_initial_node_waypoint_dtls_generation,
 };
 use ferrum_edge::proxy::ProxyState;
+use ferrum_edge::proxy::node_waypoint_udp_destination::NodeWaypointUdpDestinationRoute;
 use rcgen::{CertificateParams, KeyPair};
 
-use super::mesh_test_support::{DEFAULT_NAMESPACE, http_proxy, runtime_for_topology, workload_for};
+use super::mesh_test_support::{
+    DEFAULT_NAMESPACE, http_proxy, http_upstream, runtime_for_topology, workload_for,
+};
 
 const PERMISSIVE_PORT: u16 = 5684;
 const STRICT_PORT: u16 = 5685;
@@ -237,6 +247,136 @@ async fn initial_dtls_generation_precedes_generated_listener_startup() {
     );
 
     state.stream_listener_manager.shutdown_all().await;
+}
+
+/// A DTLS Service this node cannot serve costs that Service its listener, its
+/// steering and its backend set. A Service beside it keeps all three, and the
+/// builder then accepts the candidate.
+#[tokio::test]
+async fn an_unservable_dtls_service_costs_only_its_own_listener() {
+    const CLIENT_SIDE_PORT: u16 = 5686;
+    ensure_crypto_provider();
+    let identity = write_dtls_identity();
+    let names = [
+        ("coap", PERMISSIVE_PORT, MtlsMode::Permissive),
+        ("secure", STRICT_PORT, MtlsMode::Strict),
+        ("client-side", CLIENT_SIDE_PORT, MtlsMode::Simple),
+    ];
+    let mut services = Vec::new();
+    let mut workloads = Vec::new();
+    let mut policies = Vec::new();
+    let mut config = GatewayConfig {
+        mesh: Some(Box::default()),
+        ..GatewayConfig::default()
+    };
+    for (index, (name, port, mode)) in names.into_iter().enumerate() {
+        let workload = workload_for(name, DEFAULT_NAMESPACE, [("app", name)], ["10.244.3.12"]);
+        services.push(dtls_service(name, port, &workload));
+        workloads.push(workload);
+        policies.push(PeerAuthentication {
+            name: name.to_string(),
+            namespace: DEFAULT_NAMESPACE.to_string(),
+            scope: PolicyScope::WorkloadSelector {
+                selector: WorkloadSelector {
+                    labels: HashMap::from([("app".to_string(), name.to_string())]),
+                    namespace: Some(DEFAULT_NAMESPACE.to_string()),
+                },
+            },
+            mtls_mode: mode,
+            port_overrides: HashMap::new(),
+        });
+        let upstream_id = node_waypoint_udp_upstream_id(DEFAULT_NAMESPACE, name, port)
+            .expect("test service names are admitted Kubernetes identities");
+        let mut upstream = http_upstream(&upstream_id, "10.244.3.12", port);
+        upstream.namespace = DEFAULT_NAMESPACE.to_string();
+        config.upstreams.push(upstream);
+        let mut proxy = generated_dtls_proxy(name, port);
+        proxy.upstream_id = Some(upstream_id);
+        let destination: std::net::IpAddr = format!("10.96.0.{}", 10 + index)
+            .parse()
+            .expect("service VIP");
+        config
+            .node_waypoint_udp_destination_routes
+            .push(NodeWaypointUdpDestinationRoute::new(
+                destination,
+                port,
+                NamespacedResourceId::new(DEFAULT_NAMESPACE.to_string(), proxy.id.clone()),
+            ));
+        config
+            .node_waypoint_udp_steer_destinations
+            .push(NodeWaypointUdpSteerDestination {
+                ip: destination,
+                port,
+            });
+        config.proxies.push(proxy);
+    }
+    let slice = dtls_slice(services, workloads, policies);
+    let runtime = node_waypoint_runtime();
+    let ca_path = identity.cert_path.clone();
+
+    for (case, env, served) in [
+        ("no identity", EnvConfig::default(), vec![]),
+        (
+            "no client CA",
+            dtls_env(&identity, None),
+            vec![PERMISSIVE_PORT],
+        ),
+        (
+            "identity and client CA",
+            dtls_env(&identity, Some(&ca_path)),
+            vec![PERMISSIVE_PORT, STRICT_PORT],
+        ),
+    ] {
+        let mut candidate = config.clone();
+        refuse_unservable_node_waypoint_dtls_listeners(&env, &runtime, &slice, &mut candidate);
+
+        let listeners: Vec<u16> = candidate
+            .proxies
+            .iter()
+            .filter_map(|proxy| proxy.listen_port)
+            .collect();
+        assert_eq!(listeners, served, "{case}");
+        let backends: Vec<u16> = candidate
+            .upstreams
+            .iter()
+            .map(|upstream| upstream.targets[0].port)
+            .collect();
+        assert_eq!(backends, served, "{case}: backend sets");
+        let routed: Vec<u16> = candidate
+            .node_waypoint_udp_destination_routes
+            .iter()
+            .map(|route| route.listen_port)
+            .collect();
+        assert_eq!(routed, served, "{case}: destination routes");
+        let steered: Vec<u16> = candidate
+            .node_waypoint_udp_steer_destinations
+            .iter()
+            .map(|destination| destination.port)
+            .collect();
+        assert_eq!(steered, served, "{case}: steering");
+        let refused: Vec<u16> = candidate
+            .mesh
+            .as_deref()
+            .expect("mesh config")
+            .stream_listener_refusals
+            .iter()
+            .map(|refusal| {
+                assert_eq!(refusal.reason, StreamListenerRefusalReason::DtlsUnservable);
+                refusal.listen_port
+            })
+            .collect();
+        let expected: Vec<u16> = names
+            .iter()
+            .map(|(_, port, _)| *port)
+            .filter(|port| !served.contains(port))
+            .collect();
+        assert_eq!(refused, expected, "{case}: reported");
+
+        let state = test_proxy_state(env, candidate.clone());
+        let built = build_node_waypoint_dtls_owner_configs(&state, &runtime, &slice, &candidate)
+            .unwrap_or_else(|error| panic!("{case}: the rest must be servable: {error}"));
+        assert_eq!(built.len(), served.len(), "{case}");
+    }
 }
 
 /// A mixed Permissive+Strict candidate without a client CA must not return Ok

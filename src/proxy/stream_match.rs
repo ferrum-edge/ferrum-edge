@@ -27,6 +27,11 @@ pub const MESH_GATEWAY_TOKEN: &str = "mesh";
 /// translator's HTTP VirtualService ids.
 pub const ISTIO_VS_L4_PROXY_ID_PREFIX: &str = "istio-vs-l4_";
 
+/// Whether a proxy was translated from a VirtualService `tcp[]`/`tls[]` route.
+pub fn is_istio_vs_l4_proxy_id(id: &str) -> bool {
+    id.starts_with(ISTIO_VS_L4_PROXY_ID_PREFIX)
+}
+
 /// Managed upstream-id prefix for the weighted backend set generated for an
 /// Istio VirtualService `tcp[]`/`tls[]` split. These upstreams ride the mesh
 /// slice next to the [`ISTIO_VS_L4_PROXY_ID_PREFIX`] proxies.
@@ -105,9 +110,30 @@ impl StreamMatchCriteria {
         }
         Ok(CompiledStreamMatch { arms })
     }
+
+    /// Whether any arm can match on a listener bound to `binding`
+    /// (`FERRUM_STREAM_GATEWAY_REF`, or none).
+    ///
+    /// The binding is fixed for the life of the process, so a route this
+    /// answers `false` for can never be selected here and must not hold a port.
+    pub fn applies_to_gateway(&self, binding: Option<&str>) -> bool {
+        self.arms.is_empty() || self.arms.iter().any(|arm| arm.applies_to_gateway(binding))
+    }
 }
 
 impl StreamMatchArm {
+    /// Whether this arm's `gateways` predicate can match on a listener bound to
+    /// `binding`. Agrees with the runtime matcher: a missing binding matches
+    /// only an arm that names no gateway.
+    pub fn applies_to_gateway(&self, binding: Option<&str>) -> bool {
+        self.gateways.is_empty()
+            || binding.is_some_and(|binding| {
+                self.gateways
+                    .iter()
+                    .any(|gateway| gateway_names_equal(gateway, binding))
+            })
+    }
+
     fn compile(&self) -> Result<CompiledStreamMatchArm, String> {
         if self.source_labels.is_empty()
             && self.source_namespace.is_none()

@@ -26,6 +26,7 @@ pub mod runtime;
 pub mod runtime_overlay_consumers;
 pub mod service_waypoint_l7;
 pub mod slice;
+pub mod stream_listener_scope;
 pub mod validate;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1845,6 +1846,10 @@ fn prepare_normalized_gateway_config_for_mesh(
         };
     warn_connection_sni_bare_service_fqdn(mesh_slice, &runtime.cluster_domain);
     materialize_sidecar_l4_source_selectors(&mut config, runtime, mesh_slice);
+    // Before anything is materialized beside the carried VirtualService L4
+    // routes: a route that cannot be served here must not claim a port from an
+    // inbound route, a Sidecar `ingress[]` bind, or a Service listener.
+    stream_listener_scope::scope_virtual_service_l4_routes(&mut config, runtime, mesh_slice);
     inject_mesh_global_plugins(&mut config, runtime, mesh_slice);
     embed_cross_namespace_destination_workloads_in_authz(
         &mut config,
@@ -1902,6 +1907,13 @@ fn prepare_normalized_gateway_config_for_mesh(
     // path as every other NodeWaypoint UDP/DTLS surface.
     materialize_node_waypoint_udp_listeners(&mut config, runtime, mesh_slice);
     fail_closed_node_waypoint_udp_dtls_scoped_policies(&mut config, runtime);
+    // Every source of a stream listener has run. A listener on a port this
+    // data plane uses itself fails validation of the whole configuration, or
+    // its bind; leave out that route only.
+    stream_listener_scope::refuse_conflicting_stream_listeners(
+        &mut config,
+        &stream_listener_scope::own_listener_ports(runtime, &GATEWAY_RESERVED_PORTS.load()),
+    );
     // A cross-namespace destination clone (issue #7499) stays in place while
     // rules apply, but rule matching skips it (it takes its policy from the
     // destination source it is refreshed from below, which rules match as the
@@ -3180,8 +3192,8 @@ static GATEWAY_RESERVED_PORTS: std::sync::LazyLock<arc_swap::ArcSwap<HashSet<u16
     std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashSet::new()));
 
 /// Publish the gateway-reserved ports the NodeWaypoint UDP/DTLS materializer
-/// must skip (issue #7855). Mesh startup calls this with
-/// [`EnvConfig::reserved_gateway_ports`].
+/// must skip (issue #7855), and every other stream route is refused on. Mesh
+/// startup calls this with [`EnvConfig::reserved_gateway_ports`].
 #[doc(hidden)]
 pub fn publish_gateway_reserved_ports(ports: HashSet<u16>) {
     GATEWAY_RESERVED_PORTS.store(Arc::new(ports));
@@ -3220,26 +3232,15 @@ fn materialize_node_waypoint_udp_listeners(
     };
 
     // Ports the mesh runtime itself binds (HBONE, transparent inbound capture,
-    // …). Claiming one would take the node's mesh datapath down.
-    let mut reserved_ports: HashSet<u16> = runtime
-        .listener_plan()
-        .iter()
-        .map(|listener| listener.addr.port())
-        .filter(|port| *port != 0)
-        .collect();
-    // Ports the proxy's own stream-proxy validator reserves (proxy/admin/CP
-    // gRPC listeners, issue #7855). A Service on one of them would be
-    // materialized and then fail `validate_stream_proxy_port_conflicts`, which
-    // is fatal outside DP mode: the WHOLE slice would be rejected, freezing the
-    // node's config (policy changes included) until the Service went away.
-    // Skipping only that claimant keeps the rest of the slice applying.
-    reserved_ports.extend(
-        GATEWAY_RESERVED_PORTS
-            .load()
-            .iter()
-            .copied()
-            .filter(|port| *port != 0),
-    );
+    // DNS, …); claiming one would take the node's mesh datapath down. And ports
+    // the proxy's own stream-proxy validator reserves (proxy/admin/CP gRPC
+    // listeners, issue #7855): a Service on one of them would be materialized
+    // and then fail `validate_stream_proxy_port_conflicts`, which is fatal
+    // outside DP mode: the WHOLE slice would be rejected, freezing the node's
+    // config (policy changes included) until the Service went away. Skipping
+    // only that claimant keeps the rest of the slice applying.
+    let mut reserved_ports =
+        stream_listener_scope::own_listener_ports(runtime, &GATEWAY_RESERVED_PORTS.load());
     // Ports already claimed by a stream proxy in THIS generation (VirtualService
     // L4 routes, sidecar ingress binds, …). Those were materialized earlier and
     // win; a datagram listener never shares a port with them.
@@ -10039,7 +10040,19 @@ fn east_west_gateway_proxy(gateway: &EastWestGateway, listen_port: u16) -> Proxy
 }
 
 fn mesh_east_west_proxy_id(namespace: &str, name: &str) -> String {
-    format!("__mesh-east-west-{namespace}-{name}").replace(['/', '.'], "-")
+    format!("{MESH_EAST_WEST_PROXY_ID_PREFIX}{namespace}-{name}").replace(['/', '.'], "-")
+}
+
+/// Id prefix of the east-west gateway's per-gateway passthrough proxies.
+const MESH_EAST_WEST_PROXY_ID_PREFIX: &str = "__mesh-east-west-";
+/// Id prefix of the east-west gateway's per-Service passthrough proxies.
+const MESH_EAST_WEST_SERVICE_PROXY_ID_PREFIX: &str = "__mesh-ew-svc-";
+
+/// True when `id` is a proxy an east-west gateway serves on its own listen
+/// port. Input ids cannot start with `_`, so only the materializer creates it.
+fn is_east_west_gateway_proxy_id(id: &str) -> bool {
+    id.starts_with(MESH_EAST_WEST_PROXY_ID_PREFIX)
+        || id.starts_with(MESH_EAST_WEST_SERVICE_PROXY_ID_PREFIX)
 }
 
 // ── East-west service proxy materialization ──────────────────────────────
@@ -10673,7 +10686,7 @@ fn east_west_service_proxy(
 fn mesh_east_west_service_proxy_id(namespace: &str, name: &str, sni_label: &str) -> String {
     let namespace = sanitize_egress_host_id_part(namespace);
     let name = sanitize_egress_host_id_part(name);
-    format!("__mesh-ew-svc-{namespace}-{name}.{sni_label}")
+    format!("{MESH_EAST_WEST_SERVICE_PROXY_ID_PREFIX}{namespace}-{name}.{sni_label}")
 }
 
 /// East-west per-service upstream id; component encoding and the
@@ -12225,7 +12238,14 @@ fn admit_sidecar_ingress_listeners<'a>(
                 );
                 return false;
             }
-            if claimed_ports.contains(&listener.port) || bind_overrides.contains_key(&listener.port)
+            // A stream bind is also checked against the ports the stream-proxy
+            // validator reserves, which `claimed_ports` leaves out on purpose:
+            // they need not be bound here, so an application may use one.
+            let reserved = listener.is_stream_family()
+                && GATEWAY_RESERVED_PORTS.load().contains(&listener.port);
+            if reserved
+                || claimed_ports.contains(&listener.port)
+                || bind_overrides.contains_key(&listener.port)
             {
                 warn!(
                     local_spiffe = %sanitize_startup_scalar(local_spiffe.to_string()),
@@ -22240,6 +22260,9 @@ pub async fn run(
     // the proxy's stream-proxy validator reserves, or one Service on such a
     // port fails validation for the whole slice.
     publish_gateway_reserved_ports(env_config.reserved_gateway_ports());
+    // The same `EnvConfig` binds the stream listeners, so a carried route is
+    // dropped here exactly when no listener of this process could match it.
+    stream_listener_scope::publish_stream_gateway_binding(env_config.stream_gateway_ref.clone());
 
     // Issue #4249: arm the authoritative node-local enrolled-pod registry
     // BEFORE the bootstrap config is built, so the very first applied
@@ -22645,7 +22668,7 @@ struct MeshRuntimeBackgroundOwnership {
 async fn serve_mesh_runtime(
     env_config: EnvConfig,
     runtime: MeshRuntimeConfig,
-    config: GatewayConfig,
+    mut config: GatewayConfig,
     shutdown_tx: crate::overload::ShutdownSender,
     mesh_state: MeshRuntimeState,
     initial_apply: Option<(Arc<MeshSlice>, revision::MeshRevisionApplyToken)>,
@@ -22656,6 +22679,18 @@ async fn serve_mesh_runtime(
         finalize_global_plugins_on_shutdown,
         local_source_recovery,
     } = background_ownership;
+    // The live apply path refuses these before it builds the DTLS generation;
+    // the first slice reaches `publish_initial_node_waypoint_dtls_generation`
+    // instead, where an unservable listener would end startup.
+    if let Some((slice, _)) = initial_apply.as_ref() {
+        stream_listener_scope::refuse_unservable_node_waypoint_dtls_listeners(
+            &env_config,
+            &runtime,
+            slice,
+            &mut config,
+        );
+    }
+    let stream_listener_refusals = stream_listener_scope::RefusalCounts::of(&config);
     // Prep before MeshStartupOwner exists. Incoming `mesh_background_handles`
     // already hold config-consumer / gRPC TLS watcher tasks from `run()`, so
     // every error here must drain them (issue #2372 root review) rather than
@@ -22682,6 +22717,8 @@ async fn serve_mesh_runtime(
             return Err(fail_mesh_pre_owner(&shutdown_tx, mesh_background_handles, err).await);
         }
     };
+
+    stream_listener_refusals.publish();
 
     // Ownership transfers here: MeshStartupOwner takes the background handles
     // so later arm/fail_with teardown is the sole cleanup path (no double-drain).
@@ -24109,9 +24146,10 @@ async fn arm_mesh_runtime_startup(
     // `StreamListenerManager` existed, so the live apply loop correctly treats
     // it as already applied and never enters the dynamic owner-scoped DTLS
     // publication path. Seed that exact accepted generation before the first
-    // listener reconcile. A missing or invalid required DTLS identity is fatal
+    // listener reconcile. DTLS material that is configured but unusable is fatal
     // here: no listener may count as started until its owner-scoped material is
-    // valid and the socket is actually serving.
+    // valid and the socket is actually serving. A Service this node has no
+    // material for already lost its listener in `serve_mesh_runtime`.
     if runtime.topology == MeshTopology::NodeWaypoint
         && let Some(slice) = initial_applied_mesh_slice.as_deref()
     {
@@ -24423,11 +24461,18 @@ async fn arm_mesh_runtime_startup(
             ));
         }
 
-        proxy_state.initial_reconcile_stream_listeners().await?;
+        // A stream listener carries one route of one namespace, except on an
+        // east-west gateway, where it is the gateway. Only the latter has to
+        // serve before this process does; any other is reported, retried, and
+        // left out until its port can be opened.
+        proxy_state
+            .stream_listener_manager
+            .set_readiness_scope(mesh_stream_listener_readiness_scope(runtime));
+        proxy_state.stream_listener_manager.reconcile().await;
         wait_for_start_signals(startup_signals, Duration::from_secs(10)).await?;
         proxy_state
             .stream_listener_manager
-            .wait_until_started(Duration::from_secs(10))
+            .wait_until_settled(Duration::from_secs(10))
             .await?;
         if udp_migration_blocks_readiness {
             info!(
@@ -24442,6 +24487,16 @@ async fn arm_mesh_runtime_startup(
     .await;
     startup_result?;
     Ok(())
+}
+
+/// The stream listeners a mesh data plane must serve to be ready.
+#[doc(hidden)]
+pub fn mesh_stream_listener_readiness_scope(
+    runtime: &MeshRuntimeConfig,
+) -> proxy::stream_listener::StreamListenerReadinessScope {
+    let required = (runtime.topology == MeshTopology::EastWestGateway)
+        .then_some(runtime.east_west_listen_port);
+    proxy::stream_listener::StreamListenerReadinessScope::OnlyPorts(required.into_iter().collect())
 }
 
 struct MeshAdminListeners {
@@ -27538,23 +27593,26 @@ async fn apply_mesh_inbound_tls_reload(
 ///   destination overlay still applies — plus the accepted client-CA bundle and
 ///   the live CRL snapshot. `Strict` requires and verifies a client
 ///   certificate; `Permissive` and `Disable` do not. DestinationRule client-side
-///   modes (`Simple`, `Mutual`, `IstioMutual`) are invalid here and reject the
-///   complete candidate — they must never become a no-client-auth listener.
+///   modes (`Simple`, `Mutual`, `IstioMutual`) are invalid here and never
+///   become a no-client-auth listener.
 ///   Divergent modes across one Service's backing workloads escalate to the
 ///   most restrictive (`client-side DestinationRule` > `Strict` > `Permissive`
 ///   > `Disable`) so a stray invalid mode cannot be masked by a valid policy.
 /// * EVERY required candidate is built here, before the slice is accepted. A
-///   malformed/truncated CA or CRL, verifier build failure, invalid
-///   client-side mode, or a `Strict` route with no configured client CA
-///   (`FERRUM_DTLS_CLIENT_CA_CERT_PATH`) returns `Err`, which rejects the WHOLE
-///   candidate slice and retains the complete last-good routing AND DTLS
-///   serving generation for both owners. Omitting an unservable `Strict`
-///   listener and still returning `Ok` is not fail-closed: `update_mesh_config`
-///   would reconcile first, `publish_mesh_node_waypoint_dtls_generation` skips
-///   active listeners missing from the new map, and a Permissive-to-Strict
-///   change would leave the existing listener serving its old Permissive
-///   verifier while routing/policy advanced. New routes are never published
-///   beside stale DTLS posture.
+///   malformed/truncated CA or CRL or a verifier build failure returns `Err`,
+///   which rejects the WHOLE candidate slice and retains the complete last-good
+///   routing AND DTLS serving generation for both owners. New routes are never
+///   published beside stale DTLS posture.
+/// * A listener whose Service asks for something this node is not configured
+///   for (no DTLS identity, `Strict` with no
+///   `FERRUM_DTLS_CLIENT_CA_CERT_PATH`, a client-side mode) never gets here:
+///   [`stream_listener_scope::refuse_unservable_node_waypoint_dtls_listeners`]
+///   has already removed its route from the candidate. One that is still
+///   present also returns `Err`: omitting it from the map and returning `Ok`
+///   would not be fail-closed, because
+///   `publish_mesh_node_waypoint_dtls_generation` skips active listeners
+///   missing from the map, and a Permissive-to-Strict change would leave the
+///   existing listener serving its old Permissive verifier.
 ///
 /// Route identity is forward-derived (`node_waypoint_udp_proxy_id`) from the
 /// same Service/port pair `materialize_node_waypoint_udp_listeners` used, so the
@@ -28182,18 +28240,26 @@ async fn apply_mesh_slice_generation(
             // one LB. Must run BEFORE `update_config` computes the delta.
             reconcile_mesh_upstream_timestamps(&mut config, &previous_config);
             reconcile_runtime_overlay_plugin_generations(&mut config, &previous_config);
+            // A generated DTLS listener this node cannot serve costs its own
+            // Service the listener, not the whole slice. Removing the proxy
+            // also stops one that is already running for that Service, so a
+            // Permissive-to-Strict change with no client CA never keeps
+            // serving the old Permissive verifier.
+            stream_listener_scope::refuse_unservable_node_waypoint_dtls_listeners(
+                &proxy_state.env_config,
+                runtime,
+                base_slice,
+                &mut config,
+            );
+            let stream_listener_refusals = stream_listener_scope::RefusalCounts::of(&config);
             // Owner-scoped DTLS candidates for every generated NodeWaypoint
             // `dtls` listener on THIS candidate (issue #3858). Built and fully
             // validated BEFORE `update_mesh_config`, so a malformed/truncated
-            // client CA or CRL, a failed verifier build, a client-side
-            // DestinationRule mTLS mode, or a STRICT route with no client CA
-            // rejects the COMPLETE candidate slice and retains the complete
-            // last-good routing AND DTLS serving generation for both ownership
-            // classes. Omitting an unservable STRICT listener would still
-            // accept routing and leave an already-running Permissive listener
-            // serving. New routes are never published beside stale DTLS
-            // posture, and ordinary operator listeners are never consulted or
-            // mutated.
+            // client CA or CRL, or a failed verifier build, rejects the
+            // COMPLETE candidate slice and retains the complete last-good
+            // routing AND DTLS serving generation for both ownership classes.
+            // New routes are never published beside stale DTLS posture, and
+            // ordinary operator listeners are never consulted or mutated.
             let node_waypoint_dtls_configs = match build_node_waypoint_dtls_owner_configs(
                 proxy_state,
                 runtime,
@@ -28307,6 +28373,7 @@ async fn apply_mesh_slice_generation(
                 Some(revision_apply_token),
             );
             if accepted {
+                stream_listener_refusals.publish();
                 // Sidecar ingress routes remain live-reloadable even when
                 // PeerAuthentication TLS rebuilding is disabled. Publish the
                 // listener-port -> backend-app-port demux table for every

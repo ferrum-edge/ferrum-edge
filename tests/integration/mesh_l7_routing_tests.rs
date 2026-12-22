@@ -2812,6 +2812,8 @@ fn mesh_tier3_l4_virtual_service_source_labels_materialize_stream_match() {
     );
 }
 
+/// A mesh `tcp[]` route with `export_to`, translated beside
+/// `extra_namespaces` other observed namespaces.
 fn public_l4_visibility_fixture(
     export_to: Option<Value>,
     extra_namespaces: usize,
@@ -2843,51 +2845,83 @@ fn public_l4_visibility_fixture(
     (objects, options().with_source_namespaces(Vec::new()))
 }
 
+/// A `mesh` L4 route opens a listener in every sidecar it reaches, so public
+/// visibility reaches only the VirtualService's own namespace, however many
+/// others the control plane observes.
 #[test]
-fn mesh_l4_virtual_service_public_visibility_caps_projected_proxies() {
-    use ferrum_edge::config_sources::k8s::MAX_PROJECTED_L4_PROXIES;
+fn mesh_l4_virtual_service_public_visibility_stays_in_its_own_namespace() {
+    const OBSERVED_NAMESPACES: usize = 40;
 
     for export_to in [
         None,
         Some(serde_json::json!([])),
         Some(serde_json::json!(["*"])),
     ] {
-        // Boundary: VS namespace (`default`) plus MAX-1 observed namespaces
-        // yields exactly MAX projected proxies and must succeed.
-        let (objects, opts) =
-            public_l4_visibility_fixture(export_to.clone(), MAX_PROJECTED_L4_PROXIES - 1);
-        let translated = translate_k8s_objects(&objects, opts)
-            .expect("public L4 visibility at the projected proxy cap must translate");
-        let projected = translated
+        let (objects, opts) = public_l4_visibility_fixture(export_to.clone(), OBSERVED_NAMESPACES);
+        let translated =
+            translate_k8s_objects(&objects, opts).expect("public L4 visibility must translate");
+        assert_eq!(
+            translated.config.known_namespaces.len(),
+            OBSERVED_NAMESPACES + 1,
+            "fixture must observe the other namespaces or the assertion below is vacuous"
+        );
+        let namespaces: Vec<&str> = translated
             .config
             .proxies
             .iter()
             .filter(|proxy| proxy.listen_port == Some(3306))
-            .count();
-        assert_eq!(
-            projected, MAX_PROJECTED_L4_PROXIES,
-            "at-cap public projection must materialize exactly {MAX_PROJECTED_L4_PROXIES} proxies"
-        );
-        assert_eq!(
-            translated.config.known_namespaces.len(),
-            MAX_PROJECTED_L4_PROXIES,
-            "fixture must observe exactly {MAX_PROJECTED_L4_PROXIES} namespaces or the cap is vacuous"
-        );
-
-        // Breach: one more observed namespace pushes projection over the cap.
-        let (objects, opts) = public_l4_visibility_fixture(export_to, MAX_PROJECTED_L4_PROXIES);
-        let error = translate_k8s_objects(&objects, opts)
-            .expect_err("public L4 visibility must not exceed the projected proxy cap");
-        let message = format!("{error}");
-        assert!(
-            message.contains("may project at most"),
-            "projection-specific diagnostic required: {error}"
-        );
-        assert!(
-            !message.contains("candidate stream proxies"),
-            "must not report the candidate-cap diagnostic: {error}"
-        );
+            .map(|proxy| proxy.namespace.as_str())
+            .collect();
+        assert_eq!(namespaces, vec!["default"], "exportTo {export_to:?}");
     }
+}
+
+/// The projected-proxy cap counts the namespaces a route is projected into:
+/// one per named gateway's namespace.
+#[test]
+fn mesh_l4_virtual_service_caps_proxies_projected_to_named_gateways() {
+    use ferrum_edge::config_sources::k8s::{MAX_L4_CANDIDATE_PROXIES, MAX_PROJECTED_L4_PROXIES};
+
+    let translate = |gateway_namespaces: usize| {
+        let gateways: Vec<String> = (0..gateway_namespaces)
+            .map(|index| format!("edge-{index}/ingress"))
+            .collect();
+        let matches: Vec<Value> = (0..MAX_L4_CANDIDATE_PROXIES)
+            .map(|index| serde_json::json!({"port": 20_000 + index}))
+            .collect();
+        translate_k8s_objects(
+            &[object(
+                "VirtualService",
+                serde_json::json!({
+                    "hosts": ["db.example.com"],
+                    "gateways": gateways,
+                    "tcp": [{
+                        "match": matches,
+                        "route": [{"destination": {
+                            "host": "mysql.default.svc.cluster.local",
+                            "port": {"number": 3306}
+                        }}]
+                    }]
+                }),
+            )],
+            options(),
+        )
+    };
+
+    let at_cap = MAX_PROJECTED_L4_PROXIES / MAX_L4_CANDIDATE_PROXIES;
+    let translated = translate(at_cap).expect("a route at the projected proxy cap must translate");
+    assert_eq!(translated.config.proxies.len(), MAX_PROJECTED_L4_PROXIES);
+
+    let error = translate(at_cap + 1).expect_err("the projected proxy cap must hold");
+    let message = format!("{error}");
+    assert!(
+        message.contains("may project at most"),
+        "projection-specific diagnostic required: {error}"
+    );
+    assert!(
+        !message.contains("candidate stream proxies"),
+        "must not report the candidate-cap diagnostic: {error}"
+    );
 }
 
 /// Per-VS L4 candidate fan-out (`tcp[]`/`tls[]` matches → stream proxies) is

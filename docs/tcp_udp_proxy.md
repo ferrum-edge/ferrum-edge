@@ -1481,6 +1481,8 @@ Port conflicts are detected at multiple levels depending on the operating mode:
 
 **DP mode** is intentionally lenient: the DP does not control its own configuration (it receives config from the CP), so port bind failures are logged as errors but do not prevent the DP from starting. This avoids a situation where a bad port pushed by the CP permanently prevents the DP from restarting. The DP continues serving HTTP traffic and any working stream proxies. When the CP pushes corrected config, the DP retries the failed listeners.
 
+**Mesh mode** also starts without a listener it cannot open, except an east-west gateway's own. A route on a port the data plane uses or reserves is removed from its configuration before anything binds; see [mesh.md → L4 routing](mesh.md#l4-routing-spectcp--spectls).
+
 ## Metrics
 
 Stream proxy connections track:
@@ -1510,7 +1512,13 @@ Readiness recovers when the hard failure clears or its configuration is removed.
 Authenticated `/overload` retains the existing stream bind-failure diagnostics;
 unauthenticated health responses still contain only `status` and `ready`. `/live`
 is unaffected. Initial hard bind failures remain fatal in file/database mode and
-non-fatal in DP mode.
+non-fatal in DP and mesh mode.
+
+Where the configuration comes from many Kubernetes namespaces, one route's port
+does not decide readiness. In mesh mode only an east-west gateway's own listener
+does. In DP mode every listener does except one opened only for VirtualService
+`tcp[]`/`tls[]` routes. A listener left out this way still reports
+`status: "degraded"`, with HTTP `200` and `ready: true`, and is still retried.
 
 ## TCP Accept-Loop Supervision
 

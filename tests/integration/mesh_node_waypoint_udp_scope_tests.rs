@@ -844,8 +844,8 @@ use ferrum_edge::modes::mesh::{
 };
 
 use super::mesh_test_support::{
-    DEFAULT_NAMESPACE, gateway_config_with_mesh, mesh_config_with, mesh_slice_with,
-    runtime_for_topology, workload_for,
+    DEFAULT_NAMESPACE, GatewayReservedPortsGuard, gateway_config_with_mesh, mesh_config_with,
+    mesh_slice_with, runtime_for_topology, workload_for,
 };
 
 const UDP_LISTENERS_ENV: &str = "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED";
@@ -1912,23 +1912,6 @@ fn a_udp_port_already_claimed_by_a_stream_proxy_is_refused() {
     );
 }
 
-/// Restores the empty published gateway-reserved port set on drop. Held only
-/// under `UdpListenerEnvGuard`, which serializes this file's preparation tests.
-struct GatewayReservedPortsGuard;
-
-impl GatewayReservedPortsGuard {
-    fn publish(ports: &[u16]) -> Self {
-        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(ports.iter().copied().collect());
-        Self
-    }
-}
-
-impl Drop for GatewayReservedPortsGuard {
-    fn drop(&mut self) {
-        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(Default::default());
-    }
-}
-
 /// Issue #7855: a UDP Service on a port the stream-proxy validator reserves for
 /// the gateway's own listeners (default proxy HTTPS 8443, admin HTTPS 9443, …)
 /// was materialized and then failed validation, rejecting the WHOLE slice. It
@@ -1940,7 +1923,7 @@ fn a_udp_service_on_a_gateway_reserved_port_is_skipped_on_its_own() {
     let backend = workload_for("dns", DEFAULT_NAMESPACE, [("app", "udp")], ["10.244.3.11"]);
     let services = || {
         vec![
-            udp_service("poison-udp", 9443, AppProtocol::Udp, &[&backend]),
+            udp_service("poison-udp", 39443, AppProtocol::Udp, &[&backend]),
             udp_service("dns", 5353, AppProtocol::Udp, &[&backend]),
         ]
     };
@@ -1956,10 +1939,10 @@ fn a_udp_service_on_a_gateway_reserved_port_is_skipped_on_its_own() {
     // Before the fix's input is published, both ports materialize, which is
     // what failed validation for the whole slice.
     let unreserved = prepare(&runtime, services(), vec![backend.clone()]);
-    assert_eq!(listener_ports(&unreserved), vec![Some(5353), Some(9443)]);
+    assert_eq!(listener_ports(&unreserved), vec![Some(5353), Some(39443)]);
 
-    let reserved: std::collections::HashSet<u16> = [8000, 8443, 9000, 9443].into_iter().collect();
-    let _reserved = GatewayReservedPortsGuard::publish(&[8000, 8443, 9000, 9443]);
+    let reserved: std::collections::HashSet<u16> = [39443].into_iter().collect();
+    let _reserved = GatewayReservedPortsGuard::publish(&[39443]);
     let prepared = prepare(&runtime, services(), vec![backend.clone()]);
     assert_eq!(
         listener_ports(&prepared),
@@ -1967,9 +1950,11 @@ fn a_udp_service_on_a_gateway_reserved_port_is_skipped_on_its_own() {
         "only the Service on the reserved port is skipped"
     );
     assert!(
-        !prepared.upstreams.iter().any(
-            |upstream| upstream.id == nw_udp_upstream_id(DEFAULT_NAMESPACE, "poison-udp", 9443)
-        ),
+        !prepared
+            .upstreams
+            .iter()
+            .any(|upstream| upstream.id
+                == nw_udp_upstream_id(DEFAULT_NAMESPACE, "poison-udp", 39443)),
         "the skipped Service leaves no upstream behind"
     );
     prepared
