@@ -405,13 +405,24 @@ gatewayApi:
         resourceNames: [wildcard-tls]
 ```
 
-Prefer listing the Secrets in `resourceNames`: an empty list grants `get` on
-every Secret in the namespace. Each namespace may appear once. The chart fails
-render for a non-`dp` mode, an empty `secrets` list, an entry without a
-namespace while `ferrumNamespace` is unset (the chart cannot see a
-`FERRUM_NAMESPACE` that a `ferrum.conf` or `extraEnv` sets), or the shared `default`
-ServiceAccount (`serviceAccount.create=false` without a `serviceAccount.name`),
-which would extend the grant to every pod running as it. See
+List the Secrets in `resourceNames`. To grant `get` on every Secret in the
+namespace instead, leave the list empty and set `allowAllSecrets: true` on the
+entry; do that only for a namespace that holds nothing but listener
+certificates. Each namespace may appear once.
+
+The chart fails render for:
+
+- a non-`dp` mode or an empty `secrets` list;
+- an entry with neither `resourceNames` nor `allowAllSecrets: true`, or with
+  both;
+- an entry without a namespace while `ferrumNamespace` is unset (the chart
+  cannot see a `FERRUM_NAMESPACE` that a `ferrum.conf` sets) or is not a valid
+  Kubernetes namespace name;
+- the shared `default` ServiceAccount (`serviceAccount.create=false` without a
+  `serviceAccount.name`), which would extend the grant to every pod running as
+  it.
+
+See
 [docs/frontend_tls.md](../../docs/frontend_tls.md) (Data plane Secret access).
 
 ## Explicit migrate mode (external Job)
