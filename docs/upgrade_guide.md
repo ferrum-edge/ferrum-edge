@@ -132,6 +132,35 @@ becomes one series per remote service account the caller reached.
 a cross-cluster Sidecar deny now counts once even when one Prometheus scrapes
 both clusters.
 
+### Validators refuse a body in an encoding they cannot read
+
+**Breaking for clients that declare another charset.** `openapi_validator` and
+`body_validator` read bodies as UTF-8 and forward the original bytes. They now
+refuse a request (`400`) or response (`502`) that declares an encoding with a
+different reading, in the `Content-Type` `charset`, an XML declaration, a
+multipart part, or a form's `_charset_` field. These forms were accepted and are
+now refused:
+
+- `charset=` UTF-16, UTF-7, ISO-2022, EBCDIC, Shift_JIS, or a label the gateway
+  does not know;
+- `charset=ISO-8859-1` (or another ASCII-compatible charset) when the body holds
+  non-ASCII text that happens to be valid UTF-8, or `%80` to `%FF` in a form;
+- an XML declaration such as `encoding="UTF-16"` on a document sent as UTF-8.
+  .NET code that writes XML through a `StringWriter` produces this; set the
+  writer's encoding to UTF-8;
+- `charset*=`, or two `charset` parameters of which one is not accepted.
+
+No `charset`, `charset=utf-8`, and ASCII bodies labelled `ISO-8859-1`,
+`US-ASCII` or `windows-1252` work as before.
+
+`waf` records `FE-ENCODING-001` for an encoding it cannot read in the same
+places, not only in `Content-Type`. The rule still monitors by default. If it is
+set to `enforce`, expect it to block XML documents and multipart parts that
+declare one.
+
+**How to check.** Run the validators with `enforcement_mode: log_only`, and
+`FE-ENCODING-001` in `monitor`, before enforcing.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -314,6 +343,29 @@ To keep passing bodies the plugins cannot inspect, set
 `fail_on_uninspectable_body: false` on the plugin (the request is then not
 inspected).
 
+### `ai_transcript_audit` hashes the decoded text of a compressed response
+
+**Behavior change.** `response_hash` and `response_hash_bytes` of a response
+under `Content-Encoding: gzip`, `br` or `zstd` now cover the decoded text, for
+buffered and streamed responses. They used to cover the compressed bytes, so
+the same answer had one digest per coding, and the excerpt and the MCP outcome
+of a compressed answer were unusable. Uncompressed responses keep their
+digests.
+
+Records can carry new values:
+
+- `response_hash_scope`: `coded` or `coded_partial` when the response could not
+  be decoded; the digest then covers the compressed bytes.
+- `response_body_omitted_reason`: `undecodable_content_encoding`,
+  `decoded_size_limit` or `decode_capacity`.
+- `mcp.calls[].result`: `undecodable`. It counts as an error for
+  `sampling.always_capture_on_error`, as does an MCP error inside a compressed
+  answer, so routes that compress MCP answers can emit more records.
+
+**What to do.** Teach collectors that validate these fields the new values. If
+one recomputes `response_hash` from a stored compressed response, decompress it
+first unless the scope starts with `coded`.
+
 ### `graphql` accepts only a UTF-8 JSON body
 
 **Behavior change.** On a route with the `graphql` plugin, these `POST` requests
@@ -336,6 +388,16 @@ the request, so a rule that adds one of these query parameters or rewrites
 **What to do.** Send the whole GraphQL request in the body with
 `Content-Type: application/json`. Other URL parameters, such as `?op=GetUser`,
 are unaffected.
+
+### `request_transformer` body rules refuse a JSON body they cannot read
+
+**Change.** An instance with `target: "body"` rules used to forward a body unchanged when it could not parse it. It now answers `400` when the body's `Content-Type` is JSON or absent and the body has a `Content-Encoding` other than `identity`, declares a charset other than UTF-8, or does not parse as one UTF-8 JSON document. Bytes with no `Content-Type` that are not JSON-shaped, bodies with a declared non-JSON type, empty bodies and genuine gRPC frames are still forwarded. Instances with only header or query rules are not affected.
+
+Request body rules now also apply to the labels `text/json` and `application/x-json`. Such a body used to be forwarded unchanged.
+
+A request is also refused when its JSON has a member that differs from the path of a `remove`, `update` or `rename` rule only in letter case, such as `Role` with a rule for `role`. The rule used to leave that member in place.
+
+**Action.** If clients send compressed JSON to such a route, add `compression` with `decompress_request: true` to the same proxy, so the body is decoded before the rules run. Clients that send UTF-16 or UTF-32 JSON must send UTF-8. If clients spell a member in more than one way, add a rule for each spelling.
 
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
@@ -900,6 +962,36 @@ that is left out:
 set `FERRUM_ADMIN_ALLOWED_CIDRS`. If a sidecar reports port 15020 in use, move
 the application container that binds it to another port. Re-create injected pods
 to apply the new capture rules.
+
+### AI token budgets cover more stream forms and unreported output
+
+**Behavior change.** `ai_rate_limiter` and `ai_token_metrics` now read token
+usage from Gemini's `streamGenerateContent` without `alt=sse` (one JSON array of
+stream frames), Ollama's native responses and `application/x-ndjson` streams, and
+Cohere v1 streams. `ai_rate_limiter` also charges for output that no usage report
+covers.
+
+**Who is affected.**
+
+- Routes to those providers. Calls that used to be charged the pre-request
+  estimate, or refused under `on_unmetered_response: reject`, are now charged the
+  tokens the provider reports. `application/stream+json` responses are no longer
+  collected for these plugins; they are read as they stream.
+- `count_mode: completion_tokens` and `total_tokens` under `charge_estimate` (the
+  default) or `reject`. When a response ends without a usage report for the
+  output it delivered, the charge is now the larger of the previous charge and an
+  estimate of that output. In `completion_tokens` mode a request without an
+  output cap reserves nothing, so such a response used to cost nothing.
+- `charge_estimate` in `completion_tokens` mode, when the upstream content-codes
+  a model stream or 4,096 streams are already being read. The stream cannot be
+  read, so a request that reserved nothing now gets a `502` before the response
+  headers are sent.
+
+**What to do.** For exact counts, have OpenAI-compatible clients send
+`stream_options.include_usage: true`. To avoid the `502`, send an output cap
+(`max_tokens`, or `default_max_tokens` in `ai_request_guard`), or stop the
+upstream from compressing streams. `on_unmetered_response: warn` still charges
+reported usage only.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 

@@ -39,7 +39,8 @@ use crate::ebpf::NODE_WAYPOINT_INBOUND_AUTH_MARK;
 use crate::load_balancer::LoadBalancerCache;
 use crate::modes::mesh::MESH_INBOUND_HBONE_RELAY_PROXY_ID;
 use crate::modes::mesh::MESH_INGRESS_HBONE_RELAY_PROXY_ID;
-use crate::modes::mesh::config::MeshConfig;
+use crate::modes::mesh::config::{MeshConfig, NodeWaypointEndpoint};
+use crate::modes::mesh::hbone::UdpSourceAssertion;
 use crate::plugins::utils::log_sampling::warn_sampled;
 use crate::plugins::{
     Direction, DisconnectCause, HboneReuseContext, Plugin, RequestContext, TransactionSummary,
@@ -56,6 +57,10 @@ struct HboneBackendConnection {
     stream: HboneBackendStream,
     target_url: String,
     resolved_ip: Option<String>,
+    /// The NodeWaypoint the stream goes through, `None` for a direct dial. The
+    /// admission fence keeps re-checking it for as long as the relay lives
+    /// (issue #8086).
+    next_hop: Option<NodeWaypointEndpoint>,
     /// Whether the next hop permits the source to reuse this tunnel for more
     /// than one inner operation. A direct dial has no further admission to
     /// skip; a NodeWaypoint hop (issue #7780) answers for itself through its
@@ -87,6 +92,25 @@ enum HboneConnectFailure {
 struct HboneUdpSocketOpenError {
     phase: &'static str,
     body: &'static [u8],
+    message: String,
+}
+
+/// Where a datagram relay delivers.
+enum HboneUdpBackend {
+    /// A socket connected to the destination itself.
+    Socket(tokio::net::UdpSocket),
+    /// A datagram tunnel through the destination pod's NodeWaypoint (issue
+    /// #8087).
+    NodeWaypoint(super::hbone_pool::H2ConnectTunnel),
+}
+
+/// A failed NodeWaypoint hop dial of a datagram relay (issue #8087), reduced to
+/// the fixed terminal the peer sees and a redaction-safe reason for the log.
+struct HboneUdpHopError {
+    status: StatusCode,
+    body: &'static [u8],
+    phase: &'static str,
+    class: retry::ErrorClass,
     message: String,
 }
 
@@ -316,7 +340,9 @@ pub(super) fn record_inbound_relay_refusal(
 /// (issue #5765). One of [`HboneUdpRelayEnd::as_str`].
 pub(super) const HBONE_UDP_TERMINATION_METADATA_KEY: &str = "hbone.udp.termination_reason";
 
-/// Why [`relay_hbone_udp`] ended (issue #5765).
+/// Why a datagram relay ([`relay_hbone_udp`], or
+/// [`relay_hbone_udp_via_node_waypoint`] for a NodeWaypoint-enrolled pod) ended
+/// (issue #5765).
 ///
 /// It drives the transaction summary's `body_completed` / `body_error_class` /
 /// `client_disconnected`, the `hbone.udp.termination_reason` metadata, a
@@ -344,6 +370,17 @@ enum HboneUdpRelayEnd {
     AppSendFailed(io::ErrorKind),
     /// Receiving from the local app socket failed.
     AppRecvFailed(io::ErrorKind),
+    /// The destination's NodeWaypoint ended its side cleanly (its own idle
+    /// expiry). NodeWaypoint-hop relays only, like the variants below (issue
+    /// #8087).
+    NodeWaypointClosed,
+    /// Reading from the NodeWaypoint tunnel failed, for example because the
+    /// NodeWaypoint reset it.
+    NodeWaypointReadFailed(io::ErrorKind),
+    /// Writing onto the NodeWaypoint tunnel failed.
+    NodeWaypointWriteFailed(io::ErrorKind),
+    /// Writing onto the NodeWaypoint tunnel stalled past the write deadline.
+    NodeWaypointWriteStalled,
 }
 
 impl HboneUdpRelayEnd {
@@ -358,6 +395,10 @@ impl HboneUdpRelayEnd {
             Self::TunnelWriteStalled => "tunnel_write_stalled",
             Self::AppSendFailed(_) => "app_send_error",
             Self::AppRecvFailed(_) => "app_recv_error",
+            Self::NodeWaypointClosed => "node_waypoint_closed",
+            Self::NodeWaypointReadFailed(_) => "node_waypoint_read_error",
+            Self::NodeWaypointWriteFailed(_) => "node_waypoint_write_error",
+            Self::NodeWaypointWriteStalled => "node_waypoint_write_stalled",
         }
     }
 
@@ -367,19 +408,25 @@ impl HboneUdpRelayEnd {
             Self::TunnelReadFailed(kind)
             | Self::TunnelWriteFailed(kind)
             | Self::AppSendFailed(kind)
-            | Self::AppRecvFailed(kind) => Some(kind),
+            | Self::AppRecvFailed(kind)
+            | Self::NodeWaypointReadFailed(kind)
+            | Self::NodeWaypointWriteFailed(kind) => Some(kind),
             _ => None,
         }
     }
 
     /// Whether the ending resets the CONNECT stream with
-    /// `RST_STREAM(CONNECT_ERROR)` instead of ending it cleanly. Only a peer
-    /// close or idle expiry is a completed relay and keeps the clean
-    /// `END_STREAM`. A socket error (issue #5781), a write stall past the write
-    /// deadline, or a fence revocation (issue #5858) cut the relay short and
-    /// reset it, exactly the endings [`Self::error_class`] reports.
+    /// `RST_STREAM(CONNECT_ERROR)` instead of ending it cleanly. Only a close
+    /// by either tunnel peer or idle expiry is a completed relay and keeps the
+    /// clean `END_STREAM`. A socket or tunnel error (issue #5781), a write stall
+    /// past the write deadline, or a fence revocation (issue #5858) cut the
+    /// relay short and reset it, exactly the endings [`Self::error_class`]
+    /// reports.
     const fn resets_stream(self) -> bool {
-        !matches!(self, Self::TunnelClosed | Self::IdleTimeout)
+        !matches!(
+            self,
+            Self::TunnelClosed | Self::IdleTimeout | Self::NodeWaypointClosed
+        )
     }
 
     /// Whether the tunnel side (the HBONE client) caused the ending.
@@ -391,14 +438,24 @@ impl HboneUdpRelayEnd {
     /// close or idle expiry).
     fn error_class(self) -> Option<retry::ErrorClass> {
         match self {
-            Self::TunnelClosed | Self::IdleTimeout => None,
+            Self::TunnelClosed | Self::IdleTimeout | Self::NodeWaypointClosed => None,
             Self::Revoked => Some(retry::ErrorClass::ConnectionClosed),
             Self::TunnelReadFailed(_) | Self::TunnelWriteFailed(_) => {
                 Some(retry::ErrorClass::ClientDisconnect)
             }
-            Self::TunnelWriteStalled => Some(retry::ErrorClass::ReadWriteTimeout),
+            Self::TunnelWriteStalled | Self::NodeWaypointWriteStalled => {
+                Some(retry::ErrorClass::ReadWriteTimeout)
+            }
             Self::AppSendFailed(kind) | Self::AppRecvFailed(kind) => {
                 Some(classify_io_error(&io::Error::from(kind)))
+            }
+            // An established tunnel broke: never the connect-refused fallback
+            // `classify_io_error` has for a socket.
+            Self::NodeWaypointReadFailed(kind) | Self::NodeWaypointWriteFailed(kind) => {
+                Some(match kind {
+                    io::ErrorKind::ConnectionReset => retry::ErrorClass::ConnectionReset,
+                    _ => retry::ErrorClass::ConnectionClosed,
+                })
             }
         }
     }
@@ -934,6 +991,7 @@ async fn connect_backend(
         stream: HboneBackendStream::Left(stream),
         target_url,
         resolved_ip: Some(addr.ip().to_string()),
+        next_hop: None,
         next_hop_allows_inner_reuse: true,
     })
 }
@@ -961,22 +1019,14 @@ async fn connect_backend_via_node_waypoint(
     upstream_target: Option<&UpstreamTarget>,
     host: &str,
     port: u16,
-    node_waypoint: &crate::modes::mesh::config::NodeWaypointEndpoint,
+    node_waypoint: &NodeWaypointEndpoint,
     asserted_source_identity: Option<&crate::identity::SpiffeId>,
     target_url: String,
 ) -> Result<HboneBackendConnection, HboneConnectFailure> {
     let policy_port = upstream_target
         .map(UpstreamTarget::dispatch_policy_port)
         .unwrap_or(port);
-    // An IP-literal authority is the destination address; a declared name is
-    // resolved by the NodeWaypoint, which screens it itself.
-    let resolved_ip = host
-        .strip_prefix('[')
-        .and_then(|inner| inner.strip_suffix(']'))
-        .unwrap_or(host)
-        .parse::<IpAddr>()
-        .ok()
-        .map(|ip| ip.to_canonical().to_string());
+    let resolved_ip = node_waypoint_authority_ip(host).map(|ip| ip.to_string());
     // The ADMITTED generation's gateway trust gates the hop, not the live
     // SVID slot: during an accepted trust rotation or revocation the slot can
     // still hold material the accepted generation withdrew (issue #3727, the
@@ -1003,6 +1053,7 @@ async fn connect_backend_via_node_waypoint(
     };
     match dial {
         Ok(tunnel) => Ok(HboneBackendConnection {
+            next_hop: Some(node_waypoint.clone()),
             next_hop_allows_inner_reuse: tunnel.peer_advertises_inner_reuse(),
             stream: HboneBackendStream::Right(tunnel),
             target_url,
@@ -1010,9 +1061,7 @@ async fn connect_backend_via_node_waypoint(
         }),
         Err(err) => {
             let class = err.error_class();
-            if class == retry::ErrorClass::PortExhaustion {
-                state.overload.record_port_exhaustion();
-            }
+            let message = record_node_waypoint_dial_failure(state, &err);
             let (status, body, phase): (StatusCode, &'static [u8], &'static str) =
                 if class == retry::ErrorClass::ConnectionTimeout {
                     (
@@ -1032,16 +1081,7 @@ async fn connect_backend_via_node_waypoint(
                 body,
                 phase,
                 class,
-                // Fixed, redaction-safe reason plus the peer's CONNECT status
-                // only (issue #3927): never `Display`, which can carry the
-                // peer address, SPIFFE ID, or verifier text.
-                message: match err.public_status() {
-                    Some(peer_status) => format!(
-                        "node waypoint {} with status {peer_status}",
-                        err.public_reason()
-                    ),
-                    None => format!("node waypoint {}", err.public_reason()),
-                },
+                message,
                 target_url: Some(target_url),
                 resolved_ip,
             }))
@@ -1049,7 +1089,40 @@ async fn connect_backend_via_node_waypoint(
     }
 }
 
-fn effective_hbone_backend_target<'a>(
+/// The destination address behind a NodeWaypoint hop's CONNECT authority. An
+/// IP-literal authority is that address; a declared name is resolved by the
+/// NodeWaypoint, which screens the answer itself.
+fn node_waypoint_authority_ip(host: &str) -> Option<IpAddr> {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+
+/// Record a failed NodeWaypoint hop dial and describe it for the operator log.
+///
+/// A fixed, redaction-safe reason plus the peer's CONNECT status only (issue
+/// #3927): never `Display`, which can carry the peer address, SPIFFE ID, or
+/// verifier text.
+fn record_node_waypoint_dial_failure(
+    state: &ProxyState,
+    err: &super::hbone_pool::HbonePoolError,
+) -> String {
+    if err.error_class() == retry::ErrorClass::PortExhaustion {
+        state.overload.record_port_exhaustion();
+    }
+    match err.public_status() {
+        Some(peer_status) => format!(
+            "node waypoint {} with status {peer_status}",
+            err.public_reason()
+        ),
+        None => format!("node waypoint {}", err.public_reason()),
+    }
+}
+
+pub(super) fn effective_hbone_backend_target<'a>(
     proxy: &'a Proxy,
     upstream_target: Option<&'a UpstreamTarget>,
 ) -> (&'a str, u16) {
@@ -1745,6 +1818,7 @@ pub(super) async fn handle_hbone_request(
         resolved_ip: backend_resolved_ip
             .as_deref()
             .and_then(|ip| ip.parse::<std::net::IpAddr>().ok()),
+        relay_next_hop: backend.next_hop,
         proxy_lifecycle_generation: ctx.proxy_lifecycle_generation,
         request_protocol: admission_view.request_protocol,
         grpc_web_request: admission_view.grpc_web_request,
@@ -2006,13 +2080,18 @@ pub(super) async fn handle_hbone_request(
 ///    relay — a marker alone never authorizes a tunnel);
 /// 2. opens a LOCAL `UdpSocket` connected to the CONNECT authority (the open-relay
 ///    guard already bounded the authority to a loopback / slice-known workload
-///    addr+port when the synthesized relay proxy was built);
-/// 3. on upgrade, runs two tasks over the tunnel: tunnel → unframe → `socket.send`
-///    (datagram to the local app) and `socket.recv` → frame → tunnel (reply back).
+///    addr+port when the synthesized relay proxy was built), or, for a
+///    NodeWaypoint-enrolled pod behind a ServiceWaypoint, a `udp`-marked CONNECT
+///    to that pod's NodeWaypoint (issue #8087), whose own copy of this handler
+///    opens the socket;
+/// 3. on upgrade, relays both ways: tunnel → unframe → `socket.send` (datagram to
+///    the local app) and `socket.recv` → frame → tunnel (reply back), or the
+///    framed bytes unchanged between the two tunnels.
 ///
 /// Unlike the byte-stream relay there is NO TCP backend connect, circuit breaker,
-/// or load balancer — the destination is a single local UDP socket. Backend dial
-/// failure (bind/connect) fails closed with a 502 before the 200 CONNECT response.
+/// or load balancer — the destination is a single UDP peer. Backend dial failure
+/// fails closed with a 502 (504 for a connect timeout) before the 200 CONNECT
+/// response, and a failed NodeWaypoint hop never falls back to a direct dial.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn handle_hbone_udp_request(
     state: &ProxyState,
@@ -2235,6 +2314,54 @@ pub(super) async fn handle_hbone_udp_request(
         return build_response_from_normalized_reject(reject);
     }
 
+    // A NodeWaypoint-enrolled pod accepts traffic only from its own node's
+    // NodeWaypoint, so a ServiceWaypoint hands the tunnel to that NodeWaypoint
+    // instead of sending datagrams to the pod (issue #8087), as the byte-stream
+    // relay does (issue #7780). This only selects the transport: the guard above
+    // has admitted the destination. Records that do not agree on one path are
+    // refused, never guessed. An external egress endpoint is not a pod this
+    // waypoint terminates for, so it is always dialed directly.
+    let next_hop_decision = match mesh_config.filter(|_| !external_egress_allowed) {
+        Some(mesh) => mesh.inbound_relay_node_waypoint_next_hop(app_host),
+        None => Ok(None),
+    };
+    let relay_next_hop = match next_hop_decision {
+        Ok(next_hop) => next_hop,
+        Err(denial) => {
+            warn!(
+                proxy_id = %proxy.id,
+                app_host,
+                app_port,
+                denial = denial.as_str(),
+                "Rejected datagram-over-HBONE CONNECT: the mesh records for its destination do \
+                 not agree on one NodeWaypoint, so the relay cannot tell how to reach the pod"
+            );
+            let destination = relay_denied_destination(app_host, app_port);
+            let terminal =
+                record_inbound_relay_refusal(ctx, denial.as_str(), Some(destination), true);
+            let reject = finalize_reject_response_with_after_proxy_hooks(
+                plugins,
+                ctx,
+                terminal.status,
+                Bytes::from_static(terminal.body),
+                HashMap::new(),
+                false,
+            )
+            .await;
+            log_rejected_request(
+                plugins,
+                ctx,
+                reject.http_status.as_u16(),
+                start_time,
+                terminal.deny_policy,
+                plugin_execution_ns,
+            )
+            .await;
+            record_request(state, reject.http_status.as_u16());
+            return build_response_from_normalized_reject(reject);
+        }
+    };
+
     // Bound concurrent EXTERNAL UDP egress relays (issue #3263). Each admitted
     // CONNECT costs a local `UdpSocket` plus a relay task for as long as the
     // tunnel stays open, so without a cap an authenticated but misbehaving (or
@@ -2324,69 +2451,48 @@ pub(super) async fn handle_hbone_udp_request(
         }
     };
 
-    // Open a local UDP socket connected to the CONNECT authority. `connect`
-    // pins the peer so `recv`/`send` only talk to that destination. Bind to the
-    // unspecified address of the destination's family.
     // Timed from here so the transaction summary's backend-connect span covers
-    // the DNS resolve + bind + connect, mirroring the byte-stream relay.
+    // the DNS resolve + bind + connect (or the whole NodeWaypoint hop dial),
+    // mirroring the byte-stream relay.
     let backend_start = Instant::now();
-    let dest_candidates = match resolve_local_udp_dest(state, proxy, app_host).await {
-        Ok(addresses) => addresses,
-        Err((status, body, phase, message)) => {
-            warn!(proxy_id = %proxy.id, error = %message, "HBONE UDP backend resolution failed");
-            let reject = finalize_reject_response_with_after_proxy_hooks(
-                plugins,
-                ctx,
-                status,
-                Bytes::from_static(body),
-                HashMap::new(),
-                false,
-            )
-            .await;
-            log_rejected_request(
-                plugins,
-                ctx,
-                reject.http_status.as_u16(),
-                start_time,
-                phase,
-                plugin_execution_ns,
-            )
-            .await;
-            record_request(state, reject.http_status.as_u16());
-            return build_response_from_normalized_reject(reject);
-        }
-    };
-    // Ordinary local UDP relay: re-apply the loopback-namespace boundary to
-    // concrete DNS answers. Skip the separately authorized EgressGateway
-    // external-UDP path — that destination is not a terminator-owned local
-    // relay even if a hostname happens to resolve to loopback.
-    let dest_candidates = if external_egress_allowed {
-        dest_candidates
-    } else {
-        match screen_ordinary_inbound_hbone_relay_dns_candidates(
+    let (backend, backend_ip) = if let Some(node_waypoint) = relay_next_hop {
+        // The caller this waypoint authorized, never the asserting transport
+        // peer when `mesh_authz` honored its assertion: the same principal the
+        // byte-stream relay asserts. Boxed so that only a hopped CONNECT carries
+        // the dial's state, not every request's routing future.
+        let dial = Box::pin(open_node_waypoint_datagram_tunnel(
+            state,
             proxy,
-            mesh_config,
-            dest_candidates,
-        ) {
-            Ok(candidates) => candidates,
-            Err(denial) => {
+            upstream_target.as_deref(),
+            app_host,
+            app_port,
+            node_waypoint,
+            ctx.mesh_source_principal(),
+        ))
+        .await;
+        match dial {
+            Ok(tunnel) => (
+                HboneUdpBackend::NodeWaypoint(tunnel),
+                node_waypoint_authority_ip(app_host),
+            ),
+            Err(failure) => {
                 warn!(
                     proxy_id = %proxy.id,
                     app_host,
                     app_port,
-                    denial = denial.as_str(),
-                    terminator_local_ip = ?ctx.mesh_inbound_terminator_ip,
-                    "Rejected datagram-over-HBONE CONNECT whose resolved destination is not one \
-                     this proxy terminates for"
+                    error_kind = retry::error_class_log_kind(failure.class),
+                    error_class = %failure.class,
+                    error = %failure.message,
+                    "HBONE UDP relay could not open a datagram tunnel through the destination \
+                     pod's NodeWaypoint"
                 );
-                let destination = relay_denied_destination(app_host, app_port);
-                let terminal =
-                    record_inbound_relay_refusal(ctx, denial.as_str(), Some(destination), true);
+                ctx.metadata
+                    .insert("error_class".to_string(), failure.class.to_string());
                 let reject = finalize_reject_response_with_after_proxy_hooks(
                     plugins,
                     ctx,
-                    terminal.status,
-                    Bytes::from_static(terminal.body),
+                    failure.status,
+                    Bytes::from_static(failure.body),
                     HashMap::new(),
                     false,
                 )
@@ -2396,7 +2502,7 @@ pub(super) async fn handle_hbone_udp_request(
                     ctx,
                     reject.http_status.as_u16(),
                     start_time,
-                    terminal.deny_policy,
+                    failure.phase,
                     plugin_execution_ns,
                 )
                 .await;
@@ -2404,73 +2510,153 @@ pub(super) async fn handle_hbone_udp_request(
                 return build_response_from_normalized_reject(reject);
             }
         }
-    };
+    } else {
+        // Open a local UDP socket connected to the CONNECT authority. `connect`
+        // pins the peer so `recv`/`send` only talk to that destination. Bind to
+        // the unspecified address of the destination's family.
+        let dest_candidates = match resolve_local_udp_dest(state, proxy, app_host).await {
+            Ok(addresses) => addresses,
+            Err((status, body, phase, message)) => {
+                warn!(proxy_id = %proxy.id, error = %message, "HBONE UDP backend resolution failed");
+                let reject = finalize_reject_response_with_after_proxy_hooks(
+                    plugins,
+                    ctx,
+                    status,
+                    Bytes::from_static(body),
+                    HashMap::new(),
+                    false,
+                )
+                .await;
+                log_rejected_request(
+                    plugins,
+                    ctx,
+                    reject.http_status.as_u16(),
+                    start_time,
+                    phase,
+                    plugin_execution_ns,
+                )
+                .await;
+                record_request(state, reject.http_status.as_u16());
+                return build_response_from_normalized_reject(reject);
+            }
+        };
+        // Ordinary local UDP relay: re-apply the loopback-namespace boundary to
+        // concrete DNS answers. Skip the separately authorized EgressGateway
+        // external-UDP path — that destination is not a terminator-owned local
+        // relay even if a hostname happens to resolve to loopback.
+        let dest_candidates = if external_egress_allowed {
+            dest_candidates
+        } else {
+            match screen_ordinary_inbound_hbone_relay_dns_candidates(
+                proxy,
+                mesh_config,
+                dest_candidates,
+            ) {
+                Ok(candidates) => candidates,
+                Err(denial) => {
+                    warn!(
+                        proxy_id = %proxy.id,
+                        app_host,
+                        app_port,
+                        denial = denial.as_str(),
+                        terminator_local_ip = ?ctx.mesh_inbound_terminator_ip,
+                        "Rejected datagram-over-HBONE CONNECT whose resolved destination is not one \
+                         this proxy terminates for"
+                    );
+                    let destination = relay_denied_destination(app_host, app_port);
+                    let terminal =
+                        record_inbound_relay_refusal(ctx, denial.as_str(), Some(destination), true);
+                    let reject = finalize_reject_response_with_after_proxy_hooks(
+                        plugins,
+                        ctx,
+                        terminal.status,
+                        Bytes::from_static(terminal.body),
+                        HashMap::new(),
+                        false,
+                    )
+                    .await;
+                    log_rejected_request(
+                        plugins,
+                        ctx,
+                        reject.http_status.as_u16(),
+                        start_time,
+                        terminal.deny_policy,
+                        plugin_execution_ns,
+                    )
+                    .await;
+                    record_request(state, reject.http_status.as_u16());
+                    return build_response_from_normalized_reject(reject);
+                }
+            }
+        };
 
-    let connect_timeout = Duration::from_millis(proxy.backend_connect_timeout_ms);
-    let (socket, dest_addr) = match crate::dns::connect_candidates(
-        &dest_candidates,
-        app_port,
-        connect_timeout,
-        |dest_addr| open_hbone_udp_relay_socket(state, dest_addr),
-    )
-    .await
-    {
-        Ok(connected) => connected,
-        Err(crate::dns::CandidateConnectError::Failed { source, .. }) => {
-            let error = source;
-            warn!(proxy_id = %proxy.id, error = %error.message, "HBONE UDP local socket open failed");
-            let reject = finalize_reject_response_with_after_proxy_hooks(
-                plugins,
-                ctx,
-                StatusCode::BAD_GATEWAY,
-                Bytes::from_static(error.body),
-                HashMap::new(),
-                false,
-            )
-            .await;
-            log_rejected_request(
-                plugins,
-                ctx,
-                reject.http_status.as_u16(),
-                start_time,
-                error.phase,
-                plugin_execution_ns,
-            )
-            .await;
-            record_request(state, reject.http_status.as_u16());
-            return build_response_from_normalized_reject(reject);
-        }
-        Err(crate::dns::CandidateConnectError::TimedOut { .. }) => {
-            let error = HboneUdpSocketOpenError {
-                phase: "hbone_udp_connect_timeout",
-                body: br#"{"error":"HBONE UDP local socket connect timed out"}"#,
-                message: format!(
-                    "backend connect budget exhausted after {}ms",
-                    proxy.backend_connect_timeout_ms
-                ),
-            };
-            warn!(proxy_id = %proxy.id, error = %error.message, "HBONE UDP local socket open failed");
-            let reject = finalize_reject_response_with_after_proxy_hooks(
-                plugins,
-                ctx,
-                StatusCode::GATEWAY_TIMEOUT,
-                Bytes::from_static(error.body),
-                HashMap::new(),
-                false,
-            )
-            .await;
-            log_rejected_request(
-                plugins,
-                ctx,
-                reject.http_status.as_u16(),
-                start_time,
-                error.phase,
-                plugin_execution_ns,
-            )
-            .await;
-            record_request(state, reject.http_status.as_u16());
-            return build_response_from_normalized_reject(reject);
-        }
+        let connect_timeout = Duration::from_millis(proxy.backend_connect_timeout_ms);
+        let (socket, dest_addr) = match crate::dns::connect_candidates(
+            &dest_candidates,
+            app_port,
+            connect_timeout,
+            |dest_addr| open_hbone_udp_relay_socket(state, dest_addr),
+        )
+        .await
+        {
+            Ok(connected) => connected,
+            Err(crate::dns::CandidateConnectError::Failed { source, .. }) => {
+                let error = source;
+                warn!(proxy_id = %proxy.id, error = %error.message, "HBONE UDP local socket open failed");
+                let reject = finalize_reject_response_with_after_proxy_hooks(
+                    plugins,
+                    ctx,
+                    StatusCode::BAD_GATEWAY,
+                    Bytes::from_static(error.body),
+                    HashMap::new(),
+                    false,
+                )
+                .await;
+                log_rejected_request(
+                    plugins,
+                    ctx,
+                    reject.http_status.as_u16(),
+                    start_time,
+                    error.phase,
+                    plugin_execution_ns,
+                )
+                .await;
+                record_request(state, reject.http_status.as_u16());
+                return build_response_from_normalized_reject(reject);
+            }
+            Err(crate::dns::CandidateConnectError::TimedOut { .. }) => {
+                let error = HboneUdpSocketOpenError {
+                    phase: "hbone_udp_connect_timeout",
+                    body: br#"{"error":"HBONE UDP local socket connect timed out"}"#,
+                    message: format!(
+                        "backend connect budget exhausted after {}ms",
+                        proxy.backend_connect_timeout_ms
+                    ),
+                };
+                warn!(proxy_id = %proxy.id, error = %error.message, "HBONE UDP local socket open failed");
+                let reject = finalize_reject_response_with_after_proxy_hooks(
+                    plugins,
+                    ctx,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    Bytes::from_static(error.body),
+                    HashMap::new(),
+                    false,
+                )
+                .await;
+                log_rejected_request(
+                    plugins,
+                    ctx,
+                    reject.http_status.as_u16(),
+                    start_time,
+                    error.phase,
+                    plugin_execution_ns,
+                )
+                .await;
+                record_request(state, reject.http_status.as_u16());
+                return build_response_from_normalized_reject(reject);
+            }
+        };
+        (HboneUdpBackend::Socket(socket), Some(dest_addr.ip()))
     };
 
     let backend_elapsed = backend_start.elapsed();
@@ -2493,11 +2679,14 @@ pub(super) async fn handle_hbone_udp_request(
         mesh_inbound_pre_handshake_app_port,
         destination_gate: HboneRelayDestinationGate::Datagram,
         connect_authority: None,
-        // The local socket's dialled peer. The datagram gate re-checks the
+        // The destination peer. The datagram gate re-checks the
         // terminator-owned / external-UDP destination by authority, so nothing
         // consumes this today; it is captured for parity with the byte-stream
         // relay rather than left silently absent.
-        resolved_ip: Some(dest_addr.ip()),
+        resolved_ip: backend_ip,
+        // The hop this tunnel was dialed through, so a sweep can revoke it once
+        // the pod is reached another way (issue #8086).
+        relay_next_hop: relay_next_hop.cloned(),
         proxy_lifecycle_generation: ctx.proxy_lifecycle_generation,
         request_protocol: admission_view.request_protocol,
         grpc_web_request: admission_view.grpc_web_request,
@@ -2519,7 +2708,7 @@ pub(super) async fn handle_hbone_udp_request(
     let relay_proxy = proxy.clone();
     let relay_plugins: Vec<Arc<dyn Plugin>> = plugins.to_vec();
     let relay_backend_target = format!("udp://{app_host}:{app_port}");
-    let relay_backend_resolved_ip = Some(dest_addr.ip().to_string());
+    let relay_backend_resolved_ip = backend_ip.map(|ip| ip.to_string());
     let relay_start_time = start_time;
     let relay_backend_start = backend_start;
     let relay_backend_connect_ms = backend_elapsed.as_secs_f64() * 1000.0;
@@ -2536,8 +2725,15 @@ pub(super) async fn handle_hbone_udp_request(
                 // Lent to the relay so an ending that cut the relay short can
                 // reset the CONNECT stream once the relay is over (issue #5781).
                 let mut io = TokioIo::new(upgraded);
-                let (bytes_to_app, bytes_to_tunnel, relay_end) =
-                    relay_hbone_udp(&mut io, socket, idle, tunnel.revocation_token()).await;
+                let revocation = tunnel.revocation_token();
+                let (bytes_to_app, bytes_to_tunnel, relay_end) = match backend {
+                    HboneUdpBackend::Socket(socket) => {
+                        relay_hbone_udp(&mut io, socket, idle, revocation).await
+                    }
+                    HboneUdpBackend::NodeWaypoint(hop) => {
+                        relay_hbone_udp_via_node_waypoint(&mut io, hop, idle, revocation).await
+                    }
+                };
                 // Deregister before the summary and the logging chain. This
                 // relay has no per-direction failure record to classify from
                 // (unlike the byte-stream copy), so it reads the fence's own
@@ -2575,7 +2771,7 @@ pub(super) async fn handle_hbone_udp_request(
                         error_class = %error_class,
                         bytes_in = bytes_to_app,
                         bytes_out = bytes_to_tunnel,
-                        "HBONE UDP tunnel relay ended on a socket error"
+                        "HBONE UDP tunnel relay ended on a transport error"
                     );
                 } else {
                     debug!(
@@ -2647,10 +2843,11 @@ pub(super) async fn handle_hbone_udp_request(
     record_request(state, StatusCode::OK.as_u16());
     // A datagram tunnel NEVER advertises inner reuse, whatever its admitting
     // chain would classify (issue #5583). There is no inner application
-    // connection to keep: this tunnel unframes into a local `UdpSocket` and
-    // carries no request/response exchange the source could pool, so the
-    // capability the mesh tunnel-reuse header names does not exist on this
-    // surface at all. Stamping nothing is therefore the same refusal
+    // connection to keep: this tunnel carries datagrams for a `UdpSocket` (here
+    // or behind the destination's NodeWaypoint) and no request/response exchange
+    // the source could pool, so the capability the mesh tunnel-reuse header
+    // names does not exist on this surface at all. Stamping nothing is therefore
+    // the same refusal
     // `admitting_chain_allows_inner_reuse` gives the byte-stream relay, reached
     // unconditionally rather than by classification — which is also why the gate
     // must never be relaxed into "advertise when the chain allows it" here. Do
@@ -2695,6 +2892,72 @@ async fn resolve_local_udp_dest(
                 e.to_string(),
             )
         })
+}
+
+/// Open the datagram relay's backend leg through the destination pod's
+/// NodeWaypoint (issue #8087): the datagram counterpart of
+/// [`connect_backend_via_node_waypoint`], with the same SVID pin, honored-source
+/// assertion, gateway-trust gate, and `504`-only-for-a-connect-timeout contract.
+///
+/// The `udp` marker makes the NodeWaypoint run its own datagram relay: its
+/// destination guard, the destination's AuthorizationPolicy against the asserted
+/// source, and its own socket to the pod.
+async fn open_node_waypoint_datagram_tunnel(
+    state: &ProxyState,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+    host: &str,
+    port: u16,
+    node_waypoint: &NodeWaypointEndpoint,
+    asserted_source: Option<&crate::identity::SpiffeId>,
+) -> Result<super::hbone_pool::H2ConnectTunnel, HboneUdpHopError> {
+    let policy_port = upstream_target
+        .map(UpstreamTarget::dispatch_policy_port)
+        .unwrap_or(port);
+    let dial = if state.admits_gateway_mesh_identity() {
+        state
+            .hbone_pool
+            .get_datagram_tunnel(
+                proxy,
+                &node_waypoint.address,
+                node_waypoint.hbone_port,
+                host,
+                port,
+                policy_port,
+                Some(&node_waypoint.spiffe_id),
+                None,
+                None,
+                asserted_source.map_or(UdpSourceAssertion::Gateway, UdpSourceAssertion::Principal),
+            )
+            .await
+    } else {
+        Err(super::hbone_pool::HbonePoolError::TrustWithdrawn)
+    };
+    dial.map_err(|err| {
+        let class = err.error_class();
+        let message = record_node_waypoint_dial_failure(state, &err);
+        let (status, body, phase): (StatusCode, &'static [u8], &'static str) =
+            if class == retry::ErrorClass::ConnectionTimeout {
+                (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    br#"{"error":"HBONE UDP destination connect timed out"}"#,
+                    "hbone_udp_connect_timeout",
+                )
+            } else {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    br#"{"error":"HBONE UDP destination connect failed"}"#,
+                    "hbone_udp_connect",
+                )
+            };
+        HboneUdpHopError {
+            status,
+            body,
+            phase,
+            class,
+            message,
+        }
+    })
 }
 
 async fn open_hbone_udp_relay_socket(
@@ -3078,6 +3341,107 @@ where
         bytes_app_to_tunnel.load(std::sync::atomic::Ordering::Relaxed),
         end,
     )
+}
+
+/// Two-way datagram relay between an upgraded `udp`-CONNECT tunnel and a second
+/// `udp`-CONNECT tunnel to the destination pod's NodeWaypoint (issue #8087).
+///
+/// Both tunnels carry the same `[u16 length][payload]` framing, so the framed
+/// bytes pass through unchanged and no datagram is ever decoded here. The whole
+/// relay is one task polling both directions, each through one fixed
+/// [`FrameForwarder`] buffer: no lock, no split, and nothing allocated per
+/// datagram.
+///
+/// The contract is [`relay_hbone_udp`]'s: either side ending ends the relay, the
+/// idle window is refreshed by traffic in EITHER direction, a write that makes
+/// no progress for the idle window (or [`HBONE_UDP_WRITE_DEADLINE`] when that is
+/// disabled) ends it as stalled, `revocation` ends it as revoked, and the caller
+/// ends the CONNECT stream from the returned reason. It returns the same payload
+/// totals, `(tunnel→destination, destination→tunnel)`, without the length
+/// prefixes.
+async fn relay_hbone_udp_via_node_waypoint<T, H>(
+    mut tunnel: T,
+    mut hop: H,
+    idle: Option<Duration>,
+    revocation: tokio_util::sync::CancellationToken,
+) -> (u64, u64, HboneUdpRelayEnd)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    H: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use crate::proxy::mesh_udp_frame::{ForwardEnd, FrameForwarder};
+    use crate::socket_opts::monotonic_now_ms;
+    use std::task::Poll;
+    use tokio::io::AsyncWriteExt;
+
+    let as_ms = |window: Duration| u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+    let idle_ms = idle.map(as_ms);
+    let stall_ms = as_ms(idle.unwrap_or(HBONE_UDP_WRITE_DEADLINE));
+
+    let mut to_hop = FrameForwarder::new();
+    let mut to_tunnel = FrameForwarder::new();
+    let mut last_activity_ms = monotonic_now_ms();
+    // One timer for the idle window and both write stalls, at a fraction of the
+    // window (100ms..1s) as in `relay_hbone_udp`.
+    let mut timer = tokio::time::interval(Duration::from_millis((stall_ms / 4).clamp(100, 1_000)));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let revoked = revocation.cancelled();
+    tokio::pin!(revoked);
+
+    let end = std::future::poll_fn(|cx| {
+        // First, so nothing more is relayed once the fence has cut the tunnel.
+        if std::future::Future::poll(revoked.as_mut(), cx).is_ready() {
+            return Poll::Ready(HboneUdpRelayEnd::Revoked);
+        }
+        if let Poll::Ready(end) =
+            to_hop.poll_forward(cx, &mut tunnel, &mut hop, &mut last_activity_ms)
+        {
+            return Poll::Ready(match end {
+                ForwardEnd::ReaderClosed => HboneUdpRelayEnd::TunnelClosed,
+                ForwardEnd::ReadFailed(kind) => HboneUdpRelayEnd::TunnelReadFailed(kind),
+                ForwardEnd::WriteFailed(kind) => HboneUdpRelayEnd::NodeWaypointWriteFailed(kind),
+            });
+        }
+        if let Poll::Ready(end) =
+            to_tunnel.poll_forward(cx, &mut hop, &mut tunnel, &mut last_activity_ms)
+        {
+            return Poll::Ready(match end {
+                ForwardEnd::ReaderClosed => HboneUdpRelayEnd::NodeWaypointClosed,
+                ForwardEnd::ReadFailed(kind) => HboneUdpRelayEnd::NodeWaypointReadFailed(kind),
+                ForwardEnd::WriteFailed(kind) => HboneUdpRelayEnd::TunnelWriteFailed(kind),
+            });
+        }
+        while timer.poll_tick(cx).is_ready() {
+            let now = monotonic_now_ms();
+            // Before the idle check: a stalled write also stops the reads that
+            // refresh the idle clock, and the stall is the cause.
+            if to_hop
+                .write_blocked_ms(now)
+                .is_some_and(|blocked| blocked >= stall_ms)
+            {
+                return Poll::Ready(HboneUdpRelayEnd::NodeWaypointWriteStalled);
+            }
+            if to_tunnel
+                .write_blocked_ms(now)
+                .is_some_and(|blocked| blocked >= stall_ms)
+            {
+                return Poll::Ready(HboneUdpRelayEnd::TunnelWriteStalled);
+            }
+            if idle_ms.is_some_and(|idle_ms| now.saturating_sub(last_activity_ms) > idle_ms) {
+                return Poll::Ready(HboneUdpRelayEnd::IdleTimeout);
+            }
+        }
+        Poll::Pending
+    })
+    .await;
+
+    // A completed relay half-closes the hop, so the NodeWaypoint sees an ordinary
+    // end after the last datagram. Any other ending just drops the tunnel, which
+    // cancels its stream.
+    if !end.resets_stream() {
+        let _ = hop.shutdown().await;
+    }
+    (to_hop.payload_bytes(), to_tunnel.payload_bytes(), end)
 }
 
 /// Shared INTERNAL_SERVER_ERROR reject for the HBONE UDP upgrade-handle
@@ -3852,13 +4216,19 @@ mod tests {
             HboneUdpRelayEnd::TunnelWriteStalled,
             HboneUdpRelayEnd::AppSendFailed(ErrorKind::ConnectionRefused),
             HboneUdpRelayEnd::AppRecvFailed(ErrorKind::ConnectionRefused),
+            HboneUdpRelayEnd::NodeWaypointClosed,
+            HboneUdpRelayEnd::NodeWaypointReadFailed(ErrorKind::ConnectionReset),
+            HboneUdpRelayEnd::NodeWaypointWriteFailed(ErrorKind::BrokenPipe),
+            HboneUdpRelayEnd::NodeWaypointWriteStalled,
         ];
         let labels: std::collections::HashSet<&str> = ends.iter().map(|end| end.as_str()).collect();
         assert_eq!(labels.len(), ends.len(), "labels must be distinct");
         for end in ends {
             let clean = matches!(
                 end,
-                HboneUdpRelayEnd::TunnelClosed | HboneUdpRelayEnd::IdleTimeout
+                HboneUdpRelayEnd::TunnelClosed
+                    | HboneUdpRelayEnd::IdleTimeout
+                    | HboneUdpRelayEnd::NodeWaypointClosed
             );
             assert_eq!(end.error_class().is_none(), clean, "{end:?}");
             // Issues #5781, #5858: every ending but a peer close or idle
@@ -3883,5 +4253,164 @@ mod tests {
             Some(ErrorClass::ClientDisconnect)
         );
         assert!(tunnel_read.client_disconnected());
+
+        // A broken NodeWaypoint hop is an established tunnel that ended, never
+        // a refused connect and never the client's fault.
+        for (end, class) in [
+            (
+                HboneUdpRelayEnd::NodeWaypointReadFailed(ErrorKind::ConnectionReset),
+                ErrorClass::ConnectionReset,
+            ),
+            (
+                HboneUdpRelayEnd::NodeWaypointReadFailed(ErrorKind::ConnectionAborted),
+                ErrorClass::ConnectionClosed,
+            ),
+            (
+                HboneUdpRelayEnd::NodeWaypointWriteFailed(ErrorKind::BrokenPipe),
+                ErrorClass::ConnectionClosed,
+            ),
+            (
+                HboneUdpRelayEnd::NodeWaypointWriteStalled,
+                ErrorClass::ReadWriteTimeout,
+            ),
+        ] {
+            assert_eq!(end.error_class(), Some(class), "{end:?}");
+            assert!(!end.client_disconnected(), "{end:?}");
+        }
+    }
+
+    // Issue #8087: the same relay contract when the destination is reached
+    // through its NodeWaypoint. In-memory tunnels on both sides; the end-to-end
+    // hop over real HBONE is covered in
+    // tests/integration/mesh_service_waypoint_tests/l7_termination.rs.
+
+    type HopRelay = tokio::task::JoinHandle<(u64, u64, super::HboneUdpRelayEnd)>;
+
+    /// A running NodeWaypoint-hop relay plus the client's and the NodeWaypoint's
+    /// ends of its two tunnels, each `capacity` bytes deep.
+    fn spawn_hop_relay(
+        capacity: usize,
+        idle: Option<std::time::Duration>,
+        revocation: tokio_util::sync::CancellationToken,
+    ) -> (tokio::io::DuplexStream, tokio::io::DuplexStream, HopRelay) {
+        let (client, tunnel) = tokio::io::duplex(capacity);
+        let (hop, node_waypoint) = tokio::io::duplex(capacity);
+        let relay = tokio::spawn(super::relay_hbone_udp_via_node_waypoint(
+            tunnel, hop, idle, revocation,
+        ));
+        (client, node_waypoint, relay)
+    }
+
+    async fn hop_relay_end(relay: HopRelay) -> (u64, u64, super::HboneUdpRelayEnd) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), relay)
+            .await
+            .expect("the relay ends")
+            .expect("relay task")
+    }
+
+    #[tokio::test]
+    async fn udp_hop_relay_forwards_both_ways_and_ends_with_the_tunnel() {
+        use super::HboneUdpRelayEnd;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client, mut node_waypoint, relay) =
+            spawn_hop_relay(64 * 1024, None, tokio_util::sync::CancellationToken::new());
+
+        // Two datagrams in one write, then a third cut in half on the wire: the
+        // relay forwards framed bytes, so neither changes what arrives.
+        let mut request = framed_datagram(b"ping");
+        request.extend_from_slice(&framed_datagram(b""));
+        let split = framed_datagram(b"second");
+        client.write_all(&request).await.expect("first datagrams");
+        client.write_all(&split[..3]).await.expect("first half");
+        client.write_all(&split[3..]).await.expect("second half");
+        request.extend_from_slice(&split);
+        let mut arrived = vec![0_u8; request.len()];
+        node_waypoint
+            .read_exact(&mut arrived)
+            .await
+            .expect("framed datagrams at the NodeWaypoint");
+        assert_eq!(arrived, request, "framed bytes pass through unchanged");
+
+        let reply = framed_datagram(b"pong!");
+        node_waypoint.write_all(&reply).await.expect("reply");
+        let mut returned = vec![0_u8; reply.len()];
+        client
+            .read_exact(&mut returned)
+            .await
+            .expect("framed reply at the client");
+        assert_eq!(returned, reply);
+
+        client.shutdown().await.expect("half-close the tunnel");
+        let (bytes_to_app, bytes_to_tunnel, end) = hop_relay_end(relay).await;
+        assert_eq!(end, HboneUdpRelayEnd::TunnelClosed);
+        assert_eq!(bytes_to_app, 10, "payload only, without length prefixes");
+        assert_eq!(bytes_to_tunnel, 5);
+        // The hop is half-closed, so the NodeWaypoint sees an ordinary end.
+        let trailing = node_waypoint
+            .read_to_end(&mut Vec::new())
+            .await
+            .expect("clean end at the NodeWaypoint");
+        assert_eq!(trailing, 0);
+    }
+
+    #[tokio::test]
+    async fn udp_hop_relay_ends_when_the_node_waypoint_does() {
+        use super::HboneUdpRelayEnd;
+        use tokio::io::AsyncWriteExt;
+
+        let (_client, mut node_waypoint, relay) =
+            spawn_hop_relay(1024, None, tokio_util::sync::CancellationToken::new());
+        node_waypoint.shutdown().await.expect("NodeWaypoint ends");
+        let (_, _, end) = hop_relay_end(relay).await;
+        assert_eq!(end, HboneUdpRelayEnd::NodeWaypointClosed);
+    }
+
+    #[tokio::test]
+    async fn udp_hop_relay_ends_on_revocation_and_on_idle_expiry() {
+        use super::HboneUdpRelayEnd;
+
+        let revocation = tokio_util::sync::CancellationToken::new();
+        let (_client, _node_waypoint, relay) = spawn_hop_relay(1024, None, revocation.clone());
+        revocation.cancel();
+        let (_, _, end) = hop_relay_end(relay).await;
+        assert_eq!(end, HboneUdpRelayEnd::Revoked);
+
+        let (_client, _node_waypoint, relay) = spawn_hop_relay(
+            1024,
+            Some(std::time::Duration::from_millis(200)),
+            tokio_util::sync::CancellationToken::new(),
+        );
+        let (_, _, end) = hop_relay_end(relay).await;
+        assert_eq!(end, HboneUdpRelayEnd::IdleTimeout);
+    }
+
+    /// A side that stops reading ends the relay after the write deadline, named
+    /// after the side that stalled. The idle window is that deadline.
+    #[tokio::test]
+    async fn udp_hop_relay_reports_which_side_stalled() {
+        use super::HboneUdpRelayEnd;
+        use tokio::io::AsyncWriteExt;
+
+        let idle = std::time::Duration::from_millis(400);
+        for (node_waypoint_stalls, expected) in [
+            (true, HboneUdpRelayEnd::NodeWaypointWriteStalled),
+            (false, HboneUdpRelayEnd::TunnelWriteStalled),
+        ] {
+            // One datagram larger than the stalled side's 64-byte window, so its
+            // write can never complete.
+            let (mut client, mut node_waypoint, relay) =
+                spawn_hop_relay(64, Some(idle), tokio_util::sync::CancellationToken::new());
+            let sender = if node_waypoint_stalls {
+                &mut client
+            } else {
+                &mut node_waypoint
+            };
+            // Bounded by the relay's own end, which closes this pipe.
+            let datagram = framed_datagram(&[7_u8; 4096]);
+            let (_, relayed) = tokio::join!(sender.write_all(&datagram), hop_relay_end(relay));
+            assert_eq!(relayed.2, expected);
+            assert_eq!((relayed.0, relayed.1), (0, 0), "no datagram was delivered");
+        }
     }
 }

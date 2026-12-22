@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **DTLS sessions keep going when a record cannot be used.** A record that is
+  malformed, repeated, plaintext after the handshake, or larger than the session's
+  output buffer is now dropped, and only decrypted application data is relayed.
+  Extension lists that are over-full, malformed or repeated are refused with an
+  error, and a client that offers key shares for more than two of the supported
+  groups can connect. With `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` and
+  `FERRUM_DTLS_RECORD_OVERHEAD_BYTES` set very low, the output buffer is now at
+  least 2,048 bytes, so that handshake datagrams fit. The changes are patch 003 of
+  the vendored `dimpl` copy.
 - **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
   is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
   no `resourceNames` rendered a Role that could read every Secret in the
@@ -78,6 +87,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   translations of the snapshot to one reconcile, however many routes there are.
   Gateway API routes that cannot be translated at all are now collected in a
   single pass. See the [upgrade guide](docs/upgrade_guide.md).
+
+
+- **ServiceWaypoint: `connect-udp` tunnels reach NodeWaypoint-enrolled pods, and live relays
+  follow the pod's NodeWaypoint (#8087, #8086).** The datagram relay opened a UDP socket
+  straight to the pod, so the CONNECT was answered `200` while the node-agent's direct-pod
+  guard dropped every datagram. It now opens a datagram tunnel to the pod's NodeWaypoint with
+  the byte-stream relay's rules: the NodeWaypoint's SPIFFE ID is pinned, the caller the
+  waypoint authorized is asserted as the source, a hop that cannot be opened is `504` or
+  `502`, disagreeing mesh records are `403`, and nothing falls back to a direct dial. The
+  admission fence also remembers the NodeWaypoint a live relay was opened through and ends
+  the relay (`relay_destination`) when a new configuration moves that NodeWaypoint, changes
+  its SPIFFE ID, enrolls or withdraws the pod, or when the gateway loses its mesh identity;
+  such relays used to keep running over the old path until they closed on their own.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
@@ -357,6 +379,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CRLs whose issuer is the issuer of a certificate the peer presented and that
   were current when the dial began, and log a sampled warning when a fresh
   connection is already past its deadline.
+
+- **`ai_transcript_audit` reads compressed responses.** The response excerpt,
+  the outcome of an MCP call and `response_hash` were taken from the response
+  as sent, so an answer under `Content-Encoding` had no usable excerpt, no MCP
+  outcome, and a digest that depended on the coding. Buffered and streamed
+  `gzip`, `br` and `zstd` responses are now decoded first, within
+  `limits.max_redaction_scan_bytes`, and only when a record will be emitted or
+  an MCP outcome can still cause one. An MCP error inside a compressed answer
+  now counts for `always_capture_on_error`. A response that cannot be decoded
+  names its reason (`undecodable_content_encoding`, `decoded_size_limit` or
+  `decode_capacity`), its MCP calls report `result: undecodable`, which counts
+  as an error, and its digest covers the coded bytes under
+  `response_hash_scope: coded` or `coded_partial`. See the upgrade guide.
 
 - **Buffered gRPC-Web responses log the `grpc_status` and `grpc_message` of the
   same trailer frame (#8099).** The status was read from the final trailer
@@ -778,8 +813,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The relay now rides HBONE mTLS to the pod's NodeWaypoint, as the L7 path does: the pod's
   address stays the inner CONNECT authority, the NodeWaypoint's SPIFFE ID is pinned, and the
   original client is asserted as the source. There is no direct-dial fallback, and the
-  direct-pod guard is unchanged. `connect-udp` to an enrolled pod is still dialed directly and
-  remains unsupported.
+  direct-pod guard is unchanged. `connect-udp` tunnels take the same path (#8087).
+
+- **Failed frontend DTLS handshakes share their warnings.** A DTLS listener wrote
+  one `WARN` record per session whose opening datagram it could not use, whose first
+  reply it could not send, or whose client certificate it refused. Each of these is
+  now written at most once per second and listener, with `failures` (the listener's
+  total) and `suppressed` (the records withheld since the last one). The messages
+  are unchanged.
 
 - **ACME order for a directory name that resolves to a private address now reports the egress policy** (#7706): the public-only ACME connector refused the connection, but hyper wrapped the refusal as `client error (Connect)`, so the order request answered an opaque `502` that looked like an unreachable CA. The connector's refusal is now recognised anywhere in the error's source chain and answered as the existing `400` egress-policy error, with fixed wording that names neither the host nor the address. `docs/admin_api.md` now states that ACME CAs on private or reserved addresses are not supported.
 
@@ -1095,6 +1136,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `workloads`), keep only mesh-wide policies, or leave NodeWaypoint UDP/DTLS
     authorization to the mesh-injected `__mesh_authz`.
 
+- **`ai_rate_limiter` and `ai_token_metrics` read usage from every stream form
+  the providers document.** Gemini's `streamGenerateContent` without `alt=sse`
+  answers with one JSON array of stream frames, Ollama and Cohere v1 stream
+  newline-delimited JSON, and none of the three was read, so those calls were
+  charged the estimate instead of the reported tokens. All of them are now read
+  by the shared usage extractor, and `provider` accepts `ollama`. When a response
+  delivers output that no usage report covers (the client left early, or the
+  provider reports usage only on request), `ai_rate_limiter` now charges at least
+  an estimate of that output, so `count_mode: completion_tokens` no longer
+  charges nothing for a request without an output cap. See the
+  [upgrade guide](docs/upgrade_guide.md#ai-token-budgets-cover-more-stream-forms-and-unreported-output).
+
 - **ferrum-mesh chart: turning CNI off with `helm upgrade` now removes the chain.** Setting `nodeAgent.cni.enabled=false` on an existing release removed the installer and the node-agent's CNI socket but left the Ferrum conflist on every node, so every new pod there failed CNI ADD. While CNI is off, the node-agent now runs `ferrum-cni uninstall` (this release's artifacts only) as the `ferrum-cni-disabled-cleanup` init container, and the `helm uninstall` hook stays rendered. New `nodeAgent.cni.cleanupWhenDisabled` (`auto` default: only when the installed DaemonSet had CNI or this cleanup; `always`; `never`). (#7853)
 
 - **CONNECT-UDP routes stay inside their upstream subset and port lane.**
@@ -1270,6 +1323,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   precedence the destination uses for itself. Captured TCP egress gets the same
   values once its target is selected.
 
+- **Editing one upstream keeps the discovered targets of the others (#8179).**
+  A reload that changed, added or removed an upstream kept the balancers of all
+  other upstreams, but reset their service-discovery targets to the authored
+  ones everywhere else. Until discovery next reported a change, the reload
+  cleared the circuit-breaker, passive-health and active-probe state of
+  discovered targets that still got traffic and stopped probing them,
+  CONNECT-UDP refused them and closed their open tunnels, and
+  `ferrum_upstream_targets` did not count them. A later edit of such an
+  upstream could also drop them from its balancer. Every reload now leaves the
+  target set of an upstream it does not change exactly as discovery last
+  published it.
+
 - **An unconditional `POST /restore` no longer publishes routes without their
   plugins.** Proxies were committed before their plugin configs and
   proxy↔plugin associations, in separate transactions, so a database-mode
@@ -1286,6 +1351,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proxy-group plugin configs before proxies. That narrows the window but does
   not close it; a route's proxy-scoped plugins can still trail it. Pass the flag only while no live node polls the
   database, as `docs/admin_backup_restore.md` describes.
+
+- **`request_transformer` body rules apply to every JSON body or refuse it.** A
+  JSON body the rules cannot read (a `Content-Encoding` other than `identity`,
+  a charset other than UTF-8, or bytes that are not one UTF-8 JSON document) is
+  now refused with `400` instead of being forwarded without the configured
+  changes. The request labels `text/json` and `application/x-json` count as
+  JSON. Add `compression` with `decompress_request: true` to accept
+  compressed uploads. A member that differs from the path of a `remove`,
+  `update` or `rename` rule only in letter case is refused too, unless a rule
+  names that spelling. See `docs/upgrade_guide.md`.
 
 - **One non-numeric MongoDB `config_changes.sequence` no longer fails every
   Admin write with `503 sequence_unavailable` (#7727).** BSON sorts a string
@@ -1477,6 +1552,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference. See the upgrade guide (Gateway API Listener Certificates Fail Per
   Listener).
 
+- **Body inspection honours the encoding a body declares.**
+  `openapi_validator` and `body_validator` read every body as UTF-8 and ignored
+  a different `charset` in `Content-Type` or `encoding` in an XML declaration,
+  so they could judge other text than the backend decodes. They now refuse a
+  declared encoding that does not read the same as UTF-8, on requests and
+  responses, also in a multipart part or a form's `_charset_` field. An
+  ASCII-compatible charset such as `ISO-8859-1` stays accepted for ASCII text.
+  `waf` records `FE-ENCODING-001` for an encoding it cannot read in all of these
+  places, where it looked only at `Content-Type` before, and recognizes more
+  spellings and EBCDIC code pages. See the
+  [upgrade guide](docs/upgrade_guide.md#validators-refuse-a-body-in-an-encoding-they-cannot-read).
+
 - **Interim `1xx` responses from HTTP/3 backends are no longer taken as
   the final response (#7828).** A `103 Early Hints`, `100 Continue` or
   `102 Processing` from a native HTTP/3 backend became the client's response:
@@ -1656,6 +1743,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it unset.
 
 - **Node-agent: the hostNetwork enrollment-skip `WARN` is logged once per pod.** It repeated on every watch event and every relist, and fired for hostNetwork system pods that never opted in. It is now a single `WARN` per opted-in pod (`ferrum.io/mesh` / `ferrum.io/inject`) until the pod is deleted; repeats and pods that never opted in log at `debug!`. (#7818)
+
+- **TLSRoutes that different data planes serve no longer compete for one SNI
+  hostname.** Gateway API `TLSRoute` conflicts were decided per listen port
+  over the whole cluster, so two Gateways in different namespaces that used the
+  same port and hostname left only one of the two routes programmed, although
+  each namespace has its own data plane. Conflicts are now decided per listen
+  port of a serving namespace. Routes that one data plane serves, through a
+  Gateway or a ListenerSet of another namespace, are still arbitrated: the more
+  specific listener hostname wins, then the older route.
 
 - **`ferrum-mesh` chart keeps every metrics Service when observability scrapes
   the control plane or east-west gateway (#7638).** The `---` before the
