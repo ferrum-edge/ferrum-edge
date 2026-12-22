@@ -343,6 +343,12 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### `a2a_gateway` checks the final JSON-RPC body on rewritten routes
+
+**Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
+
+**Action.** None, unless a body transform on such a route changes the JSON-RPC method on purpose. Allow the resulting method in `policy.methods`.
+
 ### Consistent hashing honours target weights (#8058)
 
 **Behaviour change.** `consistent_hashing` now sizes each target's share of

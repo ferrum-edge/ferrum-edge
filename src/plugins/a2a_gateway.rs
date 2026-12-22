@@ -804,7 +804,7 @@ impl A2aGateway {
         headers: &HashMap<String, String>,
         body: &[u8],
     ) -> Option<A2aDetection> {
-        if !ctx.method.eq_ignore_ascii_case("POST") || ctx.path != self.endpoint.path {
+        if !ctx.method.eq_ignore_ascii_case("POST") || !self.serves_jsonrpc_endpoint(ctx) {
             return None;
         }
         if !content_type_is_json(headers) {
@@ -1336,6 +1336,15 @@ impl A2aGateway {
             && (self.jsonrpc_requires_classification() || self.observability.emit_metadata)
     }
 
+    /// Whether this request addresses the JSON-RPC endpoint: the client sent it to
+    /// `endpoint.path`, or a route rewrote it onto that path.
+    ///
+    /// The body hooks run after a route rewrite replaced `ctx.path`, so that path
+    /// alone would leave a request `before_proxy` classified out of their scope.
+    fn serves_jsonrpc_endpoint(&self, ctx: &RequestContext) -> bool {
+        ctx.client_request_path() == self.endpoint.path || ctx.path == self.endpoint.path
+    }
+
     fn rest_suffix<'a>(&self, path: &'a str) -> Option<&'a str> {
         let endpoint_path = self.endpoint.path.trim_end_matches('/');
         if endpoint_path.is_empty() || endpoint_path == "/" {
@@ -1582,8 +1591,11 @@ impl A2aGateway {
         // `Staged` and fail closed rather than forward internal URLs.
         let public_base = claim.public_base.clone()?;
         let public_base = public_base.trim_end_matches('/');
-        let agent_card_path = if ctx.path.ends_with(&self.endpoint.agent_card_path) {
-            ctx.path.as_str()
+        // The path the client reached the card on: a route rewrite has already
+        // replaced `ctx.path` with the backend's own path here.
+        let client_path = ctx.client_request_path();
+        let agent_card_path = if client_path.ends_with(&self.endpoint.agent_card_path) {
+            client_path
         } else {
             self.endpoint.agent_card_path.as_str()
         };
@@ -1760,7 +1772,7 @@ impl A2aGateway {
         if !covered {
             return None;
         }
-        if !ctx.method.eq_ignore_ascii_case("POST") || ctx.path != self.endpoint.path {
+        if !ctx.method.eq_ignore_ascii_case("POST") || !self.serves_jsonrpc_endpoint(ctx) {
             return None;
         }
         // A finalized media type that is no longer JSON leaves nothing the
@@ -1879,7 +1891,7 @@ impl Plugin for A2aGateway {
         self.enabled
             && self.detection.bindings.contains(&A2aBinding::JsonRpc)
             && ctx.method.eq_ignore_ascii_case("POST")
-            && ctx.path == self.endpoint.path
+            && self.serves_jsonrpc_endpoint(ctx)
             && (self.jsonrpc_requires_classification() || content_type_is_json(&ctx.headers))
     }
 
@@ -2550,7 +2562,7 @@ impl Plugin for A2aGateway {
             && self.policy_requires_inspection()
             && self.detection.bindings.contains(&A2aBinding::JsonRpc)
             && ctx.method.eq_ignore_ascii_case("POST")
-            && ctx.path == self.endpoint.path
+            && self.serves_jsonrpc_endpoint(ctx)
             && content_type_is_json(headers)
     }
 
