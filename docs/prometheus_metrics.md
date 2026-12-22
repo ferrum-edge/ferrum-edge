@@ -83,7 +83,7 @@ Ferrum accepts exactly one enabled, process-global `prometheus_metrics` plugin. 
 | `workload_port` | A VirtualService `tcp[]`/`tls[]` route asks for a port the sidecar's own application uses. | Nothing, when the route is meant for clients: they still open it. Otherwise pick another port. |
 | `shared_port` | A VirtualService `tcp[]`/`tls[]` route asks for a port another source already serves here. | Keep one of the two. |
 | `dtls_unservable` | A NodeWaypoint DTLS Service needs a server identity, client CA or authentication mode this node does not have. | Set `FERRUM_DTLS_CERT_PATH` / `FERRUM_DTLS_KEY_PATH` or `FERRUM_DTLS_CLIENT_CA_CERT_PATH`, or change the Service's PeerAuthentication. |
-| `bind_failed` | The socket could not be opened: something else holds the port, or the process may not bind it. The listener is retried in the background. | Free the port or grant the capability. `/overload` lists the listener under `stream_listeners.bind_failures`. |
+| `bind_failed` | The listener could not start: something else holds the port, the process may not bind it, or its backend TLS configuration is invalid. It is retried in the background. | Free the port, grant the capability or fix the TLS configuration. `/overload` lists the listener under `stream_listeners.bind_failures`. |
 
 The first four are logged as `Not opening a stream listener for this route`, with the route, port and reason, each time a generation is prepared. A UDP or DTLS Service that a NodeWaypoint skips before it becomes a route (for example because its port is taken) is logged as `Skipping NodeWaypoint UDP/DTLS listener` and not counted here.
 

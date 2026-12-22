@@ -34,6 +34,7 @@ use ferrum_edge::proxy::udp_proxy::{
 };
 use ferrum_edge::request_epoch::RequestEpochStore;
 use ferrum_edge::time_compat::UtcTimestamp;
+use ferrum_edge::tls::TlsPolicy;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -459,7 +460,7 @@ fn create_manager_runtime(
     config_arc: Arc<ArcSwap<GatewayConfig>>,
     config: &GatewayConfig,
 ) -> StreamManagerRuntime {
-    create_manager_runtime_bound_to(config_arc, config, None)
+    create_manager_runtime_with(config_arc, config, None, None)
 }
 
 /// [`create_manager_runtime`] for a process with the `FERRUM_STREAM_GATEWAY_REF`
@@ -468,6 +469,23 @@ fn create_manager_runtime_bound_to(
     config_arc: Arc<ArcSwap<GatewayConfig>>,
     config: &GatewayConfig,
     gateway: Option<&str>,
+) -> StreamManagerRuntime {
+    create_manager_runtime_with(config_arc, config, gateway, None)
+}
+
+fn create_manager_runtime_with_policy(
+    config_arc: Arc<ArcSwap<GatewayConfig>>,
+    config: &GatewayConfig,
+    tls_policy: Option<Arc<TlsPolicy>>,
+) -> StreamManagerRuntime {
+    create_manager_runtime_with(config_arc, config, None, tls_policy)
+}
+
+fn create_manager_runtime_with(
+    config_arc: Arc<ArcSwap<GatewayConfig>>,
+    config: &GatewayConfig,
+    gateway: Option<&str>,
+    tls_policy: Option<Arc<TlsPolicy>>,
 ) -> StreamManagerRuntime {
     let dns_cache = DnsCache::new(DnsConfig::default());
     let lb_cache = Arc::new(LoadBalancerCache::new(config));
@@ -495,7 +513,7 @@ fn create_manager_runtime_bound_to(
         10,  // frontend_tls_handshake_timeout_seconds
         10_000,
         10,
-        None,
+        tls_policy,
         Arc::new(Vec::new()),
         Arc::new(ferrum_edge::adaptive_buffer::AdaptiveBufferTracker::new(
             true, true, 300, 8192, 262_144, 65_536, 6000,
@@ -2520,6 +2538,68 @@ async fn test_reconcile_defers_tcp_without_tls_config() {
         "Port {} should NOT be in use (listener was deferred)",
         port
     );
+}
+
+/// A DTLS backend's configuration is built when a session first needs it, so a
+/// TLS policy it can never be built from has to stop the listener instead of
+/// failing every session (issue #8097).
+#[tokio::test]
+async fn a_dtls_backend_the_tls_policy_cannot_serve_is_a_hard_bind_failure() {
+    let policy = |groups: &str| {
+        let env = ferrum_edge::config::EnvConfig {
+            tls_curves: Some(groups.to_string()),
+            ..Default::default()
+        };
+        Arc::new(TlsPolicy::from_env_config(&env).expect("TLS policy"))
+    };
+    let config = |port| GatewayConfig {
+        proxies: vec![create_stream_proxy("dtls-out", BackendScheme::Dtls, port)],
+        ..empty_config()
+    };
+
+    // The port stays held: the policy is judged before the port is probed.
+    let holder = tokio::net::UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind UDP holder");
+    let port = holder.local_addr().expect("holder address").port();
+    let refused = config(port);
+    let manager = create_manager_runtime_with_policy(
+        Arc::new(ArcSwap::from_pointee(refused.clone())),
+        &refused,
+        Some(policy("X25519MLKEM768")),
+    )
+    .manager;
+    let failures = manager.reconcile().await;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!((failures[0].0.as_str(), failures[0].1), ("dtls-out", port));
+    assert!(
+        failures[0].2.contains("FERRUM_TLS_KEY_EXCHANGE_GROUPS"),
+        "{failures:?}"
+    );
+    let degraded = manager.stream_bind_failures();
+    assert!(
+        matches!(
+            degraded.as_slice(),
+            [failure] if matches!(failure.kind, StreamListenerDegradation::BackendTlsInvalid)
+        ),
+        "{degraded:?}"
+    );
+    manager.shutdown_all().await;
+
+    let (runtime, _config, _port) = start_runtime_on_fresh_port(
+        FreshPortFamily::Udp,
+        config,
+        |config_arc, config| {
+            create_manager_runtime_with_policy(
+                config_arc,
+                config,
+                Some(policy("X25519MLKEM768,X25519")),
+            )
+        },
+        None,
+    )
+    .await;
+    runtime.manager.shutdown_all().await;
 }
 
 #[tokio::test]

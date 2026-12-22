@@ -432,7 +432,7 @@ pub async fn run(
     if let (Some(cert_path), Some(key_path)) =
         (&env_config.dtls_cert_path, &env_config.dtls_key_path)
     {
-        startup_security::validate_dtls_material(&env_config)?;
+        startup_security::validate_dtls_material(&env_config, &tls_policy)?;
         proxy_state
             .stream_listener_manager
             .set_frontend_dtls_cert_key(

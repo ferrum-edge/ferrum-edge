@@ -636,7 +636,9 @@ pub enum StreamListenerDegradation {
     /// as a hard bind failure returned to the startup path.
     BindFailed,
     /// Backend TLS config validation failed while starting a new TCP+TLS
-    /// listener, so the listener was not installed. Hard bind failure.
+    /// listener, or the TLS policy leaves a new listener's DTLS backend without
+    /// a usable suite or key-exchange group, so the listener was not installed.
+    /// Hard bind failure.
     BackendTlsInvalid,
     /// In-place backend TLS material rotated to invalid content; the previous
     /// listener was kept running rather than tearing down the port. Hard bind
@@ -1184,8 +1186,9 @@ struct DesiredStreamListener {
     /// out of the restart key and republishes the destination table in place.
     udp_amplification_restart_key: Vec<(NamespacedResourceId, Option<u32>)>,
     backend_tls_reload_key: Option<BackendTlsReloadKey>,
-    /// Result of building the complete cached backend TLS config before the
-    /// listener-map guard is acquired. `None` means accepted.
+    /// Result of building the complete cached backend TLS config, or of checking
+    /// the TLS policy against a DTLS backend, before the listener-map guard is
+    /// acquired. `None` means accepted.
     backend_tls_validation_error: Option<String>,
     sni_ids: Option<Vec<NamespacedResourceId>>,
     /// Members of a shared `__nwudp_{port}` NodeWaypoint UDP destination group
@@ -2725,7 +2728,14 @@ impl StreamListenerManager {
             let backend_tls_validation_error = if prepares_backend_tls {
                 self.prepare_backend_tls_config(proxy, port).await.err()
             } else {
-                None
+                // A DTLS backend's configuration is built when a session first
+                // needs it, so a TLS policy it can never be built from has to be
+                // caught here. Always `None` for a proxy with no DTLS backend.
+                self.tls_policy.as_deref().and_then(|policy| {
+                    crate::dtls::check_backend_dtls_policy(proxy, policy)
+                        .err()
+                        .map(|error| error.to_string())
+                })
             };
             desired.insert(
                 NamespacedResourceId::new(proxy.namespace.clone(), proxy.id.clone()),
@@ -3486,7 +3496,7 @@ impl StreamListenerManager {
             // Passthrough listeners never originate backend TLS — raw bytes
             // are relayed — so unreadable backend TLS material (resolved,
             // upstream-supplied, or the global CA bundle) must not block them.
-            if *scheme == BackendScheme::Tcps
+            if matches!(scheme, BackendScheme::Tcps | BackendScheme::Dtls)
                 && !*passthrough
                 && let Some(msg) = backend_tls_validation_error.as_ref()
             {
