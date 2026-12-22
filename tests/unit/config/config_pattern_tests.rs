@@ -327,11 +327,12 @@ fn a_plugin_with_many_admissible_patterns_is_refused_as_a_whole() {
 
 #[test]
 fn shipped_waf_rules_do_not_count_against_the_budget() {
-    let (result, cost) = config_pattern::measure(|| validate_plugin_config("waf", &json!({})));
-    result.expect("the default WAF config is valid");
+    let config = json!({"default_rule_action": "enforce"});
+    let (result, cost) = config_pattern::measure(|| validate_plugin_config("waf", &config));
+    result.expect("a WAF config with only the shipped rules is valid");
     assert!(
         cost < NAMESPACE_FREE_COST_PER_RESOURCE,
-        "the default WAF config must cost its namespace nothing, not {cost}"
+        "the shipped WAF rules must cost their namespace nothing, not {cost}"
     );
 }
 
