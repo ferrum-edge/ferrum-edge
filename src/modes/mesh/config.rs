@@ -5744,6 +5744,16 @@ pub struct MeshConfig {
     /// accepted slice apply (update and delete withdraw entries). `serde(skip)`.
     #[serde(skip)]
     pub sidecar_ingress_bind_overrides: std::collections::BTreeMap<u16, std::net::IpAddr>,
+    /// Runtime-only: the ports VirtualService `tcp[]` / `tls[]` routes listen
+    /// on in this prepared generation, and the address each binds. `None`
+    /// keeps the configured stream bind address.
+    ///
+    /// Written by `l4_listener_scope` on every prepared generation. The stream
+    /// listener manager reads it to bind a Sidecar route to loopback, and to
+    /// keep a route listener that cannot bind from withdrawing readiness: the
+    /// route chose the port, not this workload. `serde(skip)`.
+    #[serde(skip)]
+    pub virtual_service_l4_listeners: std::collections::BTreeMap<u16, Option<std::net::IpAddr>>,
     /// Runtime-only allowlist of external UDP destinations this **EgressGateway**
     /// may relay datagram-over-mesh traffic to (issue #3263). Materialized by
     /// `materialize_egress_gateway_proxies` from `MESH_EXTERNAL` `ServiceEntry`
@@ -7292,6 +7302,7 @@ impl Default for MeshConfig {
             local_inbound_tcp_routes: Vec::new(),
             local_workload_addresses: Vec::new(),
             sidecar_ingress_bind_overrides: std::collections::BTreeMap::new(),
+            virtual_service_l4_listeners: std::collections::BTreeMap::new(),
             egress_udp_destinations: Vec::new(),
             external_udp_egress_routes: Vec::new(),
             inbound_relay_destinations: Vec::new(),
@@ -7314,6 +7325,18 @@ impl MeshConfig {
     /// (issue #3266), if materialization claimed one.
     pub fn sidecar_ingress_bind_override(&self, port: u16) -> Option<std::net::IpAddr> {
         self.sidecar_ingress_bind_overrides.get(&port).copied()
+    }
+
+    /// The address a stream listener on `port` binds instead of the configured
+    /// one: a dedicated Sidecar ingress bind, else the bind of a
+    /// VirtualService L4 route.
+    pub fn stream_bind_override(&self, port: u16) -> Option<std::net::IpAddr> {
+        self.sidecar_ingress_bind_override(port).or_else(|| {
+            self.virtual_service_l4_listeners
+                .get(&port)
+                .copied()
+                .flatten()
+        })
     }
 }
 

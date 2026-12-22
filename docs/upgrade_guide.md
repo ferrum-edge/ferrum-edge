@@ -763,6 +763,39 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### VirtualService L4 routes only listen on free ports, and only in the pod
+
+**Breaking.** A mesh data plane now decides per VirtualService `tcp[]` /
+`tls[]` route whether it may open the route's port:
+
+- A route on a port the data plane uses itself (capture, mTLS, HBONE, DNS,
+  admin, application probes, ...) is left out with a warning, in every topology.
+- In a Sidecar, a route on a port the sidecar's own workload serves is left out
+  with a warning, also when the route is from the same namespace.
+- In a Sidecar, the listener of a route binds `127.0.0.1` instead of
+  `FERRUM_STREAM_PROXY_BIND_ADDRESS`, unless the port has a route for the named
+  gateway in `FERRUM_STREAM_GATEWAY_REF`.
+- A sidecar that does not know which ports its workload serves opens no such
+  route until it does.
+- At startup, a stream listener from the slice that cannot bind is degraded and
+  retried instead of stopping the process. The east-west gateway port stays
+  fatal. A VirtualService L4 listener that cannot bind no longer makes
+  `/health` report `ready: false`.
+
+**What 1.1.1 did.** It opened a listener for every projected route without
+checking the port first, on the configured stream bind address.
+
+**Who is affected.** Clients that reached a sidecar's VirtualService L4 listener
+at the Pod IP, and sidecars that the injector does not manage.
+
+**How to check.** Look for the warning `Leaving out VirtualService L4 routes`.
+
+**How to fix.** Connect to `127.0.0.1:<port>` from the application. Restart
+injected workloads so the injector sets the new `FERRUM_MESH_WORKLOAD_PORTS`,
+and set it by hand on a sidecar that is not injected (`none` when the workload
+serves no port). Give a route that is left out another port. See
+[VirtualService L4 route listeners](mesh.md#virtualservice-l4-route-listeners).
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's

@@ -20027,7 +20027,8 @@ components:
                       Classification of why the listener is not serving.
                       `bind_failed`, `backend_tls_invalid`, and
                       `backend_tls_rotation_invalid` are hard failures (the
-                      startup path treats these as fatal in file/database mode);
+                      startup path treats these as fatal in file/database mode,
+                      and in mesh mode only for the east-west gateway port);
                       the `frontend_*` variants are non-fatal deferrals/degradations
                       that clear once TLS material is loaded or corrected.
         listener_failures:

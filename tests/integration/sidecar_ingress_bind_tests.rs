@@ -15,6 +15,7 @@ use ferrum_edge::modes::mesh::config::{
 };
 use ferrum_edge::modes::mesh::{
     MeshRuntimeConfig, MeshTopology, prepare_gateway_config_via_mesh_slice,
+    publish_gateway_reserved_ports,
 };
 
 use super::mesh_test_support::{default_mesh_runtime, service_for, workload_for};
@@ -228,6 +229,44 @@ fn dedicated_loopback_bind_materializes_stream_ownership() {
     assert_eq!(bind_proxy.backend_port, 6379);
     assert!(bind_proxy.dispatch_kind.is_stream());
     assert_eq!(mesh.local_inbound_tcp_routes.len(), 1);
+}
+
+/// A stream listener on a port the gateway reserves would refuse the whole
+/// slice, so only that `ingress[]` entry is left out.
+#[test]
+fn dedicated_stream_bind_on_a_reserved_port_is_refused_alone() {
+    struct RestoreReservedPorts;
+    impl Drop for RestoreReservedPorts {
+        fn drop(&mut self) {
+            publish_gateway_reserved_ports(Default::default());
+        }
+    }
+    const RESERVED: u16 = 29443;
+    let prepare = || {
+        prepare_sidecar_ingress(
+            "default",
+            "echo",
+            AppProtocol::Tcp,
+            6379,
+            false,
+            vec![
+                ingress_entry(AppProtocol::Tcp, Some("127.0.0.1"), RESERVED, 6379),
+                ingress_entry(AppProtocol::Tcp, Some("127.0.0.1"), 16379, 6379),
+            ],
+        )
+    };
+    assert_eq!(dedicated_bind_ids(&prepare()).len(), 2);
+
+    let _restore = RestoreReservedPorts;
+    publish_gateway_reserved_ports([RESERVED].into_iter().collect());
+    let prepared = prepare();
+    assert_eq!(
+        dedicated_bind_ids(&prepared),
+        vec!["__mesh-ingress-bind:default-echo-16379"]
+    );
+    prepared
+        .validate_stream_proxy_port_conflicts(&[RESERVED].into_iter().collect())
+        .expect("the rest of the slice passes the reserved-port check");
 }
 
 #[test]

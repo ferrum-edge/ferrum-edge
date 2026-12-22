@@ -107,7 +107,7 @@ Run the full local suite only for shared infrastructure, cross-module refactors,
 
 Startup order: jemalloc on non-Windows, CLI parse/env overrides, rustls crypto provider (ring, with the record-layer cipher suites chosen by CPU per `FERRUM_TLS_AEAD_BACKEND`; AWS-LC FIPS on a `--features fips` build), external secret resolution on a single-threaded runtime, non-blocking stdout/stderr tracing, `validate` exit point, `overload::raise_fd_limit()`, `EnvConfig` parse, multi-threaded tokio, mode dispatch, SIGINT/SIGTERM via `overload::ShutdownSender` (a second signal escalates).
 
-Serving modes initialize TLS policy, frontend/admin TLS, DTLS, backend TLS validation, CP/DP gRPC TLS, stream port validation, stream listener binds, DNS warmup, optional pool warmup, and overload monitoring. Stream listener bind is fatal in database/file mode and non-fatal in DP.
+Serving modes initialize TLS policy, frontend/admin TLS, DTLS, backend TLS validation, CP/DP gRPC TLS, stream port validation, stream listener binds, DNS warmup, optional pool warmup, and overload monitoring. Stream listener bind is fatal in database/file mode and non-fatal in DP; in mesh mode it is fatal only for the operator's east-west port and non-fatal for slice-derived listeners.
 
 Graceful shutdown: stop accept loops, set `OverloadState.draining=true`, add `Connection: close`, wait up to `FERRUM_SHUTDOWN_DRAIN_SECONDS` for active connections and requests, run 5s cleanup, exit. `RequestGuard` must live inside `ProxyBody` for H1/H2/gRPC so streaming requests are counted until their bodies finish; H3 uses a stack-local guard.
 

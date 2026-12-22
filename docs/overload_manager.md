@@ -251,7 +251,9 @@ namespace:
 | `frontend_dtls_build_failed` | Degradation | A `frontend_tls` UDP/DTLS listener could not build its DTLS config from the configured material; retried on the next reconcile. |
 
 Hard failures (`bind_failed`, `backend_tls_invalid`, `backend_tls_rotation_invalid`)
-are fatal at startup in `database`/`file` mode. A `frontend_*_deferred` entry is
+are fatal at startup in `database`/`file` mode. In `mesh` mode only the operator's
+east-west listener is fatal; listeners that come from the slice start degraded and
+are retried. A `frontend_*_deferred` entry is
 not itself returned as a hard bind failure by reconciliation: in DP/runtime
 reconciliation the listener can wait non-fatally for material, and loading the
 material re-triggers reconciliation. During initial serving-mode startup,

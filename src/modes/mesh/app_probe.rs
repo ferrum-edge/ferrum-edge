@@ -328,6 +328,17 @@ pub fn app_probe_port_from_env() -> Result<u16, String> {
     }
 }
 
+/// The port [`start_from_env`] will listen on, or `None` when it starts no
+/// server: the listener is disabled, or no rewritten probe is recorded.
+pub fn planned_app_probe_port_from_env() -> Result<Option<u16>, String> {
+    let port = app_probe_port_from_env()?;
+    if port == 0 {
+        return Ok(None);
+    }
+    let raw = resolve_ferrum_var(APP_PROBES_ENV).unwrap_or_default();
+    Ok((!parse_app_probes(&raw)?.is_empty()).then_some(port))
+}
+
 // ── Metrics ──────────────────────────────────────────────────────────────
 
 /// Bounded probe outcome. Never carries a message or an address.

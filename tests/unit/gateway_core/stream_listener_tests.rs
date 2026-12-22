@@ -1791,6 +1791,95 @@ async fn test_bind_failure_surfaced_in_overload_snapshot() {
     assert!(cleared.bind_failures.is_empty());
 }
 
+/// A mesh route picks its port without knowing this workload, so a listener for
+/// it that cannot bind is reported but does not take the workload out of
+/// service. The same failure on any other stream proxy still does.
+#[tokio::test]
+async fn only_a_mesh_route_bind_failure_leaves_readiness_alone() {
+    let blocker = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Failed to bind blocker");
+    let blocked_port = blocker.local_addr().unwrap().port();
+    let operator_config = GatewayConfig {
+        proxies: vec![create_stream_proxy(
+            "tcp-conflict",
+            BackendScheme::Tcp,
+            blocked_port,
+        )],
+        ..empty_config()
+    };
+    let mut mesh = MeshConfig::default();
+    mesh.virtual_service_l4_listeners.insert(blocked_port, None);
+    let route_config = GatewayConfig {
+        mesh: Some(Box::new(mesh)),
+        ..operator_config.clone()
+    };
+
+    for (config, ready) in [(operator_config, false), (route_config, true)] {
+        let manager = create_manager(config);
+        assert_eq!(manager.reconcile().await.len(), 1);
+        assert_eq!(manager.is_ready(), ready);
+        assert!(manager.has_degraded_listeners());
+
+        // Startup moves on past the failed port only when it is not required.
+        manager
+            .wait_until_required_started(Duration::from_secs(5), &std::collections::HashSet::new())
+            .await
+            .expect("a failed listener nobody requires is not waited for");
+        assert!(
+            manager
+                .wait_until_required_started(
+                    Duration::from_millis(200),
+                    &std::collections::HashSet::from([blocked_port]),
+                )
+                .await
+                .is_err(),
+            "a required listener is waited for"
+        );
+        manager.shutdown_all().await;
+    }
+    drop(blocker);
+}
+
+/// A Sidecar route listener binds the address recorded for it, and a dedicated
+/// Sidecar ingress bind on the same port wins.
+#[tokio::test]
+async fn a_mesh_route_listener_binds_the_recorded_address() {
+    let loopback: IpAddr = "127.0.0.1".parse().expect("ip");
+    let mut mesh = MeshConfig::default();
+    mesh.virtual_service_l4_listeners
+        .insert(5432, Some(loopback));
+    mesh.virtual_service_l4_listeners.insert(5433, None);
+    assert_eq!(mesh.stream_bind_override(5432), Some(loopback));
+    assert_eq!(mesh.stream_bind_override(5433), None);
+    assert_eq!(mesh.stream_bind_override(5434), None);
+    let dedicated: IpAddr = "::1".parse().expect("ip");
+    mesh.sidecar_ingress_bind_overrides.insert(5432, dedicated);
+    assert_eq!(mesh.stream_bind_override(5432), Some(dedicated));
+
+    let Some(other) = distinct_loopback_bind().await else {
+        return;
+    };
+    let (manager, _config, _port) = start_manager_with_config_arc_on_fresh_tcp_port(|port| {
+        let mut mesh = MeshConfig::default();
+        mesh.virtual_service_l4_listeners.insert(port, Some(other));
+        GatewayConfig {
+            proxies: vec![create_stream_proxy("tcp-route", BackendScheme::Tcp, port)],
+            mesh: Some(Box::new(mesh)),
+            ..empty_config()
+        }
+    })
+    .await;
+    let binds: Vec<IpAddr> = manager
+        .active_binds()
+        .await
+        .into_iter()
+        .map(|(_, bind)| bind)
+        .collect();
+    assert_eq!(binds, vec![other]);
+    manager.shutdown_all().await;
+}
+
 #[tokio::test]
 async fn test_shared_sni_bind_failure_reports_every_proxy() {
     let blocker = tokio::net::TcpListener::bind("127.0.0.1:0")

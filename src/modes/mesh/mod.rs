@@ -14,6 +14,7 @@ pub mod dns_proxy;
 pub mod enrolled_destinations;
 pub mod federation;
 pub mod hbone;
+pub mod l4_listener_scope;
 pub mod metric_tag_cel;
 pub mod multicluster;
 pub mod node_waypoint;
@@ -918,6 +919,9 @@ impl MeshRuntimeConfig {
         )?;
         let workload_labels =
             parse_workload_labels(resolve_ferrum_var("FERRUM_MESH_WORKLOAD_LABELS").as_deref())?;
+        // Read again on every slice apply, where a malformed value could only
+        // be ignored, so refuse it here.
+        l4_listener_scope::workload_ports_from_env()?;
 
         let trust_domain_aliases = env_config
             .mesh_trust_domain_aliases
@@ -1246,6 +1250,31 @@ impl MeshRuntimeConfig {
                 dual_stack: false,
             }],
         }
+    }
+
+    /// Every port this process listens on or reserves for itself, which no
+    /// listener derived from the mesh slice may claim.
+    ///
+    /// Built from [`Self::listener_plan`] so it follows the sockets the runtime
+    /// really opens, plus the listeners the plan does not describe (the mesh
+    /// DNS proxy and the operator's east-west port) and the ports mesh startup
+    /// published (admin, metrics, application probes, and everything else the
+    /// stream-proxy validator reserves).
+    pub fn process_listener_ports(&self) -> HashSet<u16> {
+        let mut ports: HashSet<u16> = self
+            .listener_plan()
+            .iter()
+            .map(|listener| listener.addr.port())
+            .collect();
+        if self.dns_enabled {
+            ports.insert(self.dns_listen_addr.port());
+        }
+        if self.topology == MeshTopology::EastWestGateway {
+            ports.insert(self.east_west_listen_port);
+        }
+        ports.extend(GATEWAY_RESERVED_PORTS.load().iter().copied());
+        ports.remove(&0);
+        ports
     }
 
     /// Whether this Sidecar must serve IPv6 CAPTURED TCP, i.e. whether
@@ -1845,6 +1874,8 @@ fn prepare_normalized_gateway_config_for_mesh(
         };
     warn_connection_sni_bare_service_fqdn(mesh_slice, &runtime.cluster_domain);
     materialize_sidecar_l4_source_selectors(&mut config, runtime, mesh_slice);
+    // Before anything below reads a proxy `listen_port` as an owned port.
+    l4_listener_scope::scope_virtual_service_l4_listeners(&mut config, runtime, mesh_slice);
     inject_mesh_global_plugins(&mut config, runtime, mesh_slice);
     embed_cross_namespace_destination_workloads_in_authz(
         &mut config,
@@ -3179,9 +3210,10 @@ fn node_waypoint_udp_resource_id(
 static GATEWAY_RESERVED_PORTS: std::sync::LazyLock<arc_swap::ArcSwap<HashSet<u16>>> =
     std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashSet::new()));
 
-/// Publish the gateway-reserved ports the NodeWaypoint UDP/DTLS materializer
-/// must skip (issue #7855). Mesh startup calls this with
-/// [`EnvConfig::reserved_gateway_ports`].
+/// Publish the ports reserved outside the mesh listener plan, for
+/// [`MeshRuntimeConfig::process_listener_ports`] (issue #7855). Mesh startup
+/// calls this with [`EnvConfig::reserved_gateway_ports`] and the
+/// application-probe port.
 #[doc(hidden)]
 pub fn publish_gateway_reserved_ports(ports: HashSet<u16>) {
     GATEWAY_RESERVED_PORTS.store(Arc::new(ports));
@@ -3219,27 +3251,13 @@ fn materialize_node_waypoint_udp_listeners(
         return;
     };
 
-    // Ports the mesh runtime itself binds (HBONE, transparent inbound capture,
-    // …). Claiming one would take the node's mesh datapath down.
-    let mut reserved_ports: HashSet<u16> = runtime
-        .listener_plan()
-        .iter()
-        .map(|listener| listener.addr.port())
-        .filter(|port| *port != 0)
-        .collect();
-    // Ports the proxy's own stream-proxy validator reserves (proxy/admin/CP
-    // gRPC listeners, issue #7855). A Service on one of them would be
-    // materialized and then fail `validate_stream_proxy_port_conflicts`, which
-    // is fatal outside DP mode: the WHOLE slice would be rejected, freezing the
-    // node's config (policy changes included) until the Service went away.
-    // Skipping only that claimant keeps the rest of the slice applying.
-    reserved_ports.extend(
-        GATEWAY_RESERVED_PORTS
-            .load()
-            .iter()
-            .copied()
-            .filter(|port| *port != 0),
-    );
+    // Ports this process binds or reserves (HBONE, transparent inbound capture,
+    // DNS, admin, …; issue #7855). Claiming one would take the node's mesh
+    // datapath down, or fail `validate_stream_proxy_port_conflicts` for the
+    // WHOLE slice, freezing the node's config (policy changes included) until
+    // the Service went away. Skipping only that claimant keeps the rest of the
+    // slice applying.
+    let mut reserved_ports = runtime.process_listener_ports();
     // Ports already claimed by a stream proxy in THIS generation (VirtualService
     // L4 routes, sidecar ingress binds, …). Those were materialized earlier and
     // win; a datagram listener never shares a port with them.
@@ -12208,6 +12226,11 @@ fn admit_sidecar_ingress_listeners<'a>(
     // ownership — a bind that collides with an already-owned port fails closed
     // for the WHOLE entry (no silent capture-only or CONNECT acceptance).
     let mut claimed_ports = sidecar_ingress_claimed_ports(config, runtime);
+    // The stream-proxy validator refuses the whole slice over a stream listener
+    // on a reserved port, so refuse just that entry here. Reserved ports are
+    // not checked against a `defaultEndpoint`: the set can name a port this
+    // mode does not bind, where an application may legitimately listen.
+    let reserved_ports = runtime.process_listener_ports();
     let mut bind_overrides = std::collections::BTreeMap::<u16, std::net::IpAddr>::new();
     let listeners: Vec<_> = listeners
         .into_iter()
@@ -12225,7 +12248,9 @@ fn admit_sidecar_ingress_listeners<'a>(
                 );
                 return false;
             }
-            if claimed_ports.contains(&listener.port) || bind_overrides.contains_key(&listener.port)
+            if claimed_ports.contains(&listener.port)
+                || (listener.is_stream_family() && reserved_ports.contains(&listener.port))
+                || bind_overrides.contains_key(&listener.port)
             {
                 warn!(
                     local_spiffe = %sanitize_startup_scalar(local_spiffe.to_string()),
@@ -22239,7 +22264,15 @@ pub async fn run(
     // Issue #7855: the NodeWaypoint UDP/DTLS materializer must skip every port
     // the proxy's stream-proxy validator reserves, or one Service on such a
     // port fails validation for the whole slice.
-    publish_gateway_reserved_ports(env_config.reserved_gateway_ports());
+    //
+    // The same set keeps VirtualService L4 routes off those ports. The
+    // application-probe listener is not a gateway port, so add it here.
+    let mut reserved_ports = env_config.reserved_gateway_ports();
+    reserved_ports.extend(
+        app_probe::planned_app_probe_port_from_env()
+            .map_err(|e| anyhow::anyhow!("invalid mesh application-probe configuration: {e}"))?,
+    );
+    publish_gateway_reserved_ports(reserved_ports);
 
     // Issue #4249: arm the authoritative node-local enrolled-pod registry
     // BEFORE the bootstrap config is built, so the very first applied
@@ -24423,11 +24456,18 @@ async fn arm_mesh_runtime_startup(
             ));
         }
 
-        proxy_state.initial_reconcile_stream_listeners().await?;
+        // A listener on a port the operator configured (the east-west port)
+        // stays fatal. Every other stream listener comes from the slice, so
+        // one that cannot bind is degraded and retried, exactly as when the
+        // same slice arrives as an update.
+        let operator_ports = runtime.process_listener_ports();
+        proxy_state
+            .initial_reconcile_mesh_stream_listeners(&operator_ports)
+            .await?;
         wait_for_start_signals(startup_signals, Duration::from_secs(10)).await?;
         proxy_state
             .stream_listener_manager
-            .wait_until_started(Duration::from_secs(10))
+            .wait_until_required_started(Duration::from_secs(10), &operator_ports)
             .await?;
         if udp_migration_blocks_readiness {
             info!(

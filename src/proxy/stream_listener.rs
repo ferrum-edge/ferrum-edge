@@ -2518,16 +2518,27 @@ impl StreamListenerManager {
     pub fn is_ready(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
             && !self.overload.draining.load(Ordering::Acquire)
-            && !self
-                .bind_failures
-                .load()
-                .iter()
-                .any(|failure| failure.kind.is_hard_bind_failure())
+            && !self.bind_failures.load().iter().any(|failure| {
+                failure.kind.is_hard_bind_failure()
+                    && !self.is_mesh_route_listener_port(failure.listen_port)
+            })
             && self
                 .serving_tasks
                 .load()
                 .iter()
                 .all(|task| !task.is_finished())
+    }
+
+    /// Whether `port` belongs to a VirtualService L4 route of a mesh data
+    /// plane. The route picks that port without knowing this workload, so a
+    /// conflict on it degrades this one listener and must not take the whole
+    /// workload out of service.
+    fn is_mesh_route_listener_port(&self, port: u16) -> bool {
+        self.config
+            .load()
+            .mesh
+            .as_deref()
+            .is_some_and(|mesh| mesh.virtual_service_l4_listeners.contains_key(&port))
     }
 
     /// Any recorded degradation or exited task, including non-fatal frontend
@@ -4443,18 +4454,37 @@ impl StreamListenerManager {
     }
 
     /// Resolve the OS bind address for `port` from the reconcile generation's
-    /// config (dedicated Sidecar ingress override or the manager default).
+    /// config (dedicated Sidecar ingress or VirtualService L4 route override,
+    /// else the manager default).
     fn resolve_bind_addr(&self, config: &GatewayConfig, port: u16) -> IpAddr {
         config
             .mesh
             .as_ref()
-            .and_then(|mesh| mesh.sidecar_ingress_bind_override(port))
+            .and_then(|mesh| mesh.stream_bind_override(port))
             .unwrap_or(self.bind_addr)
     }
 
     /// Wait until all currently configured stream listeners have successfully
     /// bound and can accept traffic.
     pub async fn wait_until_started(&self, timeout: Duration) -> Result<(), anyhow::Error> {
+        self.wait_for_startup(timeout, None).await
+    }
+
+    /// [`Self::wait_until_started`], except that a listener outside
+    /// `required_ports` with a recorded hard bind failure is not waited for.
+    pub async fn wait_until_required_started(
+        &self,
+        timeout: Duration,
+        required_ports: &std::collections::HashSet<u16>,
+    ) -> Result<(), anyhow::Error> {
+        self.wait_for_startup(timeout, Some(required_ports)).await
+    }
+
+    async fn wait_for_startup(
+        &self,
+        timeout: Duration,
+        required_ports: Option<&std::collections::HashSet<u16>>,
+    ) -> Result<(), anyhow::Error> {
         let deadline = Instant::now() + timeout;
 
         loop {
@@ -4483,10 +4513,23 @@ impl StreamListenerManager {
             }
 
             let (sni_ports, l4_ports) = stream_listener_group_ports(&candidates);
+            let failures = self.bind_failures.load_full();
+            let failed_and_optional = |candidate: &StreamListenerKeyCandidate| {
+                required_ports.is_some_and(|required| !required.contains(&candidate.port))
+                    && failures.iter().any(|failure| {
+                        failure.kind.is_hard_bind_failure()
+                            && failure.listen_port == candidate.port
+                            && failure.namespace == candidate.identity.namespace
+                            && failure.proxy_id == candidate.identity.id
+                    })
+            };
 
             let all_started = {
                 let listeners = self.listeners.lock().await;
                 candidates.iter().all(|candidate| {
+                    if failed_and_optional(candidate) {
+                        return true;
+                    }
                     // `reconcile()` collapses two or more generated
                     // NodeWaypoint UDP Service listeners onto one
                     // `__nwudp_{port}` handle and deliberately retains that

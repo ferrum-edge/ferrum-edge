@@ -1059,6 +1059,7 @@ const CHILD_BOUND_READINESS_FIXTURES: &[&str] = &[
     "drive_waypoint_target_refs",
     "drive_inbound_relay_third_workload_refusal",
     "drive_inbound_path_parameter_requests",
+    "functional_mesh_mode_starts_when_slice_routes_name_ports_in_use",
 ];
 
 /// Drivers that must void an attempt whose gateway died mid-run.
@@ -1078,6 +1079,7 @@ const DEAD_GATEWAY_VOIDING_DRIVERS: &[&str] = &[
     "drive_waypoint_target_refs",
     "drive_inbound_relay_third_workload_refusal",
     "drive_inbound_path_parameter_requests",
+    "functional_mesh_mode_starts_when_slice_routes_name_ports_in_use",
 ];
 
 /// Extract one top-level `async fn <name>` body from [`MESH_MODE_TEST_SOURCE`].
@@ -1477,6 +1479,153 @@ async fn functional_mesh_mode_starts_after_native_mesh_subscribe() {
     }
 
     panic!("mesh mode did not start after {RETRY_ATTEMPTS} attempts\n{last_failure}");
+}
+
+/// A VirtualService L4 route as the control plane carries it in the slice.
+fn slice_l4_route(listen_port: u16, backend_port: u16) -> Value {
+    serde_json::json!({
+        "id": format!("istio-vs-l4_tcp__ferrum__route-{listen_port}__0-0"),
+        "namespace": "ferrum",
+        "backend_scheme": "tcp",
+        "backend_host": "127.0.0.1",
+        "backend_port": backend_port,
+        "listen_port": listen_port,
+        "stream_match": {"arms": [{"gateways": ["mesh"]}]}
+    })
+}
+
+/// Connect to `port` and check that four bytes come back unchanged.
+async fn tcp_port_echoes(port: u16) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let exchange = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        stream.write_all(b"ping").await?;
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).await?;
+        Ok::<[u8; 4], std::io::Error>(reply)
+    };
+    match tokio::time::timeout(Duration::from_secs(5), exchange).await {
+        Ok(Ok(reply)) if &reply == b"ping" => Ok(()),
+        Ok(Ok(reply)) => Err(format!("port {port} answered {reply:?}")),
+        Ok(Err(error)) => Err(format!("port {port}: {error}")),
+        Err(_) => Err(format!("port {port}: no echo within 5 seconds")),
+    }
+}
+
+/// What a healthy sidecar must show for
+/// [`functional_mesh_mode_starts_when_slice_routes_name_ports_in_use`].
+async fn observe_sidecar_with_ports_in_use(
+    route_port: u16,
+    workload_port: u16,
+    admin_port: u16,
+) -> Result<(), String> {
+    tcp_port_echoes(route_port).await?;
+    if !tcp_port_stays_closed(workload_port, Duration::from_secs(1)).await {
+        return Err(format!(
+            "the workload's port {workload_port} was opened for a route"
+        ));
+    }
+    // Readiness is published just after the listeners are up.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let last = match plaintext_http_get(admin_port, "127.0.0.1", "/health").await {
+            Ok((200, _)) => return Ok(()),
+            Ok((status, body)) => format!("/health answered {status}: {body}"),
+            Err(error) => format!("/health failed: {error}"),
+        };
+        if Instant::now() >= deadline {
+            return Err(last);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A Sidecar starts, reports ready and serves an ordinary VirtualService L4
+/// route when other routes of the same slice name its own listeners, a port
+/// its workload serves, and a port another process holds.
+#[ignore]
+#[tokio::test]
+async fn functional_mesh_mode_starts_when_slice_routes_name_ports_in_use() {
+    ensure_gateway_built().expect("gateway binary built");
+
+    let mut last_failure = String::new();
+    for attempt in 1..=RETRY_ATTEMPTS {
+        let node_id = format!("functional-mesh-l4-ports-{attempt}");
+        let (echo_port, _accepted, echo) = start_tcp_echo_on(loopback_ephemeral()).await;
+        let held = bind_fixture_listener(loopback_ephemeral())
+            .await
+            .expect("hold a port");
+        let held_port = held.local_addr().expect("held address").port();
+        let ports = reserve_mesh_ports().await;
+        let inbound_port = ports.inbound;
+        let outbound_port = ports.outbound;
+        let admin_port = reserve_unique_mesh_port().await;
+        let workload_port = reserve_unique_mesh_port().await;
+        let route_port = reserve_unique_mesh_port().await;
+
+        let mut slice = initial_mesh_slice(&node_id);
+        slice.virtual_service_l4_proxies = [
+            admin_port,
+            inbound_port,
+            outbound_port,
+            workload_port,
+            held_port,
+            route_port,
+        ]
+        .into_iter()
+        .map(|port| slice_l4_route(port, echo_port))
+        .collect();
+        let cp = start_static_mesh_cp(slice).await;
+        let temp = TempDir::new().expect("temp dir");
+        let mut child = spawn_mesh_gateway(
+            &temp,
+            MeshGatewaySpawnOptions {
+                cp_addr: cp.addr,
+                ports,
+                node_id: &node_id,
+                config_protocol: "native",
+                topology: "sidecar",
+                waypoint_name: None,
+                env_overrides: vec![
+                    ("FERRUM_ADMIN_HTTP_PORT", admin_port.to_string()),
+                    ("FERRUM_MESH_WORKLOAD_PORTS", workload_port.to_string()),
+                ],
+            },
+        );
+
+        let mut not_ready = None;
+        for port in [route_port, inbound_port, outbound_port, admin_port] {
+            let readiness = wait_for_gateway_listener(&mut child, port, STARTUP_TIMEOUT).await;
+            if !readiness.is_ready() {
+                not_ready = Some(readiness.describe("sidecar", port));
+                break;
+            }
+        }
+        let outcome = if not_ready.is_some() {
+            Ok(())
+        } else {
+            observe_sidecar_with_ports_in_use(route_port, workload_port, admin_port).await
+        };
+
+        // An attempt whose gateway exited never owned its ports, so it is void.
+        let exited = exited_gateway_diagnostic(&mut [("sidecar", &mut child)]);
+        let output = captured_output(&temp);
+        kill_child(&mut child);
+        cp.shutdown().await;
+        echo.abort();
+        drop(held);
+        if let Some(reason) = not_ready.or(exited) {
+            last_failure = format!("attempt {attempt}: {reason}\n{output}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        if let Err(error) = outcome {
+            panic!("{error}\n{output}");
+        }
+        return;
+    }
+
+    panic!("the sidecar did not serve the slice after {RETRY_ATTEMPTS} attempts\n{last_failure}");
 }
 
 #[ignore]

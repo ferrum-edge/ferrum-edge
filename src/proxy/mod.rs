@@ -10165,6 +10165,21 @@ fn consumer_index_keys_unique(config: &GatewayConfig) -> bool {
         && config.validate_unique_consumer_credentials().is_ok()
 }
 
+/// `Ok` when no stream listener failed to bind, else one error naming each.
+fn stream_listener_bind_result(failures: &[(String, u16, String)]) -> Result<(), anyhow::Error> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    let mut msg = String::from("Stream listener(s) failed to bind:\n");
+    for (proxy_id, port, err) in failures {
+        msg.push_str(&format!(
+            "  - proxy '{}' port {}: {}\n",
+            proxy_id, port, err
+        ));
+    }
+    Err(anyhow::anyhow!("{}", msg.trim_end()))
+}
+
 impl ProxyState {
     /// The bounded aggregation window for response coalescing on the
     /// reqwest-backed streaming path, or `None` when the operator has not
@@ -12697,17 +12712,34 @@ impl ProxyState {
     /// process). The caller should fail startup on error.
     pub async fn initial_reconcile_stream_listeners(&self) -> Result<(), anyhow::Error> {
         let failures = self.stream_listener_manager.reconcile().await;
-        if failures.is_empty() {
-            return Ok(());
+        stream_listener_bind_result(&failures)
+    }
+
+    /// Mesh-mode counterpart of [`Self::initial_reconcile_stream_listeners`].
+    ///
+    /// The stream listeners of a mesh data plane come from the slice, so one
+    /// that cannot bind is reported and retried like it is on a later update.
+    /// Only a listener on one of `operator_ports`, the ports the operator
+    /// configured for this process, fails startup.
+    pub async fn initial_reconcile_mesh_stream_listeners(
+        &self,
+        operator_ports: &std::collections::HashSet<u16>,
+    ) -> Result<(), anyhow::Error> {
+        let (fatal, degraded): (Vec<_>, Vec<_>) = self
+            .stream_listener_manager
+            .reconcile()
+            .await
+            .into_iter()
+            .partition(|(_, port, _)| operator_ports.contains(port));
+        for (proxy_id, port, _error) in &degraded {
+            error!(
+                proxy_id = %crate::startup::sanitize_startup_scalar(proxy_id),
+                port = %crate::startup::sanitize_startup_scalar(port),
+                "Mesh slice stream listener failed to bind at startup; serving without it and \
+                 retrying"
+            );
         }
-        let mut msg = String::from("Stream listener(s) failed to bind:\n");
-        for (proxy_id, port, err) in &failures {
-            msg.push_str(&format!(
-                "  - proxy '{}' port {}: {}\n",
-                proxy_id, port, err
-            ));
-        }
-        Err(anyhow::anyhow!("{}", msg.trim_end()))
+        stream_listener_bind_result(&fatal)
     }
 
     /// Subscribe to config-publication notifications.

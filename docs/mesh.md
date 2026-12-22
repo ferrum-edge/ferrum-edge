@@ -5732,6 +5732,18 @@ Istio gateway semantics: omitted VS/`match.gateways` defaults to the reserved `m
 
 `sourceLabels` and `sourceNamespace` are Istio source-workload selectors, not predicates on an inbound peer connection. For a Sidecar `mesh` arm, Ferrum resolves them once against the accepted slice's local workload identity/namespace/labels, removes non-applicable arms, and retains the remaining subnet/gateway/SNI predicates with AND semantics and declaration order intact. The local workload must resolve unambiguously; a shared SPIFFE with divergent labels cannot lend one replica's labels to another. Named-gateway projections remain independent of these selectors. The projected L4 proxies ride native and xDS mesh-slice updates, and slice content equality includes them so update/delete cannot retain stale applicability or listener candidates.
 
+#### VirtualService L4 route listeners
+
+Every projected `tcp[]` / `tls[]` route is served by its own TCP listener on the matched port. The route does not know which ports are in use where it lands, so the data plane decides per route whether the port is free:
+
+- **Ports of the process.** A route on a port the data plane already uses is left out in every topology: the capture, mTLS, HBONE and UDP capture listeners, the DNS proxy, the east-west port, the admin and metrics ports, the application-probe port, and every other port in the stream-port reservation. The set is derived from the listener plan the runtime starts.
+- **Ports of the workload (Sidecar).** A route is left out when the workload behind the sidecar serves the port, whichever namespace the route comes from. The served ports are the union of `FERRUM_MESH_WORKLOAD_PORTS` (filled by the injector from the pod's container ports and probes), the workload's record in the slice, the target ports of the Services that select it, and its Sidecar `ingress[]` ports. While the slice has no record of the workload, as before the pod is Ready, the target ports of the namespace's Services that could select it count too. A sidecar that knows none of these opens no VirtualService L4 route until it does, so set `FERRUM_MESH_WORKLOAD_PORTS` on a sidecar the injector does not manage.
+- **Loopback only (Sidecar).** The listener binds `127.0.0.1`, so the application reaches the route at `127.0.0.1:<port>` and nothing outside the pod does. A port with a route for the named gateway in `FERRUM_STREAM_GATEWAY_REF` keeps the configured stream bind address.
+
+Leaving a route out logs one warning per port with the reason. The other routes, services and policies in the slice apply normally, at startup and on updates. The route comes back on the next slice update after the port is free. Declare every port the application listens on as a `containerPort`.
+
+A route listener that cannot bind for another reason, for example because another process in the pod holds the port, is a degraded listener. It is listed under `stream_listeners.bind_failures` in `/overload`, `/health` reports `degraded` with `ready: true`, and the bind is retried every 30 seconds. At mesh startup, no stream listener that comes from the slice is fatal; only the listener on the operator's own port (`FERRUM_MESH_EAST_WEST_LISTEN_PORT`) is.
+
 ### CORS policy (`http[].corsPolicy`)
 
 `http[].corsPolicy` is translated to a proxy-scoped `cors` plugin.

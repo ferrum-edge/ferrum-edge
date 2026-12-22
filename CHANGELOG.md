@@ -721,6 +721,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the external renewal until it has renewed each one. See
   [the upgrade guide](docs/upgrade_guide.md#acme-auto-renew-is-refused-on-a-build-without-the-acme-feature-7705).
 
+- **Mesh: a VirtualService `tcp[]`/`tls[]` route only listens on a free port.**
+  A route whose port the data plane itself uses is now left out on its own,
+  with a warning, and the rest of the slice applies, at startup and on updates.
+  A Sidecar also leaves out a route on a port its own workload serves and binds
+  the listeners of the other routes to `127.0.0.1`. The injector
+  states the workload's ports in the new `FERRUM_MESH_WORKLOAD_PORTS`. At mesh
+  startup, a stream listener from the slice that cannot bind is degraded and
+  retried instead of fatal; the east-west gateway port stays fatal. A Sidecar
+  `ingress[]` stream `bind` on a reserved port is refused on its own too.
+  **Breaking** for clients that reached such a listener at the Pod IP and for
+  sidecars that are not injected; see the
+  [upgrade guide](docs/upgrade_guide.md).
 - **Mesh: wildcard ServiceEntry status reports the two refused shapes (#7805).**
   A wildcard host on a UDP/DTLS port (any resolution) and an HTTP-family
   wildcard host under `resolution: STATIC` with no usable endpoint are refused
