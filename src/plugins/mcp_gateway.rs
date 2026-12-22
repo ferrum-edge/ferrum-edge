@@ -28,7 +28,7 @@ use url::Url;
 use crate::config::types::{BackendScheme, BackendTlsConfig, Consumer};
 use crate::plugins::utils::auth_flow::ExternalIdentityRealm;
 use crate::plugins::utils::resource_uri::{
-    ResourceUriForms, ResourceUriPattern, canonical_resource_uri,
+    ResourceUriForms, ResourceUriPattern, ResourceUriReadings, canonical_resource_uri,
 };
 use crate::plugins::utils::{mcp_jsonrpc, redacted_endpoint_url_str};
 use crate::util::unknown_keys::reject_unknown_keys;
@@ -6031,6 +6031,11 @@ impl McpGateway {
     /// may decode or normalize it before its lookup. A URI with no such form is
     /// refused while this policy can refuse anything.
     ///
+    /// With a non-allow default, a read bound only by templates must also stay
+    /// inside them once its URI is decoded and resolved
+    /// ([`Self::allow_covers_resolved_resource`]); otherwise it names a resource
+    /// no entry allows and the default decides.
+    ///
     /// With a non-allow default, an exact resource that was never discovered
     /// would deny a read routed through an allowed template; when this
     /// server's exact-resource list has never succeeded that cannot be ruled
@@ -6092,15 +6097,47 @@ impl McpGateway {
         if !exact_bound && !template_bound {
             return Some(self.policy.default_resource_action);
         }
-        if !exact_bound
-            && self.policy.default_resource_action != PolicyAction::Allow
-            && !catalog
+        if !exact_bound && self.policy.default_resource_action != PolicyAction::Allow {
+            if !self.allow_covers_resolved_resource(catalog, server_id, upstream_uri) {
+                return Some(self.policy.default_resource_action);
+            }
+            if !catalog
                 .last_good
                 .contains(&(server_id.to_string(), "resources"))
-        {
-            return None;
+            {
+                return None;
+            }
         }
         Some(PolicyAction::Allow)
+    }
+
+    /// Whether an allowed template or an allowed exact resource of `server_id`
+    /// covers every resource `upstream_uri` names once it is decoded and
+    /// resolved ([`ResourceUriReadings`]).
+    fn allow_covers_resolved_resource(
+        &self,
+        catalog: &McpCatalog,
+        server_id: &str,
+        upstream_uri: &str,
+    ) -> bool {
+        let allowed =
+            |public_key: &str| self.policy.action_for_resource(public_key) == PolicyAction::Allow;
+        ResourceUriReadings::of(upstream_uri).is_some_and(|readings| {
+            readings.iter().all(|(reading, form)| {
+                catalog.resource_templates.values().any(|entry| {
+                    entry.server_id == server_id
+                        && entry
+                            .policy_pattern
+                            .as_deref()
+                            .is_some_and(|pattern| pattern.covers((reading, form)))
+                        && allowed(&entry.public_uri_template)
+                }) || catalog.resources.values().any(|entry| {
+                    entry.server_id == server_id
+                        && entry.canonical_upstream_uri.as_deref() == Some(form)
+                        && allowed(&entry.public_uri)
+                })
+            })
+        })
     }
 
     /// Whether `resources/list` publishes an exact resource: the decision a

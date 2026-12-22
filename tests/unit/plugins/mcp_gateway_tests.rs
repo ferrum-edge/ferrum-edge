@@ -20045,6 +20045,110 @@ async fn resource_denies_hold_for_every_spelling_of_a_template_value() {
     }
 }
 
+/// With a deny default, an allowed template allows the resources below it. A
+/// value whose decoded and resolved URI lies elsewhere names a resource no entry
+/// allows, so the default decides.
+#[tokio::test]
+async fn an_allowed_template_covers_only_the_resources_below_it() {
+    let server = start_mcp_resources_server(
+        &["file:///srv/other/known"],
+        &[
+            "file:///srv/public/{path}",
+            "docs://team/{name}/public",
+            "docs://wiki/{name}",
+            "search://items?q={q}",
+        ],
+    )
+    .await;
+    const FILES: &str = "mcp://docs/file%3A%2F%2F%2Fsrv%2Fpublic%2F{path}";
+    const PUBLISHED: &str = "mcp://docs/docs%3A%2F%2Fteam%2F{name}%2Fpublic";
+    const WIKI: &str = "mcp://docs/docs%3A%2F%2Fwiki%2F{name}";
+    const SEARCH: &str = "mcp://docs/search%3A%2F%2Fitems%3Fq%3D{q}";
+    let config = resource_policy_config(
+        json!({ "docs": resource_server(&format!("{}/mcp", server.uri()), "docs") }),
+        json!({
+            "default_action": "deny",
+            "resources": {
+                (FILES): { "action": "allow" },
+                (PUBLISHED): { "action": "allow" },
+                (WIKI): { "action": "allow" },
+                (SEARCH): { "action": "allow" },
+                "mcp://docs/file%3A%2F%2F%2Fsrv%2Fother%2Fknown": { "action": "allow" }
+            }
+        }),
+    );
+    let plugin = create_plugin("mcp_gateway", &config).unwrap().unwrap();
+    let session_id = initialize(&plugin).await;
+    let _ = session_list(&plugin, &session_id, "resources/list", 1142).await;
+    let listed = session_list(&plugin, &session_id, "resources/templates/list", 1143).await;
+    let mut templates: Vec<&str> = listed["result"]["resourceTemplates"]
+        .as_array()
+        .expect("the templates are listed")
+        .iter()
+        .filter_map(|template| template["uriTemplate"].as_str())
+        .collect();
+    templates.sort_unstable();
+    assert_eq!(templates, vec![PUBLISHED, WIKI, FILES, SEARCH]);
+    let expand = |template: &str, value: &str| {
+        let (before, rest) = template.split_once('{').unwrap();
+        format!("{before}{value}{}", rest.split_once('}').unwrap().1)
+    };
+
+    for (template, value) in [
+        (FILES, "../private/x"),
+        (FILES, "..%2Fprivate%2Fx"),
+        (FILES, "%252e%252e/private/x"),
+        (FILES, "a/../../private/x"),
+        // A URL parser and a file system disagree on `//..`; both must hold.
+        (FILES, "/../private/x"),
+        (FILES, "..%5Cprivate%5Cx"),
+        (FILES, "x%3F/../../private/x"),
+        (FILES, ".."),
+        // The value cuts off the literal end of the template.
+        (PUBLISHED, "secret%3F"),
+        (PUBLISHED, "secret%23"),
+        (PUBLISHED, "secret%253F"),
+        (PUBLISHED, "../secret"),
+        // A server that opens what follows `scheme://` leaves the authority.
+        (WIKI, "../hr/salaries"),
+    ] {
+        assert_eq!(
+            resource_read_error(&plugin, &session_id, &expand(template, value)).await,
+            Some(json!(-32001)),
+            "{template} {value}"
+        );
+    }
+    for (template, value) in [
+        (FILES, ""),
+        (FILES, "notes.txt"),
+        (FILES, "dir/"),
+        (FILES, "dir/notes.txt"),
+        (FILES, "dir%2Fnotes.txt"),
+        (FILES, "dir//notes.txt"),
+        (FILES, "a/../b"),
+        (FILES, "a%20b"),
+        (FILES, "a%2520b"),
+        (FILES, "100%25"),
+        (FILES, "..notes"),
+        (FILES, "notes%23top"),
+        (FILES, "notes%3Fv%3D2"),
+        (PUBLISHED, "handbook"),
+        (PUBLISHED, "a/b"),
+        (WIKI, ""),
+        (WIKI, "Home"),
+        (SEARCH, ""),
+        (SEARCH, "a%2Fb"),
+        // Leaves its template for a resource with an allow entry of its own.
+        (FILES, "../other/known"),
+    ] {
+        assert_eq!(
+            resource_read_error(&plugin, &session_id, &expand(template, value)).await,
+            None,
+            "{template} {value}"
+        );
+    }
+}
+
 /// Scheme and authority case, and the local spellings of a `file` URI, do not
 /// change which resource a deny covers.
 #[tokio::test]

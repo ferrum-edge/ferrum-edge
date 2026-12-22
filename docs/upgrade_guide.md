@@ -399,6 +399,10 @@ them is denied, both are now refused. Add an `allow` entry for the exact public
 URI of the one that must stay readable. A deny key with more than 8 levels of
 nested percent-encoding is rejected at load.
 
+With a deny default, an allowed template no longer allows a value that leads out
+of it: `../private/x` in `file:///srv/public/{path}` is refused. Allow the
+resource it names, or a template that covers it, if clients need it.
+
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
 **Who is affected:** a deployment in any mode that sets one of these keys (in

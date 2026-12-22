@@ -6,8 +6,9 @@
 //! `/`, resolves dot segments and splits off the fragment. A deny that compares
 //! strings holds for one spelling only. The helpers here reduce a URI to the
 //! forms such a server may arrive at, so that a deny can be decided on the
-//! resource. They are for refusals only: a URI that is sent upstream keeps the
-//! spelling the client chose.
+//! resource ([`ResourceUriForms`]), and so that an allowed template covers only
+//! the resources below it ([`ResourceUriReadings`]). They are for decisions
+//! only: a URI that is sent upstream keeps the spelling the client chose.
 
 use percent_encoding::percent_decode_str;
 
@@ -37,11 +38,13 @@ impl ResourceUriForms {
         for layer in &layers {
             let without_fragment = layer.split_once('#').map(|(before, _)| before);
             for spelling in std::iter::once(layer.as_str()).chain(without_fragment) {
-                let resolved = resolve_path(spelling);
-                let decoded = decode_fully(&resolved)?;
-                forms.add(resolve_path(&decoded));
-                forms.add(lowercase_authority(&decoded));
-                forms.add(resolved);
+                for view in PathView::ALL {
+                    let resolved = resolve(spelling, view);
+                    let decoded = decode_fully(&resolved)?;
+                    forms.add(resolve(&decoded, view));
+                    forms.add(lowercase_authority(&decoded));
+                    forms.add(resolved);
+                }
             }
         }
         Some(forms)
@@ -70,12 +73,71 @@ pub(crate) fn canonical_resource_uri(uri: &str) -> Option<String> {
     decode_fully(uri).map(|decoded| resolve_path(&decoded))
 }
 
-/// A resource URI template that matches [`ResourceUriForms`]. An expression
-/// matches any text, as in template routing.
+/// How a server may take a URI apart, in the order of the
+/// [`ResourceUriReadings`] arrays: whole, without the fragment, the path alone,
+/// and as one opaque path ([`PathView::opaque`]).
+const READINGS: usize = 4;
+
+/// The resource a URI names, fully decoded and with its path resolved, under
+/// each reading. An allow that comes from a template holds only if every one of
+/// these is still covered: a template value that leaves the template's path
+/// (`../x`), or cuts off its literal end (`x?`), names some other resource.
+///
+/// A trailing slash is kept, so an empty template value stays below its
+/// template.
+pub(crate) struct ResourceUriReadings([Vec<String>; READINGS]);
+
+impl ResourceUriReadings {
+    /// `None` under the same condition as [`ResourceUriForms::of`].
+    pub(crate) fn of(uri: &str) -> Option<Self> {
+        let mut readings: [Vec<String>; READINGS] = Default::default();
+        for layer in decode_layers(uri)? {
+            for (reading, forms) in readings.iter_mut().enumerate() {
+                let text = cut_for_reading(&layer, reading);
+                for empty_counts in [false, true] {
+                    let view = PathView {
+                        opaque: reading == READINGS - 1,
+                        empty_counts,
+                        keep_trailing_slash: true,
+                    };
+                    let form = resolve(&decode_fully(&resolve(text, view))?, view);
+                    if !forms.contains(&form) {
+                        forms.push(form);
+                    }
+                }
+            }
+        }
+        Some(Self(readings))
+    }
+
+    /// Every resource named, with the reading it came from.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.0
+            .iter()
+            .enumerate()
+            .flat_map(|(reading, forms)| forms.iter().map(move |form| (reading, form.as_str())))
+    }
+}
+
+/// The part of `uri` that the given reading looks at.
+fn cut_for_reading(uri: &str, reading: usize) -> &str {
+    let end = match reading {
+        1 => uri.find('#'),
+        2 => uri.find(['?', '#']),
+        _ => None,
+    };
+    end.map_or(uri, |end| &uri[..end])
+}
+
+/// A resource URI template that matches [`ResourceUriForms`] and
+/// [`ResourceUriReadings`]. An expression matches any text, as in template
+/// routing.
 #[derive(Debug, Clone)]
 pub(crate) struct ResourceUriPattern {
     /// The literal text around the expressions, for each form of the template.
     forms: Vec<Vec<String>>,
+    /// The same, for each reading of the template.
+    readings: [Vec<Vec<String>>; READINGS],
 }
 
 impl ResourceUriPattern {
@@ -91,12 +153,16 @@ impl ResourceUriPattern {
         }
         text.push_str(rest);
         let decoded = decode_fully(&text)?;
-        let resolved = resolve_path(&decoded);
+        let mut readings: [Vec<Vec<String>>; READINGS] = Default::default();
+        for (reading, form) in ResourceUriReadings::of(&text)?.iter() {
+            readings[reading].push(literals(form));
+        }
         Some(Self {
             forms: vec![
                 literals(&lowercase_authority(&decoded)),
-                literals(&resolved),
+                literals(&resolve_path(&decoded)),
             ],
+            readings,
         })
     }
 
@@ -104,6 +170,13 @@ impl ResourceUriPattern {
         self.forms
             .iter()
             .any(|literals| uri.iter().any(|form| literals_match(literals, form)))
+    }
+
+    /// Whether the template covers one resource of a [`ResourceUriReadings`].
+    pub(crate) fn covers(&self, (reading, form): (usize, &str)) -> bool {
+        self.readings
+            .get(reading)
+            .is_some_and(|forms| forms.iter().any(|literals| literals_match(literals, form)))
     }
 }
 
@@ -184,34 +257,100 @@ fn lowercase_authority(uri: &str) -> String {
     format!("{}{rest}", prefix.to_ascii_lowercase())
 }
 
+/// How [`resolve`] reads a URI.
+#[derive(Clone, Copy)]
+struct PathView {
+    /// Everything after `scheme://` is one path, as for a server that cuts off
+    /// the scheme and opens the rest as a file: the authority is its first
+    /// segment, and `?` and `#` do not end it. The authority of a `file` URI is a
+    /// host in every view.
+    opaque: bool,
+    /// `..` removes an empty segment, as URL parsers do. File systems skip empty
+    /// segments, so there `a//..` leaves nothing.
+    empty_counts: bool,
+    keep_trailing_slash: bool,
+}
+
+impl PathView {
+    const CANONICAL: Self = Self {
+        opaque: false,
+        empty_counts: false,
+        keep_trailing_slash: false,
+    };
+
+    const ALL: [Self; 4] = [
+        Self::CANONICAL,
+        Self {
+            empty_counts: true,
+            ..Self::CANONICAL
+        },
+        Self {
+            opaque: true,
+            ..Self::CANONICAL
+        },
+        Self {
+            opaque: true,
+            empty_counts: true,
+            ..Self::CANONICAL
+        },
+    ];
+}
+
+fn resolve_path(uri: &str) -> String {
+    resolve(uri, PathView::CANONICAL)
+}
+
 /// `uri` with a lowercase scheme and authority, and with `.`, `..` and empty
 /// segments removed from its path, where `\` separates segments too. The local
 /// spellings of a `file` URI (`file:/x`, `file://localhost/x`) become
 /// `file:///x`. The query and the fragment are kept.
-fn resolve_path(uri: &str) -> String {
-    let (prefix, rest) = uri.split_at(path_start(uri));
-    let (path, suffix) = rest.split_at(rest.find(['?', '#']).unwrap_or(rest.len()));
+fn resolve(uri: &str, view: PathView) -> String {
+    let slash = ['/', '\\'];
+    let scheme_end = uri.find(':').map_or(0, |colon| colon + 1);
+    let is_file = uri[..scheme_end].eq_ignore_ascii_case("file:");
+    let has_authority = path_start(uri) > scheme_end;
+    let path_start = if view.opaque && has_authority && !is_file {
+        scheme_end + 2
+    } else {
+        path_start(uri)
+    };
+    let (prefix, rest) = uri.split_at(path_start);
+    let path_end = if view.opaque {
+        rest.len()
+    } else {
+        rest.find(['?', '#']).unwrap_or(rest.len())
+    };
+    let (path, suffix) = rest.split_at(path_end);
+    let rooted = path.starts_with(slash) || (is_file && !path.is_empty());
     let mut segments: Vec<&str> = Vec::new();
-    for segment in path.split(['/', '\\']) {
-        if segment.is_empty() || is_dots(segment, 1) {
-            continue;
-        }
-        if is_dots(segment, 2) {
+    let mut ends_in_slash = false;
+    for segment in path.strip_prefix(slash).unwrap_or(path).split(slash) {
+        let parent = is_dots(segment, 2);
+        ends_in_slash = segment.is_empty() || parent || is_dots(segment, 1);
+        if parent {
             segments.pop();
-        } else {
+        } else if !ends_in_slash || (segment.is_empty() && view.empty_counts) {
             segments.push(segment);
         }
     }
-    let mut resolved = prefix.to_ascii_lowercase().replace('\\', "/");
-    if matches!(resolved.as_str(), "file:" | "file://localhost") {
+    segments.retain(|segment| !segment.is_empty());
+    let mut resolved = prefix.replace('\\', "/");
+    if is_file && matches!(&resolved[scheme_end..], "" | "//")
+        || resolved.eq_ignore_ascii_case("file://localhost")
+    {
         resolved = "file://".to_string();
     }
-    for segment in segments {
-        resolved.push('/');
+    for (index, segment) in segments.iter().enumerate() {
+        if rooted || index > 0 {
+            resolved.push('/');
+        }
         resolved.push_str(segment);
     }
+    if view.keep_trailing_slash && ends_in_slash && (rooted || !segments.is_empty()) {
+        resolved.push('/');
+    }
     resolved.push_str(suffix);
-    resolved
+    lowercase_authority(&resolved)
 }
 
 /// Whether `segment` is `count` dots, each written as `.` or `%2E`.
