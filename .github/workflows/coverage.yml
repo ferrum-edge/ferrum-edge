@@ -318,7 +318,10 @@ jobs:
         # `functional-data` shard, matching the ports and URLs ci.yml's
         # data-plane functional shards use. The TLS database fixtures stay
         # ci.yml-only: without FERRUM_DB_TLS_REQUIRED those cells skip here,
-        # which costs their coverage but not the gate.
+        # which costs their coverage but not the gate. The PostgreSQL and MySQL
+        # containers carry ci.yml's names: the tests create their own database
+        # with `docker exec` on these names (`tests/common/backend_availability.rs`)
+        # and otherwise share one database and each other's rows.
         if: matrix.kind == 'functional' && matrix.data_services == 'true'
         run: |
           set -euo pipefail
@@ -334,13 +337,13 @@ jobs:
             -e GLIBC_TUNABLES=glibc.pthread.rseq=1 \
             mongo:9 --replSet rs0 --port 27020 --bind_ip_all \
             --setParameter enableTestCommands=1
-          docker run -d --name ferrum-cov-postgres \
+          docker run -d --name ferrum-ci-postgres \
             -e POSTGRES_DB=ferrum \
             -e POSTGRES_USER=ferrum \
             -e POSTGRES_PASSWORD=ferrum \
             -p 127.0.0.1:5432:5432 \
             postgres:16-alpine
-          docker run -d --name ferrum-cov-mysql \
+          docker run -d --name ferrum-ci-mysql \
             -e MYSQL_DATABASE=ferrum \
             -e MYSQL_USER=ferrum \
             -e MYSQL_PASSWORD=ferrum \
@@ -408,32 +411,32 @@ jobs:
           # entrypoint's initialization server is still running.
           pg_ok=""
           for _ in $(seq 1 60); do
-            if docker exec ferrum-cov-postgres pg_isready -h 127.0.0.1 -U ferrum -d ferrum >/dev/null 2>&1; then
+            if docker exec ferrum-ci-postgres pg_isready -h 127.0.0.1 -U ferrum -d ferrum >/dev/null 2>&1; then
               pg_ok=1; break
             fi
             sleep 2
           done
           if [ -z "$pg_ok" ]; then
-            echo "::error::postgres did not become ready"; docker logs ferrum-cov-postgres; exit 1
+            echo "::error::postgres did not become ready"; docker logs ferrum-ci-postgres; exit 1
           fi
 
           mysql_ok=""
           for _ in $(seq 1 90); do
-            if MYSQL_PWD=ferrum docker exec -e MYSQL_PWD ferrum-cov-mysql mysqladmin ping -h 127.0.0.1 -uferrum --silent >/dev/null 2>&1 \
-              && MYSQL_PWD=ferrum docker exec -e MYSQL_PWD ferrum-cov-mysql mysql -h 127.0.0.1 -uferrum -D ferrum \
+            if MYSQL_PWD=ferrum docker exec -e MYSQL_PWD ferrum-ci-mysql mysqladmin ping -h 127.0.0.1 -uferrum --silent >/dev/null 2>&1 \
+              && MYSQL_PWD=ferrum docker exec -e MYSQL_PWD ferrum-ci-mysql mysql -h 127.0.0.1 -uferrum -D ferrum \
                    -e "SELECT 1" >/dev/null 2>&1; then
               mysql_ok=1; break
             fi
             sleep 2
           done
           if [ -z "$mysql_ok" ]; then
-            echo "::error::mysql did not become ready"; docker logs ferrum-cov-mysql; exit 1
+            echo "::error::mysql did not become ready"; docker logs ferrum-ci-mysql; exit 1
           fi
 
           # Functional cells provision per-cell databases via CREATE/DROP.
-          MYSQL_PWD=ferrum docker exec -e MYSQL_PWD ferrum-cov-mysql mysql -uroot -e \
+          MYSQL_PWD=ferrum docker exec -e MYSQL_PWD ferrum-ci-mysql mysql -uroot -e \
             "GRANT CREATE, DROP, ALTER, INDEX, SELECT, INSERT, UPDATE, DELETE, REFERENCES, CREATE TEMPORARY TABLES, LOCK TABLES, TRIGGER ON *.* TO 'ferrum'@'%'; FLUSH PRIVILEGES;"
-          docker exec ferrum-cov-postgres psql -U ferrum -d ferrum -v ON_ERROR_STOP=1 -c \
+          docker exec ferrum-ci-postgres psql -U ferrum -d ferrum -v ON_ERROR_STOP=1 -c \
             "ALTER USER ferrum WITH CREATEDB;"
 
       - name: Run functional coverage shard
@@ -529,7 +532,7 @@ jobs:
         run: |
           set +e
           for name in ferrum-cov-redis ferrum-cov-mongo ferrum-cov-mongo-rs \
-                      ferrum-cov-postgres ferrum-cov-mysql; do
+                      ferrum-ci-postgres ferrum-ci-mysql; do
             docker unpause "$name" >/dev/null 2>&1
             docker rm -f "$name" >/dev/null 2>&1
           done
