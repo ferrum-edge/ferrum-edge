@@ -525,15 +525,18 @@ fn an_invalid_generated_id_refuses_only_the_object_that_owns_it() {
     for (bad, reason) in [
         (
             tcp_virtual_service("team-a", BAD, 7000, json!([weighted("db", 5432, 100)])),
-            "Proxy ID: ID \"istio-vs-l4_tcp__team-a__bad name__0-0\" is invalid",
+            "the routes derived from this VirtualService are not valid: \
+             ID \"istio-vs-l4_tcp__team-a__bad name__0-0\" is invalid",
         ),
         (
             tcp_virtual_service("team-a", BAD, 7000, split),
-            "an upstream generated from this route has an invalid id",
+            "the routes derived from this VirtualService are not valid: \
+             ID \"istio-vs-l4_tcp__team-a__bad name__0-0\" is invalid",
         ),
         (
             cors,
-            "a plugin config generated from this route has an invalid id",
+            "the routes derived from this VirtualService are not valid: \
+             ID \"istio-vs-team-a-bad name-0\" is invalid",
         ),
         (
             l4_route("TCPRoute", "team-a", BAD, "tcp"),
