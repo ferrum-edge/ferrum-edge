@@ -742,9 +742,9 @@ password (`ERROR 1819`) until the policy allows it.
 If `pg_hba.conf` answers the gateway with `scram-sha-256` or `md5` instead of
 `cert`, the driver computes that exchange over an empty password, outside the
 module. PostgreSQL does not store empty passwords, so the login fails and the
-store cannot be used, but the computation has happened. Keep the `cert` rule above any password rule for this role, on every
-failover and replica server too. MySQL has no such case: without a password the
-driver computes no digest.
+store cannot be used, but the computation has happened. Keep the `cert` rule
+above any password rule for this role, on every failover and replica server too.
+MySQL has no such case: without a password the driver computes no digest.
 
 ### DTLS: why the whole transport is refused
 
