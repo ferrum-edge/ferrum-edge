@@ -162,8 +162,8 @@ fn http_virtual_service(namespace: &str, name: &str, host: &str, path: &str) -> 
     )
 }
 
-/// A public VirtualService whose one `tcp[]` route listens on `port` in every
-/// known namespace.
+/// A public VirtualService whose one `tcp[]` route listens on `port` in its own
+/// namespace.
 fn tcp_virtual_service(namespace: &str, name: &str, port: u16, destinations: Value) -> K8sObject {
     object(
         "VirtualService",
@@ -525,15 +525,18 @@ fn an_invalid_generated_id_refuses_only_the_object_that_owns_it() {
     for (bad, reason) in [
         (
             tcp_virtual_service("team-a", BAD, 7000, json!([weighted("db", 5432, 100)])),
-            "Proxy ID: ID \"istio-vs-l4_tcp__team-a__bad name__0-0\" is invalid",
+            "the routes derived from this VirtualService are not valid: \
+             ID \"istio-vs-l4_tcp__team-a__bad name__0-0\" is invalid",
         ),
         (
             tcp_virtual_service("team-a", BAD, 7000, split),
-            "an upstream generated from this route has an invalid id",
+            "the routes derived from this VirtualService are not valid: \
+             ID \"istio-vs-l4_tcp__team-a__bad name__0-0\" is invalid",
         ),
         (
             cors,
-            "a plugin config generated from this route has an invalid id",
+            "the routes derived from this VirtualService are not valid: \
+             ID \"istio-vs-team-a-bad name-0\" is invalid",
         ),
         (
             l4_route("TCPRoute", "team-a", BAD, "tcp"),
@@ -660,7 +663,7 @@ fn a_long_named_route_is_published_like_any_other() {
         assert_eq!(controller.api_path(namespace).as_deref(), Some("/v1"));
     }
 
-    // The long-named route is copied into both namespaces.
+    // The long-named route listens in its own namespace.
     let split = json!([weighted("db-v1", 5432, 50), weighted("db-v2", 5432, 50)]);
     let mut objects = api("/v2");
     objects.push(tcp_virtual_service(
@@ -673,8 +676,10 @@ fn a_long_named_route_is_published_like_any_other() {
     for namespace in ["team-a", "team-b"] {
         assert_eq!(controller.api_path(namespace).as_deref(), Some("/v2"));
     }
-    let both = BTreeSet::from(["team-a".to_string(), "team-b".to_string()]);
-    assert_eq!(controller.namespaces_on_port(7000), both);
+    assert_eq!(
+        controller.namespaces_on_port(7000),
+        BTreeSet::from(["team-a".to_string()])
+    );
     assert_ids_accepted(&controller.live());
 
     // An object whose ids are invalid is refused alone.
@@ -688,7 +693,7 @@ fn a_long_named_route_is_published_like_any_other() {
     for namespace in ["team-a", "team-b"] {
         assert_eq!(controller.api_path(namespace).as_deref(), Some("/v3"));
     }
-    // The previous VirtualService is gone, and its listeners with it.
+    // The previous VirtualService is gone, and its listener with it.
     assert_eq!(controller.namespaces_on_port(7000), BTreeSet::new());
     assert_ids_accepted(&controller.live());
 }
