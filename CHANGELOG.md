@@ -1314,6 +1314,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   [ServiceWaypoint bindings without a class](docs/upgrade_guide.md#servicewaypoint-bindings-without-a-class-refuse-enforcing-gatewayclass-policies)
   for how to find and fix affected waypoints before upgrading.
 
+- **HBONE admission fence: tunnels that expire one by one no longer cost a full registry walk
+  and an `info` line each (#8090).** Every authenticated inbound HBONE tunnel has its own
+  deadline (the peer SVID's expiry or `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`), and
+  the fence woke at each exact deadline, walked all live tunnels twice and logged
+  `HBONE admission fence sweep revoked live tunnels` for each one. It now wakes on a 500 ms
+  tick, so all deadlines in one tick share a single walk: a tunnel ends at most 500 ms after its
+  deadline and never before it. A pass that only ended tunnels at their deadline logs at `debug`;
+  revocations caused by a policy, trust or configuration change keep their `info` line, and
+  `ferrum_mesh_hbone_tunnel_revocations_total` still counts every one by `reason`.
+
 - **Mesh: a Sidecar `ingress[]` listener now accepts mesh callers that name
   the Service port (#7813).** `ingress[].port.number` is the workload
   (container) port, as in Istio, and a plaintext caller reaching the pod
@@ -1574,6 +1584,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still skipped, and a host or port left with no usable
   endpoint is now skipped with a WARN naming the ServiceEntry.
 
+- **`waf` body rules match XML text as the parser joins it.** Request bodies
+  are also scanned with comments and processing instructions removed and CDATA
+  sections replaced by their content, so a rule matches a value that the
+  document writes in several pieces. A document that uses these constructs can
+  now hit rules it did not hit before. See "Decode / normalization" in
+  `docs/waf.md`.
+
 - **Keep HTTP/3 backend connections alive while a request waits** (#7856). Backend QUIC connections now send keep-alive PINGs every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`, so a backend that takes longer than the QUIC idle timeout to send its response head, or a streamed body (SSE) that goes quiet that long, is bounded by `backend_read_timeout_ms` instead of failing with a 504 after 30 s. Unused pooled backend connections are now retired by `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` rather than the QUIC idle timer.
 
 - **Mesh: one TCP, TLS or UDP route on a port that is taken no longer stops the
@@ -1677,6 +1694,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decorators (such as CORS headers) for gRPC-Web clients and running
   `response_committed` observers (releasing pre-wire `request_deduplication`
   in-flight ownership on the two pre-wire refusals).
+
+- **A namespace held on its last accepted Kubernetes resources follows the
+  current `ReferenceGrant`s.** The control plane keeps a namespace's last
+  accepted resources while a data plane would refuse its new view. It now
+  checks the cross-namespace references in those resources against the current
+  grants, as it does for every new translation, and withdraws the ones no grant
+  permits any more. A withdrawn Gateway API or mesh-bound VirtualService
+  backend is not dialed, and an HTTP or gRPC request left without a backend
+  gets the same `500` as a `backendRef` without a grant. A TLS listener with a
+  withdrawn `certificateRef` does not serve its certificate set. A UDP response
+  amplification limit that a policy in another namespace raised returns to the
+  default. References a grant still permits keep serving.
 
 - **`mesh_route_dispatch` redirects omit a scheme-default port written into
   `authority` (#7735).** With neither `port` nor `derive_port` set, the
