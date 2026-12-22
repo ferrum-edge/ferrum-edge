@@ -118,7 +118,8 @@ switch). Switch `dtls::dtls_client_config_builder` to that API and keep the
 Ferrum regressions above. The vendor directory itself retires with patch 001,
 which needs a compatible release for its own reasons; until then, this patch is
 removed from the vendored copy by reverting its `.patch` and dropping its
-inventory row and lifecycle entry.
+inventory row and lifecycle entry. Patch 003 applies on top of this one, so
+regenerate its `.patch` at the same time.
 
 ## Upstream hand-off
 

@@ -1978,6 +1978,71 @@ async fn mesh_authz_service_waypoint_udp_uses_exact_destination_workload_scope()
     );
 }
 
+/// Issue #8087: the principal a ServiceWaypoint datagram relay asserts on its
+/// NodeWaypoint hop is the one this chain judged. The asserted caller counts only
+/// with exact evidence of its pod from a trusted assertor; otherwise the
+/// transport peer was judged, and the peer is what the next hop is told.
+#[tokio::test]
+async fn mesh_authz_service_waypoint_udp_records_the_caller_it_judged() {
+    const ZTUNNEL: &str = "spiffe://cluster.local/ns/ferrum-system/sa/ztunnel";
+    const UNTRUSTED: &str = "spiffe://cluster.local/ns/client-ns/sa/untrusted";
+    const CLIENT: &str = "spiffe://cluster.local/ns/client-ns/sa/client";
+    let slice = ambient_udp_service_waypoint_slice(vec![policy_with_scope(
+        "dest-allow-all",
+        PolicyScope::Namespace {
+            namespace: "svc-ns".to_string(),
+        },
+        PolicyAction::Allow,
+    )]);
+    let plugin = MeshAuthz::new(&json!({
+        "mesh_slice": slice,
+        "ambient_udp_source_scoping": true,
+        "trusted_hbone_assertors": ambient_ztunnel_assertors(),
+    }))
+    .expect("plugin config");
+    let without_pod = format!("source.principal={CLIENT}");
+    let other_pod =
+        format!("source.principal={CLIENT},source.pod_uid=00000000-0000-4000-8000-000000000001");
+    for (case, peer, baggage, expected) in [
+        (
+            "bound caller",
+            ZTUNNEL,
+            Some(AMBIENT_UDP_CLIENT_BAGGAGE),
+            CLIENT,
+        ),
+        (
+            "no pod evidence",
+            ZTUNNEL,
+            Some(without_pod.as_str()),
+            ZTUNNEL,
+        ),
+        ("unknown pod", ZTUNNEL, Some(other_pod.as_str()), ZTUNNEL),
+        (
+            "untrusted assertor",
+            UNTRUSTED,
+            Some(AMBIENT_UDP_CLIENT_BAGGAGE),
+            UNTRUSTED,
+        ),
+        ("no assertion", CLIENT, None, CLIENT),
+    ] {
+        let mut ctx = hbone_relay_request_context(peer, baggage, "10.0.2.30", 53);
+        ctx.metadata
+            .insert("hbone_datagram".to_string(), "udp".to_string());
+
+        let result = plugin.authorize(&mut ctx).await;
+
+        assert!(
+            matches!(result, PluginResult::Continue),
+            "{case}: {result:?}"
+        );
+        assert_eq!(
+            ctx.mesh_source_principal().map(SpiffeId::as_str),
+            Some(expected),
+            "{case}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn mesh_authz_service_waypoint_udp_missing_destination_scope_fails_closed() {
     let slice = ambient_udp_service_waypoint_slice(vec![policy_with_scope(

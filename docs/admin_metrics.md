@@ -79,7 +79,9 @@ transition.
 Stdout runtime events and `stdout_logging` access records intentionally share
 one bounded sink and therefore one set of counters; stderr diagnostics use a
 separate sink and counter set. `ferrum_log_sink_dropped_records_total` separates
-`saturation`, `record_too_large`, and `closed` reasons, while
+`saturation`, `record_too_large`, and `closed` reasons (an access record that is
+too large is [shortened](plugins.md#long-records), so `record_too_large` counts
+runtime events), while
 `ferrum_log_sink_io_failures_total` separates `write` and `flush`.
 `ferrum_log_sink_shutdown_timeouts_total` counts bounded drain deadlines and
 `ferrum_log_sink_shutdown_incomplete_records_total` counts records still

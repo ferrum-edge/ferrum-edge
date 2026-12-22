@@ -1,10 +1,11 @@
-//! Cached CRL-enforcing outbound configs (backend builder, rustls logging
-//! sinks, LDAP, SMTP) must reverify CRLs on each new physical connection.
-//! A ticket-capable server and a controlled rustls clock distinguish full
-//! handshakes from resumption without relying on sleeps or disabling tickets.
+//! Cached outbound configs (backend builder, health probes, rustls logging
+//! sinks, LDAP, SMTP, dedicated plugin HTTP clients) must reverify CRLs on each
+//! new physical connection, and without CRLs must stop resuming once the server
+//! certificate has expired. A ticket-capable server and a controlled rustls
+//! clock distinguish full handshakes from resumption without relying on sleeps
+//! or disabling tickets.
 
 use std::io::{Cursor, Read, Write};
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -37,6 +38,7 @@ impl rustls::time_provider::TimeProvider for Clock {
 struct Fixture {
     _dir: TempDir,
     ca_path: std::path::PathBuf,
+    ca_pem: String,
     issuer: Issuer<'static, KeyPair>,
     server: Arc<rustls::ServerConfig>,
     now: OffsetDateTime,
@@ -44,6 +46,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(version: &'static rustls::SupportedProtocolVersion, tickets: bool) -> Self {
+        Self::with_leaf(version, tickets, HOST, |_| {})
+    }
+
+    /// A server whose certificate names `host` and is adjusted by `configure`.
+    fn with_leaf(
+        version: &'static rustls::SupportedProtocolVersion,
+        tickets: bool,
+        host: &str,
+        configure: impl FnOnce(&mut CertificateParams),
+    ) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("CA key");
         let mut ca = CertificateParams::new(Vec::<String>::new()).expect("CA params");
@@ -55,10 +67,9 @@ impl Fixture {
         std::fs::write(&ca_path, cert.pem()).expect("write CA");
         let issuer = Issuer::new(ca, ca_key);
         let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
-        let leaf = CertificateParams::new(vec![HOST.to_string()])
-            .expect("leaf params")
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf cert");
+        let mut leaf = CertificateParams::new(vec![host.to_string()]).expect("leaf params");
+        configure(&mut leaf);
+        let leaf = leaf.signed_by(&leaf_key, &issuer).expect("leaf cert");
         let mut server =
             rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
                 .with_protocol_versions(&[version])
@@ -75,6 +86,7 @@ impl Fixture {
         Self {
             _dir: dir,
             ca_path,
+            ca_pem: cert.pem(),
             issuer,
             server: Arc::new(server),
             now: OffsetDateTime::now_utc(),
@@ -330,7 +342,13 @@ fn ticket_enabled_backend_reconnect_is_refused_after_natural_crl_expiry() {
 }
 
 /// Cached CRL-enforcing outbound clients outside the backend builder.
-const CRL_ENFORCING_PLUGIN_SURFACES: &[&str] = &["tcp_logging", "ws_logging", "ldap_auth", "email"];
+const CRL_ENFORCING_PLUGIN_SURFACES: &[&str] = &[
+    "tcp_logging",
+    "ws_logging",
+    "ldap_auth",
+    "email",
+    "health_probe",
+];
 
 impl Fixture {
     fn plugin_client(
@@ -424,50 +442,126 @@ fn plugin_clients_without_enforced_crls_keep_resumption() {
     }
 }
 
-/// Callers of the shared CRL-enforcing verifier builder that build no cached
-/// rustls `ClientConfig` governed by an enforced CRL set, and why.
-const RESUMPTION_EXEMPT_VERIFIER_CALLERS: &[(&str, &str)] = &[
-    (
-        "src/tls/mod.rs",
-        "defines the shared verifier and resumption helpers",
-    ),
-    (
-        "src/dtls/mod.rs",
-        "dimpl DTLS client: session resumption is not implemented",
-    ),
-    (
-        "src/plugins/udp_logging.rs",
-        "dimpl DTLS client: session resumption is not implemented",
-    ),
-    (
-        "src/modes/mesh/config_consumer/native_tls.rs",
-        "DP-to-CP gRPC passes no CRLs",
-    ),
-];
+/// 2020-01-01T00:00:00Z, when the certificates below are first used.
+const PAST: i64 = 1_577_836_800;
 
-const SHARED_VERIFIER_CALL: &str = "build_server_verifier_with_crls(";
+/// Every production client that verifies its server without CRLs, trusting the
+/// fixture CA.
+fn verified_clients(
+    fixture: &Fixture,
+    version: &'static rustls::SupportedProtocolVersion,
+) -> Vec<(String, rustls::ClientConfig)> {
+    use ferrum_edge::_test_support::dedicated_plugin_client_config_for_test as plugin_http;
 
-const RESUMPTION_POLICY_CALLS: &[&str] = &[
-    "apply_crl_enforced_client_resumption(",
-    "apply_client_session_resumption(",
-];
+    let mut clients = Vec::new();
+    for variant in 0..=2 {
+        for san in [false, true] {
+            let (config, _) = fixture.client(version, &[], true, false, san, variant);
+            clients.push((format!("backend {variant} san={san}"), (*config).clone()));
+        }
+    }
+    for surface in CRL_ENFORCING_PLUGIN_SURFACES {
+        let (config, _) = fixture.plugin_client(surface, &[], false);
+        clients.push((surface.to_string(), (*config).clone()));
+    }
+    for verify_hostname in [true, false] {
+        clients.push((
+            format!("plugin HTTP verify_hostname={verify_hostname}"),
+            plugin_http(fixture.ca_pem.as_bytes(), verify_hostname).expect("plugin HTTP config"),
+        ));
+    }
+    clients
+}
 
-fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries = std::fs::read_dir(dir).unwrap_or_else(|error| panic!("read {dir:?}: {error}"));
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            rust_sources(&path, out);
-        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-            out.push(path);
+/// The session bound reads the real clock, so a certificate that has already
+/// expired allows no reuse. The handshake itself runs under a clock from inside
+/// its validity period, which separates "not resumed" from "refused".
+#[test]
+fn verified_clients_reuse_no_session_of_an_expired_certificate() {
+    let _ = crate::ring_provider::provider().install_default();
+    let start = OffsetDateTime::from_unix_timestamp(PAST).expect("past date");
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        for (expires, reconnect) in [
+            (start + TimeDuration::days(365), HandshakeKind::Full),
+            (start + TimeDuration::days(36_500), HandshakeKind::Resumed),
+        ] {
+            let fixture = Fixture::with_leaf(version, true, HOST, |leaf| {
+                leaf.not_before = start - TimeDuration::days(1);
+                leaf.not_after = expires;
+            });
+            for (label, mut config) in verified_clients(&fixture, version) {
+                let clock = Arc::new(Clock(AtomicU64::new(PAST as u64)));
+                config.time_provider = clock.clone();
+                let config = Arc::new(config);
+                let (first, _) = connect(config.clone(), fixture.server.clone())
+                    .unwrap_or_else(|error| panic!("{label} {version:?}: {error}"));
+                assert_eq!(first.handshake_kind(), Some(HandshakeKind::Full), "{label}");
+                let (second, _) = connect(config.clone(), fixture.server.clone())
+                    .unwrap_or_else(|error| panic!("{label} {version:?} reconnect: {error}"));
+                assert_eq!(
+                    second.handshake_kind(),
+                    Some(reconnect),
+                    "{label} {version:?}, certificate valid until {expires}"
+                );
+                if reconnect == HandshakeKind::Resumed {
+                    continue;
+                }
+                let expired = (expires + TimeDuration::seconds(1)).unix_timestamp() as u64;
+                clock.0.store(expired, Ordering::Relaxed);
+                let error = connect(config, fixture.server.clone())
+                    .expect_err("an expired certificate refuses the reconnect");
+                assert!(
+                    matches!(
+                        error,
+                        rustls::Error::InvalidCertificate(
+                            CertificateError::Expired | CertificateError::ExpiredContext { .. }
+                        )
+                    ),
+                    "{label} {version:?}: {error:?}"
+                );
+            }
         }
     }
 }
 
-/// Source text without line comments, so doc references are not counted.
-fn code_without_comments(path: &Path) -> String {
+/// A sink that turns off only the hostname check still verifies the chain.
+#[test]
+fn plugin_client_without_hostname_check_still_requires_the_configured_ca() {
+    use ferrum_edge::_test_support::dedicated_plugin_client_config_for_test as plugin_http;
+
+    for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
+        let fixture = Fixture::with_leaf(version, true, "another-name.test", |_| {});
+        let client = |ca_pem: &str, verify_hostname: bool| {
+            let config = plugin_http(ca_pem.as_bytes(), verify_hostname);
+            Arc::new(config.expect("plugin HTTP config"))
+        };
+
+        connect(client(&fixture.ca_pem, false), fixture.server.clone())
+            .expect("a certificate for another name is accepted");
+        let error = connect(client(&fixture.ca_pem, true), fixture.server.clone())
+            .expect_err("the hostname check refuses another name");
+        assert!(
+            matches!(
+                error,
+                rustls::Error::InvalidCertificate(
+                    CertificateError::NotValidForName
+                        | CertificateError::NotValidForNameContext { .. }
+                )
+            ),
+            "{version:?}: {error:?}"
+        );
+
+        let other = Fixture::new(version, false);
+        connect(client(&other.ca_pem, false), fixture.server.clone())
+            .expect_err("a certificate from another CA is refused");
+    }
+}
+
+/// Source text without line comments, so prose is not counted.
+fn code_without_comments(path: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
     let source =
-        std::fs::read_to_string(path).unwrap_or_else(|error| panic!("read {path:?}: {error}"));
+        std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("read {path:?}: {error}"));
     source
         .lines()
         .filter(|line| !line.trim_start().starts_with("//"))
@@ -475,54 +569,15 @@ fn code_without_comments(path: &Path) -> String {
         .join("\n")
 }
 
+/// `client_session_resumption_tests` holds every rustls config to a stated
+/// session policy. These two clients choose theirs without `for_crls`.
 #[test]
-fn every_crl_enforcing_client_config_site_applies_the_resumption_policy() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut sources = Vec::new();
-    rust_sources(&root.join("src"), &mut sources);
-    sources.sort();
-
-    let mut offenders = Vec::new();
-    let mut exempt_seen = Vec::new();
-    for path in &sources {
-        let relative = path.strip_prefix(&root).expect("under root");
-        let relative = relative.to_string_lossy().replace('\\', "/");
-        let code = code_without_comments(path);
-        let verifier_calls = code.matches(SHARED_VERIFIER_CALL).count();
-        if verifier_calls == 0 {
-            continue;
-        }
-        if RESUMPTION_EXEMPT_VERIFIER_CALLERS
-            .iter()
-            .any(|(exempt, _)| *exempt == relative)
-        {
-            exempt_seen.push(relative);
-            continue;
-        }
-        let policy_calls: usize = RESUMPTION_POLICY_CALLS
-            .iter()
-            .map(|call| code.matches(call).count())
-            .sum();
-        if policy_calls < verifier_calls {
-            offenders.push(relative);
-        }
-    }
-
-    assert!(
-        offenders.is_empty(),
-        "resumed TLS handshakes skip certificate reverification, so a cached \
-         CRL-enforcing ClientConfig must route through \
-         `tls::apply_crl_enforced_client_resumption`. Missing in: {offenders:?}"
-    );
-    for (exempt, reason) in RESUMPTION_EXEMPT_VERIFIER_CALLERS {
-        assert!(
-            exempt_seen.iter().any(|seen| seen == exempt),
-            "stale exemption {exempt} ({reason}): it no longer builds the shared verifier"
-        );
-    }
-
-    let native = code_without_comments(&root.join("src/modes/mesh/config_consumer/native_tls.rs"));
-    for call in native.split(SHARED_VERIFIER_CALL).skip(1) {
+fn clients_with_their_own_crl_contract_keep_it() {
+    // DP-to-CP gRPC enforces no CRLs.
+    let native = code_without_comments("src/modes/mesh/config_consumer/native_tls.rs");
+    let mut verifiers = native.split("build_server_verifier_with_crls(").skip(1);
+    let first = verifiers.next().expect("DP-to-CP gRPC builds a verifier");
+    for call in std::iter::once(first).chain(verifiers) {
         let args = call.split(')').next().unwrap_or_default();
         assert!(
             args.ends_with("&[]"),
@@ -530,10 +585,11 @@ fn every_crl_enforcing_client_config_site_applies_the_resumption_policy() {
         );
     }
 
-    // The SPIFFE outbound verifier enforces CRLs without the shared builder.
-    let spiffe = code_without_comments(&root.join("src/tls/spiffe.rs"));
+    // The SPIFFE outbound verifier reads the live CRLs and trust bundle.
+    let spiffe = code_without_comments("src/tls/spiffe.rs");
     assert!(
-        spiffe.contains("apply_crl_enforced_client_resumption(&mut cfg, &crls)"),
-        "build_spiffe_outbound_config must apply the shared CRL resumption policy"
+        spiffe.contains("SessionReuse::Never"),
+        "build_spiffe_outbound_config must verify every connection"
     );
+    assert!(!spiffe.contains("SessionReuse::UntilChainExpires"));
 }

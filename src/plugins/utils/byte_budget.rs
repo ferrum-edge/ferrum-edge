@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
+use serde::Serialize;
 use serde_json::Value;
 use tracing::warn;
 
@@ -616,8 +617,9 @@ impl Drop for ByteLease {
 /// JSON writer that fails closed once `max_bytes` would be exceeded.
 ///
 /// The one bounded serialization sink for retained observability entries
-/// (summary/stream loggers, `loki_logging`, `ws_logging`, `kafka_logging`) and
-/// `ai_federation`'s translated provider bodies. A write that would cross the
+/// (summary/stream loggers, `loki_logging`, `ws_logging`, `kafka_logging`, all
+/// through [`serialize_bounded_record`]) and `ai_federation`'s translated
+/// provider bodies. A write that would cross the
 /// limit appends nothing, sets `limit_exceeded`, and fails the serializer;
 /// callers branch on `limit_exceeded` (too large) versus any other serializer
 /// error, never on the `io::Error` text.
@@ -652,6 +654,28 @@ impl Write for BoundedJsonWriter {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// Serialize one log record within `max_bytes`, shortening it when it is
+/// larger.
+///
+/// The length of an access record follows the request it describes, so a sink
+/// must not turn "too long" into "not logged": see
+/// [`crate::logging::bounded_record`] for what a shortened record keeps.
+/// `Ok(None)` means that even the shortened record does not fit, which only a
+/// very small `max_bytes` can cause.
+pub fn serialize_bounded_record<T: Serialize + ?Sized>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, serde_json::Error> {
+    let mut writer = BoundedJsonWriter::new(max_bytes);
+    match serde_json::to_writer(&mut writer, value) {
+        Ok(()) => Ok(Some(writer.bytes)),
+        Err(_) if writer.limit_exceeded => {
+            crate::logging::bounded_record::shorten_json_record(value, max_bytes)
+        }
+        Err(error) => Err(error),
     }
 }
 

@@ -613,6 +613,8 @@ pub(super) fn terminate_connect(
         ),
         connect_authority: None,
         resolved_ip: None,
+        // Each inner request picks its own backend and its own next hop.
+        relay_next_hop: None,
         // Not a configured proxy: the bound-Service gate is the presence check.
         proxy_lifecycle_generation: None,
         request_protocol: ProxyProtocol::Http,

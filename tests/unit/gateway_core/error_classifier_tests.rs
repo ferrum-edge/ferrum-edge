@@ -396,6 +396,41 @@ fn test_h3_quinn_version_mismatch() {
     assert_eq!(classify_http3_error(&err), ErrorClass::ProtocolError);
 }
 
+/// The backend's own error code for one request stream decides the class, and
+/// only a code that reports a fault is evidence against the backend's cached
+/// HTTP/3 capability.
+#[test]
+fn test_h3_backend_stream_termination_class_follows_the_code() {
+    use ferrum_edge::_test_support::h3_stream_termination_for_test;
+
+    for (code, class, is_capability_evidence) in [
+        // H3_REQUEST_REJECTED: not processed.
+        (0x10b, ErrorClass::ConnectionPoolError, false),
+        // H3_NO_ERROR, and codes HTTP/3 does not define: a dropped QUIC stream,
+        // a reserved code, an application's own code.
+        (0x100, ErrorClass::GracefulRemoteClose, false),
+        (0x0, ErrorClass::GracefulRemoteClose, false),
+        (0x21, ErrorClass::GracefulRemoteClose, false),
+        (0x111, ErrorClass::GracefulRemoteClose, false),
+        // H3_GENERAL_PROTOCOL_ERROR, H3_INTERNAL_ERROR, H3_REQUEST_CANCELLED,
+        // H3_MESSAGE_ERROR, H3_VERSION_FALLBACK.
+        (0x101, ErrorClass::ProtocolError, true),
+        (0x102, ErrorClass::ProtocolError, true),
+        (0x10c, ErrorClass::ProtocolError, true),
+        (0x10e, ErrorClass::ProtocolError, true),
+        (0x110, ErrorClass::ProtocolError, true),
+        // H3_DATAGRAM_ERROR, QPACK_DECOMPRESSION_FAILED.
+        (0x33, ErrorClass::ProtocolError, true),
+        (0x200, ErrorClass::ProtocolError, true),
+    ] {
+        assert_eq!(
+            h3_stream_termination_for_test(code),
+            (class, is_capability_evidence),
+            "code {code:#x}"
+        );
+    }
+}
+
 #[test]
 fn test_h3_quinn_cids_exhausted() {
     let err = quinn::ConnectionError::CidsExhausted;

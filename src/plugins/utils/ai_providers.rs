@@ -16,6 +16,11 @@ pub enum AiProvider {
     /// `/v1/chat/completions` surface reports an ordinary `usage` block and is
     /// still detected as [`AiProvider::OpenAi`].
     Tgi,
+    /// Ollama's native `/api/chat`, `/api/generate`, and `/api/embed` shapes,
+    /// which report `prompt_eval_count` and `eval_count` at the document root.
+    /// Its OpenAI-compatible `/v1` surface reports an ordinary `usage` block and
+    /// is detected as [`AiProvider::OpenAi`].
+    Ollama,
 }
 
 impl AiProvider {
@@ -28,6 +33,7 @@ impl AiProvider {
             Self::Mistral => "mistral",
             Self::Bedrock => "bedrock",
             Self::Tgi => "tgi",
+            Self::Ollama => "ollama",
         }
     }
 }
@@ -150,6 +156,7 @@ pub fn parse_ai_provider(provider: &str) -> Option<AiProvider> {
         "mistral" => Some(AiProvider::Mistral),
         "bedrock" => Some(AiProvider::Bedrock),
         "tgi" => Some(AiProvider::Tgi),
+        "ollama" => Some(AiProvider::Ollama),
         _ => None,
     }
 }
@@ -228,6 +235,14 @@ pub fn detect_response_provider(json: &Value) -> Option<AiProvider> {
         .is_some()
     {
         return Some(AiProvider::Tgi);
+    }
+
+    // Ollama reports its counters at the root and can omit either one.
+    if ["prompt_eval_count", "eval_count"]
+        .iter()
+        .any(|field| json.get(field).is_some())
+    {
+        return Some(AiProvider::Ollama);
     }
 
     // Bedrock Converse `usage` uses camelCase counters no other supported
@@ -319,7 +334,18 @@ pub fn extract_response_usage(json: &Value, provider: AiProvider) -> AiTokenUsag
         AiProvider::Cohere => extract_cohere_usage(json),
         AiProvider::Bedrock => extract_bedrock_usage(json),
         AiProvider::Tgi => extract_tgi_usage(json),
+        AiProvider::Ollama => extract_ollama_usage(json),
     }
+}
+
+/// The finished response inside a Cohere v1 `stream-end` event, which carries
+/// the whole-stream counts at the same `meta.tokens` path as a v1 response that
+/// was not streamed.
+pub fn cohere_v1_stream_end(json: &Value) -> Option<&Value> {
+    if json.get("event_type").and_then(Value::as_str) != Some("stream-end") {
+        return None;
+    }
+    json.get("response")
 }
 
 fn extract_openai_usage(json: &Value, provider: AiProvider) -> AiTokenUsage {
@@ -549,6 +575,27 @@ fn extract_tgi_usage(json: &Value) -> AiTokenUsage {
         total_tokens: sum_pair(prompt, completion),
         model: None,
         provider: Some(AiProvider::Tgi),
+        ..Default::default()
+    }
+}
+
+/// Ollama native usage: `prompt_eval_count` and `eval_count` at the root.
+///
+/// Only the last record of a stream (`"done": true`) carries them. A server can
+/// omit either counter, so an absent one is unknown rather than zero, except
+/// that an embedding generates no output.
+fn extract_ollama_usage(json: &Value) -> AiTokenUsage {
+    let prompt = json.get("prompt_eval_count").and_then(Value::as_u64);
+    let completion = match json.get("eval_count") {
+        Some(count) => count.as_u64(),
+        None => (prompt.is_some() && json.get("embeddings").is_some()).then_some(0),
+    };
+    AiTokenUsage {
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        total_tokens: sum_pair(prompt, completion),
+        model: json.get("model").and_then(Value::as_str).map(String::from),
+        provider: Some(AiProvider::Ollama),
         ..Default::default()
     }
 }

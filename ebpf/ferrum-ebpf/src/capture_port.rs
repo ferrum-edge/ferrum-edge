@@ -1,8 +1,8 @@
 //! The outbound capture port the connect hooks redirect to.
 //!
-//! `connect4`/`connect6` rewrite a captured connection to this port, and
-//! `sock_ops` treats only sockets accepted on it as captured, so all three read
-//! it here.
+//! `connect4`/`connect6` rewrite a captured connection to this port,
+//! `bind4`/`bind6` keep the pod's own processes off it, and `sock_ops` treats
+//! only sockets accepted on it as captured, so all of them read it here.
 
 use crate::maps::FERRUM_CAPTURE_CONFIG;
 use ferrum_ebpf_common::{FERRUM_CAPTURE_CONFIG_KEY, OUTBOUND_CAPTURE_PORT};
