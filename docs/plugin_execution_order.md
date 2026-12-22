@@ -942,15 +942,15 @@ before the trailer section reaches a backend:
   predicate when it is staged, and re-validated when a dispatch path reads it
   back; anything unprovable fails closed and no trailer block is sent.
 
+Every name below is matched in every ASCII case and `_` spelling a CGI-style
+backend reads as the same field (`Transfer_Encoding`, `x_geo_country`,
+`x_api_key`, `grpc_timeout`), exactly as on the initial header block.
+
 Removed from the trailer section: RFC 9110 §7.6.1 request-direction hop-by-hop
 and framing fields (`connection`, `expect`, `keep-alive`, `proxy-authorization`,
 `proxy-connection`, `te`, `trailer`, `transfer-encoding`, `upgrade`,
-`content-length`, in every ASCII case and `_` spelling a CGI-style backend
-reads as the same field, such as `Transfer_Encoding`, exactly as on the
-initial header block); reserved gateway assertions (the whole `x-consumer-*`
-namespace and `x-geo-country`, matched with the same ASCII-case-insensitive,
-`_`-equals-`-` predicate as the initial header block, so `x_geo_country`,
-`x_geo-country`, and `x-geo_country` are removed too); Ferrum-owned names
+`content-length`); reserved gateway assertions (the whole `x-consumer-*`
+namespace and `x-geo-country`); Ferrum-owned names
 (`x-ferrum-*`, `x-path-param-*`); credentials (`authorization`, `cookie`,
 `x-api-key`, plus every credential header location the route's auth plugins
 configure — a `key_auth` `header:<name>`, a custom `jwt_auth` / `jwks_auth` /
@@ -960,8 +960,7 @@ every gateway-asserted request header a plugin on the route owns, whatever
 that instance's execution trigger decides (`claim_headers` /
 `output_claim_headers` destinations of `jwks_auth`, `oauth2_introspection`,
 and `oidc_relying_party`, `opa` `decision_request_headers`, and
-`spiffe_identity` `x-ferrum-peer-spiffe-id`; route-configured names are matched
-ASCII-case-insensitively with `_` read as `-`). Untranslated gRPC-Web carries
+`spiffe_identity` `x-ferrum-peer-spiffe-id`). Untranslated gRPC-Web carries
 its trailers inside the body, where only the `grpc_web` translator parses
 them, so it is refused with `415` on a route that owns such a header;
 forwarding identity the gateway regenerates (`x-forwarded-*`, `forwarded`);

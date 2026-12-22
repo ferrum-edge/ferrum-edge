@@ -39,6 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **Request trailers and credential strips match a name the way backends read
+  it.** CGI-style backends (Rack, WSGI, PHP-FPM) read `X_Api_Key` and
+  `X-API-Key` as the same field. The request-trailer boundary now matches every
+  reserved name in any ASCII case and `_` spelling, on every protocol path.
+  `hide_credentials` (`key_auth`, `jwt_auth`), `forward_original_token: false`
+  (`jwks_auth`, `oauth2_introspection`), the `mcp_gateway` and `request_mirror`
+  credential strips, and the removal of `x-ratelimit-identity` and
+  `x-grpc-web` use the same comparison. An early-data request reaches the
+  backend with exactly one `Early-Data: 1` on every route. `mcp_gateway`
+  `servers.*.headers` refuses two names that differ only in `_` versus `-`. See
+  the
+  [upgrade guide](docs/upgrade_guide.md#underscore-spellings-are-matched-in-request-trailers-and-credential-strips).
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the

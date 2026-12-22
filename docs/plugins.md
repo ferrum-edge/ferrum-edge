@@ -2703,7 +2703,7 @@ When a provider sets `require_dpop`, the access token may be presented either as
 | `providers[].audiences` | String[] (optional) | Accepted JWT `aud` values; OR-matched. When non-empty, the token MUST carry `aud` and at least one value must match. When empty, tokens without `aud` are accepted; a token that carries `aud` is rejected because no acceptable audience is configured (RFC 7519 §4.1.3) |
 | `providers[].from_headers` | Array (optional) | Header token locations, each `{ "name": "...", "prefix": "..." }`; empty prefix is treated as no prefix |
 | `providers[].from_params` | String[] (optional) | Query parameter token locations |
-| `providers[].forward_original_token` | Boolean (optional) | Forward the token-bearing header/query param to the backend (default `true`) |
+| `providers[].forward_original_token` | Boolean (optional) | Forward the token-bearing header/query param to the backend (default `true`). When `false`, a token header is removed in every spelling a CGI-style backend reads as it (any ASCII case, `_` or `-`) |
 | `providers[].allow_id_tokens` | Boolean (optional) | Admit tokens that identify themselves as OpenID Connect ID tokens (default `false`). See [Token type](#jwks_auth-token-type). Equivalent providers that share one exact issuer must agree on this flag |
 | `providers[].required_token_types` | String[] (optional, 1–16 entries, each at most 128 bytes) | Accepted JOSE header `typ` values, for example `["at+jwt"]` (RFC 9068). Compared case-insensitively with the optional `application/` prefix ignored (RFC 7515 §4.1.9). A verified token whose header `typ` is absent or not listed is refused. Equivalent providers that share one exact issuer must declare the same set. See [Token type](#jwks_auth-token-type) |
 | `providers[].required_claims` | Object (optional, 1–16 claims) | Top-level claim name → accepted string value, or a list of up to 16 accepted string values (names and values at most 256 bytes, values non-empty). A verified token must carry every named claim: a string claim equal to an accepted value, or an array claim containing one. Comparison is exact, and a `.` in a name is part of the name, not a path. Any other value shape is refused at config load. Equivalent providers that share one exact issuer must declare the same map. See [Token type](#jwks_auth-token-type) |
@@ -2883,7 +2883,7 @@ Validates opaque or structured OAuth2 bearer tokens against RFC 7662 introspecti
 | `providers[].from_headers` | Array (optional) | Header token locations, each `{ "name": "...", "prefix": "..." }`. `prefix` may be `null` or omitted for "no prefix" |
 | `providers[].from_params` | String[] (optional) | Query parameter token locations |
 | `providers[].token_hint_param` | String or null (optional) | Sent as the RFC 7662 `token_type_hint` form field on every introspection request (for example `access_token`). `null` or omitted sends no hint |
-| `providers[].forward_original_token` | Boolean | Forward the original token-bearing header/query param (default `true`) |
+| `providers[].forward_original_token` | Boolean | Forward the original token-bearing header/query param (default `true`). When `false`, a token header is removed in every spelling a CGI-style backend reads as it (any ASCII case, `_` or `-`) |
 | `providers[].positive_cache_ttl_secs` | u64 | Active-token cache TTL cap (default `60`, range `0..=86400`; `0` disables positive caching) |
 | `providers[].negative_cache_ttl_secs` | u64 | Inactive-token cache TTL (default `10`, range `0..=300`; `0` disables negative caching) |
 | `providers[].max_cache_entries` | usize | Per-provider entry ceiling (default `10000`, range `100..=100000`) |
@@ -3163,7 +3163,7 @@ Authenticates requests using HMAC-signed (HS256 by default, or HS384 / HS512) JW
 | `require_nbf` | Boolean | `false` | Require an `nbf` claim; when present, `nbf` is always validated |
 | `leeway_secs` | u64 | `0` | Clock leeway for time-based JWT claims; max `300` |
 | `algorithm` | String | `HS256` | HMAC algorithm every token on this instance must use: `HS256`, `HS384`, or `HS512`. Pinned by configuration and never taken from the token header; a token whose header names any other algorithm (another HMAC size, `none`, or an asymmetric algorithm) is rejected. RSA/EC/JWKS verification belongs to `jwks_auth` |
-| `hide_credentials` | Boolean | `false` | Remove the token-bearing location before proxying an authenticated request, including when another mechanism wins a multi-auth chain (the `key_auth` contract). For `header:Authorization` only a `Bearer` value is removed, so another scheme's credential on a shared route is left alone. Defaults to `false` so backends that re-verify the JWT keep receiving it; enable it whenever the backend does not need the token, and especially with a `query:<name>` lookup, where the token otherwise reaches backend access logs inside the URL |
+| `hide_credentials` | Boolean | `false` | Remove the token-bearing location before proxying an authenticated request, including when another mechanism wins a multi-auth chain (the `key_auth` contract). A header is removed in every spelling a CGI-style backend reads as it (any ASCII case, `_` or `-`). For `header:Authorization` only a `Bearer` value is removed, so another scheme's credential on a shared route is left alone. Defaults to `false` so backends that re-verify the JWT keep receiving it; enable it whenever the backend does not need the token, and especially with a `query:<name>` lookup, where the token otherwise reaches backend access logs inside the URL |
 
 **`;` sub-parameter aliases (`query:<name>` lookups).** `jwt_auth` applies the
 [`key_auth` contract](#key_auth): a request whose configured query name also
@@ -3232,7 +3232,7 @@ Authenticates requests using an API key matched against consumer credentials.
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `key_location` | String or Array of Strings | `header:X-API-Key` | One location (`header:<name>` or `query:<name>`) or an ordered array of 1–8 locations. Whitespace is not trimmed. |
-| `hide_credentials` | Boolean | `true` | Remove every configured key location before proxying an authenticated request, including when another mechanism wins a multi-auth chain. Set to `false` only for a legacy backend that explicitly requires the reusable credential. |
+| `hide_credentials` | Boolean | `true` | Remove every configured key location before proxying an authenticated request, including when another mechanism wins a multi-auth chain. A header location is removed in every spelling a CGI-style backend reads as it (any ASCII case, `_` or `-`, so `X_Api_Key` goes with `X-API-Key`). Set to `false` only for a legacy backend that explicitly requires the reusable credential. |
 
 For migrations between credential names, configure several locations:
 
