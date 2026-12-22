@@ -1518,7 +1518,7 @@ async fn wait_for_direct_h2_peer_max_streams(
     tokio::time::timeout(Duration::from_secs(5), async {
         while sender.peer_max_concurrent_streams() != expected {
             let body = ferrum_edge::proxy::body::DirectH2RequestBody::Passthrough {
-                inner: empty_incoming_body().await,
+                inner: Some(empty_incoming_body().await),
                 cancel: None,
                 seen: 0,
                 observed: Arc::new(AtomicU64::new(0)),

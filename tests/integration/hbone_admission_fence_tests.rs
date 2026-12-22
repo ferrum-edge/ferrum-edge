@@ -59,6 +59,9 @@
 //!   watcher with NO publication of any kind, an unparseable retained leaf
 //!   fails closed as `reevaluation_failed` rather than as `peer_expired`, and
 //!   an unbounded one is not revoked at all;
+//! * the expiry watcher gathers the deadlines of one tick into one registry
+//!   pass, never ends a tunnel early or more than that tick late, and logs a
+//!   routine expiry below operator level (issue #8090);
 //! * a published trust bundle that cannot be compiled into a verifier fails
 //!   closed with `reevaluation_failed`;
 //! * a peer the admitting inbound trust never anchored — the chain-only inbound
@@ -69,7 +72,7 @@
 //!   local trust domain is the SVID's own and the slice's differs.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -100,8 +103,8 @@ use ferrum_edge::modes::mesh::{
 };
 use ferrum_edge::plugins::{HboneReuseContext, ProxyProtocol, RequestContext};
 use ferrum_edge::proxy::hbone_admission_fence::{
-    AdmittedHboneTunnel, AdmittedLeafExpiry, HboneAdmissionSnapshot, HbonePeerCredential,
-    HboneRelayDestinationGate, HboneRevocationReason,
+    AdmittedHboneTunnel, AdmittedLeafExpiry, EXPIRY_TICK, HboneAdmissionSnapshot,
+    HbonePeerCredential, HboneRelayDestinationGate, HboneRevocationReason,
 };
 use ferrum_edge::proxy::{
     ConfigApplyOutcome, MeshInboundTlsPolicy, ProxyState,
@@ -3180,6 +3183,247 @@ async fn a_leaf_that_expires_before_the_maximum_is_still_peer_expired() {
         tunnel.revoked_reason(),
         Some(HboneRevocationReason::PeerExpired)
     );
+}
+
+// ── Expiry watcher wake-ups (issue #8090) ──────────────────────────────────
+//
+// On a paused clock the runtime moves time only when nothing else can run, so
+// every pass finishes at the instant it woke at and lateness is exact up to the
+// timer's millisecond rounding.
+
+/// Timer rounding, and the step the tests read the clock in.
+const TIMER_SLACK: Duration = Duration::from_millis(5);
+
+/// Admit a tunnel whose only bound is a leaf that expires `after` from now.
+fn admit_expiring(
+    state: &ProxyState,
+    peer: &PeerChain,
+    after: Duration,
+) -> (AdmittedHboneTunnel, tokio::time::Instant) {
+    let fence = &state.hbone_admission_fence;
+    let deadline = tokio::time::Instant::now() + after;
+    let tunnel = fence.admit(credential_snapshot(
+        fence.sweep_epoch(),
+        peer_credential(peer, AdmittedLeafExpiry::At(deadline), false, 0),
+    ));
+    (tunnel, deadline)
+}
+
+/// Tunnels that expire one by one inside a tick cost one registry pass, not one
+/// each, and none of them ends before its deadline or later than the documented
+/// bound.
+#[tokio::test(start_paused = true)]
+async fn deadlines_in_one_tick_share_a_pass_and_are_never_early_or_late() {
+    assert_eq!(
+        EXPIRY_TICK,
+        Duration::from_millis(500),
+        "docs/mesh.md and docs/configuration.md state this bound"
+    );
+    let peer = mint_peer_chain(CLIENT_SPIFFE);
+    let state = credential_state(9615);
+    let fence = &state.hbone_admission_fence;
+
+    // Distinct deadlines spread over less than one tick, so they fall in two
+    // ticks at most, wherever the fence's clock base puts the boundary.
+    let mut live: Vec<_> = (0..40u32)
+        .map(|n| {
+            let after = Duration::from_secs(10) + n * EXPIRY_TICK / 41;
+            admit_expiring(&state, &peer, after)
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while !live.is_empty() {
+            let now = tokio::time::Instant::now();
+            live.retain(|(tunnel, deadline)| match tunnel.revoked_reason() {
+                None => {
+                    assert!(
+                        now <= *deadline + EXPIRY_TICK + TIMER_SLACK,
+                        "a tunnel outlived its deadline by {:?}",
+                        now - *deadline
+                    );
+                    true
+                }
+                Some(reason) => {
+                    assert_eq!(reason, HboneRevocationReason::PeerExpired);
+                    assert!(now >= *deadline, "a tunnel ended before its deadline");
+                    false
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("every expired tunnel is revoked");
+    assert_eq!(fence.revocations(HboneRevocationReason::PeerExpired), 40);
+    let passes = fence.expiry_passes();
+    assert!(
+        (1..=2).contains(&passes),
+        "40 deadlines in one tick took {passes} registry passes"
+    );
+
+    // The watcher left with the last deadline. The next admission starts a new
+    // one, which needs exactly one pass for its one deadline.
+    let (tunnel, deadline) = admit_expiring(&state, &peer, Duration::from_secs(2));
+    wait_for_revocation(&tunnel).await;
+    let now = tokio::time::Instant::now();
+    assert!(now >= deadline && now <= deadline + EXPIRY_TICK + TIMER_SLACK);
+    assert_eq!(fence.expiry_passes(), passes + 1);
+}
+
+/// Admitting a tunnel never scans the registry. An earlier deadline moves the
+/// watcher forward, and a deadline whose tunnel is already gone costs one pass
+/// that finds the next one.
+#[tokio::test(start_paused = true)]
+async fn the_expiry_watcher_follows_the_earliest_deadline_without_a_scan_per_admission() {
+    let peer = mint_peer_chain(CLIENT_SPIFFE);
+    let state = credential_state(9616);
+    let fence = &state.hbone_admission_fence;
+
+    let (latest, _) = admit_expiring(&state, &peer, Duration::from_secs(3600));
+    // Let the watcher park on it before anything earlier arrives.
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let (nearest, deadline) = admit_expiring(&state, &peer, Duration::from_secs(20));
+    let (retired, _) = admit_expiring(&state, &peer, Duration::from_secs(10));
+    let later: Vec<_> = (0..100u64)
+        .map(|n| admit_expiring(&state, &peer, Duration::from_secs(1800 + n)))
+        .collect();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(fence.expiry_passes(), 0, "no deadline has been reached yet");
+
+    assert!(retired.retire());
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        nearest.revocation_token().cancelled_owned(),
+    )
+    .await
+    .expect("the earliest live deadline is enforced");
+    let now = tokio::time::Instant::now();
+    assert!(
+        now >= deadline && now <= deadline + EXPIRY_TICK + TIMER_SLACK,
+        "revoked {:?} after its deadline",
+        now.saturating_duration_since(deadline)
+    );
+    assert_eq!(
+        nearest.revoked_reason(),
+        Some(HboneRevocationReason::PeerExpired)
+    );
+    assert_eq!(
+        fence.expiry_passes(),
+        2,
+        "one pass at the retired tunnel's tick and one at the nearest live one"
+    );
+    assert_eq!(latest.revoked_reason(), None);
+    assert!(
+        later
+            .iter()
+            .all(|(tunnel, _)| tunnel.revoked_reason().is_none())
+    );
+    assert_eq!(fence.revocations(HboneRevocationReason::PeerExpired), 1);
+}
+
+/// Everything logged on this thread at debug level and above. The paused-clock
+/// tests run on one thread, so the fence's own tasks log through it too.
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+    /// How many lines at `level` mention `needle`.
+    fn count(&self, level: &str, needle: &str) -> usize {
+        let bytes = self.0.lock().expect("captured logs").clone();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| line.contains(level) && line.contains(needle))
+            .count()
+    }
+}
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("captured logs").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedLogs;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// A tunnel that reaches its own deadline is routine and stays below operator
+/// level. A revocation a publication caused, or one the watcher's pass
+/// attributes to anything but the deadline, keeps its `info` summary.
+#[tokio::test(start_paused = true)]
+async fn only_routine_expiries_are_logged_below_operator_level() {
+    const SUMMARY: &str = "HBONE admission fence sweep revoked live tunnels";
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_target(false)
+        .without_time()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let peer = mint_peer_chain(CLIENT_SPIFFE);
+    let state = build_state_with_max_lifetime(relay_destination_config(Vec::new(), false, 9617), 1);
+    let fence = &state.hbone_admission_fence;
+    let lifetime_bound = |leaf_expiry: AdmittedLeafExpiry| {
+        let mut snapshot = credential_snapshot(
+            fence.sweep_epoch(),
+            peer_credential(&peer, leaf_expiry, false, 0),
+        );
+        snapshot.ctx.authenticated_identity = Some("client".to_string());
+        fence.admit(snapshot)
+    };
+
+    // Both deadlines, one watcher pass each.
+    let expired_leaf = admit_expiring(&state, &peer, Duration::from_millis(100)).0;
+    let expired_lifetime = lifetime_bound(live_expiry());
+    for (tunnel, reason) in [
+        (&expired_leaf, HboneRevocationReason::PeerExpired),
+        (
+            &expired_lifetime,
+            HboneRevocationReason::AuthenticatedStreamMaxLifetime,
+        ),
+    ] {
+        wait_for_revocation(tunnel).await;
+        assert_eq!(tunnel.revoked_reason(), Some(reason));
+    }
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(logs.count("INFO", SUMMARY), 0);
+    assert_eq!(
+        logs.count(
+            "DEBUG",
+            "HBONE admission fence revoked live tunnels at their authorization deadline"
+        ) as u64,
+        fence.expiry_passes()
+    );
+
+    // The watcher's pass finds a leaf it cannot judge.
+    let unjudgeable = lifetime_bound(AdmittedLeafExpiry::Unparseable);
+    wait_for_revocation(&unjudgeable).await;
+    assert_eq!(
+        unjudgeable.revoked_reason(),
+        Some(HboneRevocationReason::ReevaluationFailed)
+    );
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(logs.count("INFO", SUMMARY), 1);
+
+    // A publication revokes the same shape of tunnel.
+    let republished = lifetime_bound(AdmittedLeafExpiry::Unparseable);
+    state.publish_mesh_inbound_tls_policy(MeshInboundTlsPolicy::default());
+    wait_for_revocation(&republished).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    assert_eq!(logs.count("INFO", SUMMARY), 2);
 }
 
 /// Scenario B of the independent review, end to end.

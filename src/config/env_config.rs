@@ -1048,6 +1048,7 @@ impl EffectiveSqlBackend {
         options: sqlx::any::AnyPoolOptions,
         timeout_seconds: u64,
     ) -> Result<sqlx::AnyPool, sqlx::Error> {
+        crate::config::db_loader::ensure_sql_tls_crypto_provider(&self.db_type)?;
         sqlx::any::install_default_drivers();
         let snapshot = crate::config::db_loader::await_pool_connect_with_timeout(
             timeout_seconds,
@@ -1378,11 +1379,52 @@ fn cp_dp_grpc_url_is_nonloopback_plaintext(url: &str) -> Result<bool, String> {
     Ok(plaintext && !is_loopback)
 }
 
+/// Azure's WireServer: instance configuration and health, reachable only from
+/// inside Azure although the address is in a public block.
+const AZURE_WIRESERVER: std::net::Ipv4Addr = std::net::Ipv4Addr::new(168, 63, 129, 16);
+
+/// IPv4 metadata and instance-service hosts outside link-local. Every other
+/// documented IPv4 one (AWS, Google Cloud, Azure, Oracle Cloud, Scaleway,
+/// Akamai, the ECS and EKS credential agents) is in `169.254.0.0/16`.
+const METADATA_HOSTS_V4: [std::net::Ipv4Addr; 2] = [
+    // Alibaba Cloud / ENS instance metadata, inside CGNAT (100.64.0.0/10).
+    std::net::Ipv4Addr::new(100, 100, 100, 200),
+    AZURE_WIRESERVER,
+];
+
+/// IPv6 metadata and credential hosts. Each cloud picked its own address in the
+/// unique-local range, which ordinary internal backends also use.
+const METADATA_HOSTS_V6: [std::net::Ipv6Addr; 6] = [
+    // AWS EC2 instance metadata, fd00:ec2::254.
+    std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
+    // AWS EKS Pod Identity Agent, fd00:ec2::23.
+    std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023),
+    // Google Cloud instance metadata, fd20:ce::254.
+    std::net::Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
+    // Oracle Cloud instance metadata, fd00:c1::a9fe:a9fe.
+    std::net::Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
+    // Scaleway instance metadata, fd00:42::42.
+    std::net::Ipv6Addr::new(0xfd00, 0x0042, 0, 0, 0, 0, 0, 0x0042),
+    // Akamai (Linode) instance metadata, fd00:a9fe:a9fe::1.
+    std::net::Ipv6Addr::new(0xfd00, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 0x0001),
+];
+
+/// Whether `addr` is a cloud metadata or instance-service host that no
+/// link-local rule covers. The one list of them: exact hosts, because their
+/// neighbours can be ordinary backends. Embedded IPv4 forms are the caller's.
+pub fn is_cloud_metadata_host(addr: &std::net::IpAddr) -> bool {
+    match addr {
+        std::net::IpAddr::V4(ip) => METADATA_HOSTS_V4.contains(ip),
+        std::net::IpAddr::V6(ip) => METADATA_HOSTS_V6.contains(ip),
+    }
+}
+
 /// Check whether an IP address falls within private/reserved ranges.
 ///
 /// Private/reserved ranges (denied in `Public` mode, allowed in `Private` mode):
 /// - IPv4: loopback, RFC1918, link-local / cloud metadata, 0.0.0.0/8,
-///   CGNAT, documentation, benchmarking, multicast, and reserved ranges.
+///   CGNAT, documentation, benchmarking, multicast, and reserved ranges, plus
+///   Azure's in-platform WireServer host.
 /// - IPv6: loopback, unspecified, IPv4-mapped/compatible private/reserved
 ///   addresses, NAT64 private/reserved embeddings, discard-only,
 ///   documentation, IETF special-purpose, deprecated 6to4, ULA, link-local,
@@ -1404,7 +1446,8 @@ pub fn is_private_ip(addr: &std::net::IpAddr) -> bool {
             || (a == 198 && b == 51 && c == 100) // 198.51.100.0/24 (TEST-NET-2)
             || (a == 203 && b == 0 && c == 113) // 203.0.113.0/24 (TEST-NET-3)
             || (224..=239).contains(&a)     // 224.0.0.0/4 (multicast)
-            || a >= 240 // 240.0.0.0/4 + 255.255.255.255
+            || a >= 240                     // 240.0.0.0/4 + 255.255.255.255
+            || *ip == AZURE_WIRESERVER // public block, answered inside Azure only
         }
         std::net::IpAddr::V6(ip) => {
             if let Some(mapped) = ip.to_ipv4_mapped() {
@@ -1517,8 +1560,8 @@ pub fn check_backend_ip_allowed(addr: &std::net::IpAddr, policy: &BackendAllowIp
 /// essentially never a real backend yet are the classic SSRF pivots:
 ///
 /// - **Cloud metadata / link-local**: `169.254.0.0/16` (incl. `169.254.169.254`,
-///   the AWS/GCP/Azure IMDS) and IPv6 `fe80::/10`, plus the Alibaba Cloud / ENS
-///   IMDS host `100.100.100.200` (which sits in CGNAT, not link-local).
+///   the AWS/GCP/Azure IMDS) and IPv6 `fe80::/10`, plus the exact hosts outside
+///   link-local that [`is_cloud_metadata_host`] lists.
 /// - **Multicast**: `224.0.0.0/4` and `ff00::/8`.
 /// - **Unspecified / "this host"**: `0.0.0.0`, `0.0.0.0/8`, and IPv6 `::`.
 /// - **Limited broadcast**: `255.255.255.255`.
@@ -1532,13 +1575,8 @@ pub fn is_always_blocked_range(addr: &std::net::IpAddr) -> bool {
             || ip.is_unspecified()  // 0.0.0.0
             || ip.octets()[0] == 0  // 0.0.0.0/8 ("this host on this network")
             || ip.is_multicast()    // 224.0.0.0/4
-            || ip.is_broadcast() // 255.255.255.255
-            // Alibaba Cloud / ENS instance metadata service. Unlike AWS/GCP/Azure
-            // (all on 169.254.169.254), Alibaba's IMDS lives at 100.100.100.200,
-            // which sits inside CGNAT (100.64.0.0/10) and is otherwise NOT
-            // link-local — so block the EXACT host (not the whole /10, which can
-            // carry legitimate CGNAT backends). Re-allow with FERRUM_BACKEND_ALLOW_CIDRS.
-            || ip.octets() == [100, 100, 100, 200]
+            || ip.is_broadcast()    // 255.255.255.255
+            || is_cloud_metadata_host(addr)
         }
         std::net::IpAddr::V6(ip) => {
             // Loopback (`::1`) is explicitly allowed and must NOT be caught by
@@ -1595,11 +1633,7 @@ pub fn is_always_blocked_range(addr: &std::net::IpAddr) -> bool {
                 }
             }
             ip.is_unspecified()                     // ::
-            // AWS EC2 IPv6 instance metadata (IMDSv6) lives at fd00:ec2::254,
-            // inside the otherwise-allowed ULA range (fc00::/7) — block the
-            // exact metadata host so the IPv6 IMDS SSRF pivot is closed by
-            // default while ordinary ULA backends stay reachable.
-            || segments == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+            || is_cloud_metadata_host(addr)
             || (segments[0] & 0xffc0) == 0xfe80 // fe80::/10 (link-local)
             || ip.is_multicast() // ff00::/8
         }
@@ -2688,7 +2722,8 @@ pub struct EnvConfig {
     /// (refused under production posture). Default: 256.
     pub xds_max_streams_per_principal: usize,
     /// Maximum distinct node state keys with at least one active configuration
-    /// stream. Also bounds the ADS snapshot/nonce/identity/waypoint/scoping maps.
+    /// stream. ADS snapshots and nonces belong to streams, so the stream
+    /// budgets bound them, not this one.
     /// A state key exists only while a stream holds it, so this only binds
     /// below `xds_max_total_streams` (or when that budget is unbounded); at the
     /// defaults the total-stream budget saturates first. `0` disables the cap

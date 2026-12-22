@@ -248,6 +248,12 @@ pub struct MeshTransportGateInner {
     /// `driver_cancel` so a keepalive abort cannot be consumed by a waiter
     /// parked on trust withdrawal, and vice versa.
     keepalive_cancel: Notify,
+    /// The SPIFFE ID the peer proved in this connection's TLS handshake (issue
+    /// #8094), fixed for the life of the connection. It lives here because
+    /// every sender and tunnel already carries this per-connection handle, so
+    /// a reused connection can only ever report its own peer. `None` when the
+    /// connection has no verified peer certificate.
+    verified_peer: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -255,12 +261,24 @@ pub struct MeshTransportGate(Arc<MeshTransportGateInner>);
 
 impl MeshTransportGate {
     pub fn new() -> Self {
+        Self::with_verified_peer(None)
+    }
+
+    /// A gate for a connection whose handshake verified `verified_peer`.
+    pub fn with_verified_peer(verified_peer: Option<Arc<str>>) -> Self {
         Self(Arc::new(MeshTransportGateInner {
             retired: AtomicBool::new(false),
             keepalive_failed: AtomicBool::new(false),
             driver_cancel: Notify::new(),
             keepalive_cancel: Notify::new(),
+            verified_peer,
         }))
+    }
+
+    /// The SPIFFE ID the peer proved in this connection's handshake, if any.
+    #[inline]
+    pub fn verified_peer_spiffe_id(&self) -> Option<&Arc<str>> {
+        self.0.verified_peer.as_ref()
     }
 
     /// Hot-path check. One relaxed load: the store side publishes with
