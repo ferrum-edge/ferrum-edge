@@ -619,6 +619,9 @@ pub struct K8sTranslation {
     /// exposes `Conflicted=True` while preserving `Programmed=True` where the
     /// route still serves.
     pub gamma_route_scoped_conflicts: HashMap<GammaParentKey, (String, String)>,
+    /// The `tcp[]` / `tls[]` bindings to a named gateway that are not served,
+    /// by VirtualService. The Istio status writer reports them.
+    pub virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
     /// Telemetry tracing providers this translation skipped, keyed by the
     /// Telemetry's `(namespace, name)` (issue #7814): a name-only reference
     /// that `meshConfig.extensionProviders` does not declare as a supported
@@ -633,9 +636,6 @@ pub struct K8sTranslation {
     /// marker builder and the Istio status writer both read it, so status
     /// names the reach that is enforced.
     pub refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach>,
-    /// The `tcp[]` / `tls[]` bindings to a named gateway that are not served,
-    /// by VirtualService. The Istio status writer reports them.
-    pub virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
 }
 
 /// Skipped Telemetry tracing providers of one Telemetry, bounded for status
@@ -2240,11 +2240,11 @@ impl K8sAccumulator {
             endpoint_slices: self.endpoint_slice_guard,
             gamma_route_parents: self.gamma_route_parents,
             gamma_route_scoped_conflicts: self.gamma_route_scoped_conflicts,
+            virtual_service_gateway_refusals: self.virtual_service_gateway_refusals,
             telemetry_skipped_tracing_providers: self.telemetry_skipped_tracing_providers,
             // Filled by `translate_k8s_objects_with_filter` once the
             // accumulator's inventory is complete.
             refused_authorization_policy_reach: HashMap::new(),
-            virtual_service_gateway_refusals: self.virtual_service_gateway_refusals,
         }
     }
 }
