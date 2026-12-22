@@ -23,6 +23,7 @@ pub mod cert_validity;
 pub mod claim_header_fanout;
 pub mod claim_resolver;
 pub mod content_encoding;
+pub mod declared_encoding;
 pub mod dpop;
 pub mod fast_id;
 pub mod fault_delay;

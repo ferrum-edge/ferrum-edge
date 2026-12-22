@@ -2,7 +2,7 @@
 //! constructs (`pool::hyper_h2_client_builder`): direct H2, gRPC, mesh mTLS and
 //! the nested-HBONE gRPC dial. hyper's `Builder` has no getters, but it derives
 //! `Debug` over its full HTTP/2 config, so most of these tests compare that
-//! rendering; the last two drive a real handshake over an in-memory transport.
+//! rendering; the last three drive a real handshake over an in-memory transport.
 //!
 //! Since issue #7071 every site gets the same wire settings, so the expected
 //! builder is the one the direct-H2 and gRPC pools always had. The structural
@@ -30,7 +30,8 @@ fn shared(pool_config: &PoolConfig) -> String {
 
 /// `GrpcConnectionPool::build_h2_builder` and
 /// `Http2ConnectionPool::build_h2_builder` as they were hand-written before the
-/// shared helper (identical apart from comments).
+/// shared helper (identical apart from comments), plus idle keepalive PINGs,
+/// which neither had.
 fn legacy_direct_h2_and_grpc(pool_config: &PoolConfig) -> http2::Builder<TokioExecutor> {
     let mut builder = http2::Builder::new(TokioExecutor::new());
     builder.timer(TokioTimer::new());
@@ -42,6 +43,7 @@ fn legacy_direct_h2_and_grpc(pool_config: &PoolConfig) -> http2::Builder<TokioEx
             .keep_alive_timeout(Duration::from_secs(
                 pool_config.http2_keep_alive_timeout_seconds,
             ))
+            .keep_alive_while_idle(true)
             .max_concurrent_reset_streams(4096);
     }
     builder
@@ -151,9 +153,21 @@ fn pool_keepalive_and_reset_stream_cap_follow_enable_http2() {
         "{applied}"
     );
     assert!(applied.contains("keep_alive_timeout: 9s"), "{applied}");
+    assert!(applied.contains("keep_alive_while_idle: true"), "{applied}");
     assert!(
         applied.contains("max_concurrent_reset_streams: Some(4096)"),
         "{applied}"
+    );
+
+    // An interval of 0 would send PINGs back to back, so it never pings an
+    // idle connection.
+    let zero_interval = shared(&PoolConfig {
+        http2_keep_alive_interval_seconds: 0,
+        ..pool_config.clone()
+    });
+    assert!(
+        zero_interval.contains("keep_alive_while_idle: false"),
+        "{zero_interval}"
     );
 
     let gated = shared(&PoolConfig {
@@ -161,6 +175,7 @@ fn pool_keepalive_and_reset_stream_cap_follow_enable_http2() {
         ..pool_config
     });
     assert!(gated.contains("keep_alive_interval: None"), "{gated}");
+    assert!(gated.contains("keep_alive_while_idle: false"), "{gated}");
     assert!(
         gated.contains("max_concurrent_reset_streams: None"),
         "{gated}"
@@ -278,6 +293,19 @@ async fn stream_cap_holds_before_the_peers_settings_arrive() {
     assert_eq!(streams_opened_before_peer_settings(&uncapped).await, 2);
 }
 
+/// A peer that reads (so the client is never write-blocked) and never answers:
+/// no SETTINGS, no response, no PING ACK.
+fn spawn_silent_peer(mut peer: DuplexStream) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut sink = [0u8; 4096];
+        while let Ok(read) = peer.read(&mut sink).await {
+            if read == 0 {
+                break;
+            }
+        }
+    })
+}
+
 /// Issue #7071 (C): with the pool keepalive applied, a connection whose peer
 /// stops answering is torn down by the PING timeout while a request is in
 /// flight. The nested-HBONE dial used to apply no keepalive, so a stalled
@@ -290,17 +318,8 @@ async fn pool_keepalive_tears_down_a_silent_peer() {
         http2_keep_alive_timeout_seconds: 1,
         ..PoolConfig::default()
     };
-    let (client_io, mut peer) = tokio::io::duplex(1 << 16);
-    // The peer reads (so the client is never write-blocked) and never answers:
-    // no SETTINGS, no response, no PING ACK.
-    let silent_peer = tokio::spawn(async move {
-        let mut sink = [0u8; 4096];
-        while let Ok(read) = peer.read(&mut sink).await {
-            if read == 0 {
-                break;
-            }
-        }
-    });
+    let (client_io, peer) = tokio::io::duplex(1 << 16);
+    let silent_peer = spawn_silent_peer(peer);
     let (mut sender, connection) = hyper_h2_client_builder_for_test(&pool_config)
         .handshake::<_, Empty<Bytes>>(TokioIo::new(client_io))
         .await
@@ -321,6 +340,40 @@ async fn pool_keepalive_tears_down_a_silent_peer() {
     assert!(
         response.is_err(),
         "the in-flight request must fail once the connection is torn down"
+    );
+    silent_peer.abort();
+}
+
+/// A pooled connection that carries no request is torn down by the PING timeout
+/// too. hyper pauses the PINGs of an idle connection unless told otherwise, so
+/// the pool kept handing out a connection to a peer that had gone silent.
+#[tokio::test]
+async fn pool_keepalive_tears_down_a_silent_peer_while_idle() {
+    let pool_config = PoolConfig {
+        enable_http2: true,
+        http2_keep_alive_interval_seconds: 1,
+        http2_keep_alive_timeout_seconds: 1,
+        ..PoolConfig::default()
+    };
+    let (client_io, peer) = tokio::io::duplex(1 << 16);
+    let silent_peer = spawn_silent_peer(peer);
+    // The sender stays alive, as in the pool: the driver must end because of
+    // the silent peer, not because the last sender dropped.
+    let (sender, connection) = hyper_h2_client_builder_for_test(&pool_config)
+        .handshake::<_, Empty<Bytes>>(TokioIo::new(client_io))
+        .await
+        .expect("client handshake");
+    let driver = tokio::spawn(connection);
+    assert!(!sender.is_closed(), "the connection starts open");
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), driver).await;
+    assert!(
+        ended.is_ok(),
+        "an idle connection to a silent peer must be torn down by the PING timeout"
+    );
+    assert!(
+        sender.is_closed(),
+        "the pool must see the dead connection as closed"
     );
     silent_peer.abort();
 }

@@ -35,10 +35,10 @@ use tracing::warn;
 use crate::config::types::MAX_ID_LENGTH;
 
 use super::utils::byte_budget::{
-    BoundedJsonWriter, BoundedPayloadWriter, JSON_REEMBEDDED_WORST_CASE_EXPANSION,
-    JSON_STRING_WORST_CASE_EXPANSION, PayloadMaterializationError, ProcessByteReservation,
-    ReservedPayload, RetainedByteCeiling, materialize_reserved_payload, process_ceiling,
-    record_batch_materialization_fallback, record_batch_materialization_loss,
+    BoundedPayloadWriter, JSON_REEMBEDDED_WORST_CASE_EXPANSION, JSON_STRING_WORST_CASE_EXPANSION,
+    PayloadMaterializationError, ProcessByteReservation, ReservedPayload, RetainedByteCeiling,
+    materialize_reserved_payload, process_ceiling, record_batch_materialization_fallback,
+    record_batch_materialization_loss, serialize_bounded_record,
 };
 use super::utils::log_schema::{SchemaCapabilities, SchemaView, SummarySchema, resolve_schema};
 use super::utils::sink_loss::{self, SinkLossReason};
@@ -572,7 +572,7 @@ impl LokiLogging {
         T: serde::Serialize,
         F: FnOnce() -> Arc<BTreeMap<String, String>>,
     {
-        // Slot first, then provisional aggregate bytes, then serialize/labels.
+        // Slot first, then provisional aggregate bytes, then labels/serialize.
         let Some(permit) = self.logger.try_reserve() else {
             return;
         };
@@ -788,10 +788,11 @@ fn retained_entry_bytes(line_bytes: usize, labels: &BTreeMap<String, String>) ->
     })
 }
 
-/// Acquire a provisional `max_entry_bytes` lease, serialize under the per-entry
-/// bound, build labels, then shrink the lease to the exact retained charge
-/// (JSON line + labels). Returns `None` without invoking the serializer or
-/// label builder when the aggregate gate denies.
+/// Acquire a provisional `max_entry_bytes` lease, build labels, serialize the
+/// line within what the labels leave of the per-entry bound (shortened when it
+/// is larger), then shrink the lease to the exact retained charge (JSON line +
+/// labels). Returns `None` without invoking the serializer or label builder
+/// when the aggregate gate denies.
 fn admit_under_byte_budget<T, F>(
     byte_budget: &LokiByteBudget,
     max_entry_bytes: usize,
@@ -804,36 +805,33 @@ where
     F: FnOnce() -> Arc<BTreeMap<String, String>>,
 {
     let lease = byte_budget.try_acquire(max_entry_bytes)?;
-    let mut writer = BoundedJsonWriter::new(max_entry_bytes);
-    if let Err(error) = serde_json::to_writer(&mut writer, value) {
-        if writer.limit_exceeded {
-            byte_budget.record_drop(
-                SinkLossReason::RecordTooLarge,
-                "serialized entry exceeded max_entry_bytes",
-            );
-        } else {
-            byte_budget.record_drop(SinkLossReason::SinkError, "entry serialization failed");
-            warn!("Loki logging: failed to serialize {kind}: {error}");
-        }
-        return None;
-    }
     let labels = build_labels();
-    let Some(retained_bytes) = retained_entry_bytes(writer.bytes.len(), &labels) else {
+    let Some(label_bytes) =
+        retained_entry_bytes(0, &labels).filter(|label_bytes| *label_bytes <= max_entry_bytes)
+    else {
         byte_budget.record_drop(
             SinkLossReason::RecordTooLarge,
-            "entry and labels exceeded byte accounting range",
+            "entry labels exceeded max_entry_bytes",
         );
         return None;
     };
-    if retained_bytes > max_entry_bytes {
-        byte_budget.record_drop(
-            SinkLossReason::RecordTooLarge,
-            "entry and labels exceeded max_entry_bytes",
-        );
-        return None;
-    }
-    lease.shrink_to(retained_bytes);
-    match String::from_utf8(writer.bytes) {
+    let line = match serialize_bounded_record(value, max_entry_bytes - label_bytes) {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            byte_budget.record_drop(
+                SinkLossReason::RecordTooLarge,
+                "shortened entry and labels exceeded max_entry_bytes",
+            );
+            return None;
+        }
+        Err(error) => {
+            byte_budget.record_drop(SinkLossReason::SinkError, "entry serialization failed");
+            warn!("Loki logging: failed to serialize {kind}: {error}");
+            return None;
+        }
+    };
+    lease.shrink_to(line.len() + label_bytes);
+    match String::from_utf8(line) {
         Ok(line) => Some((Arc::<str>::from(line), labels, lease)),
         Err(error) => {
             byte_budget.record_drop(SinkLossReason::SinkError, "serialized entry was not UTF-8");

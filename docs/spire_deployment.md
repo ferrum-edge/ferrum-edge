@@ -679,7 +679,7 @@ native `TrustBundle` JSON shape. Common deployment patterns:
 Both must be reachable from the *consuming* clusters' Ferrum pods over HTTPS.
 At slice apply the poller drops an endpoint whose host is an IP literal in the
 gateway's dangerous-range baseline (cloud metadata hosts such as
-`169.254.169.254`, `100.100.100.200` and `fd00:ec2::254`, link-local,
+`169.254.169.254`, `100.100.100.200` and `fd20:ce::254`, link-local,
 unspecified, broadcast, or multicast), for SSRF safety. Loopback IP literals are
 deliberately accepted (local development and integration setups). Hostnames are
 not screened at apply time; their resolved addresses face the backend egress
