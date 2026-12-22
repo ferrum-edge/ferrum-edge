@@ -3228,8 +3228,10 @@ impl Plugin for AiSemanticFirewall {
             return PluginResult::Continue;
         }
         let content_type = header_value(response_headers, "content-type").unwrap_or("");
-        let encoded_body = response_content_encoding_value(ctx, response_headers).is_some()
-            && !gateway_response_compression_planned(ctx, response_headers);
+        let encoded_body =
+            super::response_representation::pre_transport_body_coding(ctx, response_headers)
+                .and_then(non_identity_content_encoding_value)
+                .is_some();
         if !self.response_content_type_is_candidate(ctx, content_type)
             && (encoded_body || !looks_like_json(body))
         {

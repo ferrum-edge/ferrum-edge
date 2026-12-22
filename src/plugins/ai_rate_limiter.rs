@@ -2161,6 +2161,11 @@ impl AiRateLimiter {
 
     /// Bounded, budget-charged plaintext view of a buffered response body.
     ///
+    /// `coding` is what the bytes really carry
+    /// ([`super::response_representation::pre_transport_body_coding`]), not the
+    /// live header field: a co-located `compression` plugin has already announced
+    /// a coding it applies later.
+    ///
     /// Returns the body untouched when no content coding was applied, an owned
     /// plaintext buffer when one was, and a fixed unmetered reason when the
     /// representation cannot be reduced safely. A refusal never falls back to
@@ -2176,13 +2181,13 @@ impl AiRateLimiter {
     /// ordinary traffic on a shared proxy never pays for a decode.
     fn decoded_inspection_body<'a>(
         &self,
-        response_headers: &HashMap<String, String>,
+        coding: Option<&str>,
         body: &'a [u8],
     ) -> Result<std::borrow::Cow<'a, [u8]>, &'static str> {
-        let Some(header) = response_headers.get("content-encoding") else {
+        let Some(coding) = coding else {
             return Ok(std::borrow::Cow::Borrowed(body));
         };
-        let Ok(codings) = parse_content_codings(header) else {
+        let Ok(codings) = parse_content_codings(coding) else {
             return Err("undecodable_content_encoding");
         };
         if codings.iter().all(|coding| coding == "identity") {
@@ -4299,7 +4304,9 @@ impl Plugin for AiRateLimiter {
             // working set is reserved against the shared retained-response
             // budget BEFORE it is allocated, so the fix cannot become an
             // uncharged decompression path.
-            let decoded = match self.decoded_inspection_body(response_headers, body) {
+            let coding =
+                super::response_representation::pre_transport_body_coding(ctx, response_headers);
+            let decoded = match self.decoded_inspection_body(coding, body) {
                 Ok(decoded) => decoded,
                 Err(detail) => {
                     unmetered_detail = detail;
