@@ -7641,9 +7641,9 @@ pub(crate) fn cors_policy_translatable(cors: &Value) -> bool {
     );
     // Exact `*`, opaque exact `null`, effectively universal prefixes and
     // probe-universal regexes are screened here (issue #4269). A credentialed
-    // regex that only fails the host-pinning proof is projected on purpose:
-    // fail-closed `cors` construction rejects the update, so the route never
-    // loses CORS ownership. Credentialed
+    // regex that only fails the host-pinning proof is projected on purpose: the
+    // object checks (`mesh_admission`) then refuse this VirtualService, so its
+    // route is never published without the CORS policy it declares. Credentialed
     // exact `*` stays deferred because projecting it would drop credentials;
     // credentialed opaque/universal matcher is refused at construction, so it
     // must be deferred here rather than failing plugin construction later.
