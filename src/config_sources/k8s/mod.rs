@@ -4,6 +4,7 @@
 //! supported Istio + Gateway API surface into Ferrum's canonical Layer 2 model.
 //! Unsupported resources fail closed when silent translation would be unsafe.
 
+mod admitted_routes;
 pub(crate) mod backend_ref;
 pub(crate) mod backend_tls_policy;
 mod core;
@@ -32,7 +33,7 @@ pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
 };
 pub use granted_references::K8sGrantedReferences;
-pub(crate) use granted_references::withdraw_revoked_references;
+pub(crate) use granted_references::{Containment, withdraw_unpermitted_resources};
 use granted_references::{GrantedReferenceRecorder, ReferenceGrantPermission};
 // Issue #7538: the Gateway API status writer reports each GAMMA `Service`
 // parentRef from the outcome translation recorded under the same key.
@@ -1189,6 +1190,8 @@ pub(crate) struct K8sAccumulator {
     /// Granted cross-namespace references found so far, for the record
     /// `finish()` puts on the translation.
     granted_references: GrantedReferenceRecorder,
+    /// The listeners each TCPRoute, TLSRoute and UDPRoute proxy was built for.
+    stream_routes: admitted_routes::StreamRouteRecorder,
     /// Ownership / precedence map keyed by Ferrum `(namespace, id)`.
     /// Bare IDs are only unique within a namespace, and generated K8s IDs are
     /// lossy across dashed namespace/name components, so a multi-namespace
@@ -1434,6 +1437,7 @@ impl K8sAccumulator {
             warnings: Vec::new(),
             reference_grants: HashSet::new(),
             granted_references: GrantedReferenceRecorder::default(),
+            stream_routes: admitted_routes::StreamRouteRecorder::default(),
             proxy_sources: HashMap::new(),
             known_namespaces: HashSet::new(),
             service_port_names: HashMap::new(),

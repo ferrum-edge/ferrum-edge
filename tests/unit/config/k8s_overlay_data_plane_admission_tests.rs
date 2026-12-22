@@ -521,6 +521,14 @@ fn a_refused_duplicate_id_holds_only_the_namespace_it_would_change() {
         BTreeSet::from(["ferrum".to_string()]),
         "team-b already serves what the translation carries"
     );
+
+    // What the other namespace changes meanwhile is published.
+    let mut duplicated = translation("/new", "/b2");
+    duplicated.proxies.push(duplicated.proxies[0].clone());
+    assert_eq!(harness.held(&duplicated), ["ferrum"]);
+    assert_eq!(harness.live_path(FERRUM_ROUTE).as_deref(), Some("/other"));
+    assert_eq!(harness.live_path(TEAM_B_ROUTE).as_deref(), Some("/b2"));
+    harness.assert_live_namespaces_accepted();
 }
 
 #[test]

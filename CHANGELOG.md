@@ -1045,6 +1045,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admission now record a decision whenever Redis is unavailable and the local
   limiter decided.
 
+- **Mesh data planes keep their stream when only a VirtualService route
+  changes.** A mesh data plane accepts one content per Kubernetes config
+  revision. The control plane bound mesh resources and TCP/TLS routes to it but
+  not the HTTP routes that sidecars and waypoints serve, so a route edit that
+  arrived before the revision advanced was refused as `divergent_content`, and
+  the data plane kept reconnecting until the next relist (up to 300 s by
+  default). Mesh slices now keep the content the revision was published with,
+  the control plane asks for a newer revision, and the edit follows with it.
+  The time of a translation no longer counts as content, so an unrelated
+  reconcile or a switch to another control plane replica no longer looks like a
+  change. `ConfigSync` data planes get every change at once.
+- **A namespace held on its last accepted Kubernetes resources follows the
+  current `allowedRoutes`, and never holds back another one.** A Gateway API
+  route that its Gateway or ListenerSet no longer admits is withdrawn from the
+  held resources: its HTTP and gRPC requests get a `500` instead of reaching
+  another route, and a TCP, TLS or UDP route connects to nothing. A duplicate
+  resource id now holds only the namespace it is in; it used to stop the whole
+  Kubernetes publication.
+
 - **HTTP/3 gRPC calls the gateway answers itself after a backend failure are
   logged with the status the client received (#7824).** When the HTTP/3 to
   gRPC bridge answered a refused, timed-out or deadline-expired backend call

@@ -1259,8 +1259,9 @@ behaviour is:
   quarantines.
 - **A replica holding back its own mesh recovers on its own.** Because the
   sequence is a minimum over scopes, a change in one busy scope while the rest
-  are quiet cannot advance it; the control plane keeps serving the last accepted
-  mesh rather than stamping new content with the old sequence. Instead of
+  are quiet cannot advance it; the control plane keeps sending mesh data planes
+  the last accepted mesh configuration and mesh routes rather than stamping new
+  content with the old sequence (`dp` data planes are not affected). Instead of
   waiting out the relist window, it immediately asks every watch scope for a
   fresh authoritative boundary (at most once per 5 s per scope), so the withheld
   mesh is released after one relist round trip. A scope that cannot relist still

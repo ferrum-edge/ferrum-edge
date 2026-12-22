@@ -39,8 +39,8 @@
 //!    task over scripted reflector generations.
 //! 8. The equal-revision CONTENT BINDING (issue #3611): a `Same` revision
 //!    installs only for identical semantic content. The Kubernetes producer
-//!    binds mesh to the scalar at `publish_k8s_reconcile` (retaining the last
-//!    accepted mesh under an equal sequence); the data-plane gate remains the
+//!    binds slice content to the scalar at `publish_k8s_reconcile` (slices keep
+//!    what they last carried under an equal sequence); the data-plane gate is the
 //!    cross-replica defense so a lagging peer at an equal sequence cannot roll
 //!    a data plane back. Covers the local runtime and xDS paths, the
 //!    exact-content replay that must keep installing, revision/identity pairing

@@ -843,9 +843,9 @@ fn subscribe_snapshot_coverage_cannot_straddle_a_concurrent_publication() {
 #[test]
 fn reconcile_refuses_a_translation_with_duplicate_resource_ids() {
     // Every DP refuses a snapshot carrying two resources with one
-    // `(namespace, id)`. The CP must refuse the translation first and keep the
-    // last accepted overlay, instead of broadcasting a snapshot that freezes
-    // the whole fleet on its last good config.
+    // `(namespace, id)`. The CP must refuse it first and keep the namespace's
+    // last accepted resources, instead of broadcasting a snapshot that freezes
+    // the namespace's data planes on their last good config.
     let (harness, mut dp_rx) = PublicationHarness::new(GatewayConfig::default());
     let mut mesh_rx = harness.mesh_subscribe();
     let managed = BTreeSet::from(["ferrum".to_string()]);

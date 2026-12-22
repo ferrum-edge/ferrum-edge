@@ -5862,6 +5862,16 @@ struct L4ListenerBinding {
     port: u16,
     hosts: Vec<String>,
     terminate_tls: bool,
+    /// The listeners the route is attached to on `port`.
+    listeners: Vec<GatewayApiListenerKey>,
+}
+
+/// The hosts and listeners of one [`L4ListenerBinding`] while they are
+/// collected.
+#[derive(Default)]
+struct L4ListenerClaims {
+    hosts: Vec<String>,
+    listeners: BTreeSet<GatewayApiListenerKey>,
 }
 
 fn l4_route_listener_bindings_for_namespace(
@@ -5878,7 +5888,7 @@ fn l4_route_listener_bindings_for_namespace(
     // (TCPRoute listen-port arbitration in `route_conflicts`): it opens
     // nothing there.
     let lost_listeners = l4_route_lost_listeners(object, acc);
-    let mut bindings: BTreeMap<(u16, bool), Vec<String>> = BTreeMap::new();
+    let mut bindings: BTreeMap<(u16, bool), L4ListenerClaims> = BTreeMap::new();
     for parent_ref in object
         .spec
         .get("parentRefs")
@@ -5903,19 +5913,23 @@ fn l4_route_listener_bindings_for_namespace(
                 && let Some(port) = policy.port.and_then(|port| u16::try_from(port).ok())
             {
                 let terminate_tls = object.kind == "TLSRoute" && policy.requires_frontend_tls;
-                let hosts = bindings.entry((port, terminate_tls)).or_default();
+                let claims = bindings.entry((port, terminate_tls)).or_default();
+                claims.listeners.insert(key.clone());
                 if object.kind == "TLSRoute" {
                     let listener_hostname = policy.hostname.as_deref().unwrap_or("*");
-                    hosts.extend(route_hostnames.iter().filter_map(|route_hostname| {
-                        intersect_hostnames(route_hostname, listener_hostname)
-                    }));
+                    claims
+                        .hosts
+                        .extend(route_hostnames.iter().filter_map(|route_hostname| {
+                            intersect_hostnames(route_hostname, listener_hostname)
+                        }));
                 }
             }
         }
     }
     bindings
         .into_iter()
-        .filter_map(|((port, terminate_tls), mut hosts)| {
+        .filter_map(|((port, terminate_tls), claims)| {
+            let mut hosts = claims.hosts;
             hosts.sort();
             hosts.dedup();
             if object.kind == "TLSRoute" {
@@ -5933,6 +5947,7 @@ fn l4_route_listener_bindings_for_namespace(
                 port,
                 hosts,
                 terminate_tls,
+                listeners: claims.listeners.into_iter().collect(),
             })
         })
         .collect()
@@ -9432,6 +9447,11 @@ pub(super) fn backend_ref_not_permitted_fault() -> Value {
     backend_ref_fault_value_with_percentage(BackendRefFaultReason::RefNotPermitted, 100.0)
 }
 
+/// The action of a rule whose route no Gateway listener admits any more.
+pub(super) fn route_not_admitted_fault() -> Value {
+    refused_request_fault("Gateway API route is not admitted by the Gateway", 100.0)
+}
+
 fn backend_ref_fault_value_with_percentage(
     reason: BackendRefFaultReason,
     percentage: f64,
@@ -9456,11 +9476,15 @@ fn backend_ref_fault_value_with_percentage(
             "Gateway API BackendTLSPolicy for backend Service is invalid or conflicting"
         }
     };
+    refused_request_fault(body, percentage)
+}
+
+fn refused_request_fault(error: &str, percentage: f64) -> Value {
     serde_json::json!({
         "abort": {
             "status_code": 500,
             "percentage": percentage,
-            "body": serde_json::json!({"error": body}).to_string(),
+            "body": serde_json::json!({"error": error}).to_string(),
         }
     })
 }
@@ -9994,19 +10018,7 @@ fn l4_route_proxies_for_namespace(
     // `TCPRoute`/`TLSRoute` keep the shared binding resolver, which is where
     // TLS SNI is bounded by the listener hostname.
     let (materialized_listener_bindings, materialized_parent_refs) = if scheme.is_udp() {
-        let (ports, parent_refs) =
-            udp_route_surviving_materialization(object, acc, config_namespace);
-        (
-            ports
-                .into_iter()
-                .map(|port| L4ListenerBinding {
-                    port,
-                    hosts: Vec::new(),
-                    terminate_tls: false,
-                })
-                .collect::<Vec<L4ListenerBinding>>(),
-            parent_refs,
-        )
+        udp_route_surviving_materialization(object, acc, config_namespace)
     } else if object.kind == "TLSRoute" {
         tls_route_surviving_materialization(object, acc, config_namespace)
     } else {
@@ -10106,6 +10118,7 @@ fn l4_route_proxies_for_namespace(
                 port: resolved.fallback_listen_port,
                 hosts: fallback_hosts.clone(),
                 terminate_tls: false,
+                listeners: Vec::new(),
             }]
         } else {
             materialized_listener_bindings.clone()
@@ -10228,6 +10241,8 @@ fn l4_route_proxies_for_namespace(
                 );
                 continue;
             }
+            acc.stream_routes
+                .record(config_namespace, &id, object, &binding.listeners);
             proxies.push({
                 let mut proxy = proxy_for_route(RouteProxySpec {
                     id,
@@ -10395,7 +10410,7 @@ fn udp_route_materialization_namespaces(object: &K8sObject, acc: &K8sAccumulator
     namespaces
 }
 
-/// UDP listener ports and parentRefs in `config_namespace` that survive
+/// UDP listener bindings and parentRefs in `config_namespace` that survive
 /// listen-port conflict loss.
 ///
 /// ParentRefs that retain at least one surviving listener are recorded as
@@ -10406,18 +10421,31 @@ fn udp_route_surviving_materialization(
     object: &K8sObject,
     acc: &K8sAccumulator,
     config_namespace: &str,
-) -> (Vec<u16>, Vec<String>) {
-    let claims: Vec<UdpListenerClaim> = udp_route_surviving_listener_claims(object, acc)
+) -> (Vec<L4ListenerBinding>, Vec<String>) {
+    let claims = udp_route_surviving_listener_claims(object, acc)
         .into_iter()
-        .filter(|claim| claim.serving_namespace == config_namespace)
-        .collect();
-    let mut ports: Vec<u16> = claims.iter().map(|claim| claim.port).collect();
-    let mut parent_refs: Vec<String> = claims.into_iter().map(|claim| claim.parent_ref).collect();
-    ports.sort();
-    ports.dedup();
+        .filter(|claim| claim.serving_namespace == config_namespace);
+    let mut listeners_by_port: BTreeMap<u16, BTreeSet<GatewayApiListenerKey>> = BTreeMap::new();
+    let mut parent_refs = Vec::new();
+    for claim in claims {
+        listeners_by_port
+            .entry(claim.port)
+            .or_default()
+            .insert(claim.listener);
+        parent_refs.push(claim.parent_ref);
+    }
     parent_refs.sort();
     parent_refs.dedup();
-    (ports, parent_refs)
+    let listen_bindings = listeners_by_port
+        .into_iter()
+        .map(|(port, listeners)| L4ListenerBinding {
+            port,
+            hosts: Vec::new(),
+            terminate_tls: false,
+            listeners: listeners.into_iter().collect(),
+        })
+        .collect();
+    (listen_bindings, parent_refs)
 }
 
 fn tls_route_surviving_listener_claims(
@@ -10462,18 +10490,20 @@ fn tls_route_surviving_materialization(
         .into_iter()
         .filter(|claim| claim.serving_namespace == config_namespace)
         .collect();
-    let mut bindings: BTreeMap<(u16, bool), Vec<String>> = BTreeMap::new();
+    let mut bindings: BTreeMap<(u16, bool), L4ListenerClaims> = BTreeMap::new();
     let mut parent_refs = Vec::new();
     for claim in claims {
-        bindings
+        let binding = bindings
             .entry((claim.port, claim.terminate_tls))
-            .or_default()
-            .push(claim.hostname);
+            .or_default();
+        binding.hosts.push(claim.hostname);
+        binding.listeners.insert(claim.listener);
         parent_refs.push(claim.parent_ref);
     }
     let listen_bindings = bindings
         .into_iter()
-        .filter_map(|((port, terminate_tls), mut hosts)| {
+        .filter_map(|((port, terminate_tls), claims)| {
+            let mut hosts = claims.hosts;
             hosts.sort();
             hosts.dedup();
             if hosts.is_empty() {
@@ -10486,6 +10516,7 @@ fn tls_route_surviving_materialization(
                 port,
                 hosts,
                 terminate_tls,
+                listeners: claims.listeners.into_iter().collect(),
             })
         })
         .collect();

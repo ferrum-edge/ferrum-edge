@@ -35,7 +35,7 @@ use tokio::sync::broadcast;
 
 const CONFLICT_ROUTE: &str = "istio-vs-ferrum-conflict-0";
 const MARKER_ROUTE: &str = "istio-vs-team-b-marker-0";
-const NO_BACKEND: (&str, u16) = ("ferrum-zero-weight.invalid.", 65535);
+pub(super) const NO_BACKEND: (&str, u16) = ("ferrum-zero-weight.invalid.", 65535);
 const GATEWAY_GROUP: &str = "gateway.networking.k8s.io";
 
 fn proxy(id: &str, namespace: &str, host: &str, listen_path: &str) -> Proxy {
@@ -51,11 +51,11 @@ fn proxy(id: &str, namespace: &str, host: &str, listen_path: &str) -> Proxy {
     .expect("proxy fixture")
 }
 
-fn object(kind: &str, namespace: &str, name: &str, spec: Value) -> K8sObject {
+pub(super) fn object(kind: &str, namespace: &str, name: &str, spec: Value) -> K8sObject {
     let api_version = match kind {
-        "Secret" | "Service" => "v1",
+        "Namespace" | "Secret" | "Service" => "v1",
         "ReferenceGrant" => "gateway.networking.k8s.io/v1beta1",
-        "TCPRoute" | "UDPRoute" => "gateway.networking.k8s.io/v1alpha2",
+        "TCPRoute" | "TLSRoute" | "UDPRoute" => "gateway.networking.k8s.io/v1alpha2",
         "UDPResponseAmplificationPolicy" => "gateway.ferrum.io/v1alpha1",
         "VirtualService" => "networking.istio.io/v1",
         _ => "gateway.networking.k8s.io/v1",
@@ -78,7 +78,7 @@ fn object(kind: &str, namespace: &str, name: &str, spec: Value) -> K8sObject {
     }
 }
 
-fn gateway(listeners: Value) -> K8sObject {
+pub(super) fn gateway(listeners: Value) -> K8sObject {
     object(
         "Gateway",
         "ferrum",
@@ -97,7 +97,7 @@ fn http_gateway() -> K8sObject {
 }
 
 /// An HTTPRoute on the `edge` Gateway of `ferrum` for `web.example.com`.
-fn http_route(namespace: &str, name: &str, rules: Value) -> K8sObject {
+pub(super) fn http_route(namespace: &str, name: &str, rules: Value) -> K8sObject {
     object(
         "HTTPRoute",
         namespace,
@@ -111,7 +111,7 @@ fn http_route(namespace: &str, name: &str, rules: Value) -> K8sObject {
 }
 
 /// Matches `path`, and `x-variant: <variant>` when one is given.
-fn route_match(path: &str, variant: Option<&str>) -> Value {
+pub(super) fn route_match(path: &str, variant: Option<&str>) -> Value {
     let mut entry = json!({"path": {"type": "PathPrefix", "value": path}});
     if let Some(variant) = variant {
         entry["headers"] = json!([{"name": "x-variant", "value": variant}]);
@@ -119,7 +119,7 @@ fn route_match(path: &str, variant: Option<&str>) -> Value {
     entry
 }
 
-fn local_backend() -> Value {
+pub(super) fn local_backend() -> Value {
     json!({"name": "local", "port": 8080})
 }
 
@@ -172,7 +172,7 @@ fn translate_with(objects: &[K8sObject], options: K8sTranslationOptions) -> Gate
     translation.config
 }
 
-struct Harness {
+pub(super) struct Harness {
     options: K8sTranslationOptions,
     gate: CpPublicationGate,
     config_arc: Arc<ArcSwap<GatewayConfig>>,
@@ -187,7 +187,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self::with_options(options())
     }
 
@@ -253,13 +253,13 @@ impl Harness {
     }
 
     /// Publish `objects` as they are.
-    fn serve(&self, objects: &[K8sObject]) {
+    pub(super) fn serve(&self, objects: &[K8sObject]) {
         self.publish(translate_with(objects, self.options.clone()));
     }
 
     /// Publish `objects` beside a route in `ferrum` that collides with the
     /// database proxy, so `ferrum` is held on its last accepted resources.
-    fn hold(&self, objects: &[K8sObject]) {
+    pub(super) fn hold(&self, objects: &[K8sObject]) {
         let mut translation = translate_with(objects, self.options.clone());
         translation
             .proxies
@@ -274,11 +274,11 @@ impl Harness {
         );
     }
 
-    fn live(&self) -> Arc<GatewayConfig> {
+    pub(super) fn live(&self) -> Arc<GatewayConfig> {
         self.config_arc.load_full()
     }
 
-    fn route_proxy(&self, listen_path: &str) -> Proxy {
+    pub(super) fn route_proxy(&self, listen_path: &str) -> Proxy {
         let live = self.live();
         let mut proxies = live
             .proxies
@@ -294,7 +294,7 @@ impl Harness {
         proxy
     }
 
-    fn stream_proxy(&self, port: u16) -> Proxy {
+    pub(super) fn stream_proxy(&self, port: u16) -> Proxy {
         self.live()
             .proxies
             .iter()
@@ -303,7 +303,7 @@ impl Harness {
             .unwrap_or_else(|| panic!("no proxy on port {port}"))
     }
 
-    fn dispatch_plugin(&self, proxy: &Proxy) -> Option<PluginConfig> {
+    pub(super) fn dispatch_plugin(&self, proxy: &Proxy) -> Option<PluginConfig> {
         self.live()
             .plugin_configs
             .iter()
@@ -333,7 +333,7 @@ impl Harness {
 
     /// Where a request on `listen_path` with these headers goes, decided by the
     /// proxy's published dispatch plugin.
-    async fn answer(&self, listen_path: &str, variant: Option<&str>) -> Answer {
+    pub(super) async fn answer(&self, listen_path: &str, variant: Option<&str>) -> Answer {
         self.answer_for(&self.route_proxy(listen_path), "x-variant", variant)
             .await
     }
@@ -380,21 +380,21 @@ impl Harness {
 }
 
 #[derive(Debug, PartialEq)]
-enum Answer {
+pub(super) enum Answer {
     Backend(String, u16),
     Upstream(Vec<(String, u16, u32)>),
     Status(u16, String),
 }
 
-fn service_host(name: &str, namespace: &str) -> String {
+pub(super) fn service_host(name: &str, namespace: &str) -> String {
     format!("{name}.{namespace}.svc.cluster.local")
 }
 
-fn team_b(name: &str) -> Answer {
+pub(super) fn team_b(name: &str) -> Answer {
     Answer::Backend(service_host(name, "team-b"), 8080)
 }
 
-fn local() -> Answer {
+pub(super) fn local() -> Answer {
     Answer::Backend(service_host("local", "ferrum"), 8080)
 }
 
@@ -687,6 +687,58 @@ async fn a_dispatch_configuration_that_outgrows_the_limit_refuses_every_request(
         harness.answer_for(&proxy, "x-big-3-7", Some(&value)).await,
         not_permitted()
     );
+}
+
+/// A data plane that would refuse the held namespace with the withdrawals gets
+/// its last accepted resources as they are, and the other namespaces still
+/// publish.
+#[tokio::test]
+async fn a_withdrawal_a_data_plane_would_refuse_holds_back_no_other_namespace() {
+    let harness = Harness::new();
+    let route = http_route(
+        "ferrum",
+        "web",
+        json!([{"matches": [route_match("/web", None)], "backendRefs": [team_b_backend("api")]}]),
+    );
+    let mut granted = translate_with(
+        &[
+            http_gateway(),
+            route.clone(),
+            team_b_services_grant("HTTPRoute", "ferrum"),
+        ],
+        options(),
+    );
+    // Another plugin has the id of the one the withdrawal adds to the proxy.
+    let proxy = granted
+        .proxies
+        .iter_mut()
+        .find(|proxy| proxy.listen_path.as_deref() == Some("/web"))
+        .expect("route proxy");
+    let plugin_id = format!("istio-vs-mrd-{}", proxy.id);
+    proxy.plugins.push(
+        serde_json::from_value(json!({"plugin_config_id": plugin_id})).expect("plugin association"),
+    );
+    let plugin: PluginConfig = serde_json::from_value(json!({
+        "id": plugin_id,
+        "namespace": "ferrum",
+        "plugin_name": "cors",
+        "config": {"allowed_origins": ["https://app.example.com"]},
+        "scope": "proxy",
+        "proxy_id": proxy.id,
+        "enabled": true,
+    }))
+    .expect("plugin fixture");
+    granted.plugin_configs.push(plugin);
+    harness.publish(granted);
+    assert_eq!(harness.answer("/web", None).await, team_b("api"));
+
+    let revoked = [http_gateway(), route];
+    for _ in 0..2 {
+        harness.hold(&revoked);
+        assert_eq!(harness.answer("/web", None).await, team_b("api"));
+    }
+    harness.serve(&revoked);
+    assert_eq!(harness.answer("/web", None).await, not_permitted());
 }
 
 #[test]

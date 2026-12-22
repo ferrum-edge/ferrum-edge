@@ -1,23 +1,26 @@
-use std::collections::{BTreeSet, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use futures_util::future::OptionFuture;
+use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::config::types::{GatewayConfig, K8sMeshOverlay, PluginConfig};
 use crate::config::validation_pipeline::{
-    collect_duplicate_resource_id_errors, collect_rejecting_generated_plugin_config_errors,
+    collect_rejecting_generated_plugin_config_errors,
     collect_rejecting_runtime_config_errors_with_cluster_domain, effective_k8s_cluster_domain,
 };
 use crate::config_sources::k8s::route_resource_admission::refuse_route_proxy_requests;
 use crate::config_sources::k8s::{
-    K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, NodeWaypointInventory,
-    PodClaimInventory, translate_k8s_objects_collecting_skips, withdraw_revoked_references,
+    Containment, K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
+    NodeWaypointInventory, PodClaimInventory, translate_k8s_objects_collecting_skips,
+    withdraw_unpermitted_resources,
 };
 use crate::grpc::cp_server::{CpGrpcServer, CpScope, DpNodeRegistry, NamespaceBroadcasts};
 use crate::grpc::mesh_registry::MeshNodeRegistry;
@@ -43,6 +46,7 @@ use crate::k8s_controller::status_plan::{
 use crate::k8s_controller::watcher::namespaces_with_istio_root;
 use crate::modes::mesh::config::{MeshConfig, MeshVirtualServiceHttpRoutes};
 use crate::modes::mesh::revision::{MeshConfigRevision, MeshRevisionOrder};
+use crate::modes::mesh::slice::{slice_route_resources, strip_carried_record_timestamps};
 
 const INITIAL_STORE_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 const GATEWAY_API_STATUS_UPDATES_PER_RECONCILE_CAP: usize = DEFAULT_STATUS_PLAN_WORK_BUDGET;
@@ -76,12 +80,12 @@ pub struct AcceptedK8sOverlay {
     /// snapshot stamped with a revision that did not describe it, or (as before
     /// this change) wipe the revision entirely on the next poll.
     ///
-    /// Bound atomically to every Kubernetes-owned field that can ride a
-    /// `MeshSlice`: `translation.mesh` plus matcher-bearing Istio
-    /// VirtualService L4 proxies and their referenced upstreams. An equal
-    /// scalar with divergent slice content retains the previously accepted
-    /// fields rather than storing the divergent candidate under the old
-    /// sequence.
+    /// Bound atomically to everything Kubernetes owns that can ride a
+    /// `MeshSlice`: the mesh block, and the VirtualService and Service-attached
+    /// routes with their upstreams and plugin configs. When that content
+    /// changed under an equal scalar, `translation` still holds the current
+    /// one, and `translation.k8s_mesh_slice_source` the one this revision was
+    /// published with, which every slice keeps carrying.
     ///
     /// `None` when revision publication is disabled or no convergence evidence
     /// has ever been established.
@@ -803,20 +807,24 @@ impl K8sPublication {
 /// Returns the published snapshot, if any, and the namespaces the refusals
 /// below held back; see [`K8sPublication`].
 ///
-/// Inside the gate this also **binds mesh content to the authoritative
-/// revision** (issue #3611): a candidate whose sequence equals the last
-/// accepted overlay's sequence but whose mesh differs retains the previously
-/// accepted mesh (and that same sequence). The effective translation stored in
-/// [`K8sOverlaySlot`], merged into `config_arc`, and broadcast is therefore one
-/// value — a store-then-merge mismatch cannot resurrect a withheld divergent
-/// mesh on a later DB reload. Non-mesh Gateway/API fields from the candidate
-/// still publish. Unversioned publication (no sequence established yet) is
-/// unchanged bootstrap behavior.
+/// Inside the gate this also **binds what mesh slices carry to the
+/// authoritative revision** (issue #3611): when the sequence equals the last
+/// accepted overlay's but the content of mesh slices differs, slices keep the
+/// content that sequence was published with
+/// ([`GatewayConfig::k8s_mesh_slice_source`]). Everything else is published
+/// from the candidate. The value stored in [`K8sOverlaySlot`], merged into
+/// `config_arc`, and broadcast is one and the same, so a later DB reload cannot
+/// release content that was withheld. Unversioned publication (no sequence
+/// established yet) is unchanged bootstrap behavior.
 ///
-/// A retention also raises
+/// Withholding also raises
 /// [`K8sConfigRevisionTracker::request_evidence_refresh`] on `revision_tracker`
-/// (when one is supplied), so the withheld mesh is released after one relist
+/// (when one is supplied), so the new content is released after one relist
 /// round trip instead of after a whole idle-relist window.
+///
+/// The data-plane admission runs first, so the binding compares what would
+/// really be published: a namespace held on its last accepted resources is not
+/// a content change on every reconcile.
 ///
 /// The overlay slot is still written BEFORE the CAS. Holding the gate means
 /// there is no losing CAS writer in practice, but the ordering is preserved so
@@ -840,50 +848,6 @@ pub fn publish_k8s_reconcile(
 ) -> K8sPublication {
     publication_gate.publish(|| {
         let previous = overlay_slot.load_full();
-        let K8sMeshRevisionBinding {
-            translation: retained_translation,
-            revision: effective_revision,
-            retained_mesh,
-        } = bind_k8s_mesh_revision_publication(
-            previous.as_ref().as_ref(),
-            translation,
-            mesh_revision,
-        );
-        if retained_mesh {
-            // Retention is the fail-closed answer, but it means the data plane
-            // is serving mesh content older than the cluster's. The aggregate
-            // watermark is a MINIMUM, so a quiet scope pins it until its next
-            // generation adopts a fresh boundary: ask for that generation now
-            // instead of waiting out `FERRUM_K8S_WATCH_IDLE_RELIST_SECS`. This
-            // asks for PROOF; it never fabricates a watermark, so nothing about
-            // the ordering or content-identity contract relaxes (issue #3611).
-            if let Some(tracker) = revision_tracker {
-                tracker.request_evidence_refresh();
-            }
-        }
-        // A retention publishes its edited copy; every other reconcile
-        // publishes the candidate itself, with no clone at all.
-        let effective_translation = retained_translation.as_ref().unwrap_or(translation);
-
-        // Every data plane refuses a snapshot carrying two resources with one
-        // `(namespace, id)`. Refuse the translation here instead, keeping the
-        // last accepted overlay, so the fault is reported on the CP rather than
-        // freezing the whole fleet on its last good snapshot.
-        let duplicate_ids = collect_duplicate_resource_id_errors(effective_translation);
-        if !duplicate_ids.is_empty() {
-            for message in &duplicate_ids {
-                error!(
-                    "Kubernetes configuration rejected — {}",
-                    crate::startup::sanitize_startup_cause(message, &[])
-                );
-            }
-            return K8sPublication::refused(
-                config_arc.load().as_ref(),
-                effective_translation,
-                managed_namespaces,
-            );
-        }
-
         // Every ConfigSync data plane runs the CP's rejecting contract on its
         // namespace's view and refuses the WHOLE snapshot when it fails,
         // freezing that namespace on its last accepted configuration (issue
@@ -894,36 +858,64 @@ pub fn publish_k8s_reconcile(
         let active = config_arc.load_full();
         let admission = admit_k8s_overlay_for_data_planes(
             active.as_ref(),
-            effective_translation,
+            translation,
             previous
                 .as_ref()
                 .as_ref()
                 .map(|overlay| &overlay.translation),
             managed_namespaces,
         );
-        let refused =
-            || K8sPublication::refused(active.as_ref(), effective_translation, managed_namespaces);
-        let (contained_translation, mut precomposed, held_namespaces, refused_route_proxies) =
+        let refused = || K8sPublication::refused(active.as_ref(), translation, managed_namespaces);
+        // An ordinary reconcile publishes the candidate as it arrived, with no
+        // clone of the whole configuration.
+        let (mut effective_translation, mut precomposed, held_namespaces, refused_route_proxies) =
             match admission {
-                K8sOverlayAdmission::Admitted(composed) => {
-                    (None, composed, BTreeSet::new(), BTreeSet::new())
-                }
+                K8sOverlayAdmission::Admitted(composed) => (
+                    Cow::Borrowed(translation),
+                    composed,
+                    BTreeSet::new(),
+                    BTreeSet::new(),
+                ),
                 K8sOverlayAdmission::Contained {
                     translation,
                     composed,
                     namespaces,
                     refused_route_proxies,
                 } => (
-                    Some(*translation),
+                    Cow::Owned(*translation),
                     composed,
                     namespaces,
                     refused_route_proxies,
                 ),
                 K8sOverlayAdmission::Refused => return refused(),
             };
-        let effective_translation = contained_translation
-            .as_ref()
-            .unwrap_or(effective_translation);
+
+        let K8sMeshRevisionBinding {
+            revision: effective_revision,
+            slice_source,
+        } = bind_k8s_mesh_revision_publication(
+            previous.as_ref().as_ref(),
+            &effective_translation,
+            mesh_revision,
+        );
+        if let Some(slice_source) = slice_source {
+            // Withholding is the fail-closed answer, but it means the mesh data
+            // planes serve content older than the cluster's. The aggregate
+            // watermark is a MINIMUM, so a quiet scope pins it until its next
+            // generation adopts a fresh boundary: ask for that generation now
+            // instead of waiting out `FERRUM_K8S_WATCH_IDLE_RELIST_SECS`. This
+            // asks for PROOF; it never fabricates a watermark, so nothing about
+            // the ordering or content-identity contract relaxes (issue #3611).
+            if let Some(tracker) = revision_tracker {
+                tracker.request_evidence_refresh();
+            }
+            if let Some(composed) = precomposed.as_deref_mut() {
+                composed.k8s_mesh_slice_source =
+                    Some(compose_k8s_mesh_slice_source(composed, &slice_source));
+            }
+            effective_translation.to_mut().k8s_mesh_slice_source = Some(slice_source);
+        }
+        let effective_translation: &GatewayConfig = &effective_translation;
 
         // Validate the exact composed candidate before retaining the overlay
         // or making it visible. Kubernetes translation can synthesize plugin
@@ -935,9 +927,11 @@ pub fn publish_k8s_reconcile(
         // `admit_k8s_overlay_for_data_planes` when available so FIPS checking
         // and the CAS swap below do not pay for extra deep clones of `active`.
         //
-        // FIPS runs on the EFFECTIVE translation (after equal-revision mesh
-        // retention), so a withheld divergent mesh cannot be admitted by
-        // validating a candidate that will not be stored.
+        // FIPS runs on the EFFECTIVE translation, the one that is stored. What
+        // slices keep carrying passed this check when it was published. The
+        // namespace views above include the same check, so a violation in the
+        // resources of one namespace was contained there; what is left for this
+        // one is content that is not Kubernetes-owned.
         if crate::fips::is_enforcing() {
             let candidate = precomposed.take().unwrap_or_else(|| {
                 Box::new(merge_k8s_translation(
@@ -1086,8 +1080,8 @@ enum K8sOverlayAdmission {
         /// See [`K8sPublication::refused_route_proxies`].
         refused_route_proxies: BTreeSet<(String, String)>,
     },
-    /// Even the contained translation would newly break a namespace a data
-    /// plane accepts today: publish nothing and keep the last accepted overlay.
+    /// No containment helps: publish nothing and keep the last accepted
+    /// overlay.
     Refused,
 }
 
@@ -1124,8 +1118,11 @@ enum K8sOverlayAdmission {
 ///
 /// A namespace whose contained view still fails is published only when a data
 /// plane already refuses that namespace's current view, because the
-/// publication then leaves it no worse; otherwise the whole translation is
-/// refused.
+/// publication then leaves it no worse. Otherwise the references and routes
+/// withdrawn from its restored resources are what fails, and it keeps those
+/// resources as they were accepted: the view its data planes have now. Only if
+/// that fails as well is the whole translation refused. The objects of one
+/// namespace therefore never hold back another one.
 fn admit_k8s_overlay_for_data_planes(
     active: &GatewayConfig,
     translation: &GatewayConfig,
@@ -1209,35 +1206,54 @@ fn admit_k8s_overlay_for_data_planes(
             "Keeping the namespace's last accepted Kubernetes resources"
         );
     }
-    let contained = contain_k8s_overlay_namespaces(
-        refusing.as_ref().unwrap_or(translation),
-        previous,
-        &rejected_namespaces,
-    );
-    let (contained_candidate, still_rejected) = k8s_overlay_namespace_rejections(
-        active,
-        &contained,
-        managed_namespaces,
-        &rejected_namespaces,
-        &cluster_domain,
-        false,
-    );
-    let mut newly_rejected = false;
-    for (namespace, errors) in &still_rejected {
-        let active_view = CpGrpcServer::filter_config_to_namespace(active, namespace);
-        let already_rejected = !k8s_namespace_view_errors(&active_view, &cluster_domain).is_empty();
-        newly_rejected |= !already_rejected;
-        for message in errors {
+    let contain = |unedited: &BTreeSet<String>| {
+        let contained = contain_k8s_overlay_namespaces(
+            refusing.as_ref().unwrap_or(translation),
+            previous,
+            &rejected_namespaces,
+            unedited,
+        );
+        let (candidate, still_rejected) = k8s_overlay_namespace_rejections(
+            active,
+            &contained,
+            managed_namespaces,
+            &rejected_namespaces,
+            &cluster_domain,
+            false,
+        );
+        // Namespaces a data plane accepts today and would refuse after this.
+        let mut newly_rejected = BTreeSet::new();
+        for (namespace, errors) in still_rejected {
+            let active_view = CpGrpcServer::filter_config_to_namespace(active, &namespace);
+            let already_rejected =
+                !k8s_namespace_view_errors(&active_view, &cluster_domain).is_empty();
+            for message in &errors {
+                error!(
+                    namespace = %crate::startup::sanitize_startup_scalar(&namespace),
+                    already_rejected,
+                    "Kubernetes configuration rejected for namespace — its last accepted \
+                     Kubernetes resources do not pass either: {}",
+                    crate::startup::sanitize_startup_cause(message, &[])
+                );
+            }
+            if !already_rejected {
+                newly_rejected.insert(namespace);
+            }
+        }
+        (contained, candidate, newly_rejected)
+    };
+    let (mut contained, mut contained_candidate, mut newly_rejected) = contain(&BTreeSet::new());
+    if !newly_rejected.is_empty() {
+        for namespace in &newly_rejected {
             error!(
                 namespace = %crate::startup::sanitize_startup_scalar(namespace),
-                already_rejected,
-                "Kubernetes configuration rejected for namespace — its last accepted Kubernetes \
-                 resources do not pass either: {}",
-                crate::startup::sanitize_startup_cause(message, &[])
+                "Keeping the namespace's last accepted Kubernetes resources exactly as they were \
+                 accepted — it still serves references and routes that are no longer permitted"
             );
         }
+        (contained, contained_candidate, newly_rejected) = contain(&newly_rejected);
     }
-    if newly_rejected {
+    if !newly_rejected.is_empty() {
         error!(
             "Kubernetes configuration rejected — publishing it would make a data plane refuse a \
              namespace it accepts today; keeping the last accepted Kubernetes configuration"
@@ -1407,10 +1423,15 @@ fn k8s_namespace_view_errors(view: &GatewayConfig, cluster_domain: &str) -> Vec<
 /// certificate sources that describe those proxies' listeners, and the mesh
 /// bindings that name those proxies, so a restored proxy is never published
 /// under a newer binding or certificate set than it was accepted with.
+///
+/// References no `ReferenceGrant` permits any more and routes no Gateway
+/// listener admits any more are withdrawn from the restored resources, except
+/// in the namespaces that are also in `unedited`.
 fn contain_k8s_overlay_namespaces(
     translation: &GatewayConfig,
     previous: Option<&GatewayConfig>,
     namespaces: &BTreeSet<String>,
+    unedited: &BTreeSet<String>,
 ) -> GatewayConfig {
     let contained_namespace = |namespace: &str| namespaces.contains(namespace);
     let mut contained = translation.clone();
@@ -1451,6 +1472,17 @@ fn contain_k8s_overlay_namespaces(
                 .filter(|plugin| contained_namespace(&plugin.namespace))
                 .cloned(),
         );
+        keep_accepted_order(&mut contained.proxies, &previous.proxies, |proxy| {
+            (proxy.namespace.as_str(), proxy.id.as_str())
+        });
+        keep_accepted_order(&mut contained.upstreams, &previous.upstreams, |upstream| {
+            (upstream.namespace.as_str(), upstream.id.as_str())
+        });
+        keep_accepted_order(
+            &mut contained.plugin_configs,
+            &previous.plugin_configs,
+            |plugin| (plugin.namespace.as_str(), plugin.id.as_str()),
+        );
         contained.http_tls_listen_ports.extend(
             previous
                 .http_tls_listen_ports
@@ -1468,13 +1500,35 @@ fn contain_k8s_overlay_namespaces(
     }
     contain_k8s_frontend_tls(&mut contained, previous, &contained_namespace);
     contain_k8s_virtual_service_bindings(&mut contained, previous, &contained_namespace);
-    contained.k8s_granted_references = withdraw_revoked_references(
+    contained.k8s_granted_references = withdraw_unpermitted_resources(
         &mut contained,
         &translation.k8s_granted_references,
         previous.map(|previous| &previous.k8s_granted_references),
-        &contained_namespace,
+        &|namespace: &str| match (contained_namespace(namespace), unedited.contains(namespace)) {
+            (false, _) => Containment::Published,
+            (true, false) => Containment::Held,
+            (true, true) => Containment::HeldUnedited,
+        },
     );
     contained
+}
+
+/// Put `resources` in the order they had in `accepted`, and new ones last.
+///
+/// Slices carry their routes in this order and compare them in it, so holding a
+/// namespace whose resources did not change must not move them.
+fn keep_accepted_order<T>(resources: &mut [T], accepted: &[T], key: fn(&T) -> (&str, &str)) {
+    let positions: HashMap<(&str, &str), usize> = accepted
+        .iter()
+        .enumerate()
+        .map(|(position, resource)| (key(resource), position))
+        .collect();
+    resources.sort_by_key(|resource| {
+        positions
+            .get(&key(resource))
+            .copied()
+            .unwrap_or(accepted.len())
+    });
 }
 
 /// Frontend certificate sources of contained namespaces come from the last
@@ -1577,6 +1631,13 @@ fn contain_k8s_virtual_service_bindings(
             mesh.virtual_service_http_routes
                 .retain(|binding| !contained_namespace(&binding.namespace));
             mesh.virtual_service_http_routes.extend(restored);
+            if let Some(accepted) = previous.and_then(|previous| previous.mesh.as_ref()) {
+                keep_accepted_order(
+                    &mut mesh.virtual_service_http_routes,
+                    &accepted.virtual_service_http_routes,
+                    |binding| (binding.namespace.as_str(), binding.name.as_str()),
+                );
+            }
         }
         // An authoritative translation without a mesh withdraws every
         // Kubernetes mesh object, so a restored binding needs a mesh block to
@@ -1592,68 +1653,47 @@ fn contain_k8s_virtual_service_bindings(
     }
 }
 
-/// Outcome of [`bind_k8s_mesh_revision_publication`]: the revision that must
-/// stamp this publication, an optional owned override of the translation to
-/// publish in the candidate's place, and whether mesh content was withheld.
+/// Outcome of [`bind_k8s_mesh_revision_publication`].
 struct K8sMeshRevisionBinding {
-    /// `None` when the candidate translation publishes exactly as it arrived,
-    /// which is every ordinary reconcile. Only a retention needs an owned,
-    /// edited copy, so the common path borrows the candidate instead of
-    /// deep-cloning the whole `GatewayConfig` to hand back an unmodified one —
-    /// the same reason [`publish_k8s_reconcile`] gates its FIPS composition on
-    /// enforcement rather than composing unconditionally.
-    translation: Option<GatewayConfig>,
+    /// The revision that must stamp this publication.
     revision: Option<MeshConfigRevision>,
-    /// The candidate mesh could not be published under the sequence available
-    /// for it, so the last accepted mesh is serving instead.
+    /// What mesh slices keep carrying under `revision`, when the translation's
+    /// own content cannot be published under it. `None` on every ordinary
+    /// reconcile.
     ///
-    /// Retention is CORRECT but must be BRIEF: the data plane is running older
-    /// mesh content than the cluster describes for as long as it lasts. The
-    /// caller turns this into a
-    /// [`K8sConfigRevisionTracker::request_evidence_refresh`], which is the only
-    /// way a quiet scope's watermark — and therefore the aggregate minimum —
-    /// can move before the idle relist window elapses.
-    retained_mesh: bool,
+    /// Withholding is CORRECT but must be BRIEF: the mesh data planes run older
+    /// content than the cluster describes for as long as it lasts. The caller
+    /// turns this into a [`K8sConfigRevisionTracker::request_evidence_refresh`],
+    /// which is the only way a quiet scope's watermark — and therefore the
+    /// aggregate minimum — can move before the idle relist window elapses.
+    slice_source: Option<Arc<GatewayConfig>>,
 }
 
 impl K8sMeshRevisionBinding {
-    /// Publish the candidate as-is under `revision`.
+    /// Slices carry the translation's own content under `revision`.
     fn released(revision: Option<MeshConfigRevision>) -> Self {
         Self {
-            translation: None,
             revision,
-            retained_mesh: false,
-        }
-    }
-
-    /// Withhold the candidate mesh: publish the candidate's non-mesh fields
-    /// carrying the previously accepted mesh, still stamped with the sequence
-    /// that mesh was accepted under. The one place the candidate is cloned.
-    fn retaining(
-        translation: &GatewayConfig,
-        previous: &AcceptedK8sOverlay,
-        previous_revision: &MeshConfigRevision,
-    ) -> Self {
-        let mut effective = translation.clone();
-        retain_previously_accepted_k8s_mesh(&mut effective, previous);
-        Self {
-            translation: Some(effective),
-            revision: Some(previous_revision.clone()),
-            retained_mesh: true,
+            slice_source: None,
         }
     }
 }
 
-/// Bind the mesh snapshot that may leave this CP to the authoritative
-/// Kubernetes config revision (issue #3611).
+/// Bind what mesh slices may carry to the authoritative Kubernetes config
+/// revision (issue #3611).
 ///
 /// `K8sConfigRevisionTracker::publish` may retain/republish an equal scalar
 /// while `do_reconcile` has already evolved the reflector snapshot (incomplete
-/// evidence, or a complete aggregate MIN pinned by a quiet scope). Broadcasting
-/// that divergent mesh under the old scalar is exactly what
-/// `MeshRevisionGate` must reject as `divergent_content`. The producer therefore
-/// keeps the last accepted mesh until the sequence advances, and reports the
-/// retention so the caller can request the evidence that would let it advance.
+/// evidence, or a complete aggregate MIN pinned by a quiet scope). Sending
+/// changed content under the old scalar is exactly what `MeshRevisionGate` must
+/// reject as `divergent_content`, and a mesh data plane that rejects a slice
+/// ends its stream and gets the same slice again on the next one. The producer
+/// therefore keeps the last published content for slices until the sequence
+/// advances, and reports it so the caller can request the evidence that would
+/// let it advance.
+///
+/// The content is the mesh block AND the routes that ride slices: an edit of
+/// one VirtualService `http[]` rule changes nothing else.
 ///
 /// Decision happens only at the publication boundary; callers must invoke this
 /// inside [`CpPublicationGate`].
@@ -1662,109 +1702,67 @@ fn bind_k8s_mesh_revision_publication(
     translation: &GatewayConfig,
     mesh_revision: Option<&MeshConfigRevision>,
 ) -> K8sMeshRevisionBinding {
-    let Some(previous) = previous else {
-        // Unversioned bootstrap / disabled authority: no prior scalar exists
-        // to bind. A present malformed value is retained for the existing
+    let Some((previous, previous_revision)) = previous.and_then(|previous| {
+        let revision = previous.mesh_revision.as_ref()?;
+        revision.is_well_formed().then_some((previous, revision))
+    }) else {
+        // Unversioned bootstrap, disabled authority, or the first established
+        // sequence after unversioned publication: no prior scalar exists to
+        // bind. A present malformed value is retained for the existing
         // downstream validation boundary to reject rather than normalized.
         return K8sMeshRevisionBinding::released(mesh_revision.cloned());
     };
-    let Some(previous_revision) = previous
-        .mesh_revision
-        .as_ref()
-        .filter(|revision| revision.is_well_formed())
-    else {
-        // First established sequence after unversioned publication.
-        return K8sMeshRevisionBinding::released(mesh_revision.cloned());
-    };
-    // Every arm below that cannot authorize the candidate mesh retains the last
-    // accepted one AND reports it, so the caller can ask for the fresh
-    // convergence evidence that would let the sequence advance.
-    let Some(candidate_revision) = mesh_revision.filter(|revision| revision.is_well_formed())
-    else {
-        // Once a usable sequence is established, an absent or malformed claim
-        // cannot authorize different mesh content. The tracker is expected to
-        // retain its floor, but this publication boundary must fail closed if
-        // that invariant is ever violated.
-        return K8sMeshRevisionBinding::retaining(translation, previous, previous_revision);
-    };
-
-    match MeshConfigRevision::compare(Some(previous_revision), Some(candidate_revision)) {
-        MeshRevisionOrder::Newer | MeshRevisionOrder::Incomparable => {
-            // Sequence advanced (or a new ordering domain): release the newest
-            // mesh, including authoritative withdrawals.
-            K8sMeshRevisionBinding::released(Some(candidate_revision.clone()))
-        }
-        MeshRevisionOrder::Same => {
-            if k8s_published_mesh_content_matches(&previous.translation, translation) {
-                // Idempotent equal-revision republish.
-                K8sMeshRevisionBinding::released(Some(candidate_revision.clone()))
-            } else {
-                warn!(
-                    retained_sequence = previous_revision.sequence,
-                    "Kubernetes mesh content changed under an unchanged authoritative revision; \
-                     retaining the last accepted mesh snapshot and requesting fresh convergence \
-                     evidence so the sequence can advance"
-                );
-                K8sMeshRevisionBinding::retaining(translation, previous, previous_revision)
-            }
-        }
-        MeshRevisionOrder::Older => {
-            // A non-advancing claim cannot authorize different mesh content.
-            // The tracker floor normally prevents Older; fail closed anyway.
-            K8sMeshRevisionBinding::retaining(translation, previous, previous_revision)
-        }
-        MeshRevisionOrder::Unversioned | MeshRevisionOrder::Bootstrap => {
-            // Both inputs above are known well formed, so these outcomes would
-            // violate `MeshConfigRevision::compare`'s contract. Fail closed if
-            // that contract changes instead of treating this as bootstrap.
-            K8sMeshRevisionBinding::retaining(translation, previous, previous_revision)
-        }
+    let advanced = mesh_revision
+        .filter(|candidate| candidate.is_well_formed())
+        .filter(|candidate| {
+            matches!(
+                MeshConfigRevision::compare(Some(previous_revision), Some(candidate)),
+                MeshRevisionOrder::Newer | MeshRevisionOrder::Incomparable
+            )
+        });
+    if let Some(advanced) = advanced {
+        // Sequence advanced (or a new ordering domain): release the newest
+        // content, including authoritative withdrawals.
+        return K8sMeshRevisionBinding::released(Some(advanced.clone()));
+    }
+    // Every other claim cannot authorize changed content: an equal sequence, an
+    // older one (the tracker floor normally prevents it), or an absent or
+    // malformed one once a usable sequence is established.
+    if k8s_published_mesh_content_matches(&previous.translation, translation) {
+        return K8sMeshRevisionBinding::released(Some(previous_revision.clone()));
+    }
+    warn!(
+        retained_sequence = previous_revision.sequence,
+        "Kubernetes mesh content changed under an unchanged authoritative revision; mesh slices \
+         keep the content they were last published with, and fresh convergence evidence is \
+         requested so the sequence can advance"
+    );
+    K8sMeshRevisionBinding {
+        revision: Some(previous_revision.clone()),
+        slice_source: Some(published_mesh_slice_source(&previous.translation)),
     }
 }
 
-fn retain_previously_accepted_k8s_mesh(
-    effective: &mut GatewayConfig,
-    previous: &AcceptedK8sOverlay,
-) {
-    effective.mesh = previous.translation.mesh.clone();
-    effective.k8s_mesh_overlay = previous.translation.k8s_mesh_overlay.clone();
-
-    // GatewayConfig proxies/upstreams do not normally ride MeshSlice, but the
-    // slice builder deliberately carries matcher-bearing Istio
-    // VirtualService L4 routes. Retain that translator-owned subset too: a
-    // quiet informer scope can pin the aggregate revision while another scope
-    // has already changed a TCP/TLS route or weighted backend set. Publishing
-    // the new objects under the pinned scalar would make the DP's exact
-    // equal-revision content binding quarantine an otherwise healthy CP.
-    let previous_l4_proxies = mesh_slice_l4_proxies(&previous.translation)
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    let previous_l4_upstreams =
-        mesh_slice_l4_upstreams(&previous.translation, previous_l4_proxies.iter())
-            .into_iter()
-            .cloned()
-            .collect::<Vec<_>>();
-
-    effective
-        .proxies
-        .retain(|proxy| !is_mesh_slice_l4_proxy(proxy));
-    effective.proxies.extend(previous_l4_proxies);
-
-    // This prefix is reserved to the translator-owned upstreams carried beside
-    // the retained L4 proxies. Remove candidate orphan/withdrawn entries as
-    // well, both to avoid duplicate ids and to keep the retained overlay a
-    // coherent proxy+upstream snapshot.
-    effective
-        .upstreams
-        .retain(|upstream| !is_mesh_slice_l4_upstream(upstream));
-    effective.upstreams.extend(previous_l4_upstreams);
+/// The content mesh slices carry for an accepted translation, on its own.
+fn published_mesh_slice_source(accepted: &GatewayConfig) -> Arc<GatewayConfig> {
+    if let Some(source) = accepted.k8s_mesh_slice_source.as_ref() {
+        return Arc::clone(source);
+    }
+    let routes = slice_route_resources(accepted);
+    Arc::new(GatewayConfig {
+        mesh: accepted.mesh.clone(),
+        k8s_mesh_overlay: accepted.k8s_mesh_overlay.clone(),
+        proxies: routes.proxies.into_iter().cloned().collect(),
+        upstreams: routes.upstreams.into_iter().cloned().collect(),
+        plugin_configs: routes.plugin_configs.into_iter().cloned().collect(),
+        ..GatewayConfig::default()
+    })
 }
 
-/// Whether two translations carry the same mesh-slice content protected by
-/// [`MeshConfigRevision`].
+/// Whether mesh slices built from two translations carry the same content
+/// under one [`MeshConfigRevision`].
 ///
-/// Uses the shared canonical digest so producer retention and the data-plane
+/// Uses the shared canonical digest so the control plane and the data-plane
 /// equal-revision identity agree on semantic equality. Digests are compared,
 /// never logged. An uncomputable identity fails closed (not a match).
 fn k8s_published_mesh_content_matches(left: &GatewayConfig, right: &GatewayConfig) -> bool {
@@ -1777,68 +1775,34 @@ fn k8s_published_mesh_content_matches(left: &GatewayConfig, right: &GatewayConfi
     }
 }
 
-const MESH_SLICE_L4_UPSTREAM_ID_PREFIX: &str =
-    crate::proxy::stream_match::ISTIO_VS_L4_UPSTREAM_ID_PREFIX;
-
-fn is_mesh_slice_l4_proxy(proxy: &crate::config::types::Proxy) -> bool {
-    proxy
-        .id
-        .starts_with(crate::proxy::stream_match::ISTIO_VS_L4_PROXY_ID_PREFIX)
-        && proxy
-            .stream_match
-            .as_ref()
-            .is_some_and(|criteria| !criteria.is_empty())
-}
-
-fn is_mesh_slice_l4_upstream(upstream: &crate::config::types::Upstream) -> bool {
-    upstream.id.starts_with(MESH_SLICE_L4_UPSTREAM_ID_PREFIX)
-}
-
-fn mesh_slice_l4_proxies(config: &GatewayConfig) -> Vec<&crate::config::types::Proxy> {
-    config
-        .proxies
-        .iter()
-        .filter(|proxy| is_mesh_slice_l4_proxy(proxy))
-        .collect()
-}
-
-fn mesh_slice_l4_upstreams<'a, 'p>(
-    config: &'a GatewayConfig,
-    proxies: impl IntoIterator<Item = &'p crate::config::types::Proxy>,
-) -> Vec<&'a crate::config::types::Upstream> {
-    let referenced: BTreeSet<(&str, &str)> = proxies
-        .into_iter()
-        .filter_map(|proxy| {
-            proxy
-                .upstream_id
-                .as_deref()
-                .map(|upstream_id| (proxy.namespace.as_str(), upstream_id))
-        })
-        .collect();
-    config
-        .upstreams
-        .iter()
-        .filter(|upstream| {
-            is_mesh_slice_l4_upstream(upstream)
-                && referenced.contains(&(upstream.namespace.as_str(), upstream.id.as_str()))
-        })
-        .collect()
-}
-
 fn k8s_published_mesh_content_identity(config: &GatewayConfig) -> Option<[u8; 32]> {
-    let proxies = mesh_slice_l4_proxies(config);
-    let upstreams = mesh_slice_l4_upstreams(config, proxies.iter().copied());
+    let source = config.k8s_mesh_slice_source.as_deref().unwrap_or(config);
+    let routes = slice_route_resources(source);
 
     // Preserve array order exactly: MeshSlice content equality and its
     // canonical digest treat arrays as order-sensitive. The tuple contains
-    // precisely the Kubernetes-owned GatewayConfig fields that
-    // MeshSlice::from_gateway_config can serialize for any namespace.
+    // precisely the Kubernetes-owned content that
+    // `MeshSlice::from_gateway_config` can serialize for any namespace.
     crate::grpc::mesh_slice_drift::canonical_content_digest(&(
-        config.mesh.as_deref(),
-        proxies,
-        upstreams,
+        source.mesh.as_deref(),
+        carried_records(&routes.proxies)?,
+        carried_records(&routes.upstreams)?,
+        carried_records(&routes.plugin_configs)?,
     ))
     .ok()
+}
+
+/// `resources` as slices compare them: without the timestamps every
+/// translation stamps anew.
+fn carried_records<T: Serialize>(resources: &[&T]) -> Option<Vec<Value>> {
+    resources
+        .iter()
+        .map(|resource| {
+            let mut record = serde_json::to_value(resource).ok()?;
+            strip_carried_record_timestamps(&mut record);
+            Some(record)
+        })
+        .collect()
 }
 
 async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx: ReconcileContext) {
@@ -2534,6 +2498,9 @@ fn namespace_is_managed(namespace: &str, managed_namespaces: &BTreeSet<String>) 
 
 /// Compose the active snapshot with one Kubernetes translation.
 ///
+/// While slices wait for the next config revision, the translation also carries
+/// what they keep carrying until then, and so does the result.
+///
 /// Mesh state follows `k8s_config.k8s_mesh_overlay` (issue #2452):
 ///
 /// * [`K8sMeshOverlay::NoAuthority`] — Kubernetes is not a mesh source. Mesh
@@ -2585,9 +2552,34 @@ pub fn merge_k8s_translation(
     merged.known_namespaces = namespaces.into_iter().collect();
 
     merge_k8s_mesh_overlay(&mut merged, k8s_config);
+    merged.k8s_mesh_slice_source = k8s_config
+        .k8s_mesh_slice_source
+        .as_deref()
+        .map(|published| compose_k8s_mesh_slice_source(&merged, published));
 
     merged.normalize_fields();
     merged
+}
+
+/// Compose what mesh slices keep carrying
+/// ([`GatewayConfig::k8s_mesh_slice_source`]) with the snapshot it belongs to:
+/// its Kubernetes mesh objects are layered onto the same non-Kubernetes base as
+/// those of `merged`.
+fn compose_k8s_mesh_slice_source(
+    merged: &GatewayConfig,
+    published: &GatewayConfig,
+) -> Arc<GatewayConfig> {
+    let mut source = GatewayConfig {
+        mesh: merged.mesh.clone(),
+        k8s_mesh_overlay: merged.k8s_mesh_overlay.clone(),
+        proxies: published.proxies.clone(),
+        upstreams: published.upstreams.clone(),
+        plugin_configs: published.plugin_configs.clone(),
+        ..GatewayConfig::default()
+    };
+    merge_k8s_mesh_overlay(&mut source, published);
+    source.normalize_fields();
+    Arc::new(source)
 }
 
 /// Recompose `merged.mesh` from its non-Kubernetes base layer plus the
@@ -2753,8 +2745,18 @@ fn stable_config_value(config: &GatewayConfig) -> Value {
         "http_tls_listen_ports": &config.http_tls_listen_ports,
         "stream_tls_alpn_disabled_ports": &config.stream_tls_alpn_disabled_ports,
         "mesh": &config.mesh,
+        // Releasing withheld content changes nothing but this.
+        "mesh_slice_source": config.k8s_mesh_slice_source.as_deref().map(|source| {
+            serde_json::json!({
+                "mesh": &source.mesh,
+                "proxies": &source.proxies,
+                "upstreams": &source.upstreams,
+                "plugin_configs": &source.plugin_configs,
+            })
+        }),
     });
     strip_record_timestamps(&mut value);
+    strip_record_timestamps(&mut value["mesh_slice_source"]);
     sort_top_level_collection(&mut value, "proxies", "id");
     sort_top_level_collection(&mut value, "consumers", "id");
     sort_top_level_collection(&mut value, "plugin_configs", "id");

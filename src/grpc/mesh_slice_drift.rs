@@ -1364,6 +1364,7 @@ pub fn slice_content_digest(slice: &MeshSlice) -> Result<[u8; 32], MeshSliceDrif
     let mut canonical = slice.clone();
     canonical.version.clear();
     canonical.revision = None;
+    canonical.clear_carried_route_timestamps();
     canonical_content_digest(&canonical)
 }
 
@@ -1374,7 +1375,8 @@ pub fn slice_content_digest(slice: &MeshSlice) -> Result<[u8; 32], MeshSliceDrif
 /// not a whole `MeshSlice` — notably the post-validation remote-cluster
 /// endpoint set (issue #3611). Callers that need `MeshSlice` semantics must go
 /// through [`slice_content_digest`], which additionally clears the
-/// observability-only `version` and the ordering-only `revision`.
+/// observability-only `version`, the ordering-only `revision`, and the
+/// timestamps of carried routes, which every control plane stamps on its own.
 ///
 /// The error carries no payload data, so a digest failure can be surfaced
 /// without disclosing anything about the content that failed to canonicalize.

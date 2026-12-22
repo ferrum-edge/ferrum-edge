@@ -1,10 +1,11 @@
 //! Kubernetes producer mesh↔revision binding (issue #3611).
 //!
 //! `K8sConfigRevisionTracker::publish` can retain an equal scalar while
-//! reconcile evolves mesh content. The publication boundary must retain the
-//! last accepted mesh until the sequence advances — without weakening the
-//! data-plane `MeshRevisionGate`, and without letting a DB overlay recompose
-//! resurrect a withheld divergent candidate.
+//! reconcile evolves mesh content. Mesh slices must keep the content that
+//! scalar was published with until the sequence advances — without weakening
+//! the data-plane `MeshRevisionGate`, and without letting a DB overlay
+//! recompose release withheld content. Everything that is not a slice follows
+//! the current translation at once.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -158,6 +159,20 @@ fn revision(sequence: u64) -> MeshConfigRevision {
     MeshConfigRevision::new("k8s", sequence)
 }
 
+fn mesh_service_names(config: &GatewayConfig) -> Vec<String> {
+    config
+        .mesh
+        .iter()
+        .flat_map(|mesh| &mesh.services)
+        .map(|service| service.name.clone())
+        .collect()
+}
+
+/// The names of the mesh services slices built from `config` carry.
+fn slice_mesh_service_names(config: &GatewayConfig) -> Vec<String> {
+    mesh_service_names(config.k8s_mesh_slice_source.as_deref().unwrap_or(config))
+}
+
 struct Harness {
     gate: CpPublicationGate,
     config_arc: Arc<ArcSwap<GatewayConfig>>,
@@ -217,34 +232,21 @@ impl Harness {
         self.revision_tracker.stats().evidence_refresh_requests
     }
 
+    /// The mesh services the accepted overlay keeps for slices.
     fn overlay_mesh_service_names(&self) -> Vec<String> {
         let slot = self.overlay_slot.load_full();
         let overlay = slot.as_ref().as_ref().expect("overlay must be accepted");
-        overlay
-            .translation
-            .mesh
-            .as_ref()
-            .map(|mesh| {
-                mesh.services
-                    .iter()
-                    .map(|service| service.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        slice_mesh_service_names(&overlay.translation)
     }
 
+    /// The mesh services slices of the live snapshot carry.
     fn live_mesh_service_names(&self) -> Vec<String> {
-        self.config_arc
-            .load()
-            .mesh
-            .as_ref()
-            .map(|mesh| {
-                mesh.services
-                    .iter()
-                    .map(|service| service.name.clone())
-                    .collect()
-            })
-            .unwrap_or_default()
+        slice_mesh_service_names(&self.config_arc.load())
+    }
+
+    /// The mesh services of the live snapshot itself, which ConfigSync sends.
+    fn config_sync_mesh_service_names(&self) -> Vec<String> {
+        mesh_service_names(&self.config_arc.load())
     }
 
     fn overlay_revision(&self) -> Option<MeshConfigRevision> {
@@ -276,14 +278,22 @@ fn equal_revision_with_changed_mesh_retains_prior_mesh() {
     assert_eq!(harness.live_mesh_service_names(), vec!["svc-a".to_string()]);
 
     let divergent = authoritative_translation("gwapi-route-a", "svc-b");
-    // Equal scalar + changed mesh: retain prior mesh. Non-mesh identical → no
-    // content change to broadcast, but the overlay must still hold svc-a.
-    assert!(harness.publish(&divergent, Some(&revision(664))).is_none());
+    // Equal scalar + changed mesh: slices keep the prior mesh. ConfigSync has
+    // no revision to bind it to and gets the new one.
+    let slice = harness.live_slice();
+    assert!(harness.publish(&divergent, Some(&revision(664))).is_some());
     assert_eq!(
         harness.overlay_mesh_service_names(),
         vec!["svc-a".to_string()]
     );
     assert_eq!(harness.live_mesh_service_names(), vec!["svc-a".to_string()]);
+    assert_eq!(
+        harness.config_sync_mesh_service_names(),
+        vec!["svc-b".to_string()]
+    );
+    assert!(harness.live_slice().content_eq(&slice));
+    // The same translation again changes nothing.
+    assert!(harness.publish(&divergent, Some(&revision(664))).is_none());
     assert_eq!(harness.overlay_revision(), Some(revision(664)));
     assert_eq!(harness.config_arc.load().mesh_revision, Some(revision(664)));
 }
@@ -372,10 +382,13 @@ fn equal_revision_retains_slice_carried_l4_proxy_and_upstream_until_advance() {
 
     let mut divergent = authoritative_translation("gwapi-route-a", "svc-a");
     add_slice_carried_l4_route(&mut divergent, "team-b", "10.0.0.20");
-    assert!(
-        harness.publish(&divergent, Some(&revision(50))).is_none(),
-        "equal revision must withhold changed slice-carried L4 content"
+    assert!(harness.publish(&divergent, Some(&revision(50))).is_some());
+    let live = harness.config_arc.load_full();
+    assert_eq!(
+        live.upstreams[0].targets[0].host, "10.0.0.20",
+        "data planes outside the mesh do not wait for the revision"
     );
+    assert_eq!(live.upstreams.len(), 1);
 
     let retained_slice = harness.live_slice();
     assert!(
@@ -415,7 +428,7 @@ fn db_overlay_recomposition_cannot_publish_withheld_divergent_mesh() {
     assert!(harness.publish(&first, Some(&revision(664))).is_some());
 
     let divergent = authoritative_translation("gwapi-route-a", "svc-withheld");
-    assert!(harness.publish(&divergent, Some(&revision(664))).is_none());
+    assert!(harness.publish(&divergent, Some(&revision(664))).is_some());
 
     let mut db_reload = GatewayConfig::default();
     db_reload.proxies.push(make_proxy("db-proxy", "ferrum"));
@@ -425,18 +438,13 @@ fn db_overlay_recomposition_cannot_publish_withheld_divergent_mesh() {
         "DB resources must compose"
     );
     assert_eq!(
-        composed
-            .mesh
-            .as_ref()
-            .map(|mesh| {
-                mesh.services
-                    .iter()
-                    .map(|service| service.name.clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
+        slice_mesh_service_names(&composed),
         vec!["svc-a".to_string()],
-        "DB recomposition must use the retained overlay mesh, not the withheld candidate"
+        "slices of a DB recomposition must not carry the withheld candidate"
+    );
+    assert_eq!(
+        mesh_service_names(&composed),
+        vec!["svc-withheld".to_string()]
     );
     assert_eq!(composed.mesh_revision, Some(revision(664)));
 }
@@ -466,7 +474,7 @@ fn missing_revision_after_versioned_publication_retains_prior_mesh() {
     assert!(harness.publish(&first, Some(&revision(100))).is_some());
 
     let divergent = authoritative_translation("gwapi-route-a", "svc-withheld");
-    assert!(harness.publish(&divergent, None).is_none());
+    assert!(harness.publish(&divergent, None).is_some());
     assert_eq!(
         harness.overlay_mesh_service_names(),
         vec!["svc-a".to_string()]
@@ -499,7 +507,7 @@ fn retained_equal_revision_mesh_requests_fresh_convergence_evidence() {
     );
 
     let divergent = authoritative_translation("gwapi-route-a", "svc-b");
-    assert!(harness.publish(&divergent, Some(&revision(664))).is_none());
+    assert!(harness.publish(&divergent, Some(&revision(664))).is_some());
     assert_eq!(
         harness.live_mesh_service_names(),
         vec!["svc-a".to_string()],
@@ -545,7 +553,42 @@ fn missing_revision_retention_requests_fresh_convergence_evidence() {
     assert!(harness.publish(&first, Some(&revision(100))).is_some());
 
     let divergent = authoritative_translation("gwapi-route-a", "svc-withheld");
-    assert!(harness.publish(&divergent, None).is_none());
+    assert!(harness.publish(&divergent, None).is_some());
     assert_eq!(harness.live_mesh_service_names(), vec!["svc-a".to_string()]);
     assert_eq!(harness.evidence_refresh_requests(), 1);
+}
+
+/// An edit that was withheld and then taken back leaves slices where they were,
+/// so there is nothing left to wait for.
+#[test]
+fn a_reverted_edit_stops_waiting_for_a_revision() {
+    let harness = Harness::new();
+    let first = authoritative_translation("gwapi-route-a", "svc-a");
+    assert!(harness.publish(&first, Some(&revision(100))).is_some());
+    let slice = harness.live_slice();
+
+    let edited = authoritative_translation("gwapi-route-a", "svc-b");
+    assert!(harness.publish(&edited, Some(&revision(100))).is_some());
+    assert_eq!(harness.evidence_refresh_requests(), 1);
+
+    assert!(harness.publish(&first, Some(&revision(100))).is_some());
+    assert_eq!(harness.evidence_refresh_requests(), 1);
+    assert!(harness.config_arc.load().k8s_mesh_slice_source.is_none());
+    assert!(harness.live_slice().content_eq(&slice));
+}
+
+/// Content that waits longer than one edit is replaced by the newest one when
+/// the revision advances, and never by one in between.
+#[test]
+fn slices_skip_edits_that_were_never_released() {
+    let harness = Harness::new();
+    let publish = |service: &str, sequence: u64| {
+        let translation = authoritative_translation("gwapi-route-a", service);
+        let _ = harness.publish(&translation, Some(&revision(sequence)));
+        harness.live_mesh_service_names()
+    };
+    assert_eq!(publish("svc-a", 100), ["svc-a"]);
+    assert_eq!(publish("svc-b", 100), ["svc-a"]);
+    assert_eq!(publish("svc-c", 100), ["svc-a"]);
+    assert_eq!(publish("svc-c", 101), ["svc-c"]);
 }

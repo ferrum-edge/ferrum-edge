@@ -811,6 +811,31 @@ impl MeshHttpRouteSet {
                 .is_empty()
             && self.service_waypoint_attachments.is_empty()
     }
+
+    /// Whether both sets carry the same routes, whatever the timestamps of
+    /// their records say.
+    fn content_eq(&self, other: &Self) -> bool {
+        // Exhaustive: a new field has to be compared as well.
+        let Self {
+            proxies,
+            upstreams,
+            plugin_configs,
+            authorized_cross_namespace_targets,
+            cross_namespace_destination_workloads,
+            cross_namespace_destination_policies,
+            cross_namespace_destination_request_authentications,
+            service_waypoint_attachments,
+        } = self;
+        carried_records_eq(proxies, &other.proxies)
+            && carried_records_eq(upstreams, &other.upstreams)
+            && carried_records_eq(plugin_configs, &other.plugin_configs)
+            && *authorized_cross_namespace_targets == other.authorized_cross_namespace_targets
+            && *cross_namespace_destination_workloads == other.cross_namespace_destination_workloads
+            && *cross_namespace_destination_policies == other.cross_namespace_destination_policies
+            && *cross_namespace_destination_request_authentications
+                == other.cross_namespace_destination_request_authentications
+            && *service_waypoint_attachments == other.service_waypoint_attachments
+    }
 }
 
 /// One carried route admitted for one Service bound to a ServiceWaypoint
@@ -1204,6 +1229,21 @@ pub fn node_waypoint_destination_peer_authentications(
 }
 
 impl MeshSlice {
+    /// Drop the timestamps of every carried route record, which
+    /// [`Self::content_eq`] ignores as well.
+    pub(crate) fn clear_carried_route_timestamps(&mut self) {
+        let records = self
+            .virtual_service_l4_proxies
+            .iter_mut()
+            .chain(&mut self.virtual_service_l4_upstreams)
+            .chain(&mut self.http_routes.proxies)
+            .chain(&mut self.http_routes.upstreams)
+            .chain(&mut self.http_routes.plugin_configs);
+        for record in records {
+            strip_carried_record_timestamps(record);
+        }
+    }
+
     /// Refuse a slice whose NodeWaypoint capture inventory is incomplete.
     ///
     /// A slice that names capture destinations must also prove that their
@@ -1238,7 +1278,8 @@ impl MeshSlice {
         Ok(())
     }
 
-    /// Compare mesh-slice content while ignoring the transport version stamp.
+    /// Compare mesh-slice content while ignoring the transport version stamp and
+    /// the timestamps of carried route records.
     ///
     /// MeshSubscribe uses this to suppress no-op updates. Keep the comparison
     /// beside the struct so future fields are considered when the model grows.
@@ -1271,13 +1312,19 @@ impl MeshSlice {
             // re-broadcast and the DP stops deferring to (or starts deferring
             // to) its local labels; omitting it would keep the stale precedence.
             && self.labels_ambiguous == other.labels_ambiguous
-            && self.virtual_service_l4_proxies == other.virtual_service_l4_proxies
-            && self.virtual_service_l4_upstreams == other.virtual_service_l4_upstreams
+            && carried_records_eq(
+                &self.virtual_service_l4_proxies,
+                &other.virtual_service_l4_proxies,
+            )
+            && carried_records_eq(
+                &self.virtual_service_l4_upstreams,
+                &other.virtual_service_l4_upstreams,
+            )
             // A VirtualService HTTP route edit or withdrawal (issue #7233) can
             // leave every other field unchanged; it must re-apply so the
             // NodeWaypoint stops serving the stale route and its destination
             // policy scope.
-            && self.http_routes == other.http_routes
+            && self.http_routes.content_eq(&other.http_routes)
             && self.workloads == other.workloads
             && self.ambient_udp_source_workloads == other.ambient_udp_source_workloads
             && self.destination_rule_host_exclusions == other.destination_rule_host_exclusions
@@ -1692,6 +1739,9 @@ impl MeshSlice {
         // authoritative revision, so a DP comparing two CPs' slices compares
         // their config generations rather than their wall clocks.
         let revision = config.mesh_revision.clone();
+        // The content that revision was published with, when the snapshot has
+        // moved on. A subscriber's filtered view already took it over.
+        let config = config.k8s_mesh_slice_source.as_deref().unwrap_or(config);
         let virtual_service_l4_proxy_candidates: Vec<&Proxy> = config
             .proxies
             .iter()
@@ -2395,7 +2445,8 @@ impl MeshSlice {
                         pre_hosts.insert(host);
                     }
                 };
-                for upstream in &config.upstreams {
+                let route_resources = slice_route_resources(config);
+                for upstream in route_resources.upstreams {
                     if upstream
                         .id
                         .starts_with(VIRTUAL_SERVICE_HTTP_ROUTE_UPSTREAM_ID_PREFIX)
@@ -2405,13 +2456,13 @@ impl MeshSlice {
                         }
                     }
                 }
-                for proxy in &config.proxies {
+                for proxy in route_resources.proxies {
                     if crate::modes::mesh::config::is_virtual_service_http_route_proxy_id(&proxy.id)
                     {
                         insert_host(&proxy.backend_host);
                     }
                 }
-                for plugin in &config.plugin_configs {
+                for plugin in route_resources.plugin_configs {
                     if plugin.plugin_name == "mesh_route_dispatch"
                         && plugin
                             .id
@@ -7674,6 +7725,144 @@ fn portless_authority_rewrite_names_multi_port_service(
 /// Id prefix shared by every route plugin the K8s translator attaches to a
 /// VirtualService HTTP route (`istio-vs-mrd-`, `istio-vs-cors-`, …).
 pub(crate) const VIRTUAL_SERVICE_HTTP_ROUTE_PROXY_PLUGIN_PREFIX: &str = "istio-vs-";
+
+/// Whether a proxy with this id is of a kind a slice can carry: a VirtualService
+/// HTTP or L4 route, or a Service-attached (GAMMA) route.
+pub(crate) fn is_slice_route_proxy_id(id: &str) -> bool {
+    crate::modes::mesh::config::is_virtual_service_http_route_proxy_id(id)
+        || id.starts_with(crate::proxy::stream_match::ISTIO_VS_L4_PROXY_ID_PREFIX)
+}
+
+/// Whether an upstream with this id is of a kind a slice can carry.
+pub(crate) fn is_slice_route_upstream_id(id: &str) -> bool {
+    id.starts_with(VIRTUAL_SERVICE_HTTP_ROUTE_UPSTREAM_ID_PREFIX)
+        || id.starts_with(crate::proxy::stream_match::ISTIO_VS_L4_UPSTREAM_ID_PREFIX)
+}
+
+/// The proxies, upstreams and plugin configs of a [`GatewayConfig`] that can
+/// ride a slice, in configuration order.
+pub(crate) struct SliceRouteResources<'a> {
+    pub(crate) proxies: Vec<&'a Proxy>,
+    pub(crate) upstreams: Vec<&'a crate::config::types::Upstream>,
+    pub(crate) plugin_configs: Vec<&'a crate::config::types::PluginConfig>,
+}
+
+/// Everything in `config` besides its mesh block that
+/// [`MeshSlice::from_gateway_config`] reads for any subscriber: the HTTP routes
+/// a [`MeshConfig::virtual_service_http_routes`] binding lists with their
+/// plugins, the VirtualService L4 routes, and the upstreams both name.
+///
+/// The control plane binds this content to the published mesh revision, so a
+/// slice must not start to read a resource this function leaves out.
+pub(crate) fn slice_route_resources(config: &GatewayConfig) -> SliceRouteResources<'_> {
+    let bound: HashSet<(&str, &str)> = config
+        .mesh
+        .iter()
+        .flat_map(|mesh| &mesh.virtual_service_http_routes)
+        .flat_map(|binding| {
+            binding
+                .proxy_ids
+                .iter()
+                .map(move |id| (binding.namespace.as_str(), id.as_str()))
+        })
+        .filter(|(_, id)| crate::modes::mesh::config::is_virtual_service_http_route_proxy_id(id))
+        .collect();
+    let proxies: Vec<&Proxy> = config
+        .proxies
+        .iter()
+        .filter(|proxy| {
+            bound.contains(&(proxy.namespace.as_str(), proxy.id.as_str()))
+                || (proxy
+                    .id
+                    .starts_with(crate::proxy::stream_match::ISTIO_VS_L4_PROXY_ID_PREFIX)
+                    && proxy
+                        .stream_match
+                        .as_ref()
+                        .is_some_and(|criteria| !criteria.is_empty()))
+        })
+        .collect();
+    let plugin_configs: Vec<&crate::config::types::PluginConfig> = config
+        .plugin_configs
+        .iter()
+        .filter(|plugin| {
+            plugin
+                .proxy_id
+                .as_deref()
+                .is_some_and(|proxy_id| bound.contains(&(plugin.namespace.as_str(), proxy_id)))
+        })
+        .collect();
+    let named: HashSet<(&str, &str)> = proxies
+        .iter()
+        .filter_map(|proxy| Some((proxy.namespace.as_str(), proxy.upstream_id.as_deref()?)))
+        .chain(
+            plugin_configs
+                .iter()
+                .filter(|plugin| plugin.plugin_name == "mesh_route_dispatch")
+                .flat_map(|plugin| {
+                    mesh_route_dispatch_rule_upstream_ids(&plugin.config)
+                        .into_iter()
+                        .map(move |id| (plugin.namespace.as_str(), id))
+                }),
+        )
+        .collect();
+    let upstreams = config
+        .upstreams
+        .iter()
+        .filter(|upstream| {
+            is_slice_route_upstream_id(&upstream.id)
+                && named.contains(&(upstream.namespace.as_str(), upstream.id.as_str()))
+        })
+        .collect();
+    SliceRouteResources {
+        proxies,
+        upstreams,
+        plugin_configs,
+    }
+}
+
+/// Record metadata that says nothing about what a carried route does. The
+/// Kubernetes translator stamps both anew on every pass.
+const CARRIED_RECORD_TIMESTAMPS: [&str; 2] = ["created_at", "updated_at"];
+
+fn is_carried_record_timestamp(key: &str) -> bool {
+    CARRIED_RECORD_TIMESTAMPS.contains(&key)
+}
+
+/// Whether two lists of carried route records are the same apart from their
+/// timestamps.
+fn carried_records_eq(left: &[serde_json::Value], right: &[serde_json::Value]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| carried_record_eq(left, right))
+}
+
+fn carried_record_eq(left: &serde_json::Value, right: &serde_json::Value) -> bool {
+    let (Some(left_fields), Some(right_fields)) = (left.as_object(), right.as_object()) else {
+        return left == right;
+    };
+    let content_len = |fields: &serde_json::Map<String, serde_json::Value>| {
+        fields
+            .keys()
+            .filter(|key| !is_carried_record_timestamp(key))
+            .count()
+    };
+    content_len(left_fields) == content_len(right_fields)
+        && left_fields
+            .iter()
+            .filter(|(key, _)| !is_carried_record_timestamp(key))
+            .all(|(key, value)| right_fields.get(key) == Some(value))
+}
+
+/// Drop the timestamps of one carried route record.
+pub(crate) fn strip_carried_record_timestamps(record: &mut serde_json::Value) {
+    if let Some(fields) = record.as_object_mut() {
+        for key in CARRIED_RECORD_TIMESTAMPS {
+            fields.remove(key);
+        }
+    }
+}
 
 fn service_host_aliases(name: &str, namespace: &str, cluster_domain: &str) -> Vec<String> {
     let name = name.trim().trim_end_matches('.').to_ascii_lowercase();

@@ -14,12 +14,16 @@
 //! left without a backend is answered with the `ReferenceGrant` 500. The proxy
 //! and its route-table slot stay, so its traffic never falls through to another
 //! route.
+//!
+//! The record also holds what [`super::admitted_routes`] needs to do the same
+//! for a route its Gateway no longer admits.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use tracing::warn;
 
+use super::admitted_routes::{AdmittedRoutes, withdraw_unadmitted_routes};
 use super::backend_ref::BackendKind;
 use super::gateway_api::gamma::is_gamma_route_proxy_id;
 use super::gateway_api::{self, ZERO_WEIGHT_BACKEND_HOST, ZERO_WEIGHT_BACKEND_PORT};
@@ -35,7 +39,7 @@ use crate::startup::sanitize_startup_scalar;
 use crate::udp_amplification::DEFAULT_UDP_AMPLIFICATION_FACTOR;
 
 const GATEWAY_API_GROUP: &str = "gateway.networking.k8s.io";
-const DISPATCH_PLUGIN_NAME: &str = "mesh_route_dispatch";
+pub(super) const DISPATCH_PLUGIN_NAME: &str = "mesh_route_dispatch";
 
 /// One `from` / `to` pair a `ReferenceGrant` permits.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -128,11 +132,12 @@ struct GrantedReferenceUse {
 }
 
 /// The grants of one translation, and every place in its configuration that
-/// depends on one.
+/// depends on one. Likewise for what Gateway listeners admit.
 #[derive(Debug, Clone, Default)]
 pub struct K8sGrantedReferences {
     grants: HashSet<ReferenceGrantPermission>,
     uses: Vec<GrantedReferenceUse>,
+    routes: AdmittedRoutes,
 }
 
 impl K8sGrantedReferences {
@@ -153,12 +158,12 @@ impl K8sGrantedReferences {
 
 /// `(kind, namespace, name)` of a route object. Dispatch rules name their
 /// source route without its API version.
-type RouteIdentity = (String, String, String);
+pub(super) type RouteIdentity = (String, String, String);
 /// Lowercase host and port, as normalization leaves them.
 type BackendAddress = (String, u16);
 type GrantedBackends = HashMap<RouteIdentity, HashMap<BackendAddress, Vec<GrantedReference>>>;
 
-fn route_identity(route: &K8sResourceKey) -> RouteIdentity {
+pub(super) fn route_identity(route: &K8sResourceKey) -> RouteIdentity {
     (
         route.kind.clone(),
         route.namespace.clone(),
@@ -279,7 +284,8 @@ impl K8sAccumulator {
         }
     }
 
-    /// The grants of this translation and where each granted reference landed.
+    /// The grants of this translation and where each granted reference landed,
+    /// and what its Gateway listeners admit and the routes served by that.
     ///
     /// Service-parent (GAMMA) route proxies are left out. Their mesh binding
     /// lists the targets they may reach in other namespaces, and the gate
@@ -301,6 +307,7 @@ impl K8sAccumulator {
         K8sGrantedReferences {
             grants: std::mem::take(&mut self.reference_grants),
             uses,
+            routes: self.take_admitted_routes(),
         }
     }
 
@@ -449,49 +456,71 @@ fn direct_destination(rule: &Value) -> Option<(&str, u16)> {
     Some((host, u16::try_from(port).ok()?))
 }
 
-/// Withdraw, from the resources `contained` restored for the contained
-/// namespaces, every reference that `current`'s grants no longer permit.
+/// What the publication gate does with the resources of one namespace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Containment {
+    /// They come from the new translation.
+    Published,
+    /// They were restored from the last accepted overlay. Whatever lost its
+    /// permission since is withdrawn from them.
+    Held,
+    /// They were restored and are kept exactly as they were accepted, because
+    /// a data plane would refuse the namespace with the withdrawals.
+    HeldUnedited,
+}
+
+/// Withdraw, from the resources `contained` restored for the held namespaces,
+/// every reference that `current`'s grants no longer permit, and every route
+/// that `current`'s Gateway listeners no longer admit.
 ///
-/// Returns the record that describes `contained`: the current grants, the uses
-/// of the namespaces that were not contained, and the restored uses that stay.
-/// It is stored beside the contained translation, so a namespace contained
-/// again is checked again. A withdrawn reference has no use left and does not
-/// come back before its namespace is published from a new translation.
-pub(crate) fn withdraw_revoked_references(
+/// Returns the record that describes `contained`: the current grants and
+/// listeners, the uses and routes of the namespaces that are published, and the
+/// restored ones that stay. It is stored beside the contained translation, so a
+/// namespace held again is checked again. A withdrawn reference or route has no
+/// entry left and does not come back before its namespace is published from a
+/// new translation.
+pub(crate) fn withdraw_unpermitted_resources(
     contained: &mut GatewayConfig,
     current: &K8sGrantedReferences,
     previous: Option<&K8sGrantedReferences>,
-    contained_namespace: &dyn Fn(&str) -> bool,
+    containment: &dyn Fn(&str) -> Containment,
 ) -> K8sGrantedReferences {
     let mut record = K8sGrantedReferences {
         grants: current.grants.clone(),
         uses: current
             .uses
             .iter()
-            .filter(|entry| !contained_namespace(&entry.namespace))
+            .filter(|entry| containment(&entry.namespace) == Containment::Published)
             .cloned()
             .collect(),
+        routes: withdraw_unadmitted_routes(
+            contained,
+            &current.routes,
+            previous.map(|previous| &previous.routes),
+            containment,
+        ),
     };
     let mut verdicts: HashMap<&GrantedReference, bool> = HashMap::new();
     let mut revoked: Vec<&GrantedReferenceUse> = Vec::new();
-    for entry in previous
-        .into_iter()
-        .flat_map(|previous| &previous.uses)
-        .filter(|entry| contained_namespace(&entry.namespace))
-    {
+    for entry in previous.into_iter().flat_map(|previous| &previous.uses) {
+        let containment = containment(&entry.namespace);
+        if containment == Containment::Published {
+            continue;
+        }
         let permitted = entry.references.iter().any(|reference| {
             *verdicts
                 .entry(reference)
                 .or_insert_with(|| current.permits(reference))
         });
-        if permitted {
+        if permitted || containment == Containment::HeldUnedited {
             record.uses.push(entry.clone());
         } else {
             revoked.push(entry);
         }
     }
     if !revoked.is_empty() {
-        let mut withdrawal = Withdrawal::new(contained);
+        let mut withdrawal =
+            Withdrawal::new(contained, gateway_api::backend_ref_not_permitted_fault());
         for entry in revoked {
             if withdrawal.withdraw(entry) {
                 log_withdrawal(entry);
@@ -521,8 +550,10 @@ fn log_withdrawal(entry: &GrantedReferenceUse) {
 type ResourceId = (String, String);
 
 /// Edits the restored resources of one contained translation in place.
-struct Withdrawal<'a> {
+pub(super) struct Withdrawal<'a> {
     config: &'a mut GatewayConfig,
+    /// The dispatch-rule fault that answers a request nothing serves any more.
+    fault: Value,
     /// Positions in `config`. Nothing is removed from these collections while
     /// they are in use.
     proxies: HashMap<ResourceId, usize>,
@@ -538,7 +569,7 @@ struct Withdrawal<'a> {
 }
 
 impl<'a> Withdrawal<'a> {
-    fn new(config: &'a mut GatewayConfig) -> Self {
+    pub(super) fn new(config: &'a mut GatewayConfig, fault: Value) -> Self {
         let mut proxies = HashMap::new();
         for (position, proxy) in config.proxies.iter().enumerate() {
             proxies
@@ -563,6 +594,7 @@ impl<'a> Withdrawal<'a> {
         }
         Self {
             config,
+            fault,
             proxies,
             upstreams,
             dispatch_plugins,
@@ -693,8 +725,48 @@ impl<'a> Withdrawal<'a> {
             return false;
         };
         rule["destination"] = no_backend_destination();
-        refuse_requests_of_rule(rule);
+        refuse_requests_of_rule(rule, &self.fault);
         self.edited_plugins.insert(position);
+        true
+    }
+
+    /// Withdraw everything one route serves through one proxy: `rules` are the
+    /// positions of its dispatch rules, and `owns_default` says whether the
+    /// proxy's default backend is this route's. What its rules did to a request
+    /// besides naming a backend (a redirect, a header filter) goes too. `false`
+    /// when the restored resources have no such proxy.
+    pub(super) fn withdraw_route(
+        &mut self,
+        namespace: &str,
+        proxy_id: &str,
+        rules: &[usize],
+        owns_default: bool,
+    ) -> bool {
+        let id = (namespace.to_string(), proxy_id.to_string());
+        let Some(&position) = self.proxies.get(&id) else {
+            return false;
+        };
+        if let Some(&plugin_position) = self.dispatch_plugins.get(&id)
+            && let Some(dispatch_rules) = self
+                .config
+                .plugin_configs
+                .get_mut(plugin_position)
+                .and_then(dispatch_rules_mut)
+        {
+            for &index in rules {
+                if let Some(rule) = dispatch_rules.get_mut(index) {
+                    let matched = rule.get("match").cloned().unwrap_or_else(|| json!({}));
+                    *rule = refusing_rule(matched, &self.fault);
+                }
+            }
+            self.edited_plugins.insert(plugin_position);
+        }
+        if owns_default && let Some(proxy) = self.config.proxies.get_mut(position) {
+            proxy.upstream_id = None;
+            proxy.backend_host = ZERO_WEIGHT_BACKEND_HOST.to_string();
+            proxy.backend_port = ZERO_WEIGHT_BACKEND_PORT;
+            self.proxies_without_default.insert(position);
+        }
         true
     }
 
@@ -718,7 +790,7 @@ impl<'a> Withdrawal<'a> {
         true
     }
 
-    fn finish(mut self) {
+    pub(super) fn finish(mut self) {
         self.withdraw_listener_certificates();
         self.refuse_requests_of_drained_upstreams();
         for position in std::mem::take(&mut self.proxies_without_default) {
@@ -726,7 +798,7 @@ impl<'a> Withdrawal<'a> {
         }
         for position in std::mem::take(&mut self.edited_plugins) {
             if let Some(plugin) = self.config.plugin_configs.get_mut(position) {
-                bound_dispatch_config(plugin);
+                bound_dispatch_config(plugin, &self.fault);
             }
         }
     }
@@ -790,7 +862,7 @@ impl<'a> Withdrawal<'a> {
                     .and_then(Value::as_str)
                     .is_some_and(|id| drained.contains(&(namespace.clone(), id.to_string())));
                 if uses_drained_upstream {
-                    refuse_requests_of_rule(rule);
+                    refuse_requests_of_rule(rule, &self.fault);
                     self.edited_plugins.insert(position);
                 }
             }
@@ -833,7 +905,7 @@ impl<'a> Withdrawal<'a> {
                 return;
             }
             if let Some(rules) = dispatch_rules_mut(plugin) {
-                rules.push(refuse_every_request_rule());
+                rules.push(refusing_rule(json!({}), &self.fault));
                 self.edited_plugins.insert(plugin_position);
             }
             return;
@@ -841,7 +913,7 @@ impl<'a> Withdrawal<'a> {
         let Some(plugin) = mesh_route_dispatch_plugin_from_rules(
             &id.1,
             &id.0,
-            vec![refuse_every_request_rule()],
+            vec![refusing_rule(json!({}), &self.fault)],
             false,
         ) else {
             return;
@@ -862,32 +934,34 @@ fn no_backend_destination() -> Value {
     })
 }
 
-/// Answer every request the rule matches with the `ReferenceGrant` 500. A
-/// redirect already answers them without a backend.
-fn refuse_requests_of_rule(rule: &mut Value) {
+/// Answer every request the rule matches with `fault`. A redirect already
+/// answers them without a backend.
+fn refuse_requests_of_rule(rule: &mut Value, fault: &Value) {
     let redirects = rule.get("redirect").is_some_and(Value::is_object);
     if !redirects {
-        rule["fault"] = gateway_api::backend_ref_not_permitted_fault();
+        rule["fault"] = fault.clone();
     }
 }
 
-fn refuse_every_request_rule() -> Value {
+/// A rule that does nothing but answer the requests `matched` selects with
+/// `fault`. An empty `matched` selects every request.
+fn refusing_rule(matched: Value, fault: &Value) -> Value {
     json!({
-        "match": {},
+        "match": matched,
         "destination": no_backend_destination(),
-        "fault": gateway_api::backend_ref_not_permitted_fault(),
+        "fault": fault,
     })
 }
 
 /// Refuse every request of a proxy whose dispatch configuration outgrew the
 /// plugin size limit through the edits. A data plane would reject it, which
-/// would keep the revoked references in service.
-fn bound_dispatch_config(plugin: &mut PluginConfig) {
+/// would keep what was withdrawn in service.
+fn bound_dispatch_config(plugin: &mut PluginConfig, fault: &Value) {
     let fits = serde_json::to_string(&plugin.config)
         .is_ok_and(|config| config.len() <= MAX_PLUGIN_CONFIG_SIZE);
     if !fits {
         plugin.config = json!({
-            "rules": [refuse_every_request_rule()],
+            "rules": [refusing_rule(json!({}), fault)],
             "reject_unmatched": false,
         });
     }
