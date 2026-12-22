@@ -585,7 +585,7 @@ async fn fixed_header_writers_undecide_only_the_headers_they_write() {
 async fn a_hidden_key_header_undecides_only_that_header() {
     let hidden = json!({"key_location": "header:X-API-Key", "hide_credentials": true});
     let plugins = [
-        built_in("key_auth", hidden),
+        built_in("key_auth", hidden.clone()),
         dispatch(json!([
             header_rule("x-soap-tier", "gold", Some(800)),
             header_rule("x-api-key", "batch", Some(9000)),
@@ -602,6 +602,18 @@ async fn a_hidden_key_header_undecides_only_that_header() {
         preview(&plugins, &request("/soap", &[])),
         Some(9000),
         "the stripped key header keeps its own rule a candidate"
+    );
+    let plugins = [
+        built_in("key_auth", hidden),
+        dispatch(json!([
+            header_rule("x_api_key", "batch", Some(9000)),
+            path_rule("/", Some(5000)),
+        ])),
+    ];
+    assert_eq!(
+        preview(&plugins, &request("/soap", &[])),
+        Some(9000),
+        "the strip also removes `x_api_key`, so a rule on it is a candidate"
     );
 }
 
