@@ -804,6 +804,49 @@ Dashboards, alerts and log queries that name the old ID (the `proxy_id` metric
 label and log field) need the new one, and per-proxy runtime state such as
 circuit breakers and passive health starts fresh under it.
 
+### Requests in an HTTP version the backend does not serve have their own error class
+
+The client's request picks the HTTP version the gateway speaks to the backend: a
+gRPC `Content-Type` needs HTTP/2, and other requests and WebSocket upgrades are
+sent as HTTP/1.1. When the backend accepts the connection but has never shown
+that it serves that version, the failure is now recorded as a property of the
+request:
+
+- `error_class` in transaction logs, alert rules and
+  `ferrum_requests_total{error_class}` is `backend_protocol_mismatch`. These
+  failures were `connection_refused` or `tls_error` for gRPC, and
+  `protocol_error` or another transport class for HTTP/1.1. The set of possible
+  values grows by one.
+- They no longer count toward the circuit breaker, passive health checks,
+  load-balancer penalties or adaptive concurrency.
+- A gRPC client gets `grpc-status` 12 (`UNIMPLEMENTED`) instead of 14
+  (`UNAVAILABLE`) when the backend is known not to speak HTTP/2. It stays 14
+  when the backend dropped the connection and has shown nothing so far. The HTTP
+  status of every other request is unchanged.
+
+Refused connections, DNS and certificate failures, timeouts, and plain HTTP/1.1
+requests that a backend drops without an answer are accounted for as before.
+There are two exceptions, both for a target that has only ever spoken the other
+version: an HTTP/2-only target that drops a plain request, and an HTTP/1.1-only
+target that lets a gRPC connection attempt time out. When a target starts to
+answer in another protocol than it did before, that counts as one failure, not
+one per request. [Error classification](error_classification.md#http-version-mismatch)
+has the whole rule.
+
+**What to do:**
+
+- Exhaustive `error_class` lists in log pipelines need the new value. If an alert
+  or dashboard matched the old classes to find a route whose backend does not
+  serve the protocol its clients use, add `backend_protocol_mismatch`. The
+  circuit breaker no longer opens for such a route; fix the route.
+- A gRPC or WebSocket backend that has been broken since the gateway started, but
+  still accepts connections, is no longer charged for the connections it drops
+  until it has worked once. If you relied on the circuit breaker or passive
+  health for that case, configure an
+  [active health check](load_balancing.md#active-health-checks) on the upstream.
+- Clients that retry on 14 do not retry on 12. That is intended: the same call
+  cannot succeed against that backend.
+
 ### WebSocket upgrades are refused on routes with a serverless function or AI request guard
 
 **Breaking for routes that serve WebSocket traffic beside one of these
@@ -1605,6 +1648,43 @@ a ClusterIP Service (or split large endpoint sets across Services/routes so
 each upstream has at most 1000 targets), or split large merged rule sets across
 distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
 stays within 1 MiB.
+
+### Invalid mesh objects are refused one by one
+
+A mesh data plane refuses its whole slice when one object in it fails
+validation. The Kubernetes translator now applies those checks per object, so
+an object that used to be reported `FerrumAccepted=True` while data planes
+refused everything delivered with it is now `FerrumAccepted=False` with the
+reason, and every other object keeps updating. A refused AuthorizationPolicy,
+PeerAuthentication, RequestAuthentication or Sidecar is published as its
+fail-closed marker, as before.
+
+**What changed.**
+
+- `ServiceEntry`: a blank endpoint address, or `endpoints[]` under
+  `resolution: NONE` (the default when `resolution` is omitted), refuses that
+  ServiceEntry. `endpoints[]` under `resolution: DNS` is now supported: the
+  gateway dials the declared addresses and no longer resolves the host.
+- `AuthorizationPolicy` patterns that are not valid globs,
+  `RequestAuthentication` keys or URLs that `jwks_auth` cannot load, `Sidecar`
+  egress hosts that are not `namespace/host` patterns, and a `VirtualService`
+  whose derived route ids exceed 254 characters refuse that object.
+- `DestinationRule` `trafficPolicy.tls` that a node cannot apply (for example
+  `ISTIO_MUTUAL` on a node without a file-based SVID) used to refuse the slice.
+  The slice now applies, and only the destination, port or subset the setting
+  covers fails closed.
+- A `RequestAuthentication` whose `jwksUri` names an address the node's backend
+  egress policy denies used to refuse the slice. The slice now applies, and
+  every token of that issuer is rejected.
+
+**How to check.** Look for `FerrumAccepted=False` on Istio objects after the
+control plane is upgraded, for `ferrum_backend_tls_refusals_total{surface="slice_apply"}`,
+and for data-plane warnings that name a refused `trafficPolicy.tls` or a denied
+`jwksUri`.
+
+**How to fix.** Correct the field the condition names. For `ISTIO_MUTUAL` on an
+external destination, use `MUTUAL` with an explicit client certificate or give
+the node a file-based SVID.
 
 ### Idle pooled HTTP/2 connections are pinged
 

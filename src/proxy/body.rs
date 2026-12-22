@@ -3357,14 +3357,11 @@ pub struct SizeLimitedIncoming {
     /// A frontend HTTP/2 upload's EOF must be backed by the client's own
     /// END_STREAM. See [`SizeLimitedIncoming::with_h2_end_stream_required`].
     require_end_stream: bool,
-    /// Where an UNPUMPED adapter records why the client body it reads failed
-    /// (issue #6776). See [`SizeLimitedIncoming::with_client_fault_latch`].
-    client_fault: Option<Arc<crate::proxy::upload_pump::ClientUploadFaultLatch>>,
     /// The route's configured credential header locations, removed from a
     /// request TRAILERS frame. See
     /// [`SizeLimitedIncoming::with_trailer_credential_header_names`].
     trailer_credential_header_names: Option<Arc<Vec<String>>>,
-    /// Client-upload stall evidence for an UNPUMPED adapter. See
+    /// Client-upload stall and failure evidence for an UNPUMPED adapter. See
     /// [`SizeLimitedIncoming::with_unpumped_upload_wait`].
     unpumped_wait: Option<Arc<crate::proxy::upload_pump::UnpumpedUploadWait>>,
     /// Fires when the transport drops this adapter (upload EOF, error, or
@@ -3510,7 +3507,6 @@ impl SizeLimitedIncoming {
             grpc_scanner: None,
             auth_deadline: None,
             require_end_stream: false,
-            client_fault: None,
             trailer_credential_header_names: None,
             unpumped_wait: None,
             upload_end: None,
@@ -3544,7 +3540,6 @@ impl SizeLimitedIncoming {
             grpc_scanner: None,
             auth_deadline: None,
             require_end_stream: false,
-            client_fault: None,
             trailer_credential_header_names: None,
             unpumped_wait: None,
             upload_end: None,
@@ -3642,20 +3637,6 @@ impl SizeLimitedIncoming {
         self
     }
 
-    /// Record why the client body this adapter reads directly failed, as a
-    /// typed [`crate::proxy::upload_pump::ClientUploadFault`] (issue #6776).
-    /// Only for an adapter that no gateway-owned pump will feed: a pump
-    /// records the same verdict in its own terminal. The error itself is
-    /// never retained.
-    #[must_use]
-    pub(crate) fn with_client_fault_latch(
-        mut self,
-        latch: Arc<crate::proxy::upload_pump::ClientUploadFaultLatch>,
-    ) -> Self {
-        self.client_fault = Some(latch);
-        self
-    }
-
     /// Fire `guard`'s upload-end signal when the transport drops this adapter,
     /// which it does at upload EOF, on an upload error, or when it abandons the
     /// body. The sidecar mesh-mTLS native-gRPC header wait arms the operator
@@ -3669,11 +3650,12 @@ impl SizeLimitedIncoming {
     }
 
     /// Record, on every transport poll, whether the client's body had a frame
-    /// ready ([`crate::proxy::upload_pump::UnpumpedUploadWait`]), and move the
-    /// client body into the wait's custody so the dispatcher can release it.
-    /// Only for an adapter that no gateway-owned pump will feed: a pump keeps
-    /// the same evidence itself, and an adapter over a pumped source would
-    /// report the bridge, not the client.
+    /// ready, and why that body failed if it did
+    /// ([`crate::proxy::upload_pump::UnpumpedUploadWait`]), and move the client
+    /// body into the wait's custody so the dispatcher can release it. Only for
+    /// an adapter that no gateway-owned pump will feed: a pump keeps the same
+    /// evidence itself, and an adapter over a pumped source would report the
+    /// bridge, not the client. The client's error itself is never retained.
     #[must_use]
     pub(crate) fn with_unpumped_upload_wait(
         mut self,
@@ -3839,8 +3821,8 @@ pub(crate) fn direct_h2_uses_limit_adapter(
 /// The hot path still tallies frames into a plain `u64`; this notify is
 /// signaled once at EOS / error / cancel / Drop, not per DATA frame.
 ///
-/// It also carries the passthrough upload's client-upload stall evidence
-/// (`crate::proxy::upload_pump::UnpumpedUploadWait`): this arm has no pump,
+/// It also carries the passthrough upload's client-upload stall and failure
+/// evidence (`crate::proxy::upload_pump::UnpumpedUploadWait`): this arm has no pump,
 /// and the latch is the one per-request object it already shares with the
 /// dispatcher, so the evidence costs no extra allocation on this hot path.
 /// For the same reason it holds the client body until the transport first
@@ -3868,8 +3850,8 @@ impl DirectH2BytesLatch {
         }
     }
 
-    /// The passthrough upload's client-upload stall evidence, and the client
-    /// body until the transport's first poll.
+    /// The passthrough upload's client-upload stall and failure evidence, and
+    /// the client body until the transport's first poll.
     pub(crate) fn upload_wait(&self) -> &crate::proxy::upload_pump::UnpumpedUploadWait {
         &self.upload_wait
     }
@@ -4081,12 +4063,18 @@ impl http_body::Body for DirectH2RequestBody {
                         Poll::Ready(Some(Ok(frame)))
                     }
                     Poll::Ready(Some(Err(e))) => {
+                        latch.upload_wait().record_client_failure(&e);
                         publish_passthrough_request_bytes(observed, *seen, published, latch);
                         Poll::Ready(Some(Err(e.into())))
                     }
                     Poll::Ready(None) => {
+                        let truncated =
+                            *require_end_stream && !http_body::Body::is_end_stream(&*inner);
+                        if truncated {
+                            latch.upload_wait().record_client_truncation();
+                        }
                         publish_passthrough_request_bytes(observed, *seen, published, latch);
-                        if *require_end_stream && !http_body::Body::is_end_stream(&*inner) {
+                        if truncated {
                             return Poll::Ready(Some(Err(h2_upload_reset_error())));
                         }
                         latch.upload_wait().record_end();
@@ -4311,6 +4299,14 @@ impl http_body::Body for SizeLimitedIncoming {
                         wait.record_end();
                     }
                 }
+                // Nothing can follow a trailer section, so the upload is
+                // complete here. The transport drops the body once it has
+                // taken the trailers, and an HTTP/1.1 chunked body does not
+                // report end of stream after yielding them, so `Drop` alone
+                // would read a complete upload as an abandoned one.
+                if frame.is_trailers() {
+                    this.signal_completion(RequestBodyOutcome::Completed);
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             // A release that landed after the check above took the body out
@@ -4325,10 +4321,8 @@ impl http_body::Body for SizeLimitedIncoming {
                 Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(Some(Err(e))) => {
-                if let Some(latch) = this.client_fault.as_ref() {
-                    latch.record(crate::proxy::upload_pump::client_upload_error_fault(
-                        e.as_ref(),
-                    ));
+                if let Some(wait) = this.unpumped_wait.as_deref() {
+                    wait.record_client_failure(e.as_ref());
                 }
                 this.signal_completion(RequestBodyOutcome::Errored);
                 Poll::Ready(Some(Err(e)))
@@ -4337,10 +4331,8 @@ impl http_body::Body for SizeLimitedIncoming {
             // already ran this check against the original client body, and
             // reports end of stream once it ended cleanly.
             Poll::Ready(None) if this.require_end_stream && !this.inner.is_end_stream() => {
-                if let Some(latch) = this.client_fault.as_ref() {
-                    // A missing END_STREAM without a reset the client sent is
-                    // not proof it left (issue #6776).
-                    latch.record(crate::proxy::upload_pump::ClientUploadFault::Malformed);
+                if let Some(wait) = this.unpumped_wait.as_deref() {
+                    wait.record_client_truncation();
                 }
                 this.signal_completion(RequestBodyOutcome::Errored);
                 Poll::Ready(Some(Err(h2_upload_reset_error())))
@@ -4753,12 +4745,25 @@ impl http_body::Body for CountingIncoming {
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(Some(Err(e))) => {
+                // A release that landed after the check above took the body out
+                // from under this poll: the gateway's own doing, not a client
+                // fault.
+                if let Some(wait) = this.unpumped_wait.as_deref()
+                    && !wait.client_body_released()
+                {
+                    wait.record_client_failure(e.as_ref());
+                }
+                Poll::Ready(Some(Err(e)))
+            }
             // See `SizeLimitedIncoming::with_h2_end_stream_required` (issue
             // #6022). A pumped source already ran this check against the
             // original client body, and reports end of stream once it ended
             // cleanly.
             Poll::Ready(None) if this.require_end_stream && !this.inner.is_end_stream() => {
+                if let Some(wait) = this.unpumped_wait.as_deref() {
+                    wait.record_client_truncation();
+                }
                 Poll::Ready(Some(Err(h2_upload_reset_error())))
             }
             Poll::Ready(None) => {

@@ -657,6 +657,140 @@ async fn stalled_streaming_upload_does_not_open_the_circuit_breaker() {
     }
 }
 
+/// A client that ends its own upload early is not a backend failure on either
+/// HTTP/1.1 dispatcher (the direct pool and reqwest), with the gateway-owned
+/// upload pump (a live `backend_write_timeout_ms`) and without one. A client
+/// that half-closes mid-body may still be reading, so it is answered `400`; one
+/// whose connection resets is gone, and only the access log sees its `499`.
+/// One charged `503` is seeded under `failure_threshold: 2`, so the streak
+/// tells a neutral outcome from both a failure and a success.
+#[tokio::test]
+#[ignore]
+async fn client_aborted_http1_upload_does_not_open_the_circuit_breaker() {
+    for (direct_h1, write_timeout_ms) in [
+        ("true", 30_000u64),
+        ("false", 30_000),
+        ("true", 0),
+        ("false", 0),
+    ] {
+        let case = format!("direct_h1={direct_h1} write_timeout_ms={write_timeout_ms}");
+        let request_count = Arc::new(AtomicU32::new(0));
+        let (backend_port, _backend) = start_complete_body_backend(request_count.clone()).await;
+        let proxy_id = "proxy-cb-aborted-upload";
+        let config = json!({
+            "version": "1",
+            "proxies": [{
+                "id": proxy_id,
+                "listen_path": "/cb-aborted",
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": backend_port,
+                "strip_listen_path": true,
+                "backend_read_timeout_ms": 20000,
+                "backend_write_timeout_ms": write_timeout_ms,
+                "circuit_breaker": {
+                    "failure_threshold": 2,
+                    "timeout_seconds": 60,
+                    "success_threshold": 1
+                }
+            }],
+            "consumers": [],
+            "upstreams": [],
+            "plugin_configs": [{
+                "id": "access-log",
+                "plugin_name": "stdout_logging",
+                "config": {},
+                "scope": "global",
+                "enabled": true
+            }]
+        });
+        let mut gateway = TestGateway::builder()
+            .mode_file(serde_yaml::to_string(&config).expect("serialize abort config"))
+            .log_level("debug")
+            .env("FERRUM_POOL_HTTP1_DIRECT", direct_h1)
+            .capture_output()
+            .spawn()
+            .await
+            .expect("start gateway");
+        let client = reqwest::Client::new();
+        let seeded = client
+            .post(gateway.proxy_url("/cb-aborted/fail"))
+            .body("0123456789")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seeded.status().as_u16(), 503, "{case}");
+        let streak = ("closed".to_string(), 1);
+        assert_eq!(
+            breaker_streak(&client, &gateway, proxy_id).await,
+            streak,
+            "{case}: the seeded 503 is one charged failure"
+        );
+
+        for reset in [false, true] {
+            let mut upload = tokio::net::TcpStream::connect(("127.0.0.1", gateway.proxy_port))
+                .await
+                .unwrap();
+            upload
+                .write_all(
+                    b"POST /cb-aborted/upload HTTP/1.1\r\nHost: localhost\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                )
+                .await
+                .unwrap();
+            // Let the exchange reach the backend, which waits for the rest.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if reset {
+                upload.set_zero_linger().expect("set abortive close");
+                drop(upload);
+                // The log line may carry the summary as an escaped string.
+                let client_closed = |logs: &str| {
+                    logs.replace('\\', "")
+                        .contains("\"response_status_code\":499")
+                };
+                let logs = gateway
+                    .wait_for_captured_output(client_closed, Duration::from_secs(15))
+                    .await
+                    .expect("read gateway output");
+                assert!(
+                    client_closed(&logs),
+                    "{case}: a reset client connection is a client-closed request: {logs}"
+                );
+            } else {
+                upload.shutdown().await.expect("half-close the upload");
+                let response = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    read_one_http1_response(&mut upload),
+                )
+                .await
+                .expect("the half-closed client still gets its response");
+                assert!(
+                    response.starts_with("HTTP/1.1 400"),
+                    "{case}: an upload the client cut short is the client's failure: {response}"
+                );
+            }
+            assert_eq!(
+                breaker_streak(&client, &gateway, proxy_id).await,
+                streak,
+                "{case} reset={reset}: neither a backend failure nor a backend success"
+            );
+        }
+
+        let next = client
+            .post(gateway.proxy_url("/cb-aborted/upload"))
+            .body("0123456789")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            next.status().as_u16(),
+            200,
+            "{case}: the healthy backend must keep serving"
+        );
+        gateway.shutdown();
+    }
+}
+
 /// The HTTP/3 streaming bridge carries the same rule as the HTTP/1.1 and
 /// HTTP/2 dispatchers: an HTTP/3 client that opens an upload, sends one DATA
 /// frame and stops is answered `408` (health-neutral) when the response-header
@@ -1034,6 +1168,700 @@ async fn slow_upload_to_an_http3_backend_keeps_the_full_response_head_wait() {
             harness.captured_combined().unwrap_or_default()
         );
     }
+}
+
+// ============================================================================
+// Requests in an HTTP version the backend does not serve
+// ============================================================================
+
+/// What a fixture backend serves.
+#[derive(Clone, Copy, Debug)]
+enum Serves {
+    /// HTTP/1.1: `200` to every request, and the `505` such servers answer an
+    /// HTTP/2 connection preface with.
+    Http1,
+    /// As [`Self::Http1`], but it closes on an HTTP/2 preface without a reply.
+    Http1ClosingOnPreface,
+    /// HTTP/2 only: a gRPC `OK` for every call. It sends its `SETTINGS` as soon
+    /// as it accepts, as HTTP/2 servers do.
+    Http2,
+    /// As [`Self::Http2`], but it accepts once the client has sent a byte, so
+    /// its `SETTINGS` always answer the request.
+    Http2AfterFirstByte,
+    /// HTTP/2 over TLS only. A client that agrees no ALPN protocol completes the
+    /// TLS handshake and is then disconnected.
+    Http2OverTls,
+}
+
+struct FixtureBackend {
+    port: u16,
+    /// gRPC attempts that reached it: calls served over HTTP/2, or HTTP/2
+    /// prefaces that an HTTP/1.1 backend turned away.
+    grpc_attempts: Arc<AtomicU32>,
+    /// While set, every connection is closed as soon as it is accepted.
+    down: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl FixtureBackend {
+    async fn start(serves: Serves) -> Self {
+        let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let grpc_attempts = Arc::new(AtomicU32::new(0));
+        let down = Arc::new(AtomicBool::new(false));
+        let tls = matches!(serves, Serves::Http2OverTls).then(http2_tls_acceptor);
+        let task = tokio::spawn({
+            let grpc_attempts = grpc_attempts.clone();
+            let down = down.clone();
+            async move {
+                while let Ok((socket, _)) = listener.accept().await {
+                    if down.load(Ordering::SeqCst) {
+                        drop(socket);
+                        continue;
+                    }
+                    let grpc_attempts = grpc_attempts.clone();
+                    let tls = tls.clone();
+                    tokio::spawn(async move {
+                        match (serves, tls) {
+                            (_, Some(tls)) => {
+                                serve_http2_over_tls(socket, tls, grpc_attempts).await;
+                            }
+                            (Serves::Http2AfterFirstByte, _) => {
+                                if matches!(socket.peek(&mut [0_u8; 1]).await, Ok(1)) {
+                                    serve_http2(socket, grpc_attempts).await;
+                                }
+                            }
+                            (Serves::Http1 | Serves::Http1ClosingOnPreface, _) => {
+                                serve_http1(socket, serves, &grpc_attempts).await;
+                            }
+                            _ => serve_http2(socket, grpc_attempts).await,
+                        }
+                    });
+                }
+            }
+        });
+        Self {
+            port,
+            grpc_attempts,
+            down,
+            task,
+        }
+    }
+
+    fn set_down(&self, down: bool) {
+        self.down.store(down, Ordering::SeqCst);
+    }
+
+    fn grpc_attempts(&self) -> u32 {
+        self.grpc_attempts.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for FixtureBackend {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Finish a fixture exchange: half-close, then drain until the gateway closes,
+/// so unread bytes cannot turn the close into a reset that overtakes the answer.
+async fn half_close_and_drain(
+    mut stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+) {
+    let _ = stream.shutdown().await;
+    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+}
+
+async fn serve_http1(mut socket: tokio::net::TcpStream, serves: Serves, grpc_attempts: &AtomicU32) {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        match socket.read_u8().await {
+            Ok(byte) => head.push(byte),
+            Err(_) => return,
+        }
+    }
+    let is_preface = head.starts_with(b"PRI ");
+    if is_preface {
+        grpc_attempts.fetch_add(1, Ordering::SeqCst);
+    }
+    let answer: &[u8] = match (is_preface, serves) {
+        (true, Serves::Http1ClosingOnPreface) => b"",
+        (true, _) => {
+            b"HTTP/1.1 505 HTTP Version Not Supported\r\n\
+              Connection: close\r\nContent-Length: 0\r\n\r\n"
+        }
+        (false, _) => b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+    };
+    if socket.write_all(answer).await.is_ok() {
+        half_close_and_drain(socket).await;
+    }
+}
+
+/// Run an HTTP/2 server on `io` until either side ends the connection.
+async fn run_http2_server(
+    io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    grpc_attempts: Arc<AtomicU32>,
+) {
+    let service =
+        hyper::service::service_fn(move |_request: hyper::Request<hyper::body::Incoming>| {
+            grpc_attempts.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(
+                hyper::Response::builder()
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "0")
+                    .body(http_body_util::Full::new(bytes::Bytes::new())),
+            )
+        });
+    let _ = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+        .serve_connection(hyper_util::rt::TokioIo::new(io), service)
+        .await;
+}
+
+/// An HTTP/2 server on `socket`, behind a relay that outlives it: the server
+/// gives up on a client that speaks HTTP/1.x with that client's bytes unread,
+/// and closing the socket right then could reset it ahead of the `SETTINGS`.
+async fn serve_http2(socket: tokio::net::TcpStream, grpc_attempts: Arc<AtomicU32>) {
+    let (server_end, relay_end) = tokio::io::duplex(64 * 1024);
+    let (mut from_server, mut to_server) = tokio::io::split(relay_end);
+    let (mut from_client, mut to_client) = socket.into_split();
+    tokio::join!(
+        run_http2_server(server_end, grpc_attempts),
+        async {
+            let _ = tokio::io::copy(&mut from_server, &mut to_client).await;
+            let _ = to_client.shutdown().await;
+        },
+        async {
+            let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+            let _ = to_server.shutdown().await;
+            let _ = tokio::io::copy(&mut from_client, &mut tokio::io::sink()).await;
+        },
+    );
+}
+
+fn http2_tls_acceptor() -> tokio_rustls::TlsAcceptor {
+    let ca = crate::scaffolding::certs::TestCa::new("protocol-mismatch").expect("backend CA");
+    let (cert, key) = ca.valid().expect("backend leaf");
+    let config = crate::scaffolding::backends::TlsConfig::new(cert, key)
+        .with_alpn(vec![b"h2".to_vec()])
+        .build_server_config()
+        .expect("backend TLS config");
+    tokio_rustls::TlsAcceptor::from(Arc::new(config))
+}
+
+async fn serve_http2_over_tls(
+    socket: tokio::net::TcpStream,
+    tls: tokio_rustls::TlsAcceptor,
+    grpc_attempts: Arc<AtomicU32>,
+) {
+    let Ok(stream) = tls.accept(socket).await else {
+        return;
+    };
+    if stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]) {
+        run_http2_server(stream, grpc_attempts).await;
+    } else {
+        half_close_and_drain(stream).await;
+    }
+}
+
+/// A route whose breaker opens on the first charged failure and stays open for
+/// the rest of the test.
+fn hair_trigger_route(id: &str, backend_port: u16) -> serde_json::Value {
+    json!({
+        "id": id,
+        "listen_path": format!("/{id}"),
+        "backend_scheme": "http",
+        "backend_host": "127.0.0.1",
+        "backend_port": backend_port,
+        "strip_listen_path": true,
+        "backend_connect_timeout_ms": 2000,
+        "backend_read_timeout_ms": 5000,
+        "circuit_breaker": {
+            "failure_threshold": 1,
+            "timeout_seconds": 300,
+            "success_threshold": 1
+        }
+    })
+}
+
+async fn spawn_all_frontends_gateway(
+    proxies: Vec<serde_json::Value>,
+    upstreams: Vec<serde_json::Value>,
+) -> (TestGateway, u16) {
+    let config = json!({
+        "version": "1",
+        "proxies": proxies,
+        "consumers": [],
+        "upstreams": upstreams,
+        "plugin_configs": []
+    });
+    let gateway = TestGateway::builder()
+        .mode_file(crate::scaffolding::to_file_mode_yaml(&config))
+        .log_level("debug")
+        .env("FERRUM_ENABLE_HTTP3", "true")
+        .env_ephemeral_port("FERRUM_PROXY_HTTPS_PORT")
+        .env("FERRUM_FRONTEND_TLS_CERT_PATH", "tests/certs/server.crt")
+        .env("FERRUM_FRONTEND_TLS_KEY_PATH", "tests/certs/server.key")
+        .capture_output()
+        .spawn()
+        .await
+        .expect("start gateway");
+    let https_port = gateway
+        .env_port("FERRUM_PROXY_HTTPS_PORT")
+        .expect("harness-allocated HTTPS port");
+    (gateway, https_port)
+}
+
+/// Wait until the startup probe has classified the target on `port` with this
+/// `h2c` verdict.
+async fn wait_for_h2c_verdict(gateway: &TestGateway, port: u16, verdict: &str) {
+    let client = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let body: serde_json::Value = client
+            .get(gateway.admin_url("/backend-capabilities"))
+            .header("Authorization", gateway.auth_header())
+            .send()
+            .await
+            .expect("GET /backend-capabilities")
+            .json()
+            .await
+            .expect("capability JSON");
+        let classified = body["entries"].as_array().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry["key"]
+                    .as_str()
+                    .is_some_and(|key| key.contains(&format!("|{port}|")))
+                    && entry["grpc_transport"]["h2c"].as_str() == Some(verdict)
+            })
+        });
+        if classified {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "port {port} was never classified h2c={verdict}: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The HTTP version a test client reaches the gateway with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Frontend {
+    Http1,
+    Http2,
+    Http3,
+}
+
+const FRONTENDS: [Frontend; 3] = [Frontend::Http1, Frontend::Http2, Frontend::Http3];
+
+/// The route of `case` that only `frontend` uses, so each has its own breakers.
+fn frontend_route_id(case: &str, frontend: Frontend) -> String {
+    format!("cb-{case}-{frontend:?}").to_lowercase()
+}
+
+/// Whether [`send_through`] reports a served gRPC call: the status is in the
+/// trailers, or `0`.
+fn grpc_call_was_served(status: u16, grpc_status: Option<&str>) -> bool {
+    status == 200 && matches!(grpc_status, None | Some("0"))
+}
+
+/// Send one request through `frontend` and return `(status, grpc-status)`. A
+/// gRPC call is a POST of one empty message; anything else is a bare GET.
+async fn send_through(
+    frontend: Frontend,
+    gateway: &TestGateway,
+    https_port: u16,
+    path: &str,
+    grpc: bool,
+) -> (u16, Option<String>) {
+    let grpc_status = |headers: &http::HeaderMap| {
+        headers
+            .get("grpc-status")
+            .and_then(|status| status.to_str().ok())
+            .map(str::to_owned)
+    };
+    const EMPTY_MESSAGE: &[u8] = &[0, 0, 0, 0, 0];
+    if frontend == Frontend::Http3 {
+        let h3 = crate::scaffolding::clients::Http3Client::insecure().expect("h3 client");
+        let url = format!("https://localhost:{https_port}{path}");
+        if !grpc {
+            let response = h3.get(&url).await.expect("h3 GET");
+            return (response.status.as_u16(), grpc_status(&response.headers));
+        }
+        let mut stream = h3.open_grpc_stream(&url).await.expect("open h3 gRPC call");
+        // The gateway may answer before it reads the message.
+        let _ = stream
+            .send_raw_data(bytes::Bytes::from_static(EMPTY_MESSAGE))
+            .await;
+        let _ = stream.finish().await;
+        let (status, headers) = stream.recv_response().await.expect("h3 gRPC response");
+        return (status.as_u16(), grpc_status(&headers));
+    }
+    let builder = reqwest::Client::builder().no_proxy();
+    let client = match frontend {
+        Frontend::Http2 => builder.http2_prior_knowledge(),
+        _ => builder.http1_only(),
+    }
+    .build()
+    .expect("client");
+    let url = gateway.proxy_url(path);
+    let request = if grpc {
+        client
+            .post(&url)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(EMPTY_MESSAGE)
+    } else {
+        client.get(&url)
+    };
+    let response = request.send().await.expect("gateway response");
+    (response.status().as_u16(), grpc_status(response.headers()))
+}
+
+/// The status line of one HTTP/1.1 WebSocket upgrade through the gateway.
+async fn websocket_upgrade_status_line(gateway: &TestGateway, path: &str) -> String {
+    let url = gateway.proxy_url("");
+    let authority = url.trim_start_matches("http://").trim_end_matches('/');
+    let mut socket = tokio::net::TcpStream::connect(authority)
+        .await
+        .expect("connect to the gateway");
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\
+         Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    socket
+        .write_all(request.as_bytes())
+        .await
+        .expect("send the upgrade");
+    let mut line = Vec::new();
+    while !line.ends_with(b"\r\n") {
+        let byte = tokio::time::timeout(Duration::from_secs(15), socket.read_u8())
+            .await
+            .expect("the gateway must answer the upgrade")
+            .expect("upgrade response byte");
+        line.push(byte);
+    }
+    String::from_utf8_lossy(&line).trim_end().to_string()
+}
+
+/// The client's request picks the backend protocol: a gRPC `Content-Type` means
+/// HTTP/2, anything else HTTP/1.1. When the backend serves only the other one,
+/// the failed exchange describes the request. With `failure_threshold: 1` any
+/// charge would open the breaker for 300 s, so the next request of the right
+/// kind proves nothing was charged, for every frontend protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn a_request_in_the_wrong_http_version_does_not_open_the_circuit_breaker() {
+    let http1 = FixtureBackend::start(Serves::Http1).await;
+    let http2 = FixtureBackend::start(Serves::Http2AfterFirstByte).await;
+    let greeting = FixtureBackend::start(Serves::Http2).await;
+    let tls = FixtureBackend::start(Serves::Http2OverTls).await;
+    let mut tls_route = hair_trigger_route("cb-http2-tls", tls.port);
+    tls_route["backend_scheme"] = json!("https");
+    tls_route["backend_tls_verify_server_cert"] = json!(false);
+    let (mut gateway, https_port) = spawn_all_frontends_gateway(
+        vec![
+            hair_trigger_route("cb-http1-only", http1.port),
+            hair_trigger_route("cb-http2-only", http2.port),
+            hair_trigger_route("cb-http2-greeting", greeting.port),
+            tls_route,
+        ],
+        vec![],
+    )
+    .await;
+    wait_for_h2c_verdict(&gateway, http1.port, "unsupported").await;
+    for backend in [&http2, &greeting] {
+        wait_for_h2c_verdict(&gateway, backend.port, "supported").await;
+    }
+
+    for frontend in FRONTENDS {
+        // gRPC to the HTTP/1.1-only backend fails, then a plain request works.
+        let path = "/cb-http1-only/svc/Method";
+        let (_, grpc_status) = send_through(frontend, &gateway, https_port, path, true).await;
+        assert_eq!(
+            grpc_status.as_deref(),
+            Some("12"),
+            "{frontend:?}: gRPC cannot be served by an HTTP/1.1-only backend"
+        );
+        let (status, _) = send_through(frontend, &gateway, https_port, path, false).await;
+        assert_eq!(
+            status, 200,
+            "{frontend:?}: the HTTP/1.1-only backend must keep serving"
+        );
+
+        // The reverse: a plain request to an HTTP/2-only backend. HTTP/3 clients
+        // reach plaintext backends through a client that cannot report bytes
+        // which arrive before it has written the request, so that frontend uses
+        // the backend that waits for it.
+        let http2_routes: &[&str] = if frontend == Frontend::Http3 {
+            &["cb-http2-only"]
+        } else {
+            &["cb-http2-only", "cb-http2-greeting"]
+        };
+        for route in http2_routes {
+            let path = format!("/{route}/svc/Method");
+            let (status, _) = send_through(frontend, &gateway, https_port, &path, false).await;
+            assert_eq!(
+                status, 502,
+                "{frontend:?} {route}: an HTTP/2-only backend cannot answer HTTP/1.1"
+            );
+            let (status, grpc_status) =
+                send_through(frontend, &gateway, https_port, &path, true).await;
+            assert!(
+                grpc_call_was_served(status, grpc_status.as_deref()),
+                "{frontend:?} {route}: the backend must keep serving: {status} {grpc_status:?}"
+            );
+        }
+    }
+
+    // A WebSocket upgrade is an HTTP/1.1 request too. Over TLS, with no ALPN
+    // protocol agreed, an HTTP/2-only backend closes without an answer.
+    for route in ["cb-http2-only", "cb-http2-greeting", "cb-http2-tls"] {
+        let line = websocket_upgrade_status_line(&gateway, &format!("/{route}/ws")).await;
+        assert!(line.contains(" 502"), "{route}: upgrade answered {line:?}");
+        let (status, grpc_status) = send_through(
+            Frontend::Http2,
+            &gateway,
+            https_port,
+            &format!("/{route}/svc/Method"),
+            true,
+        )
+        .await;
+        assert!(
+            grpc_call_was_served(status, grpc_status.as_deref()),
+            "{route}: the backend must keep serving: {status} {grpc_status:?}"
+        );
+    }
+
+    let metrics = fresh_admin_metrics(&reqwest::Client::new(), &gateway).await;
+    for (proxy_id, port) in [
+        ("cb-http1-only", http1.port),
+        ("cb-http2-only", http2.port),
+        ("cb-http2-greeting", greeting.port),
+        ("cb-http2-tls", tls.port),
+    ] {
+        assert_eq!(
+            target_health(&metrics, proxy_id, port),
+            ("closed".to_string(), false),
+            "{proxy_id}: no request in the wrong HTTP version may be charged"
+        );
+    }
+    gateway.shutdown();
+}
+
+/// The counterpart: a refused connection counts whatever the request asked for,
+/// and so does a plain request that nothing answers. A gRPC request that a
+/// never-seen backend drops shows only that it does not serve HTTP/2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn a_backend_that_is_down_opens_the_circuit_breaker() {
+    let refused = reserve_refused_tcp_port().expect("reserve refused backend port");
+    let closing = FixtureBackend::start(Serves::Http1).await;
+    closing.set_down(true);
+
+    // One route per case, so each breaker sees exactly one request.
+    let mut proxies = Vec::new();
+    let mut cases = Vec::new();
+    for (case, port, grpc, state) in [
+        ("refused-grpc", refused.port, true, "open"),
+        ("refused-plain", refused.port, false, "open"),
+        ("closing-grpc", closing.port, true, "closed"),
+        ("closing-plain", closing.port, false, "open"),
+    ] {
+        for frontend in FRONTENDS {
+            let id = frontend_route_id(case, frontend);
+            proxies.push(hair_trigger_route(&id, port));
+            cases.push((id, port, frontend, grpc, state));
+        }
+    }
+    let (mut gateway, https_port) = spawn_all_frontends_gateway(proxies, vec![]).await;
+
+    for (id, _, frontend, grpc, _) in &cases {
+        let path = format!("/{id}/svc/Method");
+        let (status, grpc_status) =
+            send_through(*frontend, &gateway, https_port, &path, *grpc).await;
+        if *grpc {
+            assert_eq!(grpc_status.as_deref(), Some("14"), "{id}");
+        } else {
+            assert_eq!(status, 502, "{id}");
+        }
+    }
+
+    let metrics = fresh_admin_metrics(&reqwest::Client::new(), &gateway).await;
+    for (id, port, _, _, state) in &cases {
+        assert_eq!(target_health(&metrics, id, *port).0, *state, "{id}");
+    }
+    gateway.shutdown();
+}
+
+/// A gRPC request that meets a target which cannot serve it moves on to one that
+/// can. The target it leaves behind is charged and ejected only when it refused
+/// the connection, not when it serves another protocol.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn a_grpc_retry_moves_on_and_charges_only_a_target_that_is_down() {
+    let answering = FixtureBackend::start(Serves::Http1).await;
+    let closing = FixtureBackend::start(Serves::Http1ClosingOnPreface).await;
+    let grpc = FixtureBackend::start(Serves::Http2).await;
+    let refused = reserve_refused_tcp_port().expect("reserve refused backend port");
+    let left_behind = [
+        ("mixed-answering", answering.port, ("closed", false)),
+        ("mixed-closing", closing.port, ("closed", false)),
+        ("mixed-refused", refused.port, ("open", true)),
+    ];
+
+    let mut proxies = Vec::new();
+    let mut upstreams = Vec::new();
+    for frontend in FRONTENDS {
+        for (case, port, _) in left_behind {
+            let id = frontend_route_id(case, frontend);
+            let mut proxy = hair_trigger_route(&id, port);
+            proxy["upstream_id"] = json!(id);
+            proxy["retry"] = json!({
+                "max_retries": 3,
+                "retry_on_connect_failure": true,
+                "backoff": {"fixed": {"delay_ms": 10}},
+            });
+            proxies.push(proxy);
+            upstreams.push(json!({
+                "id": id,
+                "name": id,
+                "algorithm": "round_robin",
+                "targets": [
+                    {"host": "127.0.0.1", "port": port, "weight": 1},
+                    {"host": "127.0.0.1", "port": grpc.port, "weight": 1},
+                ],
+                "health_checks": {
+                    "passive": {
+                        "unhealthy_status_codes": [500, 502, 503, 504],
+                        "unhealthy_threshold": 1,
+                        "unhealthy_window_seconds": 60,
+                        "healthy_after_seconds": 600,
+                    }
+                },
+            }));
+        }
+    }
+    let (mut gateway, https_port) = spawn_all_frontends_gateway(proxies, upstreams).await;
+    // The startup probes reach the same backends; count only what follows.
+    for backend in [&answering, &closing] {
+        wait_for_h2c_verdict(&gateway, backend.port, "unsupported").await;
+    }
+    wait_for_h2c_verdict(&gateway, grpc.port, "supported").await;
+
+    for frontend in FRONTENDS {
+        let met_before = [answering.grpc_attempts(), closing.grpc_attempts()];
+        for (case, _, _) in left_behind {
+            let path = format!("/{}/svc/Method", frontend_route_id(case, frontend));
+            let served_before = grpc.grpc_attempts();
+            for call in 1..=4 {
+                let (status, grpc_status) =
+                    send_through(frontend, &gateway, https_port, &path, true).await;
+                assert!(
+                    grpc_call_was_served(status, grpc_status.as_deref()),
+                    "{path} call {call}: {status} {grpc_status:?}"
+                );
+            }
+            assert_eq!(
+                grpc.grpc_attempts(),
+                served_before + 4,
+                "{path}: every call must reach the gRPC target once"
+            );
+        }
+        for (backend, before) in [&answering, &closing].into_iter().zip(met_before) {
+            assert!(
+                backend.grpc_attempts() > before,
+                "{frontend:?}: round robin must offer a call to the target left behind"
+            );
+        }
+    }
+
+    let metrics = fresh_admin_metrics(&reqwest::Client::new(), &gateway).await;
+    for frontend in FRONTENDS {
+        for (case, port, (state, ejected)) in left_behind {
+            let id = frontend_route_id(case, frontend);
+            assert_eq!(
+                target_health(&metrics, &id, port),
+                (state.to_string(), ejected),
+                "{id}"
+            );
+        }
+    }
+    gateway.shutdown();
+}
+
+/// A half-open breaker lets one request through to learn whether the backend has
+/// recovered. A request in the wrong HTTP version cannot tell, so it must leave
+/// the breaker half-open and give its slot back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn a_request_in_the_wrong_http_version_leaves_a_half_open_breaker_undecided() {
+    let backend = FixtureBackend::start(Serves::Http1).await;
+    let proxies = FRONTENDS
+        .iter()
+        .map(|frontend| {
+            let mut route =
+                hair_trigger_route(&frontend_route_id("half-open", *frontend), backend.port);
+            route["circuit_breaker"]["timeout_seconds"] = json!(1);
+            route["circuit_breaker"]["half_open_max_requests"] = json!(1);
+            route
+        })
+        .collect();
+    let (mut gateway, https_port) = spawn_all_frontends_gateway(proxies, vec![]).await;
+    let client = reqwest::Client::new();
+
+    for frontend in FRONTENDS {
+        let id = frontend_route_id("half-open", frontend);
+        let path = format!("/{id}/svc/Method");
+        let plain = || async {
+            send_through(frontend, &gateway, https_port, &path, false)
+                .await
+                .0
+        };
+
+        backend.set_down(true);
+        assert_eq!(
+            plain().await,
+            502,
+            "{id}: the failure that opens the breaker"
+        );
+        assert_eq!(plain().await, 503, "{id}: the breaker must be open");
+        backend.set_down(false);
+
+        // The first call admitted after the recovery timeout is the trial.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let (_, grpc_status) = send_through(frontend, &gateway, https_port, &path, true).await;
+            if grpc_status.as_deref() == Some("12") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{id}: no call was admitted after the recovery timeout: {grpc_status:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(
+            target_health(
+                &fresh_admin_metrics(&client, &gateway).await,
+                &id,
+                backend.port
+            )
+            .0,
+            "half_open",
+            "{id}: the call says nothing about the backend"
+        );
+        assert_eq!(
+            plain().await,
+            200,
+            "{id}: the trial slot must be free again"
+        );
+    }
+    gateway.shutdown();
 }
 
 // ============================================================================
@@ -1445,8 +2273,29 @@ async fn breaker_streak(
     gateway: &TestGateway,
     proxy_id: &str,
 ) -> (String, u64) {
+    let metrics = fresh_admin_metrics(client, gateway).await;
+    let entry = metrics["circuit_breakers"]
+        .as_array()
+        .expect("admin metrics must carry a circuit_breakers array")
+        .iter()
+        .find(|breaker| breaker["proxy_id"] == proxy_id)
+        .unwrap_or_else(|| panic!("no circuit-breaker entry for {proxy_id}"));
+    (
+        entry["state"]
+            .as_str()
+            .expect("circuit-breaker state must be a string")
+            .to_string(),
+        entry["failure_count"]
+            .as_u64()
+            .expect("circuit-breaker failure_count must be a number"),
+    )
+}
+
+/// `/admin/metrics` from a snapshot built after this call started (see
+/// [`breaker_streak`]).
+async fn fresh_admin_metrics(client: &reqwest::Client, gateway: &TestGateway) -> serde_json::Value {
     let deadline = Instant::now() + Duration::from_secs(15);
-    let metrics: serde_json::Value = loop {
+    loop {
         let response = client
             .get(gateway.admin_url("/admin/metrics"))
             .header("Authorization", gateway.auth_header())
@@ -1464,29 +2313,44 @@ async fn breaker_streak(
             .is_some_and(|value| value == "miss");
         let metrics: serde_json::Value = response.json().await.unwrap();
         if fresh {
-            break metrics;
+            return metrics;
         }
         assert!(
             Instant::now() < deadline,
             "/admin/metrics never served a fresh snapshot"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-    let entry = metrics["circuit_breakers"]
+    }
+}
+
+/// The breaker state of `proxy_id` for its backend on `port`, and whether
+/// passive health has ejected that target. A breaker that the metrics do not
+/// list has never recorded anything.
+fn target_health(metrics: &serde_json::Value, proxy_id: &str, port: u16) -> (String, bool) {
+    let target = format!("127.0.0.1:{port}");
+    let state = metrics["circuit_breakers"]
         .as_array()
         .expect("admin metrics must carry a circuit_breakers array")
         .iter()
-        .find(|breaker| breaker["proxy_id"] == proxy_id)
-        .unwrap_or_else(|| panic!("no circuit-breaker entry for {proxy_id}"));
-    (
-        entry["state"]
-            .as_str()
-            .expect("circuit-breaker state must be a string")
-            .to_string(),
-        entry["failure_count"]
-            .as_u64()
-            .expect("circuit-breaker failure_count must be a number"),
-    )
+        .find(|breaker| {
+            // A route without an upstream has one breaker, which names no target.
+            breaker["proxy_id"] == proxy_id
+                && breaker["target"]
+                    .as_str()
+                    .is_none_or(|named| named == target)
+        })
+        .map_or("closed", |breaker| {
+            breaker["state"]
+                .as_str()
+                .expect("circuit-breaker state must be a string")
+        })
+        .to_string();
+    let ejected = metrics["health_check"]["unhealthy_targets"]
+        .as_array()
+        .expect("admin metrics must list the unhealthy targets")
+        .iter()
+        .any(|entry| entry["proxy_id"] == proxy_id && entry["target"] == target.as_str());
+    (state, ejected)
 }
 
 /// The named proxy's breaker state as the admin metrics report it.

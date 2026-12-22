@@ -171,6 +171,30 @@ pub enum ErrorClass {
     ///   trust rotation into a breaker-length outage for workloads that did
     ///   nothing wrong.
     TrustWithdrawn,
+    /// The backend accepted the connection but did not serve the HTTP version
+    /// the client's request selected, and has never shown that it does: a gRPC
+    /// `Content-Type` made the gateway open HTTP/2 to a backend that serves
+    /// HTTP/1.1, or a request without one (a WebSocket upgrade included) was
+    /// sent as HTTP/1.1 to a backend that serves only HTTP/2.
+    ///
+    /// The request picks the backend protocol, so this says what the client
+    /// asked for, not how the backend is doing. It is a
+    /// `client_side_no_backend_signal` class: no circuit-breaker failure, no
+    /// passive-health ding, no load-balancer penalty sample and no
+    /// adaptive-concurrency shrink. A backend that has served the version
+    /// before is charged as usual, and a refused, timed-out or unauthenticated
+    /// connection always keeps its own class and counts. So does a plain
+    /// HTTP/1.1 request that is dropped without an answer, unless the backend
+    /// is known to serve only HTTP/2.
+    ///
+    /// * gRPC over HTTP/2 to an HTTP/1.1 backend fails in the handshake, before
+    ///   any stream opens, so `request_reached_wire` is false and
+    ///   `retry_on_connect_failure` may rotate to a target that speaks HTTP/2.
+    /// * HTTP/1.1 to an HTTP/2-only backend fails after the request head was
+    ///   written. That dispatch keeps the wire facts of the transport error it
+    ///   saw (`connection_error = false`, `request_on_wire = true`), so a
+    ///   non-idempotent request is never replayed as a connect failure.
+    BackendProtocolMismatch,
     /// Catch-all for unclassified request errors.
     RequestError,
 }
@@ -198,6 +222,7 @@ impl ErrorClass {
             Self::DispatchPolicyRejected => "dispatch_policy_rejected",
             Self::BackendConnectionLimit => "backend_connection_limit",
             Self::TrustWithdrawn => "trust_withdrawn",
+            Self::BackendProtocolMismatch => "backend_protocol_mismatch",
             Self::RequestError => "request_error",
         }
     }
@@ -227,6 +252,7 @@ impl ErrorClass {
         Self::DispatchPolicyRejected,
         Self::BackendConnectionLimit,
         Self::TrustWithdrawn,
+        Self::BackendProtocolMismatch,
         Self::RequestError,
     ];
 }
@@ -298,14 +324,14 @@ pub const HTTP_METRICS_GATEWAY_ERROR_CLASSES: &[&str] = &[
 
 /// Closed `ferrum_requests_total{error_class}` vocabulary.
 ///
-/// Cardinality bound: **26** = [`ErrorClass::ALL`] (20) plus the six
+/// Cardinality bound: **27** = [`ErrorClass::ALL`] (21) plus the six
 /// tokens in [`HTTP_METRICS_GATEWAY_ERROR_CLASSES`].
 /// Values are compiled-in `&'static str` only — never an error message,
 /// never a client- or backend-influenced string. `X-Gateway-Error` stays
 /// on the coarser nine-token [`HTTP_OBSERVABILITY_ERROR_CLASSES`] set;
 /// map each granular class to its header token with
 /// [`x_gateway_error_token_for_class`].
-pub const HTTP_METRICS_ERROR_CLASS_BOUND: usize = 26;
+pub const HTTP_METRICS_ERROR_CLASS_BOUND: usize = 27;
 
 /// Map a backend-path HTTP status plus the pre-wire flag onto the closed
 /// `X-Gateway-Error` vocabulary. `None` for non-5xx without a connection
@@ -392,7 +418,7 @@ pub fn intern_http_metrics_error_class(value: &str) -> Option<&'static str> {
 /// HTTP `ferrum_requests_total{error_class}` label for one transaction.
 ///
 /// Closed set: [`ErrorClass::ALL`] (`as_str`) plus the six gateway-authored
-/// tokens. Cardinality bound: [`HTTP_METRICS_ERROR_CLASS_BOUND`] (26).
+/// tokens. Cardinality bound: [`HTTP_METRICS_ERROR_CLASS_BOUND`] (27).
 ///
 /// When an [`ErrorClass`] is present on a 5xx, the label is that class's
 /// `as_str` so `dns_lookup_error` stays distinguishable from
@@ -467,6 +493,11 @@ pub fn http_log_error_class(error_class: Option<ErrorClass>) -> Option<&'static 
 ///   bailed before the body was forwarded) it MAY override
 ///   `connection_error=true` explicitly. Default is conservative so we
 ///   never accidentally replay non-idempotent requests on a client cancel.
+/// - `BackendProtocolMismatch` — the gRPC handshake that produces it ends
+///   before any stream opens. The HTTP/1.1 dispatch that also produces it
+///   writes the request head first, so that dispatch derives
+///   `connection_error` from the transport error's own class instead of from
+///   this one.
 /// - `RequestError` — catch-all. Classified as "reached wire" because we
 ///   cannot prove the request never went on the wire. Errs on the side of
 ///   respecting `retryable_methods`.
@@ -481,6 +512,7 @@ pub fn request_reached_wire(error_class: ErrorClass) -> bool {
             | ErrorClass::ConnectionPoolError
             | ErrorClass::BackendConnectionLimit
             | ErrorClass::TrustWithdrawn
+            | ErrorClass::BackendProtocolMismatch
     )
 }
 
@@ -532,6 +564,7 @@ pub fn error_class_log_kind(class: ErrorClass) -> &'static str {
         ErrorClass::DispatchPolicyRejected => "dispatch_policy_rejected",
         ErrorClass::BackendConnectionLimit => "backend_connection_limit",
         ErrorClass::TrustWithdrawn => "trust_withdrawn",
+        ErrorClass::BackendProtocolMismatch => "backend_protocol_mismatch",
         ErrorClass::RequestError => "request_error",
     }
 }
@@ -701,6 +734,9 @@ pub fn classify_grpc_proxy_error(e: &crate::proxy::grpc_proxy::GrpcProxyError) -
         // head (GHSA-xcg4-wj3x-gjj2): never retried and backend-health neutral,
         // the same class the H1/H2 authorization placeholder carries.
         GrpcProxyError::AuthorizationExpired { .. } => ErrorClass::ClientDisconnect,
+        // The client's own request stream failed and hyper reset the backend
+        // stream because of it: never retried, and backend-health neutral.
+        GrpcProxyError::ClientUploadFailed { .. } => ErrorClass::ClientDisconnect,
         GrpcProxyError::BackendUnavailable {
             kind,
             message,
@@ -731,6 +767,16 @@ pub fn classify_grpc_proxy_error(e: &crate::proxy::grpc_proxy::GrpcProxyError) -
                 // disagreed with `is_connect_class` and broke the
                 // single-classifier-boundary invariant.)
                 GrpcBackendUnavailableKind::H2cHandshake => ErrorClass::ConnectionRefused,
+                // The peer accepted the connection, then answered in another
+                // protocol or ended it before HTTP/2 was established, and it
+                // has never completed HTTP/2. The client's gRPC `Content-Type`
+                // chose HTTP/2, so this is no evidence about the backend.
+                // Pre-wire like the handshake kinds above, so a
+                // connect-failure retry may still rotate to another target.
+                GrpcBackendUnavailableKind::ProtocolMismatch
+                | GrpcBackendUnavailableKind::ProtocolUnproven => {
+                    ErrorClass::BackendProtocolMismatch
+                }
                 GrpcBackendUnavailableKind::DnsResolution
                 | GrpcBackendUnavailableKind::InvalidServerName => ErrorClass::DnsLookupError,
                 GrpcBackendUnavailableKind::Connect => ErrorClass::ConnectionRefused,
@@ -1118,6 +1164,18 @@ pub(crate) fn rustls_error_from_chain<'a>(
         current = err.source();
     }
     None
+}
+
+/// Whether a backend TLS handshake failed because the peer accepted none of the
+/// ALPN protocols the gateway offered (RFC 7301 §3.2): the peer is up and
+/// serves something else. Error path only.
+pub(crate) fn error_is_alpn_refusal(e: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        rustls_error_from_chain(e),
+        Some(rustls::Error::AlertReceived(
+            rustls::AlertDescription::NoApplicationProtocol
+        ))
+    )
 }
 
 /// Map a typed rustls error onto the setup / post-connect boundary.
@@ -1564,6 +1622,111 @@ pub(crate) fn error_chain_is_protocol_nack(e: &(dyn StdError + 'static)) -> bool
             return true;
         }
         source = StdError::source(err);
+    }
+    false
+}
+
+/// Whether an HTTP/1.1 exchange failed because the backend's bytes are not an
+/// HTTP/1.x response at all: the parser found no `HTTP/1.` version where the
+/// status line belongs, or bytes arrived before any request was written, as an
+/// HTTP/2 server's opening `SETTINGS` does. The backend is up and sent
+/// something, which a refused, reset, or silent connection never does.
+///
+/// hyper has no public predicate for either case and `httparse` keeps the
+/// reason in an enum hyper maps away, so this compares the crates' fixed
+/// descriptions, which a unit test pins against the vendored versions. A
+/// drifted description only loses the refinement: the failure then keeps its
+/// transport class.
+///
+/// This is evidence about the bytes, not about the backend's health. A caller
+/// also needs to know whether the target has served HTTP/1.1; see
+/// `backend_dispatch::attribute_http1_dispatch_failure`. Error path only.
+pub fn error_is_non_http1_answer(error: &(dyn StdError + 'static)) -> bool {
+    use tokio_tungstenite::tungstenite::{Error as WsError, error::ProtocolError};
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if let Some(hyper_err) = err.downcast_ref::<hyper::Error>() {
+            let description = hyper_err.to_string();
+            if description == "invalid HTTP version parsed"
+                || description == "received unexpected message from connection"
+            {
+                return true;
+            }
+        }
+        if let Some(WsError::Protocol(ProtocolError::HttparseError(parse_err))) =
+            err.downcast_ref::<WsError>()
+        {
+            return parse_err.to_string() == "invalid HTTP version";
+        }
+        current = err.source();
+    }
+    false
+}
+
+/// Whether an HTTP/1.1 exchange ended because the backend closed or reset the
+/// connection, or dropped the request, before it sent an answer.
+///
+/// Only what happened after the TCP connection was accepted counts: an
+/// `io::Error` is read only inside the exchange's own `hyper` or WebSocket
+/// error, so a refused or reset dial is not one. A TLS alert, a certificate
+/// failure, a timeout, and an error of the client's own upload are not one
+/// either.
+///
+/// What a missing answer says about the backend depends on the request; see
+/// `backend_dispatch::attribute_http1_dispatch_failure`. Error path only.
+pub fn error_is_unanswered_close(error: &(dyn StdError + 'static)) -> bool {
+    use tokio_tungstenite::tungstenite::{Error as WsError, error::ProtocolError};
+    if rustls_error_in_chain(error) {
+        return false;
+    }
+    let mut current = Some(error);
+    let mut inside_exchange = false;
+    while let Some(err) = current {
+        if let Some(ws_err) = err.downcast_ref::<WsError>() {
+            return match ws_err {
+                WsError::Protocol(ProtocolError::HandshakeIncomplete) => true,
+                WsError::Io(io_err) => io_error_is_dropped_connection(io_err),
+                _ => false,
+            };
+        }
+        if let Some(hyper_err) = err.downcast_ref::<hyper::Error>() {
+            if hyper_err.is_user() || hyper_err.is_timeout() {
+                return false;
+            }
+            if hyper_err.is_incomplete_message() || hyper_err.is_canceled() || hyper_err.is_closed()
+            {
+                return true;
+            }
+            inside_exchange = true;
+        } else if inside_exchange && let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+            return io_error_is_dropped_connection(io_err);
+        }
+        current = err.source();
+    }
+    false
+}
+
+/// Whether the peer closed or reset an established connection.
+pub(crate) fn io_error_is_dropped_connection(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
+/// Whether a WebSocket upgrade failed because the backend answered it with an
+/// ordinary HTTP/1.x response instead of `101`.
+pub(crate) fn error_is_websocket_http_refusal(error: &(dyn StdError + 'static)) -> bool {
+    use tokio_tungstenite::tungstenite::Error as WsError;
+    let mut current = Some(error);
+    while let Some(err) = current {
+        if let Some(ws_err) = err.downcast_ref::<WsError>() {
+            return matches!(ws_err, WsError::Http(_));
+        }
+        current = err.source();
     }
     false
 }
@@ -2213,6 +2376,7 @@ mod tests {
             ErrorClass::ConnectionPoolError,
             ErrorClass::BackendConnectionLimit,
             ErrorClass::TrustWithdrawn,
+            ErrorClass::BackendProtocolMismatch,
         ] {
             assert!(
                 !request_reached_wire(class),

@@ -2097,9 +2097,9 @@ pub mod _test_support {
         ctx: &mut crate::plugins::RequestContext,
         end: PlainBridgeAttemptEndForTest,
     ) {
-        use crate::http3::cross_protocol::PlainAttemptEnd;
+        use crate::http3::cross_protocol::{PlainAttemptEnd, PlainExchangeFailure};
         let client_upload_stalled = matches!(end, PlainBridgeAttemptEndForTest::ClientUploadStall);
-        let end: PlainAttemptEnd<reqwest::Result<reqwest::Response>, ()> = match end {
+        let end: PlainAttemptEnd<Result<reqwest::Response, PlainExchangeFailure>, ()> = match end {
             PlainBridgeAttemptEndForTest::Response(status) => {
                 let mut response = http::Response::new(reqwest::Body::from(Vec::<u8>::new()));
                 *response.status_mut() =
@@ -6033,6 +6033,79 @@ pub mod _test_support {
             error_class,
             ticket,
         )
+    }
+
+    /// Settle `cb` the way every dispatcher settles a failed attempt that a
+    /// retry supersedes or that produced no response head.
+    pub fn settle_circuit_breaker_attempt_failure_for_test(
+        cb: &crate::circuit_breaker::CircuitBreaker,
+        response_status: u16,
+        connection_error: bool,
+        error_class: Option<crate::retry::ErrorClass>,
+        ticket: crate::circuit_breaker::ProbeTicket,
+    ) {
+        crate::proxy::backend_dispatch::settle_circuit_breaker_attempt_failure(
+            cb,
+            response_status,
+            connection_error,
+            error_class,
+            ticket,
+        )
+    }
+
+    /// Whose failure a plain HTTP/1.1 request that ended with `error` is.
+    /// `dial_started` is when its connection was dialled on a transport that
+    /// records the HTTP/1.1 answers it sees (the direct pool, HBONE), and `None`
+    /// for reqwest.
+    pub fn attribute_http1_dispatch_failure_for_test(
+        registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+        proxy: &crate::config::types::Proxy,
+        target: Option<&crate::config::types::UpstreamTarget>,
+        dial_started: Option<std::time::Instant>,
+        error: &(dyn std::error::Error + 'static),
+        transport_class: crate::retry::ErrorClass,
+    ) -> crate::retry::ErrorClass {
+        use crate::proxy::backend_dispatch::Http1Exchange;
+        crate::proxy::backend_dispatch::attribute_http1_dispatch_failure(
+            registry,
+            proxy,
+            target,
+            if dial_started.is_some() {
+                Http1Exchange::Request
+            } else {
+                Http1Exchange::Unrecorded
+            },
+            dial_started,
+            error,
+            transport_class,
+        )
+    }
+
+    /// Whose failure a WebSocket upgrade that ended with `error` is.
+    pub fn attribute_websocket_dial_failure_for_test(
+        registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+        proxy: &crate::config::types::Proxy,
+        target: Option<&crate::config::types::UpstreamTarget>,
+        dial_started: std::time::Instant,
+        error: &(dyn std::error::Error + 'static),
+        transport_class: crate::retry::ErrorClass,
+    ) -> crate::retry::ErrorClass {
+        crate::proxy::backend_dispatch::attribute_websocket_dial_failure(
+            registry,
+            proxy,
+            target,
+            dial_started,
+            error,
+            transport_class,
+        )
+    }
+
+    /// The response every reqwest HTTP/1.1 dispatch failure is reported with.
+    pub fn http1_dispatch_error_response_for_test(
+        transport_class: crate::retry::ErrorClass,
+        error_class: crate::retry::ErrorClass,
+    ) -> crate::retry::BackendResponse {
+        crate::proxy::http1_dispatch_error_response(transport_class, error_class, None)
     }
 
     /// Drive the shared ordinary-completion recorder
@@ -17800,8 +17873,8 @@ pub mod _test_support {
     }
 
     /// Public mirror of the crate-private attribution of a pre-response-head
-    /// `send_request` failure on the sidecar mesh-mTLS, HBONE, and Unix-socket
-    /// dispatchers (issue #6776).
+    /// `send_request` failure on every HTTP/1.1 and HTTP/2 dispatcher (issue
+    /// #6776).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PreHeaderSendTerminationForTest {
         Transport,
@@ -17880,8 +17953,8 @@ pub mod _test_support {
         }
     }
 
-    /// How the sidecar mesh-mTLS, HBONE, and Unix-socket dispatchers attribute
-    /// a `send_request` failure before the backend response head: whether the
+    /// How every HTTP/1.1 and HTTP/2 dispatcher attributes a `send_request`
+    /// failure before the backend response head: whether the
     /// transport error proves the gateway's body ended the exchange, whether
     /// the authorization lifetime ended it, whether the transport read a
     /// streaming client body, whether a gateway-owned pump fed it, and the
@@ -17923,8 +17996,29 @@ pub mod _test_support {
         crate::proxy::upload_pump::hyper_send_error_ended_by_gateway_upload(err)
     }
 
-    /// The dispatch response the sidecar mesh-mTLS, HBONE, and Unix-socket
-    /// dispatchers return for an attributed pre-response-head send failure.
+    /// The same proof for a transport that wraps hyper's error (reqwest).
+    pub fn wrapped_send_error_ended_by_gateway_upload_for_test(
+        err: &(dyn std::error::Error + 'static),
+    ) -> bool {
+        crate::proxy::upload_pump::wrapped_send_error_ended_by_gateway_upload(err)
+    }
+
+    /// Whether a failed read of the backend's response body names the backend
+    /// as its cause, for an exchange whose client upload also failed.
+    pub fn response_read_error_names_the_backend_for_test(
+        err: &(dyn std::error::Error + 'static),
+    ) -> bool {
+        crate::proxy::upload_pump::response_read_error_names_the_backend(err)
+    }
+
+    /// The gRPC status and message a native gRPC dispatch answers when the
+    /// client's own upload failed before the backend response head.
+    pub fn grpc_client_upload_failure_terminal_for_test(disconnected: bool) -> (u32, &'static str) {
+        crate::proxy::grpc_proxy::client_upload_failure_terminal(disconnected)
+    }
+
+    /// The dispatch response every HTTP/1.1 and HTTP/2 dispatcher returns for
+    /// an attributed pre-response-head send failure.
     pub fn pre_header_upload_termination_response_for_test(
         termination: PreHeaderSendTerminationForTest,
         is_grpc_flavored: bool,

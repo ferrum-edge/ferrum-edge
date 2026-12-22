@@ -209,8 +209,14 @@ fn establishment_logger_is_not_a_blanket_warn_downgrade() {
         .next()
         .expect("bounded classifier");
     assert!(
-        classifier.contains("GrpcBackendUnavailableKind::H2cHandshake"),
-        "only the expected h2c classification miss is quieted"
+        [
+            "GrpcBackendUnavailableKind::H2cHandshake",
+            "GrpcBackendUnavailableKind::ProtocolMismatch",
+            "GrpcBackendUnavailableKind::ProtocolUnproven",
+        ]
+        .iter()
+        .all(|kind| classifier.contains(kind)),
+        "the expected h2c classification misses are quieted"
     );
     assert!(
         classifier.contains("is_port_exhaustion(error)"),

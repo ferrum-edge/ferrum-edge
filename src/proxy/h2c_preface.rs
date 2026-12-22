@@ -23,6 +23,16 @@
 //! readiness result. The short recheck cadence therefore lets the transport's
 //! observation flag end establishment while the same polls keep driving Hyper.
 //!
+//! The same bytes also tell a peer that is down from one that answered in
+//! another protocol. A caller that needs the distinction asks
+//! [`H2cPrefaceIo::reporting_text_answer`] to flag a first byte that is
+//! printable ASCII. An HTTP/2 frame starts with the high byte of its length, so
+//! such a byte would announce a frame of more than 2 MiB, which no peer may send
+//! before the `SETTINGS` exchange raised the 16 KiB default. It is how an
+//! HTTP/1.x status line starts, and also the bare error page some HTTP/1.x
+//! servers send for a version they do not know. A peer that sends nothing, or
+//! binary bytes, never sets the flag.
+//!
 //! The wait itself is deliberately unbounded here — the caller owns the bound,
 //! because each caller derives it differently (a per-candidate share of the
 //! connect budget for pooled TCP, the remainder of one end-to-end connect budget
@@ -44,6 +54,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub(crate) struct H2cPrefaceIo<T> {
     inner: T,
     settings_received: Arc<AtomicBool>,
+    text_answer: Option<Arc<AtomicBool>>,
     first_frame_header: [u8; 9],
     header_len: usize,
     frame_remaining: Option<usize>,
@@ -54,15 +65,32 @@ impl<T> H2cPrefaceIo<T> {
         Self {
             inner,
             settings_received,
+            text_answer: None,
             first_frame_header: [0; 9],
             header_len: 0,
             frame_remaining: None,
         }
     }
 
+    /// Set `text_answer` when the first byte the peer sends is printable ASCII:
+    /// the peer is up and answered in a text protocol such as HTTP/1.x, not in
+    /// HTTP/2 (see the module docs). Read it once the handshake has failed.
+    pub(crate) fn reporting_text_answer(mut self, text_answer: Arc<AtomicBool>) -> Self {
+        self.text_answer = Some(text_answer);
+        self
+    }
+
     fn observe(&mut self, mut bytes: &[u8]) {
         if self.settings_received.load(Ordering::Relaxed) {
             return;
+        }
+        if self.header_len == 0
+            && let Some(text_answer) = self.text_answer.as_ref()
+            && bytes
+                .first()
+                .is_some_and(|first| matches!(first, b' '..=b'~'))
+        {
+            text_answer.store(true, Ordering::Release);
         }
         if self.header_len < self.first_frame_header.len() {
             let copied = bytes

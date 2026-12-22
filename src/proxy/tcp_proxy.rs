@@ -1482,9 +1482,13 @@ pub(crate) fn pre_copy_disconnect_cause(
         // `HbonePoolError::TrustWithdrawn`), so it is attributed the same way.
         // Attribution is orthogonal to backend-health accounting: the class is
         // still `client_side_no_backend_signal`.
-        ErrorClass::BackendConnectionLimit | ErrorClass::TrustWithdrawn => {
-            DisconnectCause::BackendError
-        }
+        //
+        // `BackendProtocolMismatch` has no stream-family producer (raw TCP
+        // selects no HTTP version); it is about the backend leg, so it is
+        // routed here to keep the match exhaustive.
+        ErrorClass::BackendConnectionLimit
+        | ErrorClass::TrustWithdrawn
+        | ErrorClass::BackendProtocolMismatch => DisconnectCause::BackendError,
     }
 }
 
@@ -1521,7 +1525,8 @@ pub(crate) fn pre_copy_disconnect_direction(
         | ErrorClass::ConnectionClosed
         | ErrorClass::GracefulRemoteClose
         | ErrorClass::BackendConnectionLimit
-        | ErrorClass::TrustWithdrawn => Direction::BackendToClient,
+        | ErrorClass::TrustWithdrawn
+        | ErrorClass::BackendProtocolMismatch => Direction::BackendToClient,
         // Client-facing classes attribute to the c2b half.
         ErrorClass::ClientDisconnect
         | ErrorClass::RequestBodyTooLarge

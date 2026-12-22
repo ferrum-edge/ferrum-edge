@@ -1334,6 +1334,13 @@ pub(crate) async fn handle_h3_websocket(
         match ws_dial_result {
             Ok(handshake) => {
                 ctx.record_backend_attempt(None, true, handshake.backend_upgrade_status());
+                if handshake.backend_answered_http1() {
+                    crate::proxy::note_http1_answer_for_backend_target(
+                        &state.backend_capabilities,
+                        &proxy,
+                        current_target.as_deref(),
+                    );
+                }
                 backend_conn_guard = conn_slot;
                 break handshake;
             }
@@ -1348,9 +1355,20 @@ pub(crate) async fn handle_h3_websocket(
                 // `request_reached_wire` boundary as the H1/H2 path so a
                 // backend-side upgrade rejection (post-wire) does NOT retry
                 // and does NOT charge the breaker as a connect-class failure.
-                let ws_error_class = retry::classify_boxed_setup_error(e.as_ref());
+                let ws_transport_class = retry::classify_boxed_setup_error(e.as_ref());
+                // As on the H1/H2 path: the upgrade is an HTTP/1.1 request, so a
+                // backend that serves only HTTP/2 cannot answer it.
+                let ws_error_class =
+                    crate::proxy::backend_dispatch::attribute_websocket_dial_failure(
+                        &state.backend_capabilities,
+                        &proxy,
+                        current_target.as_deref(),
+                        backend_admission_start,
+                        e.as_ref(),
+                        ws_transport_class,
+                    );
                 let is_ws_dns_error = ws_error_class == retry::ErrorClass::DnsLookupError;
-                let ws_is_pre_wire = !retry::request_reached_wire(ws_error_class);
+                let ws_is_pre_wire = !retry::request_reached_wire(ws_transport_class);
                 // One status for the wire response, metrics, the transaction
                 // log, the circuit breaker and backend admission: a connect or
                 // handshake timeout is 504 (#6770), everything else 502.
@@ -1377,7 +1395,7 @@ pub(crate) async fn handle_h3_websocket(
                     ctx.record_backend_attempt(
                         ws_outcome_error_class,
                         // An egress-policy refusal never dialed (issue #7645).
-                        retry::transport_failure_reached_wire(ws_error_class),
+                        retry::transport_failure_reached_wire(ws_transport_class),
                         ws_backend_refusal
                             .as_ref()
                             .map(|refusal| refusal.status.as_u16()),
@@ -1442,12 +1460,12 @@ pub(crate) async fn handle_h3_websocket(
                         &proxy.id,
                         current_cb_target_key.as_deref(),
                     ) {
-                        cb.settle(
+                        crate::proxy::backend_dispatch::settle_circuit_breaker_attempt_failure(
+                            &cb,
+                            ws_failure_status.as_u16(),
+                            ws_is_pre_wire,
+                            Some(ws_error_class),
                             cb_probe.take_slot(),
-                            crate::circuit_breaker::BreakerOutcome::Failure {
-                                status_code: ws_failure_status.as_u16(),
-                                connection_error: ws_is_pre_wire,
-                            },
                         );
                         cb_failure_already_recorded = true;
                     }
@@ -1630,21 +1648,17 @@ pub(crate) async fn handle_h3_websocket(
                             None,
                             cb_probe.take_slot(),
                         );
-                    } else if ws_egress_denied {
-                        // Gateway-side egress denial dialed no backend: release any
-                        // admitted HALF_OPEN probe slot NEUTRALLY so the breaker can
-                        // recover, rather than leaking it by skipping the record.
-                        cb.settle(
-                            cb_probe.take_slot(),
-                            crate::circuit_breaker::BreakerOutcome::Neutral,
-                        );
                     } else {
-                        cb.settle(
+                        // A class without a backend-health signal releases any
+                        // admitted HALF_OPEN probe slot NEUTRALLY, as on the
+                        // H1/H2 path, rather than leaking it by skipping the
+                        // record.
+                        crate::proxy::backend_dispatch::settle_circuit_breaker_attempt_failure(
+                            &cb,
+                            ws_failure_status.as_u16(),
+                            ws_is_pre_wire,
+                            Some(ws_error_class),
                             cb_probe.take_slot(),
-                            crate::circuit_breaker::BreakerOutcome::Failure {
-                                status_code: ws_failure_status.as_u16(),
-                                connection_error: ws_is_pre_wire,
-                            },
                         );
                     }
                 }

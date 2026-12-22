@@ -25843,6 +25843,7 @@ components:
         - dispatch_policy_rejected
         - backend_connection_limit
         - trust_withdrawn
+        - backend_protocol_mismatch
         - request_error
       description: |
         Stable classification of a backend dispatch failure. Emitted on
@@ -25879,6 +25880,15 @@ components:
         `backend_connection_limit` — withdrawing a root is gateway policy, not
         evidence about the destination workload — while staying pre-wire, so a
         retry re-dials under the freshly published trust generation.
+        `backend_protocol_mismatch` is a backend that accepted the connection
+        but did not serve the HTTP version the request selected, and has never
+        shown that it does: a gRPC `Content-Type` to a backend that serves
+        HTTP/1.1, or a request without one (a WebSocket upgrade included) to a
+        backend that serves only HTTP/2. It describes the request, so it is
+        health-neutral like `backend_connection_limit`. A backend that has
+        served the version before keeps the transport class, and so do refused
+        connections and certificate failures; all of those count against the
+        backend.
         `request_header_too_large` is a client request whose initial header
         section or client-supplied request trailers exceeded a native HTTP/3
         backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114

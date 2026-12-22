@@ -1,14 +1,16 @@
-//! Issue #6776: termination provenance for the sidecar mesh-mTLS, HBONE, and
-//! Unix-socket dispatchers.
+//! Issue #6776: termination provenance for the HTTP/1.1 and HTTP/2 dispatchers
+//! (the direct pools, reqwest, native gRPC, sidecar mesh-mTLS, HBONE, and Unix
+//! sockets).
 //!
-//! Those dispatchers hand the client body to a pooled hyper client. When the
+//! Those dispatchers hand the client body to a hyper client. When the
 //! gateway's request body fails, hyper ends the backend exchange itself, and
 //! `send_request` fails before the response head. These tests pin the two
 //! halves of the attribution:
 //!
-//! * the typed transport proof, driven through REAL hyper HTTP/1.1 (the HBONE
-//!   inner client and the Unix-socket pool) and HTTP/2 (sidecar mesh-mTLS and
-//!   Unix h2c) client connections, so a backend-origin reset, `CANCEL`,
+//! * the typed transport proof, driven through REAL hyper HTTP/1.1 (the direct
+//!   pool, reqwest, the HBONE inner client, and the Unix-socket pool) and
+//!   HTTP/2 (the direct pool, native gRPC, sidecar mesh-mTLS, and Unix h2c)
+//!   client connections, so a backend-origin reset, `CANCEL`,
 //!   `NO_ERROR`, protocol failure, or close is never mistaken for one the
 //!   gateway raised; and
 //! * the typed upload terminals that name the cause, mirroring the direct-H2
@@ -22,9 +24,12 @@ use bytes::Bytes;
 use ferrum_edge::_test_support::{
     ClientUploadFaultForTest as Fault, PreHeaderSendTerminationForTest as Termination,
     UploadPumpOutcomeForTest as Pump, apply_circuit_breaker_outcome_for_test,
-    client_upload_error_fault_for_test, hyper_send_error_ended_by_gateway_upload_for_test,
-    pre_header_send_termination_for_test, pre_header_upload_termination_response_for_test,
+    client_upload_error_fault_for_test, grpc_client_upload_failure_terminal_for_test,
+    hyper_send_error_ended_by_gateway_upload_for_test, pre_header_send_termination_for_test,
+    pre_header_upload_termination_response_for_test,
     record_buffered_native_grpc_header_status_for_test,
+    response_read_error_names_the_backend_for_test,
+    wrapped_send_error_ended_by_gateway_upload_for_test,
 };
 use ferrum_edge::circuit_breaker::CircuitBreaker;
 use ferrum_edge::config::types::CircuitBreakerConfig;
@@ -344,6 +349,220 @@ async fn h2_early_backend_response_keeps_the_backend_status() {
     let _ = tx
         .send(Err(RelayedClientFailure::TransportError.error()))
         .await;
+}
+
+/// reqwest wraps hyper's error; the exchange's own is the outermost one.
+#[derive(Debug)]
+struct WrappedSendError(BoxError);
+
+impl std::fmt::Display for WrappedSendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("error sending request")
+    }
+}
+
+impl std::error::Error for WrappedSendError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
+#[tokio::test]
+async fn a_wrapped_send_failure_carries_the_same_proof() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (tx, body) = upload_with_first_frame().await;
+    tx.send(Err(RelayedClientFailure::TransportError.error()))
+        .await
+        .expect("relay the client failure");
+    let err = h1_send(h1_holding_backend(server_io), client_io, body)
+        .await
+        .expect_err("a failed upload must fail the h1 exchange");
+    let wrapped = WrappedSendError(Box::new(WrappedSendError(Box::new(err))));
+    assert!(wrapped_send_error_ended_by_gateway_upload_for_test(
+        &wrapped
+    ));
+    drop(tx);
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (tx, body) = upload_with_first_frame().await;
+    let err = h1_send(h1_closing_backend(server_io), client_io, body)
+        .await
+        .expect_err("a backend that closes mid-upload fails the exchange");
+    let wrapped = WrappedSendError(Box::new(err));
+    assert!(!wrapped_send_error_ended_by_gateway_upload_for_test(
+        &wrapped
+    ));
+    drop(tx);
+    // No hyper error in the chain proves nothing.
+    assert!(!wrapped_send_error_ended_by_gateway_upload_for_test(
+        &WrappedSendError("dns error".into())
+    ));
+}
+
+// ── A buffered response cut by the client's own upload ───────────────────
+
+/// An HTTP/1.1 backend that answers with half of its declared body while the
+/// upload is still open, then holds the connection or closes it.
+async fn h1_partial_answer_backend(mut io: DuplexStream, close: bool) {
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !seen.windows(4).any(|window| window == b"\r\n\r\n") {
+        match io.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+    io.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello")
+        .await
+        .expect("partial response");
+    if close {
+        return;
+    }
+    while !matches!(io.read(&mut buf).await, Ok(0) | Err(_)) {}
+    std::future::pending::<()>().await;
+}
+
+/// An HTTP/2 backend that answers with a head and one DATA frame while the
+/// upload is still open, then holds the stream or resets it with `reset`.
+async fn h2_partial_answer_backend(io: DuplexStream, reset: Option<h2::Reason>) {
+    let mut connection = h2::server::handshake(io).await.expect("backend h2");
+    let (request, mut respond) = connection
+        .accept()
+        .await
+        .expect("one request")
+        .expect("request head");
+    let response = Response::builder().status(200).body(()).expect("head");
+    let mut send = respond.send_response(response, false).expect("respond");
+    send.send_data(Bytes::from_static(b"hello"), false)
+        .expect("partial response");
+    if let Some(reason) = reset {
+        // Let the head and the DATA frame reach the client first.
+        let _ = tokio::time::timeout(Duration::from_millis(200), connection.accept()).await;
+        send.send_reset(reason);
+    }
+    // Keep both halves of the stream and drive the connection.
+    while connection.accept().await.is_some() {}
+    drop((request, send));
+}
+
+/// Read `response`'s body until it fails, with the connection still running.
+async fn body_failure(mut body: Incoming) -> hyper::Error {
+    tokio::time::timeout(STEP, async {
+        loop {
+            match body.frame().await {
+                Some(Ok(_)) => {}
+                Some(Err(err)) => return err,
+                None => panic!("a cut response must not end cleanly"),
+            }
+        }
+    })
+    .await
+    .expect("the response body must fail in time")
+}
+
+#[tokio::test]
+async fn h1_response_read_cut_by_the_client_upload_does_not_name_the_backend() {
+    for client_fails in [true, false] {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(h1_partial_answer_backend(server_io, !client_fails));
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(client_io))
+            .await
+            .expect("h1 handshake");
+        let client_conn = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let (tx, body) = upload_with_first_frame().await;
+        let response = tokio::time::timeout(STEP, sender.send_request(upload_request(body)))
+            .await
+            .expect("early head in time")
+            .expect("early head");
+        if client_fails {
+            tx.send(Err(RelayedClientFailure::TransportError.error()))
+                .await
+                .expect("relay the client failure");
+        }
+        let err = body_failure(response.into_body()).await;
+        assert_eq!(
+            response_read_error_names_the_backend_for_test(&err),
+            !client_fails,
+            "client_fails {client_fails}: {err:?}"
+        );
+        drop(tx);
+        client_conn.abort();
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn h2_response_read_cut_by_the_client_upload_does_not_name_the_backend() {
+    for client_fails in [true, false] {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let reset = (!client_fails).then_some(h2::Reason::INTERNAL_ERROR);
+        let server = tokio::spawn(h2_partial_answer_backend(server_io, reset));
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
+                .await
+                .expect("h2 handshake");
+        let client_conn = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let (tx, body) = upload_with_first_frame().await;
+        let response = tokio::time::timeout(STEP, sender.send_request(upload_request(body)))
+            .await
+            .expect("early head in time")
+            .expect("early head");
+        if client_fails {
+            tx.send(Err(RelayedClientFailure::TransportError.error()))
+                .await
+                .expect("relay the client failure");
+        }
+        let err = body_failure(response.into_body()).await;
+        assert_eq!(
+            response_read_error_names_the_backend_for_test(&err),
+            !client_fails,
+            "client_fails {client_fails}: {err:?}"
+        );
+        drop(tx);
+        client_conn.abort();
+        server.abort();
+    }
+}
+
+#[test]
+fn typed_backend_read_failures_always_name_the_backend() {
+    let reset = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "backend gone");
+    assert!(response_read_error_names_the_backend_for_test(&reset));
+    let wrapped = WrappedSendError(Box::new(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "truncated",
+    )));
+    assert!(response_read_error_names_the_backend_for_test(&wrapped));
+    // An error that carries no cause names nobody.
+    assert!(!response_read_error_names_the_backend_for_test(
+        &WrappedSendError("connection error".into())
+    ));
+}
+
+#[test]
+fn a_native_grpc_client_upload_failure_is_neutral_and_never_unavailable() {
+    use ferrum_edge::proxy::grpc_proxy::GrpcProxyError;
+    use ferrum_edge::retry::classify_grpc_proxy_error;
+
+    for (disconnected, expected) in [
+        (true, (1, "Client disconnected")),
+        (false, (3, "Malformed request body")),
+    ] {
+        assert_eq!(
+            grpc_client_upload_failure_terminal_for_test(disconnected),
+            expected
+        );
+        let error = GrpcProxyError::ClientUploadFailed { disconnected };
+        assert_eq!(
+            classify_grpc_proxy_error(&error),
+            ErrorClass::ClientDisconnect
+        );
+        assert_eq!(error.to_string(), expected.1);
+    }
 }
 
 // ── The typed upload terminals that name the cause ───────────────────────

@@ -3130,7 +3130,11 @@ impl From<crate::pool::SharedPoolCreateError> for Http2PoolError {
             // as `BackendUnavailable` would keep the ErrorClass but lose the
             // structural signal.
             SharedPoolCreateKind::MaxConnections => Self::MaxConnectionsExceeded { message },
-            SharedPoolCreateKind::Dns
+            // The two protocol kinds are gRPC-pool signals; this pool's creator
+            // never emits them.
+            SharedPoolCreateKind::ProtocolMismatch
+            | SharedPoolCreateKind::ProtocolUnproven
+            | SharedPoolCreateKind::Dns
             | SharedPoolCreateKind::Tls
             | SharedPoolCreateKind::ConnectionRefused
             | SharedPoolCreateKind::ConnectionClosed

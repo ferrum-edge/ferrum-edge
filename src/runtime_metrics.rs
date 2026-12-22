@@ -1602,6 +1602,7 @@ mod tests {
             ErrorClass::DispatchPolicyRejected,
             ErrorClass::BackendConnectionLimit,
             ErrorClass::TrustWithdrawn,
+            ErrorClass::BackendProtocolMismatch,
             ErrorClass::RequestError,
         ];
 
