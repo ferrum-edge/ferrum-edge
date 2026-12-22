@@ -1781,6 +1781,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them, so a browser on HTTP/3 saw a gateway error as an opaque CORS failure.
   Status, body and `X-Gateway-Error` are unchanged.
 
+- **Kubernetes API connections and AWS credential refreshes verify the server
+  certificate every time.** Both used clients that a library sets up and that
+  kept TLS sessions for as long as they lived. A resumed session does not check
+  the certificate again, so a certificate that expired while the gateway ran
+  could go unnoticed. Every new connection to a Kubernetes API server, and every
+  request of the AWS default credential chain
+  (`aws_credentials: default_chain`), now does a full handshake; an expired
+  certificate is refused, and a renewed one is accepted. The ACME client follows
+  the same expiration rule as backend connections. A kubeconfig that names a
+  cluster proxy, which was never supported, is refused with an error that no
+  longer prints the proxy URL. See
+  [Session resumption](docs/backend_mtls.md#session-resumption); for MongoDB see
+  [Server Certificate Expiration](docs/database_tls.md#server-certificate-expiration).
+
 - **Security: client-sent underscore spellings of the forwarding headers no longer reach
   the backend.** The always-on strip of `X-Forwarded-For`,
   `X-Forwarded-Proto` and `X-Forwarded-Host` (and of an untrusted peer's

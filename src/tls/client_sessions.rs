@@ -28,7 +28,8 @@
 //!
 //! [`OutboundClientConfigBuilder`] is the only way first-party code builds an
 //! outbound `rustls::ClientConfig`, so every config states whether its server is
-//! verified and gets the matching policy. A unit test enforces that.
+//! verified and gets the matching policy. A unit test enforces that. A config
+//! that a library built goes through [`without_session_reuse`] instead.
 
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
@@ -231,6 +232,15 @@ impl OutboundClientIdentityBuilder {
         let config = self.builder.with_client_cert_resolver(resolver);
         finish_config(config, self.resumption, self.time_provider)
     }
+}
+
+/// Turn off session reuse in a config that a library built.
+///
+/// The library's verifier is already inside the config, so the chains it
+/// accepts cannot be recorded and reuse cannot be bounded by them.
+pub fn without_session_reuse(mut config: ClientConfig) -> ClientConfig {
+    config.resumption = Resumption::disabled();
+    config
 }
 
 fn finish_config(
