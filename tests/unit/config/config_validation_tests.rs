@@ -589,23 +589,36 @@ fn duplicate_resource_ids_are_refused_before_publication_and_apply() {
         "the shared CP rejecting contract must refuse duplicate resource ids"
     );
 
-    // CP: a Kubernetes translation with duplicate ids is refused before the
-    // overlay is retained or broadcast.
+    // CP: every namespace a Kubernetes translation changes is held to that
+    // contract before the overlay is retained or broadcast, so duplicate ids
+    // hold back the namespace they are in.
     let reconciler = include_str!("../../../src/k8s_controller/reconciler.rs");
     let publish = reconciler
         .find("pub fn publish_k8s_reconcile(")
         .expect("Kubernetes publication entry point");
-    let duplicate_check = reconciler[publish..]
-        .find("collect_duplicate_resource_id_errors(effective_translation)")
+    let admission = reconciler[publish..]
+        .find("admit_k8s_overlay_for_data_planes(")
         .map(|offset| publish + offset)
-        .expect("Kubernetes publication refuses duplicate resource ids");
+        .expect("Kubernetes publication admits each namespace");
     let store = reconciler[publish..]
         .find("store_accepted_k8s_overlay(")
         .map(|offset| publish + offset)
         .expect("overlay retention");
     assert!(
-        duplicate_check < store,
-        "duplicate ids must be refused before the overlay is retained or published"
+        admission < store,
+        "namespaces must be admitted before the overlay is retained or published"
+    );
+    let view_errors = reconciler
+        .find("fn k8s_namespace_view_errors(")
+        .expect("namespace view contract");
+    let view_errors_end = reconciler[view_errors..]
+        .find("\n}\n")
+        .map(|offset| view_errors + offset)
+        .expect("namespace view contract body terminates");
+    assert!(
+        reconciler[view_errors..view_errors_end]
+            .contains("collect_rejecting_runtime_config_errors_with_cluster_domain("),
+        "the namespace view contract must include the shared CP rejecting contract"
     );
 
     // DP: a FULL_SNAPSHOT with duplicate ids is refused and the last accepted

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use tracing::{debug, warn};
 
+use crate::config::config_pattern;
 use crate::config::types::{GatewayConfig, Proxy, Upstream, wildcard_matches};
 use crate::proxy::gateway_listener::{GatewayListenerAdmissionBasis, GatewayListenerIdentity};
 
@@ -298,7 +299,7 @@ impl IndexedRegexRoutes {
     /// The RegexSet is compiled from the same anchored patterns used by individual entries.
     fn new(entries: Vec<RegexRouteEntry>) -> Self {
         let patterns: Vec<&str> = entries.iter().map(|e| e.pattern.as_str()).collect();
-        let regex_set = match RegexSet::new(&patterns) {
+        let regex_set = match config_pattern::compile_set(&patterns) {
             Ok(set) => Some(set),
             Err(e) => {
                 warn!(
@@ -3539,7 +3540,7 @@ impl RouterCache {
                 // Regex route: compile the pattern
                 // Auto-anchor for full-path matching (^pattern$)
                 let anchored = crate::config::types::anchor_regex_pattern(pattern_str);
-                let compiled = match Regex::new(&anchored) {
+                let compiled = match config_pattern::compile(&anchored) {
                     Ok(r) => r,
                     Err(e) => {
                         warn!(

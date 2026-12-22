@@ -403,7 +403,8 @@ arithmetic reports a metered export failure instead of silently substituting a
 zero delta.
 
 - `pricing_tiers` for HTTP-family per-call pricing by billable status. Ordinary
-  HTTP uses its wire status. Native gRPC and translated gRPC-Web use the final
+  HTTP uses its wire status, and so does an ordinary HTTP response to a request
+  sent as gRPC or gRPC-Web. A gRPC response to such a request uses the final
   normalized `grpc-status` mapped to Ferrum's canonical effective HTTP status:
   `0→200`, `1→499`, `2→500`, `3→400`, `4→504`, `5→404`, `6→409`, `7→403`,
   `8→429`, `9→400`, `10→409`, `11→400`, `12→501`, `13→500`, `14→503`,
@@ -595,8 +596,10 @@ and complete `order` coverage remain constructor checks.
 
 For HTTP-family events, `status_code` is the billable status used for pricing
 and rollups. `http_status_code` preserves the transport status, and
-`grpc_status` preserves the normalized final application code when the request
-was native gRPC or translated gRPC-Web. Stream and WebSocket-disconnect events
+`grpc_status` preserves the normalized final application code of a gRPC response
+to a native gRPC or gRPC-Web request. When the backend answered such a request
+with an ordinary HTTP response instead, `grpc_status` is null and `status_code`
+is the HTTP status. Stream and WebSocket-disconnect events
 leave both raw-status columns null. This keeps transport and application
 outcomes auditable even when several gRPC codes share one effective billing
 bucket.

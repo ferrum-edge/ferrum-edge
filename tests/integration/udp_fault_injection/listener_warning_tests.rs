@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use ferrum_edge::_test_support::prepend_proxy_plugin_for_test;
 use ferrum_edge::adaptive_buffer::AdaptiveBufferTracker;
 use ferrum_edge::circuit_breaker::CircuitBreakerCache;
-use ferrum_edge::config::types::{GatewayConfig, Proxy};
+use ferrum_edge::config::types::{GatewayConfig, Proxy, Upstream};
 use ferrum_edge::dns::{DnsCache, DnsConfig};
 use ferrum_edge::modes::mesh::outbound_enforcement::{
     MeshOutboundEnforcement, SharedMeshOutboundEnforcement, empty_slot,
@@ -43,6 +43,8 @@ const MAX_LISTENER_ATTEMPTS: u32 = 3;
 const UDP_BREAKER_OPEN: &str = "UDP session rejected: circuit breaker open";
 const UDP_SETUP_FAILED: &str = "UDP session setup or initial forward failed";
 const DTLS_BREAKER_OPEN: &str = "DTLS session rejected: circuit breaker open";
+const TARGET_REFUSED: &str =
+    "Stream proxy cannot provide the transport its selected target requires; nothing was dialed";
 const DTLS_NOT_REGISTERED: &str =
     "Mesh REGISTRY_ONLY: rejecting DTLS frontend session to unadmitted destination";
 
@@ -115,6 +117,7 @@ impl Plugin for EndedSessions {
 struct ListenerSetup {
     /// Extra fields of the proxy.
     proxy: serde_json::Map<String, serde_json::Value>,
+    upstreams: Vec<Upstream>,
     /// Open the proxy's circuit breaker before the listener starts.
     breaker_open: bool,
     /// Enforce a mesh registry that does not contain the backend.
@@ -210,6 +213,7 @@ async fn try_start_listener(setup: &ListenerSetup) -> Option<RunningListener> {
     let gateway_config = GatewayConfig {
         version: "1".to_string(),
         proxies: vec![proxy],
+        upstreams: setup.upstreams.clone(),
         loaded_at: UtcTimestamp::now(),
         ..Default::default()
     };
@@ -353,6 +357,31 @@ fn breaker_settings() -> serde_json::Map<String, serde_json::Value> {
     fields
 }
 
+/// A listener whose only target requires HBONE.
+fn hbone_target_setup() -> ListenerSetup {
+    let mut proxy = serde_json::Map::new();
+    proxy.insert("upstream_id".to_string(), json!("meshed"));
+    let upstream = serde_json::from_value(json!({
+        "id": "meshed",
+        "targets": [{ "host": "127.0.0.1", "port": 9, "tags": { "mesh.hbone": "true" } }]
+    }))
+    .expect("upstream fixture");
+    ListenerSetup {
+        proxy,
+        upstreams: vec![upstream],
+        ..Default::default()
+    }
+}
+
+/// One record per second, which names the proxy and the reason.
+fn assert_target_refusals(logs: &CapturedLogs, since: Instant) {
+    let records = logs.records(TARGET_REFUSED);
+    assert_one_record_per_second(&records, since);
+    for named in [PROXY_ID, "127.0.0.1:9", "HBONE dispatch required"] {
+        assert!(records[0].contains(named), "{named}: {}", records[0]);
+    }
+}
+
 fn write_frontend_dtls_material(temp_dir: &tempfile::TempDir) -> (String, String) {
     let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
@@ -418,6 +447,40 @@ async fn failed_udp_session_setups_share_one_record_per_second() {
     send_from_new_clients(listener.addr, UDP_SESSIONS).await;
     listener.wait_for_ended_sessions(UDP_SESSIONS).await;
     assert_one_record_per_second(&logs.records(UDP_SETUP_FAILED), since);
+
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn udp_sessions_to_a_refused_target_share_one_record_per_second() {
+    let (logs, _guard) = capture_warnings();
+    let listener = start_listener(hbone_target_setup()).await;
+
+    let since = Instant::now();
+    send_from_new_clients(listener.addr, UDP_SESSIONS).await;
+    listener.wait_for_ended_sessions(UDP_SESSIONS).await;
+    assert_target_refusals(&logs, since);
+    assert!(
+        logs.records(UDP_SETUP_FAILED).is_empty(),
+        "a refused target must not also be reported as a failed setup"
+    );
+
+    listener.stop().await;
+}
+
+#[tokio::test]
+async fn dtls_sessions_to_a_refused_target_share_one_record_per_second() {
+    let (logs, _guard) = capture_warnings();
+    let temp_dir = tempfile::TempDir::new().expect("temp dir");
+    let listener = start_listener(ListenerSetup {
+        frontend_dtls: Some(write_frontend_dtls_material(&temp_dir)),
+        ..hbone_target_setup()
+    })
+    .await;
+
+    let since = Instant::now();
+    connect_dtls_clients(&listener, DTLS_SESSIONS).await;
+    assert_target_refusals(&logs, since);
 
     listener.stop().await;
 }

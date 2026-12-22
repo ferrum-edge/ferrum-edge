@@ -1180,6 +1180,7 @@ impl MultiNsFullLoadAcc {
         // Preserve non-namespaced mesh overlay ownership: mesh comes from the
         // K8s overlay re-merge at publication time, not from DB full loads.
         config.mesh = None;
+        config.k8s_mesh_slice_source = None;
         // Canonical ordering so two CP replicas that loaded the same store
         // produce byte-identical snapshots (issue #3727).
         config.sort_gateway_trust_bundles();
@@ -1383,6 +1384,7 @@ async fn load_full_config_multi_with_sequence(
     let mut outcome = if load_namespaces.is_empty() {
         let mut config = previous.clone();
         config.mesh = None;
+        config.k8s_mesh_slice_source = None;
         FullLoadMultiOutcome {
             config,
             rejected_namespaces: Vec::new(),
@@ -2418,6 +2420,11 @@ fn reject_invalid_cp_full_snapshot(config: &GatewayConfig) -> Result<(), anyhow:
 /// Run the rejecting runtime validators with the same namespace boundaries as
 /// CP full loads. The CP keeps a merged snapshot in memory, but configuration
 /// uniqueness is defined per namespace.
+///
+/// `namespaces` are the ones the delta changed. Every validator reads only its
+/// own namespace's view, so the others are already-published content that this
+/// delta cannot affect; constructing their plugins again (and compiling their
+/// patterns) would make one namespace's edit cost as much as all of them.
 #[cfg(test)]
 fn collect_rejecting_cp_incremental_errors(
     config: &GatewayConfig,
@@ -2432,15 +2439,14 @@ fn collect_rejecting_cp_incremental_errors_with_cluster_domain(
     namespaces: &[String],
     cluster_domain: &str,
 ) -> Vec<String> {
-    let mut validation_namespaces = namespaces.to_vec();
-    validation_namespaces.extend(namespaces_referenced_by_config(config));
-    let validation_namespaces = normalize_namespace_list(&validation_namespaces);
-    if validation_namespaces.len() <= 1 {
+    let mut present_namespaces = namespaces.to_vec();
+    present_namespaces.extend(namespaces_referenced_by_config(config));
+    if normalize_namespace_list(&present_namespaces).len() <= 1 {
         return collect_rejecting_runtime_config_errors_with_cluster_domain(config, cluster_domain);
     }
 
     let mut errors = Vec::new();
-    for namespace in validation_namespaces {
+    for namespace in normalize_namespace_list(namespaces) {
         let namespace_config = CpGrpcServer::filter_config_to_namespace(config, &namespace);
         errors.extend(
             collect_rejecting_runtime_config_errors_with_cluster_domain(
@@ -5501,6 +5507,34 @@ mod tests {
         assert!(
             errors.is_empty(),
             "cross-namespace stream ports must validate independently: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn cp_incremental_validation_reads_only_the_changed_namespaces() {
+        // `tenant-a` holds a conflict that would be refused if it were checked;
+        // a delta for `tenant-b` neither causes nor repairs it.
+        let config = GatewayConfig {
+            proxies: vec![
+                make_stream_proxy("tcp-a", "tenant-a", 15432),
+                make_stream_proxy("tcp-b", "tenant-a", 15432),
+                make_stream_proxy("tcp-c", "tenant-b", 15432),
+            ],
+            ..Default::default()
+        };
+
+        let untouched = collect_rejecting_cp_incremental_errors(&config, &["tenant-b".to_string()]);
+        assert!(
+            untouched.is_empty(),
+            "a namespace outside the delta must not be validated again: {untouched:?}"
+        );
+
+        let changed = collect_rejecting_cp_incremental_errors(&config, &["tenant-a".to_string()]);
+        assert!(
+            changed
+                .iter()
+                .any(|error| error.starts_with("namespace \"tenant-a\":")),
+            "the changed namespace must still be validated: {changed:?}"
         );
     }
 

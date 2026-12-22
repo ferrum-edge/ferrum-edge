@@ -3,9 +3,13 @@
 //! This module contains infrastructure that plugins share, keeping plugin
 //! implementation files focused on their core logic.
 
+pub mod ai_message_shapes;
 pub mod ai_model_glob;
+pub mod ai_output_caps;
 pub mod ai_pii;
 pub mod ai_providers;
+pub mod ai_request_schemas;
+pub mod ai_response_shapes;
 pub mod ai_translation;
 pub mod ai_usage_stream;
 pub mod ambient_cloud_credentials;
@@ -32,6 +36,7 @@ pub mod header_extract;
 pub mod http_client;
 pub mod introspection_cache;
 pub mod json_escape;
+pub mod json_member_case;
 pub mod json_sniff;
 pub mod jwks_cache;
 pub mod jwks_store;
@@ -54,6 +59,7 @@ pub mod replay_authority;
 pub mod replay_partition;
 pub(crate) mod resource_uri;
 pub mod response_body;
+pub mod responses_finished;
 pub mod route_header_transform;
 pub mod runtime_bool_gate;
 pub mod scope_role_check;

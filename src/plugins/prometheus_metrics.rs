@@ -4450,6 +4450,10 @@ impl MetricsRegistry {
         // visible on the next scrape. Labels are the pod's own fixed
         // container/probe pairs plus a bounded outcome.
         crate::modes::mesh::app_probe::render_prometheus(output, &gateway_ns_label);
+        // Stream routes this mesh data plane opens no listener for. Labels are
+        // a closed reason set plus the gateway namespace; the routes are named
+        // in the log and, for a failed bind, on `/overload`.
+        crate::modes::mesh::stream_listener_scope::render_prometheus(output, &gateway_ns_label);
         // Live HBONE tunnel revocations: rendered outside the render cache so
         // an in-flight scrape cannot publish a stale count behind the 5 s TTL
         // right after an admission-fence revocation.

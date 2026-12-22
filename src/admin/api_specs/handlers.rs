@@ -2412,12 +2412,20 @@ async fn validate_bundle(
                 } else {
                     match &plugin_http_client {
                         Ok(http_client) => {
-                            crate::plugins::validate_plugin_config_with_policy_and_client(
-                                &plugin.plugin_name,
-                                &plugin.config,
-                                &state.backend_allow_ips,
-                                http_client.clone(),
-                            )
+                            let plugin_name = plugin.plugin_name.clone();
+                            let config = plugin.config.clone();
+                            let backend_allow_ips = state.backend_allow_ips.clone();
+                            let http_client = http_client.clone();
+                            crate::admin::pattern_admission::run_plugin_validation(move || {
+                                crate::plugins::validate_plugin_config_with_policy_and_client(
+                                    &plugin_name,
+                                    &config,
+                                    &backend_allow_ips,
+                                    http_client,
+                                )
+                            })
+                            .await
+                            .and_then(|validation| validation)
                         }
                         Err(error) => Err(error.clone()),
                     }

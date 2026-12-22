@@ -138,13 +138,17 @@ fn directly_constructed_root_uid_cannot_generate_tcp_udp_or_fallback_rules() {
                 .filter(|command| command.contains("--uid-owner"))
                 .collect();
             if let Some(uid) = uid {
-                assert_eq!(owner_rules.len(), 2, "TCP and UDP owner exemptions");
-                let owner_match = format!("--uid-owner {uid} -j RETURN");
-                assert!(
+                let with_verdict = |rule: String| {
                     owner_rules
                         .iter()
-                        .all(|command| command.contains(&owner_match))
-                );
+                        .filter(|command| command.ends_with(&rule))
+                        .count()
+                };
+                let exemptions = with_verdict(format!(" -m owner --uid-owner {uid} -j RETURN"));
+                assert_eq!(exemptions, 2, "TCP and UDP owner exemptions");
+                let drops = with_verdict(format!(" ! --uid-owner {uid} -j DROP"));
+                assert_eq!(drops, 2, "outbound and inbound capture port owner rules");
+                assert_eq!(owner_rules.len(), exemptions + drops, "{owner_rules:#?}");
             } else {
                 assert!(owner_rules.is_empty());
             }

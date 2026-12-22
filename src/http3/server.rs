@@ -41,6 +41,7 @@ use super::peer_identity::{
 use crate::config::types::{HttpFlavor, Proxy, UpstreamTarget};
 use crate::consumer_index::ConsumerIndex;
 use crate::http3::client::H3AttemptHandoff;
+use crate::http3::frontend_stream::{H3FrontendConnection, H3FrontendStream};
 use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, PluginResult, ProxyProtocol,
     RELEASE_INFLIGHT_ON_COMMIT_METADATA_KEY, RequestContext, ResponseStreamAction,
@@ -554,7 +555,7 @@ type BoxedH3NativeGrpcPrefixPeekFuture<'a> = std::pin::Pin<
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn boxed_peek_h3_native_grpc_prefix<'a>(
-    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &'a mut RequestStream<H3FrontendStream, Bytes>,
     mut upload: H3RetainedUpload,
     max_grpc_recv_size_bytes: usize,
     charge: &'a mut Option<RequestBufferPermit>,
@@ -701,7 +702,7 @@ type BoxedH3RejectFuture<'a> =
 /// `handle_h3_request`'s frame.
 #[inline(never)]
 fn boxed_send_h3_request_buffer_capacity_rejection<'a>(
-    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &'a mut RequestStream<H3FrontendStream, Bytes>,
     state: &'a ProxyState,
     http_flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&'a str>,
@@ -757,7 +758,7 @@ const H3_REQUEST_BODY_TOO_LARGE_REFUSAL: H3DispatchBodyRefusal = H3DispatchBodyR
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn boxed_finalize_h3_request_buffer_capacity_rejection<'a>(
-    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &'a mut RequestStream<H3FrontendStream, Bytes>,
     state: &'a ProxyState,
     plugins: &'a [Arc<dyn Plugin>],
     ctx: &'a mut RequestContext,
@@ -793,7 +794,7 @@ fn boxed_finalize_h3_request_buffer_capacity_rejection<'a>(
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn boxed_finalize_h3_request_body_too_large_rejection<'a>(
-    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &'a mut RequestStream<H3FrontendStream, Bytes>,
     state: &'a ProxyState,
     plugins: &'a [Arc<dyn Plugin>],
     ctx: &'a mut RequestContext,
@@ -828,7 +829,7 @@ fn boxed_finalize_h3_request_body_too_large_rejection<'a>(
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn boxed_finalize_h3_request_body_too_large_before_dispatch<'a>(
-    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &'a mut RequestStream<H3FrontendStream, Bytes>,
     state: &'a ProxyState,
     plugins: &'a [Arc<dyn Plugin>],
     ctx: &'a mut RequestContext,
@@ -856,7 +857,7 @@ fn boxed_finalize_h3_request_body_too_large_before_dispatch<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn boxed_finalize_h3_dispatch_body_refusal<'a>(
-    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &'a mut RequestStream<H3FrontendStream, Bytes>,
     state: &'a ProxyState,
     plugins: &'a [Arc<dyn Plugin>],
     ctx: &'a mut RequestContext,
@@ -2718,7 +2719,7 @@ pub async fn h3_keepalive_pressure_raised(rx: &mut tokio::sync::watch::Receiver<
 /// connections are bounded, not leaked, but they do consume the full drain
 /// budget and log the `HTTP/3 drain timeout` warning.
 async fn send_h3_goaway(
-    h3_conn: &mut h3::server::Connection<h3_quinn::Connection, Bytes>,
+    h3_conn: &mut h3::server::Connection<H3FrontendConnection, Bytes>,
     peer: SocketAddr,
 ) -> bool {
     match h3_conn.shutdown(0).await {
@@ -3041,7 +3042,13 @@ async fn handle_h3_connection(
         .enable_extended_connect(extended_connect_enabled)
         .max_field_section_size(h3_max_field_section_size)
         .max_buffered_frame_len(h3_max_buffered_frame_len)
-        .build(h3_quinn::Connection::new(connection))
+        // Every request stream of the connection carries the downstream
+        // write-stall bound, so a client that stops reading a response cannot
+        // hold the stream and the backend behind it.
+        .build(H3FrontendConnection::new(
+            connection,
+            state.env_config.http_client_write_timeout_seconds,
+        ))
         .await?;
     // Declared after `h3_conn` so it drops first: the client's close is latched
     // before the h3 destructor's own close can overwrite it (issue #6772).
@@ -3297,7 +3304,17 @@ async fn handle_h3_connection(
                                 crate::diagnostic_ref::run_h3_request(request).await
                             };
                             if let Err(e) = result {
-                                error!("HTTP/3 request error: {}", e);
+                                // A client that stopped reading a small
+                                // gateway-authored response was already logged
+                                // when its stream was reset, and it is not a
+                                // gateway fault.
+                                if crate::proxy::client_write_stall::is_client_write_stall(
+                                    e.as_ref(),
+                                ) {
+                                    debug!("HTTP/3 request ended: {}", e);
+                                } else {
+                                    error!("HTTP/3 request error: {}", e);
+                                }
                             }
                         }
                         // Issue #4261: now that the listener advertises a real
@@ -3437,7 +3454,7 @@ impl Drop for QuicCloseVerdictGuard {
 #[allow(clippy::too_many_arguments)]
 async fn handle_h3_request(
     req: http::Request<()>,
-    mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    mut stream: RequestStream<H3FrontendStream, Bytes>,
     state: Arc<ProxyState>,
     remote_addr: SocketAddr,
     socket_ip: &str,
@@ -9377,7 +9394,12 @@ async fn handle_h3_request(
                     record_request(&state, 413);
                     return Ok(());
                 }
-                if e.is_request_header_section_too_large() {
+                // The client had not finished its upload at the response-header
+                // bound: its own timeout, `408`, like every other
+                // streamed-upload dispatcher.
+                let client_upload_stalled = e.client_request_fault()
+                    == Some(crate::http3::client::H3ClientRequestFault::UploadStalled);
+                if client_upload_stalled || e.is_request_header_section_too_large() {
                     debug!("Backend request refused (HTTP/3 streaming body): {}", e);
                 } else {
                     error!("Backend request failed (HTTP/3 streaming body): {}", e);
@@ -9428,7 +9450,8 @@ async fn handle_h3_request(
                 }
                 // A malformed client request body or trailer block is a bad CLIENT
                 // request, not backend unavailability — surface 400 so the client
-                // does not retry it as a server outage. Read timeouts surface as
+                // does not retry it as a server outage; an upload the client did
+                // not finish in time is its 408. Read timeouts surface as
                 // 504 Backend timeout (matching the direct-H2 / HBONE read-timeout
                 // arms); everything else keeps the generic 502.
                 let (reject_status, reject_body) = h3_malformed_client_request_status_body(&e)
@@ -9478,6 +9501,11 @@ async fn handle_h3_request(
                         Err(_) => false,
                     }
                 };
+                if client_upload_stalled {
+                    // The rest of the upload has nowhere to go: a complete
+                    // response, then `STOP_SENDING(H3_NO_ERROR)` (RFC 9114 §4.1).
+                    crate::http3::stream_util::halt_request_body(&mut stream);
+                }
                 crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
                     &state,
                     &proxy,
@@ -11439,6 +11467,9 @@ async fn handle_h3_request(
         // deadline, a refused rotated target) records no attempt that was
         // never sent.
         let mut last_attempt_recorded = false;
+        // The mesh connection the served attempt rode (issue #8114). Only a
+        // retry can rotate onto a mesh target here, and every retry replaces it.
+        let mut final_mesh_peer = None;
         let dispatch_auth = crate::proxy::request_upload_auth_deadline(
             Some(&ctx),
             state.env_config.authenticated_stream_max_lifetime_seconds,
@@ -11913,6 +11944,7 @@ async fn handle_h3_request(
                 // (issue #5864).
                 let attempt_span = ctx.begin_backend_attempt_span(&current_url, &proxy_headers);
                 let attempt_headers = attempt_span.headers(&proxy_headers);
+                let mut mesh_peer_principal = None;
                 let attempt_result = if let Some(target) = current_target
                     .as_deref()
                     .filter(|target| crate::proxy::target_requires_http_mesh_egress(target))
@@ -11933,6 +11965,7 @@ async fn handle_h3_request(
                         &ctx.client_ip,
                         socket_ip,
                         ctx.request_is_secure,
+                        &mut mesh_peer_principal,
                     );
                     crate::proxy::await_backend_attempt_route_deadline(
                         route.total(),
@@ -12003,6 +12036,11 @@ async fn handle_h3_request(
                     Ok(result) => result,
                     Err(expiry) => h3_route_deadline_buffered_result(&mut ctx, expiry),
                 };
+                final_mesh_peer = crate::proxy::mesh_egress_observability::MeshAttemptPeer::sent(
+                    current_target.as_deref(),
+                    result.handoff.request_on_wire(),
+                    mesh_peer_principal.as_ref(),
+                );
                 last_attempt_recorded = false;
             }
 
@@ -12105,6 +12143,12 @@ async fn handle_h3_request(
         if !last_attempt_recorded {
             ctx.record_backend_attempt(h3_error_class, h3_request_on_wire, Some(response_status));
         }
+        crate::proxy::mesh_egress_observability::annotate_mesh_attempt(
+            &mut ctx,
+            final_target.as_deref(),
+            h3_error_class,
+            final_mesh_peer.as_ref(),
+        );
         // Record outcome against the final target (may differ from initial after retries).
         // `connection_error` shares the same typed body-on-wire signal as the
         // retry decision and CB above so passive-health / least-latency LB
@@ -12916,7 +12960,7 @@ where
 /// `handle_h3_request`'s frame.
 #[inline(never)]
 fn boxed_h3_request_stream_ends_without_data(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     backend_read_timeout_ms: u64,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
     Box::pin(async move {
@@ -12943,7 +12987,7 @@ async fn run_h3_backend_path_plugins_or_send_reject(
     backend_path: &str,
     original_request_path: &str,
     flavor: HttpFlavor,
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     state: &ProxyState,
     start_time: std::time::Instant,
     plugin_execution_ns: &mut u64,
@@ -13068,7 +13112,7 @@ async fn run_h3_backend_admission_or_send_reject(
     flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&str>,
     initial_response_header_policy_plugins: &[Arc<dyn Plugin>],
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     state: &ProxyState,
     start_time: std::time::Instant,
     plugin_execution_ns: u64,
@@ -13648,7 +13692,11 @@ fn h3_stream_result_connection_error(
 
 /// Classify an h3/quinn error into an `ErrorClass` for retry and CB recording.
 fn classify_h3_error(e: &crate::http3::client::H3PoolError) -> crate::retry::ErrorClass {
-    if e.authorization_expiry().is_some() || e.client_deadline_expired() {
+    if e.authorization_expiry().is_some()
+        || e.client_deadline_expired()
+        || e.client_request_fault()
+            == Some(crate::http3::client::H3ClientRequestFault::UploadStalled)
+    {
         return crate::retry::ErrorClass::ClientDisconnect;
     }
     // Request header or trailer section exceeded the backend's advertised
@@ -13780,8 +13828,9 @@ fn is_h3_client_request_body_disconnect(e: &crate::http3::client::H3PoolError) -
     e.client_request_fault().is_some()
 }
 
-/// Client-visible status and body for a refused (malformed) client upload on
-/// a native-H3 dispatch, or `None` for every other failure.
+/// Client-visible status and body for a client upload a native-H3 dispatch
+/// refused (malformed, or not finished in time), or `None` for every other
+/// failure.
 fn h3_malformed_client_request_status_body(
     e: &crate::http3::client::H3PoolError,
 ) -> Option<(StatusCode, &'static str)> {
@@ -13793,6 +13842,10 @@ fn h3_malformed_client_request_status_body(
         Some(crate::http3::client::H3ClientRequestFault::MalformedBody) => Some((
             StatusCode::BAD_REQUEST,
             crate::proxy::client_abort::MALFORMED_UPLOAD_HTTP_BODY,
+        )),
+        Some(crate::http3::client::H3ClientRequestFault::UploadStalled) => Some((
+            StatusCode::REQUEST_TIMEOUT,
+            r#"{"error":"Request body read timed out"}"#,
         )),
         Some(
             crate::http3::client::H3ClientRequestFault::Abort(_)
@@ -14048,7 +14101,7 @@ async fn proxy_to_backend_h3_refined_response(
     upstream_target: Option<&UpstreamTarget>,
     epoch: &crate::request_epoch::RequestEpoch,
     sticky_cookie_needed: bool,
-    h3_stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    h3_stream: &mut RequestStream<H3FrontendStream, Bytes>,
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
     plugin_execution_ns: &mut u64,
@@ -14623,7 +14676,7 @@ async fn stream_h3_open_response_to_client(
     epoch: &crate::request_epoch::RequestEpoch,
     upstream_target: Option<&UpstreamTarget>,
     sticky_cookie_needed: bool,
-    h3_stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    h3_stream: &mut RequestStream<H3FrontendStream, Bytes>,
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
     plugin_execution_ns: &mut u64,
@@ -16308,6 +16361,7 @@ where
         Some(
             crate::http3::client::H3ClientRequestFault::Abort(_)
             | crate::http3::client::H3ClientRequestFault::GatewayTerminated
+            | crate::http3::client::H3ClientRequestFault::UploadStalled
             | crate::http3::client::H3ClientRequestFault::BodyTooLarge,
         )
         | None => None,
@@ -16319,8 +16373,10 @@ where
     // upload) are neutral for backend health: the backend is not at fault.
     // Both arrive as `read_timeout` (DEADLINE_EXCEEDED on the wire) but must
     // NOT poison CB / passive health / adaptive concurrency.
-    let is_client_side_neutral_timeout =
-        e.client_deadline_expired() || err_msg.contains("client request upload stalled");
+    let is_client_side_neutral_timeout = e.client_deadline_expired()
+        || e.client_request_fault()
+            == Some(crate::http3::client::H3ClientRequestFault::UploadStalled)
+        || err_msg.contains("client request upload stalled");
     // The gateway could not build the backend TLS client configuration: an
     // internal gateway fault, not an unavailable backend (#6773). INTERNAL on
     // the wire, as on the HTTP/1.1-HTTP/2 and cross-protocol builders, and
@@ -16827,7 +16883,7 @@ fn boxed_dispatch_grpc_native_h3<'a>(
     state: &'a ProxyState,
     epoch: &'a crate::request_epoch::RequestEpoch,
     proxy: &'a Proxy,
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     method: &'a str,
     proxy_headers: &'a HashMap<String, String>,
     backend_url: &'a str,
@@ -16928,7 +16984,7 @@ async fn dispatch_grpc_native_h3(
     proxy: &Proxy,
     // OWNED: the duplex relay must `split()` this into independently drivable
     // halves. The caller's branch returns immediately after this call.
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     method: &str,
     proxy_headers: &HashMap<String, String>,
     backend_url: &str,
@@ -17561,6 +17617,7 @@ async fn dispatch_grpc_native_h3(
                 termination,
                 crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Grpc,
             );
+            ctx.note_gateway_grpc_terminal();
             crate::proxy::insert_grpc_error_metadata(
                 &mut ctx.metadata,
                 crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED,
@@ -19488,7 +19545,7 @@ fn boxed_proxy_to_backend_h3_refined_response<'a>(
     upstream_target: Option<&'a UpstreamTarget>,
     epoch: &'a crate::request_epoch::RequestEpoch,
     sticky_cookie_needed: bool,
-    h3_stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    h3_stream: &'a mut RequestStream<H3FrontendStream, Bytes>,
     plugins: &'a [Arc<dyn Plugin>],
     ctx: &'a mut RequestContext,
     plugin_execution_ns: &'a mut u64,
@@ -19561,7 +19618,7 @@ fn boxed_proxy_to_backend_h3_streaming<'a>(
     upstream_target: Option<&'a UpstreamTarget>,
     epoch: &'a crate::request_epoch::RequestEpoch,
     sticky_cookie_needed: bool,
-    h3_stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    h3_stream: &'a mut RequestStream<H3FrontendStream, Bytes>,
     plugins: &'a [Arc<dyn Plugin>],
     ctx: &'a mut RequestContext,
     plugin_execution_ns: &'a mut u64,
@@ -19617,7 +19674,7 @@ async fn proxy_to_backend_h3_streaming(
     upstream_target: Option<&UpstreamTarget>,
     epoch: &crate::request_epoch::RequestEpoch,
     sticky_cookie_needed: bool,
-    h3_stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    h3_stream: &mut RequestStream<H3FrontendStream, Bytes>,
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
     plugin_execution_ns: &mut u64,
@@ -20163,7 +20220,7 @@ async fn proxy_to_backend_h3(
 /// before returning so an in-flight client upload does not surface as
 /// `RESET_STREAM(0x0)` when this `RequestStream` is later dropped.
 async fn send_h3_response(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     status: StatusCode,
     body: &str,
 ) -> Result<(), anyhow::Error> {
@@ -20185,7 +20242,7 @@ pub(crate) fn h3_request_is_head() -> bool {
 }
 
 async fn send_h3_response_with_recv_halt(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     status: StatusCode,
     body: &str,
     halt_recv: bool,
@@ -20220,7 +20277,7 @@ async fn send_h3_response_with_recv_halt(
 /// `Allow` list. These filters run before a proxy is matched, so there is no
 /// per-route `allowed_methods` value.
 async fn send_h3_protocol_method_not_allowed(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&str>,
     ctx: &mut RequestContext,
@@ -20273,7 +20330,7 @@ async fn send_h3_protocol_method_not_allowed(
 /// a flow-control stall cannot deliver decorations after it elapses: the
 /// response is reset instead.
 async fn send_h3_backend_failure_response(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
     status: StatusCode,
@@ -20299,7 +20356,7 @@ async fn send_h3_backend_failure_response(
 /// documents, over a caller-supplied initial header map. Returns the status
 /// actually written.
 async fn send_h3_decorated_gateway_terminal(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
     status: StatusCode,
@@ -20458,7 +20515,7 @@ fn finalize_h3_gateway_error_headers(
 /// Send an HTTP/3 rejection response with custom headers. Same recv-half
 /// halt contract as `send_h3_response`.
 async fn send_h3_reject_response(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     status: StatusCode,
     body: Bytes,
     headers: &HashMap<String, String>,
@@ -20478,7 +20535,7 @@ async fn send_h3_reject_response(
 /// builder writes for the same refusal: not a connection error, so a `502`
 /// reads `backend_error`.
 async fn send_h3_response_too_large(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
 ) -> Result<StatusCode, anyhow::Error> {
@@ -20502,7 +20559,7 @@ async fn send_h3_response_too_large(
 /// Unlike [`send_h3_reject_response`], an absent Content-Type is authoritative:
 /// a policy removal must survive the final HTTP/3 wire boundary.
 async fn send_h3_finalized_reject_response(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     status: StatusCode,
     body: Bytes,
     headers: &HashMap<String, String>,
@@ -20520,7 +20577,7 @@ async fn send_h3_finalized_reject_response(
 }
 
 async fn send_h3_finalized_reject_response_with_recv_halt(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     status: StatusCode,
     body: Bytes,
     headers: &HashMap<String, String>,
@@ -20544,7 +20601,7 @@ async fn send_h3_finalized_reject_response_with_recv_halt(
 /// strip *before* length repair and invoke this helper, so only the
 /// gateway-derived `Content-Length` reaches the wire.
 async fn send_h3_pre_sanitized_reject_response_with_recv_halt(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     status: StatusCode,
     body: Bytes,
     headers: &HashMap<String, String>,
@@ -20594,7 +20651,7 @@ async fn send_h3_pre_sanitized_reject_response_with_recv_halt(
 
 #[allow(clippy::too_many_arguments)]
 async fn send_h3_grpc_web_reject(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     ctx: &mut RequestContext,
     response_content_type: &str,
     http_status: StatusCode,
@@ -20615,7 +20672,7 @@ async fn send_h3_grpc_web_reject(
 
 #[allow(clippy::too_many_arguments)]
 async fn send_h3_grpc_web_reject_with_recv_halt(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     ctx: &mut RequestContext,
     response_content_type: &str,
     http_status: StatusCode,
@@ -20860,7 +20917,7 @@ async fn run_h3_deadline_bounded_reject_committed_hooks(
 /// are folded into the translated body-trailer response.
 #[allow(clippy::too_many_arguments)]
 async fn finalize_h3_upload_deadline_rejection(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     state: &ProxyState,
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
@@ -21023,7 +21080,7 @@ fn h3_route_upload_timeout_plugin_result() -> PluginResult {
 
 #[allow(clippy::too_many_arguments)]
 async fn send_h3_plugin_reject_flavor_aware(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     ctx: &mut RequestContext,
     flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&str>,
@@ -21046,7 +21103,7 @@ async fn send_h3_plugin_reject_flavor_aware(
 
 #[allow(clippy::too_many_arguments)]
 async fn send_h3_plugin_reject_flavor_aware_with_recv_halt(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     ctx: &mut RequestContext,
     flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&str>,
@@ -21231,7 +21288,7 @@ async fn send_h3_plugin_reject_flavor_aware_with_recv_halt(
 /// normally just elapsed. Only a write still blocked past that grace, or an
 /// expired authorization, resets.
 async fn send_h3_aggregate_sse_response(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     ctx: &mut RequestContext,
     headers: &HashMap<String, String>,
     mut body: crate::plugins::mcp_aggregate_sse::AggregateSseBody,
@@ -21423,7 +21480,7 @@ async fn send_h3_aggregate_sse_response(
 /// uses [`send_h3_grpc_error_send`] instead because its receive half is owned
 /// elsewhere.
 async fn send_h3_grpc_error_with_recv_halt(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     grpc_status: u32,
     grpc_message: &str,
     initial_response_header_policy_plugins: &[Arc<dyn Plugin>],
@@ -21646,7 +21703,7 @@ type BoxedH3RefusalFuture<'a> =
 /// boxed, so `handle_h3_request` holds only the pointer across the await.
 #[inline(never)]
 fn boxed_send_h3_proxy_hop_limit_refusal<'a>(
-    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &'a mut RequestStream<H3FrontendStream, Bytes>,
     state: &'a ProxyState,
     http_flavor: HttpFlavor,
     grpc_web: bool,
@@ -21673,7 +21730,7 @@ fn boxed_send_h3_proxy_hop_limit_refusal<'a>(
 /// reject recording alike; without it a gRPC-Web client would get a native
 /// gRPC Trailers-Only answer it cannot read.
 async fn send_h3_proxy_hop_limit_refusal(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     state: &ProxyState,
     http_flavor: HttpFlavor,
     grpc_web: bool,
@@ -21739,7 +21796,7 @@ async fn send_h3_proxy_hop_limit_refusal(
 /// HTTP/JSON error body. `grpc_message` is used only for the gRPC path;
 /// `http_body` is used only for the Plain/WebSocket path.
 async fn send_h3_error_flavor_aware(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&str>,
     http_status: StatusCode,
@@ -21794,7 +21851,7 @@ pub(crate) fn finalize_h3_egress_policy_refusal_headers(
 /// `X-Gateway-Error`; Plain and WebSocket emit 502 with the authoritative
 /// `X-Gateway-Error: connection_failure` token derived from `ctx`.
 async fn send_h3_egress_policy_refusal(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     ctx: &RequestContext,
     flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&str>,
@@ -21831,7 +21888,7 @@ async fn send_h3_egress_policy_refusal(
 
 #[allow(clippy::too_many_arguments)]
 async fn send_h3_error_flavor_aware_with_policy(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&str>,
     http_status: StatusCode,
@@ -21860,7 +21917,7 @@ async fn send_h3_error_flavor_aware_with_policy(
 /// transport makes that safe even though the cancelled read was in flight.
 #[allow(clippy::too_many_arguments)]
 async fn send_h3_error_flavor_aware_with_policy_and_recv_halt(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&str>,
     http_status: StatusCode,
@@ -21953,7 +22010,7 @@ const H3_ROUTE_MISS_GRPC_STATUS: u32 = crate::proxy::grpc_proxy::grpc_status::UN
 /// native gRPC's trailers-only `UNIMPLEMENTED` and gRPC-Web's body-framed
 /// error signalling.
 async fn send_h3_unrouted_response(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     flavor: HttpFlavor,
     grpc_web_response_content_type: Option<&str>,
     mut headers: HashMap<String, String>,
@@ -22009,7 +22066,7 @@ async fn send_h3_unrouted_response(
 /// allocation. `reject_body_as_grpc_message` only runs when flavor is
 /// actually Grpc.
 async fn send_h3_reject_flavor_aware(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     flavor: HttpFlavor,
     http_status: StatusCode,
     http_body: Bytes,
@@ -22031,7 +22088,7 @@ async fn send_h3_reject_flavor_aware(
 
 #[allow(clippy::too_many_arguments)]
 async fn send_h3_reject_flavor_aware_with_recv_halt(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     flavor: HttpFlavor,
     http_status: StatusCode,
     http_body: Bytes,
@@ -22058,7 +22115,7 @@ async fn send_h3_reject_flavor_aware_with_recv_halt(
 /// response policy. This preserves intentional removals at the final H3 HEADERS
 /// boundary while retaining mandatory gRPC signalling.
 async fn send_h3_finalized_reject_flavor_aware(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     flavor: HttpFlavor,
     http_status: StatusCode,
     http_body: Bytes,
@@ -22081,7 +22138,7 @@ async fn send_h3_finalized_reject_flavor_aware(
 
 #[allow(clippy::too_many_arguments)]
 async fn send_h3_reject_flavor_aware_with_header_state(
-    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: &mut RequestStream<H3FrontendStream, Bytes>,
     flavor: HttpFlavor,
     http_status: StatusCode,
     http_body: Bytes,
@@ -22349,6 +22406,7 @@ pub(crate) fn h3_reject_log_status_and_metadata(
     headers: &HashMap<String, String>,
 ) -> u16 {
     if ctx.gateway_deadline_response_selected() {
+        ctx.note_gateway_grpc_terminal();
         crate::proxy::insert_grpc_error_metadata(
             &mut ctx.metadata,
             crate::proxy::grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
@@ -22392,6 +22450,7 @@ pub(crate) fn h3_reject_log_status_and_metadata(
         let (status, message) = h3_grpc_reject_signal(http_status, http_body, headers);
         (status, Some(message))
     };
+    ctx.note_gateway_grpc_terminal();
     crate::proxy::insert_grpc_error_metadata(
         &mut ctx.metadata,
         grpc_status,
@@ -23923,6 +23982,7 @@ mod build_h3_backend_headers_tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             k8s_granted_references: Default::default(),
+            k8s_mesh_slice_source: None,
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),

@@ -24,9 +24,9 @@ use ferrum_edge::http3::connect_udp::{
     H3ExtendedConnect, RelayDirection, SendHalfTeardownJoin, SessionEnd, StreamCloseKind,
     UdpRecvFault, UdpSendFault, admit_connect_udp_destination, classify_h3_extended_connect,
     classify_relay_join, classify_send_half_teardown, classify_udp_recv_error,
-    classify_udp_send_error, destination_is_configured, dns_override_pin_unchanged,
-    encode_udp_datagram_capsule, first_forbidden_capsule_protocol_field, parse_connect_udp_target,
-    receive_half_halt_code, reconcile_authorization_teardown, resolve_send_half_close_command,
+    classify_udp_send_error, dns_override_pin_unchanged, encode_udp_datagram_capsule,
+    first_forbidden_capsule_protocol_field, parse_connect_udp_target, receive_half_halt_code,
+    reconcile_authorization_teardown, resolve_send_half_close_command,
     strip_forbidden_capsule_protocol_response_fields, validate_connect_udp_request_shape,
 };
 use ferrum_edge::load_balancer::{
@@ -196,6 +196,17 @@ fn rejection_diagnostics_are_field_specific_and_echo_nothing() {
 // ---------------------------------------------------------------------------
 // Destination admission
 // ---------------------------------------------------------------------------
+
+/// Whether admission accepts the destination.
+fn destination_is_configured(
+    proxy: &Proxy,
+    lb: &LoadBalancerCacheInner,
+    host: &str,
+    port: u16,
+    health: Option<&HealthContext<'_>>,
+) -> bool {
+    admit_connect_udp_destination(proxy, lb, host, port, health).is_ok()
+}
 
 fn direct_proxy(host: &str, port: u16) -> Proxy {
     serde_json::from_value(serde_json::json!({
@@ -2036,13 +2047,15 @@ fn recv_wouldblock_awaits_readability_and_emsgsize_remains_a_datagram_drop() {
 
 /// Every session end, listed once. A new arm that is not classified here fails
 /// this module rather than silently defaulting to a clean FIN somewhere.
-const EVERY_SESSION_END: [SessionEnd; 11] = [
+const EVERY_SESSION_END: [SessionEnd; 13] = [
     SessionEnd::ClientClosed,
     SessionEnd::RelayTaskFailed,
     SessionEnd::TargetSocketUnusable,
     SessionEnd::Idle,
     SessionEnd::Draining,
     SessionEnd::RouteWithdrawn,
+    SessionEnd::TargetWithdrawn,
+    SessionEnd::TargetTransportChanged,
     SessionEnd::RouteTargetPinChanged,
     SessionEnd::RouteAuthorizationUnreconstructable,
     SessionEnd::CapsuleProtocolError,
@@ -2555,22 +2568,14 @@ fn connect_udp_supervisor_attributes_authorization_first_on_a_tie() {
     let drain = squeezed
         .find("breakSessionEnd::Draining")
         .expect("drain arm");
-    let withdrawn = squeezed
-        .find("breakSessionEnd::RouteWithdrawn")
-        .expect("route-withdrawal arm");
-    let pin = squeezed
-        .find("breakSessionEnd::RouteTargetPinChanged")
-        .expect("target-pin arm");
+    let destination = squeezed
+        .find("ifletSome(end)=state.request_epoch.with_current(|current|destination.check(current,now)){breakend;}")
+        .expect("destination arm: withdrawal, target pin, and transport");
     let relay_join = squeezed
         .find("breakclassify_relay_join(")
         .expect("relay-join arm");
     assert!(
-        biased < auth
-            && auth < relay_join
-            && auth < drain
-            && auth < idle
-            && auth < pin
-            && auth < withdrawn,
+        biased < auth && auth < relay_join && auth < drain && auth < idle && auth < destination,
         "authorization must be the first biased arm so idle, drain, withdrawal, \
          target-pin, and relay halt lose a same-poll tie to the security decision"
     );
@@ -2959,6 +2964,8 @@ fn the_receive_half_is_halted_with_the_code_of_the_supervisor_close() {
         SessionEnd::Idle,
         SessionEnd::Draining,
         SessionEnd::RouteWithdrawn,
+        SessionEnd::TargetWithdrawn,
+        SessionEnd::TargetTransportChanged,
         SessionEnd::RouteTargetPinChanged,
         SessionEnd::RouteAuthorizationUnreconstructable,
     ] {
@@ -3014,9 +3021,9 @@ fn an_unchanged_effective_dns_override_keeps_the_tunnel_pinned() {
 #[test]
 fn any_effective_dns_override_change_fails_the_live_tunnel_closed() {
     // A connected UDP socket cannot be re-pinned, and the requested host:port
-    // is still configured in every one of these shapes — so `destination_is_
-    // configured` alone would keep relaying to the address the route has just
-    // stopped naming. Some/None changes count in both directions.
+    // is still configured in every one of these shapes — so pool membership
+    // alone would keep relaying to the address the route has just stopped
+    // naming. Some/None changes count in both directions.
     for (admitted, live) in [
         (Some("10.0.0.7"), Some("10.0.0.8")),
         (Some("10.0.0.7"), None),

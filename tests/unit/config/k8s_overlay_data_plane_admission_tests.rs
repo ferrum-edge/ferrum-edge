@@ -13,8 +13,9 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use ferrum_edge::_test_support::{
-    CpPublicationGate, K8sOverlaySlot, empty_k8s_overlay_slot, publish_k8s_reconcile,
-    store_accepted_k8s_overlay, with_k8s_overlay_admission_stats,
+    CpPublicationGate, K8sOverlaySlot, K8sPublication, empty_k8s_overlay_slot,
+    publish_k8s_reconcile, store_accepted_k8s_overlay, swap_merged_k8s_translation,
+    with_k8s_overlay_admission_stats,
 };
 use ferrum_edge::config::types::{
     FrontendTlsCertificateSource, GatewayConfig, K8sMeshOverlay, PluginConfig, Proxy,
@@ -96,6 +97,18 @@ impl Harness {
     }
 
     fn publish(&self, translation: &GatewayConfig) -> Option<Arc<GatewayConfig>> {
+        self.publication(translation).config
+    }
+
+    /// The namespaces this publication held on their last accepted resources.
+    fn held(&self, translation: &GatewayConfig) -> Vec<String> {
+        self.publication(translation)
+            .held_namespaces
+            .into_iter()
+            .collect()
+    }
+
+    fn publication(&self, translation: &GatewayConfig) -> K8sPublication {
         publish_k8s_reconcile(
             &self.gate,
             self.config_arc.as_ref(),
@@ -209,7 +222,13 @@ fn a_translation_that_would_newly_break_an_accepted_namespace_is_refused() {
     );
     let before = harness.config_arc.load_full();
 
-    assert!(harness.publish(&translation("/api", "/b2")).is_none());
+    let publication = harness.publication(&translation("/api", "/b2"));
+    assert!(publication.config.is_none());
+    assert_eq!(
+        publication.held_namespaces,
+        BTreeSet::from(["ferrum".to_string(), "team-b".to_string()]),
+        "refusing the whole translation holds every namespace it would change"
+    );
     assert!(
         Arc::ptr_eq(&before, &harness.config_arc.load_full()),
         "nothing is published"
@@ -465,4 +484,90 @@ fn unchanged_namespace_is_not_revalidated_and_active_is_merged_once() {
     assert!(published.is_none());
     assert_eq!(noop_stats.active_merges, 1);
     assert_eq!(noop_stats.namespace_view_validations, 0);
+}
+
+#[test]
+fn a_contained_namespace_is_reported_held_until_its_routes_publish() {
+    let harness = Harness::new(active_with_db_proxy());
+    assert!(harness.held(&translation("/other", "/b1")).is_empty());
+
+    // The `ferrum` route collides with the database proxy. The gate reports
+    // the namespace again on a later reconcile that publishes nothing new.
+    let conflicting = translation("/api", "/b2");
+    assert_eq!(harness.held(&conflicting), ["ferrum"]);
+    let repeated = harness.publication(&conflicting);
+    assert!(repeated.config.is_none(), "nothing changed");
+    assert_eq!(
+        repeated.held_namespaces,
+        BTreeSet::from(["ferrum".to_string()])
+    );
+
+    assert!(harness.held(&translation("/fixed", "/b2")).is_empty());
+    assert_eq!(harness.live_path(FERRUM_ROUTE).as_deref(), Some("/fixed"));
+}
+
+#[test]
+fn a_refused_duplicate_id_holds_only_the_namespace_it_would_change() {
+    let harness = Harness::new(active_with_db_proxy());
+    let accepted = translation("/other", "/b1");
+    assert!(harness.publish(&accepted).is_some());
+
+    let mut duplicated = accepted.clone();
+    duplicated.proxies.push(accepted.proxies[0].clone());
+    let publication = harness.publication(&duplicated);
+    assert!(publication.config.is_none());
+    assert_eq!(
+        publication.held_namespaces,
+        BTreeSet::from(["ferrum".to_string()]),
+        "team-b already serves what the translation carries"
+    );
+
+    // What the other namespace changes meanwhile is published.
+    let mut duplicated = translation("/new", "/b2");
+    duplicated.proxies.push(duplicated.proxies[0].clone());
+    assert_eq!(harness.held(&duplicated), ["ferrum"]);
+    assert_eq!(harness.live_path(FERRUM_ROUTE).as_deref(), Some("/other"));
+    assert_eq!(harness.live_path(TEAM_B_ROUTE).as_deref(), Some("/b2"));
+    harness.assert_live_namespaces_accepted();
+}
+
+#[test]
+fn only_record_timestamps_are_ignored_when_comparing_configuration() {
+    let plugin = |updated_at: &str, templated: &str| -> PluginConfig {
+        serde_json::from_value(json!({
+            // An id the translator emits: the merge replaces such a plugin.
+            "id": format!("istio-vs-mrd-{FERRUM_ROUTE}"),
+            "namespace": "ferrum",
+            "plugin_name": "response_mock",
+            "config": {
+                "rules": [{"body": {"created_at": "fixed", "updated_at": templated}}],
+                "loaded_at": "fixed",
+            },
+            "scope": "proxy",
+            "proxy_id": FERRUM_ROUTE,
+            "enabled": true,
+            "created_at": updated_at,
+            "updated_at": updated_at,
+        }))
+        .expect("plugin fixture")
+    };
+    let with_plugin = |plugin: PluginConfig| GatewayConfig {
+        plugin_configs: vec![plugin],
+        ..translation("/other", "/b1")
+    };
+    let managed = BTreeSet::from(["ferrum".to_string(), "team-b".to_string()]);
+    let config_arc = ArcSwap::from_pointee(GatewayConfig::default());
+    let swap = |config: &GatewayConfig| {
+        swap_merged_k8s_translation(&config_arc, config, &managed, None).is_some()
+    };
+
+    assert!(swap(&with_plugin(plugin("2026-01-01T00:00:00Z", "one"))));
+    assert!(
+        !swap(&with_plugin(plugin("2026-01-02T00:00:00Z", "one"))),
+        "the record's own timestamps are not content"
+    );
+    assert!(
+        swap(&with_plugin(plugin("2026-01-02T00:00:00Z", "two"))),
+        "a plugin config field named `updated_at` is content"
+    );
 }

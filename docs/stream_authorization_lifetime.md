@@ -568,7 +568,9 @@ is never polled. The H3 native-gRPC and gRPC-Web relay therefore races the
 every downstream write, and resets the stream when the authorization bound is
 the one that elapsed — a client `grpc-timeout` is optional, so the client
 deadline alone would leave the common case unbounded. A stalled downstream
-receives no post-expiry bytes in any case, because it is not reading.
+receives no post-expiry bytes in any case, because it is not reading. A client
+that accepts nothing at all for `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` is cut
+by that bound first, on every protocol, as an ordinary client disconnect.
 
 **Every** H3 downstream write shares that seam, not only the gRPC ones. A single
 helper, `http3::stream_util::await_authorized_response_write`, races one

@@ -7,6 +7,9 @@
 //! The discovery health registry is process-global, so every test here runs
 //! under one serializing mutex and resets the registry before it starts.
 
+// Under this module so that the existing CI shard filter runs it.
+mod session_target_tests;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1733,6 +1736,66 @@ async fn a_canceled_generation_neither_withdraws_nor_claims_its_expiry_episode()
     );
 }
 
+/// An address that discovery withdrew may be handed to another workload, so
+/// what its last holder served must not be held against the next one.
+#[tokio::test]
+async fn a_withdrawn_target_loses_its_http_evidence_unless_another_upstream_serves_it() {
+    use ferrum_edge::proxy::backend_capabilities::BackendCapabilityRegistry;
+
+    let _guard = isolated().await;
+
+    const STATIC: &str = "http|static.local|9000|";
+    const WITHDRAWN: &str = "http|discovered.local|8080|";
+    const SHARED: &str = "http|shared.local|8080|";
+
+    let statics = vec![target("static.local", 9000)];
+    let config = config_with(vec![
+        upstream_with_sd("withdrawn-evidence", statics.clone(), None),
+        upstream_with_sd("other", vec![target("shared.local", 8080)], None),
+    ]);
+    let lb_cache = Arc::new(LoadBalancerCache::new(&config));
+    let discovered = vec![
+        target("discovered.local", 8080),
+        target("shared.local", 8080),
+    ];
+    let mut published = statics.clone();
+    published.extend(discovered.clone());
+    lb_cache.update_targets(
+        &default_namespace(),
+        "withdrawn-evidence",
+        published,
+        LoadBalancerAlgorithm::RoundRobin,
+        None,
+    );
+
+    let registry = Arc::new(BackendCapabilityRegistry::new());
+    for key in [STATIC, WITHDRAWN, SHARED] {
+        registry.note_http2_handshake_for_key(key);
+    }
+    let mut probe = expiry_probe(
+        "withdrawn-evidence",
+        Arc::clone(&lb_cache),
+        statics,
+        SdStalePolicy::Withdraw,
+        1,
+    );
+    probe.attach_backend_capabilities(Arc::clone(&registry));
+    probe.set_installed_discovered(discovered);
+
+    assert_eq!(
+        probe.apply_expiry(),
+        ferrum_edge::service_discovery::StalenessExpiryOutcome::Applied
+    );
+    assert_eq!(lb_hosts(&lb_cache, "withdrawn-evidence"), ["static.local"]);
+    for (key, kept) in [(STATIC, true), (WITHDRAWN, false), (SHARED, true)] {
+        assert_eq!(
+            registry.served_http_versions_for_key(key).http2,
+            kept,
+            "{key}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_shutting_down_generation_does_not_claim_a_retain_policy_expiry() {
     let _guard = isolated().await;
@@ -3065,6 +3128,15 @@ impl Drop for UpstreamEditGateway {
 
 impl UpstreamEditGateway {
     async fn start() -> Self {
+        Self::start_with(Default::default(), |_| {}).await
+    }
+
+    /// [`Self::start`] with `env`, and with `edit` applied to the configuration.
+    /// Pool warmup is always off.
+    async fn start_with(
+        env: ferrum_edge::config::EnvConfig,
+        edit: impl FnOnce(&mut GatewayConfig),
+    ) -> Self {
         let registry = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())
             .respond_with(wiremock::ResponseTemplate::new(500))
@@ -3117,13 +3189,14 @@ impl UpstreamEditGateway {
                 .unwrap(),
             );
         }
+        edit(&mut config);
         config.normalize_fields();
         let (state, handles) = ferrum_edge::proxy::ProxyState::new(
             config,
             DnsCache::new(Default::default()),
             ferrum_edge::config::EnvConfig {
                 pool_warmup_enabled: false,
-                ..Default::default()
+                ..env
             },
             None,
             None,
@@ -3470,4 +3543,319 @@ async fn a_reload_never_rolls_back_a_concurrent_discovery_publication() {
         }
     }
     reloads.await.unwrap();
+}
+
+// ── An open CONNECT-UDP tunnel follows its route's live target set ────
+
+/// The tunnel's destination, which only discovery lists.
+const TUNNELED_PORT: u16 = 12;
+/// Another discovered target of the same upstream.
+const SIBLING_PORT: u16 = 13;
+
+/// A tunnel to `127.0.0.1:12` through the route `to-discovered`.
+struct OpenTunnel {
+    gateway: UpstreamEditGateway,
+    route: ferrum_edge::config::types::Proxy,
+    target: ferrum_edge::http3::connect_udp::ConnectUdpTarget,
+}
+
+impl OpenTunnel {
+    async fn new() -> Self {
+        let gateway = UpstreamEditGateway::start().await;
+        gateway
+            .publish_discovered(
+                "discovered",
+                vec![vec![
+                    closed_target(TUNNELED_PORT),
+                    closed_target(SIBLING_PORT),
+                ]],
+            )
+            .await;
+        let route = gateway
+            .state
+            .config
+            .load_full()
+            .proxies
+            .iter()
+            .find(|proxy| proxy.id == "to-discovered")
+            .expect("route")
+            .clone();
+        Self {
+            route,
+            target: ferrum_edge::http3::connect_udp::ConnectUdpTarget {
+                host: "127.0.0.1".to_string(),
+                port: TUNNELED_PORT,
+            },
+            gateway,
+        }
+    }
+
+    /// Open the tunnel under the epoch that is published now.
+    fn supervisor(&self, route_overrides_applied: bool) -> TunnelSupervisor<'_> {
+        TunnelSupervisor {
+            state: &self.gateway.state,
+            watch: ferrum_edge::http3::connect_udp::DestinationWatch::new(
+                &self.gateway.state.request_epoch.load(),
+                &self.route,
+                route_overrides_applied,
+                &self.target,
+            ),
+            opened: std::time::Instant::now(),
+        }
+    }
+
+    /// Publish a discovery answer with the sibling, and with the tunnel's
+    /// destination when `listed`.
+    async fn discover(&self, listed: bool) {
+        let mut targets = vec![closed_target(SIBLING_PORT)];
+        if listed {
+            targets.push(closed_target(TUNNELED_PORT));
+        }
+        self.gateway
+            .publish_discovered("discovered", vec![targets])
+            .await;
+    }
+
+    /// Reload with an edit that does not concern the tunnel's route. Every
+    /// upstream gets a new timestamp, as when a file without timestamps is read
+    /// again.
+    async fn reload_unrelated(&self, incremental: bool) {
+        let mut neighbor = self.gateway.edited("neighbor");
+        neighbor.targets[0].port += 100;
+        let discovered = self.gateway.edited("discovered");
+        self.gateway
+            .reload(incremental, vec![neighbor, discovered], &[])
+            .await;
+    }
+
+    /// Reload with an edited route, or without it when `edit` returns `false`.
+    fn reload_route(&self, edit: impl FnOnce(&mut ferrum_edge::config::types::Proxy) -> bool) {
+        let mut next = (*self.gateway.state.config.load_full()).clone();
+        let index = next
+            .proxies
+            .iter()
+            .position(|proxy| proxy.id == "to-discovered")
+            .expect("route");
+        let route = &mut next.proxies[index];
+        route.updated_at = route
+            .updated_at
+            .checked_add(::time::SignedDuration::seconds(1))
+            .unwrap();
+        if !edit(route) {
+            next.proxies.remove(index);
+        }
+        assert_eq!(
+            self.gateway.state.update_config(next),
+            ferrum_edge::proxy::ConfigApplyOutcome::Applied
+        );
+    }
+}
+
+/// The per-tick check of a tunnel's supervisor, on a clock the test moves.
+struct TunnelSupervisor<'a> {
+    state: &'a ferrum_edge::proxy::ProxyState,
+    watch: ferrum_edge::http3::connect_udp::DestinationWatch<'a>,
+    opened: std::time::Instant,
+}
+
+impl TunnelSupervisor<'_> {
+    /// Run the check `second` seconds after the tunnel opened.
+    fn tick(&mut self, second: u64) -> Option<ferrum_edge::http3::connect_udp::SessionEnd> {
+        self.watch.check(
+            &self.state.request_epoch.load(),
+            self.opened + std::time::Duration::from_secs(second),
+        )
+    }
+}
+
+const TUNNEL_GRACE: u64 = ferrum_edge::http3::connect_udp::DISCOVERY_WITHDRAWAL_GRACE.as_secs();
+
+#[tokio::test]
+async fn a_tunnel_ends_after_discovery_leaves_its_target_out_for_the_whole_grace() {
+    use ferrum_edge::http3::connect_udp::SessionEnd;
+
+    let _guard = isolated().await;
+    let tunnel = OpenTunnel::new().await;
+    let mut supervisor = tunnel.supervisor(false);
+    assert_eq!(supervisor.tick(1), None);
+
+    // Absent for almost the whole grace, then back.
+    tunnel.discover(false).await;
+    for second in [10, 11, 10 + TUNNEL_GRACE - 1] {
+        assert_eq!(supervisor.tick(second), None, "second {second}");
+    }
+    tunnel.discover(true).await;
+    assert_eq!(supervisor.tick(10 + TUNNEL_GRACE), None);
+    assert_eq!(supervisor.tick(10 + 10 * TUNNEL_GRACE), None);
+
+    // The next absence starts a new grace, which other answers do not extend.
+    let absent = 1_000;
+    tunnel.discover(false).await;
+    assert_eq!(supervisor.tick(absent), None);
+    tunnel
+        .gateway
+        .publish_discovered("discovered", vec![vec![closed_target(14)]])
+        .await;
+    assert_eq!(supervisor.tick(absent + 30), None);
+    assert_eq!(supervisor.tick(absent + TUNNEL_GRACE - 1), None);
+    assert_eq!(
+        supervisor.tick(absent + TUNNEL_GRACE),
+        Some(SessionEnd::TargetWithdrawn)
+    );
+}
+
+async fn an_unrelated_reload_does_not_shorten_the_grace(incremental: bool) {
+    use ferrum_edge::http3::connect_udp::SessionEnd;
+
+    let _guard = isolated().await;
+    let tunnel = OpenTunnel::new().await;
+    let mut supervisor = tunnel.supervisor(false);
+
+    // A target that flaps after the reload.
+    tunnel.reload_unrelated(incremental).await;
+    assert_eq!(supervisor.tick(1), None);
+    tunnel.discover(false).await;
+    assert_eq!(supervisor.tick(2), None);
+    assert_eq!(supervisor.tick(30), None);
+
+    // Another reload while it is absent.
+    tunnel.reload_unrelated(incremental).await;
+    assert_eq!(supervisor.tick(31), None);
+    tunnel.discover(true).await;
+    assert_eq!(supervisor.tick(32), None);
+
+    // An absence and a reload that the same tick sees.
+    tunnel.discover(false).await;
+    tunnel.reload_unrelated(incremental).await;
+    let absent = 200;
+    assert_eq!(supervisor.tick(absent), None);
+
+    // A reload does not start the grace again either.
+    tunnel.reload_unrelated(incremental).await;
+    assert_eq!(supervisor.tick(absent + TUNNEL_GRACE - 1), None);
+    assert_eq!(
+        supervisor.tick(absent + TUNNEL_GRACE),
+        Some(SessionEnd::TargetWithdrawn)
+    );
+}
+
+#[tokio::test]
+async fn a_full_unrelated_reload_does_not_shorten_the_discovery_grace() {
+    an_unrelated_reload_does_not_shorten_the_grace(false).await;
+}
+
+#[tokio::test]
+async fn an_incremental_unrelated_reload_does_not_shorten_the_discovery_grace() {
+    an_unrelated_reload_does_not_shorten_the_grace(true).await;
+}
+
+#[tokio::test]
+async fn a_configuration_change_that_withdraws_a_tunnel_target_does_not_wait() {
+    use ferrum_edge::http3::connect_udp::SessionEnd;
+
+    let _guard = isolated().await;
+    let tunnel = OpenTunnel::new().await;
+
+    // An edit of the route's own upstream that keeps the destination.
+    let mut supervisor = tunnel.supervisor(false);
+    let mut upstream = tunnel.gateway.edited("discovered");
+    upstream.algorithm = LoadBalancerAlgorithm::LeastConnections;
+    tunnel.gateway.reload(false, vec![upstream], &[]).await;
+    assert_eq!(supervisor.tick(1), None);
+
+    // The route moves to an upstream that does not list the destination.
+    let mut moved = tunnel.supervisor(false);
+    tunnel.reload_route(|route| {
+        route.upstream_id = Some("neighbor".to_string());
+        true
+    });
+    assert_eq!(moved.tick(1), Some(SessionEnd::RouteWithdrawn));
+    tunnel.reload_route(|route| {
+        route.upstream_id = Some("discovered".to_string());
+        true
+    });
+
+    // Discovery already left the destination out. A change of what the
+    // upstream's pools can hold does not wait for the grace that runs.
+    let mut absent = tunnel.supervisor(false);
+    tunnel.discover(false).await;
+    assert_eq!(absent.tick(1), None);
+    let mut upstream = tunnel.gateway.edited("discovered");
+    upstream.subsets = Some(
+        serde_json::from_value(serde_json::json!([
+            { "name": "labelled", "labels": { "tier": "labelled" } }
+        ]))
+        .unwrap(),
+    );
+    tunnel.gateway.reload(false, vec![upstream], &[]).await;
+    assert_eq!(absent.tick(2), Some(SessionEnd::RouteWithdrawn));
+    tunnel.discover(true).await;
+
+    // New authored targets replace what discovery found until it answers again.
+    let mut edited = tunnel.supervisor(false);
+    let mut upstream = tunnel.gateway.edited("discovered");
+    upstream.targets = vec![closed_target(15)];
+    tunnel.gateway.reload(false, vec![upstream], &[]).await;
+    assert_eq!(edited.tick(1), Some(SessionEnd::RouteWithdrawn));
+    tunnel.discover(true).await;
+
+    // The route pins the address differently.
+    let mut pinned = tunnel.supervisor(false);
+    tunnel.reload_route(|route| {
+        route.dns_override = Some("127.0.0.1".to_string());
+        true
+    });
+    assert_eq!(pinned.tick(1), Some(SessionEnd::RouteTargetPinChanged));
+
+    // The route goes away.
+    let mut deleted = tunnel.supervisor(false);
+    tunnel.reload_route(|_| false);
+    assert_eq!(deleted.tick(1), Some(SessionEnd::RouteWithdrawn));
+}
+
+#[tokio::test]
+async fn a_tunnel_target_that_needs_another_transport_ends_the_tunnel_at_once() {
+    use ferrum_edge::http3::connect_udp::SessionEnd;
+
+    let _guard = isolated().await;
+    let tunnel = OpenTunnel::new().await;
+    let mut supervisor = tunnel.supervisor(false);
+    assert_eq!(supervisor.tick(1), None);
+
+    // Still listed, so this is not an absence.
+    let mut target = closed_target(TUNNELED_PORT);
+    target.tags.insert(
+        ferrum_edge::proxy::hbone_pool::HBONE_TARGET_TAG.to_string(),
+        "true".to_string(),
+    );
+    tunnel
+        .gateway
+        .publish_discovered("discovered", vec![vec![target]])
+        .await;
+    assert_eq!(supervisor.tick(2), Some(SessionEnd::TargetTransportChanged));
+}
+
+#[tokio::test]
+async fn a_tunnel_with_route_overrides_follows_discovery_until_the_first_reload() {
+    use ferrum_edge::http3::connect_udp::SessionEnd;
+
+    let _guard = isolated().await;
+    let tunnel = OpenTunnel::new().await;
+
+    let mut withdrawn = tunnel.supervisor(true);
+    let mut reloaded = tunnel.supervisor(true);
+    tunnel.discover(false).await;
+    assert_eq!(withdrawn.tick(1), None);
+    assert_eq!(
+        withdrawn.tick(1 + TUNNEL_GRACE),
+        Some(SessionEnd::TargetWithdrawn)
+    );
+
+    tunnel.discover(true).await;
+    assert_eq!(reloaded.tick(1), None);
+    tunnel.reload_unrelated(false).await;
+    assert_eq!(
+        reloaded.tick(2),
+        Some(SessionEnd::RouteAuthorizationUnreconstructable)
+    );
 }

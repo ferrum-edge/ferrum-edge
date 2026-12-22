@@ -690,11 +690,10 @@ fn nested_hbone_grpc_transport_awaits_the_destination_apps_h2c_preface() {
          HTTP/2 connection preface"
     );
     assert_eq!(
-        body.matches("GrpcBackendUnavailableKind::H2cHandshake")
-            .count(),
+        body.matches("h2c_establishment_failure_kind(").count(),
         2,
         "both the client-side handshake failure and the peer-preface failure must \
-         classify as an h2c handshake failure, never as an outer TLS/mesh failure"
+         classify as an h2c establishment failure, never as an outer TLS/mesh failure"
     );
 }
 

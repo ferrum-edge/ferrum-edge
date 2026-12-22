@@ -7,11 +7,12 @@
 //! original destination intact.
 //! 1. Skip if calling UID is in the bypass set (proxy UID 1337)
 //! 2. Skip if destination port is excluded
-//! 3. Skip if destination IP matches an exclude CIDR
-//! 4. Skip if include CIDRs are configured and destination doesn't match
-//! 5. Skip if pod has `includeOutboundPorts` and dest port is NOT in the list
-//! 6. Store original destination in `FERRUM_ORIG_DST4` keyed by socket cookie
-//! 7. Rewrite destination to 127.0.0.1:15001 (outbound capture port)
+//! 3. Skip if destination IP is loopback: the connection never leaves the pod
+//! 4. Skip if destination IP matches an exclude CIDR
+//! 5. Skip if include CIDRs are configured and destination doesn't match
+//! 6. Skip if pod has `includeOutboundPorts` and dest port is NOT in the list
+//! 7. Store original destination in `FERRUM_ORIG_DST4` keyed by socket cookie
+//! 8. Rewrite destination to 127.0.0.1:15001 (outbound capture port)
 
 use aya_ebpf::macros::cgroup_sock_addr;
 use aya_ebpf::maps::lpm_trie::Key as LpmKey;
@@ -65,6 +66,10 @@ fn try_connect4(ctx: &SockAddrContext) -> Result<i32, i64> {
 
     if unsafe { FERRUM_PORT_EXCLUDE.get(&dst_port) }.is_some() {
         emit_drop_reason(SOCK_OPS_DROP_EXCLUDE_PORT_HIT);
+        return Ok(1);
+    }
+
+    if ferrum_ebpf_common::is_ipv4_loopback_nbo(dst_ip) {
         return Ok(1);
     }
 

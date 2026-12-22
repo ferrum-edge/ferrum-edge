@@ -43,9 +43,9 @@ Each is toggled independently under `inspect`; at least one must be enabled.
 
 | Surface | Default | What it governs |
 | --- | --- | --- |
-| `request_tool_definitions` | `false` | Tool definitions the client exposes to the model, in every provider shape: OpenAI `tools[].function.name` and legacy `functions[].name`, Anthropic `tools[].name`, Google `tools[].functionDeclarations[].name`, Bedrock `toolConfig.tools[].toolSpec.name`. A provider built-in that carries a `type` but no name of its own (`{"type": "code_interpreter"}`) is governed under its `type`. A disallowed definition is rejected/dry-run; an entry no shape can name is ungovernable. |
-| `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, Google `candidates[].content.parts[].functionCall`, Cohere v2 `message.tool_calls[]`, Bedrock Converse `output.message.content[].toolUse`. |
-| `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` item) plus `response.function_call_arguments.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (`content_block.type: "tool_use"`) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
+| `request_tool_definitions` | `false` | Tool definitions the client exposes to the model, in every shape listed under [Tool definitions](../plugins.md#tool-definitions): OpenAI `tools[].function.name`, `tools[].custom.name`, and legacy `functions[].name`; OpenAI Responses `tools[].name`, namespaces with the tools in them, and the tools that an `mcp_list_tools` or `tool_search_output` input item replays; Anthropic `tools[].name`; Google `tools[].functionDeclarations[].name` and built-in tools such as `tools[].googleSearch`; Bedrock `toolConfig.tools[].toolSpec.name` and `systemTool.name`. An entry with several shapes is checked under the name of each. The definitions of every request in a batch envelope (Anthropic `requests[].params`, Gemini `batch.input_config.requests.requests[].request`) are read the same way. A provider built-in that carries a `type` but no name of its own (`{"type": "code_interpreter"}`) is governed under its `type`, and a `type` beside a name is checked as well unless the name belongs to it. A disallowed definition is rejected/dry-run; an entry no shape can name is ungovernable. See [Names in tool definitions](#names-in-tool-definitions). |
+| `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, Google `candidates[].content.parts[].functionCall`, Cohere v2 and Ollama `/api/chat` `message.tool_calls[]` (Ollama `arguments` is an object), Bedrock Converse `output.message.content[].toolUse`. |
+| `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` item) plus `response.function_call_arguments.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (`content_block.type: "tool_use"`) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Streams that are not SSE are covered as well: see [Streams that are not SSE](#streams-that-are-not-sse). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
 | `mcp_tool_calls` | `false` | MCP JSON-RPC `tools/call` request bodies (`params.name` + `params.arguments`), including calls inside JSON-RPC **batch arrays**. Omitted `params.arguments` normalizes to `{}` before evaluation (MCP zero-argument calls); provider response `function.arguments` omissions are not normalized. |
 | `a2a_methods` | `false` | A2A JSON-RPC method names (governed against the `tools` map), including batch arrays. |
 
@@ -128,16 +128,48 @@ Each is toggled independently under `inspect`; at least one must be enabled.
     text with a `:` separator in the first line). The SSE spec ignores unknown
     field names and providers open streams with lines like `ping: 1`, so these
     are parsed normally.
-  - *JSON-shaped* — an SSE fallback, or a Chat Completions JSON body a transform
-    relabeled `text/event-stream`. Held in full and governed at end-of-stream
-    like a buffered JSON body: a denied call is never forwarded, an allowed body
-    is released unchanged.
+  - *JSON-shaped* — an SSE fallback, a Chat Completions JSON body a transform
+    relabeled `text/event-stream`, or one of the
+    [streams that are not SSE](#streams-that-are-not-sse). Held in full and
+    governed at end-of-stream like a buffered body of the same form: a denied
+    call is never forwarded, an allowed body is released unchanged.
   - *Opaque* — neither SSE- nor JSON-shaped (gzip magic, control bytes, or a
     complete first line with no `:`). Held in full, cut at end-of-stream in
     enforce mode, released unchanged in dry-run.
   - *Unresolved at end-of-stream* — bytes that are not valid UTF-8 get the
     opaque treatment; a colon-less printable UTF-8 fragment, which provably
     contains no `data:` frame, is released unchanged.
+
+### Streams that are not SSE
+
+Two providers stream without server-sent events, and the body is governed as the
+stream it is:
+
+- **A sequence of JSON documents** — newline-delimited JSON
+  (`application/x-ndjson` and its other labels, Cohere v1
+  `application/stream+json`), or any body in which a second JSON document follows
+  the first, whatever its label. The Ollama API streams this way **by default**,
+  so the request carries no `"stream": true`.
+- **One JSON array of frames** — Gemini `streamGenerateContent` without
+  `alt=sse`.
+
+Either `response_tool_calls` or `streaming_response_tool_calls` governs both
+forms, whether or not the request asked for a stream; an ordinary single JSON
+document stays outside a streaming-only configuration. Every record or frame is
+read in the shapes of both rows of the inspection table, and the calls of the
+whole stream are evaluated before any byte is delivered:
+
+- Permitted: the original bytes are delivered unchanged.
+- Denied, or matched by `redact_args` (a stream cannot be rewritten in place):
+  `enforce` refuses the response, or cuts the stream when the live inspector
+  holds it.
+- Not readable to its end — a record cut short, bytes between records that are
+  not JSON, or a body labelled as a record stream that is not one: uninspectable
+  (`502` in `enforce`), because a client may act on the records around the part
+  that could not be read. A record with duplicate member names is ambiguous, as
+  any JSON document is.
+- A record with a tool call in a shape the plugin does not read, such as Cohere
+  v1 `tool-calls-generation`, follows `unknown_shape_action`.
 
 ### Response buffering on governed requests
 
@@ -353,6 +385,14 @@ forwarded ungoverned:
   Bytes that are not valid JSON at all keep their existing uninspectable
   handling. Rejection details use a fixed set of reasons and never echo any
   byte of the governed body.
+  A governed request with a member name in
+  [another letter case](../plugins.md#member-names-in-another-letter-case) is
+  ambiguous in the same way: its tool definitions with
+  `inspect.request_tool_definitions`, a `tools/call` with
+  `inspect.mcp_tool_calls`, and every JSON-RPC method with `inspect.a2a_methods`.
+  So is a request with a template argument that
+  [replaces a member](../plugins.md#schemas-and-template-arguments), with
+  `inspect.request_tool_definitions`.
 
 In `mode: dry_run` these bodies are forwarded uninspected (and a stream past
 the hold cap is released uninspected). An earlier inspector's deferred cut can
@@ -458,6 +498,74 @@ it never rejects — even for oversized args, a failing schema, or a blocked
 pattern. Use it to measure what a stricter action *would* do before enforcing.
 (This differs from global `mode: dry_run`, which makes every action
 observational.)
+
+### Names in tool definitions
+
+With `inspect.request_tool_definitions`, every name that a request offers to the
+model has to pass. A name is looked up like the name of a call: an exact key,
+then the globs, then `default_action`.
+
+| Entry | Names that are checked |
+| --- | --- |
+| A function or custom tool, in any API | Its name. An entry with several shapes, such as a `function` object beside a `name`, is checked under each name. |
+| A provider built-in without a name, such as `{"type": "code_interpreter"}` | Its `type`. |
+| An entry with a name and a `type` of its own, such as `{"type": "mcp_server", "name": "weather"}` in the Gemini Interactions API | Its name and its `type`. |
+| The same where the name belongs to the type, such as Anthropic `{"type": "web_search_20250305", "name": "web_search"}` | Its name. An exact key for the `type` applies as well. |
+| A Gemini or Vertex AI entry with built-in tools, such as `{"googleSearch": {}}` | The member of each built-in tool, also beside `functionDeclarations` or a name. |
+| A Bedrock Converse `systemTool` | Its name. A `cachePoint` entry is no tool and is ignored. |
+| A Responses API namespace | The name of the namespace and the name of every tool in it, at any depth. A tool in a namespace has the key that its calls have: `list_orders`, not `crm.list_orders`. |
+| An `mcp_list_tools` input item | The name of every tool in the list. |
+| A `tool_search_output` input item | The same names as in the request's own `tools`. |
+
+**A `type` beside a name has to pass too.** With `default_action: deny`, the
+`mcp_server` entry in the table needs the keys `weather` and `mcp_server`. The
+name alone is enough for:
+
+- `function` and `custom`, the ordinary types of a client's own tools;
+- `namespace`, a group of tools that are checked under their own names;
+- types whose name the provider fixes: those that end in a date (`_YYYYMMDD`), as
+  Anthropic's do, and `builtin_function`.
+
+A type that ends in another form of date, such as `web_search_2025_08_26`, is a
+type like any other. A glob key such as `web_search*` admits its versions.
+
+**A built-in tool of Gemini has one key.** These are `googleSearch`,
+`googleSearchRetrieval`, `googleMaps`, `codeExecution`, `urlContext`,
+`fileSearch`, `computerUse`, `mcpServers`, `retrieval`, `enterpriseWebSearch`,
+`parallelAiSearch`, and `exaAiSearch`. A key in this spelling or in snake_case
+(`google_search`) governs the member in both. With a key in each spelling, the
+stricter one applies. A refusal and `ai_tool_governor.tool_names` always have the
+spelling above.
+
+**Custom tools and MCP tools can be governed by their type.** The key `custom`
+stands for every Chat Completions custom tool (`tools[].custom`), and the key
+`mcp` for the servers that the provider calls and for every tool in an
+`mcp_list_tools` item. For such a tool:
+
+1. an exact `custom` or `mcp` key that denies refuses it, whatever its name is;
+2. otherwise a key for its name decides, exact or glob;
+3. otherwise the key for its type decides;
+4. otherwise `default_action` applies.
+
+So with `default_action: deny`, the key `run_sql: allow` is enough for a custom
+tool of that name, and `mcp: allow` admits every tool that a server lists, except
+one that a key denies.
+
+These keys are for definitions. A call of a Chat Completions custom tool has no
+`function` in its `tool_calls` entry, so `mode: enforce` refuses the response as
+one whose call [cannot be inspected](#fail-closed-handling-of-uninspectable-bodies).
+While `response_tool_calls` or `streaming_response_tool_calls` is on, allowing
+the definition of such a tool is therefore not enough to use it.
+
+**A replayed list is checked on every turn.** A client that keeps the
+conversation itself sends the `mcp_list_tools` item again with each request, and
+the provider then offers the model the tools in that item without asking the
+server. In `mode: enforce`, a request that replays a denied tool is therefore
+refused like one that defines it. Set `allowed_tools` on the `mcp` entry that the
+client sends, so that the provider leaves the other tools out of the list. In a
+conversation that already has such a list, remove the tool from the item, or
+remove the item, and the provider asks the server again. To see which
+conversations a key would refuse, give it `action: dry_run` first.
 
 ## Configuration reference
 
@@ -707,8 +815,9 @@ match), `approval_id`, `arguments_hashes`
 (SHA-256, when `hash_arguments` is on), `redacted_tools`, and
 `uninspectable_reason` (fixed values only, never raw body bytes):
 
-- `ambiguous_json` — recorded when global `mode: dry_run` observes
-  duplicate-key ambiguity without blocking.
+- `ambiguous_json` — recorded when global `mode: dry_run` observes duplicate
+  members, a request member in another letter case, or a template argument that
+  replaces a member, without blocking.
 - `unrecognized_tool_call_shape` — recorded when a payload carried an
   unreadable tool-call shape, in **both** modes and under **both**
   `unknown_shape_action` settings. The observation itself never sets
@@ -817,16 +926,20 @@ so disabling metadata/hash observability cannot be bypassed by lifecycle state.
   inspected, size-checked, or rewritten by this plugin.
 - A JSON-labelled **response** body that is malformed JSON is forwarded (no
   parser reads a tool call out of it) — rejecting every unparseable JSON
-  response on a shared proxy would break unrelated routes. Oversized responses,
-  and well-formed JSON beyond the inspection parser's nesting/numeric limits,
-  fail closed.
+  response on a shared proxy would break unrelated routes. A body that holds at
+  least one complete JSON object beside the malformed part is a
+  [record stream](#streams-that-are-not-sse) that cannot be read to its end and
+  fails closed, as do oversized responses and well-formed JSON beyond the
+  inspection parser's nesting/numeric limits.
 - **Provider scope is explicit, not universal.** Buffered tool calls and
   definitions are read in the OpenAI (Chat Completions and Responses),
-  Anthropic Messages, Google Gemini, Cohere v2, and Amazon Bedrock Converse
-  shapes. **Streaming SSE accumulation is narrower than the buffered set** — it
+  Anthropic Messages, Google Gemini, Cohere v2, Ollama `/api/chat`, and Amazon
+  Bedrock Converse shapes. **Streaming SSE accumulation is narrower than the buffered set** — it
   covers exactly the five dialects in the `streaming_response_tool_calls` row
   of the inspection table (OpenAI Chat Completions, OpenAI Responses,
-  Anthropic, Cohere v2, Google); see the Bedrock bullet below. A dialect
+  Anthropic, Cohere v2, Google); see the Bedrock bullet below. The records of a
+  [stream that is not SSE](#streams-that-are-not-sse) are read in both sets. A
+  dialect
   outside that set is not silently allowed: if the payload carries a tool-call
   marker the plugin cannot resolve into a call, `unknown_shape_action` (default
   `deny`) fails closed and the fixed `unrecognized_tool_call_shape` observation

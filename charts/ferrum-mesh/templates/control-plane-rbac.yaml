@@ -105,6 +105,9 @@ rules:
       - workloadentries
       - sidecars
       - proxyconfigs
+      # Read only: a Gateway decides which VirtualService tcp[]/tls[] routes its
+      # data planes serve, and gets no status.
+      - gateways
     verbs: ["get", "list", "watch"]
   - apiGroups: ["telemetry.istio.io"]
     resources:

@@ -154,11 +154,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, error, info, warn};
 
 use crate::config::types::{Proxy, UpstreamTarget};
+use crate::http3::frontend_stream::H3FrontendStream;
 use crate::load_balancer::LoadBalancer;
 use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, ProxyProtocol, RequestContext,
     TransactionSummary,
 };
+use crate::proxy::mesh_egress_observability::{MeshAttemptPeer, annotate_mesh_attempt};
 use crate::proxy::{ProxyState, WsSessionMeta};
 use crate::request_epoch::RequestEpoch;
 use crate::retry;
@@ -199,9 +201,14 @@ type H3WsSendPumpOutcome = Option<retry::ErrorClass>;
 /// same evidence rules the request-read path uses: a peer reset /
 /// `STOP_SENDING` or a client-closed connection is the client going away, an
 /// H3 framing violation is a protocol error, and anything gateway-side or
-/// unobservable is a closed connection.
+/// unobservable is a closed connection. A client that stopped reading for the
+/// whole write-stall window is a write timeout, as a pump that outlives its
+/// drain grace is.
 fn classify_h3_ws_send_error(error: &h3::error::StreamError) -> retry::ErrorClass {
     use crate::http3::stream_util::{H3RequestReadFailure, classify_h3_request_read_error};
+    if crate::proxy::client_write_stall::is_client_write_stall(error) {
+        return retry::ErrorClass::ReadWriteTimeout;
+    }
     match classify_h3_request_read_error(error) {
         H3RequestReadFailure::ClientAbort => retry::ErrorClass::ClientDisconnect,
         H3RequestReadFailure::Malformed => retry::ErrorClass::ProtocolError,
@@ -651,7 +658,7 @@ pub(crate) type BoxedH3WebSocketFuture =
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn boxed_handle_h3_websocket(
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     state: Arc<ProxyState>,
     request_guard: crate::overload::RequestGuard,
     per_ip_guard: Option<crate::proxy::PerIpRequestGuard>,
@@ -726,7 +733,7 @@ pub(crate) fn boxed_handle_h3_websocket(
 /// has the full plugin chain and the resolved `RequestContext`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_h3_websocket(
-    mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    mut stream: RequestStream<H3FrontendStream, Bytes>,
     state: Arc<ProxyState>,
     request_guard: crate::overload::RequestGuard,
     per_ip_guard: Option<crate::proxy::PerIpRequestGuard>,
@@ -1032,6 +1039,9 @@ pub(crate) async fn handle_h3_websocket(
     // so this guard's slot releases exactly when the dedicated backend
     // connection closes. Captured out of the loop alongside the handshake.
     let backend_conn_guard;
+    // The mesh connection the current attempt rode, for the caller's
+    // destination labels (issue #8114). Cleared by every attempt.
+    let mut ws_mesh_peer: Option<MeshAttemptPeer>;
     let backend_handshake = loop {
         // Unix-socket targets remain network-only refusals: this bridge has no
         // Unix dialer and the target's host/port is a schema-only placeholder.
@@ -1200,6 +1210,7 @@ pub(crate) async fn handle_h3_websocket(
         let ws_mesh_egress = current_target
             .as_deref()
             .and_then(crate::proxy::websocket_mesh_egress);
+        ws_mesh_peer = None;
         let ws_backend_url_for_parse: std::borrow::Cow<'_, str> = match current_target.as_deref() {
             Some(target)
                 if matches!(
@@ -1288,6 +1299,7 @@ pub(crate) async fn handle_h3_websocket(
                         state.websocket_write_buffer_size,
                         ws_idle_tracker.clone(),
                         ctx.peer_spiffe_id.as_ref(),
+                        &mut ws_mesh_peer,
                     )
                     .await
                     .map(|handshake| crate::proxy::WsBackendHandshake::Mesh(Box::new(handshake)))
@@ -1328,6 +1340,13 @@ pub(crate) async fn handle_h3_websocket(
         match ws_dial_result {
             Ok(handshake) => {
                 ctx.record_backend_attempt(None, true, handshake.backend_upgrade_status());
+                if handshake.backend_answered_http1() {
+                    crate::proxy::note_http1_answer_for_backend_target(
+                        &state.backend_capabilities,
+                        &proxy,
+                        current_target.as_deref(),
+                    );
+                }
                 backend_conn_guard = conn_slot;
                 break handshake;
             }
@@ -1342,9 +1361,20 @@ pub(crate) async fn handle_h3_websocket(
                 // `request_reached_wire` boundary as the H1/H2 path so a
                 // backend-side upgrade rejection (post-wire) does NOT retry
                 // and does NOT charge the breaker as a connect-class failure.
-                let ws_error_class = retry::classify_boxed_setup_error(e.as_ref());
+                let ws_transport_class = retry::classify_boxed_setup_error(e.as_ref());
+                // As on the H1/H2 path: the upgrade is an HTTP/1.1 request, so a
+                // backend that serves only HTTP/2 cannot answer it.
+                let ws_error_class =
+                    crate::proxy::backend_dispatch::attribute_websocket_dial_failure(
+                        &state.backend_capabilities,
+                        &proxy,
+                        current_target.as_deref(),
+                        backend_admission_start,
+                        e.as_ref(),
+                        ws_transport_class,
+                    );
                 let is_ws_dns_error = ws_error_class == retry::ErrorClass::DnsLookupError;
-                let ws_is_pre_wire = !retry::request_reached_wire(ws_error_class);
+                let ws_is_pre_wire = !retry::request_reached_wire(ws_transport_class);
                 // One status for the wire response, metrics, the transaction
                 // log, the circuit breaker and backend admission: a connect or
                 // handshake timeout is 504 (#6770), everything else 502.
@@ -1371,7 +1401,7 @@ pub(crate) async fn handle_h3_websocket(
                     ctx.record_backend_attempt(
                         ws_outcome_error_class,
                         // An egress-policy refusal never dialed (issue #7645).
-                        retry::transport_failure_reached_wire(ws_error_class),
+                        retry::transport_failure_reached_wire(ws_transport_class),
                         ws_backend_refusal
                             .as_ref()
                             .map(|refusal| refusal.status.as_u16()),
@@ -1436,12 +1466,12 @@ pub(crate) async fn handle_h3_websocket(
                         &proxy.id,
                         current_cb_target_key.as_deref(),
                     ) {
-                        cb.settle(
+                        crate::proxy::backend_dispatch::settle_circuit_breaker_attempt_failure(
+                            &cb,
+                            ws_failure_status.as_u16(),
+                            ws_is_pre_wire,
+                            Some(ws_error_class),
                             cb_probe.take_slot(),
-                            crate::circuit_breaker::BreakerOutcome::Failure {
-                                status_code: ws_failure_status.as_u16(),
-                                connection_error: ws_is_pre_wire,
-                            },
                         );
                         cb_failure_already_recorded = true;
                     }
@@ -1624,26 +1654,28 @@ pub(crate) async fn handle_h3_websocket(
                             None,
                             cb_probe.take_slot(),
                         );
-                    } else if ws_egress_denied {
-                        // Gateway-side egress denial dialed no backend: release any
-                        // admitted HALF_OPEN probe slot NEUTRALLY so the breaker can
-                        // recover, rather than leaking it by skipping the record.
-                        cb.settle(
-                            cb_probe.take_slot(),
-                            crate::circuit_breaker::BreakerOutcome::Neutral,
-                        );
                     } else {
-                        cb.settle(
+                        // A class without a backend-health signal releases any
+                        // admitted HALF_OPEN probe slot NEUTRALLY, as on the
+                        // H1/H2 path, rather than leaking it by skipping the
+                        // record.
+                        crate::proxy::backend_dispatch::settle_circuit_breaker_attempt_failure(
+                            &cb,
+                            ws_failure_status.as_u16(),
+                            ws_is_pre_wire,
+                            Some(ws_error_class),
                             cb_probe.take_slot(),
-                            crate::circuit_breaker::BreakerOutcome::Failure {
-                                status_code: ws_failure_status.as_u16(),
-                                connection_error: ws_is_pre_wire,
-                            },
                         );
                     }
                 }
 
                 crate::proxy::record_request(&state, ws_failure_status.as_u16());
+                annotate_mesh_attempt(
+                    &mut ctx,
+                    current_target.as_deref(),
+                    ws_outcome_error_class,
+                    ws_mesh_peer.as_ref(),
+                );
 
                 // Emit the TransactionSummary for the failed upgrade so
                 // log plugins see the rejection.
@@ -1704,6 +1736,13 @@ pub(crate) async fn handle_h3_websocket(
             }
         }
     };
+
+    annotate_mesh_attempt(
+        &mut ctx,
+        current_target.as_deref(),
+        None,
+        ws_mesh_peer.as_ref(),
+    );
 
     // Backend handshake succeeded. If this request was admitted as a
     // half-open probe, record the success so the breaker can close.

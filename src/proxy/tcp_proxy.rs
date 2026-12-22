@@ -34,7 +34,7 @@ use crate::config::types::{BackendScheme, GatewayConfig, Proxy};
 use crate::consumer_index::ConsumerIndex;
 use crate::dns::DnsCache;
 use crate::health_check::HealthChecker;
-use crate::load_balancer::{LoadBalancerCache, LoadBalancerCacheInner};
+use crate::load_balancer::{LoadBalancerCache, LoadBalancerCacheInner, RetryCandidateFilter};
 use crate::modes::mesh::outbound_enforcement::{
     Decision, MeshOutboundEnforcement, PROTOCOL_TCP, PROTOCOL_TCP_TLS,
 };
@@ -43,7 +43,8 @@ use crate::plugins::{
     StreamTransactionSummary,
 };
 use crate::proxy::stream_error::{
-    StreamSetupError, StreamSetupKind, find_stream_setup_error, stream_dns_setup_error,
+    StreamSetupError, StreamSetupKind, TargetTransportRefusals, find_stream_setup_error,
+    stream_dns_setup_error,
 };
 use crate::proxy::{HalfOpenProbeGuard, LoadBalancerConnectionGuard, stream_lb_accounting_target};
 use crate::request_epoch::{RequestEpoch, RequestEpochStore};
@@ -405,6 +406,9 @@ pub(crate) const STREAM_ERR_NO_HEALTHY_TARGETS: &str = "No healthy targets";
 pub(crate) const STREAM_ERR_CIRCUIT_BREAKER_OPEN: &str = "circuit breaker open";
 pub(crate) const STREAM_ERR_BACKEND_MAX_CONNECTIONS: &str = "Backend maxConnections reached";
 pub(crate) const STREAM_ERR_UNSUPPORTED_STREAM_POLICY: &str = "Unsupported stream policy";
+/// The selected target requires a transport that a plain TCP or UDP socket
+/// cannot provide.
+pub(crate) const STREAM_ERR_TARGET_TRANSPORT_REQUIRED: &str = "Backend target refused";
 /// The authorization lifetime of the credential that admitted this stream
 /// elapsed during post-admission setup, before any backend or application byte
 /// was written. A compiled-in literal: it names the contract, never the
@@ -1478,9 +1482,13 @@ pub(crate) fn pre_copy_disconnect_cause(
         // `HbonePoolError::TrustWithdrawn`), so it is attributed the same way.
         // Attribution is orthogonal to backend-health accounting: the class is
         // still `client_side_no_backend_signal`.
-        ErrorClass::BackendConnectionLimit | ErrorClass::TrustWithdrawn => {
-            DisconnectCause::BackendError
-        }
+        //
+        // `BackendProtocolMismatch` has no stream-family producer (raw TCP
+        // selects no HTTP version); it is about the backend leg, so it is
+        // routed here to keep the match exhaustive.
+        ErrorClass::BackendConnectionLimit
+        | ErrorClass::TrustWithdrawn
+        | ErrorClass::BackendProtocolMismatch => DisconnectCause::BackendError,
     }
 }
 
@@ -1517,7 +1525,8 @@ pub(crate) fn pre_copy_disconnect_direction(
         | ErrorClass::ConnectionClosed
         | ErrorClass::GracefulRemoteClose
         | ErrorClass::BackendConnectionLimit
-        | ErrorClass::TrustWithdrawn => Direction::BackendToClient,
+        | ErrorClass::TrustWithdrawn
+        | ErrorClass::BackendProtocolMismatch => Direction::BackendToClient,
         // Client-facing classes attribute to the c2b half.
         ErrorClass::ClientDisconnect
         | ErrorClass::RequestBodyTooLarge
@@ -2131,6 +2140,9 @@ pub struct TcpProxyMetrics {
     /// held `FERRUM_TCP_MAX_CONNECTIONS_PER_IP` connections. Fixed cardinality:
     /// one listener-local counter, never labelled by client address.
     pub per_ip_rejections: AtomicU64,
+    /// Connections refused because the selected target requires a transport a
+    /// TCP proxy cannot provide.
+    pub(crate) target_transport_refusals: TargetTransportRefusals,
 }
 
 impl TcpProxyMetrics {
@@ -2158,6 +2170,7 @@ impl TcpProxyMetrics {
             backend_inflight,
             per_ip_admission,
             per_ip_rejections: AtomicU64::new(0),
+            target_transport_refusals: TargetTransportRefusals::default(),
         }
     }
 }
@@ -4318,7 +4331,12 @@ async fn handle_tcp_connection_inner(
 
         let lb_hash_key = stream_lb_hash_key_for_client_ip(remote_addr.ip());
         let (backend_host, backend_port, backend_policy_port, lb_port_lane, health_port_scope) =
-            resolve_backend_target(proxy, &epoch.load_balancer, health_checker, &lb_hash_key)?;
+            resolve_backend_target(proxy, &epoch.load_balancer, health_checker, &lb_hash_key)
+                .inspect_err(|error| {
+                    metrics
+                        .target_transport_refusals
+                        .observe(proxy, stream_ctx.listen_port, error);
+                })?;
 
         // Populate backend target as soon as it's known — even if DNS or connect fails,
         // the log will show which target was attempted.
@@ -6460,6 +6478,10 @@ type TcpResolvedBackendTarget = (String, u16, u16, Option<u16>, Option<u16>);
 /// records the per-port health/ejection scope independently from lane selection.
 /// Stream target selection respects active health checks and passive ejection
 /// state recorded by HTTP-family traffic.
+///
+/// A selected target that requires a transport other than a plain TCP
+/// connection is refused ([`StreamSetupKind::TargetTransportRequired`]): its
+/// host and port must not be dialed directly.
 fn resolve_backend_target(
     proxy: &Proxy,
     lb_snapshot: &LoadBalancerCacheInner,
@@ -6543,6 +6565,7 @@ fn resolve_backend_target(
                 .unwrap_or_else(|| format!("for upstream {upstream_id}"));
             StreamSetupError::new(StreamSetupKind::NoHealthyTargets, scope).into()
         })?;
+        crate::proxy::backend_dispatch::admit_stream_target(upstream_id, &selection.target)?;
         Ok((
             selection.target.host.clone(),
             selection.target.port,
@@ -6996,7 +7019,12 @@ mod backend_target_selection_tests {
         );
 
         let next = LoadBalancerCache::select_next_target_excluding_endpoint_lane_from(
-            &snapshot, "ferrum", "orders", "retry", &exclude, None,
+            &snapshot,
+            "ferrum",
+            "orders",
+            "retry",
+            RetryCandidateFilter::excluding(&exclude),
+            None,
         )
         .expect("endpoint-lane exclude must recognize the None-keyed target");
         assert_eq!(next.host, "blocked.local");
@@ -7098,6 +7126,125 @@ mod backend_target_selection_tests {
             None,
             "ambiguous same-endpoint/lane entries must not be reselected"
         );
+    }
+
+    /// One tag of each transport that a plain TCP connection cannot provide.
+    fn transport_tags() -> [(&'static str, &'static str); 4] {
+        use crate::proxy::{hbone_pool, mesh_mtls_pool, unix_backend};
+        [
+            (hbone_pool::HBONE_TARGET_TAG, "true"),
+            (mesh_mtls_pool::MESH_MTLS_TARGET_TAG, "true"),
+            (mesh_mtls_pool::MESH_CROSS_CLUSTER_TAG, "true"),
+            (unix_backend::MESH_UNIX_SOCKET_TAG, "/run/app.sock"),
+        ]
+    }
+
+    fn require_transport(target: &mut UpstreamTarget, (tag, value): (&str, &str)) {
+        target.tags.insert(tag.to_string(), value.to_string());
+    }
+
+    #[test]
+    fn a_selected_target_with_a_transport_of_its_own_is_refused() {
+        for tag in transport_tags() {
+            let mut config = config_with_two_targets();
+            config.upstreams[0].targets.truncate(1);
+            require_transport(&mut config.upstreams[0].targets[0], tag);
+            let cache = LoadBalancerCache::new(&config);
+
+            let refused = resolve_backend_target(
+                &proxy_with_subset(None),
+                &cache.load(),
+                &HealthChecker::new(),
+                "192.0.2.10",
+            )
+            .expect_err("a TCP proxy must not dial this target");
+
+            let setup = find_stream_setup_error(&refused).expect("typed stream setup error");
+            assert_eq!(
+                setup.kind,
+                StreamSetupKind::TargetTransportRequired,
+                "{tag:?}"
+            );
+            assert!(
+                refused
+                    .to_string()
+                    .starts_with("Backend target refused: allowed.local:5432 of upstream orders: "),
+                "{refused}"
+            );
+        }
+    }
+
+    /// Both hosts carry the subset label and one port, so each of the four retry
+    /// lanes reaches the same candidates.
+    #[test]
+    fn a_connect_retry_skips_targets_with_a_transport_of_their_own() {
+        for tag in transport_tags() {
+            let mut config: GatewayConfig = serde_json::from_value(json!({
+                "version": "1",
+                "proxies": [],
+                "consumers": [],
+                "plugin_configs": [],
+                "upstreams": [{
+                    "id": "orders",
+                    "targets": [
+                        { "host": "allowed.local", "port": 5432, "tags": { "track": "live" } },
+                        { "host": "tagged-a.local", "port": 5432, "tags": { "track": "live" } },
+                        { "host": "tagged-b.local", "port": 5432, "tags": { "track": "live" } },
+                        { "host": "spare.local", "port": 5432, "tags": { "track": "live" } }
+                    ],
+                    "subsets": [{ "name": "live", "labels": { "track": "live" } }]
+                }]
+            }))
+            .expect("gateway config should deserialize");
+            config.upstreams[0].port_overrides.insert(
+                5432,
+                crate::config::types::UpstreamPortOverride {
+                    algorithm: Some(crate::config::types::LoadBalancerAlgorithm::RoundRobin),
+                    ..Default::default()
+                },
+            );
+            for index in [1, 2] {
+                require_transport(&mut config.upstreams[0].targets[index], tag);
+            }
+            let mut without_spare = config.clone();
+            without_spare.upstreams[0].targets.truncate(3);
+            let cache = LoadBalancerCache::new(&config);
+            let cache_without_spare = LoadBalancerCache::new(&without_spare);
+
+            for (subset, lane) in [
+                (None, None),
+                (None, Some(5432)),
+                (Some("live"), None),
+                (Some("live"), Some(5432)),
+            ] {
+                let mut params = retry_params();
+                params.upstream_subset = subset;
+                params.lb_port_lane = lane;
+                let next = |snapshot: &LoadBalancerCacheInner| {
+                    try_next_target(
+                        &params,
+                        &proxy_with_subset(subset),
+                        &HealthChecker::new(),
+                        "allowed.local",
+                        5432,
+                        5432,
+                        snapshot,
+                    )
+                };
+                for _ in 0..8 {
+                    assert_eq!(
+                        next(&cache.load()),
+                        Some(("spare.local".to_string(), 5432, 5432)),
+                        "{tag:?} subset={subset:?} lane={lane:?}"
+                    );
+                }
+                assert_eq!(
+                    next(&cache_without_spare.load()),
+                    None,
+                    "no dialable target is left: {tag:?} subset={subset:?} lane={lane:?}"
+                );
+            }
+        }
     }
 
     /// Anti-drift: every TCP connect-retry selection site must use the
@@ -7299,7 +7446,13 @@ mod backend_target_selection_tests {
                 };
                 let expected =
                     LoadBalancerCache::select_next_target_for_port_excluding_endpoint_lane_from(
-                        &snapshot, "ferrum", "orders", &key, 5432, &exclude, None,
+                        &snapshot,
+                        "ferrum",
+                        "orders",
+                        &key,
+                        5432,
+                        RetryCandidateFilter::excluding(&exclude),
+                        None,
                     )?;
                 let failed_host_key =
                     LoadBalancerCache::select_next_target_for_port_excluding_endpoint_lane_from(
@@ -7308,7 +7461,7 @@ mod backend_target_selection_tests {
                         "orders",
                         &initial.target.host,
                         5432,
-                        &exclude,
+                        RetryCandidateFilter::excluding(&exclude),
                         None,
                     )?;
                 (expected.host != failed_host_key.host)
@@ -7343,7 +7496,13 @@ mod backend_target_selection_tests {
             locality: None,
         };
         let expected = LoadBalancerCache::select_next_target_for_port_excluding_endpoint_lane_from(
-            &snapshot, "ferrum", "orders", &flow_key, 5432, &exclude, None,
+            &snapshot,
+            "ferrum",
+            "orders",
+            &flow_key,
+            5432,
+            RetryCandidateFilter::excluding(&exclude),
+            None,
         )
         .expect("expected retry target");
         assert_eq!(host, expected.host);
@@ -8045,6 +8204,9 @@ async fn accept_frontend_tls(
 /// None` ordinary targets and stamped mesh policy keys) and drops every
 /// configured entry on that effective lane, so ambiguous same-endpoint
 /// siblings cannot be reselected from a reconstructed empty-tags exclude.
+///
+/// Targets that require a transport other than a plain TCP connection are not
+/// candidates: a retry rotates to the next target it can dial, or to none.
 fn try_next_target(
     params: &TcpConnParams<'_>,
     proxy: &Proxy,
@@ -8075,6 +8237,10 @@ fn try_next_target(
         tags: std::collections::HashMap::new(),
         locality: None,
     };
+    let dialable = |target: &crate::config::types::UpstreamTarget| {
+        crate::proxy::backend_dispatch::direct_socket_transport_refusal(target).is_none()
+    };
+    let filter = RetryCandidateFilter::excluding_eligible(&exclude, &dialable);
     // Rotate inside the per-port lane the initial selection used (if any), so
     // a per-port algorithm/locality override is not escaped on connect retry.
     let lb_hash_key = params.lb_hash_key.as_str();
@@ -8087,7 +8253,7 @@ fn try_next_target(
                 lb_hash_key,
                 port,
                 subset_name,
-                &exclude,
+                filter,
                 Some(&health_ctx),
             )
         }
@@ -8098,7 +8264,7 @@ fn try_next_target(
                 upstream_id,
                 lb_hash_key,
                 subset_name,
-                &exclude,
+                filter,
                 Some(&health_ctx),
             )
         }
@@ -8109,7 +8275,7 @@ fn try_next_target(
                 upstream_id,
                 lb_hash_key,
                 port,
-                &exclude,
+                filter,
                 Some(&health_ctx),
             )
         }
@@ -8118,7 +8284,7 @@ fn try_next_target(
             &proxy.namespace,
             upstream_id,
             lb_hash_key,
-            &exclude,
+            filter,
             Some(&health_ctx),
         ),
     }?;

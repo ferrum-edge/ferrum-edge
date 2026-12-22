@@ -455,7 +455,10 @@ fn env_policy_accepts_unset_sql_db_tls_mode_with_url_owned_verifying_params() {
             "mysql://user@db.example/ferrum?ssl-mode=VERIFY_IDENTITY",
         ),
         // The other name each driver reads, and the last of several values.
-        ("mysql", "mysql://db.example/ferrum?sslmode=VERIFY_CA"),
+        (
+            "mysql",
+            "mysql://db.example/ferrum?sslmode=VERIFY_CA&sslca=/certs/ca.pem",
+        ),
         (
             "postgres",
             "postgres://db.example/ferrum?ssl-mode=verify-full",
@@ -480,7 +483,7 @@ fn env_policy_accepts_unset_sql_db_tls_mode_with_url_owned_verifying_params() {
 
 /// Hold the environment lock with nothing the PostgreSQL driver would read.
 fn no_postgres_env() -> EnvGuard {
-    let keys = ["PGPASSWORD", "PGPASSFILE", "PGSSLMODE"];
+    let keys = ["PGPASSWORD", "PGPASSFILE", "PGSSLMODE", "PGSSLROOTCERT"];
     let env = EnvGuard::new(&keys);
     for key in keys {
         env.unset(key);
@@ -551,6 +554,71 @@ fn env_policy_reads_the_url_tls_mode_as_the_driver_does() {
 }
 
 #[test]
+fn env_policy_verify_ca_needs_a_ca_in_the_gateway_configuration() {
+    let env = no_postgres_env();
+    let store = |db_type: &str, query: &str| EnvConfig {
+        db_type: Some(db_type.to_string()),
+        db_tls_mode: None,
+        db_url: Some(format!(
+            "{db_type}://db.example/ferrum?ssl-cert=/certs/client.crt\
+             &ssl-key=/certs/client.key&{query}"
+        )),
+        ..EnvConfig::default()
+    };
+    let refusal = |env_config: &EnvConfig| {
+        let err = policy::check_env_config_enforced(env_config)
+            .expect_err("verify-ca without a CA is refused");
+        assert!(err.starts_with("FERRUM_DB_URL "), "{err}");
+        assert!(!err.contains("db.example"), "{err}");
+        assert!(!err.contains(".pem"), "{err}");
+        err
+    };
+
+    for (db_type, query, ca) in [
+        ("postgres", "sslmode=verify-ca", "`sslrootcert`"),
+        (
+            "postgres",
+            "sslmode=verify-ca&sslrootcert=",
+            "`sslrootcert`",
+        ),
+        ("mysql", "ssl-mode=VERIFY_CA", "`ssl-ca`"),
+        (
+            "mysql",
+            "ssl-mode=VERIFY_CA&ssl-ca=/certs/ca.pem&ssl-ca=",
+            "`ssl-ca`",
+        ),
+    ] {
+        let err = refusal(&store(db_type, query));
+        assert!(err.contains("without a CA certificate"), "{query}: {err}");
+        assert!(err.contains(ca), "{query}: {err}");
+    }
+
+    // The driver would use this CA, but nothing in the configuration says so.
+    env.set("PGSSLROOTCERT", "/certs/env-ca.pem");
+    let err = refusal(&store("postgres", "sslmode=verify-ca"));
+    assert!(err.contains("`PGSSLROOTCERT` does not count"), "{err}");
+    assert!(err.contains("Set `sslrootcert`"), "{err}");
+
+    policy::check_env_config_enforced(&store(
+        "postgres",
+        "sslmode=verify-ca&sslrootcert=/certs/ca.pem",
+    ))
+    .expect("a CA in the URL is admitted");
+    let configured = EnvConfig {
+        db_tls_mode: Some(DbTlsMode::VerifyCa),
+        db_tls_ca_cert_path: Some("/certs/ca.pem".to_string()),
+        ..store("postgres", "")
+    };
+    policy::check_env_config_enforced(&configured)
+        .expect("a CA from FERRUM_DB_TLS_CA_CERT_PATH is admitted");
+
+    // The mode does not come from the driver's environment either.
+    env.set("PGSSLMODE", "verify-ca");
+    let err = refusal(&store("postgres", ""));
+    assert!(err.contains("does not set `sslmode`"), "{err}");
+}
+
+#[test]
 fn env_policy_holds_failover_and_replica_urls_to_the_same_sql_tls_standard() {
     // A verified primary with an unverified failover or replica still admits
     // an unauthenticated peer — every configured SQL URL is checked.
@@ -600,7 +668,7 @@ fn env_policy_holds_failover_and_replica_urls_to_the_same_sql_tls_standard() {
             "mysql://user@primary.example/ferrum?ssl-mode=VERIFY_IDENTITY",
         )),
         db_failover_urls: vec![with_client_certificate(
-            "mysql://standby.example/ferrum?ssl-mode=VERIFY_CA",
+            "mysql://standby.example/ferrum?ssl-mode=VERIFY_CA&ssl-ca=/certs/ca.pem",
         )],
         db_read_replica_url: Some(with_client_certificate(
             "mysql://replica.example/ferrum?ssl-mode=VERIFY_IDENTITY",

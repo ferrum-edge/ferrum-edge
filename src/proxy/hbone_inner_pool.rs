@@ -622,6 +622,9 @@ pub struct HboneInnerH1Checkout {
     /// CONNECT. The dispatch uses it to decide whether a PRE-WIRE send failure
     /// is a reuse race worth replaying once on a fresh tunnel.
     reused: bool,
+    /// When the CONNECT of a fresh lease was dialled. `None` for a lease from
+    /// the idle set, whose connection is older than this dispatch.
+    dial_started: Option<std::time::Instant>,
     /// The earliest credential deadline that admitted this connection, or
     /// `None` when none of them published a representable bound.
     credential_deadline: Option<tokio::time::Instant>,
@@ -658,6 +661,19 @@ impl HboneInnerH1Checkout {
     #[inline]
     pub fn reused(&self) -> bool {
         self.reused
+    }
+
+    /// Record when the dial of this fresh lease began.
+    #[inline]
+    pub fn dialed_at(mut self, dial_started: std::time::Instant) -> Self {
+        self.dial_started = Some(dial_started);
+        self
+    }
+
+    /// When this lease's connection was dialled, for a fresh one.
+    #[inline]
+    pub fn dial_started(&self) -> Option<std::time::Instant> {
+        self.dial_started
     }
 
     /// Whether this lease may re-enter the idle set at all.
@@ -766,6 +782,10 @@ struct HboneInnerH2LoadInner {
     /// than handing a retry the same dying carrier until hyper reports it
     /// closed. Set once, never cleared.
     retired: AtomicBool,
+    /// The SPIFFE ID verified for the outer HBONE connection that carries this
+    /// nested connection (issue #8094), so an RPC that reuses the carrier
+    /// reports the same destination as the one that dialed it.
+    peer_spiffe_id: Option<Arc<str>>,
 }
 
 impl Default for HboneInnerH2LoadInner {
@@ -774,6 +794,7 @@ impl Default for HboneInnerH2LoadInner {
             active_rpcs: AtomicUsize::new(0),
             peer_max_streams: AtomicUsize::new(usize::MAX),
             retired: AtomicBool::new(false),
+            peer_spiffe_id: None,
         }
     }
 }
@@ -790,6 +811,15 @@ impl std::fmt::Debug for HboneInnerH2Load {
 }
 
 impl HboneInnerH2Load {
+    /// The load of a carrier whose outer HBONE connection proved
+    /// `peer_spiffe_id`.
+    pub fn for_peer(peer_spiffe_id: Option<Arc<str>>) -> Self {
+        Self(Arc::new(HboneInnerH2LoadInner {
+            peer_spiffe_id,
+            ..HboneInnerH2LoadInner::default()
+        }))
+    }
+
     #[inline]
     fn active_rpcs(&self) -> usize {
         self.0.active_rpcs.load(Ordering::Relaxed)
@@ -864,6 +894,13 @@ impl HboneInnerH2StreamLease {
     /// RPCs already multiplexed on it are unaffected.
     pub fn retire_carrier(&self) {
         self.0.0.retired.store(true, Ordering::Release);
+    }
+
+    /// The SPIFFE ID verified for the outer HBONE connection that carries this
+    /// lease (issue #8094).
+    #[inline]
+    pub fn verified_peer_spiffe_id(&self) -> Option<&Arc<str>> {
+        self.0.0.peer_spiffe_id.as_ref()
     }
 }
 
@@ -1432,6 +1469,7 @@ impl HboneInnerConnectionPool {
             spans,
             generation,
             reused: true,
+            dial_started: None,
             credential_deadline: Self::earliest_deadline(pooled_deadline, credential_deadline),
             idle_timeout_seconds,
             poolable: true,
@@ -1457,6 +1495,7 @@ impl HboneInnerConnectionPool {
             // can fence it; the check-in refuses on `poolable` first.
             generation: 0,
             reused: false,
+            dial_started: None,
             credential_deadline: None,
             idle_timeout_seconds: MIN_INNER_IDLE_TIMEOUT_SECONDS,
             poolable: false,
@@ -1493,6 +1532,7 @@ impl HboneInnerConnectionPool {
             spans,
             generation,
             reused: false,
+            dial_started: None,
             credential_deadline,
             idle_timeout_seconds: Self::idle_timeout_seconds(parts.pool_config),
             poolable: peer_advertises_fence && keep_alive,

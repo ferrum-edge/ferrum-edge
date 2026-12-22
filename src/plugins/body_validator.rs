@@ -63,6 +63,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, warn};
 
+use crate::config::config_pattern;
 use crate::plugins::utils::log_sampling::warn_sampled;
 use crate::proxy::response_buffer_budget::{
     self as response_budget, BudgetRef, ResponseBufferReservation,
@@ -2520,12 +2521,10 @@ fn optional_compiled_schema(
         SchemaDraft::Draft7 => jsonschema::draft7::options(),
         SchemaDraft::Draft202012 => jsonschema::draft202012::options(),
     };
-    options
-        // `format` stays an asserted constraint in both drafts so the documented
-        // format vocabulary keeps rejecting bad values. Unknown format names
-        // remain advisory per the specification.
-        .should_validate_formats(true)
-        .build(value)
+    // `format` stays an asserted constraint in both drafts so the documented
+    // format vocabulary keeps rejecting bad values. Unknown format names
+    // remain advisory per the specification.
+    config_pattern::build_schema_validator(options.should_validate_formats(true), value)
         .map_err(|_| {
             format!(
                 "body_validator: `{field}` is not a valid {} JSON Schema",

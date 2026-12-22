@@ -4450,12 +4450,22 @@ const CONSUMER_ASSERTION_NAMESPACE_SITES: &[(&str, &str, &str)] = &[
     (
         "mesh_route_dispatch request_transform admission",
         "src/plugins/mesh_route_dispatch.rs",
-        "crate::proxy::headers::is_consumer_assertion_header(&rule.key)",
+        "match gateway_owned_request_transform_header(&rule.key, removes) {",
+    ),
+    (
+        "gateway-owned route transform header classifier",
+        "src/plugins/mesh_route_dispatch.rs",
+        "crate::proxy::headers::is_consumer_assertion_header(name)",
     ),
     (
         "Gateway API RequestHeaderModifier translation (per-route refusal)",
         "src/config_sources/k8s/gateway_api.rs",
-        "!response_side && crate::proxy::headers::is_consumer_assertion_header(name)",
+        "match gateway_owned_request_transform_header(name, removes) {",
+    ),
+    (
+        "Istio VirtualService header translation (per-route refusal)",
+        "src/config_sources/k8s/istio.rs",
+        "= gateway_owned_request_transform_header(name, removes) else {",
     ),
     (
         "request_deduplication header_name admission",

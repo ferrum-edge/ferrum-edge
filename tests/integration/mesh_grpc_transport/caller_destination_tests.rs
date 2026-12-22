@@ -1,0 +1,675 @@
+//! The caller's `destination_principal` on the frontends that do not end in the
+//! generic HTTP handler (issue #8114): native gRPC, WebSocket upgrades, and
+//! every request received over HTTP/3. Each test drives a real gateway against
+//! a real SPIFFE peer and reads the rendered `ferrum_mesh_requests_total`.
+//! The gateway runs inside the test, so each test has a stack as large as the
+//! gateway's own threads have.
+
+use super::*;
+
+use crate::scaffolding::certs::TestCa;
+use crate::scaffolding::clients::http3::{GetOptions, Http3Client, WebSocketOptions};
+use crate::scaffolding::ports::reserve_udp_port;
+use ferrum_edge::config::BackendEgressPolicy;
+use ferrum_edge::config::env_config::OperatingMode;
+use ferrum_edge::http3::config::Http3ServerConfig;
+use ferrum_edge::http3::server::{Http3ListenerOptions, start_http3_listener_with_signal};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use serde_json::Value;
+use std::time::Duration;
+
+const DEADLINE: Duration = Duration::from_secs(20);
+
+/// An empty length-prefixed gRPC message.
+const EMPTY_MESSAGE: &[u8] = &[0, 0, 0, 0, 0];
+
+/// An identity no peer in this file holds.
+const OTHER_PRINCIPAL: &str = "spiffe://cluster.local/ns/default/sa/other";
+
+/// The tags of a target reached through `peer` over the given transport and
+/// pinned to `principal`.
+fn sidecar_tags(peer: SocketAddr, principal: &str) -> Value {
+    json!({
+        MESH_MTLS_TARGET_TAG: "true",
+        MESH_MTLS_PORT_TAG: peer.port().to_string(),
+        MESH_SPIFFE_ID_TAG: principal
+    })
+}
+
+fn hbone_tags(peer: SocketAddr, principal: &str) -> Value {
+    json!({
+        HBONE_TARGET_TAG: "true",
+        HBONE_PORT_TAG: peer.port().to_string(),
+        MESH_SPIFFE_ID_TAG: principal
+    })
+}
+
+/// A target that declares no SPIFFE id: a remote cluster's workload.
+fn cross_cluster_sidecar_tags(peer: SocketAddr) -> Value {
+    json!({
+        MESH_MTLS_TARGET_TAG: "true",
+        MESH_MTLS_PORT_TAG: peer.port().to_string(),
+        "mesh.mtls_dial_host": "127.0.0.1",
+        "mesh.mtls_authority_host": "reviews.default.svc.cluster.local",
+        MESH_CROSS_CLUSTER_TAG: "true",
+        MESH_EASTWEST_SNI_TAG: "reviews.default.svc.cluster.local",
+        MESH_TRUST_DOMAIN_TAG: "cluster.local"
+    })
+}
+
+fn target(app_port: u16, tags: Value) -> Value {
+    json!({ "host": "127.0.0.1", "port": app_port, "tags": tags })
+}
+
+/// A gateway with an HTTP/1.1 + h2c listener and an HTTP/3 listener in front of
+/// one mesh route. `service` names the route, so it also selects its samples in
+/// the process-wide metric registry.
+struct Caller {
+    service: &'static str,
+    http: SocketAddr,
+    http3: SocketAddr,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    _shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+impl Caller {
+    async fn start(
+        service: &'static str,
+        files: &MeshIdentitiesOnDisk,
+        targets: Vec<Value>,
+        retry: Option<Value>,
+    ) -> Self {
+        let mut proxy = json!({
+            "id": service,
+            "name": service,
+            "listen_path": "/",
+            "backend_scheme": "http",
+            "backend_host": "127.0.0.1",
+            "backend_port": APP_PORT,
+            "backend_connect_timeout_ms": 5000,
+            "backend_read_timeout_ms": 10000,
+            "upstream_id": "reviews"
+        });
+        if let Some(retry) = retry {
+            proxy["retry"] = retry;
+        }
+        let mut config: GatewayConfig = serde_json::from_value(json!({
+            "version": "1",
+            "consumers": [],
+            "plugin_configs": [
+                {
+                    "id": format!("{service}-workload"),
+                    "plugin_name": "workload_metrics",
+                    "scope": "global",
+                    "enabled": true,
+                    "config": {
+                        "namespace": "default",
+                        "workload_spiffe_id": "spiffe://cluster.local/ns/default/sa/gateway",
+                        "span_reporting_disabled": true
+                    }
+                },
+                {
+                    "id": format!("{service}-prometheus"),
+                    "plugin_name": "prometheus_metrics",
+                    "scope": "global",
+                    "enabled": true,
+                    "config": {}
+                }
+            ],
+            "proxies": [proxy],
+            // The client's shard header picks the first target.
+            "upstreams": [{
+                "id": "reviews",
+                "algorithm": "consistent_hashing",
+                "hash_on": "header:x-shard",
+                "targets": targets
+            }]
+        }))
+        .expect("caller config deserializes");
+        config.normalize_fields();
+
+        let env_config = EnvConfig {
+            mode: OperatingMode::File,
+            enable_http3: true,
+            pool_warmup_enabled: false,
+            backend_allow_ips: BackendEgressPolicy::unrestricted(),
+            gateway_svid_cert_path: Some(files.cert_path.clone()),
+            gateway_svid_key_path: Some(files.key_path.clone()),
+            gateway_svid_trust_bundle_path: Some(files.trust_bundle_path.clone()),
+            ..EnvConfig::default()
+        };
+        let (state, mut tasks) = ProxyState::new(
+            config,
+            DnsCache::new(DnsConfig::default()),
+            env_config,
+            None,
+            None,
+        )
+        .expect("proxy state");
+        let (http, http_task) = start_http_test_gateway(state.clone()).await;
+        tasks.push(http_task);
+
+        let port = reserve_udp_port()
+            .await
+            .expect("reserve UDP port")
+            .drop_and_take_port();
+        let http3 = SocketAddr::from(([127, 0, 0, 1], port));
+        let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (started_tx, started_rx) = oneshot::channel();
+        tasks.push(tokio::spawn(async move {
+            let policy = ferrum_edge::tls::TlsPolicy {
+                protocol_versions: vec![&rustls::version::TLS13],
+                crypto_provider: Arc::new(crate::ring_provider::provider()),
+                prefer_server_cipher_order: true,
+                session_cache_size: 4096,
+                early_data_max_size: 0,
+            };
+            start_http3_listener_with_signal(
+                http3,
+                state,
+                shutdown_rx,
+                http3_server_tls(),
+                Http3ServerConfig::default(),
+                &policy,
+                Http3ListenerOptions {
+                    started_tx: Some(started_tx),
+                    ..Http3ListenerOptions::default()
+                },
+            )
+            .await
+            .expect("HTTP/3 listener");
+        }));
+        tokio::time::timeout(DEADLINE, started_rx)
+            .await
+            .expect("the HTTP/3 listener starts in time")
+            .expect("the HTTP/3 listener starts");
+
+        Self {
+            service,
+            http,
+            http3,
+            tasks,
+            _shutdown: shutdown,
+        }
+    }
+
+    fn http3_url(&self) -> String {
+        format!(
+            "https://localhost:{}/reviews.Reviews/Get",
+            self.http3.port()
+        )
+    }
+
+    /// One native gRPC call over HTTP/2.
+    async fn grpc(&self) -> HeaderMap {
+        let stream = TcpStream::connect(self.http).await.expect("connect");
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .expect("h2c handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/reviews.Reviews/Get")
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(Full::new(Bytes::from_static(EMPTY_MESSAGE)))
+            .expect("gRPC request");
+        let response = tokio::time::timeout(DEADLINE, sender.send_request(request))
+            .await
+            .expect("gRPC response in time")
+            .expect("gRPC response");
+        let mut fields = response.headers().clone();
+        let body = tokio::time::timeout(DEADLINE, response.into_body().collect())
+            .await
+            .expect("gRPC body in time")
+            .expect("gRPC body");
+        if let Some(trailers) = body.trailers() {
+            fields.extend(trailers.clone());
+        }
+        fields
+    }
+
+    /// One native gRPC call over HTTP/3.
+    async fn grpc_http3(&self) -> HeaderMap {
+        let client = Http3Client::insecure().expect("HTTP/3 client");
+        let mut call = client
+            .open_grpc_stream(&self.http3_url())
+            .await
+            .expect("open gRPC stream");
+        // A refused call may be answered before the upload ends.
+        let _ = call.send_message(b"").await;
+        let _ = call.finish().await;
+        let (_, mut fields) = call.recv_response().await.expect("gRPC response");
+        let (_, trailers) = call.recv_body_and_trailers().await.unwrap_or_default();
+        fields.extend(trailers);
+        fields
+    }
+
+    /// One plain GET over HTTP/3, hashed on `shard`.
+    async fn get_http3(&self, shard: &str) -> StatusCode {
+        let client = Http3Client::insecure().expect("HTTP/3 client");
+        client
+            .get_with_options(
+                &self.http3_url(),
+                GetOptions::default().header("x-shard", shard),
+            )
+            .await
+            .expect("HTTP/3 response")
+            .status
+    }
+
+    /// One WebSocket upgrade over HTTP/1.1. `true` when it was accepted.
+    async fn websocket(&self) -> bool {
+        let url = format!("ws://{}/chat", self.http);
+        tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(url))
+            .await
+            .expect("WebSocket answer in time")
+            .is_ok()
+    }
+
+    /// One WebSocket upgrade over HTTP/3.
+    async fn websocket_http3(&self) -> StatusCode {
+        let client = Http3Client::insecure().expect("HTTP/3 client");
+        client
+            .websocket(&self.http3_url(), WebSocketOptions::default())
+            .await
+            .expect("WebSocket answer")
+            .status
+    }
+
+    fn series(&self) -> Vec<String> {
+        let service = format!("destination_service=\"{}\"", self.service);
+        ferrum_edge::plugins::prometheus_metrics::global_registry()
+            .render_uncached()
+            .lines()
+            .filter(|line| {
+                line.starts_with("ferrum_mesh_requests_total{") && line.contains(&service)
+            })
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The route's series once they count `requests`. Accounting may finish
+    /// just after the client reads the last byte.
+    async fn series_for(&self, requests: u64) -> Vec<String> {
+        tokio::time::timeout(DEADLINE, async {
+            loop {
+                let series = self.series();
+                let counted: u64 = series
+                    .iter()
+                    .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+                    .sum();
+                if counted >= requests {
+                    return series;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{requests} requests are counted: {:?}", self.series()))
+    }
+}
+
+fn http3_server_tls() -> Arc<rustls::ServerConfig> {
+    let ca = TestCa::new("caller-destination-frontend").expect("frontend CA");
+    let (cert_pem, key_pem) = ca.valid().expect("frontend leaf");
+    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<_, _>>()
+        .expect("frontend chain");
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("frontend key");
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .expect("frontend certificate");
+    config.alpn_protocols = vec![b"h3".to_vec()];
+    Arc::new(config)
+}
+
+/// A Sidecar peer that answers every WebSocket Extended CONNECT with `status`.
+async fn start_sidecar_websocket_peer(
+    server_slot: SharedSvidBundle,
+    status: StatusCode,
+) -> SocketAddr {
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind WebSocket peer");
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        let inbound = build_spiffe_inbound_config(server_slot, true, Arc::new(Vec::new()))
+            .expect("server config");
+        let acceptor = TlsAcceptor::from(inbound);
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut builder = h2::server::Builder::new();
+                builder.enable_connect_protocol();
+                let Ok(mut h2) = builder.handshake::<_, Bytes>(tls).await else {
+                    return;
+                };
+                // Held so no upload direction is reset before the answer.
+                let mut requests = Vec::new();
+                while let Some(Ok((request, mut respond))) = h2.accept().await {
+                    let answer = Response::builder()
+                        .status(status)
+                        .body(())
+                        .expect("WebSocket answer");
+                    let _ = respond.send_response(answer, true);
+                    requests.push(request);
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// The application behind an HBONE relay: accepts WebSocket upgrades.
+async fn start_websocket_app() -> SocketAddr {
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind WebSocket app");
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(session) = tokio_tungstenite::accept_async(tcp).await {
+                    // Hold the session open until the client leaves.
+                    let mut stream = session.into_inner();
+                    let mut sink = Vec::new();
+                    let _ = stream.read_to_end(&mut sink).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+fn assert_all_name(series: &[String], principal: &str) {
+    let label = format!("destination_principal=\"{principal}\"");
+    assert!(!series.is_empty());
+    for line in series {
+        assert!(line.contains(&label), "expected {label}: {series:?}");
+    }
+}
+
+#[test]
+fn native_grpc_over_hbone_names_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        native_grpc_over_hbone_names_the_pinned_destination_inner,
+    );
+}
+
+async fn native_grpc_over_hbone_names_the_pinned_destination_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+    let (app, _observed) = start_h2c_grpc_app(
+        Bytes::from_static(EMPTY_MESSAGE),
+        GrpcPeerBehavior::RespondAfterUpload,
+    )
+    .await;
+    let (relay, _connect) = start_hbone_grpc_relay(Arc::clone(&files.identities.server_slot)).await;
+    let caller = Caller::start(
+        "caller-grpc-hbone",
+        &files,
+        vec![target(app.port(), hbone_tags(relay, peer_id))],
+        None,
+    )
+    .await;
+
+    let fields = caller.grpc().await;
+    assert_eq!(fields.get("grpc-status").expect("grpc-status"), "0");
+    assert_all_name(&caller.series_for(1).await, peer_id);
+}
+
+/// An upgrade the destination accepts and one it refuses: the refusal is the
+/// denial an operator reads from the caller's side.
+#[test]
+fn websocket_upgrades_name_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        websocket_upgrades_name_the_pinned_destination_inner,
+    );
+}
+
+async fn websocket_upgrades_name_the_pinned_destination_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+
+    let app = start_websocket_app().await;
+    let (relay, _connect) = start_hbone_grpc_relay(Arc::clone(&files.identities.server_slot)).await;
+    let accepted = Caller::start(
+        "caller-ws-hbone",
+        &files,
+        vec![target(app.port(), hbone_tags(relay, peer_id))],
+        None,
+    )
+    .await;
+    assert!(accepted.websocket().await, "the app accepts the upgrade");
+    assert_all_name(&accepted.series_for(1).await, peer_id);
+
+    let peer = start_sidecar_websocket_peer(
+        Arc::clone(&files.identities.server_slot),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let refused = Caller::start(
+        "caller-ws-sidecar",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+        None,
+    )
+    .await;
+    assert!(!refused.websocket().await, "the peer refuses the upgrade");
+    assert_all_name(&refused.series_for(1).await, peer_id);
+}
+
+#[test]
+fn http3_requests_name_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        http3_requests_name_the_pinned_destination_inner,
+    );
+}
+
+async fn http3_requests_name_the_pinned_destination_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+    let (peer, _connections) =
+        start_mesh_mtls_denying_server(Arc::clone(&files.identities.server_slot)).await;
+    let caller = Caller::start(
+        "caller-h3-sidecar",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+        None,
+    )
+    .await;
+
+    assert_eq!(caller.get_http3("0").await, StatusCode::FORBIDDEN);
+    assert_all_name(&caller.series_for(1).await, peer_id);
+}
+
+/// A route without `retry` streams the upload and one with it buffers: two
+/// dispatch functions behind the same frontend.
+#[test]
+fn grpc_over_http3_names_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        grpc_over_http3_names_the_pinned_destination_inner,
+    );
+}
+
+async fn grpc_over_http3_names_the_pinned_destination_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+    for (service, retry) in [
+        ("caller-h3-grpc-streaming", None),
+        ("caller-h3-grpc-buffered", Some(json!({ "max_retries": 1 }))),
+    ] {
+        let (peer, _observed) = start_mesh_mtls_grpc_server(
+            Arc::clone(&files.identities.server_slot),
+            Bytes::from_static(EMPTY_MESSAGE),
+            GrpcPeerBehavior::RespondAfterUpload,
+        )
+        .await;
+        let caller = Caller::start(
+            service,
+            &files,
+            vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+            retry,
+        )
+        .await;
+
+        let fields = caller.grpc_http3().await;
+        assert_eq!(fields.get("grpc-status").expect("grpc-status"), "0");
+        assert_all_name(&caller.series_for(1).await, peer_id);
+    }
+}
+
+#[test]
+fn websocket_over_http3_names_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        websocket_over_http3_names_the_pinned_destination_inner,
+    );
+}
+
+async fn websocket_over_http3_names_the_pinned_destination_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+
+    let app = start_websocket_app().await;
+    let (relay, _connect) = start_hbone_grpc_relay(Arc::clone(&files.identities.server_slot)).await;
+    let accepted = Caller::start(
+        "caller-h3-ws-hbone",
+        &files,
+        vec![target(app.port(), hbone_tags(relay, peer_id))],
+        None,
+    )
+    .await;
+    assert_eq!(accepted.websocket_http3().await, StatusCode::OK);
+    assert_all_name(&accepted.series_for(1).await, peer_id);
+
+    let peer = start_sidecar_websocket_peer(
+        Arc::clone(&files.identities.server_slot),
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    let refused = Caller::start(
+        "caller-h3-ws-sidecar",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+        None,
+    )
+    .await;
+    assert_ne!(refused.websocket_http3().await, StatusCode::OK);
+    assert_all_name(&refused.series_for(1).await, peer_id);
+}
+
+/// One target answers 403 as a verified peer, the other presents an identity
+/// its pin refuses. The sample names the attempt that was served: the peer when
+/// its 403 is the answer, nobody when the retry's dial failed after it.
+#[test]
+fn a_retry_never_names_the_earlier_attempts_peer() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        a_retry_never_names_the_earlier_attempts_peer_inner,
+    );
+}
+
+async fn a_retry_never_names_the_earlier_attempts_peer_inner() {
+    let files = mesh_identities_on_disk();
+    let (answering, _answered) =
+        start_mesh_mtls_denying_server(Arc::clone(&files.identities.server_slot)).await;
+    let (mismatched, _refused) =
+        start_mesh_mtls_denying_server(Arc::clone(&files.identities.server_slot)).await;
+    let caller = Caller::start(
+        "caller-h3-retry",
+        &files,
+        vec![
+            target(APP_PORT, cross_cluster_sidecar_tags(answering)),
+            target(APP_PORT + 1, sidecar_tags(mismatched, OTHER_PRINCIPAL)),
+        ],
+        Some(json!({
+            "max_retries": 1,
+            "retryable_status_codes": [403],
+            "backoff": { "fixed": { "delay_ms": 1 } }
+        })),
+    )
+    .await;
+
+    // With one retry, the answer is the 403 when the mismatched target went
+    // first and the gateway's own error when the answering one did.
+    let mut denied = 0u64;
+    let mut failed = 0u64;
+    while (denied == 0 || failed == 0) && denied + failed < 64 {
+        let shard = (denied + failed).to_string();
+        if caller.get_http3(&shard).await == StatusCode::FORBIDDEN {
+            denied += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    assert!(denied > 0 && failed > 0, "denied={denied} failed={failed}");
+
+    let (served, unserved): (Vec<String>, Vec<String>) = caller
+        .series_for(denied + failed)
+        .await
+        .into_iter()
+        .partition(|line| line.contains("response_code=\"403\""));
+    assert_all_name(&served, files.identities.peer_id.as_str());
+    assert_all_name(&unserved, "unknown");
+}
+
+/// A peer whose certificate the pin refuses was never verified, so no frontend
+/// names it, nor the identity the target declares.
+#[test]
+fn a_refused_peer_is_named_by_no_frontend() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        a_refused_peer_is_named_by_no_frontend_inner,
+    );
+}
+
+async fn a_refused_peer_is_named_by_no_frontend_inner() {
+    let files = mesh_identities_on_disk();
+    let (peer, _connections) =
+        start_mesh_mtls_denying_server(Arc::clone(&files.identities.server_slot)).await;
+    for (service, tags) in [
+        (
+            "caller-refused-sidecar",
+            sidecar_tags(peer, OTHER_PRINCIPAL),
+        ),
+        ("caller-refused-hbone", hbone_tags(peer, OTHER_PRINCIPAL)),
+    ] {
+        let caller = Caller::start(service, &files, vec![target(APP_PORT, tags)], None).await;
+
+        assert_ne!(
+            caller.grpc().await.get("grpc-status").expect("grpc-status"),
+            "0"
+        );
+        assert_ne!(
+            caller
+                .grpc_http3()
+                .await
+                .get("grpc-status")
+                .expect("grpc-status"),
+            "0"
+        );
+        assert!(!caller.websocket().await);
+        assert_ne!(caller.websocket_http3().await, StatusCode::OK);
+        assert!(caller.get_http3("0").await.is_server_error());
+
+        assert_all_name(&caller.series_for(5).await, "unknown");
+    }
+}

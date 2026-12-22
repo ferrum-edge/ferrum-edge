@@ -73,6 +73,24 @@ Ferrum accepts exactly one enabled, process-global `prometheus_metrics` plugin. 
 
 **Sidecar tunnel saturation:** a nonzero `rate(ferrum_mesh_mtls_tunnel_pool_saturation_waits_total{result="timed_out"}[5m])` means raw-TCP tunnels to one destination exceeded `maxConcurrentStreams × FERRUM_POOL_HTTP2_CONNECTIONS_PER_HOST`; raise either, or the destination's `connectTimeout` if the overflow is short-lived.
 
+### Mesh stream listeners not opened
+
+`ferrum_mesh_stream_listeners_unopened` counts, for the generation a mesh data plane serves now, the TCP, TLS and UDP routes it opens no listener for. Every other route keeps serving. A generation that opens all of its listeners reports `0` for each `reason`; a data plane that has not accepted a generation yet reports nothing.
+
+| `reason` | Meaning | What to do |
+|----------|---------|------------|
+| `own_port` | The route asks for a port this data plane listens on or reserves (proxy, admin, mesh capture, DNS, east-west). | Move the route to another port, or move the gateway's own port. |
+| `workload_port` | A VirtualService `tcp[]`/`tls[]` route asks for a port the sidecar's own application uses. | Nothing, when the route is meant for clients: their sidecars still open it. Otherwise pick another port. When the application does not use the port, see [which ports are the workload's own](mesh.md#routes-on-a-port-that-is-taken). |
+| `shared_port` | A VirtualService `tcp[]`/`tls[]` route asks for a port another source already serves here. | Keep one of the two. |
+| `mixed_kinds` | A `tcp[]` and a `tls[]` route ask for one port, and the other kind came first. | Move one of them to another port. Upgrade the control plane if it is older than the data plane: a current one refuses the second VirtualService. |
+| `invalid_route` | No stream listener can serve the VirtualService `tcp[]`/`tls[]` route as it was published: its id, port, TLS settings or match are not valid. | Upgrade the control plane if it is older than the data plane, or fix the slice source. |
+| `dtls_unservable` | A NodeWaypoint DTLS Service needs a server identity, client CA or authentication mode this node does not have. | Set `FERRUM_DTLS_CERT_PATH` / `FERRUM_DTLS_KEY_PATH` or `FERRUM_DTLS_CLIENT_CA_CERT_PATH`, or change the Service's PeerAuthentication. |
+| `bind_failed` | The listener could not start: something else holds the port, the process may not bind it, or its backend TLS configuration is invalid. It is retried in the background. | Free the port, grant the capability or fix the TLS configuration. `/overload` lists the listener under `stream_listeners.bind_failures`. |
+
+All but `bind_failed` are logged as `Not opening a stream listener for this route`, with the route, port and reason, each time a generation is prepared. A UDP or DTLS Service that a NodeWaypoint skips before it becomes a route (for example because its port is taken) is logged as `Skipping NodeWaypoint UDP/DTLS listener` and not counted here.
+
+**Suggested alert:** `ferrum_mesh_stream_listeners_unopened{reason!="workload_port"} > 0` for 10m.
+
 ### Admin audit delivery
 
 | Family | Type | Labels | Guidance |
@@ -710,6 +728,7 @@ Sorted by family name. Optional namespace labels are listed when the emitter sup
 | `ferrum_mesh_service_waypoint_route_refusals_total` | counter | `reason`, `namespace` | `mesh` | `documented_only` | `conditional` | ServiceWaypoint inner requests and carried VirtualService routes refused, by closed reason. |
 | `ferrum_mesh_slice_drift_data_planes` | gauge | `state`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Tracked mesh data planes by CP-side slice convergence state. |
 | `ferrum_mesh_slice_drift_tracked_data_planes` | gauge | `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Total mesh data planes retained in the CP slice-drift registry. |
+| `ferrum_mesh_stream_listeners_unopened` | gauge | `reason`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Stream routes this mesh data plane currently serves no listener for, by bounded reason. |
 | `ferrum_mesh_subscribe_audience_rejections_total` | counter | `subscription`, `reason`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | MeshSubscribe subscriptions refused by the control plane because the bearer JWT audience does not match the required subscription purpose, by subscription class and reason. |
 | `ferrum_mesh_tcp_connections_closed_total` | counter | `reporter`, `source_workload`, `source_namespace`, `source_principal`, `source_app`, `source_service`, `destination_workload`, `destination_namespace`, `destination_principal`, `destination_app`, `destination_service`, `request_protocol`, `response_flags`, `connection_security_policy`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Mesh TCP connections closed. |
 | `ferrum_mesh_tcp_connections_opened_total` | counter | `reporter`, `source_workload`, `source_namespace`, `source_principal`, `source_app`, `source_service`, `destination_workload`, `destination_namespace`, `destination_principal`, `destination_app`, `destination_service`, `request_protocol`, `response_flags`, `connection_security_policy`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Mesh TCP connections opened. |

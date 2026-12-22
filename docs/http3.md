@@ -26,6 +26,7 @@ Ferrum Edge accepts HTTP/3 client traffic on a dedicated QUIC listener and proxi
 - [Request-header arrival deadline (issue #4537)](#request-header-arrival-deadline-issue-4537)
 - [Header size limits](#header-size-limits)
   - [Declared frame-length bound and SETTINGS alignment (issue #4261)](#declared-frame-length-bound-and-settings-alignment-issue-4261)
+- [Clients that stop reading a response](#clients-that-stop-reading-a-response)
 - [Flow-control window tuning](#flow-control-window-tuning)
 - [Environment variables](#environment-variables)
 
@@ -219,7 +220,7 @@ A `Plain` request is bounded on every H3 dispatch path at the same phases proxy 
 - This covers the cross-protocol bridge to HTTP/1.1 / HTTP/2 / mesh backends (buffered and streaming uploads, the retry loop, buffered collection, and both streaming relays) and the native H3 backend pool (streaming upload, buffered and refined dispatch, the retry loop, and every streaming relay and trailer read).
 - A rule's per-attempt `timeout_ms` applies on every H3 path too.
 - A native H3 attempt dials and sends in one step, so it is handed to the backend from its first poll and its budget starts there, as for a proxy-core retry attempt.
-- **Streaming relay writes.** Every downstream write of a streaming relay — response HEADERS, DATA, trailers, and FIN, on the bridge and on the native pool — also races the route deadline, so a client that stops reading and parks a write in QUIC flow control is cut at the deadline with the same `H3_REQUEST_CANCELLED` reset, `read_write_timeout` body class, and health-neutral accounting, and the backend stream and admission permit are released then. Each write races the relay's own pinned route timer rather than arming a new timer per frame. A parked HEADERS write is cut the same way: part of the head may already be on the wire, so no `504` can follow it.
+- **Streaming relay writes.** Every downstream write of a streaming relay — response HEADERS, DATA, trailers, and FIN, on the bridge and on the native pool — also races the route deadline, so a client that stops reading and parks a write in QUIC flow control is cut at the deadline with the same `H3_REQUEST_CANCELLED` reset, `read_write_timeout` body class, and health-neutral accounting, and the backend stream and admission permit are released then. Each write races the relay's own pinned route timer rather than arming a new timer per frame. A parked HEADERS write is cut the same way: part of the head may already be on the wire, so no `504` can follow it. Without a route deadline, a parked write is bounded by the [client write-stall bound](#clients-that-stop-reading-a-response).
 - **Buffered responses.** A buffered response is already complete when it is written and is not cut, just as a buffered body is not on HTTP/1.1 and HTTP/2. The native H3 and bridge buffered writers both settle the backend outcome and release the backend admission permit and least-connections count before their first client write, so a client that parks that write in QUIC flow control holds no backend resource; the write itself stays bounded by the credential lifetime and any client RPC deadline.
 
 Because every path enforces the rule's timeouts, HTTP/3 stays advertised (`Alt-Svc`) on every frontend port, including ports that serve timed rules.
@@ -450,7 +451,8 @@ request's HEADERS frame is being written, and cancelling then would end the
 stream after a truncated frame, which the backend treats as a connection
 error for every request on it. So the write is allowed to finish. The
 response-head wait then starts its own `backend_read_timeout_ms` bound, so a
-request can wait up to twice the read timeout in total.
+request can wait up to twice the read timeout in total, or three times with a
+[streamed upload](#buffering-policy) in between.
 
 The pool does not yet steer requests away from a connection that is out of
 stream credit. Size the per-backend connection count against the backend's
@@ -730,6 +732,8 @@ so neither is covered by the length check.
 ## Buffering policy
 
 Mirrors the H1/H2 proxy path's plugin-driven decision (see `ClientRequestBody::{Streaming, Buffered}` in `src/proxy/mod.rs`): stream the request body by default, buffer only when a plugin explicitly demands the body pre-`before_proxy` or when the caller pre-buffered it upstream.
+
+A streamed upload to a native HTTP/3 backend, from a client on any protocol, must finish within `backend_read_timeout_ms` of the backend stream opening (`0` = unbounded). The bound is absolute, so frames that trickle in do not extend it. When it expires while the gateway waits for the client's next frame, the client gets `408` `{"error":"Request body read timed out"}` with the health-neutral `client_disconnect` class; when a frame is still being written to the backend, or the client is still sending, the answer is the `504` backend timeout. Either way the backend request stream is reset with `H3_REQUEST_CANCELLED`, the pooled QUIC connection stays, and the target's HTTP/3 capability is not downgraded. The attribution rules shared with the other backend protocols are in [configuration.md](configuration.md#file-mode-configuration-format), under the `backend_read_timeout_ms` header wait.
 
 Every buffered upload drain — including bodies required before `authenticate`, `authorize`, or `before_proxy` — is bounded by the earliest of the proxy's `backend_read_timeout_ms` whole-upload operator bound and any configured client RPC absolute deadline (`grpc-timeout`); `0` explicitly disables the operator timeout while a present RPC deadline still caps the drain. The drain future owns the accumulating buffer, so timeout, deadline, disconnect, or size-limit cancellation drops partial upload bytes instead of retaining them across rejection work. On cancel, the gateway writes the protocol-appropriate rejection (Plain `408` / gRPC trailers-only `DEADLINE_EXCEEDED`) first. Already-selected post-cancel terminal writes are not re-raced against the expired absolute deadline (that would cancel on the first `Pending` poll before HEADERS are visible); instead they use the shared fixed post-deadline grace (`H3_POST_DEADLINE_TERMINAL_WRITE_GRACE`, 1s) so a ready peer can observe the rejection while a flow-control-blocked client cannot retain the request task indefinitely. After that bounded write settles, the full-stream path emits canonical `STOP_SENDING(H3_NO_ERROR)` even when the drain was cancelled mid-`recv_data`; the vendored h3-quinn transport keeps the receive stream reachable in that state. Grace expiry first aborts/resets the response send half and then halts the request direction, so neither half can retain the task. Split-stream paths leave the halt to their receive-owning upload pump. When an absolute RPC deadline expires during any buffered upload phase, the result follows the ordinary finalized rejection lifecycle before that bounded write: immediately-ready rejection decorators and committed observers see the canonical result, gRPC-Web translation preserves their synchronous headers (including CORS), and rejection logging plus permit/probe accounting complete. A hook still pending at expiry continues with later eligible cleanup hooks on owned state under a detached bound and cannot retain the terminal write. Plain HTTP operator timeouts return `408`, while gRPC request timeouts complete with trailers-only `DEADLINE_EXCEEDED`, matching the H1/H2 paths.
 
@@ -1571,13 +1575,13 @@ tier is reachable, nor which of its members are directly dialable. The backend
 egress policy is likewise evaluated against the requested host and this
 route's effective `dns_override`, not against a selected backend.
 
-The live generation re-check re-runs configuration and transport screening, not
-the health-aware SRV gate. A reload that moves the target out of the route's
-subset, pins the route to another subset, or newly requires another transport
-for the destination withdraws the tunnel instead of letting it outlive the policy;
-a transient health flap, a recovered primary SRV tier, or a passive ejection
-does not, because CONNECT-UDP is admitted, never balanced, and a live tunnel
-must not self-terminate on health state.
+The live re-check re-runs configuration and transport screening, not the
+health-aware SRV gate. A tunnel does not outlive its destination's membership in
+the route's pool, whether a reload or service discovery removed it (see
+[when a destination is withdrawn](#when-a-destination-is-withdrawn)). A transient
+health flap, a recovered primary SRV tier, or a passive ejection does not end a
+tunnel, because CONNECT-UDP is admitted, never balanced, and a live tunnel must
+not self-terminate on health state.
 
 Target resolution goes through the dial-time, policy-screened resolver, so the
 same backend IP policy that guards ordinary backend dialling guards the tunnel;
@@ -1642,7 +1646,9 @@ the request-receipt instant, before the tunnel exists:
   (`H3_INTERNAL_ERROR`), never by a clean FIN: a client must be able to tell an
   authorization termination from a tunnel that ran to completion.
 - **Teardown.** A client that stops reading parks the client-bound relay in QUIC
-  send flow control. That write is raced with the supervisor close command so
+  send flow control, where the
+  [client write-stall bound](#clients-that-stop-reading-a-response) also
+  applies. That write is raced with the supervisor close command so
   `stop_stream` can land. If it still never returns, the existing bounded close
   grace aborts and joins both relay tasks so the socket, session permit, and
   connection guard are released on time. Quinn would implicitly `finish()` a
@@ -1757,16 +1763,16 @@ syscall runs next — `send` or `recv`:
 A tunnel ends — sockets closed, both relay tasks **joined**, and only then the
 session permit and connection guard released — on any of: client FIN or stream
 error, target socket error, idle expiry, capsule protocol fault, gateway drain
-(`SIGTERM`), or **route withdrawal**. Teardown aborts each relay and then joins
-its handle within a bounded grace, so an aborted task can never still own the
-QUIC stream half or the UDP socket while the gateway advertises the slot as
-free.
+(`SIGTERM`), or **withdrawal of the route or destination**. Teardown aborts each
+relay and then joins its handle within a bounded grace, so an aborted task can
+never still own the QUIC stream half or the UDP socket while the gateway
+advertises the slot as free.
 
 How the stream is closed depends on why:
 
 - An ordinary end of tunnel FINs the capsule stream. When the gateway ends it
-  (idle timeout, drain, route withdrawal or change) while the client's request
-  direction is still open, that direction is halted with
+  (idle timeout, drain, withdrawal or change of the route or destination) while
+  the client's request direction is still open, that direction is halted with
   `STOP_SENDING(H3_NO_ERROR)`, never the `STOP_SENDING(0)` a dropped receive
   half produces (issue #7188). Every supervisor-decided end halts the receive
   half with the code its close kind resets the send half with, and the
@@ -1798,17 +1804,42 @@ How the stream is closed depends on why:
   decided. The request additionally returns an error to the H3 request loop so
   the failure is visible instead of indistinguishable from a clean close.
 
-Route withdrawal is checked against the currently published config generation,
-not the one the request was admitted under: a reload that deletes the proxy or
-removes the destination from its upstream tears live tunnels down within one
-supervisor tick rather than grandfathering them. When the request was admitted
-against a **plugin route override** (`mesh_route_dispatch` and friends), the
-live lookup by `(namespace, id)` recovers only the unoverridden base route, so
-the exact effective authorization cannot be reconstructed — a generation change
-then closes the tunnel outright instead of re-admitting it against a route it
-was never admitted against.
+#### When a destination is withdrawn
 
-The same re-check also compares the route's **effective `dns_override`** against
+Once per second, a live tunnel's destination is checked against the currently
+published configuration and load-balancer targets, not the ones the request was
+admitted under. The address of a target that is gone can be given to another
+workload, and the tunnel's connected UDP socket would not notice, so no tunnel is
+grandfathered:
+
+| Change | The tunnel ends | Logged `reason` |
+| --- | --- | --- |
+| A reload deletes the proxy, removes the destination from the upstream or from the route's subset or port lane, or points the route at another subset, upstream, or backend that does not hold it | On the next check | `route_withdrawn` |
+| Service discovery leaves the destination out of the pool, or its targets are withdrawn as [stale](configuration.md#bounded-staleness-and-expiry-policy) | After 60 seconds of continuous absence | `target_withdrawn` |
+| A listing of the destination now requires HBONE, sidecar mTLS, cross-cluster, or Unix-socket dispatch, whether a reload or service discovery changed it | On the next check | `target_transport_changed` |
+| A reload changes the route's effective `dns_override` | On the next check | `route_target_pin_changed` |
+| Any reload, when a plugin route override was applied to the request | On the next check | `route_authorization_unreconstructable` |
+
+The reason is in the debug-level `HTTP/3 CONNECT-UDP tunnel closed` record. All
+of these end the capsule stream with a clean FIN.
+
+The 60 seconds are two default discovery poll intervals. A target that one answer
+misses, for example because of a failed readiness check or a partial DNS answer,
+is back with the next answer and keeps its tunnels; the time then starts again
+from zero. With a `poll_interval_seconds` of 60 or more, one answer without the
+target is enough to end its tunnels. Unrelated reloads neither shorten nor extend the
+time. A reload that changes the upstream's own `targets` or `service_discovery`
+block drops the discovered targets until discovery answers again, and a tunnel to
+a discovered target can end in that window.
+
+When the request was admitted against a **plugin route override**
+(`mesh_route_dispatch` and friends), the live lookup by `(namespace, id)` recovers
+only the unoverridden base route, so the exact effective authorization cannot be
+reconstructed — a generation change then closes the tunnel outright instead of
+re-admitting it against a route it was never admitted against. Until then the
+tunnel follows service discovery like any other.
+
+The re-check also compares the route's **effective `dns_override`** against
 the one the session was admitted with. A tunnel owns one *connected* UDP socket,
 fixed at establishment to the address admission resolved, so "the requested
 `host:port` is still configured" does not mean the tunnel still points where the
@@ -1855,6 +1886,10 @@ closed. This is deliberately not general policy reauthentication.
   classification (a cancelled task — induced without any panic — is an internal
   failure, and a completed relay keeps its own verdict), and the live re-check's
   effective-`dns_override` address-pin comparison.
+- `tests/integration/service_discovery_lifecycle_tests.rs` — the live re-check
+  over real reloads and discovery publications with an injected clock: the
+  grace of a target that discovery leaves out, its reset, unrelated reloads in
+  between, and the changes that do not wait for it.
 - `tests/unit/gateway_core/dns_tests.rs` — the fresh all-candidates dial path
   honouring a per-proxy `dns_override` and still screening a denied one.
 - `tests/unit/config/cp_grpc_conn_limit_tests.rs` — the CONNECT-UDP session cap
@@ -1866,10 +1901,11 @@ closed. This is deliberately not general policy reauthentication.
   CONNECT-UDP traffic against a real UDP echo server, plus spoofed-destination,
   malformed-template, non-HTTPS-`:scheme`, forbidden-field,
   unknown-`:protocol`, oversize-capsule, FIN-mid-capsule, disabled-profile,
-  reload-withdrawal, and route-subset coverage, plus a mixed upstream whose HBONE-tagged
-  member is refused while its directly dialable sibling relays, and an open
-  backend circuit breaker that does not govern the tunnel. The stream-end
-  assertions distinguish a clean FIN from a reset; neither accepts "either".
+  reload-withdrawal, discovery-absence, and route-subset coverage, plus a mixed
+  upstream whose HBONE-tagged member is refused while its directly dialable
+  sibling relays, and an open backend circuit breaker that does not govern the
+  tunnel. The stream-end assertions distinguish a clean FIN from a reset;
+  neither accepts "either".
 
 ## QUIC address validation and handshake admission
 
@@ -2090,6 +2126,36 @@ This bound lives in the vendored `h3` crate; see
 [`docs/upstream-h3-patches/005-max-buffered-frame-len/`](upstream-h3-patches/005-max-buffered-frame-len/README.md)
 for the upstream retirement plan.
 
+## Clients that stop reading a response
+
+A client that stops reading parks the gateway's response write in QUIC flow
+control. Its connection stays alive for as long as it acknowledges packets or
+sends PINGs, so `FERRUM_HTTP3_IDLE_TIMEOUT` never ends that wait.
+`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` (default `60`, `0` = disabled) does,
+with the meaning it has on HTTP/1.1 and HTTP/2:
+
+- The timer runs only while a request stream has bytes to write and QUIC
+  accepts none of them. Time spent waiting for the backend never counts, and
+  every accepted byte starts a new window, also in the middle of a large DATA
+  frame. A client that reads slowly but keeps granting credit is not cut.
+- On expiry the response stream is reset with `H3_REQUEST_CANCELLED` and logged
+  with `error_kind=client_write_stall`. It is never finished, so a truncated
+  response cannot pass for a complete one. The connection and its other streams
+  continue.
+- The failed write is a client disconnect. The relay ends, the backend stream
+  and the request's permits are released, and nothing is counted against the
+  backend. An HTTP/3 WebSocket session that ends this way reports a client-bound
+  write timeout to its disconnect hooks.
+
+The bound sits between the HTTP/3 layer and the QUIC stream
+(`src/http3/frontend_stream.rs`), so it covers every response writer:
+streamed and buffered responses, gateway-authored errors, gRPC, WebSocket, and
+CONNECT-UDP. A route deadline, a client `grpc-timeout`, or an authorization
+lifetime that is due earlier still ends the write first.
+
+A client that withholds connection-level credit stalls, and so loses, every
+stream that has bytes to write.
+
 ## Flow-control window tuning
 
 The QUIC flow-control windows are split by **trust plane**, because the frontend listener and the backend pools face different peers.
@@ -2110,6 +2176,7 @@ The frontend HTTP/2 listener applies the same conservative-by-default philosophy
 |---|---|---|
 | `FERRUM_ENABLE_HTTP3` | `false` | Enable the QUIC listener |
 | `FERRUM_HTTP3_IDLE_TIMEOUT` | `30` | QUIC idle timeout (seconds). `0` disables the idle timer (RFC 9000 §10.1). When `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true` the **frontend** listener raises this to at least `FERRUM_HTTP3_CONNECT_UDP_IDLE_TIMEOUT_SECONDS` (never lowers it, and never raises `0`); the raise is logged. H3 backend pools install this configured value on their own QUIC transport, and `0` leaves their idle timer disabled too. Backend connections also send QUIC keep-alive PINGs every `min(idle timeout / 3, 5 s)` (5 s when the timer is disabled), so a request that waits on a slow response head or a quiet streamed body is bounded by `backend_read_timeout_ms`, not by the QUIC idle timer ([details](#backend-quic-keep-alive-issue-7856)). See [the tunnel/connection idle note](#the-tunnel-idle-timeout-and-the-quic-connection-idle-timeout). |
+| `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` | `60` | Seconds a request stream may have bytes to write while the client accepts none of them, before the stream is reset (`0` disables). Shared with HTTP/1.1 and HTTP/2. See [Clients that stop reading a response](#clients-that-stop-reading-a-response) |
 | `FERRUM_HTTP3_MAX_STREAMS` | `1000` | Max concurrent streams per QUIC connection |
 | `FERRUM_HTTP3_MAX_UNVALIDATED_HANDSHAKES` | `1024` | In-flight QUIC handshakes per listener for clients whose source address is not yet validated; these are charged to the shared connection budget only once they complete. Further unvalidated Initials receive a stateless Retry; `0` retries every unvalidated client. See [QUIC address validation](#quic-address-validation-and-handshake-admission). |
 | `FERRUM_HTTP3_STREAM_RECEIVE_WINDOW` | `262,144` | **Frontend** per-stream QUIC flow-control window (256 KiB; raise for high-throughput workloads). Must be in `[1, 2^62-1]`. |

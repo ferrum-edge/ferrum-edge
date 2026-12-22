@@ -3680,12 +3680,12 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                             // stream or misclassify this as a CP error.
                             if let Err(error) = proxy_state
                                 .stream_listener_manager
-                                .wait_until_started(Duration::from_secs(10))
+                                .wait_until_settled(Duration::from_secs(10))
                                 .await
                             {
                                 warn!(
                                     error = %sanitize_startup_cause(error, &[]),
-                                    "Stream listener startup wait timed out after CP snapshot; continuing (bind failures are non-fatal in DP mode)"
+                                    "A stream listener is not serving after the CP snapshot; continuing (bind failures are non-fatal in DP mode)"
                                 );
                             }
                             // Block DP readiness on the first capability
@@ -5355,6 +5355,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             k8s_granted_references: Default::default(),
+            k8s_mesh_slice_source: None,
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
@@ -5406,6 +5407,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             k8s_granted_references: Default::default(),
+            k8s_mesh_slice_source: None,
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
@@ -5449,6 +5451,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             k8s_granted_references: Default::default(),
+            k8s_mesh_slice_source: None,
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),

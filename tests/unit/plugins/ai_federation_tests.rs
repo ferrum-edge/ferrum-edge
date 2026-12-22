@@ -7716,6 +7716,55 @@ async fn malformed_content_parts_are_rejected_before_provider_io() {
     assert_no_provider_requests(&server).await;
 }
 
+/// The provider is chosen by the exact `model`, so a request that spells a
+/// member name in another letter case is refused and reaches no provider.
+#[tokio::test]
+async fn member_names_in_another_letter_case_are_rejected_before_dispatch() {
+    let server = MockServer::start().await;
+    let config = json!({
+        "providers": [{
+            "name": "openai",
+            "provider_type": "openai",
+            "api_key": "sk-test",
+            "model_patterns": ["gpt-*"],
+            "base_url": server.uri(),
+            "allow_plaintext": true
+        }]
+    });
+    let plugin = ai_federation::AiFederation::new(&config, create_test_http_client()).unwrap();
+    let messages = json!([{"role": "user", "content": "Hi"}]);
+    for body in [
+        json!({"model": "gpt-4o", "Model": "gpt-4", "messages": messages}),
+        json!({"model": "gpt-4o", "messages": messages, "Max_Tokens": 9000}),
+        json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "Hi", "Content": "x"}]}),
+    ] {
+        let mut ctx = post_json_ctx(&body);
+        let result = run_federation_final_body(&plugin, &mut ctx, &json_headers()).await;
+        let (status, text) = reject_status(&result).expect("a refused request");
+        assert_eq!(status, 400, "{text}");
+        assert!(text.contains("another letter case"), "{text}");
+    }
+    assert_no_provider_requests(&server).await;
+}
+
+/// The final hook checks a claimed stream again, after every transform.
+#[tokio::test]
+async fn a_claimed_stream_with_member_names_in_another_letter_case_is_refused() {
+    let plugin = streaming_enabled_plugin();
+    let mut body = streaming_body("gpt-4o");
+    let (mut ctx, headers, result) = claim_stream(&plugin, &body).await;
+    assert!(matches!(result, PluginResult::Continue), "{result:?}");
+
+    body["Model"] = json!("gpt-4");
+    let refused = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, body.to_string().as_bytes())
+        .await;
+    let (status, text) = reject_status(&refused).expect("a refused stream");
+    assert_eq!(status, 400);
+    assert!(text.contains("model_policy_violation"), "{text}");
+    assert!(text.contains("another letter case"), "{text}");
+}
+
 #[tokio::test]
 async fn federation_missing_buffered_body_rejects_by_default() {
     let plugin = streaming_plugin();

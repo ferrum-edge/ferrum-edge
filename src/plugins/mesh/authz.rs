@@ -202,10 +202,11 @@ pub struct MeshAuthz {
     /// when no policy carries a header predicate.
     header_rule_names: Vec<String>,
     relay_policy_superset_header_rule_names: Vec<String>,
-    /// Additional SPIFFE trust domains accepted as equivalent to the peer
-    /// cert's trust domain when authorising HBONE baggage `source.principal`.
-    /// Default empty: strict same-trust-domain match.
-    trust_domain_aliases: Vec<TrustDomain>,
+    /// SPIFFE trust domains that count as one when authorising HBONE baggage
+    /// `source.principal`: `local_trust_domain` plus `trust_domain_aliases`.
+    /// Default empty: strict same-trust-domain match. See
+    /// [`hbone_trust_domain_allowed`].
+    equivalent_trust_domains: Vec<TrustDomain>,
     /// Identity-asserting infrastructure SVIDs that are trusted to rewrite the
     /// authz principal via HBONE baggage `source.principal`. Compiled at
     /// construction into exact-SPIFFE and service-account maps so request-time
@@ -3235,6 +3236,7 @@ pub const MESH_AUTHZ_CONFIG_KEYS: &[&str] = &[
     "labels",
     "per_pod_policy_scoping",
     "ambient_udp_source_scoping",
+    "local_trust_domain",
     "trust_domain_aliases",
     "trusted_hbone_assertors",
     "cluster_domain",
@@ -3379,7 +3381,7 @@ impl MeshAuthz {
         } else {
             MeshSlice::default()
         };
-        let trust_domain_aliases = parse_trust_domain_aliases(config)?;
+        let equivalent_trust_domains = parse_equivalent_trust_domains(config)?;
         let trusted_hbone_assertors = parse_trusted_hbone_assertors(config, "mesh_authz", None)?;
 
         // Allow explicit identity overrides on top of the slice-embedded
@@ -3777,7 +3779,7 @@ impl MeshAuthz {
             route_branches_evaluate_always: false,
             header_rule_names,
             relay_policy_superset_header_rule_names,
-            trust_domain_aliases,
+            equivalent_trust_domains,
             trusted_hbone_assertors,
             per_pod_policy_scoping,
             has_scoped_policies,
@@ -6895,14 +6897,14 @@ impl MeshAuthz {
     /// the caller can stamp diagnostic metadata:
     ///
     /// - `Honored` — baggage parsed, the peer is a trusted assertor, and the
-    ///   baggage identity's trust domain matched the peer cert's (or an
-    ///   alias). The returned principal is the baggage identity.
+    ///   baggage identity's trust domain is the peer cert's or equivalent to
+    ///   it. The returned principal is the baggage identity.
     /// - `UntrustedAssertor` — the peer is not on
     ///   [`MeshAuthz::trusted_hbone_assertors`]. Baggage is dropped; the
     ///   returned principal is the peer cert identity.
     /// - `TrustDomainMismatch` — the peer is trusted but the baggage
-    ///   identity's trust domain neither matched the peer cert's nor appeared
-    ///   in [`MeshAuthz::trust_domain_aliases`]. Baggage is dropped; the
+    ///   identity's trust domain is not the peer cert's, and the two are not
+    ///   both in [`MeshAuthz::equivalent_trust_domains`]. Baggage is dropped; the
     ///   returned principal is the peer cert identity (typically the
     ///   ztunnel's own SPIFFE id).
     /// - `AssertionOutOfScope` — the peer is on the allow-list and the trust
@@ -6938,7 +6940,7 @@ impl MeshAuthz {
         // wins over `trust_domain_mismatch` for a peer that is on neither.
         let honor = hbone_baggage_honor(
             &self.trusted_hbone_assertors,
-            &self.trust_domain_aliases,
+            &self.equivalent_trust_domains,
             peer,
             &baggage,
         );
@@ -7082,25 +7084,31 @@ pub(crate) enum HboneBaggageHonor {
     AssertionOutOfScope,
 }
 
+/// Whether a peer in `peer_td` may assert an identity in `baggage_td`: its own
+/// trust domain, or one equivalent to it.
+///
+/// `equivalent` is a set, not a list of domains any peer may speak for: BOTH
+/// domains must be members. A federated trust domain that is not listed is
+/// trusted for its own identities only, whatever aliases are configured.
 pub(crate) fn hbone_trust_domain_allowed(
-    aliases: &[TrustDomain],
+    equivalent: &[TrustDomain],
     peer_td: &TrustDomain,
     baggage_td: &TrustDomain,
 ) -> bool {
-    peer_td == baggage_td || aliases.iter().any(|alias| alias == baggage_td)
+    peer_td == baggage_td || (equivalent.contains(peer_td) && equivalent.contains(baggage_td))
 }
 
 /// Evaluate the assertor relation and trust-domain gate for one compiled
 /// allow-list. No allocation, no locks.
 pub(crate) fn hbone_baggage_honor(
     assertors: &TrustedAssertorIndex,
-    trust_domain_aliases: &[TrustDomain],
+    equivalent_trust_domains: &[TrustDomain],
     peer: &SpiffeId,
     asserted: &SpiffeId,
 ) -> HboneBaggageHonor {
     let verdict = hbone_assertion_verdict(assertors, peer, asserted);
     let trust_ok = hbone_trust_domain_allowed(
-        trust_domain_aliases,
+        equivalent_trust_domains,
         peer.trust_domain(),
         asserted.trust_domain(),
     );
@@ -7140,8 +7148,8 @@ enum BaggageOutcome {
     /// Peer is a trusted assertor but is not authorized to assert THIS
     /// identity (issue #4274); returned principal is the peer cert identity.
     AssertionOutOfScope,
-    /// Baggage's trust domain did not match the peer's or an alias; returned
-    /// principal is the peer cert identity.
+    /// Baggage's trust domain is neither the peer's nor equivalent to it;
+    /// returned principal is the peer cert identity.
     TrustDomainMismatch,
     /// Nothing to surface — non-HBONE request, no baggage, or no authenticated
     /// peer.
@@ -7518,23 +7526,34 @@ fn parse_scoping_flag(config: &Value, key: &str) -> Result<bool, String> {
     }
 }
 
-pub(crate) fn parse_trust_domain_aliases(config: &Value) -> Result<Vec<TrustDomain>, String> {
+/// The trust domains one baggage gate treats as one: `local_trust_domain`
+/// (when set) and every `trust_domain_aliases` entry. Used by
+/// [`hbone_trust_domain_allowed`]. Without `local_trust_domain` the aliases are
+/// the whole set.
+pub(crate) fn parse_equivalent_trust_domains(config: &Value) -> Result<Vec<TrustDomain>, String> {
+    let mut equivalent = match config.get("local_trust_domain") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(raw)) => vec![
+            TrustDomain::new(raw.as_str())
+                .map_err(|_| "`local_trust_domain` is not a valid trust domain".to_string())?,
+        ],
+        Some(_) => return Err("`local_trust_domain` must be a string".to_string()),
+    };
     match config.get("trust_domain_aliases") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => items
-            .iter()
-            .enumerate()
-            .map(|(idx, item)| {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for (idx, item) in items.iter().enumerate() {
                 let raw = item
                     .as_str()
                     .ok_or_else(|| format!("`trust_domain_aliases[{idx}]` must be a string"))?;
-                TrustDomain::new(raw).map_err(|_| {
+                equivalent.push(TrustDomain::new(raw).map_err(|_| {
                     format!("`trust_domain_aliases[{idx}]` is not a valid trust domain")
-                })
-            })
-            .collect(),
-        Some(_) => Err("`trust_domain_aliases` must be an array of strings".to_string()),
+                })?);
+            }
+        }
+        Some(_) => return Err("`trust_domain_aliases` must be an array of strings".to_string()),
     }
+    Ok(equivalent)
 }
 
 fn is_authenticated_hbone_request(ctx: &RequestContext) -> bool {

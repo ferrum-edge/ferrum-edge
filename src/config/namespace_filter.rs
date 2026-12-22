@@ -172,6 +172,9 @@ pub fn retain_namespace(
         // Describes a whole Kubernetes translation, other namespaces' grants
         // included, and only the control plane's publication gate reads it.
         k8s_granted_references: _,
+        // Publication state of a control plane's composed snapshot. It holds
+        // every namespace's routes, and no projected snapshot is built from it.
+        k8s_mesh_slice_source: _,
         // Process-local MMDB validation generation ID (`#[serde(skip)]`); not
         // tenant data. Preserve it across namespace projection so rejection
         // cleanup can still release this exact candidate's handoff.
@@ -261,6 +264,7 @@ pub fn retain_namespace(
         node_waypoint_udp_destination_routes,
         k8s_mesh_overlay,
         k8s_granted_references: Default::default(),
+        k8s_mesh_slice_source: None,
         validated_country_mmdb_generation,
         plugin_configs_before_local_injection: None,
     };

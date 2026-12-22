@@ -119,6 +119,7 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use tracing::{debug, error, warn};
 
 use crate::config::types::{HttpFlavor, Proxy, UpstreamTarget};
+use crate::http3::frontend_stream::H3FrontendStream;
 use crate::load_balancer::LoadBalancer;
 use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, PluginResult, ProxyProtocol,
@@ -141,6 +142,7 @@ use crate::proxy::headers::{
     reconcile_streaming_backend_trailers, sanitize_backend_request_trailers,
     sanitize_client_response_headers_for_wire, strip_response_hop_by_hop_trailers,
 };
+use crate::proxy::mesh_egress_observability::{MeshAttemptPeer, annotate_mesh_attempt};
 use crate::proxy::{
     BufferedUploadReplay, absolute_response_header_read_bound, await_upload_write_watermark_first,
     install_buffered_upload_write_watermark, optional_sleep_elapsed,
@@ -1032,6 +1034,7 @@ fn record_cross_protocol_retry_failure(
     cb_target_key: Option<&str>,
     response_status: u16,
     connection_error: bool,
+    error_class: Option<ErrorClass>,
     cb_probe: &crate::proxy::HalfOpenProbeGuard,
 ) {
     // The failed attempt's connection ends now, not after the retry backoff.
@@ -1043,12 +1046,12 @@ fn record_cross_protocol_retry_failure(
         &proxy.id,
         cb_target_key,
     ) {
-        cb.settle(
+        crate::proxy::backend_dispatch::settle_circuit_breaker_attempt_failure(
+            &cb,
+            response_status,
+            connection_error,
+            error_class,
             cb_probe.take_slot(),
-            crate::circuit_breaker::BreakerOutcome::Failure {
-                status_code: response_status,
-                connection_error,
-            },
         );
     }
 }
@@ -1788,10 +1791,54 @@ pub fn plain_upload_body_stream_for_test(
     plain_upload_body_stream(rx, signals)
 }
 
+/// A plain-bridge reqwest exchange that failed, attributed once where the
+/// attempt's target is known, so the attempt record, the retry policy, and the
+/// settlement cannot disagree about it.
+pub(crate) struct PlainExchangeFailure {
+    error: reqwest::Error,
+    /// What the exchange saw: the source of the status, `connection_error`, and
+    /// `request_on_wire`.
+    transport_class: ErrorClass,
+    /// Whose failure it is
+    /// ([`crate::proxy::backend_dispatch::attribute_http1_dispatch_failure`]).
+    error_class: ErrorClass,
+}
+
+impl PlainExchangeFailure {
+    fn new(
+        state: &ProxyState,
+        proxy: &Proxy,
+        target: Option<&UpstreamTarget>,
+        error: reqwest::Error,
+    ) -> Self {
+        let transport_class = crate::retry::classify_reqwest_error(&error);
+        let error_class = crate::proxy::backend_dispatch::attribute_http1_dispatch_failure(
+            &state.backend_capabilities,
+            proxy,
+            target,
+            crate::proxy::backend_dispatch::Http1Exchange::Unrecorded,
+            None,
+            &error,
+            transport_class,
+        );
+        Self {
+            error,
+            transport_class,
+            error_class,
+        }
+    }
+}
+
+impl std::fmt::Display for PlainExchangeFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
 /// Why one prebuffered plain-bridge attempt produced no response head.
 enum PlainAttemptFailure {
     /// The backend exchange itself failed.
-    Transport(reqwest::Error),
+    Transport(PlainExchangeFailure),
     /// The matched route rule's per-attempt budget (`attempt_timeout_ms`,
     /// Gateway API `timeouts.backendRequest`, #5646) expired first.
     AttemptBudget,
@@ -1812,10 +1859,14 @@ impl PlainAttemptFailure {
     }
 
     fn warn_https_to_plaintext_backend(&self, proxy: &Proxy, url: &str) {
-        let Self::Transport(error) = self else {
+        let Self::Transport(failure) = self else {
             return;
         };
-        crate::proxy::https_to_plaintext::maybe_warn_https_to_plaintext_backend(proxy, url, error);
+        crate::proxy::https_to_plaintext::maybe_warn_https_to_plaintext_backend(
+            proxy,
+            url,
+            &failure.error,
+        );
     }
 }
 
@@ -1871,12 +1922,14 @@ impl PlainAttemptRecord {
     /// An attempt whose reqwest exchange failed. A TLS handshake failure's
     /// detail is noted for the diagnostic reference first, as every other
     /// dispatch path notes it at its failure site.
-    fn transport_failure(ctx: &RequestContext, error: &reqwest::Error) -> Self {
-        let class = crate::retry::classify_reqwest_error(error);
-        if class == ErrorClass::TlsError {
-            crate::diagnostic_ref::note_backend_tls_failure(ctx.diagnostic_slot(), error);
+    fn transport_failure(ctx: &RequestContext, failure: &PlainExchangeFailure) -> Self {
+        if failure.transport_class == ErrorClass::TlsError {
+            crate::diagnostic_ref::note_backend_tls_failure(ctx.diagnostic_slot(), &failure.error);
         }
-        Self::failed(class)
+        Self {
+            error_class: Some(failure.error_class),
+            ..Self::failed(failure.transport_class)
+        }
     }
 
     /// The plain bridge's one call to `RequestContext::record_backend_attempt`,
@@ -1913,7 +1966,7 @@ impl PlainSettledAttempt for Result<PlainAttemptResponse, PlainAttemptFailure> {
 }
 
 /// A streamed-upload attempt: the backend's response head, or its failure.
-impl PlainSettledAttempt for reqwest::Result<reqwest::Response> {
+impl PlainSettledAttempt for Result<reqwest::Response, PlainExchangeFailure> {
     fn attempt_record(&self, ctx: &RequestContext) -> PlainAttemptRecord {
         match self {
             Ok(response) => PlainAttemptRecord::response(response.status().as_u16()),
@@ -2027,14 +2080,16 @@ pub(crate) fn cross_protocol_classified_error_response(
 
 fn reqwest_error_response_for_cross_protocol(
     state: &ProxyState,
-    e: &reqwest::Error,
+    failure: &PlainExchangeFailure,
     backend_resolved_ip: Option<String>,
 ) -> crate::retry::BackendResponse {
-    let error_class = crate::retry::classify_reqwest_error(e);
-    if error_class == crate::retry::ErrorClass::PortExhaustion {
+    if failure.transport_class == ErrorClass::PortExhaustion {
         state.overload.record_port_exhaustion();
     }
-    cross_protocol_classified_error_response(error_class, backend_resolved_ip)
+    let mut response =
+        cross_protocol_classified_error_response(failure.transport_class, backend_resolved_ip);
+    response.error_class = Some(failure.error_class);
+    response
 }
 
 /// Map a retained-allocation refusal onto this bridge's `(status, body, class)`
@@ -4254,6 +4309,8 @@ where
                         // `traceparent`, and the attempt is polled in its scope.
                         let attempt_span =
                             ctx.begin_backend_attempt_span(&current_url, proxy_headers);
+                        // This attempt's own, so a retry starts without one.
+                        let mut mesh_peer_principal = None;
                         // Boxed out of line — see `boxed_proxy_h3_plain_http_mesh_buffered`.
                         let mesh_attempt = crate::proxy::await_backend_attempt_route_deadline(
                             route.total(),
@@ -4275,6 +4332,7 @@ where
                                 client_ip,
                                 xff_append_ip,
                                 ctx.request_is_secure,
+                                &mut mesh_peer_principal,
                             ),
                         )
                         .await;
@@ -4368,6 +4426,7 @@ where
                                     current_cb_target_key.as_deref(),
                                     attempt_result.status_code,
                                     attempt_result.connection_error,
+                                    attempt_result.error_class,
                                     cb_probe,
                                 );
                                 // Reported to passive health and least-latency only once it is
@@ -4487,6 +4546,17 @@ where
                             }
                         }
 
+                        let mesh_peer = MeshAttemptPeer::sent(
+                            current_target.as_deref(),
+                            attempt_result.request_on_wire,
+                            mesh_peer_principal.as_ref(),
+                        );
+                        annotate_mesh_attempt(
+                            ctx,
+                            current_target.as_deref(),
+                            attempt_result.error_class,
+                            mesh_peer.as_ref(),
+                        );
                         // Terminal mesh attempt. `proxy_h3_plain_http_mesh_buffered`
                         // is a buffered-mode dispatch, so a streaming body variant
                         // here means that contract broke: fail closed with a
@@ -4896,9 +4966,15 @@ where
                                 PlainAttemptEnd::Settled(Ok(response))
                             }
                             Ok(Ok(H3BackendOrPeer::Ready(result))) => {
-                                let result = result
-                                    .map(PlainAttemptResponse::Live)
-                                    .map_err(PlainAttemptFailure::Transport);
+                                let result =
+                                    result.map(PlainAttemptResponse::Live).map_err(|error| {
+                                        PlainAttemptFailure::Transport(PlainExchangeFailure::new(
+                                            state,
+                                            proxy,
+                                            current_target.as_deref(),
+                                            error,
+                                        ))
+                                    });
                                 PlainAttemptEnd::Settled(result)
                             }
                             Ok(Ok(H3BackendOrPeer::Deadline)) => {
@@ -5135,6 +5211,7 @@ where
                                         current_cb_target_key.as_deref(),
                                         attempt_result.status_code,
                                         attempt_result.connection_error,
+                                        attempt_result.error_class,
                                         cb_probe,
                                     );
                                     // Reported to passive health and least-latency only once it is
@@ -5307,6 +5384,7 @@ where
                                         current_cb_target_key.as_deref(),
                                         attempt_result.status_code,
                                         attempt_result.connection_error,
+                                        attempt_result.error_class,
                                         cb_probe,
                                     );
                                     // Reported to passive health and least-latency only once it is
@@ -6406,7 +6484,9 @@ where
                     Some(result) if oversized.load(Ordering::Relaxed) => {
                         PlainAttemptEnd::UploadTooLarge(result)
                     }
-                    Some(result) => PlainAttemptEnd::Settled(result),
+                    Some(result) => PlainAttemptEnd::Settled(result.map_err(|error| {
+                        PlainExchangeFailure::new(state, proxy, current_target.as_deref(), error)
+                    })),
                     None => match upload_auth_expired {
                         Some(termination) => PlainAttemptEnd::AuthorizationExpired(termination),
                         None if backend_write_watermark_expired => PlainAttemptEnd::WriteWatermark,
@@ -6664,7 +6744,7 @@ where
                         crate::proxy::https_to_plaintext::maybe_warn_https_to_plaintext_backend(
                             proxy,
                             &current_url,
-                            &e,
+                            &e.error,
                         );
                         record_cross_protocol_backend_admission_outcome(
                             &mut backend_admission_permits,
@@ -8523,6 +8603,7 @@ where
             ctx.record_authorization_termination_once(termination, grpc_auth_family(ctx));
             cb_probe.release_neutral();
             drop(backend_admission_permits.take());
+            ctx.note_gateway_grpc_terminal();
             crate::proxy::insert_grpc_error_metadata(
                 &mut ctx.metadata,
                 grpc_proxy::grpc_status::UNAUTHENTICATED,
@@ -9641,6 +9722,9 @@ where
     // A stall the matched rule's per-attempt budget (`backendRequest`) cut is
     // the backend's, exactly as on the H1/H2 gRPC path (#5646).
     crate::proxy::charge_grpc_route_attempt_budget_expiry(ctx, &mut result);
+    // The mesh connection the attempt behind `result` rode (issue #8114).
+    // Every retry dispatch replaces it.
+    let mut mesh_peer = initial_grpc_transport.attempt_peer();
     // Set once the retry loop recorded the attempt behind `result`, and
     // cleared by every retry dispatch, so a loop that stops without
     // dispatching again records no attempt twice (issue #5867).
@@ -9739,6 +9823,7 @@ where
                 current_cb_target_key.as_deref(),
                 502,
                 true,
+                retry_error_class,
                 cb_probe,
             );
             // Reported to passive health and least-latency only once it is
@@ -9966,6 +10051,7 @@ where
                 attempt_span.scope(attempt).await
             };
             last_attempt_recorded = false;
+            mesh_peer = grpc_retry_transport.attempt_peer();
             crate::proxy::charge_grpc_route_attempt_budget_expiry(ctx, &mut result);
         }
     }
@@ -9986,6 +10072,12 @@ where
         }
         ctx.record_backend_attempt(dispatch_error, dispatch_on_wire, None);
     }
+    annotate_mesh_attempt(
+        ctx,
+        current_target.as_deref(),
+        dispatch_error,
+        mesh_peer.as_ref(),
+    );
 
     let final_backend_resolved_ip =
         resolve_cross_protocol_backend_ip(state, proxy, current_target.as_deref()).await;
@@ -11042,9 +11134,9 @@ where
                     grpc_proxy::grpc_status::INTERNAL,
                     grpc_proxy::GRPC_INTERNAL_GATEWAY_ERROR_MESSAGE,
                 ),
-                grpc_proxy::GrpcProxyError::BackendUnavailable { .. } => {
-                    (grpc_proxy::grpc_status::UNAVAILABLE, "Service unavailable")
-                }
+                grpc_proxy::GrpcProxyError::BackendUnavailable { .. } => err
+                    .protocol_mismatch_status()
+                    .unwrap_or((grpc_proxy::grpc_status::UNAVAILABLE, "Service unavailable")),
                 grpc_proxy::GrpcProxyError::AuthorizationExpired { termination, .. } => (
                     grpc_proxy::grpc_status::UNAUTHENTICATED,
                     termination.grpc_message(),
@@ -11166,7 +11258,7 @@ pub(crate) fn boxed_dispatch_grpc_streaming<'a>(
     state: &'a ProxyState,
     epoch: &'a RequestEpoch,
     proxy: &'a Proxy,
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     method: &'a str,
     proxy_headers: &'a HashMap<String, String>,
     backend_url: &'a str,
@@ -11327,7 +11419,7 @@ pub(crate) async fn dispatch_grpc_streaming(
     state: &ProxyState,
     epoch: &RequestEpoch,
     proxy: &Proxy,
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     method: &str,
     proxy_headers: &HashMap<String, String>,
     backend_url: &str,
@@ -11856,6 +11948,12 @@ pub(crate) async fn dispatch_grpc_streaming(
         dispatch_on_wire || response_cancel.is_some(),
     );
     ctx.record_backend_attempt(dispatch_error, dispatch_on_wire, None);
+    annotate_mesh_attempt(
+        ctx,
+        current_target.as_deref(),
+        dispatch_error,
+        grpc_transport.attempt_peer().as_ref(),
+    );
 
     let final_backend_resolved_ip =
         resolve_cross_protocol_backend_ip(state, proxy, current_target.as_deref()).await;
@@ -12031,9 +12129,9 @@ pub(crate) async fn dispatch_grpc_streaming(
                         grpc_proxy::grpc_status::INTERNAL,
                         grpc_proxy::GRPC_INTERNAL_GATEWAY_ERROR_MESSAGE,
                     ),
-                    grpc_proxy::GrpcProxyError::BackendUnavailable { .. } => {
-                        (grpc_proxy::grpc_status::UNAVAILABLE, "Service unavailable")
-                    }
+                    grpc_proxy::GrpcProxyError::BackendUnavailable { .. } => err
+                        .protocol_mismatch_status()
+                        .unwrap_or((grpc_proxy::grpc_status::UNAVAILABLE, "Service unavailable")),
                     grpc_proxy::GrpcProxyError::AuthorizationExpired { termination, .. } => (
                         grpc_proxy::grpc_status::UNAUTHENTICATED,
                         termination.grpc_message(),
@@ -15311,6 +15409,7 @@ fn apply_h3_grpc_reject_metadata(
     reject: &crate::proxy::NormalizedRejectResponse,
 ) {
     if let Some(grpc_status) = reject.grpc_status {
+        ctx.note_gateway_grpc_terminal();
         crate::proxy::insert_grpc_error_metadata(
             &mut ctx.metadata,
             grpc_status,
@@ -15659,6 +15758,7 @@ where
     S: SendStream<Bytes>,
 {
     ctx.record_authorization_termination_once(termination, grpc_auth_family(ctx));
+    ctx.note_gateway_grpc_terminal();
     crate::proxy::insert_grpc_error_metadata(
         &mut ctx.metadata,
         grpc_proxy::grpc_status::UNAUTHENTICATED,
@@ -15790,6 +15890,7 @@ where
     // The status this writer sends is the call's recorded status, for native
     // gRPC as for gRPC-Web: the transaction log and `prometheus_metrics` read
     // it from `ctx.metadata` (#7824).
+    ctx.note_gateway_grpc_terminal();
     crate::proxy::insert_grpc_error_metadata(&mut ctx.metadata, grpc_status, grpc_message);
     if let Some(mut translated) =
         crate::plugins::grpc_web::translated_error_response(ctx, grpc_status, grpc_message)
@@ -16577,6 +16678,7 @@ mod tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             k8s_granted_references: Default::default(),
+            k8s_mesh_slice_source: None,
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
@@ -17820,10 +17922,11 @@ mod tests {
         use crate::http3::cross_protocol::{
             CrossProtocolOutcome, get_cross_protocol_client, pool_client_fault,
         };
+        use crate::http3::frontend_stream::{H3FrontendConnection, H3FrontendStream};
         use crate::plugins::{Plugin, PluginResult, RequestContext};
         use crate::proxy::ProxyState;
 
-        type ServerStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+        type ServerStream = h3::server::RequestStream<H3FrontendStream, Bytes>;
         type ClientStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
         /// One HTTP/3 request on loopback: the gateway-side stream the bridge
@@ -17832,7 +17935,7 @@ mod tests {
             server_stream: ServerStream,
             client_stream: ClientStream,
             // Held so both connections stay open for the exchange.
-            _server_connection: h3::server::Connection<h3_quinn::Connection, Bytes>,
+            _server_connection: h3::server::Connection<H3FrontendConnection, Bytes>,
             _send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
             _endpoints: (quinn::Endpoint, quinn::Endpoint),
             client_driver: tokio::task::JoinHandle<()>,
@@ -17929,9 +18032,9 @@ mod tests {
                     .expect("incoming connection")
                     .await
                     .expect("server handshake");
-                let mut server_connection: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                let mut server_connection: h3::server::Connection<H3FrontendConnection, Bytes> =
                     h3::server::builder()
-                        .build(h3_quinn::Connection::new(connection))
+                        .build(H3FrontendConnection::new(connection, 0))
                         .await
                         .expect("h3 server");
                 let resolver = server_connection

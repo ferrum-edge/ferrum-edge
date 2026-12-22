@@ -3799,6 +3799,19 @@
     "emission": "conditional"
   },
   {
+    "name": "ferrum_mesh_stream_listeners_unopened",
+    "type": "gauge",
+    "help": "Stream routes this mesh data plane currently serves no listener for, by bounded reason.",
+    "labels": [
+      "reason",
+      "gateway_namespace"
+    ],
+    "subsystem": "mesh",
+    "export_surface": "/metrics",
+    "bundled": "documented_only",
+    "emission": "conditional"
+  },
+  {
     "name": "ferrum_mesh_subscribe_audience_rejections_total",
     "type": "counter",
     "help": "MeshSubscribe subscriptions refused by the control plane because the bearer JWT audience does not match the required subscription purpose, by subscription class and reason.",

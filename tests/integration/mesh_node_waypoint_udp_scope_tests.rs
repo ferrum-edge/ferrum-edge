@@ -844,8 +844,8 @@ use ferrum_edge::modes::mesh::{
 };
 
 use super::mesh_test_support::{
-    DEFAULT_NAMESPACE, gateway_config_with_mesh, mesh_config_with, mesh_slice_with,
-    runtime_for_topology, workload_for,
+    DEFAULT_NAMESPACE, GatewayReservedPortsGuard, gateway_config_with_mesh, mesh_config_with,
+    mesh_slice_with, runtime_for_topology, workload_for,
 };
 
 const UDP_LISTENERS_ENV: &str = "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED";
@@ -1108,6 +1108,28 @@ fn a_dtls_service_port_materializes_a_frontend_dtls_terminating_listener() {
     config
         .validate_stream_proxies()
         .expect("a DTLS listener must also be a valid stream proxy");
+}
+
+/// Both kinds of listener dial their pods directly, whatever labels the pods
+/// carry.
+#[test]
+fn node_waypoint_udp_listeners_hold_only_targets_they_can_dial() {
+    let _env = UdpListenerEnvGuard::set(Some("true"));
+    for protocol in [AppProtocol::Udp, AppProtocol::Dtls] {
+        let transport_label = [("mesh.hbone", "true")];
+        let backend = workload_for("dns", DEFAULT_NAMESPACE, transport_label, ["10.244.3.11"]);
+        let config = prepare(
+            &node_waypoint_runtime(),
+            vec![udp_service("dns", 5353, protocol, &[&backend])],
+            vec![backend],
+        );
+        let targets = ferrum_edge::_test_support::stream_proxy_targets_for_test(&config);
+        let [(target, refusal)] = &targets[..] else {
+            panic!("one listener with one target: {targets:?}");
+        };
+        assert!(target.ends_with("-> 10.244.3.11:5353"), "{target}");
+        assert_eq!(*refusal, None, "{target}");
+    }
 }
 
 #[test]
@@ -1912,20 +1934,73 @@ fn a_udp_port_already_claimed_by_a_stream_proxy_is_refused() {
     );
 }
 
-/// Restores the empty published gateway-reserved port set on drop. Held only
-/// under `UdpListenerEnvGuard`, which serializes this file's preparation tests.
-struct GatewayReservedPortsGuard;
+/// A UDP Service keeps its port next to a VirtualService L4 route on the same
+/// number: the route yields to every other source, and a route for another
+/// gateway holds no port at all.
+#[test]
+fn a_udp_service_keeps_its_port_next_to_a_virtual_service_l4_route() {
+    use ferrum_edge::modes::mesh::stream_listener_scope::StreamListenerRefusalReason;
 
-impl GatewayReservedPortsGuard {
-    fn publish(ports: &[u16]) -> Self {
-        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(ports.iter().copied().collect());
-        Self
-    }
-}
+    let _env = UdpListenerEnvGuard::set(Some("true"));
+    let mut backend = workload_for("dns", DEFAULT_NAMESPACE, [("app", "udp")], ["10.244.3.11"]);
+    attach_local_node_waypoint(std::slice::from_mut(&mut backend));
+    for (binding, refused) in [
+        (None, vec![]),
+        (
+            Some("infra/edge"),
+            vec![(5353, StreamListenerRefusalReason::SharedPort)],
+        ),
+    ] {
+        let mut runtime = node_waypoint_runtime();
+        runtime.stream_gateway_ref = binding.map(Into::into);
+        let mut slice = mesh_slice_with(
+            &runtime,
+            vec![backend.clone()],
+            vec![udp_service("dns", 5353, AppProtocol::Udp, &[&backend])],
+            Vec::new(),
+        );
+        slice.virtual_service_l4_proxies = vec![serde_json::json!({
+            "id": "istio-vs-l4_tcp__default__db__0-0",
+            "namespace": DEFAULT_NAMESPACE,
+            "backend_scheme": "tcp",
+            "backend_host": "127.0.0.1",
+            "backend_port": 9,
+            "listen_port": 5353,
+            "stream_match": {"arms": [{"gateways": ["infra/edge"]}]}
+        })];
+        let config = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+            .expect("mesh slice preparation must succeed");
 
-impl Drop for GatewayReservedPortsGuard {
-    fn drop(&mut self) {
-        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(Default::default());
+        assert_eq!(
+            udp_listeners(&config)
+                .iter()
+                .map(|proxy| proxy.listen_port)
+                .collect::<Vec<_>>(),
+            vec![Some(5353)],
+            "{binding:?}"
+        );
+        assert!(
+            config
+                .proxies
+                .iter()
+                .all(|proxy| !proxy.id.starts_with("istio-vs-l4_")),
+            "{binding:?}"
+        );
+        assert_eq!(
+            config
+                .mesh
+                .as_deref()
+                .expect("prepared mesh config")
+                .stream_listener_refusals
+                .iter()
+                .map(|refusal| (refusal.listen_port, refusal.reason))
+                .collect::<Vec<_>>(),
+            refused,
+            "{binding:?}"
+        );
+        config
+            .validate_stream_proxies()
+            .expect("the slice stays valid");
     }
 }
 
@@ -1940,7 +2015,7 @@ fn a_udp_service_on_a_gateway_reserved_port_is_skipped_on_its_own() {
     let backend = workload_for("dns", DEFAULT_NAMESPACE, [("app", "udp")], ["10.244.3.11"]);
     let services = || {
         vec![
-            udp_service("poison-udp", 9443, AppProtocol::Udp, &[&backend]),
+            udp_service("poison-udp", 39443, AppProtocol::Udp, &[&backend]),
             udp_service("dns", 5353, AppProtocol::Udp, &[&backend]),
         ]
     };
@@ -1956,10 +2031,10 @@ fn a_udp_service_on_a_gateway_reserved_port_is_skipped_on_its_own() {
     // Before the fix's input is published, both ports materialize, which is
     // what failed validation for the whole slice.
     let unreserved = prepare(&runtime, services(), vec![backend.clone()]);
-    assert_eq!(listener_ports(&unreserved), vec![Some(5353), Some(9443)]);
+    assert_eq!(listener_ports(&unreserved), vec![Some(5353), Some(39443)]);
 
-    let reserved: std::collections::HashSet<u16> = [8000, 8443, 9000, 9443].into_iter().collect();
-    let _reserved = GatewayReservedPortsGuard::publish(&[8000, 8443, 9000, 9443]);
+    let reserved: std::collections::HashSet<u16> = [39443].into_iter().collect();
+    let _reserved = GatewayReservedPortsGuard::publish(&[39443]);
     let prepared = prepare(&runtime, services(), vec![backend.clone()]);
     assert_eq!(
         listener_ports(&prepared),
@@ -1967,9 +2042,11 @@ fn a_udp_service_on_a_gateway_reserved_port_is_skipped_on_its_own() {
         "only the Service on the reserved port is skipped"
     );
     assert!(
-        !prepared.upstreams.iter().any(
-            |upstream| upstream.id == nw_udp_upstream_id(DEFAULT_NAMESPACE, "poison-udp", 9443)
-        ),
+        !prepared
+            .upstreams
+            .iter()
+            .any(|upstream| upstream.id
+                == nw_udp_upstream_id(DEFAULT_NAMESPACE, "poison-udp", 39443)),
         "the skipped Service leaves no upstream behind"
     );
     prepared

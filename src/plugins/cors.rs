@@ -48,7 +48,7 @@
 use async_trait::async_trait;
 use http::Method;
 use http::header::HeaderName;
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -292,10 +292,10 @@ pub(crate) fn origin_matcher_spec_from_entry(origin: &Value) -> Option<OriginMat
 /// Istio translation deliberately screens with the reserved-name probe set
 /// only, not the host-pinning proof. A credentialed policy that is only
 /// unprovable (for example `^https://[a-z]{2,}\.com$`) is therefore still
-/// projected, and the object checks on the translated mesh then refuse the
-/// VirtualService that declares it. Deferring it instead would publish the
-/// route with no CORS ownership, letting a backend's own permissive CORS
-/// headers through.
+/// projected, and `cors` construction then refuses it, which refuses the
+/// VirtualService it came from. Deferring it instead would publish the route
+/// with no CORS ownership, letting a backend's own permissive CORS headers
+/// through.
 pub(crate) fn allowed_origin_entry_is_non_strict(origin: &Value) -> bool {
     // Projected entries never carry a compiled regex; `RegexPattern` is the
     // only regex form `origin_matcher_spec_from_entry` returns.
@@ -2061,11 +2061,11 @@ pub(crate) fn compile_origin_regex(pattern: &str) -> Result<Regex, String> {
     }
     validate_origin_matcher_len("`allowed_origins` regex matcher", pattern)?;
     let anchored = crate::config::types::anchor_regex_pattern(pattern);
-    RegexBuilder::new(&anchored)
+    crate::config::config_pattern::ConfigPattern::new(&anchored)
         .size_limit(ORIGIN_REGEX_SIZE_LIMIT)
         .dfa_size_limit(ORIGIN_REGEX_DFA_SIZE_LIMIT)
         .nest_limit(ORIGIN_REGEX_NEST_LIMIT)
-        .build()
+        .compile()
         .map_err(|_| {
             format!(
                 "cors: `allowed_origins` regex matcher is invalid or exceeds the \

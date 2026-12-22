@@ -126,7 +126,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error};
 
+use super::utils::ai_message_shapes::{
+    PromptSideText, body_is_request_document, for_each_gemini_content,
+    for_each_request_document_mut, is_context_block, one_or_many, request_batches,
+    visit_cohere_tools, visit_context_block, visit_json_strings, visit_prompt_side_texts,
+    visit_rag_document,
+};
+use super::utils::ai_output_caps::{
+    CapBackend, OUTPUT_CAP_FIELDS, OutputCap, OutputCapField, clamp_output_caps,
+    largest_output_cap, output_cap_field, replace_no_limit, spelling_in_use,
+};
 use super::utils::ai_providers::{IntegerControl, parse_integer_control};
+use super::utils::ai_request_schemas::{
+    replayed_tool_lists, request_conflict, structured_members, tool_lists,
+};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::json_escape::escape_json_string;
 use super::utils::json_sniff;
@@ -209,11 +222,6 @@ const CONFIG_FIELDS: &[&str] = &[
 /// key contains a redacted substring, so both reach transaction logs intact.
 const ACTION_METADATA_KEY: &str = "ai_request_guard.action";
 const REASON_METADATA_KEY: &str = "ai_request_guard.reason";
-
-/// Anthropic Message Batches envelope: `{"requests": [{"custom_id", "params"}]}`,
-/// where each `params` object is a complete Messages request.
-const BATCH_REQUESTS_FIELD: &str = "requests";
-const BATCH_PARAMS_FIELD: &str = "params";
 
 /// True when `content-type` is a native gRPC media type (`application/grpc`,
 /// optionally with a `+subtype`/`;param`/OWS suffix), excluding
@@ -344,16 +352,6 @@ fn request_body_scope(content_type: Option<&str>) -> BodyScope {
     BodyScope::Sniffed
 }
 
-const TOP_LEVEL_TOKEN_FIELDS: &[&str] = &[
-    "max_tokens",
-    "max_output_tokens",
-    "max_completion_tokens",
-    "max_new_tokens",
-    "max_tokens_to_sample",
-    "maxOutputTokens",
-    "maxTokens",
-];
-
 /// Gemini's generation container, in both ProtoJSON spellings. ProtoJSON
 /// accepts the lowerCamelCase JSON name and the original snake_case proto field
 /// name for every field, so `generation_config.max_output_tokens` is exactly as
@@ -361,39 +359,6 @@ const TOP_LEVEL_TOKEN_FIELDS: &[&str] = &[
 const GEMINI_GENERATION_CONTAINERS: [&str; 2] = ["generationConfig", "generation_config"];
 const GEMINI_MAX_OUTPUT_FIELDS: [&str; 2] = ["maxOutputTokens", "max_output_tokens"];
 const GEMINI_CANDIDATE_COUNT_FIELDS: [&str; 2] = ["candidateCount", "candidate_count"];
-
-/// Provider-native output-token caps nested in a generation container, as
-/// `(container, field, label)`. Every spelling is read by reject, clamp, and the
-/// final-body recheck alike.
-const NESTED_TOKEN_FIELDS: &[(&str, &str, &str)] = &[
-    (
-        "generationConfig",
-        "maxOutputTokens",
-        "generationConfig.maxOutputTokens",
-    ),
-    (
-        "generationConfig",
-        "max_output_tokens",
-        "generationConfig.max_output_tokens",
-    ),
-    (
-        "generation_config",
-        "maxOutputTokens",
-        "generation_config.maxOutputTokens",
-    ),
-    (
-        "generation_config",
-        "max_output_tokens",
-        "generation_config.max_output_tokens",
-    ),
-    ("inferenceConfig", "maxTokens", "inferenceConfig.maxTokens"),
-    (
-        "textGenerationConfig",
-        "maxTokenCount",
-        "textGenerationConfig.maxTokenCount",
-    ),
-    ("parameters", "max_new_tokens", "parameters.max_new_tokens"),
-];
 
 /// Completion-count multipliers bounded by `max_choices`: OpenAI `n` /
 /// `best_of`, Cohere `num_generations`, Gemini `candidateCount`, and TGI
@@ -549,7 +514,22 @@ enum SupportedSchema {
     /// is Converse, so a body without `inferenceConfig` still receives
     /// `inferenceConfig.maxTokens` (and never an unsupported top-level cap).
     BedrockConverse,
+    /// Operator-bound Ollama dialect. Like `BedrockConverse` it tells the guard
+    /// which fields the backend reads, whatever the request looks like:
+    /// `options.num_predict` on the native API (`/api/chat`, `/api/generate`)
+    /// and the top-level cap on the OpenAI-compatible one. It also says that a
+    /// zero in either of them means "no limit".
+    Ollama,
     Auto,
+}
+
+/// What the request path tells the guard about the request.
+struct RequestRoute {
+    /// The models the path selects (see [`path_model_candidates`]); empty when
+    /// no model policy is configured.
+    models: Vec<String>,
+    /// The path is an Ollama native generation endpoint.
+    ollama: bool,
 }
 
 pub struct AiRequestGuard {
@@ -615,10 +595,11 @@ impl AiRequestGuard {
             "responses" => SupportedSchema::Responses,
             "provider_native" => SupportedSchema::ProviderNative,
             "bedrock_converse" => SupportedSchema::BedrockConverse,
+            "ollama" => SupportedSchema::Ollama,
             "auto" => SupportedSchema::Auto,
             other => {
                 return Err(format!(
-                    "ai_request_guard: `supported_schema` must be one of `chat_completions`, `responses`, `provider_native`, `bedrock_converse`, or `auto`, got: {other:?}"
+                    "ai_request_guard: `supported_schema` must be one of `chat_completions`, `responses`, `provider_native`, `bedrock_converse`, `ollama`, or `auto`, got: {other:?}"
                 ));
             }
         };
@@ -766,10 +747,9 @@ impl AiRequestGuard {
 
     /// Validate the request body JSON. A Message Batches envelope is validated
     /// entry by entry (each `params` object is a complete request); every other
-    /// body is validated as one request. `path_models` are the models the
-    /// request path selects (see [`path_model_candidates`]).
-    fn validate(&self, json: &Value, path_models: &[String]) -> Result<(), PolicyRejection> {
-        for_each_request_document(json, |request| self.validate_request(request, path_models))
+    /// body is validated as one request.
+    fn validate(&self, json: &Value, route: &RequestRoute) -> Result<(), PolicyRejection> {
+        check_request_documents(json, |request| self.validate_request(request, route))
     }
 
     /// True when any configured policy reads generation controls, so Gemini
@@ -785,12 +765,15 @@ impl AiRequestGuard {
         !self.allowed_models.is_empty() || !self.blocked_models.is_empty()
     }
 
-    /// The models this request's path selects, when model policy is configured.
-    fn path_models(&self, path: &str) -> Vec<String> {
-        if !self.has_model_policy() {
-            return Vec::new();
+    fn request_route(&self, path: &str) -> RequestRoute {
+        RequestRoute {
+            models: if self.has_model_policy() {
+                path_model_candidates(path)
+            } else {
+                Vec::new()
+            },
+            ollama: is_ollama_generation_path(path),
         }
-        path_model_candidates(path)
     }
 
     fn check_model_name(&self, model: &str) -> Result<(), PolicyRejection> {
@@ -822,11 +805,7 @@ impl AiRequestGuard {
 
     /// Validate one request document (the whole body, or one batch entry's
     /// `params`).
-    fn validate_request(
-        &self,
-        json: &Value,
-        path_models: &[String],
-    ) -> Result<(), PolicyRejection> {
+    fn validate_request(&self, json: &Value, route: &RequestRoute) -> Result<(), PolicyRejection> {
         // Optional schema admission. In non-strict mode, the guard still applies
         // every configured policy to any fields it recognizes, preserving the
         // historical pass-through behavior for unusual provider payloads.
@@ -855,7 +834,7 @@ impl AiRequestGuard {
         // a path model satisfies the "model must be present" requirement for
         // bodies that legitimately omit `model`.
         if self.has_model_policy() {
-            for path_model in path_models {
+            for path_model in &route.models {
                 self.check_model_name(path_model)?;
             }
             match json.get("model") {
@@ -889,7 +868,7 @@ impl AiRequestGuard {
                         INVALID_MODEL_FIELD_TITLE,
                     ));
                 }
-                None if path_models.is_empty() && self.require_model_for_model_policy => {
+                None if route.models.is_empty() && self.require_model_for_model_policy => {
                     return Err(model_field_rejection(
                         "missing_model",
                         MISSING_MODEL_FIELD_TITLE,
@@ -899,13 +878,14 @@ impl AiRequestGuard {
             }
         }
 
-        // Output-token caps. A present cap the guard cannot read as a
-        // non-negative integer fails closed in both reject and clamp modes (and
-        // under `default_max_tokens`), so a spelling the backend honors can never
-        // be mistaken for "no cap requested". Over-limit clamping is handled in
-        // the transform pass.
+        // Output-token caps. A present cap the guard cannot read fails closed in
+        // both reject and clamp modes (and under `default_max_tokens`), so a
+        // spelling the backend honors can never be mistaken for "no cap
+        // requested". A number the backend reads as "no limit" is above every
+        // limit. Over-limit clamping is handled in the transform pass.
         if self.max_tokens_limit.is_some() || self.default_max_tokens.is_some() {
-            let requested = max_requested_tokens(json).map_err(|field| {
+            let backend = cap_backend(json, self.supported_schema, route);
+            let requested = largest_output_cap(json, backend).map_err(|field| {
                 PolicyRejection::new(
                     "invalid_max_tokens",
                     "Invalid max_tokens field",
@@ -914,13 +894,12 @@ impl AiRequestGuard {
             })?;
             if self.enforce_max_tokens == MaxTokensAction::Reject
                 && let Some(limit) = self.max_tokens_limit
-                && let Some(req) = requested
-                && req > limit
+                && requested.exceeds(limit)
             {
                 return Err(PolicyRejection::new(
                     "max_tokens_exceeded",
                     "max_tokens exceeds limit",
-                    format!("Requested {} tokens, maximum allowed is {}", req, limit),
+                    format!("Requested {requested} tokens, maximum allowed is {limit}"),
                 ));
             }
         }
@@ -1009,6 +988,21 @@ impl AiRequestGuard {
                     json.get("inferenceConfig")
                         .and_then(|container| container.get("temperature")),
                 ),
+                (
+                    "textGenerationConfig.temperature",
+                    json.get("textGenerationConfig")
+                        .and_then(|container| container.get("temperature")),
+                ),
+                (
+                    "parameters.temperature",
+                    json.get("parameters")
+                        .and_then(|container| container.get("temperature")),
+                ),
+                (
+                    "options.temperature",
+                    json.get("options")
+                        .and_then(|container| container.get("temperature")),
+                ),
             ] {
                 let Some(value) = value else {
                     continue;
@@ -1090,17 +1084,22 @@ impl AiRequestGuard {
     fn validate_final_body(
         &self,
         json: &Value,
-        path_models: &[String],
+        route: &RequestRoute,
     ) -> Result<(), PolicyRejection> {
-        self.validate(json, path_models)?;
-        for_each_request_document(json, |request| self.validate_final_caps(request))
+        self.validate(json, route)?;
+        check_request_documents(json, |request| self.validate_final_caps(request, route))
     }
 
-    fn validate_final_caps(&self, json: &Value) -> Result<(), PolicyRejection> {
+    fn validate_final_caps(
+        &self,
+        json: &Value,
+        route: &RequestRoute,
+    ) -> Result<(), PolicyRejection> {
         if self.enforce_max_tokens == MaxTokensAction::Clamp
             && let Some(limit) = self.max_tokens_limit
-            && let Ok(Some(requested)) = max_requested_tokens(json)
-            && requested > limit
+            && let Ok(requested) =
+                largest_output_cap(json, cap_backend(json, self.supported_schema, route))
+            && requested.exceeds(limit)
         {
             return Err(PolicyRejection::new(
                 "max_tokens_exceeded",
@@ -1110,7 +1109,7 @@ impl AiRequestGuard {
         }
 
         if self.default_max_tokens.is_some()
-            && !has_required_default_token_cap(json, self.supported_schema)
+            && !has_required_default_token_cap(json, self.supported_schema, route)
         {
             return Err(PolicyRejection::new(
                 "missing_max_tokens",
@@ -1124,17 +1123,18 @@ impl AiRequestGuard {
 
     /// Apply clamp and default-cap injection to every request document,
     /// reporting which of the two changed anything.
-    fn apply_token_mutations(&self, json: &mut Value) -> TokenMutation {
+    fn apply_token_mutations(&self, json: &mut Value, route: &RequestRoute) -> TokenMutation {
         let mut mutation = TokenMutation::default();
-        for_each_request_document_mut(json, |request| {
+        for_each_request_document_mut(json, &mut |request| {
             if let Some(limit) = self.max_tokens_limit
                 && self.enforce_max_tokens == MaxTokensAction::Clamp
             {
-                mutation.clamped |= clamp_max_token_fields(request, limit);
+                let backend = cap_backend(request, self.supported_schema, route);
+                mutation.clamped |= clamp_output_caps(request, limit, backend);
             }
             if let Some(default) = self.default_max_tokens {
                 mutation.injected |=
-                    inject_default_max_tokens(request, default, self.supported_schema);
+                    inject_default_max_tokens(request, default, self.supported_schema, route);
             }
         });
         mutation
@@ -1142,7 +1142,8 @@ impl AiRequestGuard {
 
     fn transform_scoped_json_body(&self, ctx: &mut RequestContext, body: &[u8]) -> Option<Vec<u8>> {
         let mut json: Value = serde_json::from_slice(body).ok()?;
-        let mutation = self.apply_token_mutations(&mut json);
+        let route = self.request_route(&ctx.path);
+        let mutation = self.apply_token_mutations(&mut json, &route);
         if !mutation.modified() {
             return None;
         }
@@ -1185,7 +1186,7 @@ impl AiRequestGuard {
         {
             return self.handle_unsupported_charset(ctx);
         }
-        let path_models = self.path_models(&ctx.path);
+        let route = self.request_route(&ctx.path);
         let mut rest = body;
         while !rest.is_empty() {
             let Some((header, after_header)) = rest.split_at_checked(GRPC_FRAME_HEADER_LEN) else {
@@ -1206,7 +1207,7 @@ impl AiRequestGuard {
             // `fail_on_uninspectable_body: false` it is recorded and skipped,
             // and the messages after it are still evaluated.
             let uninspectable = match header[0] {
-                0x00 => self.inspect_grpc_json_message(ctx, message, &path_models),
+                0x00 => self.inspect_grpc_json_message(ctx, message, &route),
                 0x01 => Some(self.handle_uninspectable_body(
                     ctx,
                     "compressed_grpc_message",
@@ -1235,7 +1236,7 @@ impl AiRequestGuard {
         &self,
         ctx: &mut RequestContext,
         message: &[u8],
-        path_models: &[String],
+        route: &RequestRoute,
     ) -> Option<PluginResult> {
         if let Some(reason) = crate::util::json_dup_keys::slice_ambiguity(message) {
             return Some(
@@ -1252,7 +1253,12 @@ impl AiRequestGuard {
                 );
             }
         };
-        self.validate_final_body(&json, path_models)
+        if let Some(reason) = request_conflict(&json) {
+            return Some(
+                self.handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string()),
+            );
+        }
+        self.validate_final_body(&json, route)
             .err()
             .map(|rejection| policy_reject(ctx, rejection, "final_request_body"))
     }
@@ -1334,8 +1340,12 @@ impl AiRequestGuard {
                     });
                 }
             };
-            let path_models = self.path_models(&ctx.path);
-            if let Err(rejection) = self.validate_final_body(&json, &path_models) {
+            if let Some(reason) = request_conflict(&json) {
+                return self
+                    .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
+            }
+            let route = self.request_route(&ctx.path);
+            if let Err(rejection) = self.validate_final_body(&json, &route) {
                 return policy_reject(ctx, rejection, "final_request_body");
             }
             return PluginResult::Continue;
@@ -1579,78 +1589,33 @@ fn is_supplied_metadata_value(value: Option<&Value>) -> bool {
     }
 }
 
-/// The request's `requests[]` entries when the body is an Anthropic Message
-/// Batches envelope: a top-level `requests` array in which at least one entry
-/// carries `params`. Any other body is one request.
-fn batch_request_entries(json: &Value) -> Option<&[Value]> {
-    let entries = json.get(BATCH_REQUESTS_FIELD)?.as_array()?;
-    entries
-        .iter()
-        .any(|entry| entry.get(BATCH_PARAMS_FIELD).is_some())
-        .then_some(entries.as_slice())
-}
-
-/// True when a batch envelope carries top-level members besides `requests`. A
-/// canonical envelope has none; when present, the top level is also evaluated
-/// as a request so a request field cannot sit beside the batch unevaluated.
-fn batch_envelope_has_extra_members(json: &Value) -> bool {
-    json.as_object().is_some_and(|object| object.len() > 1)
-}
-
-/// Run `check` over every request document: each batch entry's `params` (plus
-/// the envelope itself when it carries other members), or the body itself. A
-/// batch entry without a `params` object fails closed rather than being
-/// skipped.
-fn for_each_request_document(
+/// Run `check` over every request document of the body (see
+/// [`for_each_request_document_mut`], its mutable counterpart, which leaves a
+/// batch entry without a request object untouched). Such an entry fails closed
+/// here rather than being skipped.
+fn check_request_documents(
     json: &Value,
     mut check: impl FnMut(&Value) -> Result<(), PolicyRejection>,
 ) -> Result<(), PolicyRejection> {
-    let Some(entries) = batch_request_entries(json) else {
-        return check(json);
-    };
-    if batch_envelope_has_extra_members(json) {
+    if body_is_request_document(json) {
         check(json)?;
     }
-    for entry in entries {
-        let Some(params) = entry
-            .get(BATCH_PARAMS_FIELD)
-            .filter(|params| params.is_object())
-        else {
-            return Err(PolicyRejection::new(
-                "invalid_batch_entry",
-                "Invalid batch request entry",
-                "Every Message Batches 'requests[]' entry must carry a 'params' object",
-            ));
-        };
-        check(params)?;
-    }
-    Ok(())
-}
-
-/// Mutable counterpart of [`for_each_request_document`] for clamp/default
-/// rewrites. Entries without a `params` object are left untouched; validation
-/// rejects them.
-fn for_each_request_document_mut(json: &mut Value, mut apply: impl FnMut(&mut Value)) {
-    if batch_request_entries(json).is_none() {
-        apply(json);
-        return;
-    }
-    if batch_envelope_has_extra_members(json) {
-        apply(json);
-    }
-    if let Some(entries) = json
-        .get_mut(BATCH_REQUESTS_FIELD)
-        .and_then(Value::as_array_mut)
-    {
-        for entry in entries {
-            if let Some(params) = entry
-                .get_mut(BATCH_PARAMS_FIELD)
-                .filter(|params| params.is_object())
-            {
-                apply(params);
-            }
+    for batch in request_batches(json) {
+        for request in batch.requests() {
+            let Some(request) = request else {
+                return Err(PolicyRejection::new(
+                    "invalid_batch_entry",
+                    "Invalid batch request entry",
+                    format!(
+                        "Every batch request entry must carry a '{}' object",
+                        batch.request_member()
+                    ),
+                ));
+            };
+            check(request)?;
         }
     }
+    Ok(())
 }
 
 /// Models selected by the request path, for providers that carry the model in
@@ -1725,12 +1690,25 @@ fn is_bedrock_model_action(segment: &str) -> bool {
     .any(|action| segment.eq_ignore_ascii_case(action))
 }
 
+/// Whether `path` ends in one of Ollama's native generation endpoints,
+/// `/api/chat` or `/api/generate`. A route prefix does not hide it.
+fn is_ollama_generation_path(path: &str) -> bool {
+    let path = path.split_once('?').map_or(path, |(path, _query)| path);
+    let mut segments = path.rsplit('/').filter(|segment| !segment.is_empty());
+    segments.next().is_some_and(|last| {
+        last.eq_ignore_ascii_case("chat") || last.eq_ignore_ascii_case("generate")
+    }) && segments
+        .next()
+        .is_some_and(|parent| parent.eq_ignore_ascii_case("api"))
+}
+
 fn schema_matches(json: &Value, supported_schema: SupportedSchema) -> bool {
     match supported_schema {
         SupportedSchema::ChatCompletions => looks_like_chat_completions(json),
         SupportedSchema::Responses => looks_like_responses(json),
         SupportedSchema::ProviderNative => looks_like_provider_native(json),
         SupportedSchema::BedrockConverse => looks_like_bedrock_converse(json),
+        SupportedSchema::Ollama => looks_like_ollama(json),
         SupportedSchema::Auto => {
             looks_like_chat_completions(json)
                 || looks_like_responses(json)
@@ -1746,6 +1724,7 @@ fn schema_rejection_details(supported_schema: SupportedSchema) -> String {
         SupportedSchema::Responses => "OpenAI Responses API",
         SupportedSchema::ProviderNative => "provider-native AI",
         SupportedSchema::BedrockConverse => "Amazon Bedrock Converse",
+        SupportedSchema::Ollama => "Ollama",
         SupportedSchema::Auto => "a supported AI",
     };
     format!("Request body does not match {expected} schema coverage")
@@ -1799,7 +1778,7 @@ fn looks_like_provider_native(json: &Value) -> bool {
         || json.get("tool_results").is_some()
         // Amazon Titan text-generation is provider-native: the prompt lives in
         // `inputText` and the output cap in `textGenerationConfig.maxTokenCount`
-        // (read by `max_requested_tokens` / `clamp_max_token_fields`). Without
+        // (read by `largest_output_cap` / `clamp_output_caps`). Without
         // these markers a strict `provider_native` config rejects Titan bodies
         // before the documented `textGenerationConfig` reject/clamp logic runs.
         || json.get("inputText").is_some()
@@ -1813,6 +1792,9 @@ fn looks_like_provider_native(json: &Value) -> bool {
         // Google Vertex legacy `predict`, whose prompt lives in
         // `instances[].prompt` and now counts toward `max_prompt_characters`.
         || looks_like_vertex_predict(json)
+        // Ollama `/api/generate`: a `prompt` with the model settings in
+        // `options`.
+        || carries_ollama_options(json)
 }
 
 /// Amazon Bedrock Converse (`supported_schema: bedrock_converse`): a `messages`
@@ -1820,6 +1802,24 @@ fn looks_like_provider_native(json: &Value) -> bool {
 /// `additionalModelRequestFields` members.
 fn looks_like_bedrock_converse(json: &Value) -> bool {
     json.get("messages").and_then(Value::as_array).is_some()
+}
+
+/// Ollama's native API (`supported_schema: ollama`): `/api/chat` carries a
+/// `messages` array and `/api/generate` a `prompt`.
+fn looks_like_ollama(json: &Value) -> bool {
+    json.get("messages").and_then(Value::as_array).is_some()
+        || json.get("prompt").and_then(Value::as_str).is_some()
+}
+
+/// Whether the body carries its model settings where Ollama reads them, in an
+/// `options` object (`null` is an unset one). Hugging Face inference requests
+/// have an `options` object beside `inputs`, so that shape alone is not Ollama.
+fn carries_ollama_options(json: &Value) -> bool {
+    json.get("options")
+        .is_some_and(|options| options.is_object() || options.is_null())
+        && (json.get("inputs").is_none()
+            || json.get("messages").is_some()
+            || json.get("prompt").is_some())
 }
 
 /// Google Vertex legacy `predict`: `{"instances": [{"prompt": "..."}], ...}`.
@@ -1846,8 +1846,8 @@ fn looks_like_vertex_predict(json: &Value) -> bool {
 /// text-generation (`{"inputText", "textGenerationConfig"}`).
 /// `prompt`/`inputs`/`inputText` are in `TOP_LEVEL_PROMPT_FIELDS`,
 /// `max_new_tokens`/`max_tokens_to_sample` are honored as token fields, and
-/// `textGenerationConfig.maxTokenCount` is read by `max_requested_tokens` /
-/// `clamp_max_token_fields`, so strict mode must admit these shapes rather than
+/// `textGenerationConfig.maxTokenCount` is read by `largest_output_cap` /
+/// `clamp_output_caps`, so strict mode must admit these shapes rather than
 /// reject them as unsupported.
 fn looks_like_legacy_completions(json: &Value) -> bool {
     json.get("prompt").is_some()
@@ -1856,171 +1856,232 @@ fn looks_like_legacy_completions(json: &Value) -> bool {
         || json.get("textGenerationConfig").is_some()
 }
 
-/// The largest output-token cap the request asks for, across every top-level
-/// and provider-native spelling. `Err(label)` names a present cap that is not a
-/// non-negative integer.
-fn max_requested_tokens(json: &Value) -> Result<Option<u64>, &'static str> {
-    max_integer_control(json, TOP_LEVEL_TOKEN_FIELDS, NESTED_TOKEN_FIELDS)
-}
-
-/// Whether the request already caps output tokens for the *specific* provider
-/// that `default_max_tokens` would be injected into.
+/// A provider shape whose backend reads the output cap from a field of its own.
 ///
-/// This is deliberately provider-aware rather than schema-agnostic. A previous
-/// `has_any_max_token_field` check treated any token-looking top-level field as
-/// an existing cap, so a Gemini- or TGI-native body carrying a stray OpenAI
-/// `max_tokens` (which those backends ignore) suppressed injection into the
-/// real field (`generationConfig.maxOutputTokens` /
-/// `parameters.max_new_tokens`), silently dropping the documented default cap.
-/// We only treat the *target* provider's
-/// own output-token field as an existing cap so injection still lands in the
-/// field the backend actually honors.
-///
-/// A JSON `null` cap is the provider default, not a cap, so it never suppresses
-/// injection (the injected value replaces it).
-fn target_already_caps_output(json: &Value, target: DefaultTokenTarget) -> bool {
-    match target {
-        DefaultTokenTarget::Gemini => GEMINI_GENERATION_CONTAINERS.iter().any(|container| {
-            json.get(*container).is_some_and(|config| {
-                GEMINI_MAX_OUTPUT_FIELDS
-                    .iter()
-                    .any(|field| is_present_value(config.get(*field)))
-            })
-        }),
-        DefaultTokenTarget::Bedrock => {
-            is_present_value(json.get("inferenceConfig").and_then(|v| v.get("maxTokens")))
-        }
-        DefaultTokenTarget::TextGeneration => {
-            is_present_value(json.get("parameters").and_then(|v| v.get("max_new_tokens")))
-        }
-        // The `TopLevel` target only injects a top-level `max_tokens`, so any
-        // top-level token-cap field the plugin recognizes (`TOP_LEVEL_TOKEN_FIELDS`)
-        // is the real cap for this target. That covers OpenAI Chat Completions
-        // (`max_tokens` / `max_completion_tokens`), the OpenAI Responses API
-        // (`max_output_tokens`, reached for a bare `{"input", ...}` body), and the
-        // legacy/provider aliases that route here without a marker container —
-        // Anthropic legacy (`max_tokens_to_sample`), `maxTokens`, `maxOutputTokens`,
-        // and `max_new_tokens`. Treating any of them as an existing cap matches
-        // what the reject/clamp logic recognizes and keeps a redundant — and for
-        // Responses, conflicting — `max_tokens` from being injected alongside an
-        // existing cap. Unlike the container-scoped targets, there is no
-        // cross-provider stray-field hazard here: every field checked is itself a
-        // top-level field this plugin already honors.
-        DefaultTokenTarget::TopLevel => TOP_LEVEL_TOKEN_FIELDS
-            .iter()
-            .any(|field| is_present_value(json.get(*field))),
-    }
-}
-
-fn clamp_max_token_fields(json: &mut Value, limit: u64) -> bool {
-    let mut modified = false;
-    if let Some(obj) = json.as_object_mut() {
-        for field in TOP_LEVEL_TOKEN_FIELDS {
-            modified |= clamp_number_field(obj, field, limit);
-        }
-    }
-    for (container, field, _label) in NESTED_TOKEN_FIELDS {
-        if let Some(obj) = json.get_mut(*container).and_then(Value::as_object_mut) {
-            modified |= clamp_number_field(obj, field, limit);
-        }
-    }
-    modified
-}
-
-/// Replace an over-limit cap with the numeric limit. Every numeric spelling
-/// [`parse_integer_control`] accepts (quoted, float, exponent) is clamped, so a
-/// cap the backend honors cannot stay above the limit.
-fn clamp_number_field(obj: &mut serde_json::Map<String, Value>, field: &str, limit: u64) -> bool {
-    if let IntegerControl::Value(current) = parse_integer_control(obj.get(field))
-        && current > limit
-    {
-        obj.insert(field.to_string(), Value::Number(limit.into()));
-        return true;
-    }
-    false
-}
-
-#[derive(Clone, Copy)]
-enum DefaultTokenTarget {
-    TopLevel,
+/// `default_max_tokens` fills that field for every shape the body matches. The
+/// markers are request-controlled, so a body that matches several shapes gets
+/// the default in each of them: one marker must not decide that the field of
+/// another backend stays empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativeCap {
     Gemini,
     Bedrock,
     TextGeneration,
+    Ollama,
 }
 
-/// Picks the provider-native container that `default_max_tokens` should also be
-/// injected into when the body is clearly using one of the provider-native
-/// schemas the guard understands.
+impl NativeCap {
+    const ALL: [Self; 4] = [
+        Self::Gemini,
+        Self::Bedrock,
+        Self::TextGeneration,
+        Self::Ollama,
+    ];
+
+    /// The dialect the operator bound with `supported_schema`. That is
+    /// configuration and not a request marker, so it applies to every body,
+    /// also to one without any marker (a Converse body may omit
+    /// `inferenceConfig`, an Ollama body `options`).
+    fn declared_by(schema: SupportedSchema) -> Option<Self> {
+        match schema {
+            SupportedSchema::BedrockConverse => Some(Self::Bedrock),
+            SupportedSchema::Ollama => Some(Self::Ollama),
+            _ => None,
+        }
+    }
+
+    /// Whether the request has this provider's shape.
+    fn matches(self, json: &Value, route: &RequestRoute) -> bool {
+        let carries = |fields: &[&str]| fields.iter().any(|field| json.get(*field).is_some());
+        match self {
+            Self::Gemini => carries(&[
+                "generationConfig",
+                "generation_config",
+                "contents",
+                "systemInstruction",
+                "system_instruction",
+            ]),
+            Self::Bedrock => carries(&["inferenceConfig"]),
+            Self::TextGeneration => carries(&["inputs"]),
+            Self::Ollama => route.ollama || carries_ollama_options(json),
+        }
+    }
+
+    /// The spellings of the container and of the cap field in it, canonical
+    /// first.
+    fn location(self) -> ([&'static str; 2], [&'static str; 2]) {
+        match self {
+            Self::Gemini => (GEMINI_GENERATION_CONTAINERS, GEMINI_MAX_OUTPUT_FIELDS),
+            Self::Bedrock => (["inferenceConfig"; 2], ["maxTokens"; 2]),
+            Self::TextGeneration => (["parameters"; 2], ["max_new_tokens"; 2]),
+            Self::Ollama => (["options"; 2], ["num_predict"; 2]),
+        }
+    }
+
+    /// The shared cap fields at [`Self::location`].
+    fn fields(self) -> impl Iterator<Item = &'static OutputCapField> {
+        let (containers, fields) = self.location();
+        OUTPUT_CAP_FIELDS.iter().filter(move |cap| {
+            cap.container()
+                .is_some_and(|container| containers.contains(&container))
+                && fields.contains(&cap.field())
+        })
+    }
+
+    /// Whether the client set a cap in this provider's own field. A cap in the
+    /// field of another provider does not count, because this backend ignores
+    /// it. Neither does JSON `null` or a number that means "no limit": both
+    /// leave the output uncapped, so the default replaces them.
+    fn is_supplied(self, json: &Value) -> bool {
+        self.fields().any(|cap| {
+            !matches!(
+                cap.read(json, CapBackend::Any),
+                Ok(OutputCap::Unset | OutputCap::NoLimit)
+            )
+        })
+    }
+
+    /// Whether this provider's own field carries a number the backend applies.
+    fn is_capped(self, json: &Value) -> bool {
+        self.fields()
+            .any(|cap| matches!(cap.read(json, CapBackend::Any), Ok(OutputCap::Tokens(_))))
+    }
+
+    /// Write `default` into this provider's field, creating the container when
+    /// it is absent or JSON `null`. The client's spelling is kept. Returns
+    /// `false` when the container is not an object, or when the backend would
+    /// read `default` as "no limit".
+    fn inject(self, request: &mut serde_json::Map<String, Value>, default: u64) -> bool {
+        if !self
+            .fields()
+            .all(|cap| cap.can_express(default, CapBackend::Any))
+        {
+            return false;
+        }
+        let (containers, fields) = self.location();
+        let container = spelling_in_use(request, containers);
+        let container = request.entry(container).or_insert(Value::Null);
+        if container.is_null() {
+            *container = Value::Object(serde_json::Map::new());
+        }
+        let Some(container) = container.as_object_mut() else {
+            return false;
+        };
+        let field = spelling_in_use(container, fields);
+        container.insert(field.to_string(), Value::from(default));
+        true
+    }
+}
+
+/// The caps `default_max_tokens` puts into one request.
+struct DefaultCapPlan {
+    /// The native fields to fill.
+    native: Vec<NativeCap>,
+    /// Also cap the request in its family's top-level field.
+    top_level: bool,
+}
+
+/// Decide where `default_max_tokens` goes.
 ///
-/// These markers are still request-controlled, so they must not be used to
-/// suppress the top-level default cap on an OpenAI-shaped body.
-/// `inject_default_max_tokens` keeps a top-level fallback whenever the body
-/// carries a top-level OpenAI-family prompt field (see
-/// [`has_top_level_prompt_marker`]) or no native container at all, then adds the
-/// provider-native cap when a native target is detected. A body that is
-/// unambiguously provider-native is left to its native cap only.
+/// Every native shape the body matches gets the default in its own field. The
+/// top-level fallback exists because those markers are request-controlled: a
+/// client can append `generationConfig`, `inferenceConfig`, `contents`, or
+/// `options` to an OpenAI-shaped body, and the default must not land only in a
+/// field the real (top-level-capped) upstream ignores. So the fallback is
+/// wanted whenever the body carries a prompt field that a top-level-capped
+/// upstream reads (see [`has_top_level_prompt_marker`]), and when no native
+/// shape matches at all. An unambiguously provider-native body (Gemini
+/// `contents`, TGI `inputs`) is left to its native cap only, so a strict
+/// provider backend is not handed an unsupported top-level field.
 ///
-/// `supported_schema: bedrock_converse` is operator configuration, not a
-/// request marker, so it binds the target to Bedrock unconditionally: a
-/// Converse body that omits the optional `inferenceConfig` still receives
-/// `inferenceConfig.maxTokens`.
-fn default_token_target(json: &Value, schema: SupportedSchema) -> DefaultTokenTarget {
-    if matches!(schema, SupportedSchema::BedrockConverse) {
-        DefaultTokenTarget::Bedrock
-    } else if json.get("generationConfig").is_some()
-        || json.get("generation_config").is_some()
-        || json.get("contents").is_some()
-        || json.get("systemInstruction").is_some()
-        || json.get("system_instruction").is_some()
-    {
-        DefaultTokenTarget::Gemini
-    } else if json.get("inferenceConfig").is_some() {
-        DefaultTokenTarget::Bedrock
-    } else if json.get("inputs").is_some() {
-        DefaultTokenTarget::TextGeneration
-    } else {
-        DefaultTokenTarget::TopLevel
+/// A dialect the operator declared is authoritative: the markers of the body
+/// decide nothing. For `bedrock_converse` only the native field is filled. For
+/// `ollama` the top-level field is filled as well, because Ollama reads
+/// `options.num_predict` on its native API and the top-level field on its
+/// OpenAI-compatible one, and ignores the other field on both.
+///
+/// Bedrock Converse carries a top-level prompt marker (`messages`) as well, but
+/// the AWS Converse API rejects an unexpected top-level `max_tokens`. A
+/// model-less `{messages, inferenceConfig}` body is, however, also what an
+/// OpenAI-compatible backend that derives the model outside the JSON body
+/// receives (Azure OpenAI / deployment-in-URL routes), so absence of `model`
+/// cannot prove Converse. The fallback is dropped only when the operator
+/// declared a provider-native backend (`supported_schema: provider_native`);
+/// in `auto` or OpenAI-family modes the guard keeps it. Ollama ignores a
+/// top-level field it does not know, so its native bodies keep the fallback.
+fn default_cap_plan(json: &Value, schema: SupportedSchema, route: &RequestRoute) -> DefaultCapPlan {
+    if let Some(declared) = NativeCap::declared_by(schema) {
+        return DefaultCapPlan {
+            native: vec![declared],
+            top_level: declared == NativeCap::Ollama,
+        };
+    }
+    let native: Vec<NativeCap> = NativeCap::ALL
+        .into_iter()
+        .filter(|cap| cap.matches(json, route))
+        .collect();
+    let bedrock_native = matches!(schema, SupportedSchema::ProviderNative)
+        && native.as_slice() == [NativeCap::Bedrock];
+    DefaultCapPlan {
+        top_level: native.is_empty() || (has_top_level_prompt_marker(json) && !bedrock_native),
+        native,
     }
 }
 
-/// A Responses-shaped body uses `input` / `instructions` / `previous_response_id`
-/// and NO chat `messages` array. A body that carries `messages` is a Chat /
-/// Anthropic / Cohere request (it caps via top-level `max_tokens`) even if a
-/// client also adds a Responses marker — routing such a body to
-/// `max_output_tokens` would let `{messages, input}` divert `default_max_tokens`
-/// into a field the chat upstream ignores, leaving it uncapped.
-fn is_responses_shape(json: &Value) -> bool {
-    looks_like_responses(json) && json.get("messages").is_none()
-}
-
-/// The top-level output-cap field for the body's OpenAI-family schema. A
-/// Responses-shaped body (see [`is_responses_shape`]) caps output via
-/// `max_output_tokens`; every other top-level-capped family (Chat Completions,
-/// legacy completions, Anthropic Messages, Cohere) caps via `max_tokens`.
-/// Provider-native families cap via their own container
-/// (`inject_provider_default_max_tokens`), not this field.
-fn top_level_cap_field(json: &Value) -> &'static str {
-    if is_responses_shape(json) {
-        "max_output_tokens"
+/// Which backend will read the caps of `json`, as far as the operator's
+/// configuration, the path, or the body tells. An OpenAI-shaped request on any
+/// other route says nothing about it, so [`CapBackend::Any`] keeps a zero there
+/// as the plain number it is to most backends.
+fn cap_backend(json: &Value, schema: SupportedSchema, route: &RequestRoute) -> CapBackend {
+    let ollama = match NativeCap::declared_by(schema) {
+        Some(declared) => declared == NativeCap::Ollama,
+        None => NativeCap::Ollama.matches(json, route),
+    };
+    if ollama {
+        CapBackend::Ollama
     } else {
-        "max_tokens"
+        CapBackend::Any
     }
 }
 
-/// True when the body already declares the cap field its OWN top-level family
-/// reads. Checks only that family's field(s) — not every recognized token alias:
-/// a stray cross-provider alias an OpenAI-family upstream ignores (e.g. a TGI
-/// `max_new_tokens`, a Gemini `maxOutputTokens`, or a Bedrock `maxTokens` sitting
-/// at the top level of a Chat body) must NOT be mistaken for the real cap and
-/// suppress the fallback. `max_completion_tokens` is the Chat-Completions alias
-/// for `max_tokens` and counts.
-fn top_level_cap_present(json: &Value) -> bool {
-    if is_responses_shape(json) {
-        is_present_value(json.get("max_output_tokens"))
+/// The top-level cap fields the body needs: one list for each top-level-capped
+/// family whose markers it carries. Any field of a list is that family's cap,
+/// and the default goes into the first one.
+///
+/// The Responses API reads `max_output_tokens`; every other top-level-capped
+/// family (Chat Completions, legacy completions, Anthropic Messages, Cohere)
+/// reads `max_tokens`. An upstream may ignore members it does not know, so a
+/// body with markers of both does not show which endpoint reads it, and needs
+/// both fields. Provider-native families cap via their own container
+/// ([`NativeCap`]).
+///
+/// Only a family's own fields count. A stray alias of another provider that an
+/// OpenAI-family upstream ignores (a TGI `max_new_tokens`, a Gemini
+/// `maxOutputTokens`, or a Bedrock `maxTokens` at the top level of a chat body)
+/// must not be mistaken for the real cap. `max_completion_tokens` belongs to
+/// Chat Completions alone: a completions endpoint takes a `prompt` and reads
+/// only `max_tokens`.
+fn top_level_cap_families(json: &Value) -> impl Iterator<Item = &'static [&'static str]> {
+    let responses = looks_like_responses(json);
+    let chat = json.get("messages").is_some();
+    // The Responses API has a `prompt` too: an object that names a template.
+    let prompt = json
+        .get("prompt")
+        .is_some_and(|prompt| !(prompt.is_null() || (responses && prompt.is_object())));
+    let completions = prompt || json.get("message").is_some() || json.get("chat_history").is_some();
+
+    let chat_or_completions: &'static [&'static str] = if chat && !prompt {
+        &["max_tokens", "max_completion_tokens"]
     } else {
-        is_present_value(json.get("max_tokens"))
-            || is_present_value(json.get("max_completion_tokens"))
-    }
+        &["max_tokens"]
+    };
+    let responses_api: &'static [&'static str] = &["max_output_tokens"];
+    [
+        (chat || completions || !responses).then_some(chat_or_completions),
+        responses.then_some(responses_api),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// True when the body carries a top-level prompt field that an OpenAI-compatible
@@ -2037,7 +2098,7 @@ fn top_level_cap_present(json: &Value) -> bool {
 /// and a strict provider backend is not handed an unsupported top-level field.
 /// Bedrock Converse is the irreducible exception: it shares `messages` with
 /// OpenAI, so it is treated as top-level-capable and fail-closed-capped. See
-/// [`inject_default_max_tokens`].
+/// [`default_cap_plan`].
 fn has_top_level_prompt_marker(json: &Value) -> bool {
     const TOP_LEVEL_PROMPT_MARKERS: &[&str] = &[
         "messages",
@@ -2053,182 +2114,77 @@ fn has_top_level_prompt_marker(json: &Value) -> bool {
         .any(|field| json.get(*field).is_some())
 }
 
-fn inject_provider_default_max_tokens(
-    obj: &mut serde_json::Map<String, Value>,
-    target: DefaultTokenTarget,
+/// Write `default` into every place [`default_cap_plan`] names that has no cap,
+/// and in place of every value that asks for no limit.
+fn inject_default_max_tokens(
+    json: &mut Value,
     default: u64,
+    schema: SupportedSchema,
+    route: &RequestRoute,
 ) -> bool {
-    match target {
-        DefaultTokenTarget::Gemini => {
-            // Keep the client's ProtoJSON spelling: injecting the other spelling
-            // beside an existing container or `null` cap would make the body
-            // carry one proto field twice.
-            let container =
-                if obj.contains_key("generation_config") && !obj.contains_key("generationConfig") {
-                    "generation_config"
-                } else {
-                    "generationConfig"
-                };
-            let entry = obj
-                .entry(container.to_string())
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            // A lone null container is unset too; replace it in place so the
-            // default neither disappears nor creates a second proto spelling.
-            if entry.is_null() {
-                *entry = Value::Object(serde_json::Map::new());
-            }
-            if let Some(gen_config) = entry.as_object_mut() {
-                let field = if gen_config.contains_key("max_output_tokens")
-                    && !gen_config.contains_key("maxOutputTokens")
-                {
-                    "max_output_tokens"
-                } else {
-                    "maxOutputTokens"
-                };
-                gen_config.insert(field.to_string(), Value::Number(default.into()));
-                true
-            } else {
-                false
-            }
-        }
-        DefaultTokenTarget::Bedrock => {
-            let entry = obj
-                .entry("inferenceConfig".to_string())
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if let Some(inference_config) = entry.as_object_mut() {
-                inference_config.insert("maxTokens".to_string(), Value::Number(default.into()));
-                true
-            } else {
-                false
-            }
-        }
-        DefaultTokenTarget::TextGeneration => {
-            let entry = obj
-                .entry("parameters".to_string())
-                .or_insert_with(|| Value::Object(serde_json::Map::new()));
-            if let Some(parameters) = entry.as_object_mut() {
-                parameters.insert("max_new_tokens".to_string(), Value::Number(default.into()));
-                true
-            } else {
-                false
-            }
-        }
-        DefaultTokenTarget::TopLevel => false,
-    }
-}
-
-/// True when the operator-declared backend dialect makes a Bedrock target
-/// authoritative, so no top-level fallback cap is added beside
-/// `inferenceConfig.maxTokens`.
-fn bedrock_native_target(target: DefaultTokenTarget, schema: SupportedSchema) -> bool {
-    matches!(target, DefaultTokenTarget::Bedrock)
-        && matches!(
-            schema,
-            SupportedSchema::ProviderNative | SupportedSchema::BedrockConverse
-        )
-}
-
-fn inject_default_max_tokens(json: &mut Value, default: u64, schema: SupportedSchema) -> bool {
-    let target = default_token_target(json, schema);
-    // Use the body's OWN family cap field (`max_output_tokens` for Responses, else
-    // `max_tokens`) both to test whether a real cap is present and as the field to
-    // inject — so a Responses body gets the cap the Responses API actually reads,
-    // and a stray cross-provider alias does not pass as an existing cap.
-    let cap_field = top_level_cap_field(json);
-    let top_level_already_capped = top_level_cap_present(json);
-    let target_already_capped = target_already_caps_output(json, target);
-    // The top-level fallback exists to defeat the #1950 spoof: a client appends a
-    // provider-native marker (`generationConfig`/`inferenceConfig`/`contents`) to
-    // an OpenAI-shaped body so the default routes only into a field the real
-    // (top-level-capped) upstream ignores, leaving output uncapped. Inject the
-    // top-level fallback only when the body actually carries a top-level-capped
-    // prompt field — the spoof must keep one so the OpenAI/Anthropic/Cohere
-    // upstream still processes the request — or when no provider-native container
-    // is present at all. A body that is unambiguously provider-native (a native
-    // container and NO top-level prompt field, e.g. Gemini `contents`, TGI
-    // `inputs`) is left to its native cap only, so a strict provider backend is
-    // not handed an unsupported top-level cap field.
-    //
-    // Bedrock Converse is the one provider-native shape that DOES carry a
-    // top-level prompt marker (`messages`) — but it caps via
-    // `inferenceConfig.maxTokens`, and the AWS Converse API rejects an unexpected
-    // top-level `max_tokens`. A model-less `{messages, inferenceConfig}` body,
-    // however, is ALSO what an OpenAI-compatible backend that derives the model
-    // outside the JSON body receives (Azure OpenAI / deployment-in-URL routes),
-    // so absence of `model` cannot prove Converse. Only suppress the top-level
-    // fallback when the operator has explicitly declared a provider-native
-    // backend (`supported_schema: provider_native` or `bedrock_converse`); in
-    // `auto` or OpenAI-family modes, fail closed and keep the top-level cap so an
-    // Azure/OpenAI upstream is not left uncapped. Native backends still get their
-    // `inferenceConfig` cap below either way.
-    let bedrock_converse_native = bedrock_native_target(target, schema);
-    let wants_top_level_fallback = matches!(target, DefaultTokenTarget::TopLevel)
-        || (has_top_level_prompt_marker(json) && !bedrock_converse_native);
-    let Some(obj) = json.as_object_mut() else {
-        return false;
+    let plan = default_cap_plan(json, schema, route);
+    // Some backends prefer their own field to the family's one, so a "no limit"
+    // in any field has to go, also when the plan does not name that field.
+    let backend = cap_backend(json, schema, route);
+    let mut modified = replace_no_limit(json, default, backend);
+    // Never write a number that the backend reads as "no limit". The final pass
+    // refuses the request then.
+    let missing: Vec<&'static str> = top_level_cap_families(json)
+        .filter(|_| plan.top_level)
+        .filter(|fields| {
+            !fields
+                .iter()
+                .any(|field| is_present_value(json.get(*field)))
+        })
+        .filter_map(|fields| fields.first().copied())
+        .filter(|field| {
+            output_cap_field(None, field).is_some_and(|cap| cap.can_express(default, backend))
+        })
+        .collect();
+    let uncapped: Vec<NativeCap> = plan
+        .native
+        .into_iter()
+        .filter(|cap| !cap.is_supplied(json))
+        .collect();
+    let Some(request) = json.as_object_mut() else {
+        return modified;
     };
-
-    let mut modified = false;
-
-    if wants_top_level_fallback && !top_level_already_capped {
-        obj.insert(cap_field.to_string(), Value::Number(default.into()));
+    for field in missing {
+        request.insert(field.to_string(), Value::from(default));
         modified = true;
     }
-
-    // Preserve provider-native functionality too: native backends that ignore
-    // the top-level fallback still receive their own output-token cap. A
-    // malformed provider container simply skips the native insertion; the
-    // top-level fallback above remains in place for compatible upstreams.
-    if !target_already_capped {
-        modified |= inject_provider_default_max_tokens(obj, target, default);
+    // A malformed provider container skips the native insertion; the top-level
+    // cap above remains in place for compatible upstreams.
+    for cap in uncapped {
+        modified |= cap.inject(request, default);
     }
-
     modified
 }
 
-/// Whether the final request still carries every provider/family cap that
-/// `inject_default_max_tokens` would require for this body shape. This mirrors
-/// the injection routing without cloning or mutating the request JSON.
-fn has_required_default_token_cap(json: &Value, schema: SupportedSchema) -> bool {
-    let target = default_token_target(json, schema);
-    let bedrock_converse_native = bedrock_native_target(target, schema);
-    let wants_top_level_fallback = matches!(target, DefaultTokenTarget::TopLevel)
-        || (has_top_level_prompt_marker(json) && !bedrock_converse_native);
-
-    (!wants_top_level_fallback || top_level_numeric_cap_present(json))
-        && (matches!(target, DefaultTokenTarget::TopLevel)
-            || target_has_numeric_output_cap(json, target))
+/// Whether the final request still carries every cap that
+/// [`inject_default_max_tokens`] would require for this body shape, and none
+/// that asks for no limit.
+fn has_required_default_token_cap(
+    json: &Value,
+    schema: SupportedSchema,
+    route: &RequestRoute,
+) -> bool {
+    let plan = default_cap_plan(json, schema, route);
+    (!plan.top_level || top_level_numeric_caps_present(json))
+        && plan.native.iter().all(|cap| cap.is_capped(json))
+        && !matches!(
+            largest_output_cap(json, cap_backend(json, schema, route)),
+            Ok(OutputCap::NoLimit)
+        )
 }
 
-fn top_level_numeric_cap_present(json: &Value) -> bool {
-    if is_responses_shape(json) {
-        is_valid_integer_control(json.get("max_output_tokens"))
-    } else {
-        ["max_tokens", "max_completion_tokens"]
-            .into_iter()
-            .any(|field| is_valid_integer_control(json.get(field)))
-    }
-}
-
-fn target_has_numeric_output_cap(json: &Value, target: DefaultTokenTarget) -> bool {
-    match target {
-        DefaultTokenTarget::Gemini => GEMINI_GENERATION_CONTAINERS.iter().any(|container| {
-            json.get(*container).is_some_and(|config| {
-                GEMINI_MAX_OUTPUT_FIELDS
-                    .iter()
-                    .any(|field| is_valid_integer_control(config.get(*field)))
-            })
-        }),
-        DefaultTokenTarget::Bedrock => is_valid_integer_control(
-            json.get("inferenceConfig")
-                .and_then(|value| value.get("maxTokens")),
-        ),
-        DefaultTokenTarget::TextGeneration => is_valid_integer_control(
-            json.get("parameters")
-                .and_then(|value| value.get("max_new_tokens")),
-        ),
-        DefaultTokenTarget::TopLevel => top_level_numeric_cap_present(json),
-    }
+/// Whether every top-level family the body matches has a number as its cap.
+fn top_level_numeric_caps_present(json: &Value) -> bool {
+    top_level_cap_families(json).all(|fields| {
+        fields
+            .iter()
+            .any(|field| is_valid_integer_control(json.get(*field)))
+    })
 }
 
 fn count_message_entries(json: &Value) -> u64 {
@@ -2288,23 +2244,24 @@ fn count_prompt_characters(json: &Value) -> u64 {
         }
     }
 
-    if let Some(contents) = json.get("contents") {
-        count_text_value(Some(contents), &mut total);
-    }
+    // Gemini turns, and the content of its embedding requests.
+    for_each_gemini_content(json, &mut |_, content| {
+        count_text_value(Some(content), &mut total);
+    });
     if let Some(chat_history) = json.get("chat_history") {
         count_text_value(Some(chat_history), &mut total);
+        for turn in chat_history.as_array().into_iter().flatten() {
+            count_cohere_tools(turn, &mut total);
+        }
     }
+    count_cohere_tools(json, &mut total);
 
     for field in TOP_LEVEL_PROMPT_FIELDS {
         count_text_value(json.get(field), &mut total);
     }
+    visit_prompt_side_texts(json, &mut |_, _, text| add_chars(&mut total, text));
 
-    // Cohere v1 `documents` entries are provider document *maps* whose eligible
-    // string members are all serialized into the model-visible prompt, so they
-    // are read member-wise rather than through the single-member content
-    // selector that `count_text_value` applies to nested content objects (see
-    // [`count_document_value`]).
-    count_document_value(json.get("documents"), &mut total);
+    count_documents(json.get("documents"), &mut total);
 
     for field in ["retrieved_context", "tool_results", "toolResults"] {
         count_text_value(json.get(field), &mut total);
@@ -2330,17 +2287,19 @@ fn count_prompt_characters(json: &Value) -> u64 {
         }
     }
 
-    count_tool_definition_text(json.get("tools"), &mut total);
-    count_tool_definition_text(json.get("functions"), &mut total);
-    // Amazon Bedrock Converse nests its tool definitions (`toolSpec` name,
-    // description, and `inputSchema.json`) under `toolConfig.tools[]` rather
-    // than a top-level `tools` array; they are model-visible all the same.
-    count_tool_definition_text(
-        json.get("toolConfig")
-            .and_then(|config| config.get("tools")),
-        &mut total,
-    );
+    // Tool definitions, under every member that a provider lists them in.
+    let definitions = tool_lists(json)
+        .map(|(_, tools)| tools)
+        .chain(replayed_tool_lists(json).map(|(_, _, tools)| tools));
+    for tools in definitions {
+        count_definition_text(tools, &mut total);
+    }
     count_tool_argument_fields(json, &mut total);
+
+    // The schema of the answer and the template arguments.
+    for member in structured_members(json) {
+        count_definition_text(member.value, &mut total);
+    }
 
     total
 }
@@ -2357,51 +2316,27 @@ fn count_text_value(value: Option<&Value>, total: &mut u64) {
             }
         }
         Value::Object(obj) => {
-            if let Some(part_type) = obj.get("type").and_then(Value::as_str) {
-                if is_text_content_part_type(part_type) {
-                    count_text_value(obj.get("text").or_else(|| obj.get("content")), total);
-                    return;
-                }
-                // Responses API tool-result items carry model-visible text in
-                // `output` (e.g. `{"type": "function_call_output", "output":
-                // "..."}`). These are typed non-text parts as far as the content
-                // matchers are concerned, so count `output` explicitly before the
-                // non-text bailout — otherwise a large tool result re-fed to the
-                // model dodges `max_prompt_characters` entirely.
-                if part_type == "function_call_output"
-                    && let Some(output) = obj.get("output")
-                {
-                    count_text_value(Some(output), total);
-                    return;
-                }
-                // Anthropic text documents keep model-visible prose under
-                // `source.data`. Count it before the typed non-text bailout;
-                // binary/base64 image and PDF sources remain excluded.
-                if part_type == "document"
-                    && let Some(source) = obj.get("source")
-                    && source_is_text_document(source)
-                {
-                    count_text_value(source.get("data"), total);
-                    return;
-                }
-                if is_typed_non_text_content_part(obj) {
-                    return;
-                }
+            // Documents, search results, and tool results re-fed to the model
+            // are often the largest text in the turn. They keep it below the
+            // block, so they are counted before the arms that return on the
+            // block's own `type`.
+            // Binary document sources and media parts are not counted.
+            if count_context_block(value, total) {
+                return;
+            }
+            if let Some(part_type) = obj.get("type").and_then(Value::as_str)
+                && is_text_content_part_type(part_type)
+            {
+                count_text_value(obj.get("text").or_else(|| obj.get("content")), total);
+                return;
+            }
+            if is_typed_non_text_content_part(obj) {
+                return;
             }
             if let Some(parts) = obj.get("parts") {
                 count_text_value(Some(parts), total);
             } else if let Some(content) = obj.get("content") {
                 count_text_value(Some(content), total);
-            } else if let Some(tool_result) = obj.get("toolResult") {
-                // Amazon Bedrock Converse tool results:
-                // `messages[].content[].toolResult.content[].text`. The block
-                // carries no `type` and no `content` of its own, so without
-                // this arm a tool result re-fed to the model — often the
-                // largest text in the turn — counted zero characters and
-                // dodged `max_prompt_characters` entirely. Scoped to
-                // `content`: the sibling `toolUseId`/`status` fields are
-                // plumbing, not model-visible prose.
-                count_text_value(tool_result.get("content"), total);
             } else if let Some(guard_content) = obj.get("guardContent") {
                 // Bedrock Converse guarded text, nested
                 // (`{"text": {"text": "..."}}`) or flat
@@ -2417,98 +2352,48 @@ fn count_text_value(value: Option<&Value>, total: &mut u64) {
     }
 }
 
-/// Cohere document-map member holding the citation identifier. It is bookkeeping
-/// for citation retrieval rather than prompt prose, so it is not counted.
-const DOCUMENT_ID_MEMBER: &str = "id";
+/// Counts the document, search-result, and tool text of one content block,
+/// Gemini part, or Responses API item, plus a stray `text` beside it. Returns
+/// whether `block` is one of those shapes (see [`visit_context_block`]).
+fn count_context_block(block: &Value, total: &mut u64) -> bool {
+    let is_context_block = visit_context_block(block, &mut |_, _, value| {
+        value.each_string(&mut |text| add_chars(total, text));
+    });
+    if is_context_block && let Some(text) = block.get("text").and_then(Value::as_str) {
+        add_chars(total, text);
+    }
+    is_context_block
+}
 
-/// Cohere document-map member naming the document members the provider keeps out
-/// of the model-visible rendering. Neither the control list nor the members it
-/// names reach the model, so neither is counted.
-const DOCUMENT_EXCLUDES_MEMBER: &str = "_excludes";
+/// Counts the tool exchange of a Cohere v1 body or history turn.
+fn count_cohere_tools(turn: &Value, total: &mut u64) {
+    visit_cohere_tools(turn, &mut |_, _, value| {
+        value.each_string(&mut |text| add_chars(total, text));
+    });
+}
 
-/// Counts model-visible text in the top-level `documents` RAG array.
-///
-/// Cohere v1 document entries are arbitrary string-to-string maps and the
-/// provider serializes their eligible members into the prompt the model reads,
-/// so every eligible member counts toward `max_prompt_characters`. The generic
-/// content selector in [`count_text_value`] picks at most one recognized
-/// `text`/`content`-like member per object, which leaves a document's other
-/// documented members (`title`, `snippet`, `url`, ...) outside the cap — and
-/// contributes nothing at all for a document whose members are all
-/// operator-chosen keys. Document objects are therefore read member-wise, minus
-/// the two members Cohere itself excludes from the model-visible rendering:
-/// [`DOCUMENT_ID_MEMBER`] and [`DOCUMENT_EXCLUDES_MEMBER`] (plus every member the
-/// latter names, which stays available for citation retrieval only).
-///
-/// Each retained member value is still handed to [`count_text_value`], so a
-/// document that nests provider content shapes keeps that accounting and is
-/// counted exactly once. An entry carrying a `type` discriminator is a content
-/// *part*, not a document map, and is delegated whole to [`count_text_value`] so
-/// non-text multimodal parts and base64 document sources stay excluded from
-/// prose accounting rather than being counted as sibling strings.
+/// Counts model-visible text in the top-level `documents` RAG array: every
+/// eligible member of each entry (see [`visit_rag_document`]), because the
+/// provider serializes all of them into the prompt.
 ///
 /// Member *names* are deliberately not counted: like the JSON-Schema boilerplate
 /// keys excluded from tool definitions, they are structure rather than
 /// operator-supplied prose.
-fn count_document_value(value: Option<&Value>, total: &mut u64) {
-    match value {
-        Some(Value::Array(items)) => {
-            for item in items {
-                count_document_value(Some(item), total);
-            }
-        }
-        Some(Value::Object(obj)) if !obj.contains_key("type") => {
-            let excluded_members = document_excluded_members(obj.get(DOCUMENT_EXCLUDES_MEMBER));
-            for (member, member_value) in obj {
-                let member = member.as_str();
-                if member == DOCUMENT_ID_MEMBER
-                    || member == DOCUMENT_EXCLUDES_MEMBER
-                    || excluded_members.contains(member)
-                {
-                    continue;
-                }
-                count_text_value(Some(member_value), total);
-            }
-        }
-        other => count_text_value(other, total),
-    }
-}
-
-/// Parse a document's exclusion control once before visiting its members. This
-/// keeps processing linear when both collections are attacker-controlled.
-fn document_excluded_members(excludes: Option<&Value>) -> HashSet<&str> {
-    match excludes {
-        Some(Value::Array(excludes)) => excludes.iter().filter_map(Value::as_str).collect(),
-        // Tolerate the single-value spelling of the same control.
-        Some(Value::String(excluded)) => HashSet::from([excluded.as_str()]),
-        _ => HashSet::new(),
+fn count_documents(documents: Option<&Value>, total: &mut u64) {
+    let documents = match documents {
+        Some(Value::Array(documents)) => documents.as_slice(),
+        Some(document) => std::slice::from_ref(document),
+        None => &[],
+    };
+    for document in documents {
+        visit_rag_document(document, &mut |_, _, value| {
+            value.each_string(&mut |text| add_chars(total, text));
+        });
     }
 }
 
 fn is_text_content_part_type(part_type: &str) -> bool {
     matches!(part_type, "text" | "input_text" | "output_text")
-}
-
-fn source_is_text_document(source: &Value) -> bool {
-    let Some(source) = source.as_object() else {
-        return false;
-    };
-    match source.get("type").and_then(Value::as_str) {
-        Some("text") => true,
-        // Some provider adapters omit the redundant `type: text` but retain the
-        // text media type. An explicit non-text type (especially `base64`) wins
-        // so encoded bytes are never counted as prose.
-        None => source
-            .get("media_type")
-            .and_then(Value::as_str)
-            .is_some_and(|media_type| {
-                media_type
-                    .as_bytes()
-                    .get(..5)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"text/"))
-            }),
-        Some(_) => false,
-    }
 }
 
 fn is_typed_non_text_content_part(obj: &serde_json::Map<String, Value>) -> bool {
@@ -2521,27 +2406,14 @@ fn is_typed_non_text_content_part(obj: &serde_json::Map<String, Value>) -> bool 
         && !obj.contains_key("message")
 }
 
-/// Counts text in tool/function definitions. Only string *values* are counted,
-/// mirroring `count_text_value`: JSON-Schema boilerplate keys (`type`,
-/// `properties`, `description`, `parameters`, `enum`, ...) describe the tool's
-/// structure rather than model-visible prompt text, so counting them would
+/// Counts the text of a definition: of tools, or of the answer. Only string
+/// *values* are counted, mirroring `count_text_value`: JSON-Schema boilerplate
+/// keys (`type`, `properties`, `description`, `parameters`, `enum`, ...) describe
+/// the structure rather than model-visible prompt text, so counting them would
 /// inconsistently inflate `max_prompt_characters` and push otherwise small
 /// requests over the limit.
-fn count_tool_definition_text(value: Option<&Value>, total: &mut u64) {
-    match value {
-        Some(Value::String(text)) => add_chars(total, text),
-        Some(Value::Array(items)) => {
-            for item in items {
-                count_tool_definition_text(Some(item), total);
-            }
-        }
-        Some(Value::Object(obj)) => {
-            for value in obj.values() {
-                count_tool_definition_text(Some(value), total);
-            }
-        }
-        _ => {}
-    }
+fn count_definition_text(value: &Value, total: &mut u64) {
+    visit_json_strings(value, &mut |text| add_chars(total, text));
 }
 
 /// Counts assistant tool-call argument payloads, scoped to the *legitimate*
@@ -2558,14 +2430,14 @@ fn count_tool_definition_text(value: Option<&Value>, total: &mut u64) {
 ///     `type: "tool_use"` carrying an `input` arguments object
 ///   * Bedrock Converse content blocks: `messages[].content[].toolUse.input`,
 ///     the untyped union spelling of the same call
-///   * Gemini: `contents[].parts[]` entries carrying `functionCall.args`, plus
-///     the `functionResponse.response` tool results
+///   * Gemini: `contents[].parts[]` entries carrying `functionCall.args`
+///
+/// Items [`count_context_block`] reads are left out, because their arguments and
+/// results are counted with the text around them.
 fn count_tool_argument_fields(json: &Value, total: &mut u64) {
     for field in ["messages", "input", "contents", "chat_history"] {
-        if let Some(Value::Array(items)) = json.get(field) {
-            for item in items {
-                count_item_tool_arguments(item, total);
-            }
+        for item in one_or_many(json.get(field)) {
+            count_item_tool_arguments(item, total);
         }
     }
 }
@@ -2575,9 +2447,11 @@ fn count_item_tool_arguments(item: &Value, total: &mut u64) {
         return;
     };
 
-    // OpenAI Responses function-call item: the call lives at the array-item
-    // level (`{"type": "function_call", "name": ..., "arguments": "..."}`).
-    if let Some(arguments) = obj.get("arguments") {
+    // A call that lives at the array-item level without the Responses API
+    // `type` (`{"name": ..., "arguments": "..."}`).
+    if let Some(arguments) = obj.get("arguments")
+        && !is_context_block(item)
+    {
         count_argument_value(arguments, total);
     }
 
@@ -2598,8 +2472,9 @@ fn count_item_tool_arguments(item: &Value, total: &mut u64) {
     // `content[]` blocks, but in two different spellings, and each needs its own
     // arm:
     //
-    // * Anthropic Messages uses a typed block (`type: "tool_use"`) whose `input`
-    //   object is the model-emitted arguments.
+    // * Anthropic Messages uses a typed block (`type: "tool_use"`, or
+    //   `server_tool_use` / `mcp_tool_use`) whose `input` object is the
+    //   model-emitted arguments.
     // * The canonical Converse `ContentBlock` union instead carries an untyped
     //   `{"toolUse": {"toolUseId", "name", "input"}}` member, which never matches
     //   the typed arm. `count_text_value` does not reach it either — the block
@@ -2614,8 +2489,10 @@ fn count_item_tool_arguments(item: &Value, total: &mut u64) {
             let Value::Object(block_obj) = block else {
                 continue;
             };
-            if block_obj.get("type").and_then(Value::as_str) == Some("tool_use")
-                && let Some(input) = block_obj.get("input")
+            if matches!(
+                block_obj.get("type").and_then(Value::as_str),
+                Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+            ) && let Some(input) = block_obj.get("input")
             {
                 count_argument_value(input, total);
             }
@@ -2629,27 +2506,15 @@ fn count_item_tool_arguments(item: &Value, total: &mut u64) {
     }
 
     // Gemini: tool calls live in `contents[].parts[]` entries carrying a
-    // `functionCall` object whose `args` is the arguments payload, and tool
-    // results re-fed to the model live in `functionResponse.response` (the
-    // structured result the model reads as context). Both ProtoJSON spellings
-    // of each member are read.
-    if let Some(Value::Array(parts)) = obj.get("parts") {
-        for part in parts {
-            for call_member in ["functionCall", "function_call"] {
-                if let Some(args) = part
-                    .get(call_member)
-                    .and_then(|function_call| function_call.get("args"))
-                {
-                    count_argument_value(args, total);
-                }
-            }
-            for response_member in ["functionResponse", "function_response"] {
-                if let Some(response) = part
-                    .get(response_member)
-                    .and_then(|function_response| function_response.get("response"))
-                {
-                    count_argument_value(response, total);
-                }
+    // `functionCall` object whose `args` is the arguments payload. Both
+    // ProtoJSON spellings are read.
+    for part in one_or_many(obj.get("parts")) {
+        for call_member in ["functionCall", "function_call"] {
+            if let Some(args) = part
+                .get(call_member)
+                .and_then(|function_call| function_call.get("args"))
+            {
+                count_argument_value(args, total);
             }
         }
     }
@@ -2727,6 +2592,18 @@ fn contains_system_prompt(json: &Value, aliases: &HashSet<String>) -> bool {
         || value_has_system_role(json.get("contents"), aliases)
         || value_has_system_role(json.get("chat_history"), aliases)
         || data_sources_have_role_information(json)
+        || replaces_prompt_template(json)
+}
+
+/// Whether the request brings its own prompt template (Ollama `template`, vLLM
+/// `chat_template`). A template can hold any instructions, and it replaces those
+/// of the model's own one.
+fn replaces_prompt_template(json: &Value) -> bool {
+    let mut found = false;
+    visit_prompt_side_texts(json, &mut |kind, _, text| {
+        found |= kind == PromptSideText::Template && !text.trim().is_empty();
+    });
+    found
 }
 
 /// Azure OpenAI "On Your Data" requests carry a per-data-source instruction in
@@ -3137,18 +3014,27 @@ impl Plugin for AiRequestGuard {
             }
         };
 
+        // The checks below read exact member names, while some backends accept
+        // `Messages` as `messages`, and let a template argument take the place
+        // of a member. Such a body is ambiguous too.
+        if let Some(reason) = request_conflict(&json) {
+            return self
+                .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
+        }
+
         // Run all validation checks
-        let path_models = self.path_models(&ctx.path);
-        if let Err(rejection) = self.validate(&json, &path_models) {
+        let route = self.request_route(&ctx.path);
+        if let Err(rejection) = self.validate(&json, &route) {
             return policy_reject(ctx, rejection, "before_proxy");
         }
 
         // Eagerly apply max_tokens transformations so downstream plugins
         // (e.g. ai_federation) see the modified body if they short-circuit
         // before the transform_request_body phase runs.
-        let mutation = self.apply_token_mutations(&mut json);
+        let mutation = self.apply_token_mutations(&mut json, &route);
         let unchanged_validated_digest = if !mutation.modified()
-            && for_each_request_document(&json, |request| self.validate_final_caps(request)).is_ok()
+            && check_request_documents(&json, |request| self.validate_final_caps(request, &route))
+                .is_ok()
         {
             Some(request_guard_body_digest(&ctx.path, body.as_bytes()))
         } else {
@@ -3349,9 +3235,13 @@ impl Plugin for AiRequestGuard {
                 });
             }
         };
+        if let Some(reason) = request_conflict(&json) {
+            return self
+                .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
+        }
 
-        let path_models = self.path_models(&ctx.path);
-        if let Err(rejection) = self.validate_final_body(&json, &path_models) {
+        let route = self.request_route(&ctx.path);
+        if let Err(rejection) = self.validate_final_body(&json, &route) {
             return policy_reject(ctx, rejection, "final_request_body");
         }
 

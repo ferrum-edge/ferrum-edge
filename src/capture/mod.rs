@@ -124,6 +124,14 @@ pub(crate) const TPROXY_ROUTE_RULE_PRIORITY: u32 = 100;
 const UDP_FAIL_CLOSED_CHAIN_A: &str = "FERRUM_UDP_FAIL_CLOSED_A";
 const UDP_FAIL_CLOSED_CHAIN_B: &str = "FERRUM_UDP_FAIL_CLOSED_B";
 
+/// `filter` chain that ties the sidecar's own TCP ports to the proxy UID. See
+/// [`sidecar_port_owner_commands`].
+const SIDECAR_PORT_OWNER_CHAIN: &str = "FERRUM_MESH_PORT_OWNER";
+
+/// The `filter OUTPUT` jump into [`SIDECAR_PORT_OWNER_CHAIN`]: SYN-ACK only.
+const SIDECAR_PORT_OWNER_JUMP: &str =
+    "-p tcp --tcp-flags SYN,ACK SYN,ACK -j FERRUM_MESH_PORT_OWNER";
+
 /// The single `mangle PREROUTING` chain holding the HOST-network UDP capture
 /// rules (issue #3288). Deliberately distinct from the pod-netns chain names
 /// (`FERRUM_MESH_UDP_OUTBOUND` / `_INBOUND` / `_OUTPUT_MARK` / `_REINJECT`) so
@@ -957,10 +965,10 @@ impl CaptureConfig {
     /// Build an `Explicit`-mode capture config with the implicit `0.0.0.0/0`
     /// include CIDR default.
     ///
-    /// The default stays IPv4-only here because the consumers that keep it have
-    /// an IPv4 outbound listener only. The injector, whose Sidecar serves both
-    /// families, replaces it with [`DEFAULT_SIDECAR_INCLUDE_CIDRS`]. Inbound
-    /// Sidecar capture never depends on this list.
+    /// The default here is IPv4-only. The injector, whose Sidecar serves both
+    /// families, replaces it with [`DEFAULT_SIDECAR_INCLUDE_CIDRS`]; the node
+    /// agent and Ambient read [`CaptureConfig::from_env`], whose default covers
+    /// both families too. Inbound Sidecar capture never depends on this list.
     ///
     /// `include_cidrs_explicit` is set to `false` here because the included
     /// `0.0.0.0/0` is the implicit catch-all default, not an operator-supplied
@@ -997,6 +1005,13 @@ impl CaptureConfig {
         }
     }
 
+    /// The capture scope of the node-agent and of the Ambient UDP producers, from
+    /// the `FERRUM_MESH_CAPTURE_*` environment.
+    ///
+    /// The default outbound range covers both address families: the connect hooks
+    /// and the per-pod UDP rules leave a destination that no range covers outside
+    /// the mesh, so an IPv4-only default would leave out a dual-stack pod's IPv6
+    /// traffic. An explicit list replaces the default and may name one family.
     pub fn from_env() -> Result<Self, String> {
         let mode = CaptureMode::parse(
             &resolve_ferrum_var("FERRUM_MESH_CAPTURE_MODE")
@@ -1009,7 +1024,7 @@ impl CaptureConfig {
         let include_cidrs_raw = resolve_ferrum_var("FERRUM_MESH_CAPTURE_INCLUDE_CIDRS");
         let include_cidrs_explicit = include_cidrs_raw.is_some();
         let include_cidrs =
-            parse_cidr_env(&include_cidrs_raw.unwrap_or_else(|| "0.0.0.0/0".to_string()));
+            parse_cidr_env(&include_cidrs_raw.unwrap_or_else(|| "0.0.0.0/0,::/0".to_string()));
         validate_cidr_list(&include_cidrs)?;
         let exclude_cidrs = parse_cidr_env(
             &resolve_ferrum_var("FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS").unwrap_or_default(),
@@ -2326,6 +2341,8 @@ fn commands_for_family(binary: &str, config: &CaptureConfig, family: CidrFamily)
         "FERRUM_MESH_INBOUND",
         &format!("-p tcp -j REDIRECT --to-ports {}", config.inbound_port),
     ));
+    // Before the jumps below, so capture never starts without it.
+    commands.extend(sidecar_port_owner_commands(binary, config, own_tcp_ports));
     commands.push(idempotent_append(
         binary,
         "nat",
@@ -2349,6 +2366,80 @@ fn commands_for_family(binary: &str, config: &CaptureConfig, family: CidrFamily)
             true,
         ));
     }
+    commands
+}
+
+/// Rules that let only the proxy UID accept TCP connections on the sidecar's own
+/// ports (issue #8115).
+///
+/// All containers of a pod share the network namespace, so while the sidecar
+/// restarts another container can bind a port that the `nat` rules redirect to,
+/// or one that they leave out of capture for the sidecar. netfilter cannot match
+/// the owner of a RECEIVING socket, so these rules drop the packet with which
+/// such a socket would accept a connection. The handshake never completes, and
+/// the socket receives no data.
+///
+/// Only SYN-ACK packets are judged:
+/// - An application connection that happens to use one of these numbers as its
+///   source port, or dials a remote port with the same number, never sends a
+///   SYN-ACK from it. The rules therefore need no conntrack state to tell a
+///   reply from a new connection.
+/// - The kernel sends some later packets (RST, `TIME_WAIT` ACKs, the last data
+///   of a closed connection) without an owning socket. An owner rule on those
+///   would also hit the proxy's own connections.
+///
+/// `OUTPUT` still sees the listener's real port as the source port. For a
+/// redirected connection, from inside or outside the pod, the kernel restores
+/// the original address only in `POSTROUTING`.
+///
+/// A SYN cookie SYN-ACK carries no socket either. Only the pod itself dials the
+/// outbound port, so there a SYN-ACK without an owner is dropped as well. Remote
+/// peers reach the other ports, and SYN cookies are what keeps a SYN flood from
+/// shutting them out of the sidecar, so there the rule judges only a SYN-ACK
+/// that has a socket (`--socket-exists`).
+///
+/// The UDP capture port needs no rule: TPROXY delivers only to a transparent
+/// socket, which takes `CAP_NET_ADMIN` or `CAP_NET_RAW` to open.
+///
+/// Empty without a proxy UID to compare with, and in the host namespace, where
+/// these port numbers do not belong to one pod's sidecar.
+fn sidecar_port_owner_commands(
+    binary: &str,
+    config: &CaptureConfig,
+    own_tcp_ports: &[u16],
+) -> Vec<String> {
+    let Some(uid) = config.proxy_uid else {
+        return Vec::new();
+    };
+    if config.host_netns {
+        return Vec::new();
+    }
+    let mut commands = vec![
+        idempotent_new_chain(binary, "filter", SIDECAR_PORT_OWNER_CHAIN),
+        idempotent_append(
+            binary,
+            "filter",
+            SIDECAR_PORT_OWNER_CHAIN,
+            &format!(
+                "-p tcp --sport {} -m owner ! --uid-owner {uid} -j DROP",
+                config.outbound_port
+            ),
+        ),
+    ];
+    for port in std::iter::once(&config.inbound_port).chain(own_tcp_ports) {
+        commands.push(idempotent_append(
+            binary,
+            "filter",
+            SIDECAR_PORT_OWNER_CHAIN,
+            &format!("-p tcp --sport {port} -m owner --socket-exists ! --uid-owner {uid} -j DROP"),
+        ));
+    }
+    commands.push(idempotent_insert_first(
+        binary,
+        "filter",
+        "OUTPUT",
+        SIDECAR_PORT_OWNER_JUMP,
+    ));
     commands
 }
 
@@ -3225,6 +3316,9 @@ fn iptables_script(
 /// A host with `mangle` support but no `nat` table must still run the UDP v6
 /// rules — probing `nat` would wrongly skip them. Used by
 /// [`IptablesPlan::udp_setup_script`] for the Ambient per-pod-netns producer.
+///
+/// The IPv6 half is a no-op in a network namespace without IPv6, see
+/// [`unless_namespace_lacks_ipv6`].
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn udp_iptables_script(
     v4_commands: &[String],
@@ -3232,6 +3326,7 @@ fn udp_iptables_script(
     ip6tables_mode: Ip6TablesMode,
     emit_required_mode_preflight: bool,
 ) -> String {
+    let v6_commands: &[String] = &unless_namespace_lacks_ipv6(v6_commands);
     let mut chunks = Vec::new();
     if emit_required_mode_preflight
         && !v6_commands.is_empty()
@@ -3263,6 +3358,27 @@ fn udp_iptables_script(
         }
     }
     chunks.join("\n")
+}
+
+/// Skip the IPv6 half of a UDP capture setup script in a network namespace that
+/// has no IPv6 address, not even `::1`.
+///
+/// IPv6 capture is on by default, and a pod or node can have IPv6 switched off by
+/// `net.ipv6.conf.*.disable_ipv6` while `ip6tables` still works. There the kernel
+/// refuses the IPv6 local route, so the `set -e` script would fail on every retry
+/// and the fail-closed guard would hold back the pod's IPv4 datagrams too. Such a
+/// namespace cannot send an IPv6 datagram, so nothing is left uncaptured.
+///
+/// An unreadable `/proc/net` is not proof of anything: the rules are attempted.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unless_namespace_lacks_ipv6(v6_commands: &[String]) -> Vec<String> {
+    if v6_commands.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "if [ -r /proc/net/dev ] && {{ [ ! -e /proc/net/if_inet6 ] || ! read -r ferrum_ipv6_address </proc/net/if_inet6; }}; then\n  echo \"this network namespace has no IPv6 address; skipping IPv6 mesh UDP capture rules\"\nelse\n  {}\nfi",
+        v6_commands.join("\n").replace('\n', "\n  ")
+    )]
 }
 
 /// Wrap a single IPv6 command behind an `ip6tables` availability probe on the
@@ -3342,12 +3458,17 @@ fn cleanup_commands_for(binary: &str) -> CleanupCommands {
     }
 }
 
-/// [`cleanup_commands_for`] plus, when the install emitted UDP rules, the UDP
-/// TPROXY teardown. Gated so a non-UDP install never touches routing state it
-/// never created (codex r1).
+/// [`cleanup_commands_for`] plus the pod-only port owner chain and, when the
+/// install emitted UDP rules, the UDP TPROXY teardown. Gated so a non-UDP
+/// install never touches routing state it never created.
 #[cfg(test)]
 fn with_udp_teardown(binary: &str, udp_capture_enabled: bool) -> CleanupCommands {
     let mut combined = cleanup_commands_for(binary);
+    combined.iptables.extend([
+        idempotent_delete(binary, "filter", "OUTPUT", SIDECAR_PORT_OWNER_JUMP),
+        flush_chain(binary, "filter", SIDECAR_PORT_OWNER_CHAIN),
+        delete_chain(binary, "filter", SIDECAR_PORT_OWNER_CHAIN),
+    ]);
     if udp_capture_enabled {
         let udp = udp_teardown_for(binary);
         combined.iptables.extend(udp.iptables);

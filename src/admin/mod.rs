@@ -16,6 +16,7 @@ pub mod mesh_config_drift;
 pub mod mesh_remote_clusters;
 pub mod mesh_slice_drift;
 pub mod metrics;
+pub(crate) mod pattern_admission;
 pub mod plugin_config_projection;
 pub(crate) mod preconditions;
 pub mod provisioning;
@@ -56,6 +57,7 @@ use crate::admin::backup::{
     validate_backup_api_specs_resource_filter, validate_backup_resources_allowlist,
 };
 use crate::admin::jwt_auth::{AdminRole, JwtError, JwtManager};
+use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::config::db_backend::{
     AtomicBatchGraph, BatchConfigWriteMode, DatabaseBackend, FullConfigLoadPurpose,
     LiveApplyTopologyPins, MTLS_DNS_ADMISSION_UNAVAILABLE_MESSAGE, NamespaceResourceCounts,
@@ -10461,7 +10463,10 @@ pub(crate) fn plugin_validation_http_client(
 /// every other write path validates it. This is the admission contract only —
 /// the runtime pipeline keeps its intentional disabled-plugin construction
 /// short circuit, so full schema validation still applies to enabled rows.
-pub(crate) fn collect_plugin_config_admission_errors(
+///
+/// Runs on the plugin-validation lane: construction compiles patterns, and a
+/// batch may carry many rows.
+pub(crate) async fn collect_plugin_config_admission_errors(
     state: &AdminState,
     plugin_configs: &[PluginConfig],
     validation_errors: &mut Vec<String>,
@@ -10476,23 +10481,53 @@ pub(crate) fn collect_plugin_config_admission_errors(
             return;
         }
     };
-    collect_plugin_config_admission_errors_with(
-        &http_client,
-        &state.backend_allow_ips,
-        plugin_configs,
-        validation_errors,
-    );
+    if plugin_configs.is_empty() {
+        return;
+    }
+    let backend_allow_ips = state.backend_allow_ips.clone();
+    let plugin_configs = plugin_configs.to_vec();
+    match pattern_admission::run_plugin_validation(move || {
+        let mut errors = Vec::new();
+        collect_plugin_config_admission_errors_with(
+            &http_client,
+            &backend_allow_ips,
+            // Submitted routes are weighed with the whole namespace by the
+            // plugin-graph check; here only the rows' own patterns are.
+            &[],
+            &plugin_configs,
+            &mut errors,
+        );
+        errors
+    })
+    .await
+    {
+        Ok(errors) => validation_errors.extend(errors),
+        Err(error) => validation_errors.push(error),
+    }
 }
 
 /// [`collect_plugin_config_admission_errors`] with an explicit validation
 /// client and egress policy, so restore admission (and the offline
 /// `validate --backup` check) can run it without an `AdminState`.
+///
+/// The rows' patterns, and those of `routes` with a regex `listen_path`, draw
+/// on one budget per namespace. Restore passes the whole prospective namespace,
+/// so an over-budget backup is refused before anything is cleared.
 pub(crate) fn collect_plugin_config_admission_errors_with(
     http_client: &plugins::PluginHttpClient,
     backend_allow_ips: &crate::config::BackendEgressPolicy,
+    routes: &[Proxy],
     plugin_configs: &[PluginConfig],
     validation_errors: &mut Vec<String>,
 ) {
+    let mut pattern_budgets = NamespacePatternBudgets::default();
+    for route in routes {
+        if let Some(pattern) = route.anchored_regex_listen_path()
+            && let Err(err) = pattern_budgets.charge_route(&route.namespace, &pattern)
+        {
+            validation_errors.push(format!("Proxy '{}': listen_path: {}", route.id, err));
+        }
+    }
     let known_plugins = plugins::available_plugins();
     for plugin_config in plugin_configs {
         if !known_plugins.contains(&plugin_config.plugin_name.as_str()) {
@@ -10515,9 +10550,9 @@ pub(crate) fn collect_plugin_config_admission_errors_with(
                     plugin_config.id, err
                 ));
             }
-        } else if let Err(err) =
+        } else if let Err(err) = pattern_budgets.run(&plugin_config.namespace, || {
             validate_plugin_config_definition(plugin_config, http_client.clone())
-        {
+        }) {
             validation_errors.push(format!(
                 "PluginConfig '{}': invalid config: {}",
                 plugin_config.id, err
@@ -11020,7 +11055,16 @@ fn batch_needs_mtls_plugin_compat(batch: &RestorePayload) -> bool {
 }
 
 fn batch_submits_plugin_graph(batch: &RestorePayload) -> bool {
-    !batch.plugin_configs.is_empty() || batch.proxies.iter().any(|proxy| !proxy.plugins.is_empty())
+    // A regex route draws on the same per-namespace pattern budget the graph
+    // check enforces for plugins.
+    !batch.plugin_configs.is_empty()
+        || batch.proxies.iter().any(|proxy| {
+            !proxy.plugins.is_empty()
+                || proxy
+                    .listen_path
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with('~'))
+        })
 }
 
 fn overlay_batch_consumers(candidate: &mut GatewayConfig, consumers: &[Consumer]) {
@@ -11190,7 +11234,8 @@ async fn handle_batch_create(
         ));
     }
 
-    collect_plugin_config_admission_errors(state, &batch.plugin_configs, &mut validation_errors);
+    collect_plugin_config_admission_errors(state, &batch.plugin_configs, &mut validation_errors)
+        .await;
 
     if batch
         .plugin_configs

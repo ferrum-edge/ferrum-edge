@@ -3,7 +3,8 @@
 use ferrum_edge::plugins::utils::mcp_jsonrpc::{
     MAX_BATCH_BYTES, MAX_BATCH_ITEM_BYTES, MAX_BATCH_ITEMS, RequestScan,
     content_type_charset_is_utf8, content_type_charset_keeps_openings_visible,
-    content_type_is_json, for_each_tool_call_arguments_mut, has_tool_call, may_carry_tool_call,
+    content_type_is_json, envelope_case_varies, for_each_tool_call_arguments_mut,
+    has_case_variant_call, has_case_variant_tool_call, has_tool_call, may_carry_tool_call,
     scan_request_bytes, tool_calls_in_value, undeclared_body_may_carry_tool_call,
 };
 use serde_json::{Value, json};
@@ -127,6 +128,101 @@ fn duplicate_member_names_are_uninspectable() {
             "{}",
             String::from_utf8_lossy(body)
         );
+    }
+}
+
+/// Calls that a server without regard to letter case reads differently.
+fn case_variant_calls() -> [Value; 7] {
+    [
+        json!({"jsonrpc": "2.0", "id": 1, "Method": "tools/call", "params": {"name": "a"}}),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "Method": "tools/call"}),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "Params": {"name": "a"}}),
+        json!({"jsonrpc": "2.0", "ID": 1, "method": "tools/call", "params": {"name": "a"}}),
+        json!({"id": 1, "method": "tools/call", "params": {"name": "a", "Name": "b"}}),
+        json!({"id": 1, "method": "tools/call", "params": {"name": "a", "Arguments": {}}}),
+        // U+017F folds to `s`.
+        json!({"id": 1, "method": "tools/call", "param\u{17f}": {"name": "a"}}),
+    ]
+}
+
+#[test]
+fn a_call_with_a_member_name_in_another_letter_case_is_uninspectable() {
+    for call in case_variant_calls() {
+        for document in [
+            call.clone(),
+            json!([{"jsonrpc": "2.0", "id": 2, "method": "ping"}, call]),
+        ] {
+            assert!(
+                matches!(
+                    scan_request_bytes(&to_body(&document)),
+                    RequestScan::Uninspectable("ambiguous_body")
+                ),
+                "{document}"
+            );
+            assert!(has_case_variant_tool_call(&document), "{document}");
+        }
+    }
+}
+
+#[test]
+fn names_of_arguments_and_of_other_methods_are_not_compared() {
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "a",
+            "arguments": {"Name": "x", "Method": "y"},
+            "_meta": {"Name": "z"},
+            "Trace": 1
+        }
+    });
+    assert_eq!(
+        scanned(&to_body(&call)),
+        (false, vec![member(Some("1"), Some("a"))])
+    );
+    assert!(!has_case_variant_tool_call(&call));
+
+    // Not a tool call, so nothing here governs it.
+    let ping = json!({"jsonrpc": "2.0", "ID": 1, "method": "ping"});
+    assert!(matches!(
+        scan_request_bytes(&to_body(&ping)),
+        RequestScan::NoToolCall
+    ));
+    assert!(!has_case_variant_tool_call(&ping));
+    assert!(has_case_variant_call(&ping, |method| method == "ping"));
+    assert!(!has_case_variant_call(&json!({"Method": 5}), |_| true));
+    assert!(!has_case_variant_call(&json!("Method"), |_| true));
+}
+
+/// Only the `params` members that a policy reads for the method are compared.
+#[test]
+fn an_envelope_is_compared_by_its_method() {
+    for (envelope, varies) in [
+        (json!({"method": "ping", "params": {"Name": "a"}}), false),
+        (json!({"method": "ping", "Params": {}}), true),
+        (json!({"id": 1, "result": {"Name": "a"}}), false),
+        (json!({"id": 1, "Result": {}}), true),
+        (json!({"id": 1, "Error": {}}), true),
+        (
+            json!({"method": "prompts/get", "params": {"Name": "a"}}),
+            true,
+        ),
+        (
+            json!({"method": "resources/read", "params": {"Uri": "a"}}),
+            true,
+        ),
+        (
+            json!({"method": "resources/read", "params": {"Name": "a"}}),
+            false,
+        ),
+        (
+            json!({"method": "tools/call", "params": {"Uri": "a"}}),
+            false,
+        ),
+    ] {
+        let object = envelope.as_object().expect("an envelope");
+        assert_eq!(envelope_case_varies(object), varies, "{envelope}");
     }
 }
 

@@ -2097,9 +2097,9 @@ pub mod _test_support {
         ctx: &mut crate::plugins::RequestContext,
         end: PlainBridgeAttemptEndForTest,
     ) {
-        use crate::http3::cross_protocol::PlainAttemptEnd;
+        use crate::http3::cross_protocol::{PlainAttemptEnd, PlainExchangeFailure};
         let client_upload_stalled = matches!(end, PlainBridgeAttemptEndForTest::ClientUploadStall);
-        let end: PlainAttemptEnd<reqwest::Result<reqwest::Response>, ()> = match end {
+        let end: PlainAttemptEnd<Result<reqwest::Response, PlainExchangeFailure>, ()> = match end {
             PlainBridgeAttemptEndForTest::Response(status) => {
                 let mut response = http::Response::new(reqwest::Body::from(Vec::<u8>::new()));
                 *response.status_mut() =
@@ -2445,6 +2445,35 @@ pub mod _test_support {
             destination,
         )
         .map_err(|err| err.to_string())
+    }
+
+    /// Every configured target of an upstream that a TCP, UDP or DTLS proxy of
+    /// `config` uses, as `proxy -> host:port`, with the reason such a proxy
+    /// refuses to dial it.
+    pub fn stream_proxy_targets_for_test(
+        config: &crate::config::types::GatewayConfig,
+    ) -> Vec<(String, Option<&'static str>)> {
+        let mut targets = Vec::new();
+        for proxy in &config.proxies {
+            let Some(upstream_id) = proxy.upstream_id.as_deref() else {
+                continue;
+            };
+            if !proxy.effective_scheme().is_stream() {
+                continue;
+            }
+            for upstream in &config.upstreams {
+                if upstream.id != upstream_id || upstream.namespace != proxy.namespace {
+                    continue;
+                }
+                targets.extend(upstream.targets.iter().map(|target| {
+                    (
+                        format!("{} -> {}:{}", proxy.id, target.host, target.port),
+                        crate::proxy::backend_dispatch::direct_socket_transport_refusal(target),
+                    )
+                }));
+            }
+        }
+        targets
     }
 
     /// Frontend-DTLS / UDP idle-expiry predicate on virtual monotonic timestamps.
@@ -6004,6 +6033,79 @@ pub mod _test_support {
             error_class,
             ticket,
         )
+    }
+
+    /// Settle `cb` the way every dispatcher settles a failed attempt that a
+    /// retry supersedes or that produced no response head.
+    pub fn settle_circuit_breaker_attempt_failure_for_test(
+        cb: &crate::circuit_breaker::CircuitBreaker,
+        response_status: u16,
+        connection_error: bool,
+        error_class: Option<crate::retry::ErrorClass>,
+        ticket: crate::circuit_breaker::ProbeTicket,
+    ) {
+        crate::proxy::backend_dispatch::settle_circuit_breaker_attempt_failure(
+            cb,
+            response_status,
+            connection_error,
+            error_class,
+            ticket,
+        )
+    }
+
+    /// Whose failure a plain HTTP/1.1 request that ended with `error` is.
+    /// `dial_started` is when its connection was dialled on a transport that
+    /// records the HTTP/1.1 answers it sees (the direct pool, HBONE), and `None`
+    /// for reqwest.
+    pub fn attribute_http1_dispatch_failure_for_test(
+        registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+        proxy: &crate::config::types::Proxy,
+        target: Option<&crate::config::types::UpstreamTarget>,
+        dial_started: Option<std::time::Instant>,
+        error: &(dyn std::error::Error + 'static),
+        transport_class: crate::retry::ErrorClass,
+    ) -> crate::retry::ErrorClass {
+        use crate::proxy::backend_dispatch::Http1Exchange;
+        crate::proxy::backend_dispatch::attribute_http1_dispatch_failure(
+            registry,
+            proxy,
+            target,
+            if dial_started.is_some() {
+                Http1Exchange::Request
+            } else {
+                Http1Exchange::Unrecorded
+            },
+            dial_started,
+            error,
+            transport_class,
+        )
+    }
+
+    /// Whose failure a WebSocket upgrade that ended with `error` is.
+    pub fn attribute_websocket_dial_failure_for_test(
+        registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+        proxy: &crate::config::types::Proxy,
+        target: Option<&crate::config::types::UpstreamTarget>,
+        dial_started: std::time::Instant,
+        error: &(dyn std::error::Error + 'static),
+        transport_class: crate::retry::ErrorClass,
+    ) -> crate::retry::ErrorClass {
+        crate::proxy::backend_dispatch::attribute_websocket_dial_failure(
+            registry,
+            proxy,
+            target,
+            dial_started,
+            error,
+            transport_class,
+        )
+    }
+
+    /// The response every reqwest HTTP/1.1 dispatch failure is reported with.
+    pub fn http1_dispatch_error_response_for_test(
+        transport_class: crate::retry::ErrorClass,
+        error_class: crate::retry::ErrorClass,
+    ) -> crate::retry::BackendResponse {
+        crate::proxy::http1_dispatch_error_response(transport_class, error_class, None)
     }
 
     /// Drive the shared ordinary-completion recorder
@@ -12356,6 +12458,12 @@ pub mod _test_support {
         crate::proxy::insert_grpc_error_metadata(metadata, grpc_status, grpc_message)
     }
 
+    /// Record that the gateway answered this gRPC request itself, in gRPC, as
+    /// every gateway-authored gRPC terminal does.
+    pub fn note_gateway_grpc_terminal_for_test(ctx: &mut crate::plugins::RequestContext) {
+        ctx.note_gateway_grpc_terminal();
+    }
+
     pub fn clone_log_metadata(ctx: &crate::plugins::RequestContext) -> HashMap<String, String> {
         crate::proxy::clone_log_metadata(ctx).into_iter().collect()
     }
@@ -14718,6 +14826,82 @@ pub mod _test_support {
                 error.client_deadline_expired(),
             )
         })
+    }
+
+    /// How a streamed upload to a native-H3 backend ended under its bounds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NativeH3UploadEndForTest {
+        /// Every frame was read and relayed.
+        Relayed,
+        /// The bound expired while the gateway waited for the client.
+        ClientStalled,
+        /// The bound expired while a frame was still being relayed.
+        BackendTimeout,
+        ClientDeadline,
+        AuthorizationLifetime,
+        Other,
+    }
+
+    /// Drive the production bounds of the native-H3 upload relay loops: each
+    /// `(client_gap, backend_gap)` frame takes that long to arrive and then
+    /// that long to relay. Returns how the upload ended and whether it armed
+    /// the upload's one timer.
+    pub async fn drive_native_h3_upload_for_test(
+        client_at: Option<tokio::time::Instant>,
+        auth: Option<&RequestAuthLifetimePlanForTest>,
+        upload_timeout_ms: u64,
+        write_timeout_ms: u64,
+        frames: &[(std::time::Duration, std::time::Duration)],
+    ) -> (NativeH3UploadEndForTest, bool) {
+        async fn pause(gap: std::time::Duration) {
+            if !gap.is_zero() {
+                tokio::time::sleep(gap).await;
+            }
+        }
+        let auth = crate::http3::client::H3Authorization::new(client_at, auth)
+            .bounding_upload(upload_timeout_ms);
+        let timer: Option<tokio::time::Sleep> = None;
+        tokio::pin!(timer);
+        let relayed: crate::http3::client::H3PoolResult<()> = async {
+            for &(client_gap, backend_gap) in frames {
+                crate::http3::client::await_h3_client_upload(
+                    auth,
+                    timer.as_mut(),
+                    pause(client_gap),
+                )
+                .await?;
+                crate::http3::client::await_h3_write_under_authorization(
+                    auth,
+                    write_timeout_ms,
+                    async {
+                        pause(backend_gap).await;
+                        Ok::<(), std::io::Error>(())
+                    },
+                    "send_data",
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        let end = match relayed {
+            Ok(()) => NativeH3UploadEndForTest::Relayed,
+            Err(error) if error.authorization_expiry().is_some() => {
+                NativeH3UploadEndForTest::AuthorizationLifetime
+            }
+            Err(error) if error.client_deadline_expired() => {
+                NativeH3UploadEndForTest::ClientDeadline
+            }
+            Err(error)
+                if error.client_request_fault()
+                    == Some(crate::http3::client::H3ClientRequestFault::UploadStalled) =>
+            {
+                NativeH3UploadEndForTest::ClientStalled
+            }
+            Err(error) if error.is_read_timeout() => NativeH3UploadEndForTest::BackendTimeout,
+            Err(_) => NativeH3UploadEndForTest::Other,
+        };
+        (end, timer.is_some())
     }
 
     /// Exercise the production native-H3 pool with a captured plan and a
@@ -20395,16 +20579,19 @@ pub mod _test_support {
     // ── CP overlay / poll isolation (#2982–#2984) ───────────────────────────
 
     #[cfg(feature = "test-support")]
+    pub use crate::config_sources::k8s::route_resource_admission::count_generated_plugin_checks;
+    #[cfg(feature = "test-support")]
     pub use crate::config_sources::k8s::route_table_admission::{
         RouteTableAdmissionEquivalenceReport, RouteTableAdmissionStats,
-        compare_route_table_admission_against_naive_for_test, with_route_table_admission_stats,
+        compare_route_table_admission_against_naive_for_test,
+        route_table_admission_unresolvable_warnings_for_test, with_route_table_admission_stats,
     };
     #[cfg(feature = "test-support")]
     pub use crate::k8s_controller::reconciler::{
         K8sOverlayAdmissionStats, with_k8s_overlay_admission_stats,
     };
     pub use crate::k8s_controller::reconciler::{
-        merge_k8s_translation, publish_k8s_reconcile, store_accepted_k8s_overlay,
+        K8sPublication, merge_k8s_translation, publish_k8s_reconcile, store_accepted_k8s_overlay,
         swap_merged_k8s_translation,
     };
     pub use crate::k8s_controller::{

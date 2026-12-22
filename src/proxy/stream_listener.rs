@@ -19,6 +19,9 @@ use crate::config::types::{BackendScheme, GatewayConfig, Proxy};
 use crate::dns::DnsCache;
 use crate::health_check::HealthChecker;
 use crate::modes::mesh::node_waypoint::NodeWaypointIdentityResolver;
+use crate::proxy::stream_match::{
+    OtherGatewayRouteLog, is_istio_vs_l4_proxy_id, stream_route_applies_to_gateway,
+};
 use crate::request_epoch::RequestEpochStore;
 use crate::tls::TlsPolicy;
 use crate::tls::source::{CertSource, MaterialKind, load_material};
@@ -273,6 +276,9 @@ struct ListenerHandle {
     /// API `TLSRoute` Terminate listeners; false for legacy/mesh listeners so
     /// their existing ALPN negotiation stays unchanged). Part of restart identity.
     disable_alpn: bool,
+    /// Whether every route on this listener comes from a VirtualService
+    /// `tcp[]`/`tls[]` rule (see [`StreamListenerReadinessScope`]).
+    virtual_service_l4: bool,
     /// Whether this listener was spawned with the datagram client-address
     /// metadata gate engaged (issue #3289). Part of the restart key.
     datagram_client_address: bool,
@@ -669,6 +675,55 @@ impl StreamListenerDegradation {
     }
 }
 
+/// Which stream listeners this process must have to be ready.
+///
+/// A listener that cannot open is always recorded, reported as degraded, and
+/// retried by the supervisor. This only decides whether it also withdraws the
+/// process from its Service: where the configuration comes from many
+/// namespaces, one route's port must not take every other route down with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum StreamListenerReadinessScope {
+    /// Every configured listener (database and file mode: one operator owns
+    /// the configuration).
+    #[default]
+    Every,
+    /// Every listener except those only VirtualService `tcp[]`/`tls[]` routes
+    /// open (data plane mode). Such a route picks its own port; a Gateway API
+    /// route serves on a port its Gateway declares.
+    ExceptVirtualServiceL4,
+    /// Only the listeners on these ports (mesh mode). The set is empty where
+    /// no stream listener carries the mesh data path itself.
+    OnlyPorts(std::collections::BTreeSet<u16>),
+}
+
+impl StreamListenerReadinessScope {
+    fn includes(&self, virtual_service_l4: bool, port: u16) -> bool {
+        match self {
+            Self::Every => true,
+            Self::ExceptVirtualServiceL4 => !virtual_service_l4,
+            Self::OnlyPorts(ports) => ports.contains(&port),
+        }
+    }
+}
+
+/// One spawned listener task, with what [`StreamListenerReadinessScope`] needs
+/// to judge its exit.
+struct ServingTask {
+    listen_port: u16,
+    virtual_service_l4: bool,
+    task: tokio::task::AbortHandle,
+}
+
+impl ServingTask {
+    fn from_handle(handle: &ListenerHandle) -> Self {
+        Self {
+            listen_port: handle.listen_port,
+            virtual_service_l4: handle.virtual_service_l4,
+            task: handle.join_handle.abort_handle(),
+        }
+    }
+}
+
 /// A single stream-listener (TCP/UDP/DTLS) that is not serving after the most
 /// recent [`StreamListenerManager::reconcile`]. Surfaced in the admin
 /// `/overload` response under `stream_listeners.bind_failures` so a non-serving
@@ -702,6 +757,10 @@ impl StreamBindFailure {
             error: error.into(),
             kind,
         }
+    }
+
+    fn is_for_resource(&self, identity: &NamespacedResourceId) -> bool {
+        self.namespace == identity.namespace && self.proxy_id == identity.id
     }
 
     fn same_resource(&self, other: &Self) -> bool {
@@ -1262,7 +1321,10 @@ pub struct StreamListenerManager {
     supervisor_started: AtomicBool,
     reconciled: AtomicBool,
     stopped: AtomicBool,
-    serving_tasks: arc_swap::ArcSwap<Vec<tokio::task::AbortHandle>>,
+    serving_tasks: arc_swap::ArcSwap<Vec<ServingTask>>,
+    /// Which listeners readiness depends on. Set by the serving mode before
+    /// its first reconcile.
+    readiness_scope: arc_swap::ArcSwap<StreamListenerReadinessScope>,
     listeners: Arc<tokio::sync::Mutex<std::collections::HashMap<String, ListenerHandle>>>,
     dtls_metrics: arc_swap::ArcSwap<Vec<DtlsDemuxMetricEntry>>,
     stream_backend_metrics: arc_swap::ArcSwap<Vec<StreamBackendMetricEntry>>,
@@ -1435,6 +1497,8 @@ pub struct StreamListenerManager {
     /// Immutable trusted gateway binding parsed during EnvConfig admission.
     /// Cloned into TCP listener/accept state as an `Arc` pointer only.
     stream_gateway_ref: Option<Arc<str>>,
+    /// Reports the routes `opens_listener_for` leaves out.
+    other_gateway_route_log: OtherGatewayRouteLog,
     /// Node-waypoint identity resolver shared with `ProxyState`. Present only
     /// in `NodeWaypoint` topology; `None` everywhere else. When set, each
     /// spawned **TCP** stream accept loop resolves the accepted connection's
@@ -1664,6 +1728,9 @@ impl StreamListenerManager {
             reconciled: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             serving_tasks: arc_swap::ArcSwap::from_pointee(Vec::new()),
+            readiness_scope: arc_swap::ArcSwap::from_pointee(
+                StreamListenerReadinessScope::default(),
+            ),
             listeners: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             dtls_metrics: arc_swap::ArcSwap::new(Arc::new(Vec::new())),
             stream_backend_metrics: arc_swap::ArcSwap::new(Arc::new(Vec::new())),
@@ -1719,6 +1786,7 @@ impl StreamListenerManager {
             backend_tls_reload_epoch: Arc::new(AtomicU64::new(0)),
             mesh_outbound_enforcement,
             stream_gateway_ref,
+            other_gateway_route_log: OtherGatewayRouteLog::new(),
             node_waypoint_identity_resolver: arc_swap::ArcSwap::new(Arc::new(None)),
             node_waypoint_udp_source_index: arc_swap::ArcSwap::new(Arc::new(None)),
             node_waypoint_udp_steering: arc_swap::ArcSwap::new(Arc::new(None)),
@@ -1742,6 +1810,31 @@ impl StreamListenerManager {
     /// halves; see [`crate::proxy::udp_port_handoff`].
     pub fn udp_port_handoff(&self) -> &Arc<UdpPortHandoff> {
         &self.udp_port_handoff
+    }
+
+    /// Set which listeners readiness depends on. Call before the first
+    /// `reconcile()`; a manager that is never told requires every listener.
+    pub fn set_readiness_scope(&self, scope: StreamListenerReadinessScope) {
+        self.readiness_scope.store(Arc::new(scope));
+    }
+
+    /// Whether a failure of this proxy's listener leaves the process ready
+    /// (see [`StreamListenerReadinessScope`]).
+    pub fn listener_failure_is_contained(&self, proxy_id: &str, port: u16) -> bool {
+        !self
+            .readiness_scope
+            .load()
+            .includes(is_istio_vs_l4_proxy_id(proxy_id), port)
+    }
+
+    /// Whether this process opens a listener for `proxy`.
+    ///
+    /// A route whose `gateways` can never match this process's binding would
+    /// refuse every connection, so its port stays closed and free for a route
+    /// that does apply here.
+    fn opens_listener_for(&self, proxy: &Proxy) -> bool {
+        proxy.dispatch_kind.is_stream()
+            && stream_route_applies_to_gateway(proxy, self.stream_gateway_ref.as_deref())
     }
 
     /// Publish `FERRUM_STREAM_SNI_PLAINTEXT_FALLBACK`.
@@ -2518,19 +2611,23 @@ impl StreamListenerManager {
     /// pending binds do not withdraw a replica whose other listeners can serve.
     /// Task completion fails readiness regardless of whether it ever started,
     /// including panics that cannot publish a normal failure diagnostic.
+    /// Listeners outside the [`StreamListenerReadinessScope`] never count here;
+    /// [`Self::has_degraded_listeners`] reports them.
     pub fn is_ready(&self) -> bool {
+        let scope = self.readiness_scope.load();
         !self.stopped.load(Ordering::Acquire)
             && !self.overload.draining.load(Ordering::Acquire)
-            && !self
-                .bind_failures
-                .load()
-                .iter()
-                .any(|failure| failure.kind.is_hard_bind_failure())
-            && self
-                .serving_tasks
-                .load()
-                .iter()
-                .all(|task| !task.is_finished())
+            && !self.bind_failures.load().iter().any(|failure| {
+                failure.kind.is_hard_bind_failure()
+                    && scope.includes(
+                        is_istio_vs_l4_proxy_id(&failure.proxy_id),
+                        failure.listen_port,
+                    )
+            })
+            && self.serving_tasks.load().iter().all(|serving| {
+                !serving.task.is_finished()
+                    || !scope.includes(serving.virtual_service_l4, serving.listen_port)
+            })
     }
 
     /// Any recorded degradation or exited task, including non-fatal frontend
@@ -2542,7 +2639,7 @@ impl StreamListenerManager {
                 .serving_tasks
                 .load()
                 .iter()
-                .any(|task| task.is_finished())
+                .any(|serving| serving.task.is_finished())
     }
 
     /// Reconcile active listeners against the current config.
@@ -2599,6 +2696,7 @@ impl StreamListenerManager {
         // one tenant's listener and attach the survivor's runtime state to the
         // wrong namespace (issue #3094).
         let mut desired = std::collections::HashMap::new();
+        let mut other_gateway_routes: Vec<(&str, &str)> = Vec::new();
         for (declaration_order, proxy) in current_config.proxies.iter().enumerate() {
             if !proxy.dispatch_kind.is_stream() {
                 continue;
@@ -2606,6 +2704,10 @@ impl StreamListenerManager {
             let Some(port) = proxy.listen_port else {
                 continue;
             };
+            if !self.opens_listener_for(proxy) {
+                other_gateway_routes.push((proxy.namespace.as_str(), proxy.id.as_str()));
+                continue;
+            }
             let prepares_backend_tls = proxy.dispatch_kind
                 == crate::config::types::DispatchKind::TcpTls
                 && !proxy.passthrough;
@@ -2663,6 +2765,8 @@ impl StreamListenerManager {
                 },
             );
         }
+        self.other_gateway_route_log
+            .report(&mut other_gateway_routes);
         // `OwnedMutexGuard` is never used: this ordinary Tokio `MutexGuard` is
         // acquired only after every source await and prepared-config build.
         let listeners = self.listeners.lock().await;
@@ -3256,7 +3360,7 @@ impl StreamListenerManager {
                     .filter(|(key, handle)| {
                         !exclude.contains(*key) || handle.join_handle.is_finished()
                     })
-                    .map(|(_, handle)| handle.join_handle.abort_handle())
+                    .map(|(_, handle)| ServingTask::from_handle(handle))
                     .collect(),
             ));
         }
@@ -3460,6 +3564,9 @@ impl StreamListenerManager {
                 .or_else(|| node_waypoint_udp_ids.clone())
                 .unwrap_or_else(|| vec![identity.clone()]);
             remove_bind_failures(&self.async_bind_failures, &rebound_proxy_ids);
+            let virtual_service_l4 = rebound_proxy_ids
+                .iter()
+                .all(|identity| is_istio_vs_l4_proxy_id(&identity.id));
             let proxy_id_owned = proxy_id.clone();
             // Owning namespace for this listener's proxy, carried verbatim from
             // the desired-listener identity built out of the config entry.
@@ -4062,6 +4169,7 @@ impl StreamListenerManager {
                     frontend_tls: *frontend_tls,
                     passthrough: *passthrough,
                     disable_alpn: *disable_alpn,
+                    virtual_service_l4,
                     datagram_client_address: *datagram_client_address,
                     udp_amplification_restart_key: udp_amplification_restart_key.clone(),
                     backend_tls_reload_key: backend_tls_reload_key.clone(),
@@ -4140,10 +4248,7 @@ impl StreamListenerManager {
         self.stream_backend_metrics
             .store(Arc::new(stream_backend_entries));
         self.serving_tasks.store(Arc::new(
-            listeners
-                .values()
-                .map(|handle| handle.join_handle.abort_handle())
-                .collect(),
+            listeners.values().map(ServingTask::from_handle).collect(),
         ));
         drop(listeners);
 
@@ -4170,6 +4275,22 @@ impl StreamListenerManager {
         drop(async_failure_tx);
         while let Ok(failure) = async_failure_rx.try_recv() {
             append_bind_failure(&self.bind_failures, failure);
+        }
+        if matches!(
+            **self.readiness_scope.load(),
+            StreamListenerReadinessScope::OnlyPorts(_)
+        ) {
+            let contained = self
+                .bind_failures
+                .load()
+                .iter()
+                .filter(|failure| {
+                    failure.kind.is_hard_bind_failure()
+                        && self
+                            .listener_failure_is_contained(&failure.proxy_id, failure.listen_port)
+                })
+                .count();
+            crate::modes::mesh::stream_listener_scope::record_bind_failures(contained);
         }
         self.reconciled.store(true, Ordering::Release);
         // The first pass launches the supervisor, which subscribes to QUIC
@@ -4453,13 +4574,78 @@ impl StreamListenerManager {
     }
 
     /// Resolve the OS bind address for `port` from the reconcile generation's
-    /// config (dedicated Sidecar ingress override or the manager default).
+    /// config: a dedicated Sidecar ingress bind, the loopback bind of a Sidecar's
+    /// VirtualService L4 route, or the manager default.
     fn resolve_bind_addr(&self, config: &GatewayConfig, port: u16) -> IpAddr {
         config
             .mesh
             .as_ref()
-            .and_then(|mesh| mesh.sidecar_ingress_bind_override(port))
+            .and_then(|mesh| mesh.stream_bind_override(port))
             .unwrap_or(self.bind_addr)
+    }
+
+    /// The configured stream listeners this process opens that have not started
+    /// serving, by proxy identity and port.
+    async fn listeners_not_started(&self) -> Vec<(NamespacedResourceId, u16)> {
+        let candidates: Vec<StreamListenerKeyCandidate> = self
+            .config
+            .load()
+            .proxies
+            .iter()
+            .filter(|p| self.opens_listener_for(p))
+            .filter_map(|p| {
+                p.listen_port.map(|port| StreamListenerKeyCandidate {
+                    identity: NamespacedResourceId::new(p.namespace.clone(), p.id.clone()),
+                    port,
+                    scheme: p.effective_scheme(),
+                    frontend_tls: p.frontend_tls,
+                    passthrough: p.passthrough,
+                    has_hosts: !p.hosts.is_empty(),
+                    has_stream_match: p.stream_match.as_ref().is_some_and(|m| !m.is_empty()),
+                    node_waypoint_udp_destination_member: p
+                        .joins_node_waypoint_udp_destination_plane(),
+                })
+            })
+            .collect();
+
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        let (sni_ports, l4_ports) = stream_listener_group_ports(&candidates);
+
+        let listeners = self.listeners.lock().await;
+        candidates
+            .into_iter()
+            .filter(|candidate| {
+                // `reconcile()` collapses two or more generated
+                // NodeWaypoint UDP Service listeners onto one
+                // `__nwudp_{port}` handle and deliberately retains that
+                // handle when a VIP-backed group shrinks to one member.
+                // The live listener map is authoritative for that sticky
+                // decision; recomputing only the ordinary SNI/L4 key here
+                // would wait forever on per-proxy handles that reconcile
+                // intentionally did not create.
+                let shared_node_waypoint_udp_key = node_waypoint_udp_listener_key(candidate.port);
+                let key = if candidate.node_waypoint_udp_destination_member
+                    && listeners
+                        .get(&shared_node_waypoint_udp_key)
+                        .is_some_and(|handle| handle.node_waypoint_udp_owner)
+                {
+                    shared_node_waypoint_udp_key
+                } else {
+                    stream_listener_runtime_key(candidate, &sni_ports, &l4_ports)
+                };
+                let serving = listeners.get(&key).is_some_and(|handle| {
+                    handle.listen_port == candidate.port
+                        && handle.scheme == candidate.scheme
+                        && handle.frontend_tls == candidate.frontend_tls
+                        && handle.started.load(Ordering::Acquire)
+                });
+                !serving
+            })
+            .map(|candidate| (candidate.identity, candidate.port))
+            .collect()
     }
 
     /// Wait until all currently configured stream listeners have successfully
@@ -4468,64 +4654,7 @@ impl StreamListenerManager {
         let deadline = Instant::now() + timeout;
 
         loop {
-            let current_config = self.config.load();
-            let candidates: Vec<StreamListenerKeyCandidate> = current_config
-                .proxies
-                .iter()
-                .filter(|p| p.dispatch_kind.is_stream())
-                .filter_map(|p| {
-                    p.listen_port.map(|port| StreamListenerKeyCandidate {
-                        identity: NamespacedResourceId::new(p.namespace.clone(), p.id.clone()),
-                        port,
-                        scheme: p.effective_scheme(),
-                        frontend_tls: p.frontend_tls,
-                        passthrough: p.passthrough,
-                        has_hosts: !p.hosts.is_empty(),
-                        has_stream_match: p.stream_match.as_ref().is_some_and(|m| !m.is_empty()),
-                        node_waypoint_udp_destination_member: p
-                            .joins_node_waypoint_udp_destination_plane(),
-                    })
-                })
-                .collect();
-
-            if candidates.is_empty() {
-                return Ok(());
-            }
-
-            let (sni_ports, l4_ports) = stream_listener_group_ports(&candidates);
-
-            let all_started = {
-                let listeners = self.listeners.lock().await;
-                candidates.iter().all(|candidate| {
-                    // `reconcile()` collapses two or more generated
-                    // NodeWaypoint UDP Service listeners onto one
-                    // `__nwudp_{port}` handle and deliberately retains that
-                    // handle when a VIP-backed group shrinks to one member.
-                    // The live listener map is authoritative for that sticky
-                    // decision; recomputing only the ordinary SNI/L4 key here
-                    // would wait forever on per-proxy handles that reconcile
-                    // intentionally did not create.
-                    let shared_node_waypoint_udp_key =
-                        node_waypoint_udp_listener_key(candidate.port);
-                    let key = if candidate.node_waypoint_udp_destination_member
-                        && listeners
-                            .get(&shared_node_waypoint_udp_key)
-                            .is_some_and(|handle| handle.node_waypoint_udp_owner)
-                    {
-                        shared_node_waypoint_udp_key
-                    } else {
-                        stream_listener_runtime_key(candidate, &sni_ports, &l4_ports)
-                    };
-                    listeners.get(&key).is_some_and(|handle| {
-                        handle.listen_port == candidate.port
-                            && handle.scheme == candidate.scheme
-                            && handle.frontend_tls == candidate.frontend_tls
-                            && handle.started.load(Ordering::Acquire)
-                    })
-                })
-            };
-
-            if all_started {
+            if self.listeners_not_started().await.is_empty() {
                 return Ok(());
             }
 
@@ -4536,6 +4665,57 @@ impl StreamListenerManager {
             }
 
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Wait for stream listener startup to settle: every listener serves, has
+    /// reported why it does not, or has run out of time.
+    ///
+    /// Only a listener the [`StreamListenerReadinessScope`] requires can fail
+    /// this. Any other one that is not serving is logged and left to the
+    /// supervisor, which keeps retrying it.
+    pub async fn wait_until_settled(&self, timeout: Duration) -> Result<(), anyhow::Error> {
+        let deadline = Instant::now() + timeout;
+
+        let (not_started, failures) = loop {
+            let not_started = self.listeners_not_started().await;
+            let failures = self.bind_failures.load_full();
+            let settled = not_started.iter().all(|(identity, _)| {
+                failures
+                    .iter()
+                    .any(|failure| failure.is_for_resource(identity))
+            });
+            if settled || Instant::now() >= deadline {
+                break (not_started, failures);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        let mut required: Option<String> = None;
+        for (identity, port) in &not_started {
+            let reason = failures
+                .iter()
+                .find(|failure| failure.is_for_resource(identity))
+                .map_or("it did not start in time", |failure| failure.error.as_str());
+            if self.listener_failure_is_contained(&identity.id, *port) {
+                warn!(
+                    namespace = %identity.namespace,
+                    proxy_id = %identity.id,
+                    port = *port,
+                    reason,
+                    "Continuing without this stream listener; it is retried in the background \
+                     and every other route keeps serving"
+                );
+            } else if required.is_none() {
+                required = Some(format!(
+                    "stream listener for proxy {:?} on port \"{port}\" is not serving: {reason}",
+                    identity.id
+                ));
+            }
+        }
+        match required {
+            Some(reason) => Err(anyhow::anyhow!("{reason}")),
+            None => Ok(()),
         }
     }
 

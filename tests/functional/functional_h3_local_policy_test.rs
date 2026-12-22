@@ -510,6 +510,98 @@ async fn functional_h3_route_request_timeout_cuts_a_client_that_stops_reading_in
     backend_task.abort();
 }
 
+/// Without any route deadline, a client that stops reading a response is bounded
+/// by `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`, as on HTTP/1.1 and HTTP/2: the
+/// stream is reset and the backend connection behind it is released, although
+/// the client keeps its QUIC connection alive. The stall is the client's, so a
+/// breaker that opens on one failure still admits the next request.
+#[ignore]
+#[test]
+fn functional_h3_client_write_timeout_releases_backend_of_a_client_that_stops_reading() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        functional_h3_client_write_timeout_releases_backend_of_a_client_that_stops_reading_inner,
+    );
+}
+
+async fn functional_h3_client_write_timeout_releases_backend_of_a_client_that_stops_reading_inner()
+{
+    let (backend_port, backend_released, backend_task) = spawn_endless_body_backend().await;
+    let mut config = plaintext_backend_tls_sni_config(backend_port);
+    for proxy in &mut config.proxies {
+        proxy.circuit_breaker = Some(
+            serde_json::from_value(json!({"failure_threshold": 1, "timeout_seconds": 60}))
+                .expect("circuit breaker config is valid"),
+        );
+    }
+    let gateway = start_h3_policy_gateway_with_env(config, |env| {
+        env.http_client_write_timeout_seconds = 1;
+    })
+    .await
+    .expect("start h3 client-write-timeout gateway");
+
+    let client = Http3Client::insecure_with_stream_receive_window(4 * 1024).expect("h3 client");
+    let url = format!(
+        "https://localhost:{}/h3-local-policy/stalled-reader",
+        gateway.https_port
+    );
+    let (started, mut stream) = retry_open_response_stream(&client, &url).await;
+    let (status, _) = stream.recv_response().await.expect("response head");
+    assert_eq!(status, StatusCode::OK);
+    let first = stream
+        .recv_data()
+        .await
+        .expect("the body must start")
+        .expect("the body must not end");
+    assert!(!first.is_empty());
+
+    // From here the client never reads, so the relay's next write parks.
+    let release_by = Instant::now() + Duration::from_secs(10);
+    while !backend_released.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < release_by,
+            "a client that never reads kept holding the backend connection"
+        );
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the bound fired before a whole window: {:?}",
+        started.elapsed()
+    );
+
+    // The truncated body ends in a reset, never in a clean finish.
+    let reset_by = Instant::now() + Duration::from_secs(5);
+    loop {
+        match stream.recv_data().await {
+            Ok(Some(_)) => assert!(
+                Instant::now() < reset_by,
+                "the stalled stream kept receiving after the bound"
+            ),
+            Ok(None) => panic!("the cut body must be reset, not finished cleanly"),
+            Err(err) => {
+                let err = err.to_string();
+                assert!(
+                    err.contains("H3_REQUEST_CANCELLED"),
+                    "the cut body must end in an H3_REQUEST_CANCELLED reset, got {err:?}"
+                );
+                break;
+            }
+        }
+    }
+
+    let (_, mut next) = retry_open_response_stream(&client, &url).await;
+    let (status, _) = next.recv_response().await.expect("next response head");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a client that stopped reading must not count against the backend"
+    );
+    next.cancel_response_download();
+
+    gateway.shutdown().await;
+    backend_task.abort();
+}
+
 /// The per-attempt budget (`attempt_timeout_ms`, Gateway API
 /// `timeouts.backendRequest`) ends a stalled attempt with the ordinary,
 /// retryable backend-timeout `504`; the retry replays the retained request

@@ -1,4 +1,6 @@
 //! Downstream write-stall bound for HTTP/1.1 and HTTP/2 client connections.
+//! HTTP/3 request streams carry the same bound, under the same setting, in
+//! [`crate::http3::frontend_stream`].
 //!
 //! # The gap this closes
 //!
@@ -56,8 +58,11 @@
 //! stalls one layer up: the frontends pass
 //! [`h2_response_write_timeout`] to hyper's response pipe (hyper patch 008),
 //! which resets a stream whose ready chunk the client grants no window for.
-//! HTTP/3 has its own QUIC idle timeout and flow control and does not use
-//! this wrapper. Admin and injector listeners are not wrapped.
+//! HTTP/3 has no socket of its own to wrap: every client shares the listener's
+//! UDP socket, and a client that stops reading parks its response in QUIC flow
+//! control instead. [`crate::http3::frontend_stream`] bounds that wait per
+//! request stream and resets the stream. Admin and injector listeners are not
+//! wrapped.
 //!
 //! The connection-close log line (`error_kind=client_write_stall`) is emitted
 //! by the HTTP connection handlers. A WebSocket that was already upgraded when
@@ -101,14 +106,17 @@ fn stalled_error() -> io::Error {
 }
 
 /// `true` when `err` (or anything in its source chain) is the write-stall
-/// close produced by [`ClientWriteStallIo`].
+/// close produced by [`ClientWriteStallIo`], or the HTTP/3 stream reset produced
+/// by [`crate::http3::frontend_stream`].
 ///
 /// HTTP/1.1 errors keep the typed [`ClientWriteStalled`] marker inside the
 /// `io::Error`. h2 converts an I/O error into its own `proto::Error::Io(kind,
 /// message)` and rebuilds the `io::Error` from the inner error's *message*,
 /// so on HTTP/2 only the compiled-in [`CLIENT_WRITE_STALL_MESSAGE`] survives;
 /// h2's `Error` also exposes no `source()`, so it is unwrapped with `get_io`.
-/// Runs only on the connection-close path, never per request.
+/// h3 hands the marker back inside `StreamError::Undefined`, also without a
+/// `source()`. Runs only after a failed write or on the connection-close path,
+/// never on a request that completes.
 pub fn is_client_write_stall(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
@@ -122,6 +130,12 @@ pub fn is_client_write_stall(err: &(dyn std::error::Error + 'static)) -> bool {
         }
         if let Some(io_err) = e.downcast_ref::<h2::Error>().and_then(h2::Error::get_io)
             && io_error_is_stall(io_err)
+        {
+            return true;
+        }
+        if let Some(h3::error::StreamError::Undefined { 0: inner, .. }) =
+            e.downcast_ref::<h3::error::StreamError>()
+            && inner.is::<ClientWriteStalled>()
         {
             return true;
         }

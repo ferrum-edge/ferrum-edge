@@ -25,6 +25,7 @@
 //! closed for enforcing actions. Methods that were never enrolled are never
 //! inspected opportunistically and never forced onto the buffered path.
 
+use crate::config::config_pattern::{self, PatternSet};
 use crate::fips::approved::Sha256;
 use async_trait::async_trait;
 use flate2::bufread::GzDecoder;
@@ -45,14 +46,26 @@ use tracing::debug;
 
 use crate::plugins::utils::log_sampling::warn_sampled;
 
+use super::utils::ai_response_shapes::{
+    CONTENT_PART_TEXT_MEMBERS, MessageField, OutputItemField, RecordTextAssembler,
+    ResponsesEventField, carries_unread_text, cohere_v1_event_type, embedded_response_document,
+    embedded_response_document_mut, is_json_records_media_type, parse_json_records,
+    part_annotations, response_error_message, response_error_message_mut, stream_frame_array,
+    visit_annotation_texts, visit_annotation_texts_mut, visit_assistant_messages,
+    visit_assistant_messages_mut, visit_message_fields, visit_message_fields_mut,
+    visit_output_item_fields, visit_output_item_fields_mut, visit_responses_event_fields,
+    visit_responses_event_fields_mut, visit_tool_descriptions, visit_tool_descriptions_mut,
+    visit_tool_result_strings, visit_tool_result_strings_mut,
+};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::grpc_method::resolve_grpc_method_path;
 use super::utils::json_escape::escape_json_string;
 use super::utils::sse::{
-    AnthropicEvent, MAX_OPENAI_STREAM_ACCUMULATORS, SseEventName, SseReassembler, SseTextKind,
-    is_text_event_stream_media_type, is_tgi_stream_frame, original_response_is_event_stream,
-    parse_sse_data_frames_checked, split_sse_line_terminator, sse_data_payloads_are_ambiguous,
-    sse_lines_inclusive, strip_sse_boms,
+    AnthropicEvent, SseEventName, SseReassembler, SseTextKind, is_cohere_v2_stream_frame,
+    is_responses_text_delta, is_responses_tool_input_delta, is_text_event_stream_media_type,
+    is_tgi_stream_frame, original_response_is_event_stream, parse_sse_data_frames_checked,
+    split_sse_line_terminator, sse_data_payloads_are_ambiguous, sse_lines_inclusive,
+    strip_sse_boms,
 };
 use super::utils::synthetic_response::{
     request_method_omits_response_body, synthetic_response_omits_body,
@@ -335,11 +348,11 @@ fn parse_allowlist(config: &Value) -> Result<PiiAllowlist, String> {
                     "ai_response_guard: `allowlist.patterns[{idx}]` must be a non-empty string"
                 ));
             };
-            // Compile the operator text on its own first, so it cannot close the
+            // Parse the operator text on its own first, so it cannot close the
             // anchoring group (`a)|(b`) and turn a whole-match rule into a
             // substring rule.
             let source = format!("^(?:{pattern})$");
-            if Regex::new(pattern).is_err() || Regex::new(&source).is_err() {
+            if config_pattern::check(pattern).is_err() || config_pattern::check(&source).is_err() {
                 return Err(format!(
                     "ai_response_guard: `allowlist.patterns[{idx}]` is invalid or too complex"
                 ));
@@ -347,7 +360,7 @@ fn parse_allowlist(config: &Value) -> Result<PiiAllowlist, String> {
             anchored.push(source);
         }
         if !anchored.is_empty() {
-            allowlist.patterns = Some(RegexSet::new(anchored).map_err(|_| {
+            allowlist.patterns = Some(config_pattern::compile_set(&anchored).map_err(|_| {
                 "ai_response_guard: `allowlist.patterns` set is invalid or too complex".to_string()
             })?);
         }
@@ -667,6 +680,16 @@ enum ScanMode {
     All,
 }
 
+/// The texts read out of one stream.
+struct StreamTexts {
+    /// The completion texts, then what the tools the provider ran returned.
+    texts: Vec<String>,
+    /// How many of `texts`, from the front, are completion texts.
+    completion_texts: usize,
+    /// Whether `texts` covers everything a client reads from the stream.
+    fully_reassembled: bool,
+}
+
 pub struct AiResponseGuard {
     instance_id: u64,
     action: GuardAction,
@@ -841,7 +864,7 @@ impl AiResponseGuard {
 
         for name in &pii_pattern_names {
             if let Some(regex_str) = builtin_pii_pattern(name) {
-                match Regex::new(regex_str) {
+                match config_pattern::compile_builtin(regex_str) {
                     Ok(regex) => {
                         let full_name = format!("pii:{}", name);
                         let placeholder = render_placeholder(&redaction_template, &full_name)?;
@@ -895,7 +918,7 @@ impl AiResponseGuard {
                 check_custom_pattern_name("custom_pii_patterns", idx, name)?;
                 let regex_str =
                     required_non_empty_string(entry, "custom_pii_patterns", idx, "regex")?;
-                match Regex::new(regex_str) {
+                match config_pattern::compile(regex_str) {
                     Ok(regex) => {
                         // A pattern that matches the empty string inserts its
                         // placeholder at every position (redact) or matches
@@ -942,7 +965,7 @@ impl AiResponseGuard {
                 }
                 // Treat as case-insensitive literal match
                 let escaped = regex::escape(phrase_str);
-                match Regex::new(&format!("(?i){}", escaped)) {
+                match config_pattern::compile(&format!("(?i){}", escaped)) {
                     Ok(regex) => {
                         // Never derive a public identifier from the literal: the
                         // identifier appears in placeholders, metadata, logs,
@@ -991,7 +1014,7 @@ impl AiResponseGuard {
                 let name = required_non_empty_string(entry, "blocked_patterns", idx, "name")?;
                 check_custom_pattern_name("blocked_patterns", idx, name)?;
                 let regex_str = required_non_empty_string(entry, "blocked_patterns", idx, "regex")?;
-                match Regex::new(regex_str) {
+                match config_pattern::compile(regex_str) {
                     Ok(regex) => {
                         if regex.is_match("") {
                             return Err(format!(
@@ -1083,13 +1106,16 @@ impl AiResponseGuard {
             .iter()
             .chain(blocked_phrases.iter())
             .any(|pattern| pattern.needs_confirmation(&allowlist));
-        let detection_set = RegexSet::new(
-            pii_patterns
-                .iter()
-                .chain(blocked_phrases.iter())
-                .map(|p| p.regex.as_str()),
-        )
-        .map_err(|_| {
+        let detection_sources: Vec<&str> = pii_patterns
+            .iter()
+            .chain(blocked_phrases.iter())
+            .map(|p| p.regex.as_str())
+            .collect();
+        // The built-ins come first, one source each.
+        let detection_set = PatternSet::new(&detection_sources)
+            .builtin(&vec![true; pii_pattern_names.len()])
+            .compile()
+            .map_err(|_| {
             "ai_response_guard: `pii_patterns` / `custom_pii_patterns` / `blocked_phrases` / `blocked_patterns` detection set is invalid or too complex"
                 .to_string()
         })?;
@@ -1193,157 +1219,39 @@ impl AiResponseGuard {
     /// `input`, a Gemini `functionCall`'s `args`) contributes its decoded
     /// tokens the same way.
     ///
-    /// The last two arms cover the shapes that are not an OpenAI-style object:
-    /// Cohere v1's top-level `text` / echoed `chat_history[]`, and Hugging Face
-    /// TGI, whose completion document has no object root at all.
+    /// A document that is one JSON array of stream frames (Gemini
+    /// `streamGenerateContent` without `alt=sse`) contributes every frame's own
+    /// texts plus the texts a client assembles across frames, so a value split
+    /// between two frames is seen whole.
     fn extract_completion_texts<'a>(&self, json: &'a Value) -> Vec<Cow<'a, str>> {
         let mut texts = Vec::new();
-
-        // OpenAI chat/completions, including multimodal content parts, refusal
-        // strings, and tool calls. Buffered delta-shaped payloads use the same
-        // selectors.
-        if let Some(choices) = json.get("choices").and_then(|c| c.as_array()) {
-            for choice in choices {
-                collect_string_value(choice.get("text"), &mut texts);
-                for container in [choice.get("message"), choice.get("delta")]
-                    .into_iter()
-                    .flatten()
-                {
-                    collect_content_value(container.get("content"), &mut texts);
-                    collect_string_value(container.get("refusal"), &mut texts);
-                    // Chat-dialect reasoning text (DeepSeek / vLLM
-                    // `reasoning_content`, OpenRouter `reasoning`) is delivered
-                    // to the client beside `content`.
-                    collect_string_value(container.get("reasoning_content"), &mut texts);
-                    collect_string_value(container.get("reasoning"), &mut texts);
-                    collect_function_value(container.get("function_call"), &mut texts);
-                    if let Some(tool_calls) = container.get("tool_calls").and_then(Value::as_array)
-                    {
-                        for tool_call in tool_calls {
-                            collect_function_value(tool_call.get("function"), &mut texts);
-                        }
-                    }
-                }
+        match stream_frame_array(json) {
+            Some(frames) => {
+                self.extract_record_texts(frames, &mut texts);
+            }
+            None => {
+                collect_document_texts(json, &mut texts);
+                collect_side_texts(json, &mut texts);
             }
         }
-
-        // OpenAI Responses API buffered output.
-        collect_string_value(json.get("output_text"), &mut texts);
-        if let Some(output) = json.get("output").and_then(Value::as_array) {
-            for item in output {
-                collect_string_value(item.get("name"), &mut texts);
-                collect_argument_value(item.get("arguments"), &mut texts);
-                collect_content_value(item.get("content"), &mut texts);
-                // A `reasoning` item's `summary[]` parts are client-visible
-                // `summary_text` strings.
-                collect_content_value(item.get("summary"), &mut texts);
-            }
-        }
-
-        // Amazon Bedrock Converse: output.message.content[].text. Here `output`
-        // is an object, not the Responses API array handled just above, so
-        // `Value::get` on a key cannot confuse the two shapes. Converse content
-        // blocks carry no `type` discriminator, which `content_part_text`
-        // already accepts.
-        if let Some(message) = json.get("output").and_then(|output| output.get("message")) {
-            collect_content_value(message.get("content"), &mut texts);
-            // Converse blocks that are not text: a `toolUse` block's invoked
-            // `name` and decoded `input` document (executable content), and a
-            // `reasoningContent` block's `reasoningText.text`.
-            if let Some(blocks) = message.get("content").and_then(Value::as_array) {
-                for block in blocks {
-                    if let Some(tool_use) = block.get("toolUse") {
-                        collect_string_value(tool_use.get("name"), &mut texts);
-                        collect_decoded_argument_value(tool_use.get("input"), &mut texts);
-                    }
-                    collect_string_value(
-                        block
-                            .get("reasoningContent")
-                            .and_then(|reasoning| reasoning.get("reasoningText"))
-                            .and_then(|reasoning| reasoning.get("text")),
-                        &mut texts,
-                    );
-                }
-            }
-        }
-
-        // Anthropic: content[].text, joining adjacent text blocks.
-        if let Some(content) = json.get("content").and_then(|c| c.as_array()) {
-            push_joined_adjacent_texts(
-                content.iter().map(|block| {
-                    if block.get("type").and_then(|t| t.as_str()) == Some("text") {
-                        block.get("text").and_then(|t| t.as_str())
-                    } else {
-                        None
-                    }
-                }),
-                &mut texts,
-            );
-            // Anthropic tool-use blocks: the invoked `name` and the `input`
-            // document the client executes. Both are model-authored and
-            // client-visible, and `input` is executable content — a leaked
-            // account number in a tool argument reaches the tool caller just as
-            // surely as one in prose. Read untyped, exactly as
-            // `ai_semantic_firewall`'s `$.content[*].name` / `$.content[*].input`
-            // are, so the `tool_use` / `server_tool_use` / `mcp_tool_use`
-            // spellings (and any added later) are all covered. One level: a
-            // block contributes its own two fields and nothing recurses back
-            // into the content array.
-            for block in content {
-                collect_string_value(block.get("name"), &mut texts);
-                collect_decoded_argument_value(block.get("input"), &mut texts);
-                // Extended-thinking blocks carry the model's reasoning in
-                // `thinking`; it is delivered to the client like prose.
-                collect_string_value(block.get("thinking"), &mut texts);
-            }
-        }
-
-        // Google Gemini: candidates[].content.parts[].text, joined per candidate.
-        if let Some(candidates) = json.get("candidates").and_then(|c| c.as_array()) {
-            for candidate in candidates {
-                if let Some(parts) = candidate
-                    .get("content")
-                    .and_then(|c| c.get("parts"))
-                    .and_then(|p| p.as_array())
-                {
-                    push_joined_adjacent_texts(
-                        parts
-                            .iter()
-                            .map(|part| part.get("text").and_then(|t| t.as_str())),
-                        &mut texts,
-                    );
-                    // Gemini's spelling of a tool call: the invoked name plus
-                    // the `args` document, which arrives already decoded rather
-                    // than as the serialized string OpenAI and Anthropic use.
-                    // The streamed path has reassembled both since #4905; this
-                    // is the buffered `generateContent` counterpart.
-                    for part in parts {
-                        let Some(call) = part.get("functionCall") else {
-                            continue;
-                        };
-                        collect_string_value(call.get("name"), &mut texts);
-                        collect_decoded_argument_value(call.get("args"), &mut texts);
-                    }
-                }
-            }
-        }
-
-        // Amazon Bedrock Titan text generation: `results[].outputText`. One
-        // level — a result contributes its own completion string.
-        if let Some(results) = json.get("results").and_then(Value::as_array) {
-            for result in results {
-                collect_string_value(result.get("outputText"), &mut texts);
-            }
-        }
-
-        // Ollama `/api/generate`: the whole completion is the top-level
-        // `response` string.
-        collect_string_value(json.get("response"), &mut texts);
-
-        collect_cohere_completion_texts(json, &mut texts);
-        collect_tgi_generated_texts(json, &mut texts);
-
         texts
+    }
+
+    /// Collect the completion texts of a stream delivered as JSON records: each
+    /// record read as a document of its own, then the texts assembled across
+    /// records. Returns whether the assembled texts cover the whole stream.
+    fn extract_record_texts<'a>(
+        &self,
+        records: &'a [Value],
+        texts: &mut Vec<Cow<'a, str>>,
+    ) -> bool {
+        for record in records {
+            collect_document_texts(record, texts);
+        }
+        // Array frames and records carry no SSE `event:` line.
+        let assembled = self.extract_sse_completion_texts_checked(records, &[]);
+        texts.extend(assembled.texts.into_iter().map(Cow::Owned));
+        assembled.fully_reassembled
     }
 
     /// Detect content matches against all patterns. Returns names of detected matches.
@@ -1418,6 +1326,11 @@ impl AiResponseGuard {
         let mut texts: Vec<Cow<'_, str>> = Vec::new();
         collect_decoded_json_strings_outside_structural(json, &mut texts);
         collect_decoded_argument_tokens(json, &mut texts);
+        // A JSON array of stream frames holds a value split between two frames
+        // in neither string; only the assembled text does.
+        if let Some(frames) = stream_frame_array(json) {
+            self.extract_record_texts(frames, &mut texts);
+        }
         for text in &texts {
             self.mark_hits(text.as_ref(), &mut hit);
         }
@@ -1499,7 +1412,9 @@ impl AiResponseGuard {
         // decoded frame. In particular, Responses API argument deltas are a
         // serialized JSON document that may span events; only reassembly can
         // expose JSON escapes such as `\u0040` to the detector.
-        let (accumulated, _) = self.extract_sse_completion_texts_checked(frames, events);
+        let accumulated = self
+            .extract_sse_completion_texts_checked(frames, events)
+            .texts;
         for text in &accumulated {
             self.mark_hits(text, &mut hit);
         }
@@ -1725,6 +1640,17 @@ impl AiResponseGuard {
         let mut texts: Vec<Cow<'_, str>> = Vec::new();
         collect_decoded_json_strings(&redacted, &mut texts);
         collect_decoded_argument_tokens(&redacted, &mut texts);
+        // A match that spans two stream frames of an array document survives a
+        // string-by-string redaction. The joined copies are charged before the
+        // strip scratch is sized.
+        if let Some(frames) = stream_frame_array(&redacted) {
+            let before = texts.len();
+            self.extract_record_texts(frames, &mut texts);
+            let joined = owned_text_capacity(texts.iter().skip(before));
+            if !ledger.try_charge(joined) {
+                return true;
+            }
+        }
         for text in &texts {
             match self.text_residual_bounded(text.as_ref().as_bytes(), ledger.room()) {
                 Some(true) => return true,
@@ -1785,14 +1711,7 @@ impl AiResponseGuard {
         let texts = self.extract_completion_texts(&redacted);
         // Owned extraction joins are resident beside the clone; charge them
         // before stripping so the scratch cannot stack on top unaccounted.
-        let owned_capacity: usize = texts
-            .iter()
-            .map(|text| match text {
-                Cow::Owned(owned) => owned.capacity(),
-                Cow::Borrowed(_) => 0,
-            })
-            .fold(0usize, usize::saturating_add);
-        if !ledger.try_charge(owned_capacity) {
+        if !ledger.try_charge(owned_text_capacity(texts.iter())) {
             return true;
         }
         texts.iter().any(|text| {
@@ -1876,7 +1795,9 @@ impl AiResponseGuard {
         }
         let (mut frames, events) = (parsed.frames, parsed.events);
         if self.scan_mode == ScanMode::Content {
-            let (accumulated, _) = self.extract_sse_completion_texts_checked(&frames, &events);
+            let accumulated = self
+                .extract_sse_completion_texts_checked(&frames, &events)
+                .texts;
             return accumulated.iter().any(|text| {
                 !matches!(
                     self.text_residual_bounded(text.as_bytes(), scratch_room),
@@ -1889,7 +1810,9 @@ impl AiResponseGuard {
         // present. Structural masking is only for the decoded-token and raw
         // residual passes; doing it first would hide Responses delta kinds and
         // let a match split across their argument events escape this re-scan.
-        let (accumulated, _) = self.extract_sse_completion_texts_checked(&frames, &events);
+        let accumulated = self
+            .extract_sse_completion_texts_checked(&frames, &events)
+            .texts;
 
         for frame in &mut frames {
             blank_top_level_structural_scalars(frame);
@@ -1950,14 +1873,68 @@ impl AiResponseGuard {
         }
         if let Some(parts) = value.as_array_mut() {
             for part in parts {
-                if let Some(text) = part.get_mut("text") {
-                    self.redact_string_value(text, budget);
-                }
-                if let Some(refusal) = part.get_mut("refusal") {
-                    self.redact_string_value(refusal, budget);
-                }
+                self.redact_content_part(part, budget);
             }
         }
+    }
+
+    fn redact_content_part(&self, part: &mut Value, budget: &RedactionBudget) {
+        for name in CONTENT_PART_TEXT_MEMBERS {
+            if let Some(text) = part.get_mut(*name) {
+                self.redact_string_value(text, budget);
+            }
+        }
+        if let Some(thinking) = part.get_mut("thinking") {
+            self.redact_content_value(thinking, budget);
+        }
+    }
+
+    /// Mirror of `collect_output_item` and `collect_item_side_texts`.
+    fn redact_output_item(&self, item: &mut Value, budget: &RedactionBudget) {
+        visit_output_item_fields_mut(item, &mut |field, _, value| match field {
+            OutputItemField::ToolName => self.redact_string_value(value, budget),
+            OutputItemField::ToolInput if value.is_string() => {
+                self.redact_arguments_value(value, budget);
+            }
+            OutputItemField::ToolInput => self.redact_decoded_arguments_value(value, budget),
+            OutputItemField::ToolResult => visit_tool_result_strings_mut(value, &mut |text| {
+                self.redact_tool_result_string(text, budget);
+            }),
+            OutputItemField::ToolDefinitions => visit_tool_descriptions_mut(value, &mut |text| {
+                self.redact_string_value(text, budget);
+            }),
+            OutputItemField::Parts => {
+                self.redact_content_value(value, budget);
+                for part in value.as_array_mut().into_iter().flatten() {
+                    self.redact_part_annotations(part, budget);
+                }
+            }
+        });
+    }
+
+    fn redact_part_annotations(&self, part: &mut Value, budget: &RedactionBudget) {
+        let annotations = part.get_mut("annotations").and_then(Value::as_array_mut);
+        for annotation in annotations.into_iter().flatten() {
+            self.redact_annotation(annotation, budget);
+        }
+    }
+
+    fn redact_annotation(&self, annotation: &mut Value, budget: &RedactionBudget) {
+        visit_annotation_texts_mut(annotation, &mut |text| {
+            self.redact_string_value(text, budget);
+        });
+    }
+
+    /// Redact one string of a tool result.
+    ///
+    /// Such a string is often a JSON document, so its decoded strings are
+    /// rewritten first, as for tool input. The second pass rewrites a match in a
+    /// number or a member name: nothing runs a tool result, so it may stop being
+    /// valid JSON, and a common value such as a ten-digit timestamp must not turn
+    /// a redactable response into a refusal.
+    fn redact_tool_result_string(&self, value: &mut Value, budget: &RedactionBudget) {
+        self.redact_arguments_value(value, budget);
+        self.redact_string_value(value, budget);
     }
 
     fn redact_function_value(&self, value: &mut Value, budget: &RedactionBudget) {
@@ -2076,64 +2053,61 @@ impl AiResponseGuard {
         });
     }
 
+    /// Redact every model-authored field of one assistant message: the fields
+    /// `collect_document_texts` reads, through the same shared walk.
     fn redact_message_like(&self, value: &mut Value, budget: &RedactionBudget) {
-        if let Some(content) = value.get_mut("content") {
-            self.redact_content_value(content, budget);
-        }
-        if let Some(refusal) = value.get_mut("refusal") {
-            self.redact_string_value(refusal, budget);
-        }
-        for reasoning_key in ["reasoning_content", "reasoning"] {
-            if let Some(reasoning) = value.get_mut(reasoning_key) {
-                self.redact_string_value(reasoning, budget);
+        visit_message_fields_mut(value, &mut |field, value| match field {
+            MessageField::Content => self.redact_content_value(value, budget),
+            MessageField::Text | MessageField::ToolName => self.redact_string_value(value, budget),
+            MessageField::ToolArguments if value.is_string() => {
+                self.redact_arguments_value(value, budget);
             }
-        }
-        if let Some(function_call) = value.get_mut("function_call") {
-            self.redact_function_value(function_call, budget);
-        }
-        if let Some(tool_calls) = value.get_mut("tool_calls").and_then(Value::as_array_mut) {
-            for tool_call in tool_calls {
-                if let Some(function) = tool_call.get_mut("function") {
-                    self.redact_function_value(function, budget);
-                }
+            MessageField::ToolArguments | MessageField::Document => {
+                self.redact_decoded_arguments_value(value, budget);
             }
-        }
+        });
     }
 
-    /// Redact content in supported AI response JSON shapes.
+    /// Redact content in supported AI response JSON shapes. Field-for-field
+    /// mirror of `collect_document_texts`.
+    ///
+    /// A document that is one JSON array of stream frames is rewritten frame by
+    /// frame. A match that exists only ACROSS frames is not rewritable in any
+    /// single frame and fails closed through the residual re-scan.
     fn redact_response_json(&self, json: &mut Value, budget: &RedactionBudget) {
+        if stream_frame_array(json).is_some() {
+            if let Some(frames) = json.as_array_mut() {
+                for frame in frames {
+                    self.redact_document_json(frame, budget);
+                }
+            }
+            return;
+        }
+        self.redact_document_json(json, budget);
+    }
+
+    fn redact_document_json(&self, json: &mut Value, budget: &RedactionBudget) {
         if let Some(choices) = json.get_mut("choices").and_then(Value::as_array_mut) {
             for choice in choices {
                 if let Some(text) = choice.get_mut("text") {
                     self.redact_string_value(text, budget);
                 }
-                if let Some(message) = choice.get_mut("message") {
-                    self.redact_message_like(message, budget);
-                }
-                if let Some(delta) = choice.get_mut("delta") {
-                    self.redact_message_like(delta, budget);
-                }
             }
         }
+        visit_assistant_messages_mut(json, &mut |message| {
+            self.redact_message_like(message, budget);
+        });
 
         if let Some(output_text) = json.get_mut("output_text") {
             self.redact_string_value(output_text, budget);
         }
         if let Some(output) = json.get_mut("output").and_then(Value::as_array_mut) {
             for item in output {
-                if let Some(name) = item.get_mut("name") {
-                    self.redact_string_value(name, budget);
-                }
-                if let Some(arguments) = item.get_mut("arguments") {
-                    self.redact_arguments_value(arguments, budget);
-                }
-                if let Some(content) = item.get_mut("content") {
-                    self.redact_content_value(content, budget);
-                }
-                if let Some(summary) = item.get_mut("summary") {
-                    self.redact_content_value(summary, budget);
-                }
+                self.redact_output_item(item, budget);
             }
+        }
+        if let Some(message) = response_error_message_mut(json) {
+            self.redact_string_value(message, budget);
         }
 
         // Amazon Bedrock Converse: output.message.content[].text, plus a
@@ -2230,21 +2204,39 @@ impl AiResponseGuard {
             }
         }
 
-        // Ollama `/api/generate`: the top-level `response` completion string.
-        if let Some(response) = json.get_mut("response") {
-            self.redact_string_value(response, budget);
+        // Whole completions held in one root member: Ollama `/api/generate`
+        // (`response`, `thinking`), Hugging Face TGI `/generate`
+        // (`generated_text`), and Bedrock Meta Llama (`generation`).
+        for name in ["response", "thinking", "generated_text", "generation"] {
+            if let Some(text) = json.get_mut(name) {
+                self.redact_string_value(text, budget);
+            }
         }
 
-        // Cohere v1: top-level `text` and the echoed `chat_history[].message`
-        // turns. Field-for-field mirror of `collect_cohere_completion_texts`.
+        // Bedrock Mistral `outputs[].text` and Cohere `generations[].text`.
+        for results in ["outputs", "generations"] {
+            if let Some(results) = json.get_mut(results).and_then(Value::as_array_mut) {
+                for result in results {
+                    if let Some(text) = result.get_mut("text") {
+                        self.redact_string_value(text, budget);
+                    }
+                }
+            }
+        }
+
+        // Cohere v1: top-level `text`, the requested tool calls, and the echoed
+        // `chat_history[]` turns. Field-for-field mirror of
+        // `collect_cohere_completion_texts`.
         if let Some(text) = json.get_mut("text") {
             self.redact_string_value(text, budget);
         }
+        self.redact_cohere_tool_calls(json, budget);
         if let Some(history) = json.get_mut("chat_history").and_then(Value::as_array_mut) {
             for turn in history {
                 if let Some(message) = turn.get_mut("message") {
                     self.redact_string_value(message, budget);
                 }
+                self.redact_cohere_tool_calls(turn, budget);
             }
         }
 
@@ -2255,6 +2247,21 @@ impl AiResponseGuard {
                 if let Some(generated) = item.get_mut("generated_text") {
                     self.redact_string_value(generated, budget);
                 }
+            }
+        }
+    }
+
+    /// Mirror of `collect_cohere_tool_calls`.
+    fn redact_cohere_tool_calls(&self, turn: &mut Value, budget: &RedactionBudget) {
+        let Some(tool_calls) = turn.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+            return;
+        };
+        for call in tool_calls {
+            if let Some(name) = call.get_mut("name") {
+                self.redact_string_value(name, budget);
+            }
+            if let Some(parameters) = call.get_mut("parameters") {
+                self.redact_decoded_arguments_value(parameters, budget);
             }
         }
     }
@@ -2366,6 +2373,11 @@ impl AiResponseGuard {
             || self.max_completion_length > 0
     }
 
+    /// Whether some configured rule reads the completion text itself.
+    fn reads_completion_texts(&self) -> bool {
+        self.detection_pattern_count > 0 || self.max_completion_length > 0
+    }
+
     fn respond_to_uninspectable(
         &self,
         ctx: &mut RequestContext,
@@ -2415,9 +2427,11 @@ impl AiResponseGuard {
     /// Extract and concatenate completion texts from parsed SSE frames.
     ///
     /// Handles the streaming formats:
-    /// - OpenAI: `choices[].delta.content` keyed by choice `index`, plus
-    ///   legacy `function_call` name/argument deltas and `delta.refusal`
-    /// - OpenAI Responses: reassembler deltas plus `response.refusal.delta`
+    /// - OpenAI: `choices[].delta.content` keyed by choice `index`, the
+    ///   refusal, reasoning, and transcript beside it, and legacy
+    ///   `function_call` name/argument deltas
+    /// - OpenAI Responses: output text, refusal, reasoning, transcript, and
+    ///   tool input deltas, per output and part index
     /// - Anthropic: the Messages event protocol, reassembled per content-block
     ///   `index` by the shared reassembler into `$.content[*].text` prose and
     ///   `$.content[*].input` tool-use argument JSON
@@ -2428,9 +2442,19 @@ impl AiResponseGuard {
     /// - Hugging Face TGI: `/generate_stream` frames, whose `token.text`
     ///   fragments the shared reassembler concatenates into the buffered
     ///   document's `$[*].generated_text`
+    /// - Cohere v2: `/v2/chat` events, reassembled by the shared reassembler
+    ///   into the buffered `message` document's content, tool plan, tool calls,
+    ///   and citation sources
+    /// - Cohere v1 and Ollama: `text`, `response`, and `message.content`
+    ///   fragments, concatenated by [`RecordTextAssembler`]
     ///
-    /// Returns one accumulated `String` per choice/block index, ordered by
-    /// index (BTreeMap keeps output deterministic across runs). Accumulated
+    /// An event that repeats finished output beside its fragments (a Responses
+    /// API `*.done` or `response.completed` event, a Cohere v1 `stream-end`)
+    /// contributes that output as texts of its own. What a tool the provider ran
+    /// returned arrives only in those events.
+    ///
+    /// Returns one accumulated `String` per field and choice/block index, in the
+    /// order the stream opened them within each field. Accumulated
     /// tool/function argument strings additionally contribute their decoded
     /// JSON tokens so escapes cannot hide content from detection.
     ///
@@ -2455,148 +2479,31 @@ impl AiResponseGuard {
         &self,
         frames: &[Value],
         events: &[Option<SseEventName>],
-    ) -> (Vec<String>, bool) {
-        let mut reassembler = SseReassembler::default();
-        let mut provider_texts: std::collections::BTreeMap<(u8, usize), String> =
-            std::collections::BTreeMap::new();
-        // Same per-family live-key ceiling the shared reassembler applies, so
-        // provider-chosen indexes cannot grow these side accumulators either.
-        let mut provider_key_counts = [0usize; PROVIDER_TEXT_KINDS];
-        let mut provider_overflow = false;
+    ) -> StreamTexts {
+        let mut reassembler = SseReassembler::with_extended_provider_shapes();
+        // Fragments of the dialects that name no event in `type`: Cohere v1
+        // (over either framing) and Ollama.
+        let mut records = RecordTextAssembler::default();
+        // Output a stream event hands over whole rather than in fragments.
+        let mut finished: Vec<Cow<'_, str>> = Vec::new();
+        let mut side_texts: Vec<Cow<'_, str>> = Vec::new();
 
         for (frame_index, frame) in frames.iter().enumerate() {
             // Shared OpenAI chat/completions + Responses API + Anthropic
-            // Messages + Gemini `streamGenerateContent` reassembly covers
-            // prose, tool/function names and arguments, Responses deltas,
-            // Anthropic content blocks, and Gemini candidate parts.
+            // Messages + Gemini `streamGenerateContent` + Cohere v2 `/v2/chat`
+            // reassembly covers prose, the refusal, reasoning, and transcript
+            // beside it, tool/function names and arguments (legacy
+            // `function_call` included), Responses deltas, Anthropic content
+            // blocks, Gemini candidate parts, and Cohere events.
             let event = events.get(frame_index).copied().flatten();
             reassembler.push_event_frame(event, frame);
-
-            // Legacy Chat Completions streamed `function_call` before the
-            // indexed `tool_calls` shape. Keep name and arguments in separate
-            // accumulators so neither field can hide a cross-frame match.
-            // Chat refusal deltas (`delta.refusal`) are client-visible text
-            // and accumulate the same way.
-            if let Some(choices) = frame.get("choices").and_then(Value::as_array) {
-                for (position, choice) in choices.iter().enumerate() {
-                    let index = choice
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .and_then(|value| usize::try_from(value).ok())
-                        .unwrap_or(position);
-                    if let Some(function_call) = choice
-                        .get("delta")
-                        .and_then(|delta| delta.get("function_call"))
-                    {
-                        if let Some(name) = function_call.get("name").and_then(Value::as_str) {
-                            bounded_provider_text(
-                                &mut provider_texts,
-                                &mut provider_key_counts,
-                                &mut provider_overflow,
-                                2,
-                                index,
-                            )
-                            .push_str(name);
-                        }
-                        if let Some(arguments) =
-                            function_call.get("arguments").and_then(Value::as_str)
-                        {
-                            bounded_provider_text(
-                                &mut provider_texts,
-                                &mut provider_key_counts,
-                                &mut provider_overflow,
-                                3,
-                                index,
-                            )
-                            .push_str(arguments);
-                        }
-                    }
-                    if let Some(refusal) = choice
-                        .get("delta")
-                        .and_then(|delta| delta.get("refusal"))
-                        .and_then(Value::as_str)
-                    {
-                        bounded_provider_text(
-                            &mut provider_texts,
-                            &mut provider_key_counts,
-                            &mut provider_overflow,
-                            4,
-                            index,
-                        )
-                        .push_str(refusal);
-                    }
-                    // Chat-dialect reasoning deltas (`reasoning_content`,
-                    // `reasoning`) are client-visible like `content`.
-                    for (kind, key) in [(0u8, "reasoning_content"), (1u8, "reasoning")] {
-                        if let Some(reasoning) = choice
-                            .get("delta")
-                            .and_then(|delta| delta.get(key))
-                            .and_then(Value::as_str)
-                        {
-                            bounded_provider_text(
-                                &mut provider_texts,
-                                &mut provider_key_counts,
-                                &mut provider_overflow,
-                                kind,
-                                index,
-                            )
-                            .push_str(reasoning);
-                        }
-                    }
-                }
-            }
-
-            // Responses API refusal deltas (`response.refusal.delta`) carry a
-            // client-visible refusal string outside the reassembler's coverage.
-            if frame
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|event_type| event_type.ends_with("refusal.delta"))
-                && let Some(delta) = frame.get("delta").and_then(Value::as_str)
-            {
-                let index = frame
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or(0);
-                bounded_provider_text(
-                    &mut provider_texts,
-                    &mut provider_key_counts,
-                    &mut provider_overflow,
-                    5,
-                    index,
-                )
-                .push_str(delta);
-            }
-
-            // Responses API reasoning deltas (`response.reasoning_summary_text.delta`,
-            // `response.reasoning_text.delta`) stream a reasoning item's
-            // client-visible text.
-            if frame
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(is_responses_reasoning_delta)
-                && let Some(delta) = frame.get("delta").and_then(Value::as_str)
-            {
-                let index = frame
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or(0);
-                bounded_provider_text(
-                    &mut provider_texts,
-                    &mut provider_key_counts,
-                    &mut provider_overflow,
-                    6,
-                    index,
-                )
-                .push_str(delta);
-            }
+            records.push_frame(frame);
+            collect_finished_frame_texts(frame, &mut finished);
+            collect_side_texts(frame, &mut side_texts);
         }
 
         let mut texts: Vec<String> = Vec::new();
-        let mut fully_reassembled =
-            !reassembler.provider_stream_uninspectable() && !provider_overflow;
+        let mut fully_reassembled = !reassembler.provider_stream_uninspectable();
         for sse_text in reassembler.into_texts() {
             if matches!(
                 sse_text.kind,
@@ -2604,6 +2511,8 @@ impl AiResponseGuard {
                     | SseTextKind::ResponsesArguments
                     | SseTextKind::AnthropicToolInput
                     | SseTextKind::GeminiFunctionCallArgs
+                    | SseTextKind::ChatFunctionCallArguments
+                    | SseTextKind::CohereToolArguments
             ) {
                 // A reassembled argument document with duplicate members is
                 // read collapsed by the decoded pass but executed by the tool
@@ -2615,18 +2524,22 @@ impl AiResponseGuard {
             }
             texts.push(sse_text.text);
         }
-        for ((kind, _), text) in provider_texts {
-            // Kind 3 accumulates legacy `function_call.arguments`, which is
-            // nested JSON like the reassembler's tool-call arguments.
-            if kind == 3 {
-                if crate::util::json_dup_keys::str_ambiguity(&text).is_some() {
-                    fully_reassembled = false;
-                }
+        fully_reassembled &= records.complete();
+        for (field, text) in records.into_texts() {
+            if field.is_tool_arguments() {
+                fully_reassembled &= crate::util::json_dup_keys::str_ambiguity(&text).is_none();
                 append_decoded_argument_texts(&text, &mut texts);
             }
             texts.push(text);
         }
-        (texts, fully_reassembled)
+        texts.extend(finished.into_iter().map(Cow::into_owned));
+        let completion_texts = texts.len();
+        texts.extend(side_texts.into_iter().map(Cow::into_owned));
+        StreamTexts {
+            texts,
+            completion_texts,
+            fully_reassembled,
+        }
     }
 
     /// Redact content fields in a single parsed SSE frame.
@@ -2648,27 +2561,46 @@ impl AiResponseGuard {
                 if let Some(text) = choice.get_mut("text") {
                     self.redact_string_value(text, budget);
                 }
-                if let Some(delta) = choice.get_mut("delta") {
-                    self.redact_message_like(delta, budget);
+                for container in ["delta", "message"] {
+                    if let Some(message) = choice.get_mut(container) {
+                        self.redact_message_like(message, budget);
+                    }
                 }
             }
         }
 
-        let (is_responses_delta, is_responses_arguments_delta) = frame
+        // Output an event repeats whole: mirror of `collect_finished_frame_texts`.
+        visit_responses_event_fields_mut(frame, &mut |field, _, value| match field {
+            ResponsesEventField::Text => self.redact_string_value(value, budget),
+            ResponsesEventField::Arguments => self.redact_arguments_value(value, budget),
+            ResponsesEventField::Part => {
+                self.redact_content_part(value, budget);
+                self.redact_part_annotations(value, budget);
+            }
+            ResponsesEventField::Item => self.redact_output_item(value, budget),
+            ResponsesEventField::Annotation => self.redact_annotation(value, budget),
+        });
+        if cohere_v1_event_type(frame).is_some() {
+            self.redact_document_json(frame, budget);
+        }
+        if let Some(response) = embedded_response_document_mut(frame) {
+            self.redact_document_json(response, budget);
+        }
+
+        let (is_responses_text, is_responses_tool_input) = frame
             .get("type")
             .and_then(Value::as_str)
             .map(|event_type| {
                 (
-                    event_type.ends_with("output_text.delta")
-                        || event_type.ends_with("function_call_arguments.delta")
-                        || event_type.ends_with("refusal.delta")
-                        || is_responses_reasoning_delta(event_type),
-                    event_type.ends_with("function_call_arguments.delta"),
+                    is_responses_text_delta(event_type),
+                    is_responses_tool_input_delta(event_type),
                 )
             })
             .unwrap_or((false, false));
-        if is_responses_delta && let Some(delta) = frame.get_mut("delta") {
-            if is_responses_arguments_delta {
+        if (is_responses_text || is_responses_tool_input)
+            && let Some(delta) = frame.get_mut("delta")
+        {
+            if is_responses_tool_input {
                 self.redact_arguments_value(delta, budget);
             } else {
                 self.redact_string_value(delta, budget);
@@ -2755,6 +2687,37 @@ impl AiResponseGuard {
                         self.redact_decoded_arguments_value(args, budget);
                     }
                 }
+            }
+        }
+
+        // Cohere v2 `/v2/chat` events carry one fragment under `delta.message`:
+        // content text, the tool plan, a tool call's name and arguments, or a
+        // citation's sources. The same split-match rule applies.
+        if is_cohere_v2_stream_frame(frame)
+            && let Some(message) = frame
+                .get_mut("delta")
+                .and_then(|delta| delta.get_mut("message"))
+        {
+            if let Some(text) = message
+                .get_mut("content")
+                .and_then(|content| content.get_mut("text"))
+            {
+                self.redact_string_value(text, budget);
+            }
+            if let Some(plan) = message.get_mut("tool_plan") {
+                self.redact_string_value(plan, budget);
+            }
+            if let Some(function) = message
+                .get_mut("tool_calls")
+                .and_then(|call| call.get_mut("function"))
+            {
+                self.redact_function_value(function, budget);
+            }
+            if let Some(sources) = message
+                .get_mut("citations")
+                .and_then(|citation| citation.get_mut("sources"))
+            {
+                self.redact_decoded_arguments_value(sources, budget);
             }
         }
 
@@ -2847,7 +2810,9 @@ impl AiResponseGuard {
                 .detect_matches_in_decoded_sse_frames(frames, events, Some(body_str))
                 .is_empty()
         } else {
-            let (accumulated, _) = self.extract_sse_completion_texts_checked(frames, events);
+            let accumulated = self
+                .extract_sse_completion_texts_checked(frames, events)
+                .texts;
             let refs: Vec<&str> = accumulated.iter().map(String::as_str).collect();
             !self.detect_matches(&refs).is_empty()
         };
@@ -4409,6 +4374,17 @@ impl Plugin for AiResponseGuard {
         }
     }
 
+    /// An instance that can refuse a response decides what its routes return,
+    /// so a flavor view that omits it must refuse the request rather than serve
+    /// it unguarded: the client picks the flavor with its `Content-Type` or
+    /// upgrade headers, and a backend that ignores them answers with the JSON
+    /// this instance governs. Native gRPC is only refused without a `grpc`
+    /// block, which is what puts the instance on that view. A `warn`-only
+    /// instance never refuses anything.
+    fn gates_request_admission(&self) -> bool {
+        self.has_enforcing_disposition()
+    }
+
     fn requires_response_body_buffering(&self) -> bool {
         // The constructor refuses an instance without a validation rule.
         true
@@ -4504,6 +4480,24 @@ impl Plugin for AiResponseGuard {
         response_status: u16,
         response_headers: &mut HashMap<String, String>,
     ) -> PluginResult {
+        // A `grpc` block leaves the methods it does not enroll alone because
+        // this instance has no descriptor for their protobuf messages. A
+        // backend that answered in ordinary HTTP instead sent a document the
+        // HTTP rules govern, on a dispatch that never buffers it, so it is
+        // uninspectable. An enrolled method keeps its framing contract, and a
+        // gRPC response is never affected.
+        if (200..300).contains(&response_status)
+            && !synthetic_response_omits_body(&ctx.method, response_status)
+            && ctx.is_native_grpc_request()
+            && ctx.origin_answered_grpc_request_without_grpc()
+            && !self.grpc_inspection_applies(ctx)
+        {
+            return self.respond_to_uninspectable(
+                ctx,
+                "non_grpc_response_to_grpc_request",
+                "a gRPC request was answered with a response that is not gRPC",
+            );
+        }
         if !ctx.is_native_grpc_request()
             && self.should_buffer_response_body(ctx)
             && !synthetic_response_omits_body(&ctx.method, response_status)
@@ -4925,8 +4919,11 @@ impl AiResponseGuard {
                 }
             }
 
-            let (accumulated, fully_reassembled) =
-                self.extract_sse_completion_texts_checked(&frames, &events);
+            let StreamTexts {
+                texts: accumulated,
+                completion_texts,
+                fully_reassembled,
+            } = self.extract_sse_completion_texts_checked(&frames, &events);
             if !fully_reassembled {
                 // A provider stream carried something reassembly could not
                 // cover — an Anthropic event, delta type, or content-block
@@ -4940,10 +4937,27 @@ impl AiResponseGuard {
                 );
             }
 
+            // The JSON path's rule for a completion whose text is in a shape
+            // this guard does not know.
+            if accumulated.is_empty()
+                && self.scan_mode == ScanMode::Content
+                && self.reads_completion_texts()
+                && frames.iter().any(carries_unread_text)
+            {
+                let result = self.respond_to_uninspectable(
+                    ctx,
+                    "unrecognized_completion_shape",
+                    "SSE completion holds text in a shape this guard cannot read",
+                );
+                if !matches!(result, PluginResult::Continue) {
+                    return result;
+                }
+            }
+
             // Check max completion length on accumulated text
             if self.max_completion_length > 0 {
-                let refs: Vec<&str> = accumulated.iter().map(|s| s.as_str()).collect();
-                if let Some(reason) = self.check_completion_length(&refs) {
+                let completion = accumulated.get(..completion_texts).unwrap_or(&accumulated);
+                if let Some(reason) = self.check_completion_length(completion) {
                     match self.action {
                         GuardAction::Reject | GuardAction::Redact => {
                             Self::mark_rejected(ctx, reason.clone());
@@ -5015,6 +5029,17 @@ impl AiResponseGuard {
             }
 
             return self.respond_to_detection(ctx, response_status, &detected);
+        }
+
+        // --- JSON record stream (Ollama NDJSON, Cohere v1 stream+json) ---
+        //
+        // A structural rule needs ONE document, which a record stream is not:
+        // it takes the JSON path below and is refused there.
+        if is_json_records_media_type(content_type)
+            && !self.require_json
+            && self.required_fields.is_empty()
+        {
+            return self.inspect_json_records(ctx, response_status, content_type, body);
         }
 
         // Scan-all can safely inspect arbitrary UTF-8 representations as raw
@@ -5117,11 +5142,48 @@ impl AiResponseGuard {
         // Pattern detection in scan-all is handled separately below, but the
         // completion-length rule is independent of scan mode and must still
         // inspect supported completion/tool fields.
-        let texts = if self.scan_mode == ScanMode::Content || self.max_completion_length > 0 {
-            self.extract_completion_texts(&json)
-        } else {
-            Vec::new()
-        };
+        let mut texts = Vec::new();
+        // The texts beside the completion: scanned, but not limited in length.
+        let mut side_texts = Vec::new();
+        let mut covered = true;
+        match stream_frame_array(&json) {
+            Some(frames) => covered = self.extract_record_texts(frames, &mut texts),
+            None if self.scan_mode == ScanMode::Content || self.max_completion_length > 0 => {
+                collect_document_texts(&json, &mut texts);
+                collect_side_texts(&json, &mut side_texts);
+            }
+            None => {}
+        }
+        // The array form of a stream is held to the rule the SSE form is: a
+        // frame the reassembly could not fold is not evidence of a clean
+        // response.
+        if !covered {
+            let result = self.respond_to_uninspectable(
+                ctx,
+                "uninspectable_stream",
+                "response stream contains a frame this guard cannot read",
+            );
+            if !matches!(result, PluginResult::Continue) {
+                return result;
+            }
+        }
+        // A completion none of whose fields could be read, although it holds
+        // text, is a shape this guard does not know rather than a clean one.
+        if self.scan_mode == ScanMode::Content
+            && texts.is_empty()
+            && side_texts.is_empty()
+            && self.reads_completion_texts()
+            && carries_unread_text(&json)
+        {
+            let result = self.respond_to_uninspectable(
+                ctx,
+                "unrecognized_completion_shape",
+                "response completion holds text in a shape this guard cannot read",
+            );
+            if !matches!(result, PluginResult::Continue) {
+                return result;
+            }
+        }
 
         // Check max completion length
         if !texts.is_empty()
@@ -5152,6 +5214,7 @@ impl AiResponseGuard {
         let detected = if self.scan_mode == ScanMode::All {
             self.detect_matches_in_decoded_json(&json, std::str::from_utf8(body).ok())
         } else {
+            texts.append(&mut side_texts);
             self.detect_matches(&texts)
         };
 
@@ -5220,6 +5283,163 @@ impl AiResponseGuard {
         }
 
         self.respond_to_detection(ctx, response_status, &detected)
+    }
+
+    /// Inspect a response that is a sequence of JSON documents (Ollama
+    /// `application/x-ndjson`, Cohere v1 `application/stream+json`).
+    ///
+    /// Each record is read as a document of its own and the fragments are
+    /// assembled across records, because a client renders the concatenation: a
+    /// value the model emitted in two records is whole in neither. Content mode
+    /// has no in-place rewrite for a value it finds this way, so `redact`
+    /// refuses the response. Scan-all keeps its raw text redaction for a match
+    /// that lies inside one record and refuses the rest.
+    fn inspect_json_records(
+        &self,
+        ctx: &mut RequestContext,
+        response_status: u16,
+        content_type: &str,
+        body: &[u8],
+    ) -> PluginResult {
+        let parsed = parse_json_records(body, true).unwrap_or_default();
+        if !parsed.complete {
+            return self.respond_to_uninspectable(
+                ctx,
+                "invalid_json",
+                "response body is not a readable sequence of JSON records",
+            );
+        }
+        let records = parsed.records;
+        if parsed.ambiguous || records.iter().any(argument_documents_are_ambiguous) {
+            let result = self.respond_to_uninspectable(
+                ctx,
+                "ambiguous_json_document",
+                "response JSON contains duplicate object members",
+            );
+            if !matches!(result, PluginResult::Continue) {
+                return result;
+            }
+        }
+
+        let mut texts: Vec<Cow<'_, str>> = Vec::new();
+        let covered = self.extract_record_texts(&records, &mut texts);
+        // Content mode has no mapping for a stream none of whose records is a
+        // completion it knows; scan-all still reads every string of it.
+        let unmapped = texts.is_empty() && self.scan_mode == ScanMode::Content;
+        if !covered || unmapped {
+            let result = self.respond_to_uninspectable(
+                ctx,
+                if unmapped {
+                    "unsupported_response_content_type"
+                } else {
+                    "uninspectable_stream"
+                },
+                "response stream contains a record this guard cannot read",
+            );
+            if !matches!(result, PluginResult::Continue) {
+                return result;
+            }
+        }
+
+        // Every record parsed, so the body is UTF-8.
+        let raw = std::str::from_utf8(body).unwrap_or_default();
+        let over_length = if texts.is_empty() {
+            self.check_completion_length(&[raw])
+        } else {
+            self.check_completion_length(&texts)
+        };
+        if let Some(reason) = over_length {
+            if self.action != GuardAction::Warn {
+                Self::mark_rejected(ctx, reason.clone());
+                return PluginResult::Reject {
+                    status_code: 502,
+                    body: format!(
+                        r#"{{"error":"AI response guard: {}"}}"#,
+                        escape_json_string(&reason)
+                    ),
+                    headers: HashMap::new(),
+                };
+            }
+            merge_metadata_list(ctx, "ai_response_guard_warning", &reason);
+        }
+
+        if self.has_verified_redaction(ctx, body, Some(content_type)) {
+            return PluginResult::Continue;
+        }
+        if self.scan_mode == ScanMode::All {
+            for record in &records {
+                collect_decoded_json_strings_outside_structural(record, &mut texts);
+                collect_decoded_argument_tokens(record, &mut texts);
+            }
+            texts.push(Cow::Borrowed(raw));
+        }
+        let detected = self.detect_matches(&texts);
+        if detected.is_empty() {
+            return PluginResult::Continue;
+        }
+        drop(texts);
+        drop(records);
+
+        if self.action == GuardAction::Redact {
+            match self.record_redaction_leaves_residual(body, ctx.retained_response_body_ceiling())
+            {
+                None => {
+                    ctx.mark_buffered_response_capacity_refusal_pending();
+                    return PluginResult::Continue;
+                }
+                Some(true) => {
+                    debug!(
+                        "ai_response_guard: detected content in a JSON record stream cannot be redacted, rejecting response"
+                    );
+                    return self.undelivered_redaction_reject(ctx, detected.join(","));
+                }
+                Some(false) => {}
+            }
+        }
+        self.respond_to_detection(ctx, response_status, &detected)
+    }
+
+    /// Whether the text redaction the transform phase applies to a JSON record
+    /// stream would leave a match behind. `None` is a retained-memory refusal.
+    ///
+    /// Only scan-all rewrites such a body, as raw text. The rewritten records
+    /// are read again, decoded and assembled, because a JSON escape or a record
+    /// boundary inside the value hides it from the raw rewrite.
+    fn record_redaction_leaves_residual(&self, body: &[u8], ceiling: usize) -> Option<bool> {
+        if self.scan_mode != ScanMode::All {
+            return Some(true);
+        }
+        let window = crate::proxy::response_buffer_budget::ResponseTransformWindow::open(ceiling)?;
+        let ceiling = window.window_bytes();
+        let Some(redacted) = std::str::from_utf8(body)
+            .ok()
+            .and_then(|text| self.redact_text_bounded(text, ceiling))
+        else {
+            return Some(true);
+        };
+        let Some(parsed) = parse_json_records(&redacted, true).filter(|parsed| parsed.complete)
+        else {
+            return Some(true);
+        };
+        let mut texts: Vec<Cow<'_, str>> = Vec::new();
+        self.extract_record_texts(&parsed.records, &mut texts);
+        for record in &parsed.records {
+            collect_decoded_json_strings_outside_structural(record, &mut texts);
+            collect_decoded_argument_tokens(record, &mut texts);
+        }
+        // The rewritten body, its parsed records (the same order of size), and
+        // the joined copies are resident beside the strip scratch.
+        let resident = redacted
+            .capacity()
+            .saturating_mul(2)
+            .saturating_add(owned_text_capacity(texts.iter()));
+        let room = ceiling.saturating_sub(resident);
+        Some(texts.iter().any(|text| {
+            !matches!(
+                self.text_residual_bounded(text.as_ref().as_bytes(), room),
+                Some(false)
+            )
+        }))
     }
 
     /// Bind residual verification to this instance's exact output and media
@@ -5536,43 +5756,6 @@ fn merge_metadata_list(ctx: &mut RequestContext, key: &str, values: &str) {
         }
         existing.push_str(value);
     }
-}
-
-/// Number of side-accumulator kinds in `extract_sse_completion_texts_checked`:
-/// 0 chat `reasoning_content`, 1 chat `reasoning`, 2/3 legacy `function_call`
-/// name/arguments, 4 chat refusal, 5 Responses refusal, 6 Responses reasoning.
-const PROVIDER_TEXT_KINDS: usize = 7;
-
-/// Responses API event types that stream a reasoning item's text.
-fn is_responses_reasoning_delta(event_type: &str) -> bool {
-    event_type.ends_with("reasoning_summary_text.delta")
-        || event_type.ends_with("reasoning_text.delta")
-}
-
-/// Find or create one legacy `function_call` / refusal side accumulator,
-/// folding a key beyond [`MAX_OPENAI_STREAM_ACCUMULATORS`] live keys of its
-/// kind into one overflow accumulator. The text is kept for inspection; the
-/// overflow marks the stream not fully reassembled so enforcing actions fail
-/// closed, exactly as the shared reassembler's own fold does.
-fn bounded_provider_text<'a>(
-    texts: &'a mut std::collections::BTreeMap<(u8, usize), String>,
-    counts: &mut [usize; PROVIDER_TEXT_KINDS],
-    overflow: &mut bool,
-    kind: u8,
-    index: usize,
-) -> &'a mut String {
-    let slot = usize::from(kind);
-    let key = if texts.contains_key(&(kind, index)) || counts[slot] < MAX_OPENAI_STREAM_ACCUMULATORS
-    {
-        (kind, index)
-    } else {
-        *overflow = true;
-        (kind, usize::MAX)
-    };
-    if !texts.contains_key(&key) {
-        counts[slot] += 1;
-    }
-    texts.entry(key).or_default()
 }
 
 /// One `replace_all` pass with a LITERAL replacement, written through `sink`.
@@ -6172,20 +6355,287 @@ fn collect_decoded_json_strings<'a>(value: &'a Value, texts: &mut Vec<Cow<'a, st
     }
 }
 
+/// Collect all completion text strings from one response document.
+///
+/// The last arms cover the shapes that are not an OpenAI-style object: Cohere
+/// v1's top-level `text` / echoed `chat_history[]`, and Hugging Face TGI, whose
+/// completion document has no object root at all.
+///
+/// Field-for-field mirror of `redact_response_json`: a field read here and not
+/// rewritten there turns a redactable match into a refusal.
+fn collect_document_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    // OpenAI legacy completions.
+    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
+        for choice in choices {
+            collect_string_value(choice.get("text"), texts);
+        }
+    }
+
+    // Every assistant message, wherever the provider puts it: OpenAI
+    // `choices[].message` (and buffered delta-shaped payloads), Cohere v2 and
+    // Ollama `message`.
+    visit_assistant_messages(json, &mut |message| collect_message_texts(message, texts));
+
+    // OpenAI Responses API buffered output.
+    collect_string_value(json.get("output_text"), texts);
+    if let Some(output) = json.get("output").and_then(Value::as_array) {
+        for item in output {
+            collect_output_item(item, texts);
+        }
+    }
+
+    // Amazon Bedrock Converse: output.message.content[].text. Here `output`
+    // is an object, not the Responses API array handled just above, so
+    // `Value::get` on a key cannot confuse the two shapes. Converse content
+    // blocks carry no `type` discriminator, which `content_part_text`
+    // already accepts.
+    if let Some(message) = json.get("output").and_then(|output| output.get("message")) {
+        collect_content_value(message.get("content"), texts);
+        // Converse blocks that are not text: a `toolUse` block's invoked
+        // `name` and decoded `input` document (executable content), and a
+        // `reasoningContent` block's `reasoningText.text`.
+        if let Some(blocks) = message.get("content").and_then(Value::as_array) {
+            for block in blocks {
+                if let Some(tool_use) = block.get("toolUse") {
+                    collect_string_value(tool_use.get("name"), texts);
+                    collect_decoded_argument_value(tool_use.get("input"), texts);
+                }
+                collect_string_value(
+                    block
+                        .get("reasoningContent")
+                        .and_then(|reasoning| reasoning.get("reasoningText"))
+                        .and_then(|reasoning| reasoning.get("text")),
+                    texts,
+                );
+            }
+        }
+    }
+
+    // Anthropic: content[].text, joining adjacent text blocks.
+    if let Some(content) = json.get("content").and_then(|c| c.as_array()) {
+        push_joined_adjacent_texts(
+            content.iter().map(|block| {
+                if block.get("type").and_then(|t| t.as_str()) == Some("text") {
+                    block.get("text").and_then(|t| t.as_str())
+                } else {
+                    None
+                }
+            }),
+            texts,
+        );
+        // Anthropic tool-use blocks: the invoked `name` and the `input`
+        // document the client executes. Both are model-authored and
+        // client-visible, and `input` is executable content — a leaked
+        // account number in a tool argument reaches the tool caller just as
+        // surely as one in prose. Read untyped, exactly as
+        // `ai_semantic_firewall`'s `$.content[*].name` / `$.content[*].input`
+        // are, so the `tool_use` / `server_tool_use` / `mcp_tool_use`
+        // spellings (and any added later) are all covered. One level: a
+        // block contributes its own two fields and nothing recurses back
+        // into the content array.
+        for block in content {
+            collect_string_value(block.get("name"), texts);
+            collect_decoded_argument_value(block.get("input"), texts);
+            // Extended-thinking blocks carry the model's reasoning in
+            // `thinking`; it is delivered to the client like prose.
+            collect_string_value(block.get("thinking"), texts);
+        }
+    }
+
+    // Google Gemini: candidates[].content.parts[].text, joined per candidate.
+    if let Some(candidates) = json.get("candidates").and_then(|c| c.as_array()) {
+        for candidate in candidates {
+            if let Some(parts) = candidate
+                .get("content")
+                .and_then(|c| c.get("parts"))
+                .and_then(|p| p.as_array())
+            {
+                push_joined_adjacent_texts(
+                    parts
+                        .iter()
+                        .map(|part| part.get("text").and_then(|t| t.as_str())),
+                    texts,
+                );
+                // Gemini's spelling of a tool call: the invoked name plus
+                // the `args` document, which arrives already decoded rather
+                // than as the serialized string OpenAI and Anthropic use.
+                // The streamed path has reassembled both since #4905; this
+                // is the buffered `generateContent` counterpart.
+                for part in parts {
+                    let Some(call) = part.get("functionCall") else {
+                        continue;
+                    };
+                    collect_string_value(call.get("name"), texts);
+                    collect_decoded_argument_value(call.get("args"), texts);
+                }
+            }
+        }
+    }
+
+    // Amazon Bedrock Titan text generation: `results[].outputText`. One
+    // level — a result contributes its own completion string.
+    if let Some(results) = json.get("results").and_then(Value::as_array) {
+        for result in results {
+            collect_string_value(result.get("outputText"), texts);
+        }
+    }
+
+    // Ollama `/api/generate`: the whole completion is the top-level
+    // `response` string.
+    collect_string_value(json.get("response"), texts);
+
+    // The reasoning `/api/generate` returns beside it (`think: true`).
+    collect_string_value(json.get("thinking"), texts);
+
+    // Text generation documents with one completion string per result: Hugging
+    // Face TGI `/generate`, Bedrock Meta Llama, Bedrock Mistral, and Cohere
+    // `/generate` (also Bedrock Cohere Command).
+    collect_string_value(json.get("generated_text"), texts);
+    collect_string_value(json.get("generation"), texts);
+    for results in ["outputs", "generations"] {
+        if let Some(results) = json.get(results).and_then(Value::as_array) {
+            for result in results {
+                collect_string_value(result.get("text"), texts);
+            }
+        }
+    }
+
+    collect_cohere_completion_texts(json, texts);
+    collect_tgi_generated_texts(json, texts);
+}
+
+/// The completion texts of one OpenAI Responses API output item. The others are
+/// read by [`collect_item_side_texts`].
+fn collect_output_item<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    visit_output_item_fields(item, &mut |field, _, value| match field {
+        OutputItemField::ToolName => collect_string_value(Some(value), texts),
+        OutputItemField::ToolInput if value.is_string() => {
+            collect_argument_value(Some(value), texts);
+        }
+        OutputItemField::ToolInput => collect_decoded_argument_value(Some(value), texts),
+        OutputItemField::ToolResult | OutputItemField::ToolDefinitions => {}
+        // A `reasoning` item's `summary[]` parts are client-visible
+        // `summary_text` strings.
+        OutputItemField::Parts => collect_content_value(Some(value), texts),
+    });
+}
+
+/// The texts beside the completion, in a Responses API document or in one event
+/// of its stream: what the tools the provider ran returned, the tools a server
+/// offers, the sources an answer cites, and why a response failed.
+///
+/// Kept apart from the completion texts, because they are not part of the
+/// completion that `max_completion_length` limits.
+fn collect_side_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    for document in std::iter::once(json).chain(embedded_response_document(json)) {
+        let items = document.get("output").and_then(Value::as_array);
+        for item in items.into_iter().flatten() {
+            collect_item_side_texts(item, texts);
+        }
+        collect_string_value(response_error_message(document), texts);
+    }
+    visit_responses_event_fields(json, &mut |field, _, value| match field {
+        ResponsesEventField::Item => collect_item_side_texts(value, texts),
+        ResponsesEventField::Part => collect_part_annotations(value, texts),
+        ResponsesEventField::Annotation => collect_annotation(value, texts),
+        ResponsesEventField::Text | ResponsesEventField::Arguments => {}
+    });
+}
+
+fn collect_item_side_texts<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    visit_output_item_fields(item, &mut |field, _, value| match field {
+        // Often a JSON document in a string, like tool input.
+        OutputItemField::ToolResult => {
+            visit_tool_result_strings(value, &mut |text| collect_argument_text(text, texts));
+        }
+        OutputItemField::ToolDefinitions => {
+            visit_tool_descriptions(value, &mut |text| texts.push(Cow::Borrowed(text)));
+        }
+        OutputItemField::Parts => {
+            for part in value.as_array().into_iter().flatten() {
+                collect_part_annotations(part, texts);
+            }
+        }
+        OutputItemField::ToolName | OutputItemField::ToolInput => {}
+    });
+}
+
+fn collect_part_annotations<'a>(part: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    for annotation in part_annotations(part) {
+        collect_annotation(annotation, texts);
+    }
+}
+
+fn collect_annotation<'a>(annotation: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    visit_annotation_texts(annotation, &mut |_, text| texts.push(Cow::Borrowed(text)));
+}
+
+/// Collect the output one stream event hands over whole: the `*.done`, part,
+/// item, and lifecycle events of the Responses API, which repeat what the delta
+/// events streamed; the tool calls and the terminal response of a Cohere v1
+/// stream; and a `choices[].message` in place of a delta.
+///
+/// The client receives these copies beside the fragments, so a value redacted in
+/// a fragment must be redacted here too.
+fn collect_finished_frame_texts<'a>(frame: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    if let Some(choices) = frame.get("choices").and_then(Value::as_array) {
+        for message in choices.iter().filter_map(|choice| choice.get("message")) {
+            collect_message_texts(message, texts);
+        }
+    }
+    visit_responses_event_fields(frame, &mut |field, _, value| match field {
+        ResponsesEventField::Text => collect_string_value(Some(value), texts),
+        ResponsesEventField::Arguments => collect_argument_value(Some(value), texts),
+        ResponsesEventField::Part => collect_content_parts(std::slice::from_ref(value), texts),
+        ResponsesEventField::Item => collect_output_item(value, texts),
+        ResponsesEventField::Annotation => {}
+    });
+    if cohere_v1_event_type(frame).is_some() {
+        collect_cohere_tool_calls(frame, texts);
+    }
+    if let Some(response) = embedded_response_document(frame) {
+        collect_document_texts(response, texts);
+    }
+}
+
+/// Every model-authored field of one assistant message.
+fn collect_message_texts<'a>(message: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    visit_message_fields(message, &mut |field, value| match field {
+        MessageField::Content => collect_content_value(Some(value), texts),
+        MessageField::Text | MessageField::ToolName => collect_string_value(Some(value), texts),
+        MessageField::ToolArguments if value.is_string() => {
+            collect_argument_value(Some(value), texts);
+        }
+        MessageField::ToolArguments | MessageField::Document => {
+            collect_decoded_argument_value(Some(value), texts);
+        }
+    });
+}
+
+/// Resident bytes of the texts that are joined copies rather than borrows of the
+/// response document.
+fn owned_text_capacity<'t, 'a: 't>(texts: impl Iterator<Item = &'t Cow<'a, str>>) -> usize {
+    texts
+        .map(|text| match text {
+            Cow::Owned(owned) => owned.capacity(),
+            Cow::Borrowed(_) => 0,
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
 fn collect_string_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, str>>) {
     if let Some(text) = value.and_then(Value::as_str) {
         texts.push(Cow::Borrowed(text));
     }
 }
 
-/// Client-visible text carried by one content-array part: ordinary `text`
-/// parts and OpenAI Responses refusal parts shaped
-/// `{"type":"refusal","refusal":"..."}`. Parts carrying neither are not
+/// Client-visible text carried by one content-array part: the first of
+/// [`CONTENT_PART_TEXT_MEMBERS`] it has. A part carrying none is not
 /// text-bearing.
 fn content_part_text(part: &Value) -> Option<&str> {
-    part.get("text")
-        .and_then(Value::as_str)
-        .or_else(|| part.get("refusal").and_then(Value::as_str))
+    CONTENT_PART_TEXT_MEMBERS
+        .iter()
+        .find_map(|name| part.get(*name).and_then(Value::as_str))
 }
 
 /// Push each run of adjacent text-bearing parts as one joined fragment so
@@ -6225,12 +6675,23 @@ fn collect_content_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, s
         return;
     }
     if let Some(parts) = value.as_array() {
-        push_joined_adjacent_texts(parts.iter().map(content_part_text), texts);
+        collect_content_parts(parts, texts);
+    }
+}
+
+fn collect_content_parts<'a>(parts: &'a [Value], texts: &mut Vec<Cow<'a, str>>) {
+    push_joined_adjacent_texts(parts.iter().map(content_part_text), texts);
+    // A reasoning part carries its text under `thinking`: a string (Cohere v2)
+    // or nested text parts (Mistral). Rendered apart from the answer, so it is
+    // not joined with the text parts beside it.
+    for part in parts {
+        collect_content_value(part.get("thinking"), texts);
     }
 }
 
 /// Cohere v1 `/chat` and `/generate` completion text: the top-level `text`
-/// field, plus the `chat_history[]` turns the API echoes back to the client.
+/// field and requested `tool_calls[]`, plus the `chat_history[]` turns the API
+/// echoes back to the client.
 ///
 /// A turn's `role` is `USER` / `CHATBOT` / `SYSTEM` / `TOOL`, and Cohere spells
 /// it in either case. Unlike the request-side readers this mirrors, this plugin
@@ -6240,11 +6701,25 @@ fn collect_content_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, s
 /// level — a turn contributes its own `message` string and nothing recurses.
 fn collect_cohere_completion_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     collect_string_value(json.get("text"), texts);
+    collect_cohere_tool_calls(json, texts);
     let Some(history) = json.get("chat_history").and_then(Value::as_array) else {
         return;
     };
     for turn in history {
         collect_string_value(turn.get("message"), texts);
+        collect_cohere_tool_calls(turn, texts);
+    }
+}
+
+/// Cohere v1 `tool_calls[]`: the name and the decoded `parameters` document sit
+/// on the call itself, with no `function` object around them.
+fn collect_cohere_tool_calls<'a>(turn: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    let Some(tool_calls) = turn.get("tool_calls").and_then(Value::as_array) else {
+        return;
+    };
+    for call in tool_calls {
+        collect_string_value(call.get("name"), texts);
+        collect_decoded_argument_value(call.get("parameters"), texts);
     }
 }
 
@@ -6266,9 +6741,12 @@ fn collect_tgi_generated_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>
 /// parses, every decoded token of the nested document — one bounded parse
 /// under serde's recursion limit; deeper nested strings are not re-descended.
 fn collect_argument_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, str>>) {
-    let Some(text) = value.and_then(Value::as_str) else {
-        return;
-    };
+    if let Some(text) = value.and_then(Value::as_str) {
+        collect_argument_text(text, texts);
+    }
+}
+
+fn collect_argument_text<'a>(text: &'a str, texts: &mut Vec<Cow<'a, str>>) {
     texts.push(Cow::Borrowed(text));
     if let Ok(decoded) = serde_json::from_str::<Value>(text) {
         let mut decoded_texts: Vec<Cow<'_, str>> = Vec::new();
@@ -6311,81 +6789,42 @@ fn append_decoded_argument_texts(arguments: &str, texts: &mut Vec<String>) {
 /// string, in which JSON escapes still hide content until the nested document
 /// is parsed.
 fn collect_decoded_argument_tokens<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
-    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
-        for choice in choices {
-            for container in [choice.get("message"), choice.get("delta")]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(function_call) = container.get("function_call") {
-                    collect_argument_value(function_call.get("arguments"), texts);
-                }
-                if let Some(tool_calls) = container.get("tool_calls").and_then(Value::as_array) {
-                    for tool_call in tool_calls {
-                        if let Some(function) = tool_call.get("function") {
-                            collect_argument_value(function.get("arguments"), texts);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(output) = json.get("output").and_then(Value::as_array) {
-        for item in output {
-            collect_argument_value(item.get("arguments"), texts);
-        }
-    }
-    if json
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|event_type| event_type.ends_with("function_call_arguments.delta"))
-    {
-        collect_argument_value(json.get("delta"), texts);
-    }
+    for_each_argument_string(json, &mut |arguments| {
+        collect_argument_text(arguments, texts)
+    });
 }
 
 /// Visit every tool/function argument value in the supported buffered and SSE
 /// response shapes. The traversal is deliberately shared by scan-all
 /// redaction's shield/restore passes so both passes observe identical positions
 /// without changing the surrounding arrays or objects.
+///
+/// A root array is visited element by element: each may be a stream frame.
 fn for_each_argument_value(json: &mut Value, visitor: &mut impl FnMut(&mut Value)) {
-    if let Some(choices) = json.get_mut("choices").and_then(Value::as_array_mut) {
-        for choice in choices {
-            for container_key in ["message", "delta"] {
-                let Some(container) = choice.get_mut(container_key) else {
-                    continue;
-                };
-                if let Some(arguments) = container
-                    .get_mut("function_call")
-                    .and_then(|function| function.get_mut("arguments"))
-                {
-                    visitor(arguments);
-                }
-                if let Some(tool_calls) = container
-                    .get_mut("tool_calls")
-                    .and_then(Value::as_array_mut)
-                {
-                    for tool_call in tool_calls {
-                        if let Some(arguments) = tool_call
-                            .get_mut("function")
-                            .and_then(|function| function.get_mut("arguments"))
-                        {
-                            visitor(arguments);
-                        }
-                    }
-                }
-            }
+    if let Some(frames) = json.as_array_mut() {
+        for frame in frames {
+            for_each_frame_argument_value(frame, visitor);
         }
+        return;
     }
+    for_each_frame_argument_value(json, visitor);
+}
 
-    if let Some(output) = json.get_mut("output").and_then(Value::as_array_mut) {
-        for item in output {
-            if let Some(arguments) = item.get_mut("arguments") {
+fn for_each_frame_argument_value(json: &mut Value, visitor: &mut impl FnMut(&mut Value)) {
+    for_each_document_argument_value(json, visitor);
+    visit_responses_event_fields_mut(json, &mut |field, _, value| match field {
+        ResponsesEventField::Arguments => visitor(value),
+        ResponsesEventField::Item => {
+            if let Some(arguments) = value.get_mut("arguments") {
                 visitor(arguments);
             }
         }
+        ResponsesEventField::Text | ResponsesEventField::Part | ResponsesEventField::Annotation => {
+        }
+    });
+    if let Some(response) = embedded_response_document_mut(json) {
+        for_each_document_argument_value(response, visitor);
     }
-
     if json
         .get("type")
         .and_then(Value::as_str)
@@ -6393,6 +6832,23 @@ fn for_each_argument_value(json: &mut Value, visitor: &mut impl FnMut(&mut Value
         && let Some(delta) = json.get_mut("delta")
     {
         visitor(delta);
+    }
+}
+
+fn for_each_document_argument_value(json: &mut Value, visitor: &mut impl FnMut(&mut Value)) {
+    visit_assistant_messages_mut(json, &mut |message| {
+        visit_message_fields_mut(message, &mut |field, value| {
+            if field == MessageField::ToolArguments {
+                visitor(value);
+            }
+        });
+    });
+    if let Some(output) = json.get_mut("output").and_then(Value::as_array_mut) {
+        for item in output {
+            if let Some(arguments) = item.get_mut("arguments") {
+                visitor(arguments);
+            }
+        }
     }
 }
 
@@ -6404,33 +6860,25 @@ fn for_each_argument_string<'a>(json: &'a Value, visitor: &mut impl FnMut(&'a st
             visitor(arguments);
         }
     };
-    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
-        for choice in choices {
-            for container in [choice.get("message"), choice.get("delta")]
-                .into_iter()
-                .flatten()
-            {
-                visit(
-                    container
-                        .get("function_call")
-                        .and_then(|function| function.get("arguments")),
-                );
-                if let Some(tool_calls) = container.get("tool_calls").and_then(Value::as_array) {
-                    for tool_call in tool_calls {
-                        visit(
-                            tool_call
-                                .get("function")
-                                .and_then(|function| function.get("arguments")),
-                        );
-                    }
-                }
-            }
+    if let Some(frames) = json.as_array() {
+        for frame in frames {
+            for_each_frame_argument(frame, &mut visit);
         }
+        return;
     }
-    if let Some(output) = json.get("output").and_then(Value::as_array) {
-        for item in output {
-            visit(item.get("arguments"));
+    for_each_frame_argument(json, &mut visit);
+}
+
+fn for_each_frame_argument<'a>(json: &'a Value, visit: &mut impl FnMut(Option<&'a Value>)) {
+    for_each_document_argument(json, visit);
+    visit_responses_event_fields(json, &mut |field, _, value| match field {
+        ResponsesEventField::Arguments => visit(Some(value)),
+        ResponsesEventField::Item => visit(value.get("arguments")),
+        ResponsesEventField::Text | ResponsesEventField::Part | ResponsesEventField::Annotation => {
         }
+    });
+    if let Some(response) = embedded_response_document(json) {
+        for_each_document_argument(response, visit);
     }
     if json
         .get("type")
@@ -6438,6 +6886,21 @@ fn for_each_argument_string<'a>(json: &'a Value, visitor: &mut impl FnMut(&'a st
         .is_some_and(|event_type| event_type.ends_with("function_call_arguments.delta"))
     {
         visit(json.get("delta"));
+    }
+}
+
+fn for_each_document_argument<'a>(json: &'a Value, visit: &mut impl FnMut(Option<&'a Value>)) {
+    visit_assistant_messages(json, &mut |message| {
+        visit_message_fields(message, &mut |field, value| {
+            if field == MessageField::ToolArguments {
+                visit(Some(value));
+            }
+        });
+    });
+    if let Some(output) = json.get("output").and_then(Value::as_array) {
+        for item in output {
+            visit(item.get("arguments"));
+        }
     }
 }
 
@@ -6451,14 +6914,6 @@ fn argument_documents_are_ambiguous(json: &Value) -> bool {
         ambiguous = ambiguous || crate::util::json_dup_keys::str_ambiguity(arguments).is_some();
     });
     ambiguous
-}
-
-fn collect_function_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, str>>) {
-    let Some(value) = value else {
-        return;
-    };
-    collect_string_value(value.get("name"), texts);
-    collect_argument_value(value.get("arguments"), texts);
 }
 
 fn optional_string<'a>(config: &'a Value, field: &'static str) -> Result<Option<&'a str>, String> {

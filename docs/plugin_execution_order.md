@@ -2278,11 +2278,14 @@ built-ins the refusal applies on both flavors to `soap_ws_security` in every
 configuration (timestamp-only included), `openapi_validator` in `block` mode,
 `mcp_gateway`, `request_deduplication` with `enforce_required`,
 `ai_prompt_shield`, `ai_rate_limiter`, `ai_tool_governor`,
-`ai_semantic_firewall`, `rate_limiting` with `mcp_tool_calls`, and `sse`
+`ai_semantic_firewall`, `rate_limiting` with `mcp_tool_calls`, `sse`
 while `require_get_method` or `require_accept_header` is enabled (the
-default); to native
+default), `ai_response_guard` unless it is warn-only, and `ai_transcript_audit`
+with `on_buffer_full: reject` or `on_sink_error: reject`; to native
 gRPC for `graphql` with any protection rule (it runs on WebSocket); and to
-WebSocket for `a2a_gateway` with a deny policy (it runs on gRPC). Serve gRPC or
+WebSocket for `a2a_gateway` with a deny policy (it runs on gRPC). A `grpc` block
+puts `ai_response_guard` and `ai_transcript_audit` on the native gRPC view, so
+with one the refusal applies on WebSocket only. Serve gRPC or
 WebSocket traffic from a separate route that does not carry those plugins, or
 use authentication that supports the flavor. The decision is a precomputed
 capability bit (`OMITS_ROUTE_ADMISSION_POLICY`), so the request path does no

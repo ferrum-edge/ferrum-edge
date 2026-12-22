@@ -10,6 +10,7 @@
 //! - **Control character rejection**: Resource IDs, hostnames, and paths reject
 //!   control characters to prevent log injection attacks.
 
+use crate::config::config_pattern;
 use crate::config::plugin_trigger::PluginTrigger;
 use crate::startup::sanitize_startup_cause;
 use crate::time_compat::UtcTimestamp;
@@ -4169,6 +4170,23 @@ pub struct GatewayConfig {
     /// namespace, or sent to a data plane.
     #[serde(skip)]
     pub k8s_granted_references: crate::config_sources::k8s::K8sGrantedReferences,
+    /// What mesh slices carry instead of this configuration's own mesh block
+    /// and VirtualService and Service-attached routes.
+    ///
+    /// A mesh data plane accepts one content per [`Self::mesh_revision`]. While
+    /// Kubernetes has not confirmed a newer revision, changed content cannot be
+    /// sent to it, so the control plane keeps the content it last published
+    /// here and every slice is built from that. The rest of the snapshot stays
+    /// one consistent translation, and data planes that are not part of the
+    /// mesh receive it without waiting.
+    ///
+    /// Only `mesh`, `k8s_mesh_overlay`, `proxies`, `upstreams` and
+    /// `plugin_configs` of the held configuration are used. `None` when slices
+    /// carry the current content, which is always the case outside a control
+    /// plane with the Kubernetes controller. Never filtered to a namespace as
+    /// it is, persisted, or sent to a data plane.
+    #[serde(skip)]
+    pub k8s_mesh_slice_source: Option<Arc<GatewayConfig>>,
     /// Process-local MMDB validation generation ID committed for this candidate
     /// config, if any. Lets rejection / no-op / topology-fence cleanup discard
     /// only *this* candidate's unclaimed handoff without disturbing a newer
@@ -4466,9 +4484,12 @@ pub fn anchor_regex_pattern(pattern: &str) -> String {
     // get the newline (which would otherwise be a literal `\n` that breaks
     // matching). A genuinely invalid pattern still fails both and is rejected
     // by the caller's compile check.
-    if Regex::new(&wrapped).is_err() {
+    //
+    // A parse answers that; compiling here would only repeat the work of the
+    // caller's own (budgeted) compile.
+    if !config_pattern::parses(&wrapped) {
         let newline_wrapped = format!("^(?:{}\n)$", core);
-        if Regex::new(&newline_wrapped).is_ok() {
+        if config_pattern::parses(&newline_wrapped) {
             return newline_wrapped;
         }
     }
@@ -4588,7 +4609,7 @@ pub(crate) fn listen_path_field_errors(path: &str, allow_path_parameters: bool) 
 }
 
 /// Why a `~regex` `listen_path` would be refused by
-/// [`GatewayConfig::validate_regex_listen_paths`], or `None` when it compiles
+/// [`GatewayConfig::validate_regex_listen_paths`], or `None` when it is valid
 /// (or is not a regex path). Shared with translators for the same reason as
 /// [`listen_path_field_errors`].
 pub(crate) fn regex_listen_path_error(path: &str) -> Option<&'static str> {
@@ -4597,7 +4618,7 @@ pub(crate) fn regex_listen_path_error(path: &str) -> Option<&'static str> {
         return Some("regex listen_path `~` has empty pattern");
     }
     let anchored = anchor_regex_pattern(pattern);
-    if Regex::new(&anchored).is_err() {
+    if config_pattern::check(&anchored).is_err() {
         return Some("invalid regex listen_path or complexity limit exceeded");
     }
     None
@@ -5114,6 +5135,14 @@ impl GatewayConfig {
         } else {
             Err(errors)
         }
+    }
+
+    /// Every proxy with a regex `listen_path` the route table compiles, with the
+    /// anchored pattern it compiles.
+    pub(crate) fn regex_listen_paths(&self) -> impl Iterator<Item = (&Proxy, String)> {
+        self.proxies
+            .iter()
+            .filter_map(|proxy| Some((proxy, proxy.anchored_regex_listen_path()?)))
     }
 
     /// Validate that regex listen_paths compile correctly.
@@ -9238,6 +9267,16 @@ fn validate_status_codes(field_name: &str, codes: &[u16]) -> Result<(), String> 
 }
 
 impl Proxy {
+    /// The anchored pattern the route table compiles for a regex
+    /// `listen_path`, or `None` for every other proxy.
+    pub(crate) fn anchored_regex_listen_path(&self) -> Option<String> {
+        if self.dispatch_kind.is_stream() {
+            return None;
+        }
+        let pattern = self.listen_path.as_deref()?.strip_prefix('~')?;
+        (!pattern.is_empty()).then(|| anchor_regex_pattern(pattern))
+    }
+
     /// Resolve the pre-computed dispatch classification and canonicalize the
     /// stored backend scheme when HTTP-family defaults apply.
     fn resolve_dispatch_kind_fields(&mut self) {
@@ -12770,6 +12809,10 @@ impl GatewayConfig {
                 }
             }
         }
+        // The swap path re-runs the `Load` scope and warns there.
+        if node_local {
+            self.warn_stream_proxies_on_mesh_discovery();
+        }
 
         // SSRF: validate literal IP backend_host / upstream target host values.
         // Skipped when the policy can never deny anything (fully open), and
@@ -12808,6 +12851,64 @@ impl GatewayConfig {
             Ok(())
         } else {
             Err(errors)
+        }
+    }
+
+    /// The TCP, UDP and DTLS proxies whose upstream gets its targets from the
+    /// `mesh` service discovery provider, as `(proxy, upstream)`.
+    ///
+    /// Every target that provider publishes requires a mesh transport, which a
+    /// stream proxy cannot provide, so such a proxy can serve only the static
+    /// targets its upstream lists beside discovery.
+    pub fn stream_proxies_on_mesh_discovery(&self) -> Vec<(&Proxy, &Upstream)> {
+        let discovered: HashMap<(&str, &str), &Upstream> = self
+            .upstreams
+            .iter()
+            .filter(|upstream| {
+                upstream
+                    .service_discovery
+                    .as_ref()
+                    .is_some_and(|discovery| discovery.provider == SdProvider::Mesh)
+            })
+            .map(|upstream| {
+                (
+                    (upstream.namespace.as_str(), upstream.id.as_str()),
+                    upstream,
+                )
+            })
+            .collect();
+        if discovered.is_empty() {
+            return Vec::new();
+        }
+        self.proxies
+            .iter()
+            .filter(|proxy| proxy.effective_scheme().is_stream())
+            .filter_map(|proxy| {
+                let key = (proxy.namespace.as_str(), proxy.upstream_id.as_deref()?);
+                Some((proxy, *discovered.get(&key)?))
+            })
+            .collect()
+    }
+
+    /// Warn on a config load about [`Self::stream_proxies_on_mesh_discovery`].
+    ///
+    /// Never an error: the reference checks refuse a whole database, control
+    /// plane or file generation, and one such proxy must not take every other
+    /// route down. The gateway refuses each connection that selects a target it
+    /// cannot dial.
+    fn warn_stream_proxies_on_mesh_discovery(&self) {
+        for (proxy, upstream) in self.stream_proxies_on_mesh_discovery() {
+            tracing::warn!(
+                proxy_id = ?proxy.id,
+                namespace = ?proxy.namespace,
+                upstream_id = ?upstream.id,
+                scheme = %proxy.effective_scheme(),
+                static_targets = upstream.targets.len(),
+                "stream proxy uses an upstream with `service_discovery.provider: mesh`; every \
+                 target that provider finds requires a mesh transport, which a TCP, UDP or DTLS \
+                 proxy cannot provide, so a connection that selects one is refused. Use another \
+                 provider or static targets for this proxy"
+            );
         }
     }
 

@@ -34,6 +34,7 @@ pub mod stable_file;
 #[allow(dead_code)]
 pub mod config_change_watch;
 pub mod config_migration;
+pub mod config_pattern;
 pub mod db_backend;
 pub mod db_loader;
 pub(crate) mod db_tls_snapshot;

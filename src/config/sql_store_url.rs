@@ -172,28 +172,76 @@ pub struct EffectiveTlsMode {
     pub parameter: Option<&'static str>,
 }
 
+/// Where a driver takes the CA certificate of a connection from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaSource {
+    /// A query parameter of the URL.
+    Url,
+    /// `PGSSLROOTCERT`. The PostgreSQL driver uses it for a URL that has no CA
+    /// parameter.
+    Environment,
+}
+
 /// Run `parse` without the driver's log events.
 ///
 /// While it parses, the PostgreSQL driver logs unknown URL parameters with
 /// their values and malformed password-file lines in full. A check is not a
 /// connection, so it stays silent.
-pub(crate) fn without_driver_logs<T>(parse: impl FnOnce() -> T) -> T {
+fn without_driver_logs<T>(parse: impl FnOnce() -> T) -> T {
     tracing::dispatcher::with_default(&tracing::Dispatch::none(), parse)
+}
+
+/// `url` for a driver that is not to look for a password anywhere else: without
+/// one in the URL, the PostgreSQL driver would go and read the password file.
+fn parse_without_password_file(driver: SqlDriver, url: &str) -> Result<Url, UnreadableUrl> {
+    let mut parsed = Url::parse(url).map_err(|_| UnreadableUrl)?;
+    if driver == SqlDriver::Postgres {
+        parsed.query_pairs_mut().append_pair("password", "unused");
+    }
+    Ok(parsed)
+}
+
+/// What `driver` holds after it parsed `url` and applied its own environment
+/// variables and defaults, in the URL form the driver exports.
+///
+/// For PostgreSQL this reads the password file if neither the URL nor the
+/// environment has a password. Connects to nothing.
+pub(crate) fn resolved_options(driver: SqlDriver, url: &str) -> Result<Url, UnreadableUrl> {
+    // The driver formats a URL out of the user name and the host, and panics
+    // when the result does not parse. The password has been looked up at that
+    // point and nothing else depends on either, so both are replaced.
+    const USER: &str = "ferrum";
+    const HOST: &str = "localhost";
+
+    without_driver_logs(|| -> Result<Url, UnreadableUrl> {
+        Ok(match driver {
+            SqlDriver::Postgres => url
+                .parse::<PgConnectOptions>()
+                .map_err(|_| UnreadableUrl)?
+                .username(USER)
+                .host(HOST)
+                .to_url_lossy(),
+            SqlDriver::MySql => url
+                .parse::<MySqlConnectOptions>()
+                .map_err(|_| UnreadableUrl)?
+                .username(USER)
+                .host(HOST)
+                .to_url_lossy(),
+        })
+    })
 }
 
 /// The TLS mode `driver` uses when it opens `url`, read by the driver itself.
 ///
 /// Connects to nothing and reads no file.
 pub fn effective_tls_mode(driver: SqlDriver, url: &str) -> Result<EffectiveTlsMode, UnreadableUrl> {
-    let mut parsed = Url::parse(url).map_err(|_| UnreadableUrl)?;
+    let parsed = parse_without_password_file(driver, url)?;
     let parameter = parsed
         .query_pairs()
         .filter_map(|(name, _)| driver.spelling(TlsParameter::Mode, &name))
         .last();
     let mode = match driver {
         SqlDriver::Postgres => {
-            // Without a password the driver would go and read the password file.
-            parsed.query_pairs_mut().append_pair("password", "unused");
             let options = without_driver_logs(|| PgConnectOptions::from_url(&parsed))
                 .map_err(|_| UnreadableUrl)?;
             match options.get_ssl_mode() {
@@ -220,6 +268,34 @@ pub fn effective_tls_mode(driver: SqlDriver, url: &str) -> Result<EffectiveTlsMo
     Ok(EffectiveTlsMode { mode, parameter })
 }
 
+/// Where `driver` takes the CA certificate from when it opens `url`, read back
+/// from the driver's own options. `None` means it has no CA and uses its bundled
+/// public roots, or that the value is empty and it cannot connect at all.
+///
+/// Connects to nothing and reads no file.
+pub fn ca_source(driver: SqlDriver, url: &str) -> Result<Option<CaSource>, UnreadableUrl> {
+    let parsed = parse_without_password_file(driver, url)?;
+    let parameter = driver.tls_parameter_name(TlsParameter::CaCert);
+    let has_ca = resolved_options(driver, parsed.as_str())?
+        .query_pairs()
+        // The driver exports a path as `file: <path>`.
+        .any(|(name, value)| {
+            let ca = value.strip_prefix("file:").unwrap_or(&value);
+            name == parameter && !ca.trim().is_empty()
+        });
+    if !has_ca {
+        return Ok(None);
+    }
+    let in_url = parsed
+        .query_pairs()
+        .any(|(name, _)| driver.spelling(TlsParameter::CaCert, &name).is_some());
+    Ok(Some(if in_url {
+        CaSource::Url
+    } else {
+        CaSource::Environment
+    }))
+}
+
 /// Refuse `url`, the URL a store is opened with, unless `driver` opens it with
 /// exactly the mode `FERRUM_DB_TLS_MODE` asks for.
 pub(crate) fn require_tls_mode(
@@ -242,6 +318,39 @@ pub(crate) fn require_tls_mode(
     }
     Err(format!(
         "{setting} would be opened with another `{parameter}` than FERRUM_DB_TLS_MODE asks for."
+    ))
+}
+
+/// Refuse `url`, the URL a store is opened with, if its driver opens it with
+/// `verify-ca` and without a CA certificate.
+///
+/// `verify-ca` does not check the hostname, so the CA is the only thing that
+/// identifies the server, and the bundled public roots identify none. This is
+/// the rule `FERRUM_DB_TLS_MODE=verify-ca` follows, for a mode that comes from
+/// the URL or from `PGSSLMODE`. A CA from `PGSSLROOTCERT` counts, because the
+/// driver uses it.
+///
+/// Says nothing about a URL the driver cannot read: no connection comes of it.
+pub(crate) fn refuse_verify_ca_without_ca(setting: &str, url: &str) -> Result<(), String> {
+    let Some(driver) = SqlDriver::for_url(url) else {
+        return Ok(());
+    };
+    let Ok(effective) = effective_tls_mode(driver, url) else {
+        return Ok(());
+    };
+    if effective.mode != DbTlsMode::VerifyCa || matches!(ca_source(driver, url), Ok(Some(_))) {
+        return Ok(());
+    }
+    let (mode, alternative) = match driver {
+        SqlDriver::Postgres => ("verify-ca", "`verify-full`"),
+        SqlDriver::MySql => ("VERIFY_CA", "`VERIFY_IDENTITY` (`verify-full`)"),
+    };
+    Err(format!(
+        "{setting} is opened with `{mode}`, set by `{}`, but without a CA certificate. `{mode}` \
+         does not check the database hostname, so without a CA nothing identifies the server. Set \
+         `{}`, or use {alternative}, which checks the hostname.",
+        effective.parameter.unwrap_or("PGSSLMODE"),
+        driver.tls_parameter_name(TlsParameter::CaCert)
     ))
 }
 

@@ -3454,13 +3454,14 @@ pub struct EnvConfig {
     /// after that first request is not closed. `0` disables the bound.
     /// Default: 10 seconds.
     pub http_header_read_timeout_seconds: u64,
-    /// Downstream write-stall bound for HTTP/1.1 and HTTP/2 proxy client
-    /// connections, in seconds (`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`).
+    /// Downstream write-stall bound for proxy client connections, in seconds
+    /// (`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`).
     ///
     /// The connection is closed when the gateway has bytes to write and the
     /// client transport accepts none of them for this long (nginx
-    /// `send_timeout` semantics). Any write the transport accepts re-arms it.
-    /// `0` disables it. Default: 60.
+    /// `send_timeout` semantics). A stall in one HTTP/2 or HTTP/3 stream's flow
+    /// control resets that stream only. Any write the transport accepts re-arms
+    /// it. `0` disables it. Default: 60.
     pub http_client_write_timeout_seconds: u64,
     /// Frontend TLS handshake timeout in seconds. Applies before HTTP header
     /// parsing, so slow TLS handshakes cannot hold connection slots forever.
@@ -7208,7 +7209,8 @@ impl EnvConfig {
     ///
     /// For PostgreSQL and MySQL the result is refused if part of the URL would
     /// be ignored, or if the driver would open it with another TLS mode than
-    /// `FERRUM_DB_TLS_MODE`. Every SQL store is opened with a URL from here.
+    /// `FERRUM_DB_TLS_MODE`, or with `verify-ca` and no CA. Every SQL store is
+    /// opened with a URL from here.
     pub(crate) fn append_db_tls_params_to_url(
         &self,
         setting: &str,
@@ -7230,6 +7232,7 @@ impl EnvConfig {
         sql_store_url::refuse_ignored_parts(setting, base_url)?;
 
         let Some(mode) = self.db_tls_mode else {
+            sql_store_url::refuse_verify_ca_without_ca(setting, base_url)?;
             return Ok(base_url.to_string());
         };
         let Some(driver) = SqlDriver::for_store(setting, base_url, db_type)? else {
@@ -7247,6 +7250,7 @@ impl EnvConfig {
         }
         let url = String::from(url);
         sql_store_url::require_tls_mode(setting, &url, driver, mode)?;
+        sql_store_url::refuse_verify_ca_without_ca(setting, &url)?;
         Ok(url)
     }
 
@@ -7673,10 +7677,13 @@ impl EnvConfig {
         // nothing at all, which is strictly weaker than `require`. libpq fails
         // the same way when `sslrootcert` is missing. `verify-full` without a
         // CA stays valid: the public roots plus the hostname check still bind
-        // the certificate to the database host.
+        // the certificate to the database host. An empty value is not a CA.
         if matches!(mode, DbTlsMode::VerifyCa)
             && matches!(db_type, "postgres" | "mysql")
-            && self.db_tls_ca_cert_path.is_none()
+            && self
+                .db_tls_ca_cert_path
+                .as_deref()
+                .is_none_or(|ca| ca.trim().is_empty())
         {
             return Err(
                 "FERRUM_DB_TLS_MODE=verify-ca requires FERRUM_DB_TLS_CA_CERT_PATH (or FERRUM_DB_TLS_CA_CERT_SOURCE): verify-ca does not check the database hostname, so without a configured CA nothing authenticates the server. Use verify-full to rely on public roots plus the hostname check."

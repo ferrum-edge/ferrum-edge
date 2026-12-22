@@ -10,7 +10,7 @@ use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hyper::Request;
 use tracing::{debug, warn};
@@ -30,6 +30,7 @@ use crate::plugins::{
 use crate::proxy::ProxyState;
 use crate::proxy::is_valid_websocket_key;
 use crate::proxy::request_headers::RequestHeaderLookup;
+use crate::proxy::stream_error::{StreamSetupError, StreamSetupKind};
 use crate::request_epoch::RequestEpoch;
 use crate::retry::ErrorClass;
 
@@ -267,6 +268,39 @@ pub(crate) fn h3_bridge_transport_refusal(target: Option<&UpstreamTarget>) -> Op
     target
         .is_some_and(crate::proxy::unix_backend::target_is_unix_backend)
         .then_some("Unix socket dispatch required for this backend target")
+}
+
+/// Whether a plain TCP or UDP socket cannot provide the transport a target
+/// requires: HBONE, sidecar mTLS, cross-cluster east-west, or a Unix socket.
+///
+/// Such a socket is all that a TCP, UDP or DTLS proxy and a CONNECT-UDP tunnel
+/// have. The host and port of a target with one of these transports can be a
+/// placeholder, or an endpoint that expects the transport's own handshake.
+pub(crate) fn direct_socket_transport_refusal(target: &UpstreamTarget) -> Option<&'static str> {
+    direct_http_mesh_transport_refusal(Some(target))
+        .or_else(|| h3_bridge_transport_refusal(Some(target)))
+}
+
+/// Refuse a target that load balancing selected for a TCP, UDP or DTLS proxy
+/// when [`direct_socket_transport_refusal`] rules it out.
+///
+/// Both stream resolvers call this right after selection, so a refused
+/// connection or session has no circuit-breaker admission, connection count,
+/// name resolution or socket to give back.
+pub(crate) fn admit_stream_target(
+    upstream_id: &str,
+    target: &UpstreamTarget,
+) -> Result<(), StreamSetupError> {
+    match direct_socket_transport_refusal(target) {
+        None => Ok(()),
+        Some(reason) => Err(StreamSetupError::with_colon_detail(
+            StreamSetupKind::TargetTransportRequired,
+            format_args!(
+                "{}:{} of upstream {upstream_id}: {reason}",
+                target.host, target.port
+            ),
+        )),
+    }
 }
 
 /// Select an upstream target for the given proxy using load balancing with
@@ -1255,6 +1289,14 @@ pub(crate) fn record_backend_outcome_no_conn_end(
 ///   published verifier and succeeds) and gateway policy rather than evidence
 ///   about the destination. Counting it would open breakers across every mesh
 ///   destination live at the instant of a revocation.
+/// * `BackendProtocolMismatch` — the backend accepted the connection and could
+///   not serve the HTTP version the client's request selected (gRPC to an
+///   HTTP/1.1 backend, or a WebSocket upgrade or a request without a gRPC
+///   `Content-Type` to a backend that serves only HTTP/2), and it has never
+///   shown that it serves that version. The request chose the protocol, so the
+///   failure describes the request and not the target. Refused and timed-out
+///   connections, DNS and certificate failures keep their own classes and still
+///   count.
 #[inline]
 pub(crate) fn client_side_no_backend_signal(error_class: Option<ErrorClass>) -> bool {
     matches!(
@@ -1267,6 +1309,7 @@ pub(crate) fn client_side_no_backend_signal(error_class: Option<ErrorClass>) -> 
                 | ErrorClass::GatewayBufferCapacity
                 | ErrorClass::BackendConnectionLimit
                 | ErrorClass::TrustWithdrawn
+                | ErrorClass::BackendProtocolMismatch
         )
     )
 }
@@ -1390,6 +1433,151 @@ pub(crate) fn error_class_is_post_wire_backend_failure(error_class: Option<Error
                 | ErrorClass::ResponseBodyTooLarge
         )
     )
+}
+
+/// The HTTP/1.1 exchange a dispatcher ran, which decides what a connection the
+/// backend ended without an answer says ([`attribute_http1_dispatch_failure`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Http1Exchange {
+    /// A request on a transport that does not record HTTP/1.1 answers (reqwest),
+    /// or a connection that was still being set up. A missing answer keeps its
+    /// transport class: nothing here could have shown that the target serves
+    /// HTTP/1.1.
+    Unrecorded,
+    /// A plain request on the direct HTTP/1.1 pool or inside an HBONE tunnel.
+    Request,
+    /// A WebSocket upgrade. An HTTP/2-only server that a TLS client offers no
+    /// ALPN protocol completes the TLS handshake and then closes, so a missing
+    /// answer is what this request gets from a healthy gRPC server.
+    WebSocketUpgrade,
+}
+
+/// Attribute a failed HTTP/1.1 dispatch that its transport classified as
+/// `transport_class`.
+///
+/// The TCP connection was accepted, and the request (no gRPC `Content-Type`, or
+/// a WebSocket upgrade) selected HTTP/1.1. The failure is the target's only if
+/// the target has shown that it serves HTTP/1.1
+/// ([`crate::proxy::backend_capabilities::ServedHttpVersions`]); otherwise it
+/// becomes [`ErrorClass::BackendProtocolMismatch`], which counts against nobody:
+///
+/// * The backend refused the ALPN offer or answered with bytes that are not
+///   HTTP/1.x: charged only if the target has answered HTTP/1.1 before. With
+///   `dial_started`, the time the connection was dialled, that is charged once:
+///   the target then no longer counts as serving HTTP/1.1, and only the failure
+///   that ended the evidence counts. A target that has answered HTTP/1.1 since
+///   the dial keeps its evidence, and the late failure counts against nobody.
+///   A connection of unknown age (`None`: reqwest, or one from the idle set)
+///   leaves the evidence alone.
+/// * The backend closed or reset the connection without an answer: a
+///   [`Http1Exchange::WebSocketUpgrade`] follows the same test. A plain
+///   [`Http1Exchange::Request`] stays charged, because that is also how a
+///   crashed HTTP/1.1 backend looks, unless the target has completed HTTP/2 and
+///   never answered HTTP/1.1.
+///
+/// Every other failure keeps `transport_class` and still counts: a refused or
+/// timed-out connection, DNS, certificates, read timeouts, port exhaustion.
+///
+/// Only the class changes. The request head may already be on the wire, so
+/// callers derive `connection_error`, `request_on_wire`, and the client status
+/// from `transport_class`. Error path only.
+#[inline(never)]
+pub(crate) fn attribute_http1_dispatch_failure(
+    registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+    exchange: Http1Exchange,
+    dial_started: Option<Instant>,
+    error: &(dyn std::error::Error + 'static),
+    transport_class: ErrorClass,
+) -> ErrorClass {
+    // The client or the gateway itself ended it: already nobody's failure.
+    if client_side_no_backend_signal(Some(transport_class)) {
+        return transport_class;
+    }
+    let served =
+        || crate::proxy::served_http_versions_for_backend_target(registry, proxy, upstream_target);
+    let mismatch = if crate::retry::error_is_non_http1_answer(error)
+        || crate::retry::error_is_alpn_refusal(error)
+    {
+        match dial_started {
+            Some(dial_started) => !crate::proxy::note_http1_refusal_for_backend_target(
+                registry,
+                proxy,
+                upstream_target,
+                dial_started,
+            ),
+            None => !served().http1,
+        }
+    } else {
+        match exchange {
+            Http1Exchange::Unrecorded => false,
+            Http1Exchange::Request => {
+                crate::retry::error_is_unanswered_close(error) && served().only_http2()
+            }
+            Http1Exchange::WebSocketUpgrade => {
+                crate::retry::error_is_unanswered_close(error) && !served().http1
+            }
+        }
+    };
+    if mismatch {
+        ErrorClass::BackendProtocolMismatch
+    } else {
+        transport_class
+    }
+}
+
+/// [`attribute_http1_dispatch_failure`] for a failed WebSocket upgrade.
+///
+/// A backend that answered the upgrade with an ordinary HTTP response refused
+/// it in HTTP/1.1, so this also records that the target serves HTTP/1.1. The
+/// dispatch loops record a completed upgrade themselves.
+#[inline(never)]
+pub(crate) fn attribute_websocket_dial_failure(
+    registry: &crate::proxy::backend_capabilities::BackendCapabilityRegistry,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+    dial_started: Instant,
+    error: &(dyn std::error::Error + 'static),
+    transport_class: ErrorClass,
+) -> ErrorClass {
+    if crate::retry::error_is_websocket_http_refusal(error) {
+        crate::proxy::note_http1_answer_for_backend_target(registry, proxy, upstream_target);
+        return transport_class;
+    }
+    attribute_http1_dispatch_failure(
+        registry,
+        proxy,
+        upstream_target,
+        Http1Exchange::WebSocketUpgrade,
+        Some(dial_started),
+        error,
+        transport_class,
+    )
+}
+
+/// Settle the circuit breaker for a failed attempt that a retry supersedes or
+/// that never produced a response head. A class with no backend-health signal
+/// ([`client_side_no_backend_signal`]) returns the slot without moving health,
+/// exactly as [`apply_circuit_breaker_outcome`] treats it on the served path,
+/// so an attempt is judged the same whether or not it was retried.
+pub(crate) fn settle_circuit_breaker_attempt_failure(
+    cb: &crate::circuit_breaker::CircuitBreaker,
+    response_status: u16,
+    connection_error: bool,
+    error_class: Option<ErrorClass>,
+    ticket: crate::circuit_breaker::ProbeTicket,
+) {
+    use crate::circuit_breaker::BreakerOutcome;
+    let outcome = if client_side_no_backend_signal(error_class) {
+        BreakerOutcome::Neutral
+    } else {
+        BreakerOutcome::Failure {
+            status_code: response_status,
+            connection_error,
+        }
+    };
+    cb.settle(ticket, outcome);
 }
 
 /// Classify a backend outcome and apply it to `cb`. This is the circuit-breaker
@@ -2091,6 +2279,50 @@ mod tests {
         assert_eq!(h3_bridge_transport_refusal(Some(&mtls)), None);
         assert!(h3_dispatch_target_eligible(&hbone));
         assert!(h3_dispatch_target_eligible(&mtls));
+    }
+
+    #[test]
+    fn a_direct_socket_refuses_every_target_with_a_transport_of_its_own() {
+        use crate::proxy::{hbone_pool, mesh_mtls_pool, unix_backend};
+
+        let hbone = "HBONE dispatch required for this backend target";
+        let sidecar = "Sidecar mTLS dispatch required for this backend target";
+        let remote = "cross-cluster mesh transport dispatch required for this backend target";
+        let unix = "Unix socket dispatch required for this backend target";
+        for (tag, value, reason) in [
+            (hbone_pool::HBONE_TARGET_TAG, "true", hbone),
+            (mesh_mtls_pool::MESH_MTLS_TARGET_TAG, "true", sidecar),
+            (mesh_mtls_pool::MESH_CROSS_CLUSTER_TAG, "true", remote),
+            (unix_backend::MESH_UNIX_SOCKET_TAG, "/run/app.sock", unix),
+        ] {
+            let target = target_with_tags(&[(tag, value)]);
+            assert_eq!(
+                direct_socket_transport_refusal(&target),
+                Some(reason),
+                "{tag}"
+            );
+            let refused = admit_stream_target("orders", &target)
+                .expect_err("a stream proxy cannot provide this transport");
+            assert_eq!(refused.kind, StreamSetupKind::TargetTransportRequired);
+            assert_eq!(
+                refused.to_string(),
+                format!("Backend target refused: 10.0.0.10:8080 of upstream orders: {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_socket_accepts_targets_without_a_transport_tag() {
+        let untagged: [&[(&str, &str)]; 3] = [
+            &[],
+            &[("version", "v2"), ("upstream.service.name", "orders")],
+            &[(crate::proxy::hbone_pool::HBONE_TARGET_TAG, "false")],
+        ];
+        for tags in untagged {
+            let target = target_with_tags(tags);
+            assert_eq!(direct_socket_transport_refusal(&target), None, "{tags:?}");
+            assert!(admit_stream_target("orders", &target).is_ok(), "{tags:?}");
+        }
     }
 
     #[test]

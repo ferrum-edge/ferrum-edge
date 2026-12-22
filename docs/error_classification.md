@@ -19,7 +19,7 @@ Every classifier funnels its result into [`crate::retry::ErrorClass`](../src/ret
 | `DnsLookupError` | Hostname could not be resolved. | `false` (pre-wire) |
 | `TlsError` | TLS or DTLS handshake failed (certificate, ALPN, handshake alert, rustls error under an `io::Error` after TCP connected) **on independently established setup-phase evidence**: a caller that knows it is still dialing/handshaking, or a typed setup error such as `StreamSetupKind::BackendDtlsHandshake`, which is `TlsError` even with no underlying source. A typed `rustls::Error` found in the chain is `TlsError` only with that setup-phase evidence; without it the same error is `ConnectionReset`. Missing `close_notify` is teardown, not this class. | `false` (pre-wire) |
 | `ReadWriteTimeout` | Backend read or write exceeded the per-direction watermark. | `true` (post-wire) |
-| `ProtocolError` | HTTP/2 or HTTP/3 protocol-level error after a stream is opened (stream reset, GOAWAY, RST_STREAM), or RFC 6455 WebSocket protocol violation. NOTE: gRPC h2c handshake failure classifies as `ConnectionRefused` (pre-wire), NOT `ProtocolError` — see the gRPC kind table below. | `true` (post-wire) |
+| `ProtocolError` | HTTP/2 or HTTP/3 protocol-level error after a stream is opened (stream reset, GOAWAY, RST_STREAM), or RFC 6455 WebSocket protocol violation. NOTE: gRPC h2c handshake failure classifies as `ConnectionRefused` (pre-wire), or `BackendProtocolMismatch` when the backend has never shown that it serves HTTP/2, NOT `ProtocolError` — see the gRPC kind table below. | `true` (post-wire) |
 | `ResponseBodyTooLarge` | Backend response exceeded the configured maximum size. | `true` (post-wire) |
 | `GatewayBufferCapacity` | The gateway's process-wide budget for *retained* (buffered) response bodies could not admit this response (`FERRUM_RESPONSE_BUFFER_MAX_TOTAL_BYTES`). The backend answered correctly and within every per-response ceiling, so this is gateway-local transient capacity, not a backend fault: it is non-retryable and backend-health-neutral (`client_side_no_backend_signal`), and surfaces as HTTP `503` / gRPC `RESOURCE_EXHAUSTED`. | `true` (gateway-local terminal) |
 | `RequestBodyTooLarge` | Request body exceeded the configured maximum size. | `true` (post-wire) |
@@ -29,8 +29,9 @@ Every classifier funnels its result into [`crate::retry::ErrorClass`](../src/ret
 | `ClientDisconnect` | Client gave up before the gateway could complete the response. | `true` (post-wire) |
 | `GracefulRemoteClose` | Peer closed the session cleanly: HTTP/3 `H3_NO_ERROR`/GOAWAY at the response read boundary, one HTTP/3 request stream ended before the response head with `H3_NO_ERROR` or a code HTTP/3 does not define, or RFC 6455 Close frame on a WebSocket. Excluded from H3 capability downgrades so a backend that closes after every response stays on H3. | `true` (post-wire) |
 | `DispatchPolicyRejected` | Terminal gateway policy decision, including pre-dial egress/SNI policy, opaque-TLS SNI admission refusals (issue #4407), admission overflow, final request-body hook rejection, and response-transformer output above the effective response ceiling (issue #4784). It is non-retryable and backend-health-neutral. | `true` (gateway-local terminal) |
-| `BackendConnectionLimit` | The gateway refused to open a NEW physical backend connection because the destination is already at its DestinationRule `connectionPool.tcp.maxConnections` ceiling (`src/backend_conn_limit.rs`). Emitted by direct H2, gRPC, native H3, HBONE, and Sidecar mesh-mTLS. With `TrustWithdrawn` (the other gateway-side policy refusal) it is one of only two classes that are simultaneously pre-wire (so `retry_on_connect_failure` may rotate to another target with its own admission lane) and backend-health-neutral (`client_side_no_backend_signal`) — a saturated operator-configured ceiling is gateway policy, not evidence about the backend, so it must not trip the circuit breaker, ding passive health, penalize the load balancer, or shrink the adaptive-concurrency permit. The raw-TCP over-cap path records `cb.record_neutral()` for the same reason. Every HTTP-family transport answers the terminal refusal with HTTP `503` (issue #6771) — no upstream response was invalid, so it is never a `502`. reqwest, direct H2, native H3 (from any frontend), HBONE and sidecar mTLS share the body `{"error":"Backend connection limit exceeded"}`; the Unix-socket pool keeps its `{"error":"Unix backend unavailable"}` wording. Native gRPC answers `UNAVAILABLE` under its HTTP `200` envelope. The reqwest/HTTP-1.1 and WebSocket lanes answer the same `503` but classify it `DispatchPolicyRejected` because they do not rotate. | `false` (pre-wire) |
+| `BackendConnectionLimit` | The gateway refused to open a NEW physical backend connection because the destination is already at its DestinationRule `connectionPool.tcp.maxConnections` ceiling (`src/backend_conn_limit.rs`). Emitted by direct H2, gRPC, native H3, HBONE, and Sidecar mesh-mTLS. With `TrustWithdrawn` (the other gateway-side policy refusal) and a gRPC `BackendProtocolMismatch` it is one of only three classes that are simultaneously pre-wire (so `retry_on_connect_failure` may rotate to another target with its own admission lane) and backend-health-neutral (`client_side_no_backend_signal`) — a saturated operator-configured ceiling is gateway policy, not evidence about the backend, so it must not trip the circuit breaker, ding passive health, penalize the load balancer, or shrink the adaptive-concurrency permit. The raw-TCP over-cap path records `cb.record_neutral()` for the same reason. Every HTTP-family transport answers the terminal refusal with HTTP `503` (issue #6771) — no upstream response was invalid, so it is never a `502`. reqwest, direct H2, native H3 (from any frontend), HBONE and sidecar mTLS share the body `{"error":"Backend connection limit exceeded"}`; the Unix-socket pool keeps its `{"error":"Unix backend unavailable"}` wording. Native gRPC answers `UNAVAILABLE` under its HTTP `200` envelope. The reqwest/HTTP-1.1 and WebSocket lanes answer the same `503` but classify it `DispatchPolicyRejected` because they do not rotate. | `false` (pre-wire) |
 | `TrustWithdrawn` | An accepted gateway trust publication withdrew an authority, so a gateway-to-mesh TLS transport was refused (`src/proxy/mesh_trust_registry.rs`, issue #3859): either the connection was dialed under the outgoing trust generation and refused at registration, or a checked-out HBONE tunnel / mesh-mTLS sender was retired before it could open the next stream. Emitted by the HBONE and Sidecar mesh-mTLS pools and by native gRPC over either. Like `BackendConnectionLimit` it is simultaneously pre-wire (so `retry_on_connect_failure` may re-dial — and the redial succeeds, because the accepted generation is already published) and backend-health-neutral (`client_side_no_backend_signal`) — withdrawing a root is gateway policy, not evidence about the destination workload, so it must not trip the circuit breaker, ding passive health, penalize the load balancer, or shrink the adaptive-concurrency permit. The generic `ConnectionPoolError` would open breakers across every mesh destination live at the instant of a revocation. | `false` (pre-wire) |
+| `BackendProtocolMismatch` | The backend accepted the connection but did not serve the HTTP version the request selected, and has never shown that it does. A gRPC `Content-Type` makes the gateway open HTTP/2 and every other request is HTTP/1.1 unless the backend negotiated something newer, so this describes the request, not the backend: it is backend-health-neutral (`client_side_no_backend_signal`) for the circuit breaker, passive health, load-balancer penalties, and adaptive concurrency, on every frontend protocol. A backend that has served the version before is charged with its ordinary transport class. See [HTTP version mismatch](#http-version-mismatch) for the whole rule. A refused or timed-out connection and a certificate failure keep their own class and count, with the one timeout exception listed there. | `false` (pre-wire) for a gRPC dial. An HTTP/1.1 dispatch or WebSocket upgrade keeps the wire facts of the transport error it saw, so it is never replayed as a connect failure |
 | `RequestError` | Catch-all for unclassified gateway-side rejections and unknown failure modes. | `true` (post-wire) |
 
 Two helpers live with the enum:
@@ -102,6 +103,7 @@ pub enum StreamSetupKind {
     CircuitBreakerOpen,     // per-proxy passive-health circuit breaker is open (backend-side)
     BackendMaxConnectionsExceeded, // DestinationRule connectionPool.tcp.maxConnections cap hit at backend dial (backend-side)
     UnsupportedStreamPolicy, // configured stream policy this path cannot apply yet (backend-side)
+    TargetTransportRequired, // selected target needs HBONE, mesh mTLS, cross-cluster or Unix-socket dispatch (gateway-local)
     AuthorizationExpired,   // admitting credential expired during post-admission setup (client-side, health-neutral)
     ClientTrustWithdrawn,   // frontend client-cert trust withdrawn during setup (client-side, health-neutral)
     SniAdmissionRefused,    // opaque-TLS SNI listener refused before any backend dial (gateway-local)
@@ -160,6 +162,18 @@ no breaker or passive-health charge (issue #7185). Display wording is unchanged
 (`No matching L4 stream_match proxy on port …` / `Stream proxy … stream_match
 denied connection on port …`).
 
+A TCP, UDP or DTLS proxy has only a plain socket to dial with. When load
+balancing selects a target that requires HBONE, sidecar mTLS, cross-cluster or
+Unix-socket dispatch, the setup fails as
+`StreamSetupKind::TargetTransportRequired` before circuit-breaker admission, name
+resolution, and any backend socket. The mapping is the same as for the two
+refusals above: `DispatchPolicyRejected`, `gateway_policy`, `unknown` direction,
+no breaker or passive-health charge. The Display is `Backend target refused:
+{host}:{port} of upstream {id}: {transport} dispatch required for this backend
+target`. The typed kind decides the class here too, so the word `refused` never
+matches the substring fallback's `ConnectionRefused` token. See
+[Targets that need another transport](tcp_udp_proxy.md#targets-that-need-another-transport).
+
 When a first-bytes plugin inspected a prefix on a TLS-terminating TCP
 listener, a backend that accepts the dial and then fails the prefix write is
 typed as `StreamSetupKind::BackendFirstBytesForward`: `backend_error`,
@@ -182,7 +196,8 @@ probing the session map afterwards:
   connect-time execution-trigger decisions, and the `StreamConnectionContext`
   identity/auth/SNI/metadata. The backend target is the one selection actually
   chose (load balancer or mesh preselection), not the proxy's configured
-  default.
+  default. A target that was refused because of its transport is named in
+  `connection_error` only.
 - **The published session owns** everything after that insert, including an
   error the spawned setup task observes later — even if the session has already
   been removed by idle expiry, shutdown, or reload. A removed session does not
@@ -232,7 +247,9 @@ The cause/direction mappers walk the chain via `find_stream_setup_error()` — `
 | `Connect` | `ConnectionRefused` | TCP connect failed, post-DNS (pre-wire) |
 | `TlsHandshake` | `TlsError` | rustls handshake (pre-wire) |
 | `H2Handshake` | `TlsError` | HTTP/2 handshake over TLS (pre-wire) |
-| `H2cHandshake` | `ConnectionRefused` | HTTP/2 cleartext handshake — fails before any stream is opened, so request bytes never reach the application layer (pre-wire) |
+| `H2cHandshake` | `ConnectionRefused` | HTTP/2 cleartext handshake with a backend that has completed one before, or that failed after sending its `SETTINGS` — fails before any stream is opened, so request bytes never reach the application layer (pre-wire) |
+| `ProtocolMismatch` | `BackendProtocolMismatch` | The backend does not speak HTTP/2: it answered the connection attempt in another protocol, or it has only ever answered HTTP/1.1. Pre-wire and backend-health-neutral, `UNIMPLEMENTED` (12) to the client — see [HTTP version mismatch](#http-version-mismatch) |
+| `ProtocolUnproven` | `BackendProtocolMismatch` | The backend accepted the connection, ended it before HTTP/2 was established, and has shown nothing so far. Pre-wire and backend-health-neutral, `UNAVAILABLE` (14) to the client — see [HTTP version mismatch](#http-version-mismatch) |
 | `InvalidServerName` | `DnsLookupError` | rustls rejected the SNI name (pre-wire) |
 | `BackendRequest` | `ConnectionReset` | hyper `send_request` failed post-handshake — request bytes may already be on the wire, so this is **post-wire** by definition. Excluded from `is_connect_class()` so `retry_on_connect_failure` cannot bypass `retryable_methods` and replay non-idempotent POSTs |
 | `TrustWithdrawn` | `TrustWithdrawn` | An accepted gateway trust publication withdrew an authority while a mesh transport was being established, or after a pooled transport was checked out but before it opened a stream (issue #3859). Pre-wire and backend-health-neutral — see the taxonomy table above |
@@ -241,6 +258,73 @@ The cause/direction mappers walk the chain via `find_stream_setup_error()` — `
 | `MaxConnections` | `BackendConnectionLimit` | DestinationRule `connectionPool.tcp.maxConnections` ceiling reached; no new socket was opened. Pre-wire and backend-health-neutral |
 
 `GrpcProxyError::ClientUploadFailed` is the client's own upload ending the RPC before the backend answered. It is `ClientDisconnect`: health-neutral, never replayed, and answered `CANCELLED` when the client provably left and `INVALID_ARGUMENT` when its upload was malformed or ended early. `UNAVAILABLE` stays reserved for backend failures.
+
+### HTTP version mismatch
+
+The client's request picks the backend protocol, so a request of the wrong kind
+fails against a healthy backend. `BackendProtocolMismatch` is that failure, in
+both directions. Once the backend has accepted the TCP connection, a failure
+counts against it only if it has shown that it serves the HTTP version the
+request needs:
+
+| Failure after the connection was accepted | Counts against the target |
+|---|---|
+| gRPC: the HTTP/2 setup ends before the target's `SETTINGS`, the target answers it in another protocol, refuses the ALPN `h2` offer, or completes TLS without selecting `h2` | If it has completed an HTTP/2 handshake before |
+| gRPC: the HTTP/2 setup fails after the target's `SETTINGS`, or, over TLS, after it selected `h2` | Always |
+| gRPC: the HTTP/2 setup is still pending at the connect timeout | Unless it has answered HTTP/1.1 and never completed an HTTP/2 handshake |
+| HTTP/1.1 or WebSocket: the answer is not HTTP/1.x, or the target refuses the ALPN offer | If it has answered HTTP/1.1 before |
+| WebSocket: the upgrade is closed or reset without an answer | If it has answered HTTP/1.1 before |
+| HTTP/1.1: the request is closed, reset or dropped without an answer | Unless it has completed an HTTP/2 handshake and never answered HTTP/1.1 |
+
+Refused connections, DNS failures, certificate and other TLS failures, connect
+and read timeouts, and port exhaustion always count, apart from the timeout row
+above. The rule covers native gRPC over TCP and over HBONE, and HTTP/1.1
+requests and WebSocket upgrades from HTTP/1.1, HTTP/2, and HTTP/3 clients.
+
+An answer in another protocol to an HTTP/2 setup is text (an HTTP/1.x status
+line, or the bare error page some servers send) or the HTTP/2 error
+`HTTP_1_1_REQUIRED`. The first byte of an HTTP/2 frame is the high byte of its
+length and can never be printable text here.
+
+A request without an answer is judged only on transports that note HTTP/1.1
+answers: the direct HTTP/1.1 pool, HBONE, and WebSocket. A plain request that
+goes out through reqwest or was still acquiring its connection, which includes
+the HTTP/3 to HTTP bridge, keeps its transport class when nothing answered.
+
+**What a target has shown.** The gateway notes a completed HTTP/2 handshake and
+an answered HTTP/1.1 request once per new backend connection, for every target:
+configured, discovered, or behind a remote cluster. It keeps the note until the
+target is withdrawn by service discovery or no route or upstream serves it any
+more, for at most 65,536 targets. A target beyond that is judged as one that has
+shown nothing until room is free, and a warning is logged. The note is evidence
+for this classification only: it never changes the `GET /backend-capabilities`
+verdicts or how a request is dispatched.
+
+**A target that changes protocol.** A target that gives a definite answer in
+another protocol (an answer that is not HTTP/2 or not HTTP/1.x, an ALPN refusal,
+or TLS without `h2`) no longer counts as serving the version the request needed.
+The failure that ends the note is charged, because the same request used to work.
+It is the only one: requests that meet the change at the same time, and later
+ones, are not charged. The next completed handshake or HTTP/1.1 answer sets the
+note again. A connection that is closed, reset, or silent gives no definite answer
+and changes nothing. An answer on a connection older than the note says nothing
+about the target as it is now, so it is not charged and changes nothing. Where the
+gateway does not know the age of the connection (reqwest, or a reused idle
+connection), the note stays and decides as in the table.
+
+**A target that has shown nothing yet.** A gRPC or WebSocket backend that has
+been broken since the gateway started, but still accepts connections, is not
+charged for the connections it drops until it has worked once. Use
+[active health checks](load_balancing.md#active-health-checks) to take such a
+target out of rotation: a `grpc` probe tests a gRPC backend, and an `http` probe
+a WebSocket one.
+
+**What a gRPC client sees.** `UNIMPLEMENTED` (12) when the target is known not to
+speak HTTP/2, and `UNAVAILABLE` (14) when that is not proven, because the target
+may still be starting. Both are pre-wire, so `retry_on_connect_failure` moves the
+call to another target. A gateway in front of this one maps 14 to HTTP `503`,
+which counts against this gateway there, and 12 to `501`, which by default does
+not.
 
 `GrpcBackendUnavailableKind::is_connect_class()` enumerates the pre-wire kinds; the gRPC and H3→gRPC retry loops use it to decide whether `retry_on_connect_failure` is eligible for a given failure. A regression test (`test_every_connect_class_kind_classifies_as_pre_wire`) enforces the invariant that every connect-class kind classifies to `!request_reached_wire(class)` so the retry-loop predicate and the canonical wire boundary cannot drift.
 
@@ -258,7 +342,7 @@ A pre-wire class is impossible on the eager-buffer path (response headers have a
 
 A backend FIN (or `UnexpectedEof`) before a complete HTTP body is `ConnectionClosed`. That class is post-wire, so `BackendResponse::connection_error` stays `false` and `retry_on_connect_failure` does not replay the request; non-idempotent methods are not retried via the connect-failure path. `error_class_is_post_wire_backend_failure` includes `ConnectionClosed` (but not the `RequestError` catch-all), so a truncated body trips the circuit breaker as a backend failure even when the relayed status was 200. When the public status is already 502 and 502 is in `failure_status_codes`, the breaker already trips via status.
 
-A response-header bound (`backend_read_timeout_ms`) that fires while the request body is still open, with the backend transport waiting on the client's next body frame and holding no unsent chunk of its own, is classified as the client's timeout, not the backend's. The HTTP/1.1 (direct pool and reqwest), direct HTTP/2 (size-limited and unlimited passthrough arms), sidecar mesh-mTLS, HBONE, and Unix-socket dispatchers and the HTTP/3-to-HTTP streaming bridge answer `408` with `ClientDisconnect`; native gRPC (including the HTTP/3-to-gRPC bridge) and gRPC-flavored mesh requests answer the client-deadline `DEADLINE_EXCEEDED` terminal with the same class. Both are health-neutral: neither counts against the backend in the circuit breaker, passive health, adaptive concurrency, or least-latency. The evidence is read at the bound from the gateway-owned upload pump when one carries the upload (a live `backend_write_timeout_ms` or an authorization lifetime), and otherwise from the body adapter the backend transport polls, which records whether that transport's latest poll found a client frame (`backend_write_timeout_ms: 0` without an authorization lifetime, sidecar mesh-mTLS for unauthenticated uploads, the direct HTTP/2 passthrough arm, unauthenticated native gRPC). Every pre-header read-bound arm consults it; `shared_invariant_parity_tests.rs` pins that. The evidence cannot distinguish a client that stopped mid-upload from a client correctly waiting, request stream open, on a backend that has hung, so bidirectional and client-streaming gRPC calls and full-duplex HTTP uploads are always classified this way on a response-header timeout: a backend that accepts such streams and never answers is not charged, and routes that carry them need active health checks to detect it. A request whose body has ended (ordinary requests, unary and server-streaming gRPC) keeps `ReadWriteTimeout` (`504`; native gRPC: the backend `DEADLINE_EXCEEDED`) and is charged, as are connect failures, backend resets, and write-watermark expiries. An upload the backend stopped taking keeps `ReadWriteTimeout` (`504`) once the gateway cannot send more: the pump is parked on bridge capacity, or the transport holds a chunk it cannot send (HTTP/2 flow-control window exhausted, or the HTTP/1.1 write and socket buffers full) and so is not polling the body. The classification is a point-in-time sample: an upload still arriving when the bound fires stays `ReadWriteTimeout`; a client pause while a backend that has stopped reading still has buffer or window space left is classified as the client's; an upload paced by flow control on both legs can be sampled in the short gap where the transport has sent what it held and waits for the client's next frame, and is then classified as the client's; and a backend that resets or closes the connection on its own (shorter) body-read timeout is classified by the ordinary send-error rules (`ConnectionClosed` / `ConnectionReset` / `ProtocolError`), not by this rule.
+A response-header bound (`backend_read_timeout_ms`) that fires while the request body is still open, with the backend transport waiting on the client's next body frame and holding no unsent chunk of its own, is classified as the client's timeout, not the backend's. The HTTP/1.1 (direct pool and reqwest), direct HTTP/2 (size-limited and unlimited passthrough arms), sidecar mesh-mTLS, HBONE, Unix-socket, and native HTTP/3 dispatchers and the HTTP/3-to-HTTP streaming bridge answer `408` with `ClientDisconnect`; native gRPC (including the HTTP/3-to-gRPC bridge) and gRPC-flavored mesh requests answer the client-deadline `DEADLINE_EXCEEDED` terminal with the same class. Both are health-neutral: neither counts against the backend in the circuit breaker, passive health, adaptive concurrency, or least-latency. The evidence is read at the bound from the gateway-owned upload pump when one carries the upload (a live `backend_write_timeout_ms` or an authorization lifetime), and otherwise from the body adapter the backend transport polls, which records whether that transport's latest poll found a client frame (`backend_write_timeout_ms: 0` without an authorization lifetime, sidecar mesh-mTLS for unauthenticated uploads, the direct HTTP/2 passthrough arm, unauthenticated native gRPC). Every pre-header read-bound arm consults it; `shared_invariant_parity_tests.rs` pins that. The native HTTP/3 dispatchers relay the upload themselves, one frame at a time, so the wait the bound ends is the evidence: a wait for the client's next frame is the client's, a backend write is the backend's (`h3_backend_upload_bound_tests.rs`). The evidence cannot distinguish a client that stopped mid-upload from a client correctly waiting, request stream open, on a backend that has hung, so bidirectional and client-streaming gRPC calls and full-duplex HTTP uploads are always classified this way on a response-header timeout: a backend that accepts such streams and never answers is not charged, and routes that carry them need active health checks to detect it. A request whose body has ended (ordinary requests, unary and server-streaming gRPC) keeps `ReadWriteTimeout` (`504`; native gRPC: the backend `DEADLINE_EXCEEDED`) and is charged, as are connect failures, backend resets, and write-watermark expiries. An upload the backend stopped taking keeps `ReadWriteTimeout` (`504`) once the gateway cannot send more: the pump is parked on bridge capacity, or the transport holds a chunk it cannot send (HTTP/2 flow-control window exhausted, or the HTTP/1.1 write and socket buffers full) and so is not polling the body. The classification is a point-in-time sample: an upload still arriving when the bound fires stays `ReadWriteTimeout`; a client pause while a backend that has stopped reading still has buffer or window space left is classified as the client's; an upload paced by flow control on both legs can be sampled in the short gap where the transport has sent what it held and waits for the client's next frame, and is then classified as the client's; and a backend that resets or closes the connection on its own (shorter) body-read timeout is classified by the ordinary send-error rules (`ConnectionClosed` / `ConnectionReset` / `ProtocolError`), not by this rule.
 
 A backend HTTP/2 `RST_STREAM` or `GOAWAY` after the response headers is `ProtocolError` when its reason is anything but `NO_ERROR`. hyper reports it as a body error whose source is the `h2::Error`, and its text matches no fallback token, so `classify_body_error` reads the typed error rather than the message. Only an error the backend sent (`is_remote()`), or one h2 raised because the backend broke the protocol (`is_library()`), is charged to the backend. A reset the gateway raises itself, or a bare `h2::Error::from(Reason)` such as the upload pump's relayed client `CANCEL`, keeps its previous class. That includes the backend stream reset hyper sends when the gateway's request body errors (a relayed client reset, an authorization expiry, a size refusal): h2 records it as a user-initiated reset, so neither `classify_body_error` nor `classify_reqwest_error` charges it to the backend. Every HTTP/1.1 and HTTP/2 dispatcher (the direct HTTP/1.1 and HTTP/2 pools, reqwest, native gRPC, sidecar mesh-mTLS, HBONE, and Unix sockets) applies the same initiator rule to a `send_request` failure before response headers: a stream reset h2 records as user-initiated (HTTP/2), or hyper's user body error (HTTP/1.1), is the gateway's own body ending the exchange, and the upload's typed terminals name its cause. A client with typed proof of departure (an HTTP/2 reset or `GOAWAY` it sent, or a reset, aborted, or broken connection) is `ClientDisconnect` with `499` (gRPC `CANCELLED`) and a `client_disconnected` summary. A malformed or incomplete upload, including an early EOF from a client that half-closed and is still reading, is `ClientDisconnect` with `400` (gRPC `INVALID_ARGUMENT`) and is never logged as `499`. Both are health-neutral and never replayed. The same holds when the backend answered early and the gateway was still collecting a buffered response: a response read that ended because the client's upload failed gets the client's `499` or `400`, while one whose error names the backend (a reset or `GOAWAY` it sent, or a transport error) stays `502` and is charged. A streamed response keeps its committed status. An HTTP/1.1 chunked upload that ends with a trailer section is complete, over every backend protocol: it is never a client failure or a backend failure. An authorization expiry is the health-neutral authorization terminal, and a backend write watermark is `ReadWriteTimeout` (`504`). Anything else, including a reset or `GOAWAY` the backend sent, stays `ProtocolError` and is charged to that target; a canceled dispatch of a replayable body stays `ConnectionPoolError` ([request lifetime dispatch](request_lifetime_dispatch.md)). `NO_ERROR` is not a failure: hyper ends the body cleanly on a `NO_ERROR` reset (an early response, RFC 9113 §8.1), and a `NO_ERROR` `GOAWAY` is a graceful shutdown.
 
@@ -461,8 +545,8 @@ HTTP-family 5xx use **two** closed vocabularies across three surfaces:
 | Surface | Closed set | Cardinality |
 |---|---|---|
 | `X-Gateway-Error` (client header) | nine coarse tokens below | **9** |
-| Access-log `error_class` | [`ErrorClass::as_str`](../src/retry.rs) | **20** (omitted when unset) |
-| `ferrum_requests_total{error_class}` | `ErrorClass::as_str` plus six non-class tokens | **26** (omitted on 2xx/3xx/4xx; an unclassified backend 5xx carries `backend_error`) |
+| Access-log `error_class` | [`ErrorClass::as_str`](../src/retry.rs) | **21** (omitted when unset) |
+| `ferrum_requests_total{error_class}` | `ErrorClass::as_str` plus six non-class tokens | **27** (omitted on 2xx/3xx/4xx; an unclassified backend 5xx carries `backend_error`) |
 
 The header is the stable client-facing contract and must not change spelling.
 Metrics and logs keep the granular class so PromQL and log alerts can split
@@ -536,6 +620,7 @@ happened, following RFC 9110 and common reverse-proxy practice:
 | Situation | HTTP status | Native gRPC `grpc-status` |
 |---|---|---|
 | Backend refused / reset the connection, DNS or TLS failure, invalid upstream response | `502` | `UNAVAILABLE` (14) |
+| Backend that does not speak the HTTP version the request selected (`backend_protocol_mismatch`) | `502` | `UNIMPLEMENTED` (12) when that is known, otherwise `UNAVAILABLE` (14); see [HTTP version mismatch](#http-version-mismatch) |
 | Backend connect timeout or backend read/write timeout, including an established HTTP/3 (QUIC) connection that times out while the gateway waits on the backend (the upstream did not answer in time) | `504` | `DEADLINE_EXCEEDED` (4) |
 | Local capacity refusal before any dial (DestinationRule `maxConnections`, `http1MaxPendingRequests`, retained-response budget, overload, open circuit breaker) | `503` | `UNAVAILABLE` (14) for a pool `maxConnections` refusal; `RESOURCE_EXHAUSTED` (8) for the retained-response budget; other capacity paths as documented with them |
 | Request header or trailer section exceeds the backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (native HTTP/3) | `431` (no `X-Gateway-Error`, health-neutral, non-retryable) | `RESOURCE_EXHAUSTED` (8) Trailers-Only under HTTP `200` before response headers, terminal `RESOURCE_EXHAUSTED` trailers after headers with zero response DATA offered, or stream reset (`H3_INTERNAL_ERROR`) once response DATA bytes have been offered; always health-neutral |
@@ -580,6 +665,7 @@ including expiry while the initial TCP/TLS connection is still being established
 | `connection_pool_error` | `connection_failure` |
 | `backend_connection_limit` | `connection_failure` |
 | `trust_withdrawn` | `connection_failure` |
+| `backend_protocol_mismatch` | `connection_failure` for native gRPC, which carries it only on an HTTP 5xx; `backend_error` for an HTTP/1.1 dispatch or WebSocket upgrade, whose request head was already written |
 | `read_write_timeout` | `backend_timeout` |
 | `connection_reset` | `backend_error` |
 | `connection_closed` | `backend_error` |
@@ -605,7 +691,7 @@ there is no `ErrorClass`. The first five are named by a `rejection_phase`;
 classified and no fence rejected, so the metric never loses a 5xx to an
 empty label. They are omitted from the access log in that case;
 `metadata.rejection_phase` still names the fence where there is one. Stream disconnects keep
-the granular `ErrorClass::as_str` values (20 compiled-in variants) and add
+the granular `ErrorClass::as_str` values (21 compiled-in variants) and add
 that optional label on `ferrum_stream_disconnects_total`.
 
 ## Gateway diagnostic references

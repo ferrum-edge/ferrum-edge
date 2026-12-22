@@ -779,6 +779,22 @@ impl WrrSchedule {
     }
 }
 
+/// A new value for `LoadBalancer::pool_revision`. Cold path: at most once for
+/// each balancer that configuration builds.
+fn next_pool_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether two values of one upstream define its candidate pools alike: the
+/// same targets, discovery source, subsets, and port lanes.
+fn defines_same_pools(installed: &Upstream, replacement: &Upstream) -> bool {
+    installed.targets == replacement.targets
+        && installed.service_discovery == replacement.service_discovery
+        && installed.subsets == replacement.subsets
+        && installed.port_overrides == replacement.port_overrides
+}
+
 /// Assign a stable counter shard for the current OS thread.
 #[inline]
 fn wrr_counter_shard() -> usize {
@@ -1778,6 +1794,26 @@ impl LoadBalancerCacheInner {
         &self.upstreams
     }
 
+    /// Every target the balancers can select, authored and discovered.
+    ///
+    /// Reads the balancers, which are what requests are sent to. Cold path.
+    pub fn selectable_targets(&self) -> impl Iterator<Item = &UpstreamTarget> {
+        self.balancers
+            .values()
+            .flat_map(|balancer| balancer.targets.iter().map(Arc::as_ref))
+    }
+
+    /// The targets one upstream's balancer can select. Cold path.
+    pub(crate) fn selectable_targets_of(
+        &self,
+        namespace: &str,
+        upstream_id: &str,
+    ) -> impl Iterator<Item = &UpstreamTarget> {
+        self.balancer(namespace, upstream_id)
+            .into_iter()
+            .flat_map(|balancer| balancer.targets.iter().map(Arc::as_ref))
+    }
+
     /// Zero-allocation balancer lookup by namespace-qualified runtime key.
     ///
     /// The returned reference borrows from `self`, not from the thread-local
@@ -1892,7 +1928,8 @@ impl LoadBalancerCache {
                 &upstream.id,
             );
             let prior = previous.and_then(|inner| inner.balancers.get(&key));
-            let balancer = Self::build_balancer(&key, upstream, prior.map(Arc::as_ref));
+            let balancer =
+                Self::build_balancer(&key, upstream, next_pool_revision(), prior.map(Arc::as_ref));
             map.insert(key, balancer);
         }
         map
@@ -1904,6 +1941,7 @@ impl LoadBalancerCache {
     fn build_balancer(
         runtime_key: &str,
         upstream: &Upstream,
+        pool_revision: u64,
         previous: Option<&LoadBalancer>,
     ) -> Arc<LoadBalancer> {
         Self::build_balancer_with_targets(
@@ -1912,6 +1950,7 @@ impl LoadBalancerCache {
             &upstream.targets,
             upstream.algorithm,
             upstream.hash_on.clone(),
+            pool_revision,
             previous,
         )
     }
@@ -1926,9 +1965,10 @@ impl LoadBalancerCache {
         targets: &[UpstreamTarget],
         algorithm: LoadBalancerAlgorithm,
         hash_on: Option<String>,
+        pool_revision: u64,
         previous: Option<&LoadBalancer>,
     ) -> Arc<LoadBalancer> {
-        Arc::new(LoadBalancer::with_subsets_and_port_overrides(
+        let mut balancer = LoadBalancer::with_subsets_and_port_overrides(
             runtime_key,
             algorithm,
             targets,
@@ -1941,7 +1981,9 @@ impl LoadBalancerCache {
             upstream.locality_lb_setting.as_ref(),
             upstream.locality_lb_strict,
             previous,
-        ))
+        );
+        balancer.pool_revision = pool_revision;
+        Arc::new(balancer)
     }
 
     fn build_upstream_index(config: &GatewayConfig) -> HashMap<String, Arc<Upstream>> {
@@ -2016,7 +2058,13 @@ impl LoadBalancerCache {
                 &upstream.id,
             );
             let previous = new_balancers.get(&key).map(Arc::as_ref);
-            let balancer = Self::build_balancer(&key, upstream, previous);
+            let pool_revision = match (previous, current.upstreams.get(&key)) {
+                (Some(balancer), Some(installed)) if defines_same_pools(installed, upstream) => {
+                    balancer.pool_revision
+                }
+                _ => next_pool_revision(),
+            };
+            let balancer = Self::build_balancer(&key, upstream, pool_revision, previous);
             new_balancers.insert(key.clone(), balancer);
             new_upstreams.insert(key, Arc::new(upstream.clone()));
         }
@@ -2125,6 +2173,11 @@ impl LoadBalancerCache {
             &new_targets,
             algorithm,
             hash_on,
+            // Discovery changed the targets, not the configuration.
+            current
+                .balancers
+                .get(&key)
+                .map_or_else(next_pool_revision, |balancer| balancer.pool_revision),
             current.balancers.get(&key).map(Arc::as_ref),
         );
         new_balancers.insert(key.clone(), balancer);
@@ -2422,18 +2475,19 @@ impl LoadBalancerCache {
 
     /// TCP/stream connect-retry variant of [`Self::select_next_target_from`].
     ///
-    /// Excludes by effective `(host, dial port, policy lane)` — the only identity
-    /// stream retry retains — rather than full sticky/routing identity.
+    /// `filter` excludes by effective `(host, dial port, policy lane)` — the only
+    /// identity stream retry retains — rather than full sticky/routing identity,
+    /// and can require more of a candidate.
     pub fn select_next_target_excluding_endpoint_lane_from(
         snapshot: &LoadBalancerCacheInner,
         namespace: &str,
         upstream_id: &str,
         ctx_key: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         let balancer = snapshot.balancer(namespace, upstream_id)?;
-        balancer.select_excluding_endpoint_lane(ctx_key, exclude, health)
+        balancer.select_excluding_endpoint_lane(ctx_key, filter, health)
     }
 
     pub fn select_next_target_for_port_from(
@@ -2477,11 +2531,11 @@ impl LoadBalancerCache {
         upstream_id: &str,
         ctx_key: &str,
         port: u16,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         let balancer = snapshot.balancer(namespace, upstream_id)?;
-        balancer.select_excluding_for_port_endpoint_lane(ctx_key, port, exclude, health)
+        balancer.select_excluding_for_port_endpoint_lane(ctx_key, port, filter, health)
     }
 
     pub fn select_next_target_subset_from(
@@ -2525,11 +2579,11 @@ impl LoadBalancerCache {
         upstream_id: &str,
         ctx_key: &str,
         subset_name: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         let balancer = snapshot.balancer(namespace, upstream_id)?;
-        balancer.select_excluding_from_subset_endpoint_lane(ctx_key, subset_name, exclude, health)
+        balancer.select_excluding_from_subset_endpoint_lane(ctx_key, subset_name, filter, health)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2581,7 +2635,7 @@ impl LoadBalancerCache {
         ctx_key: &str,
         port: u16,
         subset_name: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         let balancer = snapshot.balancer(namespace, upstream_id)?;
@@ -2589,7 +2643,7 @@ impl LoadBalancerCache {
             ctx_key,
             port,
             subset_name,
-            exclude,
+            filter,
             health,
         )
     }
@@ -3980,6 +4034,14 @@ pub struct LoadBalancer {
     /// remote gateway when no local endpoint is healthy. Independent of
     /// `locality_lb_strict`, which still governs non-cross-cluster remote targets.
     cross_cluster_failover_present: bool,
+    /// Identifies the configuration that decides which targets this balancer's
+    /// pools can hold.
+    ///
+    /// Service discovery replaces a balancer to change its targets and keeps
+    /// the revision, and so does a reload that rebuilds the upstream without
+    /// changing its pools. Any other configuration change gets a new one. While
+    /// the revision stays the same, only discovery added or removed targets.
+    pub(crate) pool_revision: u64,
 }
 
 /// Per-target state derived from `UpstreamLocalityLbSetting` so the hot
@@ -4488,6 +4550,8 @@ impl LoadBalancer {
             locality_strict_widen_warned: AtomicBool::new(false),
             local_locality_mask,
             cross_cluster_failover_present,
+            // The cache assigns it in `build_balancer_with_targets`.
+            pool_revision: 0,
         }
     }
 
@@ -7912,12 +7976,12 @@ impl LoadBalancer {
     pub fn select_excluding_endpoint_lane(
         &self,
         ctx_key: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         self.select_excluding_with(
             ctx_key,
-            RetryCandidateFilter::excluding(exclude),
+            filter,
             health,
             RetryExcludeContract::EffectiveEndpointLane,
         )
@@ -7989,13 +8053,13 @@ impl LoadBalancer {
         &self,
         ctx_key: &str,
         port: u16,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         self.select_excluding_for_port_with(
             ctx_key,
             port,
-            RetryCandidateFilter::excluding(exclude),
+            filter,
             health,
             RetryExcludeContract::EffectiveEndpointLane,
         )
@@ -8082,13 +8146,13 @@ impl LoadBalancer {
         &self,
         ctx_key: &str,
         subset_name: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         self.select_excluding_from_subset_with(
             ctx_key,
             subset_name,
-            RetryCandidateFilter::excluding(exclude),
+            filter,
             health,
             RetryExcludeContract::EffectiveEndpointLane,
         )
@@ -8193,14 +8257,14 @@ impl LoadBalancer {
         ctx_key: &str,
         port: u16,
         subset_name: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         self.select_excluding_for_port_from_subset_with(
             ctx_key,
             port,
             subset_name,
-            RetryCandidateFilter::excluding(exclude),
+            filter,
             health,
             RetryExcludeContract::EffectiveEndpointLane,
         )

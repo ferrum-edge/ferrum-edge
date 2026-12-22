@@ -645,3 +645,324 @@ async fn bracketed_fields_that_name_no_deep_object_member_are_refused() {
     // Brackets carry no meaning for a property without deepObject encoding.
     assert_accepted(&form, "other", FORM, b"filter[x]=ok&other[]=1").await;
 }
+
+const NOT_JSON: &str = "contains invalid JSON";
+const NOT_AN_OBJECT: &str = "does not contain a JSON object";
+const DUPLICATE: &str = "duplicate object member names";
+
+/// An object with one constrained member, open to further members.
+fn role_object() -> Value {
+    json!({
+        "type": "object",
+        "properties": {"role": {"type": "string", "enum": ["user"]}}
+    })
+}
+
+/// A multipart validator with one property, `field`, in an open root object.
+fn field_plugin(schema: Value) -> OpenapiValidator {
+    plugin(
+        "multipart/form-data",
+        json!({"type": "object", "properties": {"field": schema}}),
+    )
+}
+
+/// A body whose only part is `field`, with extra disposition parameters and an
+/// optional part content type.
+fn field_body(parameters: &str, content_type: Option<&str>, value: &str) -> String {
+    let content_type =
+        content_type.map_or_else(String::new, |value| format!("\r\nContent-Type: {value}"));
+    body(&[part(
+        &format!("Content-Disposition: form-data; name=\"field\"{parameters}{content_type}"),
+        value,
+    )])
+}
+
+const PART_TYPES: [Option<&str>; 7] = [
+    None,
+    Some("application/json"),
+    Some("text/plain"),
+    Some("text/plain; charset=utf-8"),
+    Some("application/octet-stream"),
+    Some("application/x-www-form-urlencoded"),
+    Some("image/png"),
+];
+
+#[tokio::test]
+async fn an_object_field_is_validated_as_its_json_under_any_content_type() {
+    let untyped = json!({"properties": {"role": {"enum": ["user"]}}});
+    for schema in [role_object(), untyped] {
+        let plugin = field_plugin(schema);
+        // Browsers send a `Blob` with a file name, so it changes nothing here.
+        for parameters in ["", "; filename=\"blob\""] {
+            for content_type in PART_TYPES {
+                let label = format!("{parameters} {content_type:?}");
+                for value in ["{\"role\":\"user\"}", " {\"other\": 1}\r\n"] {
+                    let text = field_body(parameters, content_type, value);
+                    assert_accepted(&plugin, &label, MULTIPART, text.as_bytes()).await;
+                }
+                for (value, detail) in [
+                    ("{\"role\":\"admin\"}", "at /field/role (keyword 'enum')"),
+                    ("{\"role\":\"admin\",\"role\":\"user\"}", DUPLICATE),
+                    ("{\"role\":\"user\"", NOT_JSON),
+                    ("role=user", NOT_JSON),
+                    ("[{\"role\":\"admin\"}]", NOT_AN_OBJECT),
+                    ("\"user\"", NOT_AN_OBJECT),
+                    ("null", NOT_AN_OBJECT),
+                ] {
+                    let text = field_body(parameters, content_type, value);
+                    let label = format!("{label} {value}");
+                    assert_refused(&plugin, &label, MULTIPART, text.as_bytes(), detail).await;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_xml_object_field_is_validated_as_its_xml() {
+    let plugin = field_plugin(role_object());
+    for (value, accepted) in [("user", true), ("admin", false)] {
+        let text = field_body(
+            "",
+            Some("application/xml"),
+            &format!("<field><role>{value}</role></field>"),
+        );
+        if accepted {
+            assert_accepted(&plugin, value, MULTIPART, text.as_bytes()).await;
+        } else {
+            assert_refused(&plugin, value, MULTIPART, text.as_bytes(), "'enum'").await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_object_field_still_honours_the_declared_part_content_type() {
+    let plugin = plugin(
+        "multipart/form-data",
+        json!({
+            "schema": {"type": "object", "properties": {"field": role_object()}},
+            "encoding": {"field": {"contentType": "application/json"}}
+        }),
+    );
+    let value = "{\"role\":\"user\"}";
+    let declared = field_body("", Some("application/json"), value);
+    assert_accepted(&plugin, "declared", MULTIPART, declared.as_bytes()).await;
+    for content_type in [None, Some("text/plain")] {
+        let other = field_body("", content_type, value);
+        assert_refused(
+            &plugin,
+            "other",
+            MULTIPART,
+            other.as_bytes(),
+            "does not match encoding contentType",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_file_part_is_validated_by_its_metadata_when_the_schema_names_only_that() {
+    let by_size = json!({
+        "type": "object",
+        "required": ["filename"],
+        "properties": {"size": {"type": "integer", "maximum": 20}}
+    });
+    let any_of = json!({"anyOf": [by_size, {"type": "null"}]});
+    for schema in [by_size, any_of] {
+        let plugin = field_plugin(schema);
+        for content_type in PART_TYPES {
+            // A JSON document is a file like any other here, so its own
+            // members do not stand in for the metadata.
+            for value in ["hello", "{\"size\": 99}", "[1, 2]"] {
+                let text = field_body("; filename=\"a.txt\"", content_type, value);
+                assert_accepted(&plugin, value, MULTIPART, text.as_bytes()).await;
+            }
+            let long = field_body(
+                "; filename=\"a.txt\"",
+                content_type,
+                "{\"filename\": \"b.txt\", \"size\": 1}",
+            );
+            assert_refused(&plugin, "long file", MULTIPART, long.as_bytes(), "keyword").await;
+            // Without a file name there is no file to describe.
+            let field = field_body("", content_type, "hello");
+            assert_refused(&plugin, "field", MULTIPART, field.as_bytes(), NOT_JSON).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_part_under_a_schema_that_names_no_member_is_read_by_its_content() {
+    let plugin = field_plugin(json!({
+        "type": "object",
+        "patternProperties": {"^role$": {"enum": ["user"]}}
+    }));
+    for content_type in PART_TYPES {
+        for value in ["hello", "[1, 2]", "{\"role\":\"user\"}"] {
+            let text = field_body("; filename=\"a\"", content_type, value);
+            assert_accepted(&plugin, value, MULTIPART, text.as_bytes()).await;
+        }
+        let text = field_body("; filename=\"a\"", content_type, "{\"role\":\"admin\"}");
+        assert_refused(&plugin, "member", MULTIPART, text.as_bytes(), "'enum'").await;
+    }
+
+    // Bytes that are not text have no other reading than the file itself.
+    let mut binary =
+        b"--abc\r\nContent-Disposition: form-data; name=\"field\"; filename=\"a\"\r\n\r\n".to_vec();
+    binary.extend_from_slice(&[0x89, b'P', b'N', b'G', 0xff]);
+    binary.extend_from_slice(b"\r\n--abc--\r\n");
+    assert_accepted(&plugin, "binary", MULTIPART, &binary).await;
+    let described = field_plugin(role_object());
+    assert_refused(&described, "binary", MULTIPART, &binary, "Multipart field").await;
+}
+
+#[tokio::test]
+async fn an_object_field_inside_a_composed_or_nested_schema_is_validated_as_its_json() {
+    let role = role_object();
+    // (schema, value, accepted)
+    let cases = [
+        // One of several kinds the schema names.
+        (
+            json!({"anyOf": [{"enum": ["none"], "type": "string"}, role]}),
+            "none",
+            true,
+        ),
+        (
+            json!({"anyOf": [{"enum": ["none"], "type": "string"}, role]}),
+            "other",
+            false,
+        ),
+        (
+            json!({"anyOf": [{"type": "string"}, role]}),
+            "plain text",
+            true,
+        ),
+        (
+            json!({"anyOf": [{"type": "string"}, role]}),
+            "{\"role\":\"user\"}",
+            true,
+        ),
+        (
+            json!({"anyOf": [{"type": "string"}, role]}),
+            "{\"role\":\"admin\"}",
+            false,
+        ),
+        (json!({"anyOf": [{"type": "integer"}, role]}), "5", true),
+        (json!({"anyOf": [{"type": "null"}, role]}), "null", true),
+        (
+            json!({"anyOf": [{"type": "null"}, role]}),
+            "{\"role\":\"admin\"}",
+            false,
+        ),
+        // A list of plain values, or one object.
+        (
+            json!({"anyOf": [{"type": "array", "items": {"type": "string"}}, role]}),
+            "one",
+            true,
+        ),
+        (
+            json!({"anyOf": [{"type": "array", "items": {"type": "string"}}, role]}),
+            "{\"role\":\"admin\"}",
+            false,
+        ),
+        // A list of objects, one part per item.
+        (
+            json!({"type": "array", "items": role}),
+            "{\"role\":\"user\"}",
+            true,
+        ),
+        (
+            json!({"type": "array", "items": role}),
+            "{\"role\":\"admin\"}",
+            false,
+        ),
+        (
+            json!({"type": "array", "items": role}),
+            "[{\"role\":\"admin\"}]",
+            false,
+        ),
+    ];
+    for (schema, value, accepted) in cases {
+        let label = format!("{schema} {value}");
+        let plugin = field_plugin(schema);
+        for content_type in [None, Some("text/plain")] {
+            let text = field_body("", content_type, value);
+            for (result, error) in decide(&plugin, MULTIPART, text.as_bytes()).await {
+                assert_eq!(error.is_none(), accepted, "{label}: got {error:?}");
+                if accepted {
+                    assert_continue(result);
+                } else {
+                    assert_reject(result, Some(400));
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_whole_object_in_one_field_is_validated_under_every_declared_style() {
+    for encoding in [
+        json!({"style": "form", "explode": true}),
+        json!({"style": "form", "explode": false}),
+        json!({"style": "deepObject", "explode": true}),
+    ] {
+        // Without a `type`, a value of another kind would satisfy the schema.
+        let plugin = plugin(
+            "multipart/form-data",
+            json!({
+                "schema": {
+                    "type": "object",
+                    "properties": {"field": {"properties": {
+                        "role": {"enum": ["user"]},
+                        "nested": role_object()
+                    }}}
+                },
+                "encoding": {"field": encoding}
+            }),
+        );
+        let label = encoding.to_string();
+        for value in [
+            "{\"role\":\"user\"}",
+            "{\"role\":\"user\",\"nested\":{\"role\":\"user\"}}",
+        ] {
+            let text = field_body("", None, value);
+            assert_accepted(&plugin, &label, MULTIPART, text.as_bytes()).await;
+        }
+        for value in [
+            "{\"role\":\"admin\"}",
+            "{\"role\":\"user\",\"nested\":{\"role\":\"admin\"}}",
+        ] {
+            let text = field_body("", None, value);
+            assert_refused(&plugin, &label, MULTIPART, text.as_bytes(), "'enum'").await;
+        }
+    }
+
+    // A member that is itself an object arrives as JSON in the member's field.
+    let plugin = plugin(
+        "multipart/form-data",
+        json!({
+            "schema": {
+                "type": "object",
+                "properties": {"field": {
+                    "type": "object",
+                    "properties": {"nested": role_object()}
+                }}
+            },
+            "encoding": {"field": {"style": "deepObject", "explode": true}}
+        }),
+    );
+    let nested = |role: &str| {
+        body(&[field(
+            "name=\"field[nested]\"",
+            &format!("{{\"role\":\"{role}\"}}"),
+        )])
+    };
+    assert_accepted(&plugin, "nested", MULTIPART, nested("user").as_bytes()).await;
+    assert_refused(
+        &plugin,
+        "nested",
+        MULTIPART,
+        nested("admin").as_bytes(),
+        "'enum'",
+    )
+    .await;
+}

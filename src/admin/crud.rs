@@ -16,8 +16,10 @@ use uuid::Uuid;
 use crate::admin::AdminState;
 use crate::admin::audit::{self, AuditActor, AuditEvent};
 use crate::admin::jwt_auth::{AdminKeyTier, AdminRole};
+use crate::admin::pattern_admission;
 use crate::admin::plugin_config_projection::PlaceholderSiteRecorder;
 use crate::admin::preconditions::{self, IfMatch};
+use crate::config::config_pattern;
 use crate::config::db_backend::{
     BatchConfigWriteMode, DatabaseBackend, MTLS_DNS_ADMISSION_UNAVAILABLE_MESSAGE,
     PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, PluginAssociationPreconditionFailed,
@@ -540,12 +542,17 @@ async fn lock_local_namespace_config_admission_multi<K: AsRef<str>>(
     guards
 }
 
+/// Constructs plugins, so async callers go through
+/// [`validate_candidate_plugin_graph_off_thread`]. The caller has already
+/// weighed the namespace's patterns against their budget.
 pub(crate) fn validate_candidate_plugin_graph(
     candidate: &GatewayConfig,
     http_client: &crate::plugins::PluginHttpClient,
 ) -> Result<(), AfterValidateError> {
-    crate::plugin_cache::validate_plugin_composition_candidate(candidate, http_client)
-        .map_err(|error| AfterValidateError::BadRequest(vec![error]))?;
+    config_pattern::with_namespace_budget_already_checked(|| {
+        crate::plugin_cache::validate_plugin_composition_candidate(candidate, http_client)
+    })
+    .map_err(|error| AfterValidateError::BadRequest(vec![error]))?;
     crate::plugin_cache::validate_tcp_connection_throttle_attachments(candidate)
         .map_err(AfterValidateError::BadRequest)?;
     // Shared by direct plugin/proxy writes, API-spec create/replace, proxy
@@ -554,6 +561,17 @@ pub(crate) fn validate_candidate_plugin_graph(
     candidate
         .validate_scoped_spiffe_identity_stream_compatibility()
         .map_err(AfterValidateError::BadRequest)
+}
+
+async fn validate_candidate_plugin_graph_off_thread(
+    candidate: GatewayConfig,
+    http_client: crate::plugins::PluginHttpClient,
+) -> Result<(), AfterValidateError> {
+    super::pattern_admission::run_plugin_validation(move || {
+        validate_candidate_plugin_graph(&candidate, &http_client)
+    })
+    .await
+    .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?
 }
 
 pub(crate) struct NamespaceConfigAdmissionGuard {
@@ -2105,13 +2123,36 @@ pub(crate) async fn validate_plugin_graph_candidates(
     plugins: &[PluginConfig],
     removed_plugin_id: Option<&str>,
 ) -> Result<(), AfterValidateError> {
+    let http_client = super::plugin_validation_http_client(state)
+        .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
+    // The pattern budget is a property of the whole namespace, so it needs the
+    // full graph; only a write that submits something large enough to count
+    // loads it.
+    if pattern_admission::counts_against_namespace_budget(&http_client, proxies, plugins).await? {
+        let stored = db
+            .load_namespace_policy_graph(namespace)
+            .await
+            .map_err(AfterValidateError::Db)?;
+        let namespace = namespace.to_string();
+        let proxies = proxies.to_vec();
+        let plugins = plugins.to_vec();
+        let removed_plugin_id = removed_plugin_id.map(str::to_string);
+        pattern_admission::enforce_namespace_budget(&http_client, stored, move |stored| {
+            overlay_plugin_graph_write(
+                stored,
+                &namespace,
+                &proxies,
+                &plugins,
+                removed_plugin_id.as_deref(),
+            )
+        })
+        .await?;
+    }
     let candidate =
         plugin_graph_admission_candidate(db, namespace, proxies, plugins, removed_plugin_id)
             .await
             .map_err(AfterValidateError::Db)?;
-    let http_client = super::plugin_validation_http_client(state)
-        .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
-    validate_candidate_plugin_graph(&candidate, &http_client)
+    validate_candidate_plugin_graph_off_thread(candidate, http_client).await
 }
 
 /// The post-write policy graph a plugin-graph admission validates.
@@ -2292,7 +2333,7 @@ pub(crate) async fn validate_plugin_graph_proxy_deletion_candidate(
 
     let http_client = super::plugin_validation_http_client(state)
         .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
-    validate_candidate_plugin_graph(&candidate, &http_client)
+    validate_candidate_plugin_graph_off_thread(candidate, http_client).await
 }
 
 /// A direct proxy delete can cascade resources that the runtime snapshot
@@ -2453,6 +2494,15 @@ pub(crate) async fn validate_plugin_graph_api_spec_replacement_candidate(
         .load_namespace_snapshot(namespace)
         .await
         .map_err(AfterValidateError::Db)?;
+    let http_client = super::plugin_validation_http_client(state)
+        .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
+    let weigh_namespace = pattern_admission::counts_against_namespace_budget(
+        &http_client,
+        std::slice::from_ref(proxy),
+        plugins,
+    )
+    .await?;
+    let stored = weigh_namespace.then(|| candidate.clone());
     let replaced_plugins = db
         .list_spec_owned_plugin_configs(namespace, &existing_spec.id)
         .await
@@ -2528,9 +2578,12 @@ pub(crate) async fn validate_plugin_graph_api_spec_replacement_candidate(
         }
     }
 
-    let http_client = super::plugin_validation_http_client(state)
-        .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
-    validate_candidate_plugin_graph(&candidate, &http_client)
+    if let Some(stored) = stored {
+        let prospective = candidate.clone();
+        pattern_admission::enforce_namespace_budget(&http_client, stored, move |_| prospective)
+            .await?;
+    }
+    validate_candidate_plugin_graph_off_thread(candidate, http_client).await
 }
 
 /// Validate the named log-schema graph produced by an exact API-spec PUT.
@@ -3872,11 +3925,16 @@ pub(crate) fn hash_basic_auth_credentials(
     super::hash_credential_passwords(cred)
 }
 
-pub(crate) fn validate_plugin_config_definition(
+pub(crate) async fn validate_plugin_config_definition(
     state: &AdminState,
     pc: &PluginConfig,
 ) -> Result<(), String> {
-    super::validate_plugin_config_definition(pc, super::plugin_validation_http_client(state)?)
+    let http_client = super::plugin_validation_http_client(state)?;
+    let pc = pc.clone();
+    pattern_admission::run_plugin_validation(move || {
+        super::validate_plugin_config_definition(&pc, http_client)
+    })
+    .await?
 }
 
 async fn validate_openapi_validator_precondition(
@@ -5226,7 +5284,7 @@ impl AdminResource for PluginConfig {
                     error
                 )]));
             }
-        } else if let Err(error) = validate_plugin_config_definition(state, resource) {
+        } else if let Err(error) = validate_plugin_config_definition(state, resource).await {
             return Err(AfterValidateError::BadRequest(vec![format!(
                 "Invalid plugin config: {}",
                 error
@@ -5525,7 +5583,7 @@ impl AdminResource for Proxy {
             && !pattern.is_empty()
         {
             let anchored = crate::config::types::anchor_regex_pattern(pattern);
-            if let Err(error) = regex::Regex::new(&anchored) {
+            if let Err(error) = config_pattern::check(&anchored) {
                 return Err(ValidationError::Message(format!(
                     "Invalid proxy listen_path: invalid regex '{}': {}",
                     path, error

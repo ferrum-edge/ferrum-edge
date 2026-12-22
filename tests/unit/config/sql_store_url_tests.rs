@@ -6,7 +6,8 @@ use std::sync::{Arc, Mutex};
 use ferrum_edge::cli::{ValidateArgs, execute_validate};
 use ferrum_edge::config::env_config::{DbTlsMode, EnvConfig};
 use ferrum_edge::config::sql_store_url::{
-    EffectiveTlsMode, SqlDriver, UnreadableUrl, effective_tls_mode, skipped_parameters,
+    CaSource, EffectiveTlsMode, SqlDriver, UnreadableUrl, ca_source, effective_tls_mode,
+    skipped_parameters,
 };
 use sqlx::postgres::PgConnectOptions;
 
@@ -16,7 +17,7 @@ const CANARY: &str = "s3cret-canary";
 
 /// Hold the environment lock with nothing the PostgreSQL driver would read.
 fn clean_env() -> EnvGuard {
-    let keys = ["PGPASSWORD", "PGPASSFILE", "PGSSLMODE"];
+    let keys = ["PGPASSWORD", "PGPASSFILE", "PGSSLMODE", "PGSSLROOTCERT"];
     let env = EnvGuard::new(&keys);
     for key in keys {
         env.unset(key);
@@ -202,6 +203,7 @@ fn a_configured_tls_mode_is_the_mode_of_every_opened_url() {
                     db_failover_urls: vec![url.clone(), url.clone()],
                     db_read_replica_url: Some(url),
                     db_tls_mode: Some(mode),
+                    db_tls_ca_cert_path: Some("/certs/ca.pem".to_string()),
                     ..EnvConfig::default()
                 };
                 let mut opened = config.effective_db_failover_urls().unwrap();
@@ -384,10 +386,15 @@ fn a_tls_mode_that_cannot_take_effect_is_refused() {
 #[test]
 fn every_store_and_every_entry_point_is_held_to_the_same_rules() {
     let env = clean_env();
-    for (bad_query, reason) in [
-        ("ssl_mode=verify-full", "`ssl_mode`"),
-        ("user=edge#1", "contains a `#`"),
-        ("port=high", "cannot be read by the PostgreSQL driver"),
+    for (bad_query, tls_mode, reason) in [
+        ("ssl_mode=verify-full", Some("require"), "`ssl_mode`"),
+        ("user=edge#1", Some("require"), "contains a `#`"),
+        (
+            "port=high",
+            Some("require"),
+            "cannot be read by the PostgreSQL driver",
+        ),
+        ("sslmode=verify-ca", None, "without a CA certificate"),
     ] {
         for (key, value, named) in [
             (
@@ -410,12 +417,7 @@ fn every_store_and_every_entry_point_is_held_to_the_same_rules() {
                 "FERRUM_DB_READ_REPLICA_URL ",
             ),
         ] {
-            set_store(
-                &env,
-                "postgres",
-                &store_url("postgres", ""),
-                Some("require"),
-            );
+            set_store(&env, "postgres", &store_url("postgres", ""), tls_mode);
             env.unset("FERRUM_DB_FAILOVER_URLS");
             env.unset("FERRUM_DB_READ_REPLICA_URL");
             env.set(key, &value);
@@ -458,6 +460,173 @@ fn every_store_and_every_entry_point_is_held_to_the_same_rules() {
         ),
     ] {
         assert!(err.starts_with(named), "{err}");
+    }
+}
+
+#[test]
+fn the_ca_is_the_one_the_driver_holds() {
+    let env = clean_env();
+    use CaSource::{Environment, Url};
+    use SqlDriver::{MySql, Postgres};
+    let check = |driver: SqlDriver, query: &str, expected: Option<CaSource>| {
+        let scheme = match driver {
+            Postgres => "postgres",
+            MySql => "mysql",
+        };
+        assert_eq!(
+            ca_source(driver, &store_url(scheme, query)),
+            Ok(expected),
+            "{driver:?} {query}"
+        );
+    };
+
+    for (driver, query, expected) in [
+        (Postgres, "", None),
+        (Postgres, "sslrootcert=/ca.pem", Some(Url)),
+        (Postgres, "ssl-root-cert=/ca.pem", Some(Url)),
+        (Postgres, "ssl-ca=/ca.pem", Some(Url)),
+        (Postgres, "ssl_ca=/ca.pem", None),
+        // An empty value is a path the driver fails to open.
+        (Postgres, "sslrootcert=", None),
+        (Postgres, "sslrootcert=%20", None),
+        // The last value wins, whichever name it has.
+        (Postgres, "sslrootcert=/ca.pem&ssl-ca=", None),
+        (Postgres, "ssl-ca=&sslrootcert=/ca.pem", Some(Url)),
+        (MySql, "", None),
+        (MySql, "ssl-ca=/ca.pem", Some(Url)),
+        (MySql, "sslca=/ca.pem", Some(Url)),
+        (MySql, "sslrootcert=/ca.pem", None),
+        (MySql, "ssl-ca=", None),
+        (MySql, "ssl-ca=/ca.pem&sslca=", None),
+        (MySql, "sslca=&ssl-ca=/ca.pem", Some(Url)),
+    ] {
+        check(driver, query, expected);
+    }
+
+    // Only the PostgreSQL driver has a variable for it. A URL parameter
+    // replaces the variable, an empty one included.
+    let pem = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+    for ca in ["/ca.pem", pem] {
+        env.set("PGSSLROOTCERT", ca);
+        check(Postgres, "", Some(Environment));
+        check(Postgres, "sslrootcert=/other.pem", Some(Url));
+        check(Postgres, "sslrootcert=", None);
+        check(MySql, "", None);
+    }
+    env.set("PGSSLROOTCERT", "");
+    check(Postgres, "", None);
+
+    assert_eq!(
+        ca_source(Postgres, &store_url("postgres", "port=high")),
+        Err(UnreadableUrl)
+    );
+}
+
+#[test]
+fn verify_ca_in_a_url_needs_a_ca() {
+    let env = clean_env();
+    for (db_type, query, named) in [
+        (
+            "postgres",
+            "sslmode=verify-ca",
+            ["`verify-ca`, set by `sslmode`", "`sslrootcert`"],
+        ),
+        (
+            "postgres",
+            "ssl-mode=VERIFY-CA&sslrootcert=",
+            ["`verify-ca`, set by `ssl-mode`", "`sslrootcert`"],
+        ),
+        (
+            "postgres",
+            "sslmode=verify-ca&sslrootcert=/ca.pem&ssl-root-cert=",
+            ["`verify-ca`, set by `sslmode`", "`sslrootcert`"],
+        ),
+        (
+            "mysql",
+            "ssl-mode=VERIFY_CA",
+            ["`VERIFY_CA`, set by `ssl-mode`", "`ssl-ca`"],
+        ),
+        (
+            "mysql",
+            "sslmode=verify_ca&ssl-ca=/ca.pem&sslca=",
+            ["`VERIFY_CA`, set by `sslmode`", "`ssl-ca`"],
+        ),
+    ] {
+        set_store(&env, db_type, &store_url(db_type, query), None);
+        let err = refusal();
+        assert!(err.starts_with("FERRUM_DB_URL "), "{query}: {err}");
+        assert!(err.contains("`verify-full`"), "{query}: {err}");
+        assert!(!err.contains("pem"), "{query}: {err}");
+        for part in named {
+            assert!(err.contains(part), "{query}: {err}");
+        }
+    }
+
+    // The other modes do not depend on a configured CA.
+    for (db_type, query) in [
+        ("postgres", ""),
+        ("postgres", "sslmode=require"),
+        ("postgres", "sslmode=verify-full"),
+        ("postgres", "sslmode=verify-ca&sslmode=verify-full"),
+        ("mysql", "ssl-mode=REQUIRED"),
+        ("mysql", "ssl-mode=VERIFY_IDENTITY"),
+    ] {
+        set_store(&env, db_type, &store_url(db_type, query), None);
+        EnvConfig::from_env().unwrap_or_else(|err| panic!("{query}: {err}"));
+    }
+}
+
+#[test]
+fn verify_ca_from_the_driver_environment_needs_a_ca_too() {
+    let env = clean_env();
+    env.set("PGSSLMODE", "verify-ca");
+    let start = |url: &str, tls_mode: Option<&str>| {
+        set_store(&env, "postgres", url, tls_mode);
+        EnvConfig::from_env().map(|_| ())
+    };
+    let plain = store_url("postgres", "");
+
+    let err = start(&plain, None).expect_err("PGSSLMODE sets the mode of the URL");
+    assert!(err.starts_with("FERRUM_DB_URL "), "{err}");
+    assert!(err.contains("set by `PGSSLMODE`"), "{err}");
+
+    // A mode in the URL or in FERRUM_DB_TLS_MODE replaces it.
+    let own_mode = store_url("postgres", "sslmode=require");
+    start(&own_mode, None).expect("the URL sets the mode");
+    start(&plain, Some("require")).expect("FERRUM_DB_TLS_MODE sets the mode");
+    let own_ca = store_url("postgres", "sslrootcert=/ca.pem");
+    start(&own_ca, None).expect("the URL has a CA");
+
+    // The driver uses this CA, so the server is pinned.
+    env.set("PGSSLROOTCERT", "/ca.pem");
+    start(&plain, None).expect("the driver holds a CA");
+    let verify_ca = store_url("postgres", "sslmode=verify-ca");
+    start(&verify_ca, None).expect("the driver holds a CA");
+}
+
+#[test]
+fn a_blank_ca_setting_does_not_satisfy_verify_ca() {
+    let env = clean_env();
+    for db_type in ["postgres", "mysql"] {
+        set_store(&env, db_type, &store_url(db_type, ""), Some("verify-ca"));
+        for ca in ["", " "] {
+            env.set("FERRUM_DB_TLS_CA_CERT_PATH", ca);
+            let err = refusal();
+            assert!(
+                err.contains("FERRUM_DB_TLS_MODE=verify-ca requires FERRUM_DB_TLS_CA_CERT_PATH"),
+                "{db_type} {ca:?}: {err}"
+            );
+        }
+
+        // Consumers that skip the startup validation get no URL either.
+        let config = EnvConfig {
+            db_type: Some(db_type.to_string()),
+            db_url: Some(store_url(db_type, "")),
+            db_tls_mode: Some(DbTlsMode::VerifyCa),
+            ..EnvConfig::default()
+        };
+        let err = config.effective_db_url().unwrap_err();
+        assert!(err.contains("without a CA certificate"), "{err}");
     }
 }
 

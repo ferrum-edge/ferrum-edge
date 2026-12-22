@@ -14,7 +14,7 @@
 //!
 //! Every object is checked once per pass and every refusal is returned
 //! together, so the translation loop retranslates once however many objects
-//! are refused.
+//! are refused ([`super::refusals`]).
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -22,7 +22,8 @@ use crate::config::db_backend::NamespacedResourceId;
 use crate::config::types::validate_resource_id;
 use crate::modes::mesh::config::{MeshObjectRef, validate_mesh_object};
 
-use super::{K8sAccumulator, K8sResourceKey, K8sTranslateError};
+use super::refusals::ObjectRefusal;
+use super::{K8sAccumulator, K8sObject, K8sResourceKey, K8sTranslateError};
 
 /// Refusals of one pass, at most one per object.
 struct Refusals<'a> {
@@ -66,6 +67,54 @@ impl<'a> Refusals<'a> {
             });
         }
     }
+
+    /// The refusals by exact object. The translated mesh objects do not carry
+    /// their API version, so it comes from `objects`, the ones this pass
+    /// translated.
+    fn into_object_refusals(self, objects: &[&K8sObject]) -> Vec<ObjectRefusal> {
+        if self.refused.is_empty() {
+            return Vec::new();
+        }
+        let mut by_identity: HashMap<(&str, &str, &str), &K8sObject> = HashMap::new();
+        for object in objects {
+            by_identity
+                .entry((
+                    object.kind.as_str(),
+                    object.metadata.namespace.as_str(),
+                    object.metadata.name.as_str(),
+                ))
+                .or_insert(object);
+        }
+        self.refused
+            .into_iter()
+            .map(|error| {
+                let (kind, namespace, name) = match &error {
+                    K8sTranslateError::InvalidResource {
+                        kind,
+                        namespace,
+                        name,
+                        ..
+                    } => (kind.as_str(), namespace.as_str(), name.as_str()),
+                    K8sTranslateError::Unsupported(resource) => (
+                        resource.kind.as_str(),
+                        resource.namespace.as_str(),
+                        resource.name.as_str(),
+                    ),
+                };
+                let object = by_identity.get(&(kind, namespace, name)).map_or_else(
+                    // Matches every API version, so the refusal is never lost.
+                    || K8sResourceKey {
+                        api_version: String::new(),
+                        kind: kind.to_string(),
+                        namespace: namespace.to_string(),
+                        name: name.to_string(),
+                    },
+                    |object| K8sResourceKey::from_object(object),
+                );
+                ObjectRefusal { object, error }
+            })
+            .collect()
+    }
 }
 
 /// The first error, plus how many more there are, or `None` without errors.
@@ -87,7 +136,8 @@ fn summarize(errors: &[String]) -> Option<String> {
 /// because their endpoints are not final yet.
 pub(super) fn refuse_data_plane_rejected_istio_objects(
     acc: &mut K8sAccumulator,
-) -> Vec<K8sTranslateError> {
+    objects: &[&K8sObject],
+) -> Vec<ObjectRefusal> {
     // Data planes validate normalized values. `K8sAccumulator::finish`
     // normalizes the published mesh the same way; normalization is idempotent.
     acc.mesh.normalize();
@@ -192,7 +242,7 @@ pub(super) fn refuse_data_plane_rejected_istio_objects(
 
     refuse_rejected_virtual_service_routes(acc, &mut refusals);
 
-    refusals.refused
+    refusals.into_object_refusals(objects)
 }
 
 /// Refuse every VirtualService whose route records a data plane would refuse.
@@ -261,7 +311,8 @@ fn refuse_rejected_virtual_service_routes(acc: &K8sAccumulator, refusals: &mut R
 /// `workloadSelector` resolution has made its endpoints final.
 pub(super) fn refuse_data_plane_rejected_service_entries(
     acc: &mut K8sAccumulator,
-) -> Vec<K8sTranslateError> {
+    objects: &[&K8sObject],
+) -> Vec<ObjectRefusal> {
     acc.mesh.normalize();
 
     let mesh = &acc.mesh;
@@ -274,7 +325,7 @@ pub(super) fn refuse_data_plane_rejected_service_entries(
             MeshObjectRef::ServiceEntry(entry),
         );
     }
-    refusals.refused
+    refusals.into_object_refusals(objects)
 }
 
 /// Withhold every Service and Pod workload a mesh data plane would refuse.

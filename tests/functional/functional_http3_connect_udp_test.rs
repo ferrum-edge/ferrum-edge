@@ -19,6 +19,9 @@
 //!   others, and its live tunnel ending when a reload moves the target out of
 //!   the subset or pins the route to another one, but not on an unrelated
 //!   reload
+//! - a live tunnel to a discovered target surviving a few discovery answers
+//!   without it after an unrelated reload, and ending at once when a reload
+//!   removes the target
 //! - an open backend circuit breaker not governing a tunnel that dials no
 //!   HTTP backend
 //! - malformed URI-template expansions
@@ -1132,6 +1135,162 @@ async fn functional_h3_connect_udp_live_tunnel_follows_the_route_subset_across_r
     assert_relays(&mut tunnel, b"repinned").await;
     assert_refused(&client, &second_url).await;
     tunnel.close().await;
+
+    gateway.shutdown();
+}
+
+/// A MASQUE route on an upstream with one static target and Consul discovery.
+///
+/// Without `discovery` the static target is the only one. `extra_listen_path`
+/// adds a second route, as in `masque_subset_config`.
+#[cfg(unix)]
+fn masque_discovery_config(
+    static_port: u16,
+    consul: &str,
+    discovery: bool,
+    extra_listen_path: Option<&str>,
+) -> String {
+    let route = |id: &str, listen_path: &str| {
+        json!({
+            "id": id,
+            "listen_path": listen_path,
+            "backend_scheme": "http",
+            "backend_host": "127.0.0.1",
+            "backend_port": static_port,
+            "upstream_id": "masque-pool",
+            "strip_listen_path": false,
+        })
+    };
+    let mut proxies = vec![route("masque", MASQUE_PREFIX)];
+    proxies.extend(extra_listen_path.map(|path| route("masque-extra", path)));
+    let mut upstream = json!({
+        "id": "masque-pool",
+        "targets": [{ "host": "127.0.0.1", "port": static_port }],
+    });
+    if discovery {
+        upstream["service_discovery"] = json!({
+            "provider": "consul",
+            "consul": {
+                "address": consul,
+                "service_name": "relay",
+                "poll_interval_seconds": 1,
+            },
+        });
+    }
+    // YAML is a superset of JSON.
+    json!({
+        "version": "1",
+        "proxies": proxies,
+        "upstreams": [upstream],
+        "consumers": [],
+        "plugin_configs": [],
+    })
+    .to_string()
+}
+
+#[cfg(unix)]
+#[ignore]
+#[tokio::test]
+async fn functional_h3_connect_udp_live_tunnel_outlasts_missing_discovery_answers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const EXTRA_PREFIX: &str = "/extra/masque";
+    let fixed = UdpEcho::spawn().await;
+    let discovered = UdpEcho::spawn().await;
+
+    // Consul answers with the discovered target while `listed` is set.
+    let listed = Arc::new(AtomicBool::new(true));
+    let consul = wiremock::MockServer::start().await;
+    let answer = json!([{
+        "Node": { "Address": "127.0.0.1" },
+        "Service": {
+            "Service": "relay",
+            "Address": "127.0.0.1",
+            "Port": discovered.port,
+            "Tags": [],
+        },
+        "Checks": [{ "Status": "passing" }],
+    }]);
+    let consul_listed = Arc::clone(&listed);
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            let body = if consul_listed.load(Ordering::SeqCst) {
+                answer.clone()
+            } else {
+                json!([])
+            };
+            wiremock::ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&consul)
+        .await;
+
+    let (mut gateway, https_port) = start_masque_gateway(
+        masque_discovery_config(fixed.port, &consul.uri(), true, None),
+        &[("FERRUM_HTTP3_CONNECT_UDP_ENABLED", "true")],
+    )
+    .await;
+    let client = Http3Client::insecure().expect("H3 client");
+    let fixed_url = tunnel_url(https_port, "127.0.0.1", fixed.port);
+    let discovered_url = tunnel_url(https_port, "127.0.0.1", discovered.port);
+    open_tunnel(&client, &fixed_url).await.close().await;
+    let mut tunnel = open_tunnel_after_reload(&client, &discovered_url).await;
+    assert_relays(&mut tunnel, b"discovered").await;
+
+    // Unrelated reload: another route appears, and its first admitted tunnel
+    // proves that the new generation is published.
+    reload_config(
+        &gateway,
+        &masque_discovery_config(fixed.port, &consul.uri(), true, Some(EXTRA_PREFIX)),
+    );
+    let extra_url = format!(
+        "https://localhost:{https_port}{EXTRA_PREFIX}/udp/127.0.0.1/{}/",
+        fixed.port
+    );
+    open_tunnel_after_reload(&client, &extra_url)
+        .await
+        .close()
+        .await;
+    assert_relays(&mut tunnel, b"reloaded").await;
+
+    // Discovery leaves the target out for several checks of the live tunnel.
+    // A refused new tunnel proves that the shorter target set is published.
+    listed.store(false, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let candidate = open_tunnel(&client, &discovered_url).await;
+        if candidate.status.as_u16() == 403 {
+            break;
+        }
+        candidate.close().await;
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the gateway never published the discovery answer without the target"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_relays(&mut tunnel, b"absent").await;
+
+    // The target is back before the grace ends.
+    listed.store(true, Ordering::SeqCst);
+    open_tunnel_after_reload(&client, &discovered_url)
+        .await
+        .close()
+        .await;
+    assert_relays(&mut tunnel, b"back").await;
+
+    // Without discovery the configuration no longer lists the target, and that
+    // does not wait for the grace.
+    reload_config(
+        &gateway,
+        &masque_discovery_config(fixed.port, &consul.uri(), false, None),
+    );
+    tunnel
+        .expect_clean_stream_end(Duration::from_secs(20))
+        .await
+        .expect("a reload that removes the target must end the live tunnel");
+    assert_refused(&client, &discovered_url).await;
 
     gateway.shutdown();
 }

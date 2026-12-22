@@ -4,6 +4,7 @@
 //! supported Istio + Gateway API surface into Ferrum's canonical Layer 2 model.
 //! Unsupported resources fail closed when silent translation would be unsafe.
 
+mod admitted_routes;
 pub(crate) mod backend_ref;
 pub(crate) mod backend_tls_policy;
 mod core;
@@ -11,10 +12,12 @@ mod gateway_api;
 mod gateway_class;
 mod granted_references;
 mod istio;
+mod istio_gateway;
 pub(crate) mod listenerset;
 mod mesh_admission;
 mod mesh_config;
 mod refusals;
+pub(crate) mod route_resource_admission;
 pub(crate) mod route_table_admission;
 // Public so external tests import translation-status types from this module
 // instead of a binary-unused `pub use` re-export.
@@ -33,7 +36,7 @@ pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
 };
 pub use granted_references::K8sGrantedReferences;
-pub(crate) use granted_references::withdraw_revoked_references;
+pub(crate) use granted_references::{Containment, withdraw_unpermitted_resources};
 use granted_references::{GrantedReferenceRecorder, ReferenceGrantPermission};
 // Issue #7538: the Gateway API status writer reports each GAMMA `Service`
 // parentRef from the outcome translation recorded under the same key.
@@ -68,6 +71,15 @@ pub(crate) use istio::virtual_service_route_subset_is_deferred;
 // Same for the mesh binding of a VirtualService's `http[]` routes (issue #7390):
 // the status writer reports where they apply from the predicate that decides it.
 pub(crate) use istio::virtual_service_binds_mesh;
+// And for its `tcp[]`/`tls[]` routes, which only its own namespace applies.
+pub(crate) use istio::{VirtualServiceMeshL4Scope, virtual_service_mesh_l4_scope};
+// Istio `Gateway` admission of the L4 routes bound to a named gateway: the kind
+// name its objects carry, and the refusals the status writer reports.
+#[allow(unused_imports)]
+pub use istio_gateway::{
+    GatewayRouteKind, GatewayRouteRefusal, GatewayRouteRefusalReason, ISTIO_GATEWAY_KIND,
+    VirtualServiceGatewayRefusals, k8s_object_kind,
+};
 // The status writer names the reach of a refused security resource's
 // fail-closed marker from the scope the translator gives it (issue #7863).
 pub use istio::RefusedTargetRefsReach;
@@ -115,7 +127,7 @@ pub(crate) use istio::service_entry_spec_has_unresolvable_stream_wildcard_host_w
 // the translator and reported as deferred by the status writer.
 pub(crate) use istio::service_entry_endpoint_is_network_gateway_only;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::time_compat::UtcTimestamp;
@@ -619,6 +631,9 @@ pub struct K8sTranslation {
     /// exposes `Conflicted=True` while preserving `Programmed=True` where the
     /// route still serves.
     pub gamma_route_scoped_conflicts: HashMap<GammaParentKey, (String, String)>,
+    /// The `tcp[]` / `tls[]` bindings to a named gateway that are not served,
+    /// by VirtualService. The Istio status writer reports them.
+    pub virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
     /// Telemetry tracing providers this translation skipped, keyed by the
     /// Telemetry's `(namespace, name)` (issue #7814): a name-only reference
     /// that `meshConfig.extensionProviders` does not declare as a supported
@@ -633,6 +648,16 @@ pub struct K8sTranslation {
     /// marker builder and the Istio status writer both read it, so status
     /// names the reach that is enforced.
     pub refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach>,
+    /// The namespaces besides its own that a VirtualService's L4 routes serve
+    /// in, each the namespace of a gateway they name. Absent for a
+    /// VirtualService that serves only in its own namespace. The Istio status
+    /// writer reads it to report a VirtualService whose routes wait on a
+    /// namespace the publication gate held back.
+    pub virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>>,
+    /// The route objects that serve through each generated route proxy, by the
+    /// proxy's `(namespace, id)`. The publication gate works on proxies, so
+    /// status needs this to report a refused one on its routes.
+    pub route_proxy_owners: HashMap<(String, String), BTreeSet<K8sResourceKey>>,
 }
 
 /// Skipped Telemetry tracing providers of one Telemetry, bounded for status
@@ -1157,6 +1182,8 @@ pub(crate) struct K8sAccumulator {
     /// Granted cross-namespace references found so far, for the record
     /// `finish()` puts on the translation.
     granted_references: GrantedReferenceRecorder,
+    /// The listeners each TCPRoute, TLSRoute and UDPRoute proxy was built for.
+    stream_routes: admitted_routes::StreamRouteRecorder,
     /// Ownership / precedence map keyed by Ferrum `(namespace, id)`.
     /// Bare IDs are only unique within a namespace, and generated K8s IDs are
     /// lossy across dashed namespace/name components, so a multi-namespace
@@ -1280,6 +1307,11 @@ pub(crate) struct K8sAccumulator {
     /// (GHSA-qw5p-g8jx-pmv8).
     pub(crate) istio_virtual_service_proxy_owners: HashMap<NamespacedResourceId, K8sResourceKey>,
     pub(crate) istio_virtual_service_upstream_owners: HashMap<NamespacedResourceId, K8sResourceKey>,
+    /// What each Istio `Gateway` of the snapshot admits. Built in the pre-pass,
+    /// so a VirtualService is decided the same way in any object order.
+    istio_gateways: istio_gateway::IstioGatewayIndex,
+    /// See [`K8sTranslation::virtual_service_gateway_refusals`].
+    virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
     /// Live materialization credit per attachment: the proxies that currently
     /// serve that exact claim. A merged claim is credited to the proxy it
     /// collapsed into, so withdrawing that proxy withdraws the merged claim
@@ -1305,6 +1337,12 @@ pub(crate) struct K8sAccumulator {
         HashMap<NamespacedResourceId, NamespacedResourceId>,
     /// Verdicts an earlier pass of this translation settled for good.
     pub(crate) settled_route_arbitration: Option<Arc<gateway_api::SettledRouteArbitration>>,
+    /// Generated plugin configs this translation already checked, in this pass
+    /// or an earlier one.
+    admitted_plugin_configs: Arc<route_resource_admission::AdmittedPluginConfigs>,
+    /// The routes each GAMMA Service proxy serves, by the proxy's
+    /// `(namespace, id)`. See [`K8sTranslation::route_proxy_owners`].
+    pub(crate) gamma_route_proxy_owners: HashMap<(String, String), BTreeSet<K8sResourceKey>>,
     /// Per-route `mesh_route_dispatch` contributions on each materialized
     /// Gateway API HTTP/gRPC route proxy, used for conflict-ordered size
     /// admission against `MAX_PLUGIN_CONFIG_SIZE`.
@@ -1400,6 +1438,7 @@ impl K8sAccumulator {
             warnings: Vec::new(),
             reference_grants: HashSet::new(),
             granted_references: GrantedReferenceRecorder::default(),
+            stream_routes: admitted_routes::StreamRouteRecorder::default(),
             proxy_sources: HashMap::new(),
             known_namespaces: HashSet::new(),
             service_port_names: HashMap::new(),
@@ -1432,6 +1471,8 @@ impl K8sAccumulator {
             gateway_api_route_upstream_owners: HashMap::new(),
             istio_virtual_service_proxy_owners: HashMap::new(),
             istio_virtual_service_upstream_owners: HashMap::new(),
+            istio_gateways: istio_gateway::IstioGatewayIndex::default(),
+            virtual_service_gateway_refusals: HashMap::new(),
             gateway_api_materialized_route_attachments: HashMap::new(),
             gateway_api_refused_route_attachments: HashSet::new(),
             gateway_api_overlap_refusals: Vec::new(),
@@ -1439,6 +1480,8 @@ impl K8sAccumulator {
             gateway_api_transport_refused_claims: HashMap::new(),
             gateway_api_route_proxy_served_by: HashMap::new(),
             settled_route_arbitration: None,
+            admitted_plugin_configs: Arc::default(),
+            gamma_route_proxy_owners: HashMap::new(),
             gateway_api_dispatch_proxy_contributions: HashMap::new(),
             gateway_api_listener_policies: HashMap::new(),
             gateway_api_frontend_tls_listeners: Vec::new(),
@@ -1463,6 +1506,30 @@ impl K8sAccumulator {
             gateway_api_backend_session_policies: HashMap::new(),
             gateway_api_backend_session_policy_targets: HashMap::new(),
         }
+    }
+
+    /// Record the named-gateway bindings of a VirtualService that are not
+    /// served, for its status, and warn about them in one line.
+    fn record_virtual_service_gateway_refusals(
+        &mut self,
+        object: &K8sObject,
+        refused: VirtualServiceGatewayRefusals,
+    ) {
+        if let Some(first) = refused.refusals.first() {
+            self.warnings.push(format!(
+                "VirtualService {:?}/{:?} has {} L4 route binding(s) that no gateway data plane \
+                 serves; first: {}[] on port {} at gateway {:?}: {}",
+                object.metadata.namespace,
+                object.metadata.name,
+                refused.refusals.len(),
+                first.route.as_str(),
+                first.port,
+                first.gateway,
+                first.reason.message()
+            ));
+        }
+        self.virtual_service_gateway_refusals
+            .insert(K8sResourceKey::from_object(object), refused);
     }
 
     pub(crate) fn record_backend_tls_policy_status(
@@ -2237,6 +2304,24 @@ impl K8sAccumulator {
         if !self.mesh.is_empty_overlay() {
             self.config.mesh = Some(Box::new(self.mesh));
         }
+        let mut virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>> =
+            HashMap::new();
+        let mut route_proxy_owners = self.gamma_route_proxy_owners;
+        for (proxy, routes) in self.gateway_api_dispatch_proxy_contributions {
+            route_proxy_owners.insert(
+                (proxy.namespace, proxy.id),
+                routes.into_keys().collect::<BTreeSet<_>>(),
+            );
+        }
+        for (proxy, owner) in self.istio_virtual_service_proxy_owners {
+            if proxy.namespace != owner.namespace {
+                virtual_service_projected_namespaces
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(proxy.namespace.clone());
+            }
+            route_proxy_owners.insert((proxy.namespace, proxy.id), BTreeSet::from([owner]));
+        }
         let mut known_namespaces: Vec<String> = self.known_namespaces.into_iter().collect();
         known_namespaces.sort();
         self.config.known_namespaces.extend(known_namespaces);
@@ -2258,10 +2343,13 @@ impl K8sAccumulator {
             endpoint_slices: self.endpoint_slice_guard,
             gamma_route_parents: self.gamma_route_parents,
             gamma_route_scoped_conflicts: self.gamma_route_scoped_conflicts,
+            virtual_service_gateway_refusals: self.virtual_service_gateway_refusals,
             telemetry_skipped_tracing_providers: self.telemetry_skipped_tracing_providers,
             // Filled by `translate_k8s_objects_with_filter` once the
             // accumulator's inventory is complete.
             refused_authorization_policy_reach: HashMap::new(),
+            virtual_service_projected_namespaces,
+            route_proxy_owners,
         }
     }
 }
@@ -2467,9 +2555,9 @@ where
 
     // A namespace stays observed while any in-scope object lives there, even
     // one this pass excludes (a refused object being retranslated without).
-    // Otherwise refusing the only object of a namespace would also withdraw
-    // every public VirtualService L4 route projected into it, including the
-    // older route that won the conflict (issue #8052).
+    // Publication manages the observed namespaces and withdraws earlier
+    // Kubernetes resources from managed namespaces only, so refusing the only
+    // object of a namespace must not make it look unmanaged.
     for object in objects {
         if object.kind != "Namespace"
             && object.kind != "GatewayClass"
@@ -2597,6 +2685,7 @@ where
     udp_amplification_policy::finalize_conflicts(&mut acc);
 
     acc.settled_route_arbitration = passes.settled_route_arbitration();
+    acc.admitted_plugin_configs = passes.admitted_plugin_configs();
     let gateway_api_route_conflicts = match acc.settled_route_arbitration.as_deref() {
         Some(settled) => settled.conflicts_among(&included_objects),
         None => {
@@ -2671,11 +2760,11 @@ where
     // Refuse every object a mesh data plane would refuse, before arbitration:
     // a data plane rejects its whole slice, so one such object would hold back
     // every other object's configuration.
-    let mut mesh_refusals =
-        mesh_admission::refuse_data_plane_rejected_istio_objects(&mut acc).into_iter();
-    if let Some(first) = mesh_refusals.next() {
-        passes.further_refusals.extend(mesh_refusals);
-        return Err(first);
+    let refusals =
+        mesh_admission::refuse_data_plane_rejected_istio_objects(&mut acc, &included_objects);
+    if let Some(refusals) = PassRefusals::from_refusals(refusals) {
+        passes.end_refusing(acc);
+        return Err(refusals);
     }
 
     // GAMMA precedence (issue #7538) needs the complete snapshot: every
@@ -2724,11 +2813,11 @@ where
     // (`acc.mesh.workloads`); when pod discovery is off it still selects from
     // `WorkloadEntry`s.
     core::resolve_service_entry_workload_selectors(&mut acc);
-    let mut service_entry_refusals =
-        mesh_admission::refuse_data_plane_rejected_service_entries(&mut acc).into_iter();
-    if let Some(first) = service_entry_refusals.next() {
-        passes.further_refusals.extend(service_entry_refusals);
-        return Err(first);
+    let refusals =
+        mesh_admission::refuse_data_plane_rejected_service_entries(&mut acc, &included_objects);
+    if let Some(refusals) = PassRefusals::from_refusals(refusals) {
+        passes.end_refusing(acc);
+        return Err(refusals);
     }
 
     // Every Service is collected: settle which two-label ServiceEntry hosts
@@ -2796,6 +2885,8 @@ fn index_object(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K8sT
         // path (`multicluster.kubernetes.io/service-name`) when pod discovery
         // is enabled.
         backend_ref::collect_service_import(acc, object)?;
+    } else if object.kind == ISTIO_GATEWAY_KIND {
+        acc.istio_gateways.collect(object);
     } else if object.kind == "Secret" {
         core::collect(acc, object)?;
     } else if object.kind == "ConfigMap"
@@ -2839,6 +2930,12 @@ fn translate_object(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), 
     // Service objects are consumed by the pre-pass for port-name resolution;
     // they do not produce Ferrum proxies/upstreams directly.
     if object.kind == "Service" {
+        return Ok(());
+    }
+
+    // Istio Gateways only admit VirtualService routes, from the index the
+    // pre-pass built.
+    if object.kind == ISTIO_GATEWAY_KIND {
         return Ok(());
     }
 
@@ -4000,10 +4097,7 @@ pub(crate) fn mesh_route_dispatch_rules_for_proxy(
         // plugin can re-evaluate case-folded matching. Istio documents the flag
         // as exact/prefix-only; regex URI entries therefore keep their raw regex
         // semantics and do not receive `ignore_uri_case`.
-        let ignore_uri_case = entry
-            .get("ignoreUriCase")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let ignore_uri_case = istio::entry_folds_uri_case(entry);
 
         let mut match_criteria = serde_json::Map::new();
         // Track whether this entry carries any non-URI predicate that we
@@ -4685,18 +4779,25 @@ pub(crate) fn mesh_route_dispatch_plugin_from_rules(
     })
 }
 
-/// Returns `true` if the `method` value object carries one of the predicate
-/// operators that `mesh_route_dispatch` supports today. Method `StringMatch`
-/// support tracks Istio: `exact`, `prefix`, `regex`.
+/// Returns `true` if the `method` value object is a `StringMatch` that
+/// `mesh_route_dispatch` compiles. Method support tracks Istio: `exact`,
+/// `prefix`, `regex`. A literal operand must be an HTTP method token, because
+/// the plugin refuses any other value at construction.
 fn method_value_has_supported_predicate(value: &Value) -> bool {
-    string_match_has_exactly_one_supported_operator(value, &["exact", "prefix", "regex"])
+    string_match_operand_is_compilable(value, false)
+        && ["exact", "prefix"].iter().all(|operator| {
+            value
+                .get(operator)
+                .and_then(Value::as_str)
+                .is_none_or(crate::plugins::mesh_route_dispatch::is_method_token)
+        })
 }
 
-/// Returns `true` if any header value object carries one of the predicate
-/// operators that `mesh_route_dispatch` supports today. Header `StringMatch`
-/// support tracks Istio: `exact`, `prefix`, `regex`.
+/// Returns `true` if the header value object is a `StringMatch` that
+/// `mesh_route_dispatch` compiles. Header support tracks Istio: `exact`,
+/// `prefix`, `regex`, with a non-empty `prefix` / `regex` operand.
 fn header_value_has_supported_predicate(value: &Value) -> bool {
-    string_match_has_exactly_one_supported_operator(value, &["exact", "prefix", "regex"])
+    string_match_operand_is_compilable(value, false)
 }
 
 /// Returns `true` if the `authority` value object carries one of the
@@ -4705,29 +4806,12 @@ fn header_value_has_supported_predicate(value: &Value) -> bool {
 /// CRD models `authority` as exactly one predicate per rule (NOT a list),
 /// so this mirrors the single-field shape rather than the headers / query
 /// params collection shape.
+///
+/// Unlike a header value, an empty `exact` operand is refused: no request
+/// carries an empty authority, and the plugin refuses it at construction.
 fn authority_value_has_supported_predicate(value: &Value) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    if obj.len() != 1 {
-        return false;
-    }
-    let Some((key, value)) = obj.iter().next() else {
-        return false;
-    };
-    if !["exact", "prefix", "regex"].contains(&key.as_str()) {
-        return false;
-    }
-    let Some(raw) = value.as_str() else {
-        return false;
-    };
-    if raw.is_empty() {
-        return false;
-    }
-    if key == "regex" && regex::Regex::new(raw).is_err() {
-        return false;
-    }
-    true
+    string_match_operand_is_compilable(value, false)
+        && value.get("exact").and_then(Value::as_str) != Some("")
 }
 
 /// Query-param `StringMatch` supports `exact`, `prefix`, and `regex`, matched
@@ -4771,14 +4855,18 @@ fn string_match_operand_is_compilable(value: &Value, allow_presence: bool) -> bo
     match key.as_str() {
         "exact" => true,
         "prefix" => !operand.is_empty(),
-        "regex" => !operand.is_empty() && regex::Regex::new(&format!(r"\A(?:{operand})\z")).is_ok(),
+        "regex" => {
+            !operand.is_empty()
+                && crate::plugins::mesh_route_dispatch::check_full_match_regex(operand).is_ok()
+        }
         _ => false,
     }
 }
 
-/// `withoutHeaders` names must be RFC 9110 tokens that stay distinct after
-/// ASCII lowercasing; the plugin refuses anything else at construction.
-fn without_headers_names_are_supported(headers: &serde_json::Map<String, Value>) -> bool {
+/// `headers` and `withoutHeaders` names must be RFC 9110 tokens that stay
+/// distinct after ASCII lowercasing; the plugin refuses anything else at
+/// construction.
+fn header_match_names_are_supported(headers: &serde_json::Map<String, Value>) -> bool {
     let mut seen = HashSet::with_capacity(headers.len());
     headers.keys().all(|name| {
         http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
@@ -4872,9 +4960,9 @@ pub(crate) fn mesh_route_dispatch_has_unsupported_predicate(entry: &Value) -> bo
 
     // Method `StringMatch` supports `exact` / `prefix` / `regex`. Any other
     // shape (missing op, unknown op, non-string value, non-object method
-    // entry) is treated as an unsupported predicate so the route falls
-    // closed via `request_termination` rather than silently widening
-    // traffic.
+    // entry), a literal that is not a method token, or a pattern that does not
+    // compile is treated as an unsupported predicate so the route falls closed
+    // via `request_termination` rather than silently widening traffic.
     if let Some(method) = entry.get("method")
         && !method_value_has_supported_predicate(method)
     {
@@ -4886,12 +4974,15 @@ pub(crate) fn mesh_route_dispatch_has_unsupported_predicate(entry: &Value) -> bo
             return true;
         };
         // Header `StringMatch` supports `exact` / `prefix` / `regex`. Any
-        // other shape (missing op, unknown op, non-string value) is treated
-        // as an unsupported predicate so the route falls closed via
-        // `request_termination` rather than silently widening traffic.
-        if headers
-            .values()
-            .any(|v| !header_value_has_supported_predicate(v))
+        // other shape (missing op, unknown op, non-string value), an operand
+        // the plugin cannot compile, or a name that is not a distinct header
+        // name is treated as an unsupported predicate so the route falls
+        // closed via `request_termination` rather than silently widening
+        // traffic.
+        if !header_match_names_are_supported(headers)
+            || headers
+                .values()
+                .any(|v| !header_value_has_supported_predicate(v))
         {
             return true;
         }
@@ -4946,7 +5037,7 @@ pub(crate) fn mesh_route_dispatch_has_unsupported_predicate(entry: &Value) -> bo
             return true;
         };
         if without.is_empty()
-            || !without_headers_names_are_supported(without)
+            || !header_match_names_are_supported(without)
             || without
                 .values()
                 .any(|v| !without_header_value_has_supported_predicate(v))

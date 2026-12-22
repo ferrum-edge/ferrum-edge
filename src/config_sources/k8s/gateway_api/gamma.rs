@@ -64,15 +64,16 @@ use crate::config::types::{
     BackendScheme, MAX_PLUGIN_CONFIG_SIZE, MAX_TARGETS_PER_UPSTREAM, Proxy, Upstream,
 };
 use crate::config_sources::k8s::backend_ref::{BackendKind, backend_target_missing};
+use crate::config_sources::k8s::route_resource_admission::admit_route_resources;
 use crate::config_sources::k8s::{
     GammaParentKey, GammaParentOutcome, K8sAccumulator, K8sObject, K8sResourceKey,
     K8sTranslateError, MeshRouteDispatchDestination, ProxyUpsert, RouteBackend, RouteProxySpec,
     SourceKind, attach_route_plugins_to_proxy, invalid_resource,
-    mesh_route_dispatch_envelope_bytes, mesh_route_dispatch_plugin_from_rules, optional_port_field,
-    proxy_for_route, published_dispatch_rule_json_bytes,
-    route_backends_require_node_waypoint_authz, route_request_transformer_plugin_for_proxy,
-    route_response_transformer_plugin_for_proxy, service_dns_name, string_field,
-    upstream_for_route,
+    mesh_route_dispatch_envelope_bytes, mesh_route_dispatch_plugin_from_rules,
+    mesh_route_dispatch_published_config_bytes, optional_port_field, proxy_for_route,
+    published_dispatch_rule_json_bytes, route_backends_require_node_waypoint_authz,
+    route_request_transformer_plugin_for_proxy, route_response_transformer_plugin_for_proxy,
+    service_dns_name, string_field, upstream_for_route,
 };
 use crate::modes::mesh::config::{
     MeshVirtualServiceHttpRoutes, MeshWaypointServiceRef,
@@ -401,10 +402,59 @@ pub(super) fn stage_service_parent_routes(
             blocked: None,
         };
         let resources = build_route_resources(acc, &staged, staged.ports.as_ref())?;
+        if resources.blocked.is_none() {
+            admit_attachment_resources(acc, &staged, &resources)?;
+        }
         staged.blocked = resources.blocked;
         acc.gamma_staged_routes.push(staged);
     }
     Ok(())
+}
+
+/// Hold what one attachment generates to the checks a data plane runs on it.
+///
+/// An attachment whose rules alone exceed the plugin size limit is left to
+/// [`finalize_group`], which reports that per Service parent and leaves the
+/// route's other parents alone.
+fn admit_attachment_resources(
+    acc: &K8sAccumulator,
+    staged: &GammaStagedRoute,
+    resources: &GammaRouteResources,
+) -> Result<(), K8sTranslateError> {
+    if mesh_route_dispatch_published_config_bytes(&resources.rules, true) > MAX_PLUGIN_CONFIG_SIZE {
+        return Ok(());
+    }
+    let route_namespace = staged.route.namespace.as_str();
+    let proxy_id = service_proxy_id(
+        route_namespace,
+        &staged.service_namespace,
+        &staged.service_name,
+    );
+    let dispatch = mesh_route_dispatch_plugin_from_rules(
+        &proxy_id,
+        route_namespace,
+        resources.rules.clone(),
+        true,
+    );
+    admit_route_resources(
+        acc,
+        &staged.object,
+        dispatch.as_slice(),
+        &resources.upstreams,
+    )
+}
+
+/// The id of the one route proxy that serves every route attached to a Service
+/// from one namespace.
+fn service_proxy_id(route_namespace: &str, service_namespace: &str, service_name: &str) -> String {
+    gateway_api_source_bound_id(
+        GAMMA_SERVICE_PROXY_READABLE_PREFIX,
+        "Service",
+        route_namespace,
+        &format!("{service_namespace}.{service_name}"),
+        "",
+        GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN,
+    )
 }
 
 /// The explicit dispatch path predicate for a Gateway API match listen path,
@@ -730,13 +780,13 @@ fn build_route_resources(
 }
 
 /// Validate any regex matcher in a GAMMA dispatch rule's match criteria using
-/// the dispatcher's own full-match compiler so an invalid or over-complex
+/// the dispatcher's own full-match check so an invalid or over-complex
 /// regex is rejected on its own route attachment instead of poisoning the
 /// receiving mesh slice.
 fn invalid_gamma_match_regex(criteria: &serde_json::Map<String, Value>) -> Option<&'static str> {
     let check_regex = |pattern: &str| {
         !pattern.is_empty()
-            && crate::plugins::mesh_route_dispatch::compile_full_match_regex(pattern).is_ok()
+            && crate::plugins::mesh_route_dispatch::check_full_match_regex(pattern).is_ok()
     };
     if let Some(pattern) = criteria
         .get("uri")
@@ -1627,14 +1677,7 @@ fn finalize_group(
             .map(|port| pass_through_rule(&pass_through_host, *port)),
     );
 
-    let proxy_id = gateway_api_source_bound_id(
-        GAMMA_SERVICE_PROXY_READABLE_PREFIX,
-        "Service",
-        route_namespace,
-        &format!("{service_namespace}.{service_name}"),
-        "",
-        GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN,
-    );
+    let proxy_id = service_proxy_id(route_namespace, service_namespace, service_name);
     let rules_have_request_transform = dispatch_rules_carry_field(&rules, "request_transform");
     let rules_have_response_transform = dispatch_rules_carry_field(&rules, "response_transform");
     let Some(dispatch) =
@@ -1681,6 +1724,13 @@ fn finalize_group(
         return;
     }
     acc.config.plugin_configs.extend(route_plugins);
+    acc.gamma_route_proxy_owners.insert(
+        (route_namespace.to_string(), proxy_id.clone()),
+        programmed
+            .iter()
+            .map(|parent_key| parent_key.route.clone())
+            .collect(),
+    );
     for upstream in upstreams {
         acc.upsert_upstream(upstream);
     }

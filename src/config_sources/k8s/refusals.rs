@@ -11,10 +11,10 @@
 //! Every phase of a pass goes on over the remaining objects after one of them
 //! fails ([`collect_refusals`]), and a refused object leaves the pass at once,
 //! so the others are judged as if it had never been in the snapshot. What only
-//! exists once every object is translated (route tables, merged dispatch
-//! configurations, Pod workloads) is judged after that, and only in a pass that
-//! refused nothing before it, because a refused route may have kept another
-//! one off its claim.
+//! exists once every object is translated (the mesh objects as a data plane
+//! checks them, route tables, merged dispatch configurations, Pod workloads) is
+//! judged after that, and only in a pass that refused nothing before it, because
+//! a refused route may have kept another one off its claim.
 //!
 //! # Bound
 //!
@@ -33,6 +33,7 @@
 use std::sync::Arc;
 
 use super::gateway_api::{DispatchRefusalRound, SettledRouteArbitration};
+use super::route_resource_admission::AdmittedPluginConfigs;
 use super::{K8sAccumulator, K8sObject, K8sResourceKey, K8sTranslateError};
 
 /// Refusing passes of one translation that may give the claims of a refused
@@ -116,6 +117,8 @@ pub(super) struct TranslationPasses {
     /// Passes so far that refused an object.
     refusing: usize,
     settled_route_arbitration: Option<Arc<SettledRouteArbitration>>,
+    /// Generated plugin configs that passed their checks in an earlier pass.
+    admitted_plugin_configs: Arc<AdmittedPluginConfigs>,
 }
 
 impl TranslationPasses {
@@ -127,6 +130,10 @@ impl TranslationPasses {
 
     pub(super) fn settled_route_arbitration(&self) -> Option<Arc<SettledRouteArbitration>> {
         self.settled_route_arbitration.clone()
+    }
+
+    pub(super) fn admitted_plugin_configs(&self) -> Arc<AdmittedPluginConfigs> {
+        Arc::clone(&self.admitted_plugin_configs)
     }
 
     /// How far the current pass goes in refusing merged dispatch

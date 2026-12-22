@@ -546,6 +546,13 @@ fn admission_rewrites_application_probes_to_the_sidecar_probe_port() {
             )),
             "the sidecar's own TCP probe port must be excluded by {binary}:\n{script}"
         );
+        assert!(
+            script.contains(&format!(
+                "{binary} -t filter -w 5 -A FERRUM_MESH_PORT_OWNER -p tcp --sport 15020 \
+                 -m owner --socket-exists ! --uid-owner 1337 -j DROP"
+            )),
+            "an uncaptured port must be reserved for the proxy uid by {binary}:\n{script}"
+        );
     }
     assert!(
         !script.contains("-p udp --dport 15020 -j RETURN"),
@@ -587,7 +594,7 @@ fn admission_keeps_unowned_pre_rewritten_probe_port_captured() {
     assert_eq!(sidecar_env_value(&ops, "FERRUM_MESH_APP_PROBE_PORT"), None);
     let script = init_container_script(&ops);
     assert!(
-        !script.contains("--dport 15020 -j RETURN"),
+        !script.contains("--dport 15020 -j RETURN") && !script.contains("--sport 15020"),
         "an application may own an unregistered probe port, so it must stay captured:\n{script}"
     );
 }

@@ -28,7 +28,9 @@
 use std::fmt::Write as _;
 
 use crate::config::env_config::{DbTlsMode, EnvConfig};
-use crate::config::sql_store_url::{SqlDriver, TlsParameter, UnreadableUrl, effective_tls_mode};
+use crate::config::sql_store_url::{
+    CaSource, SqlDriver, TlsParameter, UnreadableUrl, ca_source, effective_tls_mode,
+};
 use crate::config::types::{BackendScheme, GatewayConfig, PluginConfig};
 
 /// Maximum number of individual offending entries named in one diagnostic.
@@ -573,9 +575,10 @@ pub fn check_env_config_enforced(env_config: &EnvConfig) -> Result<(), String> {
 /// Checks `FERRUM_DB_URL`, every `FERRUM_DB_FAILOVER_URLS` entry, and
 /// `FERRUM_DB_READ_REPLICA_URL`, each as the pool opens it: with the
 /// `FERRUM_DB_TLS_*` parameters, and with the TLS mode the driver itself reads
-/// from it. A mode that comes from `PGSSLMODE` does not count. It is not part
-/// of the gateway's configuration, so the URL has to say it. Diagnostics name
-/// the setting and the query parameter, never the URL or its credentials.
+/// from it. A mode that comes from `PGSSLMODE` does not count, and neither does
+/// a CA for `verify-ca` that comes from `PGSSLROOTCERT`. They are not part of
+/// the gateway's configuration, so the URL has to say it. Diagnostics name the
+/// setting and the query parameter, never the URL or its credentials.
 fn refuse_unverified_sql_url_tls(
     env_config: &EnvConfig,
     db_type: &str,
@@ -598,6 +601,20 @@ fn refuse_unverified_sql_url_tls(
             )
         })?;
         match effective.parameter {
+            // Building the URL refused `verify-ca` without any CA. What is left
+            // is a CA from the environment.
+            Some(_)
+                if effective.mode == DbTlsMode::VerifyCa
+                    && ca_source(driver, &url) != Ok(Some(CaSource::Url)) =>
+            {
+                let ca = driver.tls_parameter_name(TlsParameter::CaCert);
+                return Err(format!(
+                    "{label} is opened with `verify-ca` and does not set `{ca}`. A CA from \
+                     `PGSSLROOTCERT` does not count while FIPS mode is enforced. Set `{ca}` in the \
+                     URL, set FERRUM_DB_TLS_MODE with FERRUM_DB_TLS_CA_CERT_PATH, or use \
+                     `verify-full`, which checks the hostname."
+                ));
+            }
             Some(_) if effective.mode.authenticates_server() => {}
             Some(param) => {
                 return Err(format!(

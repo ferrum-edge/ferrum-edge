@@ -425,7 +425,11 @@ paths:
         with HTTP 200 and `ready: true` when otherwise healthy. A pending
         asynchronous bind alone does not degrade health or withdraw readiness
         during runtime reconciliation. Initial hard bind failures remain
-        fatal in file/database mode and non-fatal in DP mode. Detailed failures
+        fatal in file/database mode and non-fatal in DP and mesh mode. A
+        listener that readiness does not depend on (in mesh mode, every one
+        except an east-west gateway's own; in DP mode, one opened only for
+        VirtualService `tcp[]`/`tls[]` routes) reports `status: "degraded"` with
+        HTTP 200 and `ready: true` when it fails. Detailed failures
         remain on authenticated `/overload`; `/live` is unaffected.
 
         **Dynamic Gateway API listener ports** (`file`, `database`, and
@@ -17494,7 +17498,11 @@ components:
         mesh:
           type: [object, "null"]
           additionalProperties: false
-          description: Ferrum mesh service configuration. Required when provider is `mesh`.
+          description: >-
+            Ferrum mesh service configuration. Required when provider is `mesh`. For
+            HTTP-family proxies: a TCP, UDP or DTLS proxy cannot provide the mesh transport
+            that every target from this provider requires, so it refuses a connection or
+            session that selects one.
           required: [service_name]
           properties:
             service_name:
@@ -25839,6 +25847,7 @@ components:
         - dispatch_policy_rejected
         - backend_connection_limit
         - trust_withdrawn
+        - backend_protocol_mismatch
         - request_error
       description: |
         Stable classification of a backend dispatch failure. Emitted on
@@ -25875,6 +25884,15 @@ components:
         `backend_connection_limit` — withdrawing a root is gateway policy, not
         evidence about the destination workload — while staying pre-wire, so a
         retry re-dials under the freshly published trust generation.
+        `backend_protocol_mismatch` is a backend that accepted the connection
+        but did not serve the HTTP version the request selected, and has never
+        shown that it does: a gRPC `Content-Type` to a backend that serves
+        HTTP/1.1, or a request without one (a WebSocket upgrade included) to a
+        backend that serves only HTTP/2. It describes the request, so it is
+        health-neutral like `backend_connection_limit`. A backend that has
+        served the version before keeps the transport class, and so do refused
+        connections and certificate failures; all of those count against the
+        backend.
         `request_header_too_large` is a client request whose initial header
         section or client-supplied request trailers exceeded a native HTTP/3
         backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114
@@ -25894,9 +25912,11 @@ components:
     DisconnectCause:
       type: string
       description: >-
-        Stream session termination cause. `gateway_policy` is a gateway
-        admission or dispatch-policy decision before any backend was
-        selected (for example opaque-TLS SNI fail-closed refusal).
+        Stream session termination cause. `gateway_policy` is a decision of
+        the gateway itself: an admission or dispatch-policy refusal before any
+        backend was selected (for example opaque-TLS SNI fail-closed refusal),
+        or the end of an established UDP or DTLS session whose target left the
+        route's pool.
       enum:
         - idle_timeout
         - recv_error
@@ -29066,6 +29086,17 @@ components:
             Proxy workload labels, used by the slice-level scope filter for
             `WorkloadSelector`-scoped policies. Overrides any labels embedded
             in `mesh_slice`.
+        local_trust_domain:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 255
+          pattern: "^[a-z0-9._-]+$"
+          description: |
+            SPIFFE trust domain this gateway belongs to, the one
+            `trust_domain_aliases` are equivalent to. Mesh injection sets it
+            from the data plane's own identity. When absent or `null`, the
+            aliases are the whole set of equivalent trust domains, so list
+            every member there.
         trust_domain_aliases:
           type: [array, "null"]
           items:
@@ -29074,9 +29105,12 @@ components:
             maxLength: 255
             pattern: "^[a-z0-9._-]+$"
           description: |
-            Additional SPIFFE trust domains accepted as equivalent to the
-            peer cert's trust domain when authorising HBONE baggage
-            `source.principal`. Empty (default) means strict same-trust-domain
+            SPIFFE trust domains equivalent to `local_trust_domain` when
+            authorising HBONE baggage `source.principal`. A trusted assertor
+            may assert an identity of another trust domain only when its own
+            trust domain and the asserted one are both in that set; any other
+            peer may assert identities of its own trust domain only. Empty
+            (default) means strict same-trust-domain
             match. `null` is accepted and treated as absent. Each entry must be
             a valid SPIFFE trust domain (SPIFFE-ID section 2.1): lowercase, at
             most 255 bytes, and composed only of `[a-z0-9._-]`, including at
@@ -30643,11 +30677,24 @@ components:
             App selects app.kubernetes.io/name, app, or k8s-app; service selects
             service.istio.io/canonical-name, service, or app. Both fall back to
             workload, whose final fallback is unknown.
+        local_trust_domain:
+          type: [string, "null"]
+          minLength: 1
+          maxLength: 255
+          pattern: "^[a-z0-9._-]+$"
+          description: |
+            SPIFFE trust domain this gateway belongs to, the one
+            `trust_domain_aliases` are equivalent to. When absent or null, the
+            aliases are the whole set of equivalent trust domains.
         trust_domain_aliases:
           type: [array, "null"]
           items:
             type: string
-          description: Additional SPIFFE trust domains accepted as equivalent to the workload's trust domain.
+          description: |
+            SPIFFE trust domains equivalent to `local_trust_domain` for HBONE
+            baggage source attribution, with the same rule as `mesh_authz`:
+            the peer's trust domain and the asserted one must both be in the
+            set.
         trusted_hbone_assertors:
           $ref: '#/components/schemas/MeshTrustedHboneAssertors'
           default: ["ztunnel", "waypoint"]
@@ -31047,13 +31094,16 @@ components:
             properties:
               trusted_hbone_assertors:
                 $ref: '#/components/schemas/MeshTrustedHboneAssertors'
+              local_trust_domain:
+                $ref: '#/components/schemas/WorkloadMetricsConfig/properties/local_trust_domain'
               trust_domain_aliases:
                 $ref: '#/components/schemas/WorkloadMetricsConfig/properties/trust_domain_aliases'
           description: |
             Internal mesh-injection field: an exact copy of every enabled
             global `mesh_authz` baggage gate, evaluated as a fail-closed
             conjunction. Not operator-facing; direct instances configure
-            `trusted_hbone_assertors` / `trust_domain_aliases` instead.
+            `trusted_hbone_assertors`, `local_trust_domain` and
+            `trust_domain_aliases` instead.
       $defs:
         customTagName:
           type: string
@@ -34452,8 +34502,9 @@ components:
             uncounted otherwise; an encoded one is decoded by the shared
             representation gate first and counted after request transforms (a
             coding the gate cannot decode is refused with 400). A body with
-            duplicate member names, or a batch past 32 members / 1 MiB / 256 KiB
-            per member, is refused with JSON-RPC -32600. So is an in-scope
+            duplicate member names, a tools/call with an envelope or params
+            member name in another letter case, or a batch past 32 members /
+            1 MiB / 256 KiB per member, is refused with JSON-RPC -32600. So is an in-scope
             request whose Content-Type declares a charset other than UTF-8, and
             a body strict UTF-8 JSON cannot read (UTF-16/32, a byte-order mark,
             NaN, comments, invalid UTF-8) that could still carry a tools/call
@@ -36166,7 +36217,11 @@ components:
         and nowhere else, one plain `boundary` and one plain `name`, no text
         outside the parts, and no `Content-Transfer-Encoding` other than
         7bit, 8bit or binary. A form or multipart body that supplies one
-        object property in two serializations is rejected.
+        object property in two serializations is rejected. A multipart field
+        under an object schema is parsed as that object whatever content type
+        the part declares; file metadata (`filename`, `content_type`, `size`,
+        `content`) stands only for a part with a file name whose schema names
+        no other member.
         XML conversion honors OpenAPI XML Object fields
         `name`, `namespace`, `prefix`, `attribute`, and `wrapped` (namespace
         matching uses the URI; `prefix` is serialization metadata only;
@@ -39337,10 +39392,11 @@ components:
           properties:
             builtins:
               type: [array, "null"]
+              uniqueItems: true
               items:
                 type: string
                 enum: [ssn, credit_card, email, phone_us, api_key, aws_key, ip_address, iban]
-              description: "Built-in PII patterns, shared with ai_prompt_shield/ai_response_guard. Omit or null for the default set; an explicit empty array with no custom_patterns is refused in redacted_body/metadata_only, and under privacy.path_mode: redact in every mode."
+              description: "Built-in PII patterns, shared with ai_prompt_shield/ai_response_guard. Each name at most once. Omit or null for the default set; an explicit empty array with no custom_patterns is refused in redacted_body/metadata_only, and under privacy.path_mode: redact in every mode."
             custom_patterns:
               type: array
               items:
@@ -40104,10 +40160,18 @@ components:
                   - "$.tools[*].function.name"
                   - "$.tools[*].function.description"
                   - "$.tools[*].function.parameters"
+                  - "$.tools[*].input_schema"
+                  - "$.tools[*].functionDeclarations[*]"
+                  - "$.toolConfig.tools[*].toolSpec"
+                  - "$.functions[*]"
                   - "$.context"
                   - "$.documents[*].text"
                   - "$.retrieved_context[*].content"
                   - "$.tool_results[*].content"
+                  - "$.suffix"
+                  - "$.template"
+                  - "$.response_format.json_schema"
+                  - "$.chat_template_kwargs"
                   - "$.system"
                   - "$.contents[*].parts[*].text"
                   - "$.systemInstruction.parts[*].text"
@@ -40132,10 +40196,18 @@ components:
                 - "$.tools[*].function.name"
                 - "$.tools[*].function.description"
                 - "$.tools[*].function.parameters"
+                - "$.tools[*].input_schema"
+                - "$.tools[*].functionDeclarations[*]"
+                - "$.toolConfig.tools[*].toolSpec"
+                - "$.functions[*]"
                 - "$.context"
                 - "$.documents[*].text"
                 - "$.retrieved_context[*].content"
                 - "$.tool_results[*].content"
+                - "$.suffix"
+                - "$.template"
+                - "$.response_format.json_schema"
+                - "$.chat_template_kwargs"
                 - "$.system"
                 - "$.contents[*].parts[*].text"
                 - "$.systemInstruction.parts[*].text"
@@ -40165,20 +40237,40 @@ components:
                   - "$.choices[*].delta.tool_calls[*].function.arguments"
                   - "$.choices[*].delta.function_call.name"
                   - "$.choices[*].delta.function_call.arguments"
+                  - "$.choices[*].message.refusal"
+                  - "$.choices[*].message.reasoning"
+                  - "$.choices[*].message.audio.transcript"
+                  - "$.choices[*].delta.refusal"
+                  - "$.choices[*].delta.reasoning"
+                  - "$.choices[*].delta.audio.transcript"
                   - "$.output_text"
                   - "$.output[*].content[*].text"
+                  - "$.output[*].content[*].refusal"
+                  - "$.output[*].summary[*].text"
+                  - "$.output[*].name"
                   - "$.output[*].arguments"
+                  - "$.output[*].output"
                   - "$.candidates[*].content.parts[*].text"
                   - "$.candidates[*].content.parts[*].functionCall.name"
                   - "$.candidates[*].content.parts[*].functionCall.args"
                   - "$.content[*].text"
                   - "$.content[*].name"
                   - "$.content[*].input"
+                  - "$.content[*].thinking"
                   - "$.output.message.content[*].text"
+                  - "$.output.message.content[*].toolUse.name"
+                  - "$.output.message.content[*].toolUse.input"
+                  - "$.output.message.content[*].reasoningContent.reasoningText.text"
                   - "$.content_block_delta.delta.text"
                   - "$.results[*].outputText"
+                  - "$.generated_text"
+                  - "$.generation"
+                  - "$.outputs[*].text"
+                  - "$.generations[*].text"
                   - "$.text"
                   - "$.chat_history[*].message"
+                  - "$.tool_calls[*].name"
+                  - "$.tool_calls[*].parameters"
                   - "$.response"
                   - "$[*].generated_text"
                   - "$.message.content"
@@ -40200,20 +40292,40 @@ components:
                 - "$.choices[*].delta.tool_calls[*].function.arguments"
                 - "$.choices[*].delta.function_call.name"
                 - "$.choices[*].delta.function_call.arguments"
+                - "$.choices[*].message.refusal"
+                - "$.choices[*].message.reasoning"
+                - "$.choices[*].message.audio.transcript"
+                - "$.choices[*].delta.refusal"
+                - "$.choices[*].delta.reasoning"
+                - "$.choices[*].delta.audio.transcript"
                 - "$.output_text"
                 - "$.output[*].content[*].text"
+                - "$.output[*].content[*].refusal"
+                - "$.output[*].summary[*].text"
+                - "$.output[*].name"
                 - "$.output[*].arguments"
+                - "$.output[*].output"
                 - "$.candidates[*].content.parts[*].text"
                 - "$.candidates[*].content.parts[*].functionCall.name"
                 - "$.candidates[*].content.parts[*].functionCall.args"
                 - "$.content[*].text"
                 - "$.content[*].name"
                 - "$.content[*].input"
+                - "$.content[*].thinking"
                 - "$.output.message.content[*].text"
+                - "$.output.message.content[*].toolUse.name"
+                - "$.output.message.content[*].toolUse.input"
+                - "$.output.message.content[*].reasoningContent.reasoningText.text"
                 - "$.content_block_delta.delta.text"
                 - "$.results[*].outputText"
+                - "$.generated_text"
+                - "$.generation"
+                - "$.outputs[*].text"
+                - "$.generations[*].text"
                 - "$.text"
                 - "$.chat_history[*].message"
+                - "$.tool_calls[*].name"
+                - "$.tool_calls[*].parameters"
                 - "$.response"
                 - "$[*].generated_text"
                 - "$.message.content"
@@ -40818,9 +40930,12 @@ components:
             integral floats, exponents, or quoted integers are evaluated (and
             clamped) by value; a present cap that is not a non-negative integer
             (negative, fractional, boolean, unparseable string, ...) is rejected
-            with HTTP 400 in both reject and clamp modes. Unsigned 64-bit
-            integer; `0` is accepted and refuses any request that asks for a
-            positive number of tokens. When `default_max_tokens` is also set it
+            with HTTP 400 in both reject and clamp modes. A value the backend
+            reads as "no limit" (zero or negative Ollama `options.num_predict`,
+            negative llama.cpp `n_predict`, and a zero or negative OpenAI cap
+            in a request known to go to Ollama) is above every limit. Unsigned
+            64-bit integer; `0` is accepted and refuses any request that asks
+            for a positive number of tokens. When `default_max_tokens` is also set it
             must not exceed this value — a construction-time relationship JSON
             Schema cannot express (see the component description).
         enforce_max_tokens:
@@ -40833,7 +40948,7 @@ components:
           format: uint64
           minimum: 0
           maximum: 18446744073709551615
-          description: Unsigned 64-bit integer (`0` accepted), and must be <= max_tokens_limit when that limit is also configured — a construction-time relationship JSON Schema cannot express (see the component description). Inject a default output-token limit if no supported token field is present (a JSON null cap counts as absent and is replaced); top-level-shaped bodies keep a family-correct top-level fallback (max_output_tokens for Responses, else max_tokens) so a spoofed provider marker or stray cross-provider alias cannot uncap them, while unambiguously provider-native bodies receive only their native cap (including TGI parameters.max_new_tokens). With supported_schema bedrock_converse every body receives inferenceConfig.maxTokens (created when absent) and no top-level cap
+          description: Unsigned 64-bit integer (`0` accepted), and must be <= max_tokens_limit when that limit is also configured — a construction-time relationship JSON Schema cannot express (see the component description). Inject a default output-token limit if no supported token field is present (a JSON null cap counts as absent and is replaced); top-level-shaped bodies keep a family-correct top-level fallback (max_output_tokens for Responses, else max_tokens, and both for a body with markers of both) so a spoofed provider marker or stray cross-provider alias cannot uncap them, while unambiguously provider-native bodies receive only their native cap (including TGI parameters.max_new_tokens). A body that matches several provider shapes receives the native cap of each. An Ollama request (an options object, or a path that ends in /api/chat or /api/generate) receives options.num_predict beside the top-level cap. A value the backend reads as "no limit" (zero or negative options.num_predict, negative n_predict, a zero or negative top-level cap in an Ollama request) is replaced like an absent cap. With supported_schema bedrock_converse every body receives inferenceConfig.maxTokens (created when absent) and no top-level cap; with ollama every body receives options.num_predict and the top-level cap
         max_choices:
           type: integer
           format: uint64
@@ -40851,9 +40966,9 @@ components:
             every request. Unsigned 64-bit integer.
         supported_schema:
           type: string
-          enum: [chat_completions, responses, provider_native, bedrock_converse, auto]
+          enum: [chat_completions, responses, provider_native, bedrock_converse, ollama, auto]
           default: auto
-          description: Request schema family accepted when strict_schema is true. bedrock_converse also binds default_max_tokens injection to Amazon Bedrock Converse (inferenceConfig.maxTokens, created when the optional inferenceConfig is absent)
+          description: Request schema family accepted when strict_schema is true. bedrock_converse also binds default_max_tokens injection to Amazon Bedrock Converse (inferenceConfig.maxTokens, created when the optional inferenceConfig is absent). ollama admits the chat and completion bodies of Ollama's native and OpenAI-compatible APIs, binds the injection to options.num_predict and the top-level cap, and reads a zero or negative cap in either field as "no limit"
         strict_schema:
           type: boolean
           default: false
@@ -40893,7 +41008,7 @@ components:
           format: uint64
           minimum: 0
           maximum: 18446744073709551615
-          description: Maximum total prompt characters (Unicode scalar values; `0` is accepted and refuses any request carrying counted text) across prompt/input/system fields, message text, text multimodal parts, Bedrock Converse messages[].content[].toolResult content and guardContent text, tools (including Bedrock Converse toolConfig.tools[]), tool arguments (including Bedrock Converse messages[].content[].toolUse.input) and Gemini contents[].parts[].functionResponse.response tool results, document/RAG fields (including Anthropic text document source.data and every eligible member value of a Cohere documents[] map, minus its id and _excludes-named members), Google Vertex legacy predict instances[].prompt, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation
+          description: Maximum total prompt characters (Unicode scalar values; `0` is accepted and refuses any request carrying counted text) across prompt/input/system fields, the text beside a completion prompt (suffix, template, chat_template, input_prefix, input_suffix, input_extra[]), answer schemas (response_format, text.format, format, output_config.format, generationConfig.responseSchema and their other spellings), template arguments (chat_template_kwargs), message text, text multimodal parts, Bedrock Converse messages[].content[].toolResult content and guardContent text, tools (including Bedrock Converse toolConfig.tools[]), tool arguments (including Bedrock Converse messages[].content[].toolUse.input) and Gemini contents[].parts[].functionResponse.response tool results, document/RAG fields (including Anthropic text document source.data and every eligible member value of a Cohere documents[] map, minus its id and _excludes-named members), Google Vertex legacy predict instances[].prompt, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation
         temperature_range:
           type: array
           items:
@@ -40901,11 +41016,11 @@ components:
             format: double
           minItems: 2
           maxItems: 2
-          description: "Allowed [min, max] range for top-level temperature plus Gemini generationConfig.temperature / generation_config.temperature and Bedrock inferenceConfig.temperature; conflicting aliases are rejected. Both bounds must be finite and temperature_range[0] must be <= temperature_range[1] — a construction-time relationship JSON Schema cannot express (see the component description)"
+          description: "Allowed [min, max] range for top-level temperature plus Gemini generationConfig.temperature / generation_config.temperature, Bedrock inferenceConfig.temperature, Titan textGenerationConfig.temperature, TGI and Vertex parameters.temperature, and Ollama options.temperature; conflicting aliases are rejected. Both bounds must be finite and temperature_range[0] must be <= temperature_range[1] — a construction-time relationship JSON Schema cannot express (see the component description)"
         block_system_prompts:
           type: boolean
           default: false
-          description: Reject system/developer prompt fields and roles, including Responses instructions, provider-native top-level system fields, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation (a de-facto system instruction the backend applies)
+          description: Reject system/developer prompt fields and roles, including Responses instructions, provider-native top-level system fields, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation (a de-facto system instruction the backend applies), and a prompt template that replaces the model's own (Ollama template, vLLM chat_template)
         system_prompt_aliases:
           type: array
           items:
@@ -40921,7 +41036,7 @@ components:
         fail_on_uninspectable_body:
           type: boolean
           default: true
-          description: Reject in-scope POST requests whose body cannot be inspected because the buffered body is missing, empty, non-UTF-8, malformed JSON, ambiguous JSON (duplicate object member names, including escaped spellings, or a document over the duplicate-scan budgets), declared in a charset other than UTF-8, or still compressed after request transforms (no compression/decompress_request decoded it). A compressed body under a label that does not declare JSON is decoded by the shared request representation gate and evaluated as plaintext, and refused with 400 when the gate cannot decode it. In scope are declared-JSON bodies, bodies under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar; the same sniff ai_prompt_shield and ai_semantic_firewall use), and native gRPC requests (for application/grpc+json the request is buffered, every message must be an uncompressed gRPC DATA frame and is evaluated as a JSON request, with malformed_grpc_frames / compressed_grpc_message otherwise; for other native gRPC labels a bounded prefix decides whether the body is gRPC-framed — non-framed bodies are buffered and inspected as JSON or refused as malformed_grpc_frames, while valid gRPC streams pass through with incremental frame validation and fail closed only on strict JSON documents in the bounded first frame or malformed/truncated frames). Set false only for compatibility when the backend must handle such uninspectable bodies itself.
+          description: Reject in-scope POST requests whose body cannot be inspected because the buffered body is missing, empty, non-UTF-8, malformed JSON, ambiguous JSON (duplicate object member names, including escaped spellings, a document over the duplicate-scan budgets, or an AI request with a member name in another letter case or with template arguments that replace its messages, tools or chat template), declared in a charset other than UTF-8, or still compressed after request transforms (no compression/decompress_request decoded it). A compressed body under a label that does not declare JSON is decoded by the shared request representation gate and evaluated as plaintext, and refused with 400 when the gate cannot decode it. In scope are declared-JSON bodies, bodies under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar; the same sniff ai_prompt_shield and ai_semantic_firewall use), and native gRPC requests (for application/grpc+json the request is buffered, every message must be an uncompressed gRPC DATA frame and is evaluated as a JSON request, with malformed_grpc_frames / compressed_grpc_message otherwise; for other native gRPC labels a bounded prefix decides whether the body is gRPC-framed — non-framed bodies are buffered and inspected as JSON or refused as malformed_grpc_frames, while valid gRPC streams pass through with incremental frame validation and fail closed only on strict JSON documents in the bounded first frame or malformed/truncated frames). Set false only for compatibility when the backend must handle such uninspectable bodies itself.
 
     AiRateLimiterConfig:
       type: object
@@ -41192,7 +41307,7 @@ components:
           type: string
           enum: [content, all, mcp_arguments]
           default: content
-          description: "Which parts of the request to scan. 'mcp_arguments' scans only params.arguments of MCP JSON-RPC tools/call requests (a singleton or every tools/call member of a batch), reads the media types mcp_gateway admits (application/json, application/json-rpc, +json, or no Content-Type), holds a body under any other label except native gRPC to the same rules when it may be a JSON document that could carry a tools/call, and refuses a body with duplicate member names under reject/redact (400, ai_shield_rejected=ambiguous_json). 'content' scans LLM prompt fields only: chat messages[].content plus top-level prompt, input, instructions, system, inputText, message, preamble, and inputs (completions/responses/embeddings/Anthropic-system/Bedrock-Titan/Cohere-v1/HuggingFace-TGI shapes), Google Gemini contents[].parts[].text and systemInstruction/system_instruction parts, Cohere chat_history[].message, Google Vertex legacy predict instances[].prompt, Bedrock Converse messages[].content[].toolResult content and guardContent text, Anthropic tool_result block content, tool-call arguments replayed in the history (OpenAI messages[].tool_calls[].function.arguments and function_call.arguments, Responses input[] function_call arguments, Anthropic tool_use/server_tool_use/mcp_tool_use input, Bedrock Converse toolUse.input, Gemini parts[].functionCall.args), and Azure On Your Data role_information — including content blocks that carry no type discriminator (Bedrock Converse) and matches split across adjacent text parts. Detection and redaction cover the same field set. 'all' scans the entire request body recursively while exempting only top-level structural scalar values such as model/id/role and numeric tuning parameters; nested occurrences remain scannable. Use 'all' for request shapes that carry prompt text in non-standard fields."
+          description: "Which parts of the request to scan. 'mcp_arguments' scans only params.arguments of MCP JSON-RPC tools/call requests (a singleton or every tools/call member of a batch), reads the media types mcp_gateway admits (application/json, application/json-rpc, +json, or no Content-Type), holds a body under any other label except native gRPC to the same rules when it may be a JSON document that could carry a tools/call, and refuses a body with duplicate member names, or a tools/call with a member name in another letter case, under reject/redact (400, ai_shield_rejected=ambiguous_json). 'content' scans LLM prompt fields only: chat messages[].content plus top-level prompt, input, instructions, system, inputText, message, preamble, and inputs (completions/responses/embeddings/Anthropic-system/Bedrock-Titan/Cohere-v1/HuggingFace-TGI shapes), Google Gemini contents[].parts[].text and systemInstruction/system_instruction parts, Cohere chat_history[].message, Google Vertex legacy predict instances[].prompt, Bedrock Converse messages[].content[].toolResult content and guardContent text, Anthropic tool_result block content, tool-call arguments replayed in the history (OpenAI messages[].tool_calls[].function.arguments and function_call.arguments, Responses input[] function_call arguments, Anthropic tool_use/server_tool_use/mcp_tool_use input, Bedrock Converse toolUse.input, Gemini parts[].functionCall.args), Azure On Your Data role_information, tool definitions (tools, functions, toolConfig.tools), answer schemas (response_format, text.format, format, output_config.format, generationConfig.responseSchema), and template arguments (chat_template_kwargs) — including content blocks that carry no type discriminator (Bedrock Converse) and matches split across adjacent text parts. Detection and redaction cover the same field set; a match in a tool name, or in a member name, an enum, or a const of a schema, cannot be rewritten and refuses the request. 'all' scans the entire request body recursively while exempting only top-level structural scalar values such as model/id/role and numeric tuning parameters; nested occurrences remain scannable. Use 'all' for request shapes that carry prompt text in non-standard fields."
         exclude_roles:
           type: array
           items:
@@ -41288,7 +41403,7 @@ components:
     AiResponseGuardConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_response_guard — validation and filtering for AI/LLM API responses. Enforcing actions fail closed when a governed buffered response is oversized or uninspectable. Native gRPC protobuf responses are inspected only for methods enrolled in the descriptor-based grpc block; unenrolled methods are never decoded and never buffered. With grpc, JSON-only rules must be inactive: require_json must be omitted or false, and required_fields must be omitted or empty."
+      description: "Plugin: ai_response_guard — validation and filtering for AI/LLM API responses. Enforcing actions fail closed when a governed buffered response is oversized or uninspectable. Native gRPC protobuf responses are inspected only for methods enrolled in the descriptor-based grpc block; unenrolled methods are never decoded and never buffered, and a successful answer to one that is not a gRPC response is uninspectable. An instance that can refuse a response also refuses native gRPC requests on its routes when it has no grpc block, and WebSocket upgrades always. With grpc, JSON-only rules must be inactive: require_json must be omitted or false, and required_fields must be omitted or empty."
       allOf:
         - if:
             required: [grpc]
@@ -43626,8 +43741,9 @@ components:
         status code, per-byte bandwidth pricing (both client->backend and
         backend->client, applied to HTTP-family AND stream proxies), and
         per-connection pricing for stream proxies (TCP/TCP+TLS/UDP/DTLS).
-        Ordinary HTTP uses the wire status. Native gRPC and translated
-        gRPC-Web use the final client-visible grpc-status mapped to the
+        Ordinary HTTP uses the wire status, and so does an ordinary HTTP
+        response to a request sent as gRPC or gRPC-Web. A gRPC response to such
+        a request uses the final client-visible grpc-status mapped to the
         canonical effective HTTP status; missing/malformed/unknown terminal
         status, and a terminal status present on the wire but unreadable by the
         gateway, fail closed to 500. Explicitly zero-priced tiers still meter calls.
@@ -44006,8 +44122,10 @@ components:
         and `currency` fields as `api_chargeback`, then exports either
         per-transaction events (`mode: per_event`) or periodic accumulator
         deltas (`mode: snapshot`) to ClickHouse. Ordinary HTTP uses its wire
-        status for pricing. Native gRPC and translated gRPC-Web use the final
-        normalized grpc-status mapped to the canonical effective HTTP status.
+        status for pricing, and so does an ordinary HTTP response to a request
+        sent as gRPC or gRPC-Web. A gRPC response to such a request uses the
+        final normalized grpc-status mapped to the canonical effective HTTP
+        status.
         Explicitly zero-priced tiers still count matching calls. Successful H1/H2/H3
         WebSocket handshakes use the 101 tier and ws protocol label; rejected
         handshakes retain their error status. Admission into memory is not durable:
@@ -44730,9 +44848,9 @@ components:
       type: object
       description: |
         JSON format response from the /charges endpoint. Ordinary HTTP entries
-        use their wire status. Native gRPC and translated gRPC-Web entries use
-        the final client-visible grpc-status mapped to the canonical effective
-        HTTP status; the mapping affects billing output only and does not
+        use their wire status. A gRPC response to a native gRPC or gRPC-Web
+        request uses the final client-visible grpc-status mapped to the
+        canonical effective HTTP status; the mapping affects billing output only and does not
         overwrite transaction-log transport status.
       properties:
         currency:
@@ -44918,8 +45036,9 @@ components:
                       description: |
                         HTTP-family per-call breakdown by billable status (empty
                         for stream-only proxies; populated for `http` and
-                        `mixed`). Ordinary HTTP uses the wire status. Native
-                        gRPC and translated gRPC-Web use the final terminal code
+                        `mixed`). Ordinary HTTP uses the wire status. A gRPC
+                        response to a native gRPC or gRPC-Web request uses the
+                        final terminal code
                         mapped to its canonical effective HTTP status; missing,
                         malformed, and unknown terminal codes use 500.
                       additionalProperties:

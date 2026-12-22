@@ -123,9 +123,16 @@ It now records the SPIFFE ID the remote workload proved in the mTLS handshake,
 on the request families and on the captured-egress TCP families, and
 `GET /mesh/service-graph` shows that edge under the same ID.
 
+WebSocket upgrades, calls received over HTTP/3, and native gRPC over HBONE used
+to record no destination principal for any mesh target. Their caller samples now
+carry the same `destination_*` labels as other calls, and
+`connection_security_policy="mutual_tls"` (#8114).
+
 **Who is affected.** Anyone with queries, recording rules or alerts that select
 `destination_principal="unknown"` to find cross-cluster calls. Each such series
-becomes one series per remote service account the caller reached.
+becomes one series per remote service account the caller reached. The same holds
+for queries that select `destination_principal="unknown"` or
+`connection_security_policy="none"` to find WebSocket, HTTP/3 or gRPC calls.
 
 **What to do.** Select cross-cluster calls by the remote trust domain or by
 `destination_service` instead. The bundled dashboards and alerts need no change:
@@ -439,6 +446,33 @@ A request is also refused when its JSON has a member that differs from the path 
 
 **Action.** If clients send compressed JSON to such a route, add `compression` with `decompress_request: true` to the same proxy, so the body is decoded before the rules run. Clients that send UTF-16 or UTF-32 JSON must send UTF-8. If clients spell a member in more than one way, add a rule for each spelling.
 
+### gRPC handling follows the response, not only the request label
+
+**Behavior change (#8132).** A backend that ignores the request's `Content-Type` can
+answer a request sent as gRPC or gRPC-Web with an ordinary HTTP response. That
+answer is now treated as the HTTP response it is:
+
+- `api_chargeback` and `api_chargeback_sink` bill it at its HTTP status. It used
+  to be priced as gRPC `UNKNOWN` (`500`), so a delivered `200` could go
+  uncharged. A gRPC response, including one that lost its status, is billed as
+  before.
+- The transaction log marks it with `metadata.non_grpc_response: "true"`.
+  `grpc_status` stays `2`.
+- `ai_response_guard` with a `grpc` block refuses such an answer (`502`, or the
+  gRPC equivalent) on a method it does not enroll, and records it under
+  `action: warn`.
+
+**Native gRPC and WebSocket on guarded routes.** `ai_response_guard` (unless it
+is warn-only) and `ai_transcript_audit` with `on_buffer_full: reject` or
+`on_sink_error: reject` now refuse a native gRPC or WebSocket request that they
+cannot run on, with `PERMISSION_DENIED` or `403`, as the AI request policies
+already do. They used to let it through without inspection or a record. gRPC-Web
+is not affected.
+
+**What to do.** Serve native gRPC and WebSocket traffic from routes that do not
+carry these plugins (a global instance reaches every route), or add a `grpc`
+block that enrolls the gRPC methods they should inspect.
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets
@@ -490,6 +524,36 @@ place until the acme build has renewed each certificate (see
 **Change.** The A2A method of a gRPC request is now the last two path segments, so a listen prefix in front of `/<service>/<method>` no longer keeps the request out of method policy and Agent Card rewriting. The decision is repeated on the path the backend receives, after `strip_listen_path`, route rewrites, `backend_path` and the target's path. A call that is an Agent Card call on only one of the two paths is refused while `discovery.rewrite_agent_card_urls` is on.
 
 **Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
+
+### AI response plugins read more provider shapes and streams
+
+**Behavior change.** `ai_response_guard`, `ai_semantic_firewall` and
+`ai_tool_governor` now share one description of provider responses, so
+responses that one of them passed without reading are now inspected, and one it
+cannot read is refused by an enforcing configuration.
+
+- `ai_response_guard` in content mode reads Cohere v2 and Ollama `/api/chat`
+  messages, Ollama `thinking`, Cohere v1 tool calls, Bedrock InvokeModel
+  results, newline-delimited JSON, and the JSON array of frames that Gemini
+  `streamGenerateContent` sends without `alt=sse`. `max_completion_length`
+  counts the assembled text of such a stream. A match in newline-delimited JSON
+  cannot be redacted in content mode and answers `502`.
+- `ai_response_guard` answers `502` under `reject` and `redact` for a completion
+  that holds text in a shape it does not know. The recorded reason is
+  `unrecognized_completion_shape`; `warn` records it and passes the response.
+- `ai_tool_governor` governs newline-delimited JSON and Gemini's JSON array under
+  either `response_tool_calls` or `streaming_response_tool_calls`, whether or not
+  the request asked for a stream. In `enforce`, such a stream that cannot be
+  read to its end answers `502`.
+- `ai_semantic_firewall` treats a Cohere v1 event stream as uninspectable, as it
+  already did the newline-delimited form.
+
+**What to do.** Nothing if your backends answer in these shapes and your rules
+should apply to them. To see what a rule now matches before it refuses anything,
+run `ai_response_guard` with `action: warn` or `ai_tool_governor` with
+`mode: dry_run` and read the plugin's metadata in the transaction log. Scope the
+plugins to AI routes: a governed route that also serves newline-delimited JSON
+of another kind now has that body inspected.
 
 ### Backend TLS sessions end with the server certificate
 
@@ -572,6 +636,146 @@ private. Neighbouring addresses are not affected. The list is in
 **How to prepare:** if you need such a backend, add its exact address to
 `FERRUM_BACKEND_ALLOW_CIDRS`, for example `168.63.129.16/32`.
 
+### TCP and TLS VirtualService routes apply in their own namespace
+
+**Breaking.** A VirtualService `tcp[]` or `tls[]` route opens a listening port
+in the data plane that serves it. 1.1.1 applied such a route in every namespace
+its `exportTo` admits, which is every namespace when `exportTo` is omitted. It
+now applies:
+
+- on the `mesh` gateway (the default): only in the VirtualService's own
+  namespace. `exportTo` can still withhold it, but no longer extends it.
+- on a named gateway (`gateways: [infra/edge]`): only in that gateway's
+  namespace, on data planes with `FERRUM_STREAM_GATEWAY_REF=infra/edge`. When it
+  cannot share a port with a route of that namespace, that namespace's route is
+  kept, whichever is older. The Istio `Gateway` must also admit the route; see
+  the next section.
+
+A route to a destination in another namespace is unaffected; what matters is
+where the clients are. `http[]` routes are unaffected.
+
+A Sidecar now binds the listener of a `mesh` route to `127.0.0.1` instead of
+`FERRUM_STREAM_PROXY_BIND_ADDRESS`, because it serves the application in its own
+pod:
+
+- an application that dials its own pod IP, or another pod that dials this
+  listener, no longer reaches it. Dial `127.0.0.1:<port>` from the application;
+- `sourceSubnets` on such a route is matched against `127.0.0.1`.
+
+A process bound to a named gateway keeps the configured bind address.
+
+A stream route that cannot be served no longer affects the rest of a mesh data
+plane. These routes are left out one by one, where 1.1.1 refused the complete
+configuration or did not start:
+
+- a route on a port the data plane uses or reserves. This includes `8000`,
+  `8443`, `9000` and `9443` unless you moved `FERRUM_PROXY_HTTP_PORT`,
+  `FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` or
+  `FERRUM_ADMIN_HTTPS_PORT`;
+- a `mesh` VirtualService route on a port of the sidecar's own workload, on that
+  workload's sidecar only. The other sidecars of the namespace still open a route
+  on `3306` for their applications, and it no longer competes with mysql for its
+  port. The injector now tells the sidecar its workload's ports in the new
+  `FERRUM_MESH_WORKLOAD_PORTS`, because the mesh configuration describes a pod
+  only once it is Ready;
+- a VirtualService route on a port another listener of the data plane serves,
+  a `tcp[]` route beside a `tls[]` route on one port included;
+- a VirtualService route no listener can serve, such as one that an older
+  control plane published with an id over the length limit;
+- a NodeWaypoint DTLS Service while the node has no DTLS certificate, or while
+  its PeerAuthentication is `STRICT` and the node has no DTLS client CA. A
+  listener that was running for it stops;
+- a route whose port cannot be opened. It is retried in the background, and
+  the pod is ready without it. An east-west gateway still needs its own
+  listener to be ready. A `dp` mode gateway is also ready without a
+  VirtualService `tcp[]`/`tls[]` listener it cannot open; every other listener
+  still decides its readiness.
+
+A route whose `gateways` do not include the process's
+`FERRUM_STREAM_GATEWAY_REF` used to open a port and refuse every connection. It
+now opens none, in every mode.
+
+**Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
+routes and clients in another namespace, or clients that reach a sidecar's route
+listener at a pod IP; sidecars that the injector does not manage; and monitoring
+that relied on a mesh pod being unready while a stream port could not be opened.
+
+**How to check.** Before the upgrade, list VirtualServices with `spec.tcp` or
+`spec.tls` and look for clients in other namespaces. After it,
+`status.ferrum.translation.mesh_l4_routes` says where the `mesh` routes apply
+(`own_namespace`, or `none` when `exportTo` names only other namespaces), and
+`ferrum_mesh_stream_listeners_unopened` counts, by reason, the routes a data
+plane opens no listener for; each is named in its log.
+
+**How to fix.** Create the VirtualService in each namespace whose workloads use
+the route. Declare your workloads' `containerPort`s and restart injected
+workloads, so that their sidecars know which ports are theirs. Set
+`FERRUM_MESH_WORKLOAD_PORTS` yourself on a sidecar the injector does not manage
+(`none` when its workload serves no port). Move a route that is refused with
+`own_port` to another port. Where several workloads share a service account, or
+a client needs a route before it is Ready, see
+[which ports are the workload's own](mesh.md#routes-on-a-port-that-is-taken).
+
+**Upgrade order.** Where a route applies is decided by the control plane, so
+that part changes when the control plane is upgraded. Leaving out a route that
+cannot be served is decided by each data plane, with any control plane version.
+
+### An Istio Gateway decides which TCP and TLS routes its data planes serve
+
+**Breaking.** A VirtualService `tcp[]` or `tls[]` route on a named gateway
+(`gateways: [infra/edge]`) opens a listening port in that gateway's data planes.
+1.1.1 served such a route on the VirtualService's word alone and did not read
+the `Gateway`. The control plane now reads the `networking.istio.io` `Gateway`
+of that name and serves the route only when one of its `spec.servers[]` declares
+the port, carries that kind of route, and lists the route's hosts for the
+VirtualService's namespace. This holds for a gateway in the VirtualService's own
+namespace too. The full rule is in
+[mesh.md](mesh.md#which-routes-a-named-gateway-serves).
+
+`mesh` routes, `http[]` routes and Gateway API resources are unaffected.
+
+**Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
+routes on a named gateway, when no Istio `Gateway` object of that name exists,
+or when its `servers[]` do not match the routes. In particular:
+
+- a `Gateway` name that was only a label shared with `FERRUM_STREAM_GATEWAY_REF`;
+- a server that terminates TLS (`tls.mode: SIMPLE` or `MUTUAL`) in front of a
+  `tcp[]` route. Ferrum never terminated TLS for these routes. Its clients spoke
+  plain TCP to the port, or TLS to the destination itself;
+- a server with a `bind` address.
+
+**How to check.** Before the upgrade, list the VirtualServices with `spec.tcp`
+or `spec.tls` whose `gateways` name anything but `mesh`, and compare each with
+its `Gateway`. After it, a route that is not served is listed in the
+VirtualService's `status.ferrum.translation.gateway_route_refusals` with a
+reason. `FerrumAccepted` is `False` with reason `NoServingGateway` when nothing
+else of the VirtualService is served.
+
+**How to fix.** Create or extend the `Gateway` in the gateway's namespace before
+the upgrade. The Istio CRD has to be installed for that; earlier versions ignore
+the object.
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata: {name: edge, namespace: infra}
+spec:
+  selector: {app: ferrum-edge-gateway}
+  servers:
+    - port: {number: 5432, name: tcp-db, protocol: TCP}
+      hosts: ["team-a/db.example.com"]
+```
+
+If `FERRUM_K8S_WATCH_NAMESPACES` is set, it must include the gateway's namespace.
+
+**Upgrade order.** The control plane needs `get/list/watch` on
+`gateways.networking.istio.io`. The Helm chart grants it in the same upgrade. If
+you maintain the RBAC yourself, extend it before you upgrade the control plane:
+where the CRD is installed and the grant is missing, the control plane logs the
+rejected watch and retries it. Until the watch succeeds it serves no `tcp[]` or
+`tls[]` route on a named gateway, and it cannot give the mesh configuration a new
+revision. Data planes need no change.
+
 ### `mcp_gateway` resource denies cover every spelling of a resource
 
 In `aggregate_router` mode, a `policy.resources` deny, or a deny default, now
@@ -588,6 +792,26 @@ nested percent-encoding is rejected at load.
 With a deny default, an allowed template no longer allows a value that leads out
 of it: `../private/x` in `file:///srv/public/{path}` is refused. Allow the
 resource it names, or a template that covers it, if clients need it.
+
+### Configured regular expressions have size limits
+
+**Who is affected:** a configuration with very large regular expressions, for
+example a long counted repetition of a Unicode class (`\w{200}`), or very many
+large ones in one plugin config or namespace. Ordinary patterns are far below
+every limit. Up to 1.1.1 only the regex engine's own limit on a single pattern
+applied.
+
+**What changes on upgrade:** such a pattern, plugin config or namespace is
+refused by the Admin API, `ferrum-edge validate` and every config load, with an
+error that names the limit. The same limits apply to `~regex` listen paths and
+to the patterns inside configured JSON Schemas. `ai_transcript_audit` also
+refuses a name listed twice in `redaction.builtins`, as `ai_prompt_shield` and
+`ai_response_guard` already did for their lists.
+
+**How to prepare:** run `ferrum-edge validate` (or `validate --backup`) with the
+new binary before upgrading. Replace Unicode classes in large repetitions with
+ASCII ones; see
+[Regular-expression budgets](plugins.md#regular-expression-budgets).
 
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
@@ -634,6 +858,34 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### `ai_semantic_firewall` evaluates the text beside the answer
+
+**Behavior change.** With response inspection on, the default
+`extraction.response_json_paths` now also cover:
+
+- refusals, reasoning, and audio transcripts of OpenAI-compatible, Responses API,
+  Anthropic, Bedrock Converse, Ollama, and Cohere v2 responses;
+- the name and input of a Bedrock Converse `toolUse` block, a Cohere v1 tool
+  call, and every Responses API tool kind;
+- the Bedrock InvokeModel `generation` and `outputs[].text`, Cohere
+  `generations[].text`, and single Hugging Face TGI `generated_text` documents.
+
+Streams are covered like documents. A rule such as `response_leakage` can
+therefore match in reasoning that the answer does not repeat, and a response with
+long reasoning sends more text to the embedding provider. A stream of
+`generation`, `outputs[]`, or `generations[]` fragments cannot be joined and
+follows `on_error`.
+
+**What to do.** Nothing if your rules should apply to this text. To see what they
+match first, run the plugin with `mode: dry_run`. To leave a kind of text out,
+list `extraction.response_json_paths` without its path; the
+[path table](plugins/ai_semantic_firewall.md) names one path per kind. A
+configuration that already sets `response_json_paths` keeps exactly the paths it
+lists, so add the new ones there if you want them. On a proxy that also serves
+other JSON, note that `generation`, `generated_text`, `outputs[].text`,
+`generations[].text`, `output[].name`, and `tool_calls[]` are read whatever the
+rest of the document looks like.
+
 ### Request header and query rules cover every spelling of a name
 
 `request_transformer` header rules and route-level request header transforms now
@@ -647,6 +899,54 @@ match `+` in a name as a space.
 `serverless_function` in `pre_proxy` mode rejects a request that carries another
 `_` / `-` spelling of a `forward_headers` name (code `ambiguous_header_spelling`).
 A header the function returns replaces every such spelling.
+
+### AI response plugins read hosted-tool results of the Responses API
+
+**Behavior change.** `ai_semantic_firewall` and `ai_response_guard` now also read:
+
+- what a tool the provider ran returned: the `output` and `error` of an MCP or
+  shell call, the `outputs` of a code interpreter call, and the `results` of a
+  file search;
+- the `action` or `actions` of a shell, computer, or web search call, the
+  `operation` of a patch call, and the `queries` of a file search.
+
+Both read them in a buffered response and in every event of a stream that
+carries them whole. In a stream, `ai_semantic_firewall` also evaluates a finished
+copy of a text that differs from the fragments it was streamed in; a copy that
+repeats them is not sent to the embedding provider again.
+
+**What to do.** Nothing if your rules should apply to this text. A response with
+long tool results sends more text to the embedding provider. To see what your
+rules match first, run `ai_semantic_firewall` with `mode: dry_run` and
+`ai_response_guard` with `action: warn`. To leave the results out of
+`ai_semantic_firewall`, list `extraction.response_json_paths` without
+`$.output[*].output`. A configuration that already sets `response_json_paths`
+keeps exactly the paths it lists, so add `$.output[*].output` there if you want
+the results evaluated.
+
+### AI response plugins read the texts beside a Responses API answer
+
+**Behavior change.** `ai_semantic_firewall` and `ai_response_guard` now also read:
+
+- the `title` and `filename` of each source in a content part's `annotations[]`;
+- the `revised_prompt` of an image generation;
+- the `pending_safety_checks` of a computer call;
+- the `error.message` of a failed response.
+
+`ai_semantic_firewall` also reads an output item's `content` or `summary` that is
+one string instead of a list of parts, and `ai_response_guard` the `description`
+and `title` of each tool that an `mcp_list_tools` or `tool_search_output` item
+lists. All of them are read in a buffered response and in a stream.
+`max_completion_length` counts none of the texts that `ai_response_guard` now
+reads.
+
+**What to do.** Nothing if your rules should apply to this text. With
+`action: redact`, a match is replaced in the title, file name, or description that
+the client receives. To see what your rules match first, run
+`ai_semantic_firewall` with `mode: dry_run` and `ai_response_guard` with
+`action: warn`. A configuration that sets `extraction.response_json_paths` reads
+the sources, image prompts, and safety checks through `$.output[*].output`, and
+the error message through `$.output_text`.
 
 ### A TLS policy that DTLS cannot use stops startup (#8097)
 
@@ -756,6 +1056,85 @@ listeners adds `-host<n>-listener-<digest>` for each one, including the first.
 Dashboards, alerts and log queries that name the old ID (the `proxy_id` metric
 label and log field) need the new one, and per-proxy runtime state such as
 circuit breakers and passive health starts fresh under it.
+
+### Requests in an HTTP version the backend does not serve have their own error class
+
+The client's request picks the HTTP version the gateway speaks to the backend: a
+gRPC `Content-Type` needs HTTP/2, and other requests and WebSocket upgrades are
+sent as HTTP/1.1. When the backend accepts the connection but has never shown
+that it serves that version, the failure is now recorded as a property of the
+request:
+
+- `error_class` in transaction logs, alert rules and
+  `ferrum_requests_total{error_class}` is `backend_protocol_mismatch`. These
+  failures were `connection_refused` or `tls_error` for gRPC, and
+  `protocol_error` or another transport class for HTTP/1.1. The set of possible
+  values grows by one.
+- They no longer count toward the circuit breaker, passive health checks,
+  load-balancer penalties or adaptive concurrency.
+- A gRPC client gets `grpc-status` 12 (`UNIMPLEMENTED`) instead of 14
+  (`UNAVAILABLE`) when the backend is known not to speak HTTP/2. It stays 14
+  when the backend dropped the connection and has shown nothing so far. The HTTP
+  status of every other request is unchanged.
+
+Refused connections, DNS and certificate failures, timeouts, and plain HTTP/1.1
+requests that a backend drops without an answer are accounted for as before.
+There are two exceptions, both for a target that has only ever spoken the other
+version: an HTTP/2-only target that drops a plain request, and an HTTP/1.1-only
+target that lets a gRPC connection attempt time out. When a target starts to
+answer in another protocol than it did before, that counts as one failure, not
+one per request. [Error classification](error_classification.md#http-version-mismatch)
+has the whole rule.
+
+**What to do:**
+
+- Exhaustive `error_class` lists in log pipelines need the new value. If an alert
+  or dashboard matched the old classes to find a route whose backend does not
+  serve the protocol its clients use, add `backend_protocol_mismatch`. The
+  circuit breaker no longer opens for such a route; fix the route.
+- A gRPC or WebSocket backend that has been broken since the gateway started, but
+  still accepts connections, is no longer charged for the connections it drops
+  until it has worked once. If you relied on the circuit breaker or passive
+  health for that case, configure an
+  [active health check](load_balancing.md#active-health-checks) on the upstream.
+- Clients that retry on 14 do not retry on 12. That is intended: the same call
+  cannot succeed against that backend.
+
+### AI output limits read Ollama and other native cap fields
+
+**Behavior change.** `ai_request_guard` and `ai_rate_limiter` now share one list
+of output-cap fields. It adds Ollama's `options.num_predict`, llama.cpp's
+`n_predict`, `max_gen_len` (Llama on Bedrock), `inferenceConfig.max_new_tokens`,
+and the Vertex `predict` field `parameters.maxOutputTokens`.
+
+**Who is affected.**
+
+- `max_tokens_limit`: a request above the limit in one of these fields is now
+  refused or clamped. That includes an Ollama request that sends `num_predict: 0`
+  or a negative number, which Ollama reads as "no limit".
+- `default_max_tokens`: Ollama requests now receive `options.num_predict`. A body
+  that matches several provider shapes receives the default in the field of each.
+  A completions request (one with a `prompt`) receives `max_tokens` also when it
+  sends `max_completion_tokens`, which only chat endpoints read. A body with
+  markers of the Responses API (`input`, `instructions`, `previous_response_id`)
+  beside `messages` or `prompt` receives both `max_tokens` and
+  `max_output_tokens`.
+- `max_tokens_limit: 0` or `default_max_tokens: 0` in front of Ollama: zero means
+  "no limit" there, so a request that would need it is refused.
+- `supported_schema: ollama`, and other requests known to go to Ollama (an
+  `options` object, or a path that ends in `/api/chat` or `/api/generate`): a
+  zero or negative `max_tokens`, `max_completion_tokens`, or `max_output_tokens`
+  is "no limit" as well, because Ollama's OpenAI-compatible API reads it so.
+- `temperature_range`: the range now also covers `options.temperature`,
+  `parameters.temperature`, and `textGenerationConfig.temperature`.
+- `ai_rate_limiter`: these caps are reserved before the request is sent, so a
+  request whose cap does not fit the remaining budget now gets the `429` up front.
+
+**What to do.** If the client path of an Ollama route does not end in `/api/chat`
+or `/api/generate`, set `supported_schema: ollama` in `ai_request_guard`, so that
+requests without an `options` object receive the default cap too. Do the same for
+routes to Ollama's OpenAI-compatible API under `/v1`, so that the caps apply. Raise
+`max_tokens_limit` where clients rely on a larger or unlimited `num_predict`.
 
 ### WebSocket upgrades are refused on routes with a serverless function or AI request guard
 
@@ -873,7 +1252,10 @@ rules. Header-only
 **Breaking.** Startup and `ferrum-edge validate` now refuse a PostgreSQL or MySQL
 URL when the driver would not use the TLS settings that the URL or
 `FERRUM_DB_TLS_MODE` asks for. Earlier releases started, and the connection used
-the driver's default for the setting that was missing.
+the driver's default for the setting that was missing. A URL that selects
+`verify-ca` without a CA certificate is refused as well, as
+`FERRUM_DB_TLS_MODE=verify-ca` already was: that mode does not check the
+hostname, so the CA is what identifies the server.
 
 **Who is affected.** A deployment that uses `FERRUM_DB_TYPE=postgres` or `mysql`
 and has one of these in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
@@ -881,20 +1263,30 @@ and has one of these in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
 
 - a TLS query parameter under a name the driver does not read, for example
   `SSLMode`, `ssl_mode`, `ssl_ca`, `ssl=true` or `sslcrl`;
-- a `#`; or
+- a `#`;
+- with `FERRUM_DB_TLS_MODE` unset, `sslmode=verify-ca` (PostgreSQL) or
+  `ssl-mode=VERIFY_CA` (MySQL) and no CA parameter, or an empty one; or
 - with `FERRUM_DB_TLS_MODE` set, a scheme that does not match `FERRUM_DB_TYPE`, a
   `FERRUM_DB_TYPE` in other letters (`POSTGRES`), or a query parameter with a
   value the driver cannot read.
 
+`PGSSLMODE=verify-ca` in the gateway's environment counts for a PostgreSQL URL
+without a TLS mode. A CA from `PGSSLROOTCERT` is accepted, because the driver
+uses it, but not with `FERRUM_FIPS_MODE=enforce`.
+
 SQLite and MongoDB URLs are not affected.
 
 **How to check before upgrading.** Run the new binary's `ferrum-edge validate`
-with the production settings. The message names the setting and the parameter.
+with the production settings, in the gateway's own environment. The message names
+the setting and the parameter.
 
 **How to fix.** Use the spelling from the message, or remove the parameter if the
 driver has no equivalent. [How the drivers read the
 URL](database_tls.md#how-the-drivers-read-the-url) lists the names. Write a `#`
 that belongs to a value as `%23`. Set `FERRUM_DB_TYPE` to `postgres` or `mysql`.
+For `verify-ca`, add the CA that issued the database certificate (`sslrootcert`,
+or `ssl-ca` for MySQL), or switch to `verify-full` (`VERIFY_IDENTITY`) if the
+certificate comes from a public CA and matches the hostname in the URL.
 From then on the connection uses the TLS mode you configured, so check first that
 the database server supports it and, for `verify-ca` and `verify-full`, that its
 certificate is one the gateway accepts.
@@ -950,6 +1342,51 @@ For a client that builds multipart bodies by hand, set
 `openapi_validator.request_error` in the transaction log. The accepted form is
 described in [Multipart bodies](openapi_validator.md#multipart-bodies).
 
+### `openapi_validator` reads an object form field as that object
+
+**Breaking for some schemas.** In a `multipart/form-data` schema, a property
+with an object schema was compared with the field's own JSON only when the part
+declared a JSON or XML content type, and through a metadata object
+(`content_type`, `size`, `content`) otherwise. The field is now always read as
+the object, and text that is not a JSON object is refused with the normal
+request error. The metadata object is kept for parts that have a file name.
+
+A part with a file name is also read as the object when its schema names a
+member that file metadata does not have. Browsers put a file name on every
+`Blob`, so `formData.append("profile", new Blob([json]))` is now validated as
+`profile`.
+
+**Who is affected.**
+
+- Schemas that describe `size`, `content` or `content_type` for a field that
+  clients send without a file name. Describe the field as a string, or let the
+  client send a file name.
+- Schemas that describe an uploaded file as an object with members of the
+  application's own, such as `url`. Name only `filename`, `content_type`,
+  `size` and `content`, or use `type: string` with `format: binary`.
+
+**How to check.** Set `enforcement_mode: log_only` first and look for
+`openapi_validator.request_error` in the transaction log. The rules are in
+[Object fields and files](openapi_validator.md#object-fields-and-files).
+
+### Streamed uploads to an HTTP/3 backend are bounded by `backend_read_timeout_ms`
+
+**Behaviour change.** A streamed request body forwarded to a native HTTP/3
+backend must now finish within the route's `backend_read_timeout_ms` (default
+`30000`), as it already had to on HTTP/1.1 and HTTP/2 backends. Up to 1.1.1
+only the wait for the response head was bounded, so a route could behave
+differently once the capability probe moved its backend to HTTP/3.
+
+**Who is affected.** Routes whose backend is reached over HTTP/3 and whose
+clients need longer than `backend_read_timeout_ms` to send a request body. An
+upload that runs into the bound is answered `408` when the gateway is waiting
+for the client, and `504` when the client is still sending or the backend has
+stopped reading.
+
+**How to adjust.** Raise `backend_read_timeout_ms` on those routes above the
+longest upload you expect, or set it to `0` to remove the bound. The response
+head keeps its own full `backend_read_timeout_ms` after the upload ends.
+
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
 **Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
@@ -975,6 +1412,32 @@ A steady rate means tunnels are reaching the maximum.
 `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (up to `86400`). The
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
+
+### AI request plugins read attached documents, tool results, and batches
+
+**Behavior change.** `ai_prompt_shield`, `ai_semantic_firewall`, and
+`ai_request_guard` now share one description of provider requests (see
+[Attached and tool text](plugins.md#attached-and-tool-text)), so a rule applies
+to text it did not see before, and more requests can be refused or redacted.
+
+- Text in attached documents, search results, structured tool results, and
+  replayed tool calls counts toward `max_prompt_characters`, is scanned by the
+  shield, and is scored by the firewall as a document or a tool result.
+- The firewall sends each of those texts to the embedding provider. If the
+  provider refuses a long document, `on_error` decides.
+- The shield scans every request of a batch, and `ai_tool_governor` checks the
+  tool definitions of every request of a batch. One match refuses the batch.
+- `ai_rate_limiter` reserves the sum of all requests in a batch. The reservation
+  stays charged when the provider accepts the batch, under every
+  `on_unmetered_response` setting. A batch whose sum exceeds the limit is refused
+  with `400`, and so is one whose requests belong to different `model_limits`
+  budgets.
+
+**What to do.** If clients send batches through a route with `ai_rate_limiter`,
+check that `token_limit` is larger than the largest batch, and split batches by
+model budget. To see what the shield or the firewall now matches before it
+refuses anything, use `action: warn` in the shield or `mode: dry_run` in the
+firewall first.
 
 ### Underscore spellings of `Content-Type` and `Content-Encoding` are no longer forwarded
 
@@ -1134,6 +1597,61 @@ two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
 
+### Ambient captures outbound IPv6 by default
+
+**Breaking for dual-stack and IPv6-only pods enrolled by the node agent.** The
+default of `FERRUM_MESH_CAPTURE_INCLUDE_CIDRS` for the node agent and for Ambient
+UDP capture (chart: `nodeAgent.capture.includeCidrs`) is now `0.0.0.0/0,::/0`; it
+was `0.0.0.0/0`. A NodeWaypoint node agent already captured IPv6.
+
+- Outbound IPv6 TCP connections of `local_pod` pods are captured. The Ambient
+  proxy listens on `[::1]` next to `127.0.0.1` for them, and a wildcard
+  `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` is served as one dual-stack `[::]` listener.
+- An application that reaches an IPv4 peer through an IPv6 socket
+  (`::ffff:a.b.c.d`) follows the IPv4 include and exclude ranges, in both proxy
+  modes. In `local_pod` mode such connections were not captured. In
+  `node_waypoint` mode they followed the IPv6 ranges, so a list of specific IPv4
+  ranges now narrows them.
+- Connections to `127.0.0.0/8` and `::1` are never captured.
+- With Ambient UDP capture on, IPv6 datagrams are captured like IPv4 ones, and
+  one whose destination is not a mesh UDP Service is dropped.
+  `FERRUM_MESH_IP6TABLES_ENABLED=true` then needs working `ip6tables`.
+
+**Who is affected.** Pods that call out over IPv6, or to IPv4 peers through IPv6
+sockets: the proxy now applies its outbound policy to them, so
+`outboundTrafficPolicy: REGISTRY_ONLY` refuses destinations outside the registry.
+IPv4-only clusters keep starting; a proxy without IPv6 serves IPv4 alone.
+
+**Operator action:** upgrade the Ambient proxy before the node agent, or together
+with it. An older proxy has no `[::1]` listener, so captured IPv6 connections are
+refused until it is upgraded. An explicit range list keeps its meaning: with IPv4
+ranges only, IPv6 stays uncaptured in `local_pod` mode, and the node agent now
+warns for each pod that has an IPv6 address. Add `::/0` to capture it, or put
+`::/0` in `FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS` to keep it out without the warning.
+
+### AI request plugins read the text beside a completion prompt
+
+**Behavior change.** `ai_semantic_firewall`, `ai_prompt_shield`, and
+`ai_request_guard` now also read the text that a completion request carries
+beside its `prompt`: `suffix`, llama.cpp's `input_prefix`, `input_suffix`, and
+`input_extra[]`, and the prompt templates `template` (Ollama) and
+`chat_template` (vLLM). `ai_rate_limiter` and `ai_transcript_audit` treat a
+request with one of these texts as an AI request.
+
+**Who is affected.**
+
+- `ai_semantic_firewall` and `ai_prompt_shield`: code before and after the
+  insertion point of a completion request is now evaluated, and redacted under
+  `action: redact`.
+- `ai_request_guard`: these texts count toward `max_prompt_characters`, and
+  `block_system_prompts` refuses a request that brings its own prompt template.
+- An `extraction.request_json_paths` list in `ai_semantic_firewall` replaces the
+  defaults, so it does not gain the new paths by itself.
+
+**What to do.** Raise `max_prompt_characters` where completion clients send long
+suffixes. Add `$.suffix` and `$.template` to a configured
+`extraction.request_json_paths` list.
+
 ### Sidecar admin and probe listeners serve both address families
 
 Inbound capture leaves out the ports the sidecar itself answers on: the
@@ -1234,6 +1752,47 @@ injector. To opt out of IPv6 capture entirely, set
 sidecars): IPv6 traffic then reaches and leaves the pod without mesh mTLS or
 authorization, so do this only where pods have no routable IPv6 address or
 another control covers it.
+
+### HTTP/3 clients that stop reading are cut off
+
+**Behaviour change.** `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` (default `60`)
+now applies to HTTP/3 clients too. Up to 1.1.1 it covered HTTP/1.1 and HTTP/2
+only, and an HTTP/3 client that stopped reading a response held its stream and
+the backend connection behind it for as long as it kept its QUIC connection
+alive.
+
+**Who is affected.** HTTP/3 clients that accept no response bytes for the whole
+window: a paused download, or an HTTP/3 WebSocket or CONNECT-UDP client that
+leaves its receive window full. Their stream is reset with
+`H3_REQUEST_CANCELLED`; the QUIC connection and its other streams continue.
+Clients that read slowly but keep granting flow-control credit are not affected.
+
+**How to adjust.** Raise `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`, or set it to
+`0` to remove the bound. The setting is shared with HTTP/1.1 and HTTP/2.
+
+### Only the sidecar accepts connections on its ports (#8115)
+
+With `iptables` capture, the init container now also installs `filter` rules, in
+both address families, that let only the proxy UID (`FERRUM_MESH_PROXY_UID`,
+default `1337`) accept TCP connections on the sidecar's ports: `15001`, `15006`,
+`15020` when application probes are rewritten, and `9000` when the metrics scrape
+is on. Before, another container of the pod could take one of these ports while
+the sidecar restarted, and receive the redirected connections.
+
+**Who is affected.**
+
+- A pod with an application container that listens on one of these ports:
+  connections to it time out.
+- A pod that sets the sysctl `net.ipv4.tcp_syncookies=2`: captured outbound TCP
+  connections time out. The default `1` works.
+- Nodes whose kernel has no iptables `filter` table or no `owner` match in it:
+  the init container fails, as it does for the `nat` rules.
+
+**Operator action:** move application listeners to other ports, do not run
+application containers as the proxy UID, and re-create injected pods to apply the
+new rules. If you write the capture rules of a sidecar yourself, see
+[Port and IP-Range Capture Overrides](mesh.md#port-and-ip-range-capture-overrides)
+for the rules to add.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
@@ -1346,6 +1905,65 @@ route to another one, open tunnels to that target end.
 **How to fix.** Label the target into the route's subset, or give the clients a
 route on the subset that holds it.
 
+### CONNECT-UDP tunnels end when service discovery withdraws their target
+
+An open CONNECT-UDP tunnel now ends when service discovery has left its target
+out of the route's pool for 60 seconds, or as soon as the target requires another
+transport. Before, such a tunnel stayed open until its idle or lifetime limit,
+unless a reload happened: from then on, a single discovery answer without the
+target ended it within a second. An unrelated reload no longer has that effect.
+Clients that keep tunnels open for a long time should open a new one when a
+tunnel ends. If the provider's `poll_interval_seconds` is 60 or more, one answer
+without the target is enough. See
+[When a destination is withdrawn](http3.md#when-a-destination-is-withdrawn).
+
+### UDP and DTLS proxy sessions end when their target is withdrawn
+
+A session of a UDP or DTLS proxy now follows its target, like a CONNECT-UDP
+tunnel. It ends at the next session check (every
+`FERRUM_UDP_CLEANUP_INTERVAL_SECONDS`, 10 seconds by default) after a reload that
+takes the target out of the route's upstream or changes the route's
+`backend_host`, `backend_port`, or `dns_override`, and after service discovery has
+left the target out for 60 seconds. Before, a session kept its target until it was
+idle.
+
+**Who is affected.** Long-lived UDP and DTLS flows whose targets change. The next
+datagram of a plain UDP client opens a session on a current target, which has no
+state of the old one. A DTLS client has to handshake again. Load-balancer health
+does not end a session.
+
+**What to check.** Such a session ends with `disconnect_cause: gateway_policy` and
+the metadata key `udp.termination_reason`. A `stream_disconnect_cause` alert on
+`gateway_policy` now counts it. See
+[When a session's target is withdrawn](tcp_udp_proxy.md#when-a-sessions-target-is-withdrawn).
+
+### TCP, UDP and DTLS proxies refuse targets that need a mesh transport
+
+A TCP, UDP or DTLS proxy now refuses a connection or session when the selected
+upstream target requires HBONE, sidecar mTLS, cross-cluster or Unix-socket
+dispatch. Before, it dialed the target's host and port directly. The gateway does
+not tunnel stream proxies over a mesh transport.
+
+**Who is affected.** A gateway with a stream proxy whose upstream uses
+`service_discovery.provider: mesh`. Every target of that provider requires a mesh
+transport, so such a proxy now serves only the static `targets` that its upstream
+also lists. HTTP-family proxies on the same upstream do not change, and neither do
+the routes that Ferrum generates from Kubernetes or mesh configuration, or the
+TCP and UDP traffic that a mesh node captures.
+
+**What to check.** After the upgrade, each such proxy logs a warning when the
+configuration loads:
+``stream proxy uses an upstream with `service_discovery.provider: mesh` ``. Give
+it an upstream with another discovery provider (`kubernetes`, `dns_sd`, or
+`consul`) or with static `targets`. The configuration still loads, so no other
+proxy is affected.
+
+A refused connection has `disconnect_cause: gateway_policy` and
+`error_class: dispatch_policy_rejected`. An open UDP or DTLS session ends with
+`udp.termination_reason: target_transport_changed` when its target starts to
+require such a transport. See
+[Targets that need another transport](tcp_udp_proxy.md#targets-that-need-another-transport).
+
 ### Conflicting Kubernetes routes are refused instead of published (#8052)
 
 **Breaking.** The Kubernetes controller now refuses route objects whose
@@ -1389,6 +2007,173 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### The oldest ServiceEntry supplies a contested external host
+
+An EgressGateway has one route per HTTP-family host, one listener per TCP port
+and one admission per UDP `(host, port)`. When ServiceEntries in several
+namespaces declared the same one, the gateway took the entry whose namespace
+sorts first. It now uses this order:
+
+1. an entry in the gateway's own namespace;
+2. an entry in the mesh root namespace (`istio-system` by default);
+3. the oldest entry (`metadata.creationTimestamp`, then `namespace/name`; file
+   and native configuration use the listed order).
+
+The entry that comes first also owns the host for DestinationRule lookup. A
+host declared in two namespaces used to have no owner, so a rule from either
+namespace was ignored; the first entry's namespace now keeps its rules, and the
+other namespace's rules stay ignored.
+
+**How to check.** Look for ServiceEntries with the `FerrumAccepted` reason
+`Conflicted`. `status.ferrum.translation.conflicts` names each contested
+declaration and the entry that supplies it. A host whose entries sit in several
+namespaces may be routed to a different entry's endpoints after the upgrade.
+
+**How to fix.** Keep one entry per external host and TCP port, or declare it in
+the gateway's own namespace or the mesh root namespace. Restrict
+`spec.exportTo` on entries that only one team uses.
+
+### AI and MCP requests with member names in another letter case are refused
+
+**Breaking.** Some backends, servers written in Go for example, read the JSON
+member `Messages` as `messages`. The AI and MCP plugins read exact names. They
+now refuse a request that spells a member name they read in another letter case,
+because they cannot know which value the backend would use.
+
+**Who is affected.** Clients that send such names to a route with one of these
+plugins. The usual provider SDKs send the exact names. The table in
+[Member names in another letter case](plugins.md#member-names-in-another-letter-case)
+lists the plugins and what each one does. In short:
+
+- `ai_request_guard`, `ai_semantic_firewall`, and `ai_prompt_shield` refuse the
+  request with `400` and the reason `ambiguous_json`, under the same settings as
+  a body with duplicate member names.
+- `ai_tool_governor` refuses it in `mode: enforce`.
+- `ai_rate_limiter` refuses it when `model_limits` is set. Otherwise the request
+  is charged from its response.
+- `ai_federation` and `ai_stream_router` refuse it with `400`.
+- `mcp_gateway`, and `rate_limiting` with `mcp_tool_calls`, refuse a JSON-RPC
+  message with such a name with `-32600`.
+
+Names inside tool schemas, tool arguments, the JSON that a tool returned,
+retrieval documents, and `metadata` are not compared.
+
+**What to do.** Before the upgrade, look for clients that build request JSON with
+their own types and serialize the type's field names, such as `Model` or
+`Messages`, and let them send the provider's exact names.
+
+### AI request plugins read answer schemas and template arguments
+
+**Behavior change.** `ai_semantic_firewall`, `ai_prompt_shield`, and
+`ai_request_guard` now also read the JSON schema of the answer
+(`response_format`, `text.format`, `format`, `output_config.format`,
+`generationConfig.responseSchema`, and their other spellings) and the template
+arguments of self-hosted backends (`chat_template_kwargs`). See
+[Schemas and template arguments](plugins.md#schemas-and-template-arguments).
+
+**Who is affected.**
+
+- `ai_request_guard`: the string values of an answer schema count toward
+  `max_prompt_characters`, as those of a tool definition already did.
+- `ai_prompt_shield`: a sample value in a schema, such as an email address in
+  `examples` or in a `default`, now matches a pattern. Under `action: redact`, a
+  match in a property name, an `enum`, or a `const` refuses the request, because
+  a rewrite would change what the schema accepts.
+- `ai_semantic_firewall`: each schema is one more text for the embedding
+  provider. An `extraction.request_json_paths` list replaces the defaults, so it
+  does not gain the new paths by itself.
+- A request whose template arguments contain `messages`, `tools`, or
+  `chat_template` is refused with `400` by these three plugins, and by
+  `ai_tool_governor` with `inspect.request_tool_definitions` in `mode: enforce`.
+  Those arguments take the place of the members that the plugins judge. The
+  settings for a body that cannot be inspected decide, as usual.
+
+**What to do.** Raise `max_prompt_characters` where clients send large answer
+schemas. Add `$.response_format.json_schema` and `$.chat_template_kwargs` to a
+configured `extraction.request_json_paths` list. Let clients send messages,
+tools, and a template in the request's own members.
+
+### AI request plugins read whole tool definitions
+
+**Behavior change.** `ai_semantic_firewall` and `ai_prompt_shield` (in its
+default `content` mode) now read the name, the description, and every schema of a
+tool definition in the shape of each supported API, and `ai_request_guard` also
+counts the definitions in `mcp_list_tools` and `tool_search_output` items. See
+[Tool definitions](plugins.md#tool-definitions).
+
+**Who is affected.**
+
+- `ai_prompt_shield`: a sample value in a tool definition, such as an email
+  address in a description or in `examples`, now matches a pattern. Under
+  `action: redact`, a match in a tool name, a property name, an `enum`, or a
+  `const` refuses the request, because a rewrite would change what the tool
+  accepts.
+- `ai_semantic_firewall`: every schema is one more text for the embedding
+  provider, and the built-in pack `indirect_prompt_injection` now applies to tool
+  definitions. A schema is read as its plain strings, one per line, and no longer
+  as JSON, so its similarity to an example can change slightly. An
+  `extraction.request_json_paths` list replaces the defaults, so it does not gain
+  the new paths by itself.
+- Your custom rules and deny topics judge the added text too.
+
+**What to do.** Watch the decisions of both plugins on tool-heavy routes, in
+`warn` mode at first. Remove real personal data from tool descriptions and
+examples. Add `$.tools[*].input_schema`, `$.tools[*].functionDeclarations[*]`,
+`$.toolConfig.tools[*].toolSpec`, and `$.functions[*]` to a configured
+`extraction.request_json_paths` list.
+
+### `ai_tool_governor` checks every name in a tool definition
+
+**Behavior change.** With `inspect.request_tool_definitions: true`,
+`ai_tool_governor` now also checks:
+
+- the name of a Chat Completions custom tool (`tools[].custom.name`), which was
+  governed under the type `custom` alone;
+- the names of the tools in a Responses API namespace, besides the name of the
+  namespace;
+- the names in `mcp_list_tools` and `tool_search_output` input items, which a
+  client replays on later turns;
+- every name of an entry that has more than one;
+- the `type` of an entry that also has a name, unless the name belongs to the type
+  as with Anthropic's `web_search_20250305`. An exact key applies to such a type
+  as well;
+- the built-in tools of Gemini and Vertex AI (`googleSearch`, `codeExecution`, and
+  others) beside other definitions in the same entry.
+
+Entries that were refused in `mode: enforce` because they have no name now pass
+under the policy: a Gemini built-in tool is governed under its member name, and a
+Bedrock Converse `systemTool` under its `name`. A Bedrock `cachePoint` is no tool
+and is ignored.
+
+`ai_transcript_audit` records the names from the same places as `tool_names`.
+See
+[Names in tool definitions](plugins/ai_tool_governor.md#names-in-tool-definitions).
+
+**Who is affected.**
+
+- Policies with `default_action: deny` whose clients use namespaces: each tool in
+  a namespace needs a key, as its calls already do.
+- Policies with `default_action: deny` whose clients send a name beside a provider
+  type, such as `{"type": "mcp_server", "name": "weather"}` in the Gemini
+  Interactions API: the type needs a key too.
+- Policies with `default_action: deny` whose clients combine
+  `functionDeclarations` with a Gemini built-in tool: the built-in tool needs a
+  key.
+- Policies with a `custom` or `mcp` key: the key still governs every tool of that
+  type that has no key of its own. A key that denies the name of a tool now
+  applies to it too, and `ai_tool_governor.tool_names` has the name of the tool
+  in place of `custom`.
+- Conversations with an MCP server that offers a denied tool: a turn that replays
+  the list is refused in `mode: enforce`.
+- `ai_transcript_audit`: a request that replays a long list can exceed the limit
+  of 64 names, and its record then has `tool_names_truncated`.
+
+**What to do.** Run the policy with `mode: dry_run` first and read
+`ai_tool_governor.tool_names`. Add keys or globs for the tools in namespaces, for
+the provider types, and for the built-in tools that your clients may use. Let
+clients set `allowed_tools` on their `mcp` entries, so that a server's list has
+only the tools that the policy admits.
+
 ### `a2a_gateway` checks the final JSON-RPC body on rewritten routes
 
 **Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
@@ -1416,6 +2201,27 @@ plane also logs a warning that names the ServiceEntry.
 
 **How to fix.** Declare the ServiceEntry in the namespace the name belongs to,
 or in the mesh root namespace when it should answer for the whole mesh.
+
+### Trust-domain aliases apply only between equivalent trust domains
+
+`FERRUM_MESH_TRUST_DOMAIN_ALIASES` now joins the listed trust domains and the
+data plane's own into one set. A trusted HBONE assertor (`ztunnel`, `waypoint`,
+or an entry of `FERRUM_MESH_TRUSTED_HBONE_ASSERTORS`) may assert a
+`source.principal` of another trust domain only when its own trust domain and
+the asserted one are both in the set. Before, only the asserted trust domain was
+checked. Assertions within one trust domain do not change, and nothing changes
+when no aliases are set.
+
+**How to check.** Assertions that are no longer honored are logged with
+`mesh_authz.ignored_baggage=trust_domain_mismatch`, and the request is
+authorized as the peer itself.
+
+**How to fix.** List every trust domain your own mesh issues under. The local
+one is taken from `FERRUM_MESH_WORKLOAD_SPIFFE_ID`, or from the local trust
+bundle. A `mesh_authz` or `workload_metrics` instance you configure yourself
+needs the new `local_trust_domain` key, or every member of the set in
+`trust_domain_aliases`: a single alias with no `local_trust_domain` joins
+nothing.
 
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
@@ -1532,6 +2338,63 @@ or permit keep-alive without calls on the server. An interval of `0`
 (`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS=0`) never pings an idle
 connection. See
 [connection_pooling.md](connection_pooling.md#http2-keep-alive-application-layer).
+
+### Kubernetes status reports a namespace the controller did not publish (#8102)
+
+**What changed.** The controller keeps a namespace on its last accepted
+Kubernetes configuration when a data plane would refuse the current one (for
+example, a route that collides with a proxy created through the Admin API).
+Status did not show it: routes in such a namespace still reported that they
+were programmed. Now, for as long as the namespace is held:
+
+- Gateway API routes, Gateways, listeners and ListenerSets served from it
+  report `Programmed=False` with reason `NamespaceHeld`. `Accepted` stays
+  `True`.
+- A VirtualService that serves in it reports `FerrumAccepted=False` with
+  reason `NamespaceHeld`.
+
+Traffic is unchanged: the last accepted configuration keeps serving.
+
+**Who is affected.** Automation that waits for these conditions, such as a
+deployment check on `Programmed` or `FerrumAccepted`. It now waits (or fails)
+where it used to pass for a change that was not applied.
+
+**How to fix.** The condition message names the namespace, and the control
+plane logs an error starting with `Kubernetes configuration rejected` that
+names the failed check. Fix that resource; the next reconcile publishes the
+namespace and clears the condition.
+
+### Kubernetes routes with values the data plane refuses are refused one by one
+
+**What changed.** The controller accepted some route values that the plugin
+configuration generated from them does not, which stopped configuration updates
+for the whole namespace. It now refuses the route itself. Newly refused:
+
+- `RequestRedirect` replacement paths with whitespace, control characters or
+  characters outside ASCII (`Accepted=False`, reason `Invalid`).
+- `RequestHeaderModifier` entries that set, add or remove `X-Ferrum-Hops`
+  (`Accepted=False`, reason `UnsupportedValue`), and the same operations in a
+  VirtualService's `headers.request` (`FerrumAccepted=False`, reason
+  `Invalid`).
+- VirtualService `rewrite.uri` values that are not an absolute, canonical path,
+  and `redirect.scheme` values other than `http` and `https`.
+- A VirtualService whose credentialed `corsPolicy` has an origin regex that
+  does not pin a host.
+- Any other route that generates a configuration a data plane cannot load.
+
+If a generated configuration still fails when it is published, only the route
+proxy it belongs to answers `500`. Its routes report `Programmed=False`, or
+`FerrumAccepted=False` on a VirtualService, with reason
+`RouteConfigurationRefused`.
+
+**Who is affected.** Clusters with such a route. It did not work before: its
+namespace kept serving its last accepted configuration, or nothing after a
+control plane restart.
+
+**How to check.** Look for `Accepted=False` or `FerrumAccepted=False` on routes
+after the upgrade. The message names the field or quotes the failed check.
+
+**How to fix.** Correct the value the message names.
 
 ## Upgrading to 1.1.1
 

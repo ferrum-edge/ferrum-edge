@@ -188,6 +188,11 @@ mod backend_early_stream_end_and_drain;
 #[path = "http3_backend_client/header_section_too_large_tests.rs"]
 mod backend_header_section_too_large;
 
+// The downstream write-stall bound on client-facing request streams. A
+// submodule so the existing `http3_integration_tests` shard filter runs it.
+#[path = "http3_frontend/client_write_stall_tests.rs"]
+mod frontend_client_write_stall;
+
 // Native gRPC over the HTTP/3 frontend, on both the native HTTP/3 backend relay
 // and the HTTP/2 bridge: the logged terminal status and `ai_request_guard`'s
 // prefix peek. A submodule so the existing `http3_integration_tests` shard
