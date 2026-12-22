@@ -243,6 +243,17 @@ pub struct NodeWaypointEndpoint {
     pub cluster: Option<String>,
 }
 
+impl NodeWaypointEndpoint {
+    /// Whether `other` names the same HBONE next hop: the dial address, the
+    /// port, and the SVID pinned on it. The node, network and cluster fields
+    /// describe the endpoint and change nothing about the connection.
+    pub fn is_same_hop(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.hbone_port == other.hbone_port
+            && self.spiffe_id == other.spiffe_id
+    }
+}
+
 pub fn default_node_waypoint_hbone_port() -> u16 {
     crate::modes::mesh::hbone::ISTIO_HBONE_PORT
 }
@@ -3073,6 +3084,44 @@ pub fn service_entry_exported_to_namespace(entry: &ServiceEntry, workload_namesp
     export_visibility_admits(&entry.export_to, &entry.namespace, workload_namespace)
 }
 
+/// The order in which a mesh node in `namespace` settles competing
+/// ServiceEntries. The first entry to make a claim holds it.
+///
+/// ServiceEntries compete when only one of them can supply something: the
+/// route of an external host on an EgressGateway, a TCP egress port, a UDP
+/// `(host, port)`, or the namespace whose DestinationRules govern a host.
+/// Every one of those decisions walks the entries in this order, on the
+/// control plane and on the data plane, so the entry that supplies a host's
+/// route is also the entry whose namespace may shape it:
+///
+/// 1. entries in the node's own namespace;
+/// 2. entries in the mesh root namespace;
+/// 3. all other entries, in the order the configuration lists them. The
+///    Kubernetes translator lists them oldest first, and slices and carriers keep
+///    that order, so a namespace's name never decides and a newer entry never
+///    displaces an older one.
+pub(crate) fn service_entries_by_precedence<'a>(
+    service_entries: impl IntoIterator<Item = &'a ServiceEntry>,
+    namespace: &str,
+    root_namespace: &str,
+) -> Vec<&'a ServiceEntry> {
+    let namespace = namespace.trim();
+    let root_namespace = root_namespace.trim();
+    let mut ordered: Vec<&'a ServiceEntry> = service_entries.into_iter().collect();
+    // `sort_by_key` is stable: entries of one rank keep their listed order.
+    ordered.sort_by_key(|entry| {
+        let declaring_namespace = entry.namespace.trim();
+        if declaring_namespace == namespace {
+            0u8
+        } else if declaring_namespace == root_namespace {
+            1
+        } else {
+            2
+        }
+    });
+    ordered
+}
+
 /// The ONE `exportTo` visibility evaluator, shared by ServiceEntry,
 /// DestinationRule, and VirtualService-derived CORS policy so the three can
 /// never drift apart.
@@ -5868,7 +5917,7 @@ pub struct MeshConfig {
     #[serde(skip)]
     pub inbound_relay_destinations: Vec<MeshInboundRelayDestination>,
     /// Runtime-only NodeWaypoint next hops for the `ServiceWaypoint` byte-stream
-    /// relay (issue #7780).
+    /// (issue #7780) and datagram (issue #8087) relays.
     ///
     /// A NodeWaypoint-enrolled pod accepts only relay-marked traffic from its
     /// own node's NodeWaypoint, so a ServiceWaypoint that dialed it directly
@@ -6306,7 +6355,8 @@ pub fn inbound_relay_destinations_from_workloads<'a>(
 }
 
 /// Project the `ServiceWaypoint` backing workloads into the NodeWaypoint
-/// next-hop index the byte-stream relay reads (issue #7780).
+/// next-hop index the byte-stream and datagram relays read (issues #7780,
+/// #8087).
 ///
 /// Cold path, run once per mesh apply. Returns an empty index when no backing
 /// workload names a NodeWaypoint, so a ServiceWaypoint that fronts no enrolled
@@ -6780,13 +6830,18 @@ impl MeshConfig {
         Ok(())
     }
 
-    /// The NodeWaypoint a `ServiceWaypoint` byte-stream relay must tunnel
-    /// through to reach `host:port` (issue #7780), or `None` to dial it
-    /// directly.
+    /// The NodeWaypoint a `ServiceWaypoint` relay must tunnel through to reach
+    /// `host` (issue #7780 for byte streams, #8087 for datagrams), or `None` to
+    /// dial it directly.
     ///
-    /// Consulted only AFTER [`Self::inbound_stream_relay_destination_decision`]
-    /// admitted the destination: this never admits anything, it only picks the
-    /// transport. A NodeWaypoint-enrolled pod drops every connection that does
+    /// Consulted only AFTER the relay's own ownership guard
+    /// ([`Self::inbound_stream_relay_destination_decision`], or
+    /// [`Self::inbound_relay_destination_decision`] for `connect-udp`) admitted
+    /// the destination: this never admits anything, it only picks the transport.
+    /// The admission fence asks again for every live relay and revokes one whose
+    /// answer changed (issue #8086).
+    ///
+    /// A NodeWaypoint-enrolled pod drops every connection that does
     /// not arrive through its own NodeWaypoint, so the relay opens HBONE to
     /// that NodeWaypoint (its SVID pinned) with `host:port` as the CONNECT
     /// authority, exactly as the ServiceWaypoint L7 dispatch reaches the same

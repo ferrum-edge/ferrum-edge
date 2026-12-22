@@ -94,6 +94,15 @@ currently keep rustls 0-RTT disabled until per-request early-data state is
 available, so the method allowlist does not enable a TCP TLS early-data byte cap
 either.
 
+On HTTP/1.1 and HTTP/2 the allowlist gates requests that an upstream proxy or CDN
+terminated in 0-RTT and marked with the `Early-Data` field. The presence of the
+field decides. RFC 8470 section 5.1 defines one valid value, `1`, and has a
+server read several instances, or an invalid one, as that value, so `0`, an
+empty value, a joined list, repeated lines and the spelling `early_data` all
+count as early data. A request whose method is not listed gets
+`425 Too Early`; an admitted one is forwarded with exactly one `Early-Data: 1`.
+The upstream must omit the field on requests that did not arrive in early data.
+
 0-RTT and frontend mTLS are mutually exclusive on the HTTP/3 listener. When
 `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH` is set, the H3 listener sets QUIC
 rustls `max_early_data_size` to `0` and never takes quinn's 0.5-RTT accept path.
@@ -1354,7 +1363,7 @@ The gateway supports fine-grained control over TLS protocol versions, cipher sui
 | `FERRUM_TLS_CIPHER_SUITES` | *(see defaults below)* | Comma-separated cipher suites (inbound + outbound) |
 | `FERRUM_TLS_KEY_EXCHANGE_GROUPS` | *(see defaults below)* | Comma-separated key exchange groups (inbound + outbound) |
 | `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` | `true` | Server cipher-suite preference (inbound only; TLS 1.2 and 1.3) |
-| `FERRUM_TLS_SESSION_CACHE_SIZE` | `4096` | Inbound stateful session cache for TLS 1.2 session IDs and HTTP/3 server 0-RTT sessions. Not used by listeners that verify client certificates, which do not resume sessions |
+| `FERRUM_TLS_SESSION_CACHE_SIZE` | `4096` | Inbound stateful session cache for TLS 1.2 session IDs and HTTP/3 server 0-RTT sessions. Not used by listeners that verify client certificates, which do not resume sessions. Also the session cache of each backend client config (see [Session resumption](backend_mtls.md#session-resumption)) |
 
 ### Protocol Version Examples
 

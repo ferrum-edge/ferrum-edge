@@ -382,7 +382,9 @@ endpoint, topic, namespace, policy id, or record content:
 - `byte_budget` — a per-instance `buffer_max_bytes` budget or the process-wide
   `FERRUM_LOG_DELIVERY_MAX_RETAINED_BYTES` ceiling refused the admission.
 - `record_too_large` — the serialized record exceeded `max_entry_bytes` or its
-  own retained-byte reservation.
+  own retained-byte reservation. The access-log sinks
+  [shorten](plugins.md#long-records) such a record instead, and report this
+  only when even the shortened record does not fit.
 - `queue_full` — the bounded in-memory queue was full and no overflow handoff
   took ownership.
 - `batch_discard` — a whole batch was discarded after its retry budget was
@@ -705,6 +707,7 @@ Sorted by family name. Optional namespace labels are listed when the emitter sup
 | `ferrum_mesh_node_waypoint_destination_policy_rejections_total` | counter | `reason`, `gateway_namespace` | `mesh_node_waypoint` | `dashboard` | `conditional` | Destination-side AuthorizationPolicy / scope / open-relay rejections on NodeWaypoint. Distinct from asserted-identity rejections. |
 | `ferrum_mesh_node_waypoint_hbone_handshakes_total` | counter | `phase`, `result`, `gateway_namespace` | `mesh_node_waypoint` | `alert_and_dashboard` | `conditional` | NodeWaypoint HBONE handshake outcomes by phase. One failed session increments exactly one phase (inbound_tls XOR inbound_connect on the destination; outbound_dial is independent on the source). |
 | `ferrum_mesh_node_waypoint_missing_destination_metadata_total` | counter | `gateway_namespace` | `mesh_node_waypoint` | `dashboard` | `conditional` | Secured NodeWaypoint service targets skipped because Workload.node_waypoint metadata was absent. |
+| `ferrum_mesh_node_waypoint_outbound_capture_port_conflicts` | gauge | `family`, `gateway_namespace` | `mesh_node_waypoint` | `documented_only` | `conditional` | Enrolled pods in which another socket holds the outbound capture port, so the gateway cannot listen there, by address family. |
 | `ferrum_mesh_node_waypoint_plaintext_fallback_attempts_total` | counter | `gateway_namespace` | `mesh_node_waypoint` | `dashboard` | `conditional` | Prohibited plaintext fallback attempts blocked under identity-backed NodeWaypoint (fail-closed instead of retaining a plaintext backend). |
 | `ferrum_mesh_outbound_registry_decisions_total` | counter | `mesh_namespace`, `host`, `decision`, `namespace` | `mesh` | `dashboard` | `conditional` | Mesh outbound registry decisions with bounded host buckets (<admit_explicit>, <admit_wildcard>, <denied>). |
 | `ferrum_mesh_outbound_registry_stream_decisions_total` | counter | `mesh_namespace`, `protocol`, `decision`, `namespace` | `mesh` | `documented_only` | `conditional` | Mesh outbound registry decisions for stream-family egress (TCP/UDP/TCP+TLS/UDP+DTLS) by protocol. |

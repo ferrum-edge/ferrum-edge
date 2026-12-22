@@ -5,6 +5,9 @@
 //! generation-2 live session inserted at that same address. Counters must stay
 //! balanced when the stale path no-ops and when the matching path wins once.
 
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
 #[test]
 fn dtls_stale_generation_cleanup_cannot_remove_newer_session() {
     ferrum_edge::_test_support::dtls_stale_session_removal_preserves_newer_generation_for_test()
@@ -246,6 +249,77 @@ fn an_isolated_dtls_handshake_timeout_still_logs() {
         records, 2,
         "a single timeout in a window is emitted immediately, not suppressed"
     );
+}
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+impl Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Run `sessions` sessions whose opening datagram the engine cannot use. Returns how
+/// many failures the listener counted and the warnings it wrote about them.
+async fn unusable_client_hellos(sessions: u16) -> (u64, Vec<String>) {
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    // The test runtime has one thread, so this covers the session drivers too.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let failures =
+        ferrum_edge::_test_support::dtls_unusable_client_hello_failures_for_test(sessions)
+            .await
+            .expect("opening packet harness");
+    let captured = logs.0.lock().unwrap();
+    let warnings = String::from_utf8_lossy(&captured)
+        .lines()
+        .filter(|line| line.contains("DTLS initial packet error"))
+        .map(str::to_owned)
+        .collect();
+    (failures, warnings)
+}
+
+/// A session whose opening datagram is not usable ends at once and frees its slots,
+/// so no session limit bounds how often that happens. The warning must be bounded
+/// by itself, while every failure is still counted.
+#[tokio::test]
+async fn dtls_unusable_client_hellos_are_counted_and_rate_limited() {
+    let sessions = 1_000u16;
+    let (failures, warnings) = unusable_client_hellos(sessions).await;
+
+    assert_eq!(failures, u64::from(sessions), "every failure is counted");
+    // At most one per second, where the unlimited warning would write one per session.
+    assert!(
+        (1..=60).contains(&warnings.len()),
+        "{sessions} failures wrote {} warnings",
+        warnings.len()
+    );
+}
+
+/// Control for the bound above: a single failure still writes its warning, with the
+/// peer and the counters.
+#[tokio::test]
+async fn an_isolated_dtls_unusable_client_hello_still_logs() {
+    let (failures, warnings) = unusable_client_hellos(1).await;
+
+    assert_eq!(failures, 1);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    for field in ["client=203.0.113.20:40000", "failures=1", "suppressed=0"] {
+        assert!(warnings[0].contains(field), "{field}: {}", warnings[0]);
+    }
 }
 
 /// GHSA-7464-frfx-85p6: errors a single unauthenticated datagram can provoke

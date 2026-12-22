@@ -4084,6 +4084,15 @@ impl Plugin for ServerlessFunction {
         super::HTTP_GRPC_PROTOCOLS
     }
 
+    /// The backend relies on the function in both modes: a `pre_proxy` function
+    /// may refuse the request and authors backend-visible headers, and a
+    /// `terminate` route must never reach the backend. A WebSocket upgrade does
+    /// not run this plugin, so the route refuses it. `on_error: continue`
+    /// tolerates a failed call, not a request that never made one.
+    fn gates_request_admission(&self) -> bool {
+        true
+    }
+
     /// A `pre_proxy` function still publishes backend-visible request headers.
     /// It no longer mutates the `before_proxy` header map — this plugin has no
     /// `before_proxy` hook — but its injections land in the backend header

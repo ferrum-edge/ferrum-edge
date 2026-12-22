@@ -11,12 +11,13 @@
 //!
 //! [`raw_request_headers_passthrough_eligible`] defines that shape: every
 //! name occurs once, every value is UTF-8 that `header_value_from_text`
-//! accepts unchanged, and no name is a reserved gateway assertion. For such a
-//! block the materialized map is exactly `{name: value}` per wire field, plus
-//! the `:authority` → `Host` backfill and the re-asserted `X-Ferrum-Hops`
-//! count. [`RequestHeaders`] exposes both representations through one read
-//! API with that equivalence, and [`RequestHeaders::to_map`] rebuilds the
-//! exact materialized map for any consumer that still needs one.
+//! accepts unchanged, and no name is a reserved gateway assertion or an alias
+//! spelling the materialized path would reconcile. For such a block the
+//! materialized map is exactly `{name: value}` per wire field, plus the
+//! `:authority` → `Host` backfill and the re-asserted `X-Ferrum-Hops` count.
+//! [`RequestHeaders`] exposes both representations through one read API with
+//! that equivalence, and [`RequestHeaders::to_map`] rebuilds the exact
+//! materialized map for any consumer that still needs one.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -25,6 +26,10 @@ use std::sync::Arc;
 
 use http::header::{HeaderMap, HeaderName, HeaderValue};
 
+use crate::proxy::headers::{
+    field_names_equivalent_for_backends, is_early_data_request_header,
+    remove_backend_equivalent_request_headers,
+};
 use crate::proxy::hop_limit::{PROXY_HOPS_HEADER, proxy_hops_literal};
 
 static HOST_HEADER_NAME: HeaderName = http::header::HOST;
@@ -62,9 +67,13 @@ impl RequestHeaderLookup for RequestHeaders<'_> {
 /// Materialization folds repeated names into one joined value, drops values
 /// that are not UTF-8 and reserved gateway-assertion names, the hop
 /// re-assertion drops backend-equivalent spellings of `X-Ferrum-Hops` such as
-/// `x_ferrum_hops`, and the outbound builders drop values
-/// `header_value_from_text` refuses. A block needing any of that stays on the
-/// materialized path, so passthrough never has to reproduce those rules.
+/// `x_ferrum_hops`, the gateway-assertion refresh collapses the spellings of
+/// `Early-Data` (`early_data`) on a request classified as early data, and the
+/// outbound builders drop values `header_value_from_text` refuses. A block
+/// needing any of that stays on the materialized path, so passthrough never has
+/// to reproduce those rules. A lone exact `early-data` is already in the form
+/// the refresh produces: names are unique here and the request is early data
+/// only when that value is `1`.
 pub(crate) fn raw_request_headers_passthrough_eligible(raw: &HeaderMap) -> bool {
     raw.len() == raw.keys_len()
         && raw.iter().all(|(name, value)| {
@@ -72,6 +81,7 @@ pub(crate) fn raw_request_headers_passthrough_eligible(raw: &HeaderMap) -> bool 
             !crate::plugins::RequestContext::is_reserved_gateway_assertion_header(name)
                 && (name == PROXY_HOPS_HEADER
                     || !crate::proxy::hop_limit::is_proxy_hops_header(name))
+                && (!is_early_data_request_header(name) || name == "early-data")
                 && value_forwards_unchanged(value)
         })
 }
@@ -100,8 +110,9 @@ pub(crate) struct RequestHeaderPassthrough {
     host_backfill: Option<HeaderValue>,
     /// The `X-Ferrum-Hops` count re-asserted before dispatch, once known.
     proxy_hops: Option<u8>,
-    /// Lowercase wire header names stripped by passthrough-safe auth plugins
-    /// (`hide_credentials`, e.g. `apikey`). Shared from `PluginPhaseData`.
+    /// Lowercase header names stripped by passthrough-safe auth plugins
+    /// (`hide_credentials`, e.g. `apikey`), in every spelling a backend reads
+    /// as the same field. Shared from `PluginPhaseData`.
     stripped_headers: Option<Arc<Vec<String>>>,
     /// Gateway-asserted headers injected at the dispatch boundary
     /// (`x-consumer-username`, `x-consumer-custom-id`,
@@ -206,7 +217,7 @@ impl RequestHeaderPassthrough {
         }
         if let Some(stripped) = self.stripped_headers.as_deref() {
             for name in stripped {
-                headers.remove(name);
+                remove_backend_equivalent_request_headers(headers, name);
             }
         }
         for (name, value) in self.injected_assertions.iter().flatten() {
@@ -229,9 +240,13 @@ pub(crate) struct PassthroughRequestHeaders<'a> {
 }
 
 impl<'a> PassthroughRequestHeaders<'a> {
+    /// Whether `name` is a spelling of a stripped credential header, as the
+    /// materialized path's `hide_credentials` strip matches it.
     #[inline]
     fn is_stripped(self, name: &str) -> bool {
-        !self.stripped_headers.is_empty() && self.stripped_headers.iter().any(|s| s == name)
+        self.stripped_headers
+            .iter()
+            .any(|stripped| field_names_equivalent_for_backends(stripped, name))
     }
 
     fn get(self, name: &str) -> Option<&'a str> {
@@ -263,11 +278,14 @@ impl<'a> PassthroughRequestHeaders<'a> {
 
     fn len(self) -> usize {
         let hops_added = self.proxy_hops.is_some() && !self.raw.contains_key(PROXY_HOPS_HEADER);
-        let stripped_present = self
-            .stripped_headers
-            .iter()
-            .filter(|name| self.raw.contains_key(name.as_str()))
-            .count();
+        let stripped_present = if self.stripped_headers.is_empty() {
+            0
+        } else {
+            self.raw
+                .keys()
+                .filter(|name| self.is_stripped(name.as_str()))
+                .count()
+        };
         let injected = self
             .injected_assertions
             .iter()

@@ -42,9 +42,10 @@ use ferrum_edge::config_sources::k8s::{
 use ferrum_edge::dns::{DnsCache, DnsConfig};
 use ferrum_edge::identity::spiffe::TrustDomain;
 use ferrum_edge::modes::mesh::config::{
-    AppProtocol, MeshPolicy, MeshRule, MeshService, MeshWaypointBinding, MeshWaypointServiceRef,
-    NodeWaypointEndpoint, PolicyAction, PolicyScope, PolicyTargetAttachment, PrincipalMatch,
-    ServicePort, ServiceTargetPort, Workload, WorkloadPort, WorkloadRef,
+    AppProtocol, MeshInboundRelayHost, MeshInboundRelayNodeWaypointHop, MeshPolicy, MeshRule,
+    MeshService, MeshWaypointBinding, MeshWaypointServiceRef, NodeWaypointEndpoint, PolicyAction,
+    PolicyScope, PolicyTargetAttachment, PrincipalMatch, ServicePort, ServiceTargetPort, Workload,
+    WorkloadPort, WorkloadRef,
 };
 use ferrum_edge::modes::mesh::slice::MeshSlice;
 use ferrum_edge::modes::mesh::{
@@ -76,6 +77,9 @@ const CLIENT_SPIFFE: &str = "spiffe://cluster.local/ns/default/sa/client";
 /// (`trusted_hbone_assertors: ["ztunnel"]`, same-namespace grant).
 const ZTUNNEL_SPIFFE: &str = "spiffe://cluster.local/ns/default/sa/ztunnel";
 const FRONTEND_SPIFFE: &str = "spiffe://cluster.local/ns/default/sa/frontend";
+/// The pod behind [`FRONTEND_SPIFFE`], modeled only beside an enrolled Service:
+/// the evidence a datagram caller's asserted principal needs (issue #8087).
+const FRONTEND_POD_UID: &str = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
 const SERVICE_PORT: u16 = 8080;
 const STREAM_SERVICE_PORT: u16 = 9000;
 const UDP_SERVICE_PORT: u16 = 5353;
@@ -85,6 +89,9 @@ const REVIEWS_VIP: &str = "10.96.0.11";
 const ENROLLED_POD_IP: &str = "192.0.2.10";
 const ENROLLED_POD_PORT: u16 = 9100;
 const ENROLLED_SERVICE_PORT: u16 = 9101;
+/// The enrolled pod's UDP port (issue #8087).
+const ENROLLED_POD_UDP_PORT: u16 = 9200;
+const ENROLLED_UDP_SERVICE_PORT: u16 = 9201;
 const NODE_WAYPOINT_SPIFFE: &str = "spiffe://cluster.local/ns/ferrum-system/sa/node-waypoint";
 const SERVICE_WAYPOINT_SPIFFE: &str = "spiffe://cluster.local/ns/default/sa/waypoint";
 const RATINGS_VIP: &str = "10.96.0.12";
@@ -419,6 +426,9 @@ struct Scenario {
 /// owns it (issue #7780).
 struct EnrolledStream {
     node_waypoint: NodeWaypointEndpoint,
+    /// A second record says the same pod address is NOT enrolled, so the mesh
+    /// records do not agree on one path to it.
+    contested: bool,
 }
 
 fn cp_config(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
@@ -523,21 +533,36 @@ fn cp_config(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
     if let Some(enrolled) = scenario.enrolled_stream.as_ref() {
         let mut orders = workload_for("orders", NAMESPACE, [("app", "orders")], []);
         orders.addresses = vec![ENROLLED_POD_IP.to_string()];
-        orders.ports = vec![workload_port(ENROLLED_POD_PORT, AppProtocol::Tcp, "tcp")];
+        orders.ports = vec![
+            workload_port(ENROLLED_POD_PORT, AppProtocol::Tcp, "tcp"),
+            workload_port(ENROLLED_POD_UDP_PORT, AppProtocol::Udp, "udp"),
+        ];
         orders.node_waypoint = Some(enrolled.node_waypoint.clone());
         services.push(mesh_service(
             "orders",
             "10.96.0.15",
-            vec![service_port(
-                ENROLLED_SERVICE_PORT,
-                AppProtocol::Tcp,
-                "tcp",
-                ENROLLED_POD_PORT,
-            )],
+            vec![
+                service_port(
+                    ENROLLED_SERVICE_PORT,
+                    AppProtocol::Tcp,
+                    "tcp",
+                    ENROLLED_POD_PORT,
+                ),
+                service_port(
+                    ENROLLED_UDP_SERVICE_PORT,
+                    AppProtocol::Udp,
+                    "udp",
+                    ENROLLED_POD_UDP_PORT,
+                ),
+            ],
             &orders,
         ));
         bound.push("orders".to_string());
         workloads.push(orders);
+        let mut frontend =
+            workload_for("frontend", NAMESPACE, [("app", "frontend")], ["192.0.2.20"]);
+        frontend.pod_uid = Some(FRONTEND_POD_UID.to_string());
+        workloads.push(frontend);
     }
     if split_stream_backend {
         let mut reviews_stream =
@@ -625,6 +650,21 @@ fn prepared(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
             .find(|plugin| plugin.id == "__mesh_authz")
             .expect("fixture: the mesh-managed mesh_authz instance");
         authz.config["trusted_hbone_assertors"] = grants.clone();
+    }
+    if scenario
+        .enrolled_stream
+        .as_ref()
+        .is_some_and(|enrolled| enrolled.contested)
+    {
+        prepared
+            .mesh
+            .as_mut()
+            .expect("fixture: a prepared mesh block")
+            .inbound_relay_node_waypoint_hops
+            .push(MeshInboundRelayNodeWaypointHop {
+                host: MeshInboundRelayHost::Ip(ENROLLED_POD_IP.parse().expect("pod IP")),
+                node_waypoint: None,
+            });
     }
     prepared
 }
@@ -754,6 +794,17 @@ impl Waypoint {
             .expect("CONNECT answered within the deadline")
             .expect("CONNECT response");
         (response, send)
+    }
+
+    /// [`Self::connect_with`] as a `connect-udp` CONNECT.
+    async fn connect_udp(
+        &mut self,
+        authority: &str,
+        headers: &[(&str, &str)],
+    ) -> (hyper::Response<h2::RecvStream>, h2::SendStream<Bytes>) {
+        let mut marked = vec![("x-ferrum-mesh-protocol", "udp")];
+        marked.extend_from_slice(headers);
+        self.connect_with(authority, &marked).await
     }
 
     /// Open an admitted L7 tunnel to `authority`.
@@ -1600,12 +1651,15 @@ async fn l4_relay_refuses_a_bound_loopback_stream_workload() {
 struct NodeWaypointHop {
     authority: String,
     asserted_source: Option<String>,
+    /// The mesh transport marker: `hbone` for a byte stream, `udp` for
+    /// datagrams.
+    protocol: Option<String>,
 }
 
 /// A fake NodeWaypoint HBONE terminator on `listener`: SPIFFE mTLS presenting
 /// `presented_spiffe` (issued by the fixture CA, which it also trusts for the
 /// client), answering each CONNECT `200` and echoing its bytes, and reporting
-/// the CONNECT authority and the asserted source principal. With
+/// the CONNECT authority, its marker and the asserted source principal. With
 /// `advertise_reuse` it grants inner-connection reuse on its `200`.
 fn spawn_fake_node_waypoint(
     listener: TcpListener,
@@ -1649,6 +1703,11 @@ fn spawn_fake_node_waypoint(
                             .source_principal
                             .as_ref()
                             .map(|id| id.as_str().to_string()),
+                        protocol: request
+                            .headers()
+                            .get("x-ferrum-mesh-protocol")
+                            .and_then(|marker| marker.to_str().ok())
+                            .map(str::to_string),
                     });
                     tokio::spawn(async move {
                         let mut recv = request.into_body();
@@ -1722,6 +1781,25 @@ async fn start_enrolled_stream_waypoint_with(
     tokio::sync::mpsc::UnboundedReceiver<NodeWaypointHop>,
     tokio::task::JoinHandle<()>,
 ) {
+    start_enrolled_waypoint(
+        presented_spiffe,
+        client_spiffe,
+        node_waypoint_advertises_reuse,
+        false,
+    )
+    .await
+}
+
+async fn start_enrolled_waypoint(
+    presented_spiffe: &str,
+    client_spiffe: &str,
+    node_waypoint_advertises_reuse: bool,
+    contested: bool,
+) -> (
+    Waypoint,
+    tokio::sync::mpsc::UnboundedReceiver<NodeWaypointHop>,
+    tokio::task::JoinHandle<()>,
+) {
     let node_waypoint_listener = TcpListener::bind_test("127.0.0.1:0")
         .await
         .expect("bind fake NodeWaypoint");
@@ -1740,6 +1818,7 @@ async fn start_enrolled_stream_waypoint_with(
                 network: None,
                 cluster: None,
             },
+            contested,
         }),
         ..Scenario::default()
     };
@@ -1903,6 +1982,215 @@ async fn enrolled_pod_hop_fails_closed_without_a_live_gateway_trust_generation()
     assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
     node_waypoint.abort();
     waypoint.teardown().await;
+}
+
+// ── Issue #8087: connect-udp to NodeWaypoint-enrolled pods ─────────────────
+
+/// The enrolled pod's UDP endpoint. A direct datagram relay to it would be
+/// answered `200` and deliver nothing, because opening a UDP socket reaches
+/// nobody.
+fn enrolled_udp_authority() -> String {
+    format!("{ENROLLED_POD_IP}:{ENROLLED_POD_UDP_PORT}")
+}
+
+/// Issue #8087: a `connect-udp` CONNECT to a NodeWaypoint-enrolled pod is
+/// relayed as a datagram tunnel to that pod's NodeWaypoint, with the pod's
+/// address as the inner authority and the client asserted as the source, and it
+/// ends cleanly when the client does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_udp_to_an_enrolled_pod_rides_hbone_through_its_node_waypoint() {
+    let (mut waypoint, mut hops, node_waypoint) =
+        start_enrolled_stream_waypoint(NODE_WAYPOINT_SPIFFE).await;
+    let authority = enrolled_udp_authority();
+    let (response, mut send) = waypoint.connect_udp(&authority, &[]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut recv = response.into_body();
+    for payload in [&b"first"[..], &b"second"[..]] {
+        send.send_data(frame_datagram(payload), false)
+            .expect("send datagram");
+        let echoed = tokio::time::timeout(DEADLINE, read_framed_datagram(&mut recv))
+            .await
+            .expect("datagram through the NodeWaypoint within the deadline");
+        assert_eq!(echoed, payload);
+    }
+
+    let hop = tokio::time::timeout(DEADLINE, hops.recv())
+        .await
+        .expect("the NodeWaypoint saw the hop")
+        .expect("hop record");
+    assert_eq!(hop.authority, authority, "the inner CONNECT names the pod");
+    assert_eq!(hop.protocol.as_deref(), Some("udp"));
+    assert_eq!(hop.asserted_source.as_deref(), Some(CLIENT_SPIFFE));
+
+    send.send_data(Bytes::new(), true).expect("end the tunnel");
+    // END_STREAM arrives on an empty DATA frame, which reads as an empty chunk
+    // before the end of the body. A reset would read as an error.
+    while let Some(chunk) = tokio::time::timeout(DEADLINE, recv.data())
+        .await
+        .expect("the relay ends with the client")
+    {
+        let chunk = chunk.expect("a clean END_STREAM, not a reset");
+        assert!(chunk.is_empty(), "no bytes after the last datagram");
+    }
+    wait_until(
+        || waypoint.state.hbone_admission_fence.live_tunnels() == 0,
+        "the relay to deregister",
+    )
+    .await;
+    node_waypoint.abort();
+    waypoint.teardown().await;
+}
+
+/// Issue #8087: the datagram hop fails closed exactly like the byte-stream one.
+/// An identity other than the pinned NodeWaypoint, or a gateway without a live
+/// trust generation, is a `502`, and mesh records that do not agree on one path
+/// are a `403`. None of them falls back to sending datagrams to the pod.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_udp_to_an_enrolled_pod_fails_closed_without_its_node_waypoint() {
+    const IMPOSTOR_SPIFFE: &str = "spiffe://cluster.local/ns/ferrum-system/sa/impostor";
+    for (case, presented, contested, trust_unresolved, expected) in [
+        (
+            "unpinned identity",
+            IMPOSTOR_SPIFFE,
+            false,
+            false,
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "no live gateway trust",
+            NODE_WAYPOINT_SPIFFE,
+            false,
+            true,
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            "contested path",
+            NODE_WAYPOINT_SPIFFE,
+            true,
+            false,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let (mut waypoint, mut hops, node_waypoint) =
+            start_enrolled_waypoint(presented, CLIENT_SPIFFE, false, contested).await;
+        if trust_unresolved {
+            waypoint.state.mark_gateway_trust_authority_unresolved();
+        }
+        let (response, _send) = waypoint.connect_udp(&enrolled_udp_authority(), &[]).await;
+        assert_eq!(response.status(), expected, "{case}");
+        assert!(
+            hops.try_recv().is_err(),
+            "{case}: no CONNECT reached the NodeWaypoint"
+        );
+        assert_eq!(
+            waypoint.state.hbone_admission_fence.live_tunnels(),
+            0,
+            "{case}"
+        );
+        node_waypoint.abort();
+        waypoint.teardown().await;
+    }
+}
+
+/// Issue #8087: the datagram hop asserts the principal the waypoint judged. A
+/// trusted assertor's caller counts only with evidence of its pod; without it
+/// authorization judges the assertor itself, so the hop names the assertor too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connect_udp_hop_asserts_the_principal_the_waypoint_judged() {
+    let with_pod = format!("source.principal={FRONTEND_SPIFFE},source.pod_uid={FRONTEND_POD_UID}");
+    let without_pod = format!("source.principal={FRONTEND_SPIFFE}");
+    let (mut waypoint, mut hops, node_waypoint) =
+        start_enrolled_stream_waypoint_with(NODE_WAYPOINT_SPIFFE, ZTUNNEL_SPIFFE, false).await;
+    for (baggage, expected) in [(with_pod, FRONTEND_SPIFFE), (without_pod, ZTUNNEL_SPIFFE)] {
+        let (response, _send) = waypoint
+            .connect_udp(&enrolled_udp_authority(), &[("baggage", baggage.as_str())])
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "{baggage}");
+        let hop = tokio::time::timeout(DEADLINE, hops.recv())
+            .await
+            .expect("the NodeWaypoint saw the hop")
+            .expect("hop record");
+        assert_eq!(hop.asserted_source.as_deref(), Some(expected), "{baggage}");
+    }
+    node_waypoint.abort();
+    waypoint.teardown().await;
+}
+
+/// Issue #8086: a live relay through a NodeWaypoint is judged on the hop its
+/// CONNECT dialed. A publication that only redescribes that NodeWaypoint keeps
+/// it; one that moves the NodeWaypoint revokes it, on both relays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moving_the_node_waypoint_revokes_a_live_relay_through_it() {
+    for datagram in [false, true] {
+        let (mut waypoint, _hops, node_waypoint) =
+            start_enrolled_stream_waypoint(NODE_WAYPOINT_SPIFFE).await;
+        let (response, _send) = if datagram {
+            waypoint.connect_udp(&enrolled_udp_authority(), &[]).await
+        } else {
+            let authority = format!("{ENROLLED_POD_IP}:{ENROLLED_POD_PORT}");
+            waypoint.connect_with(&authority, &[]).await
+        };
+        assert_eq!(response.status(), StatusCode::OK, "datagram={datagram}");
+        let mut recv = response.into_body();
+        let fence = Arc::clone(&waypoint.state.hbone_admission_fence);
+        assert_eq!(fence.live_tunnels(), 1);
+
+        let publish = |node_waypoint: NodeWaypointEndpoint| {
+            let config = prepared(
+                &waypoint.backends,
+                &Scenario {
+                    enrolled_stream: Some(EnrolledStream {
+                        node_waypoint,
+                        contested: false,
+                    }),
+                    ..Scenario::default()
+                },
+            );
+            let requested_before = fence.sweep_epoch();
+            let outcome = publish_prepared_mesh_config_for_test(&waypoint.state, config);
+            assert!(
+                !matches!(outcome, ConfigApplyOutcome::Rejected { .. }),
+                "{outcome:?}"
+            );
+            assert!(
+                fence.sweep_epoch() > requested_before,
+                "the publication must re-judge live tunnels"
+            );
+        };
+        let admitted = waypoint
+            .state
+            .config
+            .load()
+            .mesh
+            .as_deref()
+            .expect("fixture: a mesh block")
+            .inbound_relay_node_waypoint_next_hop(ENROLLED_POD_IP)
+            .expect("fixture: one path to the pod")
+            .expect("fixture: the pod is enrolled")
+            .clone();
+
+        let mut redescribed = admitted.clone();
+        redescribed.node_name = Some("node-a-renamed".to_string());
+        publish(redescribed);
+        wait_until(
+            || fence.sweeps_completed() >= fence.sweep_epoch(),
+            "the first publication's sweep",
+        )
+        .await;
+        assert_eq!(fence.live_tunnels(), 1, "datagram={datagram}");
+
+        let mut moved = admitted;
+        moved.address = "192.0.2.77".to_string();
+        publish(moved);
+        assert_reset_with_connect_error(&mut recv).await;
+        wait_until(
+            || fence.revocations(HboneRevocationReason::RelayDestination) == 1,
+            "the relay_destination revocation",
+        )
+        .await;
+        node_waypoint.abort();
+        waypoint.teardown().await;
+    }
 }
 
 /// Acceptance: per-branch AuthorizationPolicy. A DENY attached to the
