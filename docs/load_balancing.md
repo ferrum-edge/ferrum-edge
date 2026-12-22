@@ -42,7 +42,7 @@ Load balancers are rebuilt atomically on configuration changes (file reload via 
 
 ### Runtime State Across Rebuilds
 
-An upstream whose configuration did not change keeps its balancer instance, and with it every counter. An upstream that is rebuilt gets a new balancer. That happens when service discovery publishes a changed target set, when the upstream is modified, or on a full rebuild. The new balancer still keeps the **live per-target state** of every target that survives the change:
+An upstream whose configuration did not change keeps its balancer instance, and with it every counter and the targets that service discovery last published for it, whatever else the reload changes. An upstream that is rebuilt gets a new balancer. That happens when service discovery publishes a changed target set, when the upstream is modified, or on a full rebuild. The new balancer still keeps the **live per-target state** of every target that survives the change:
 
 - the active-connection count (`least_connections`, and the per-target connection metrics),
 - the latency EWMA and its sample count (`least_latency`).

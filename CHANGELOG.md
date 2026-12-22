@@ -1198,6 +1198,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   precedence the destination uses for itself. Captured TCP egress gets the same
   values once its target is selected.
 
+- **Editing one upstream keeps the discovered targets of the others (#8179).**
+  A reload that changed, added or removed an upstream kept the balancers of all
+  other upstreams, but reset their service-discovery targets to the authored
+  ones everywhere else. Until discovery next reported a change, the reload
+  cleared the circuit-breaker, passive-health and active-probe state of
+  discovered targets that still got traffic and stopped probing them,
+  CONNECT-UDP refused them and closed their open tunnels, and
+  `ferrum_upstream_targets` did not count them. A later edit of such an
+  upstream could also drop them from its balancer. Every reload now leaves the
+  target set of an upstream it does not change exactly as discovery last
+  published it.
+
 - **An unconditional `POST /restore` no longer publishes routes without their
   plugins.** Proxies were committed before their plugin configs and
   proxy↔plugin associations, in separate transactions, so a database-mode
