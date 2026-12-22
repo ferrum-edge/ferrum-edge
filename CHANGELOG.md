@@ -678,6 +678,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refused`, or `the server answered HTTP 404 without a Vault error body`). No text from the underlying error or
   response body is echoed, so the source reference and token stay out of it.
 
+- **Kubernetes status and refusal messages say what the controller did not
+  apply (#8102).** When the controller keeps a namespace on its last accepted
+  Kubernetes configuration, the routes, Gateways, listeners and ListenerSets
+  served from it now report `Programmed=False` / `NamespaceHeld`, and
+  VirtualServices report `FerrumAccepted=False` / `NamespaceHeld`; they used
+  to report a change no data plane had applied as programmed. A route refused
+  over a shared stream port names the older resource it conflicts with however
+  many share that port, without rescanning them, and a conflict that only
+  several older resources cause together names the port. An internal mismatch
+  between route admission and the data plane's checks logs its own warning
+  instead of blaming routes no object owns. A change to a plugin `config`
+  field named `created_at`, `updated_at` or `loaded_at` is now published; it
+  was mistaken for record metadata and ignored. See the
+  [upgrade guide](docs/upgrade_guide.md).
+
 - **`ferrum-edge validate` now refuses the mesh configurations `run` refuses
   before serving (#7766).** `validate` printed `Validation passed.` for a
   gateway SVID file bundle `run` cannot load (expired or CA leaf, key that does

@@ -753,13 +753,49 @@ fn namespaces_for_broadcast(
     namespaces.into_iter().collect()
 }
 
+/// What one [`publish_k8s_reconcile`] did.
+pub struct K8sPublication {
+    /// The published snapshot, or `None` when nothing was published: the merge
+    /// changed no content, or the translation was refused.
+    pub config: Option<Arc<GatewayConfig>>,
+    /// Namespaces where the translation differs from what is published because
+    /// the publication was refused there. Each one keeps its last accepted
+    /// Kubernetes resources, and status reports its routes as not programmed.
+    pub held_namespaces: BTreeSet<String>,
+}
+
+impl K8sPublication {
+    /// A translation refused whole: nothing is published, which holds back
+    /// every namespace whose data-plane view it would have changed.
+    fn refused(
+        active: &GatewayConfig,
+        translation: &GatewayConfig,
+        managed_namespaces: &BTreeSet<String>,
+    ) -> Self {
+        let candidate = merge_k8s_translation(active, translation, managed_namespaces);
+        let held_namespaces = k8s_overlay_namespaces(active, translation, managed_namespaces)
+            .into_iter()
+            .filter(|namespace| {
+                gateway_config_content_changed(
+                    &CpGrpcServer::filter_config_to_namespace(&candidate, namespace),
+                    &CpGrpcServer::filter_config_to_namespace(active, namespace),
+                )
+            })
+            .collect();
+        Self {
+            config: None,
+            held_namespaces,
+        }
+    }
+}
+
 /// Publish an accepted K8s translation: record the overlay, CAS the merged
 /// snapshot into `config_arc`, and emit the per-namespace DP updates plus the
 /// mesh full snapshot — all inside one [`CpPublicationGate`] section, so the
 /// CP DB poll loop can never slip a commit or a broadcast between them.
 ///
-/// Returns the published snapshot, or `None` when the merge produced no
-/// content change (nothing committed, nothing broadcast).
+/// Returns the published snapshot, if any, and the namespaces the refusals
+/// below held back; see [`K8sPublication`].
 ///
 /// Inside the gate this also **binds mesh content to the authoritative
 /// revision** (issue #3611): a candidate whose sequence equals the last
@@ -795,7 +831,7 @@ pub fn publish_k8s_reconcile(
     mesh_registry: &MeshNodeRegistry,
     mesh_revision: Option<&MeshConfigRevision>,
     revision_tracker: Option<&K8sConfigRevisionTracker>,
-) -> Option<Arc<GatewayConfig>> {
+) -> K8sPublication {
     publication_gate.publish(|| {
         let previous = overlay_slot.load_full();
         let K8sMeshRevisionBinding {
@@ -835,7 +871,11 @@ pub fn publish_k8s_reconcile(
                     crate::startup::sanitize_startup_cause(message, &[])
                 );
             }
-            return None;
+            return K8sPublication::refused(
+                config_arc.load().as_ref(),
+                effective_translation,
+                managed_namespaces,
+            );
         }
 
         // Every ConfigSync data plane runs the CP's rejecting contract on its
@@ -846,7 +886,7 @@ pub fn publish_k8s_reconcile(
         // Kubernetes resources, so one conflicting tenant never blocks
         // another's publication; see `admit_k8s_overlay_for_data_planes`.
         let active = config_arc.load_full();
-        let (contained_translation, mut precomposed) = match admit_k8s_overlay_for_data_planes(
+        let admission = admit_k8s_overlay_for_data_planes(
             active.as_ref(),
             effective_translation,
             previous
@@ -854,13 +894,17 @@ pub fn publish_k8s_reconcile(
                 .as_ref()
                 .map(|overlay| &overlay.translation),
             managed_namespaces,
-        ) {
-            K8sOverlayAdmission::Admitted(composed) => (None, composed),
+        );
+        let refused =
+            || K8sPublication::refused(active.as_ref(), effective_translation, managed_namespaces);
+        let (contained_translation, mut precomposed, held_namespaces) = match admission {
+            K8sOverlayAdmission::Admitted(composed) => (None, composed, BTreeSet::new()),
             K8sOverlayAdmission::Contained {
                 translation,
                 composed,
-            } => (Some(*translation), composed),
-            K8sOverlayAdmission::Refused => return None,
+                namespaces,
+            } => (Some(*translation), composed, namespaces),
+            K8sOverlayAdmission::Refused => return refused(),
         };
         let effective_translation = contained_translation
             .as_ref()
@@ -889,7 +933,7 @@ pub fn publish_k8s_reconcile(
             });
             if let Err(error) = crate::fips::policy::check_gateway_config(&candidate) {
                 error!("Kubernetes configuration rejected — FIPS policy: {}", error);
-                return None;
+                return refused();
             }
             precomposed = Some(candidate);
         }
@@ -901,13 +945,18 @@ pub fn publish_k8s_reconcile(
             managed_namespaces.clone(),
             effective_revision.clone(),
         );
-        let new_config = swap_merged_k8s_translation_with_precomposed(
+        let Some(new_config) = swap_merged_k8s_translation_with_precomposed(
             config_arc,
             effective_translation,
             managed_namespaces,
             effective_revision.as_ref(),
             precomposed.map(|merged| (Arc::clone(&active), *merged)),
-        )?;
+        ) else {
+            return K8sPublication {
+                config: None,
+                held_namespaces,
+            };
+        };
 
         // Notify DPs and mesh subscribers of the config change.
         for namespace in
@@ -926,7 +975,10 @@ pub fn publish_k8s_reconcile(
             Arc::clone(&new_config),
             mesh_registry,
         );
-        Some(new_config)
+        K8sPublication {
+            config: Some(new_config),
+            held_namespaces,
+        }
     })
 }
 
@@ -1011,6 +1063,8 @@ enum K8sOverlayAdmission {
     Contained {
         translation: Box<GatewayConfig>,
         composed: Option<Box<GatewayConfig>>,
+        /// The namespaces held on their previously accepted resources.
+        namespaces: BTreeSet<String>,
     },
     /// Even the contained translation would newly break a namespace a data
     /// plane accepts today: publish nothing and keep the last accepted overlay.
@@ -1108,6 +1162,7 @@ fn admit_k8s_overlay_for_data_planes(
     K8sOverlayAdmission::Contained {
         translation: Box::new(contained),
         composed: contained_candidate.map(Box::new),
+        namespaces: rejected_namespaces,
     }
 }
 
@@ -1700,11 +1755,8 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
         return;
     };
     let gateway_api_status_context = gateway_api_status_context(&objects, &ctx);
-    let status_reuse = StatusTranslationReuse {
-        translation: Arc::new(translation),
-        errors: Arc::new(translation_errors),
-    };
-    let translation = status_reuse.translation.as_ref();
+    let status_reuse = StatusTranslationReuse::from_owned(translation, translation_errors);
+    let translation = Arc::clone(&status_reuse.translation);
 
     let managed_namespaces = managed_k8s_namespaces(
         &ctx.namespace,
@@ -1713,7 +1765,7 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
     );
     // Commit and broadcast as one publication, serialized against the CP DB
     // poll loop. Kubernetes status-patch I/O stays outside the section.
-    let published = publish_k8s_reconcile(
+    let publication = publish_k8s_reconcile(
         &ctx.publication_gate,
         &ctx.config_arc,
         &ctx.overlay_slot,
@@ -1728,7 +1780,8 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
         mesh_revision.as_ref(),
         Some(ctx.revision.as_ref()),
     );
-    let Some(new_config) = published else {
+    let status_reuse = status_reuse.with_held_namespaces(publication.held_namespaces);
+    let Some(new_config) = publication.config else {
         // Issue #4491: a reconcile that changes nothing used to leave no trace
         // above debug level, so a missed delete and a quiet cluster looked
         // identical in the logs. One rate-limited info line carrying the
@@ -2562,7 +2615,7 @@ fn stable_config_value(config: &GatewayConfig) -> Value {
         "stream_tls_alpn_disabled_ports": &config.stream_tls_alpn_disabled_ports,
         "mesh": &config.mesh,
     });
-    strip_volatile_timestamps(&mut value);
+    strip_record_timestamps(&mut value);
     sort_top_level_collection(&mut value, "proxies", "id");
     sort_top_level_collection(&mut value, "consumers", "id");
     sort_top_level_collection(&mut value, "plugin_configs", "id");
@@ -2574,22 +2627,20 @@ fn stable_config_value(config: &GatewayConfig) -> Value {
     value
 }
 
-fn strip_volatile_timestamps(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            map.remove("loaded_at");
-            map.remove("created_at");
-            map.remove("updated_at");
-            for child in map.values_mut() {
-                strip_volatile_timestamps(child);
-            }
+/// Drop the `created_at` / `updated_at` metadata of each record: the translator
+/// stamps both anew on every pass, so they say nothing about content.
+///
+/// Only the record's own two fields go. The same names deeper in a record (a
+/// field of a plugin's `config`, say) are content an operator wrote.
+fn strip_record_timestamps(value: &mut Value) {
+    for collection in ["proxies", "consumers", "plugin_configs", "upstreams"] {
+        let Some(records) = value.get_mut(collection).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for record in records.iter_mut().filter_map(Value::as_object_mut) {
+            record.remove("created_at");
+            record.remove("updated_at");
         }
-        Value::Array(items) => {
-            for item in items {
-                strip_volatile_timestamps(item);
-            }
-        }
-        _ => {}
     }
 }
 
