@@ -557,6 +557,8 @@ and the Vertex `predict` field `parameters.maxOutputTokens`.
   or a negative number, which Ollama reads as "no limit".
 - `default_max_tokens`: Ollama requests now receive `options.num_predict`. A body
   that matches several provider shapes receives the default in the field of each.
+  A completions request (one with a `prompt`) receives `max_tokens` also when it
+  sends `max_completion_tokens`, which only chat endpoints read.
 - `max_tokens_limit: 0` or `default_max_tokens: 0` in front of Ollama: zero means
   "no limit" there, so a request that would need it is refused.
 - `supported_schema: ollama`, and other requests known to go to Ollama (an
@@ -570,8 +572,8 @@ and the Vertex `predict` field `parameters.maxOutputTokens`.
 
 **What to do.** If the client path of an Ollama route does not end in `/api/chat`
 or `/api/generate`, set `supported_schema: ollama` in `ai_request_guard`, so that
-requests without an `options` object receive the default cap too. That includes
-routes to Ollama's OpenAI-compatible API under `/v1`. Raise
+requests without an `options` object receive the default cap too. Do the same for
+routes to Ollama's OpenAI-compatible API under `/v1`, so that the caps apply. Raise
 `max_tokens_limit` where clients rely on a larger or unlimited `num_predict`.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)

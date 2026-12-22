@@ -672,6 +672,58 @@ async fn a_zero_openai_cap_is_no_limit_only_in_front_of_ollama() {
     assert_eq!(error, "Missing output token cap after request transforms");
 }
 
+/// `max_completion_tokens` caps a chat request. A completions endpoint reads
+/// only `max_tokens`, so the default is added there. The value of the other
+/// field still counts against the limit.
+#[tokio::test]
+async fn a_completions_request_is_capped_by_max_tokens() {
+    let plugin = guard(json!({"default_max_tokens": 256, "max_tokens_limit": 1000}));
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    for (path, body, capped) in [
+        (
+            "/v1/completions",
+            json!({"model": "m", "prompt": "hi", "max_completion_tokens": 9}),
+            false,
+        ),
+        (
+            "/v1/completions",
+            json!({"model": "m", "prompt": "hi", "messages": [], "max_completion_tokens": 9}),
+            false,
+        ),
+        (
+            "/v1/completions",
+            json!({"model": "m", "prompt": "hi", "max_tokens": 9}),
+            true,
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": "m", "messages": messages, "max_completion_tokens": 9}),
+            true,
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": "m", "messages": messages, "prompt": null, "max_completion_tokens": 9}),
+            true,
+        ),
+    ] {
+        let mut expected = body.clone();
+        if !capped {
+            expected["max_tokens"] = json!(256);
+        }
+        assert_eq!(
+            run_guard(&plugin, path, &body).await,
+            Ok(expected),
+            "{body}"
+        );
+    }
+
+    let over = json!({"model": "m", "prompt": "hi", "max_completion_tokens": 1001});
+    let (error, _) = run_guard(&plugin, "/v1/completions", &over)
+        .await
+        .expect_err("a cap above the limit is refused");
+    assert_eq!(error, "max_tokens exceeds limit");
+}
+
 /// The temperature sits beside the cap in every provider container.
 #[tokio::test]
 async fn the_temperature_range_covers_every_provider_container() {

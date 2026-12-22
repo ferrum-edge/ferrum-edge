@@ -530,10 +530,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `parameters.maxOutputTokens`. A number that the backend reads as "no limit"
   (Ollama: zero or negative) is above every `max_tokens_limit`.
   `default_max_tokens` fills `options.num_predict` for Ollama requests, and the
-  field of every provider whose shape the body matches. The new
-  `supported_schema: ollama` binds a route to Ollama, whose OpenAI-compatible API
-  reads a zero `max_tokens` as "no limit" too, and `temperature_range` also
-  covers the Ollama, TGI, and Titan settings. See the upgrade guide.
+  field of every provider whose shape the body matches. A completions request
+  gets `max_tokens`, the field its endpoint reads, also when it sends
+  `max_completion_tokens`. The new `supported_schema: ollama` binds a route to
+  Ollama, whose OpenAI-compatible API reads a zero `max_tokens` as "no limit"
+  too, and `temperature_range` also covers the Ollama, TGI, and Titan settings.
+  See the upgrade guide.
 
 - **File-mode validation no longer summarizes a host-only route overlap as
   duplicate listen paths (#7737).** Two host-only proxies whose hosts overlap

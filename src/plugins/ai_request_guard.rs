@@ -2066,14 +2066,24 @@ fn top_level_cap_field(json: &Value) -> &'static str {
 /// a stray cross-provider alias an OpenAI-family upstream ignores (e.g. a TGI
 /// `max_new_tokens`, a Gemini `maxOutputTokens`, or a Bedrock `maxTokens` sitting
 /// at the top level of a Chat body) must NOT be mistaken for the real cap and
-/// suppress the fallback. `max_completion_tokens` is the Chat-Completions alias
-/// for `max_tokens` and counts.
+/// suppress the fallback.
 fn top_level_cap_present(json: &Value) -> bool {
+    family_cap_fields(json)
+        .iter()
+        .any(|field| is_present_value(json.get(*field)))
+}
+
+/// The cap fields that the body's own top-level family reads.
+/// `max_completion_tokens` belongs to Chat Completions alone. A completions
+/// endpoint takes a `prompt` and reads only `max_tokens`, so a body with a
+/// `prompt` needs that one, whatever else it carries.
+fn family_cap_fields(json: &Value) -> &'static [&'static str] {
     if is_responses_shape(json) {
-        is_present_value(json.get("max_output_tokens"))
+        &["max_output_tokens"]
+    } else if json.get("messages").is_some() && !is_present_value(json.get("prompt")) {
+        &["max_tokens", "max_completion_tokens"]
     } else {
-        is_present_value(json.get("max_tokens"))
-            || is_present_value(json.get("max_completion_tokens"))
+        &["max_tokens"]
     }
 }
 
@@ -2168,13 +2178,9 @@ fn has_required_default_token_cap(
 }
 
 fn top_level_numeric_cap_present(json: &Value) -> bool {
-    if is_responses_shape(json) {
-        is_valid_integer_control(json.get("max_output_tokens"))
-    } else {
-        ["max_tokens", "max_completion_tokens"]
-            .into_iter()
-            .any(|field| is_valid_integer_control(json.get(field)))
-    }
+    family_cap_fields(json)
+        .iter()
+        .any(|field| is_valid_integer_control(json.get(*field)))
 }
 
 fn count_message_entries(json: &Value) -> u64 {
