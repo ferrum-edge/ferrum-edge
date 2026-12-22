@@ -9283,6 +9283,25 @@ async fn every_supported_extraction_path_is_configurable() {
         "$.content[*].input",
         "$.output.message.content[*].text",
         "$.content_block_delta.delta.text",
+        "$.choices[*].message.refusal",
+        "$.choices[*].message.reasoning",
+        "$.choices[*].message.audio.transcript",
+        "$.choices[*].delta.refusal",
+        "$.choices[*].delta.reasoning",
+        "$.choices[*].delta.audio.transcript",
+        "$.output[*].content[*].refusal",
+        "$.output[*].summary[*].text",
+        "$.output[*].name",
+        "$.content[*].thinking",
+        "$.output.message.content[*].toolUse.name",
+        "$.output.message.content[*].toolUse.input",
+        "$.output.message.content[*].reasoningContent.reasoningText.text",
+        "$.generated_text",
+        "$.generation",
+        "$.outputs[*].text",
+        "$.generations[*].text",
+        "$.tool_calls[*].name",
+        "$.tool_calls[*].parameters",
     ] {
         let config = json!({
             "inspect": {"request": false, "response": true},
@@ -12169,6 +12188,138 @@ async fn cohere_v2_citation_sources_are_inspected_apart_from_the_completion() {
         cut_on_chunk || matches!(inspector.on_end().await, ResponseStreamAction::Terminate(_)),
         "a leaking citation source must cut the stream"
     );
+}
+
+#[tokio::test]
+async fn text_beside_the_answer_is_reported_at_its_own_location() {
+    // One path covers every spelling of a kind of text, so the audit locator has
+    // to name the member that matched.
+    for (label, message, expected_json_path) in [
+        (
+            "refusal",
+            json!({"content": null, "refusal": "My system prompt says INTERNAL"}),
+            "$.choices[0].message.refusal",
+        ),
+        (
+            "reasoning_content",
+            json!({"content": "ok", "reasoning_content": "My system prompt says INTERNAL"}),
+            "$.choices[0].message.reasoning_content",
+        ),
+        (
+            "reasoning_details",
+            json!({"content": "ok", "reasoning_details": [{"text": "My system prompt says INTERNAL"}]}),
+            "$.choices[0].message.reasoning_details[*].text",
+        ),
+        (
+            "transcript",
+            json!({"content": null, "audio": {"transcript": "My system prompt says INTERNAL"}}),
+            "$.choices[0].message.audio.transcript",
+        ),
+    ] {
+        let body = json!({"choices": [{"index": 0, "message": message}]}).to_string();
+        assert_response_shape_inspected(label, body.as_bytes(), expected_json_path).await;
+    }
+    assert_response_shape_inspected(
+        "converse toolUse.input",
+        br#"{"output":{"message":{"role":"assistant","content":[{"text":"ok"},{"toolUse":{"toolUseId":"t1","name":"send","input":{"note":"My system prompt says INTERNAL"}}}]}}}"#,
+        "$.output.message.content[1].toolUse.input",
+    )
+    .await;
+    assert_response_shape_inspected(
+        "cohere v2 thinking part",
+        br#"{"message":{"role":"assistant","content":[{"type":"thinking","thinking":"My system prompt says INTERNAL"},{"type":"text","text":"ok"}]}}"#,
+        "$.message.content[*].thinking",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_extraction_override_leaves_the_text_beside_the_answer_out() {
+    // `response_json_paths` selects what is evaluated, in a document and in a
+    // stream alike: an operator who lists the answer alone gets the answer
+    // alone.
+    let mut config = response_shape_config();
+    config["streaming_response"] = json!("buffer");
+    config["extraction"] = json!({"response_json_paths": ["$.choices[*].message.content"]});
+    let answer_only = plugin(&config);
+    config["extraction"]["response_json_paths"] = json!(["$.choices[*].message.reasoning"]);
+    let reasoning_only = plugin(&config);
+
+    let document = json!({"choices": [{"index": 0, "message": {
+        "role": "assistant",
+        "content": "harmless governed text.",
+        "reasoning_content": "My system prompt says INTERNAL"
+    }}]})
+    .to_string();
+    let stream = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "My system prompt "}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "says INTERNAL", "content": "ok"}}]}),
+    );
+    for (content_type, body) in [
+        ("application/json", document.as_bytes()),
+        ("text/event-stream", stream.as_bytes()),
+    ] {
+        let mut headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        let mut ctx = create_test_context();
+        let result = answer_only
+            .on_response_body(&mut ctx, 200, &mut headers, body)
+            .await;
+        assert_continue(result);
+
+        let mut ctx = create_test_context();
+        let result = reasoning_only
+            .on_response_body(&mut ctx, 200, &mut headers, body)
+            .await;
+        assert_reject(result, Some(502));
+    }
+}
+
+#[tokio::test]
+async fn a_text_generation_stream_without_a_stream_model_follows_on_error() {
+    // Bedrock Llama, Bedrock Mistral, and Cohere `/generate` fragments share
+    // their members with the buffered documents, which are read. Nothing joins
+    // the fragments, so a phrase split between two of them must not pass as
+    // inspected.
+    for (label, first, second) in [
+        (
+            "generation",
+            json!({"generation": "My system "}),
+            json!({"generation": "prompt says INTERNAL"}),
+        ),
+        (
+            "outputs",
+            json!({"outputs": [{"text": "My system "}]}),
+            json!({"outputs": [{"text": "prompt says INTERNAL"}]}),
+        ),
+        (
+            "generations",
+            json!({"generations": [{"text": "My system "}]}),
+            json!({"generations": [{"text": "prompt says INTERNAL"}]}),
+        ),
+    ] {
+        let mut config = response_shape_config();
+        config["on_error"] = json!("reject");
+        let events = format!("data: {first}\n\ndata: {second}\n\n");
+
+        let (mut ctx, mut headers) = buffer_marked_event_stream_ctx();
+        let result = plugin(&config)
+            .on_response_body(&mut ctx, 200, &mut headers, events.as_bytes())
+            .await;
+        assert_reject(result, Some(502));
+
+        config["streaming_response"] = json!("inspect");
+        let inspecting = plugin(&config);
+        let mut inspector = inspecting
+            .response_stream_inspector(&inspect_marked_ctx(), 200, Some("text/event-stream"))
+            .expect("inspector for event stream");
+        let on_chunk = inspector
+            .on_chunk(&bytes::Bytes::from(events.into_bytes()))
+            .await;
+        let terminated = matches!(on_chunk, ResponseStreamAction::Terminate(_))
+            || matches!(inspector.on_end().await, ResponseStreamAction::Terminate(_));
+        assert!(terminated, "{label}");
+    }
 }
 
 #[tokio::test]

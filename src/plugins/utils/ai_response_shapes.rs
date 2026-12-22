@@ -222,9 +222,9 @@ fn is_responses_event(frame: &Value) -> bool {
 /// What one member of an OpenAI Responses API stream event holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponsesEventField {
-    /// A whole string: text, a refusal, or a function name.
+    /// A whole string: text, a refusal, a transcript, or a function name.
     Text,
-    /// The serialized arguments document of a function call.
+    /// What a tool call is run with (see [`RESPONSES_TOOL_INPUT_MEMBERS`]).
     Arguments,
     /// One content or summary part.
     Part,
@@ -232,16 +232,29 @@ pub enum ResponsesEventField {
     Item,
 }
 
+/// Members of a Responses API output item that hold what the tool is run with:
+/// the serialized `arguments` of a function or MCP call, the free-text `input`
+/// of a custom tool call, and the `code` of a code interpreter call.
+pub const RESPONSES_TOOL_INPUT_MEMBERS: &[&str] = &["arguments", "input", "code"];
+
+/// Members of a content or summary part that hold text a client shows, one per
+/// part: `text`, a `refusal`, or the `transcript` of an audio part.
+pub const CONTENT_PART_TEXT_MEMBERS: &[&str] = &["text", "refusal", "transcript"];
+
 /// Members through which a Responses API stream event hands over a finished
 /// piece of output whose fragments the `*.delta` events already streamed:
-/// `*.done` (`text`, `refusal`, `arguments`, `name`), `response.content_part.*`
-/// and `response.reasoning_summary_part.*` (`part`), and
-/// `response.output_item.*` (`item`).
+/// `*.done` (`text`, `refusal`, `transcript`, `name`, and a tool's `arguments`,
+/// `input`, or `code`), `response.content_part.*` and
+/// `response.reasoning_summary_part.*` (`part`), and `response.output_item.*`
+/// (`item`).
 const RESPONSES_EVENT_FIELDS: &[(&str, ResponsesEventField)] = &[
     ("text", ResponsesEventField::Text),
     ("refusal", ResponsesEventField::Text),
+    ("transcript", ResponsesEventField::Text),
     ("name", ResponsesEventField::Text),
     ("arguments", ResponsesEventField::Arguments),
+    ("input", ResponsesEventField::Arguments),
+    ("code", ResponsesEventField::Arguments),
     ("part", ResponsesEventField::Part),
     ("item", ResponsesEventField::Item),
 ];
@@ -408,22 +421,97 @@ pub enum MessageField {
     Document,
 }
 
+/// What a text beside an assistant message's answer is, whatever the dialect
+/// calls it. A client shows each kind apart from the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MessageSideText {
+    /// Why the model declined.
+    Refusal,
+    /// The model's reasoning before the answer or before a tool call.
+    Reasoning,
+    /// What an audio reply says.
+    Transcript,
+}
+
 /// String members of an assistant message that reach the client beside
 /// `content`: the OpenAI `refusal`, the chat-dialect `reasoning_content`
 /// (DeepSeek, vLLM) and `reasoning` (OpenRouter), the Ollama `thinking`, and the
 /// Cohere v2 `tool_plan`.
-const MESSAGE_TEXT_MEMBERS: &[&str] = &[
-    "refusal",
-    "reasoning_content",
-    "reasoning",
-    "thinking",
-    "tool_plan",
+const MESSAGE_TEXT_MEMBERS: &[(&str, MessageSideText)] = &[
+    ("refusal", MessageSideText::Refusal),
+    ("reasoning_content", MessageSideText::Reasoning),
+    ("reasoning", MessageSideText::Reasoning),
+    ("thinking", MessageSideText::Reasoning),
+    (MESSAGE_TOOL_PLAN, MessageSideText::Reasoning),
 ];
 
+/// The member of [`MESSAGE_TEXT_MEMBERS`] in which Cohere v2 plans a tool call.
+pub const MESSAGE_TOOL_PLAN: &str = "tool_plan";
+
+/// Members of one `reasoning_details[]` entry that hold readable reasoning
+/// (OpenRouter and compatible servers), with their location in the message.
+const REASONING_DETAIL_MEMBERS: &[(&str, &str)] = &[
+    ("text", "reasoning_details[*].text"),
+    ("summary", "reasoning_details[*].summary"),
+];
+
+/// Visit every text an assistant message holds beside its answer, with what it
+/// is and where it is in the message: the [`MESSAGE_TEXT_MEMBERS`],
+/// `reasoning_details[]`, the OpenAI audio reply's `audio.transcript`, and the
+/// `refusal` and `thinking` parts of a `content` array (`thinking` is a string
+/// in Cohere v2 and an array of text parts in Mistral).
+///
+/// The locations are constant strings, so a caller that assembles a stream can
+/// use them as keys. Values are not always strings: a caller decides what to do
+/// with one that is not.
+pub fn visit_message_side_texts<'a>(
+    message: &'a Value,
+    visit: &mut impl FnMut(MessageSideText, &'static str, &'a Value),
+) {
+    for &(name, kind) in MESSAGE_TEXT_MEMBERS {
+        if let Some(text) = message.get(name) {
+            visit(kind, name, text);
+        }
+    }
+    let details = message.get("reasoning_details").and_then(Value::as_array);
+    for detail in details.into_iter().flatten() {
+        for &(name, location) in REASONING_DETAIL_MEMBERS {
+            if let Some(text) = detail.get(name) {
+                visit(MessageSideText::Reasoning, location, text);
+            }
+        }
+    }
+    if let Some(transcript) = message
+        .get("audio")
+        .and_then(|audio| audio.get("transcript"))
+    {
+        visit(MessageSideText::Transcript, "audio.transcript", transcript);
+    }
+    let parts = message.get("content").and_then(Value::as_array);
+    for part in parts.into_iter().flatten() {
+        if let Some(refusal) = part.get("refusal") {
+            visit(MessageSideText::Refusal, "content[*].refusal", refusal);
+        }
+        match part.get("thinking") {
+            Some(Value::Array(parts)) => {
+                for text in parts.iter().filter_map(|part| part.get("text")) {
+                    let location = "content[*].thinking[*].text";
+                    visit(MessageSideText::Reasoning, location, text);
+                }
+            }
+            Some(text) => visit(MessageSideText::Reasoning, "content[*].thinking", text),
+            None => {}
+        }
+    }
+}
+
 /// Visit every model-authored field of one assistant message: `content`, the
-/// [`MESSAGE_TEXT_MEMBERS`], the OpenAI audio reply's `audio.transcript`, the
-/// Cohere v2 `citations[].sources`, the legacy `function_call`, and
-/// `tool_calls[].function`.
+/// [`MESSAGE_TEXT_MEMBERS`], `reasoning_details[]`, the OpenAI audio reply's
+/// `audio.transcript`, the Cohere v2 `citations[].sources`, the legacy
+/// `function_call`, and `tool_calls[].function`.
+///
+/// `content` is visited whole, so the parts [`visit_message_side_texts`] reads
+/// out of it are the caller's to find.
 ///
 /// The same message object appears as `choices[].message` / `choices[].delta`
 /// (OpenAI and compatible) and as the top-level `message` (Cohere v2 `/v2/chat`,
@@ -435,9 +523,17 @@ pub fn visit_message_fields<'a>(
     if let Some(content) = message.get("content") {
         visit(MessageField::Content, content);
     }
-    for name in MESSAGE_TEXT_MEMBERS {
-        if let Some(text) = message.get(*name) {
+    for &(name, _) in MESSAGE_TEXT_MEMBERS {
+        if let Some(text) = message.get(name) {
             visit(MessageField::Text, text);
+        }
+    }
+    let details = message.get("reasoning_details").and_then(Value::as_array);
+    for detail in details.into_iter().flatten() {
+        for &(name, _) in REASONING_DETAIL_MEMBERS {
+            if let Some(text) = detail.get(name) {
+                visit(MessageField::Text, text);
+            }
         }
     }
     if let Some(transcript) = message
@@ -479,9 +575,19 @@ pub fn visit_message_fields_mut(
     if let Some(content) = message.get_mut("content") {
         visit(MessageField::Content, content);
     }
-    for name in MESSAGE_TEXT_MEMBERS {
-        if let Some(text) = message.get_mut(*name) {
+    for &(name, _) in MESSAGE_TEXT_MEMBERS {
+        if let Some(text) = message.get_mut(name) {
             visit(MessageField::Text, text);
+        }
+    }
+    let details = message
+        .get_mut("reasoning_details")
+        .and_then(Value::as_array_mut);
+    for detail in details.into_iter().flatten() {
+        for &(name, _) in REASONING_DETAIL_MEMBERS {
+            if let Some(text) = detail.get_mut(name) {
+                visit(MessageField::Text, text);
+            }
         }
     }
     if let Some(transcript) = message

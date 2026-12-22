@@ -2,9 +2,9 @@
 //! the AI response plugins.
 
 use ferrum_edge::plugins::utils::ai_response_shapes::{
-    MessageField, RecordField, RecordTextAssembler, carries_unread_text, is_json_record_stream,
-    is_json_records_media_type, looks_like_json, parse_json_records, stream_frame_array,
-    visit_message_fields, visit_message_fields_mut,
+    MessageField, MessageSideText, RecordField, RecordTextAssembler, carries_unread_text,
+    is_json_record_stream, is_json_records_media_type, looks_like_json, parse_json_records,
+    stream_frame_array, visit_message_fields, visit_message_fields_mut, visit_message_side_texts,
 };
 use serde_json::{Value, json};
 
@@ -149,6 +149,11 @@ fn the_reading_and_rewriting_walks_visit_the_same_fields() {
         "reasoning": "4",
         "thinking": "5",
         "tool_plan": "6",
+        "reasoning_details": [
+            {"type": "reasoning.text", "text": "15"},
+            {"type": "reasoning.summary", "summary": "16"},
+            {"type": "reasoning.encrypted", "data": "b3BhcXVl"}
+        ],
         "audio": {"id": "a", "transcript": "7"},
         "citations": [{"text": "x", "sources": [{"tool_output": {"n": "8"}}]}],
         "function_call": {"name": "9", "arguments": "10"},
@@ -166,7 +171,52 @@ fn the_reading_and_rewriting_walks_visit_the_same_fields() {
         rewritten.push((field, value.take()));
     });
     assert_eq!(read, rewritten);
-    assert_eq!(read.len(), 14);
+    assert_eq!(read.len(), 16);
+}
+
+#[test]
+fn every_text_beside_the_answer_is_visited_with_what_and_where_it_is() {
+    let message = json!({
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "the answer"},
+            {"type": "refusal", "refusal": "a"},
+            {"type": "thinking", "thinking": "b"},
+            {"type": "thinking", "thinking": [{"type": "text", "text": "c"}, {"type": "text", "text": "d"}]}
+        ],
+        "refusal": "e",
+        "reasoning_content": "f",
+        "reasoning": "g",
+        "thinking": "h",
+        "tool_plan": "i",
+        "reasoning_details": [{"text": "j"}, {"summary": "k"}],
+        "audio": {"id": "a", "transcript": "l"},
+        "tool_calls": [{"function": {"name": "lookup", "arguments": "{}"}}]
+    });
+    let mut visited: Vec<(MessageSideText, &str, &str)> = Vec::new();
+    visit_message_side_texts(&message, &mut |kind, location, text| {
+        visited.push((kind, location, text.as_str().expect("a string")));
+    });
+    visited.sort_unstable_by_key(|(_, _, text)| *text);
+    let refusal = MessageSideText::Refusal;
+    let reasoning = MessageSideText::Reasoning;
+    assert_eq!(
+        visited,
+        [
+            (refusal, "content[*].refusal", "a"),
+            (reasoning, "content[*].thinking", "b"),
+            (reasoning, "content[*].thinking[*].text", "c"),
+            (reasoning, "content[*].thinking[*].text", "d"),
+            (refusal, "refusal", "e"),
+            (reasoning, "reasoning_content", "f"),
+            (reasoning, "reasoning", "g"),
+            (reasoning, "thinking", "h"),
+            (reasoning, "tool_plan", "i"),
+            (reasoning, "reasoning_details[*].text", "j"),
+            (reasoning, "reasoning_details[*].summary", "k"),
+            (MessageSideText::Transcript, "audio.transcript", "l"),
+        ]
+    );
 }
 
 #[test]

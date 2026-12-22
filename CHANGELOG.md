@@ -654,6 +654,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   onto the TCP Service port when a UDP or SCTP port shares its number, and a
   Service port with an empty name matches the slice's single unnamed port.
 
+- **`ai_semantic_firewall` evaluates the text a model response carries beside its
+  answer.** Its response paths covered the answer and most tool calls. Refusals,
+  reasoning in every spelling OpenAI-compatible servers use, audio transcripts,
+  Responses API reasoning summaries and tool names, Anthropic `thinking` blocks,
+  Bedrock Converse `toolUse` and reasoning, Cohere v1 tool calls, and the Bedrock
+  Llama, Bedrock Mistral, Cohere `/generate` and single TGI documents are now
+  evaluated by default, each apart from the answer. OpenAI-compatible and
+  Responses API streams are covered like the documents. `ai_response_guard` reads
+  those streams through the same code and gains `reasoning_details[]` and the
+  input of every Responses API tool kind. See the
+  [upgrade guide](docs/upgrade_guide.md#ai_semantic_firewall-evaluates-the-text-beside-the-answer).
+
 - **A failed Vault read names why it failed (#7711).** Every `_VAULT` /
   `vault://` transport failure reported the client's outer text, "An error
   occurred with the request", so an untrusted server certificate, a refused

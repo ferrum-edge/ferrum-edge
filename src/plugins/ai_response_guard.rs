@@ -46,20 +46,22 @@ use tracing::debug;
 use crate::plugins::utils::log_sampling::warn_sampled;
 
 use super::utils::ai_response_shapes::{
-    MessageField, RecordTextAssembler, ResponsesEventField, carries_unread_text,
-    cohere_v1_event_type, embedded_response_document, embedded_response_document_mut,
-    is_json_records_media_type, parse_json_records, stream_frame_array, visit_assistant_messages,
-    visit_assistant_messages_mut, visit_message_fields, visit_message_fields_mut,
-    visit_responses_event_fields, visit_responses_event_fields_mut,
+    CONTENT_PART_TEXT_MEMBERS, MessageField, RESPONSES_TOOL_INPUT_MEMBERS, RecordTextAssembler,
+    ResponsesEventField, carries_unread_text, cohere_v1_event_type, embedded_response_document,
+    embedded_response_document_mut, is_json_records_media_type, parse_json_records,
+    stream_frame_array, visit_assistant_messages, visit_assistant_messages_mut,
+    visit_message_fields, visit_message_fields_mut, visit_responses_event_fields,
+    visit_responses_event_fields_mut,
 };
 use super::utils::body_transform::is_json_content_type;
 use super::utils::grpc_method::resolve_grpc_method_path;
 use super::utils::json_escape::escape_json_string;
 use super::utils::sse::{
-    AnthropicEvent, MAX_OPENAI_STREAM_ACCUMULATORS, SseEventName, SseReassembler, SseTextKind,
-    is_cohere_v2_stream_frame, is_text_event_stream_media_type, is_tgi_stream_frame,
-    original_response_is_event_stream, parse_sse_data_frames_checked, split_sse_line_terminator,
-    sse_data_payloads_are_ambiguous, sse_lines_inclusive, strip_sse_boms,
+    AnthropicEvent, SseEventName, SseReassembler, SseTextKind, is_cohere_v2_stream_frame,
+    is_responses_text_delta, is_responses_tool_input_delta, is_text_event_stream_media_type,
+    is_tgi_stream_frame, original_response_is_event_stream, parse_sse_data_frames_checked,
+    split_sse_line_terminator, sse_data_payloads_are_ambiguous, sse_lines_inclusive,
+    strip_sse_boms,
 };
 use super::utils::synthetic_response::{
     request_method_omits_response_body, synthetic_response_omits_body,
@@ -1851,8 +1853,8 @@ impl AiResponseGuard {
     }
 
     fn redact_content_part(&self, part: &mut Value, budget: &RedactionBudget) {
-        for name in ["text", "refusal"] {
-            if let Some(text) = part.get_mut(name) {
+        for name in CONTENT_PART_TEXT_MEMBERS {
+            if let Some(text) = part.get_mut(*name) {
                 self.redact_string_value(text, budget);
             }
         }
@@ -1866,8 +1868,10 @@ impl AiResponseGuard {
         if let Some(name) = item.get_mut("name") {
             self.redact_string_value(name, budget);
         }
-        if let Some(arguments) = item.get_mut("arguments") {
-            self.redact_arguments_value(arguments, budget);
+        for name in RESPONSES_TOOL_INPUT_MEMBERS {
+            if let Some(input) = item.get_mut(*name) {
+                self.redact_arguments_value(input, budget);
+            }
         }
         for name in ["content", "summary"] {
             if let Some(content) = item.get_mut(name) {
@@ -2363,9 +2367,11 @@ impl AiResponseGuard {
     /// Extract and concatenate completion texts from parsed SSE frames.
     ///
     /// Handles the streaming formats:
-    /// - OpenAI: `choices[].delta.content` keyed by choice `index`, plus
-    ///   legacy `function_call` name/argument deltas and `delta.refusal`
-    /// - OpenAI Responses: reassembler deltas plus `response.refusal.delta`
+    /// - OpenAI: `choices[].delta.content` keyed by choice `index`, the
+    ///   refusal, reasoning, and transcript beside it, and legacy
+    ///   `function_call` name/argument deltas
+    /// - OpenAI Responses: output text, refusal, reasoning, transcript, and
+    ///   tool input deltas, per output and part index
     /// - Anthropic: the Messages event protocol, reassembled per content-block
     ///   `index` by the shared reassembler into `$.content[*].text` prose and
     ///   `$.content[*].input` tool-use argument JSON
@@ -2386,8 +2392,8 @@ impl AiResponseGuard {
     /// API `*.done` or `response.completed` event, a Cohere v1 `stream-end`)
     /// contributes that output as texts of its own.
     ///
-    /// Returns one accumulated `String` per choice/block index, ordered by
-    /// index (BTreeMap keeps output deterministic across runs). Accumulated
+    /// Returns one accumulated `String` per field and choice/block index, in the
+    /// order the stream opened them within each field. Accumulated
     /// tool/function argument strings additionally contribute their decoded
     /// JSON tokens so escapes cannot hide content from detection.
     ///
@@ -2414,12 +2420,6 @@ impl AiResponseGuard {
         events: &[Option<SseEventName>],
     ) -> (Vec<String>, bool) {
         let mut reassembler = SseReassembler::with_extended_provider_shapes();
-        let mut provider_texts: std::collections::BTreeMap<(u8, usize), String> =
-            std::collections::BTreeMap::new();
-        // Same per-family live-key ceiling the shared reassembler applies, so
-        // provider-chosen indexes cannot grow these side accumulators either.
-        let mut provider_key_counts = [0usize; PROVIDER_TEXT_KINDS];
-        let mut provider_overflow = false;
         // Fragments of the dialects that name no event in `type`: Cohere v1
         // (over either framing) and Ollama.
         let mut records = RecordTextAssembler::default();
@@ -2429,89 +2429,18 @@ impl AiResponseGuard {
         for (frame_index, frame) in frames.iter().enumerate() {
             // Shared OpenAI chat/completions + Responses API + Anthropic
             // Messages + Gemini `streamGenerateContent` + Cohere v2 `/v2/chat`
-            // reassembly covers prose, tool/function names and arguments
-            // (legacy `function_call` included), Responses deltas, Anthropic
-            // content blocks, Gemini candidate parts, and Cohere events.
+            // reassembly covers prose, the refusal, reasoning, and transcript
+            // beside it, tool/function names and arguments (legacy
+            // `function_call` included), Responses deltas, Anthropic content
+            // blocks, Gemini candidate parts, and Cohere events.
             let event = events.get(frame_index).copied().flatten();
             reassembler.push_event_frame(event, frame);
             records.push_frame(frame);
             collect_finished_frame_texts(frame, &mut finished);
-
-            // Chat delta text outside the reassembler's coverage.
-            if let Some(choices) = frame.get("choices").and_then(Value::as_array) {
-                for (position, choice) in choices.iter().enumerate() {
-                    let Some(delta) = choice.get("delta") else {
-                        continue;
-                    };
-                    let index = choice
-                        .get("index")
-                        .and_then(Value::as_u64)
-                        .and_then(|value| usize::try_from(value).ok())
-                        .unwrap_or(position);
-                    visit_chat_delta_side_texts(delta, &mut |kind, text| {
-                        bounded_provider_text(
-                            &mut provider_texts,
-                            &mut provider_key_counts,
-                            &mut provider_overflow,
-                            kind,
-                            index,
-                        )
-                        .push_str(text);
-                    });
-                }
-            }
-
-            // Responses API refusal deltas (`response.refusal.delta`) carry a
-            // client-visible refusal string outside the reassembler's coverage.
-            if frame
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(|event_type| event_type.ends_with("refusal.delta"))
-                && let Some(delta) = frame.get("delta").and_then(Value::as_str)
-            {
-                let index = frame
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or(0);
-                bounded_provider_text(
-                    &mut provider_texts,
-                    &mut provider_key_counts,
-                    &mut provider_overflow,
-                    3,
-                    index,
-                )
-                .push_str(delta);
-            }
-
-            // Responses API reasoning deltas (`response.reasoning_summary_text.delta`,
-            // `response.reasoning_text.delta`) stream a reasoning item's
-            // client-visible text.
-            if frame
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(is_responses_reasoning_delta)
-                && let Some(delta) = frame.get("delta").and_then(Value::as_str)
-            {
-                let index = frame
-                    .get("output_index")
-                    .and_then(Value::as_u64)
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or(0);
-                bounded_provider_text(
-                    &mut provider_texts,
-                    &mut provider_key_counts,
-                    &mut provider_overflow,
-                    4,
-                    index,
-                )
-                .push_str(delta);
-            }
         }
 
         let mut texts: Vec<String> = Vec::new();
-        let mut fully_reassembled =
-            !reassembler.provider_stream_uninspectable() && !provider_overflow;
+        let mut fully_reassembled = !reassembler.provider_stream_uninspectable();
         for sse_text in reassembler.into_texts() {
             if matches!(
                 sse_text.kind,
@@ -2532,7 +2461,6 @@ impl AiResponseGuard {
             }
             texts.push(sse_text.text);
         }
-        texts.extend(provider_texts.into_values());
         fully_reassembled &= records.complete();
         for (field, text) in records.into_texts() {
             if field.is_tool_arguments() {
@@ -2586,21 +2514,20 @@ impl AiResponseGuard {
             self.redact_document_json(response, budget);
         }
 
-        let (is_responses_delta, is_responses_arguments_delta) = frame
+        let (is_responses_text, is_responses_tool_input) = frame
             .get("type")
             .and_then(Value::as_str)
             .map(|event_type| {
                 (
-                    event_type.ends_with("output_text.delta")
-                        || event_type.ends_with("function_call_arguments.delta")
-                        || event_type.ends_with("refusal.delta")
-                        || is_responses_reasoning_delta(event_type),
-                    event_type.ends_with("function_call_arguments.delta"),
+                    is_responses_text_delta(event_type),
+                    is_responses_tool_input_delta(event_type),
                 )
             })
             .unwrap_or((false, false));
-        if is_responses_delta && let Some(delta) = frame.get_mut("delta") {
-            if is_responses_arguments_delta {
+        if (is_responses_text || is_responses_tool_input)
+            && let Some(delta) = frame.get_mut("delta")
+        {
+            if is_responses_tool_input {
                 self.redact_arguments_value(delta, budget);
             } else {
                 self.redact_string_value(delta, budget);
@@ -5719,75 +5646,6 @@ fn merge_metadata_list(ctx: &mut RequestContext, key: &str, values: &str) {
     }
 }
 
-/// Number of side-accumulator kinds in `extract_sse_completion_texts_checked`:
-/// 0 chat `reasoning_content`, 1 chat `reasoning`, 2 chat refusal, 3 Responses
-/// refusal, 4 Responses reasoning, 5 chat audio transcript, 6 chat `thinking`
-/// content parts.
-const PROVIDER_TEXT_KINDS: usize = 7;
-
-/// Visit the client-visible text of one chat delta that the shared reassembler
-/// does not assemble, with its accumulator kind: refusals, the reasoning a
-/// dialect puts beside `content` or in a `thinking` content part, and the
-/// transcript of an audio reply.
-fn visit_chat_delta_side_texts(delta: &Value, visit: &mut impl FnMut(u8, &str)) {
-    let transcript = delta.get("audio").and_then(|audio| audio.get("transcript"));
-    for (kind, text) in [
-        (0u8, delta.get("reasoning_content")),
-        (1, delta.get("reasoning")),
-        (2, delta.get("refusal")),
-        (5, transcript),
-    ] {
-        if let Some(text) = text.and_then(Value::as_str) {
-            visit(kind, text);
-        }
-    }
-    let Some(parts) = delta.get("content").and_then(Value::as_array) else {
-        return;
-    };
-    for thinking in parts.iter().filter_map(|part| part.get("thinking")) {
-        if let Some(text) = thinking.as_str() {
-            visit(6, text);
-        }
-        for part in thinking.as_array().into_iter().flatten() {
-            if let Some(text) = part.get("text").and_then(Value::as_str) {
-                visit(6, text);
-            }
-        }
-    }
-}
-
-/// Responses API event types that stream a reasoning item's text.
-fn is_responses_reasoning_delta(event_type: &str) -> bool {
-    event_type.ends_with("reasoning_summary_text.delta")
-        || event_type.ends_with("reasoning_text.delta")
-}
-
-/// Find or create one refusal / reasoning side accumulator,
-/// folding a key beyond [`MAX_OPENAI_STREAM_ACCUMULATORS`] live keys of its
-/// kind into one overflow accumulator. The text is kept for inspection; the
-/// overflow marks the stream not fully reassembled so enforcing actions fail
-/// closed, exactly as the shared reassembler's own fold does.
-fn bounded_provider_text<'a>(
-    texts: &'a mut std::collections::BTreeMap<(u8, usize), String>,
-    counts: &mut [usize; PROVIDER_TEXT_KINDS],
-    overflow: &mut bool,
-    kind: u8,
-    index: usize,
-) -> &'a mut String {
-    let slot = usize::from(kind);
-    let key = if texts.contains_key(&(kind, index)) || counts[slot] < MAX_OPENAI_STREAM_ACCUMULATORS
-    {
-        (kind, index)
-    } else {
-        *overflow = true;
-        (kind, usize::MAX)
-    };
-    if !texts.contains_key(&key) {
-        counts[slot] += 1;
-    }
-    texts.entry(key).or_default()
-}
-
 /// One `replace_all` pass with a LITERAL replacement, written through `sink`.
 ///
 /// Equivalent to `regex.replace_all(text, NoExpand(placeholder))`: `replace_all`
@@ -6537,7 +6395,9 @@ fn collect_document_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
 /// One OpenAI Responses API output item.
 fn collect_output_item<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     collect_string_value(item.get("name"), texts);
-    collect_argument_value(item.get("arguments"), texts);
+    for name in RESPONSES_TOOL_INPUT_MEMBERS {
+        collect_argument_value(item.get(*name), texts);
+    }
     collect_content_value(item.get("content"), texts);
     // A `reasoning` item's `summary[]` parts are client-visible `summary_text`
     // strings.
@@ -6602,14 +6462,13 @@ fn collect_string_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, st
     }
 }
 
-/// Client-visible text carried by one content-array part: ordinary `text`
-/// parts and OpenAI Responses refusal parts shaped
-/// `{"type":"refusal","refusal":"..."}`. Parts carrying neither are not
+/// Client-visible text carried by one content-array part: the first of
+/// [`CONTENT_PART_TEXT_MEMBERS`] it has. A part carrying none is not
 /// text-bearing.
 fn content_part_text(part: &Value) -> Option<&str> {
-    part.get("text")
-        .and_then(Value::as_str)
-        .or_else(|| part.get("refusal").and_then(Value::as_str))
+    CONTENT_PART_TEXT_MEMBERS
+        .iter()
+        .find_map(|name| part.get(*name).and_then(Value::as_str))
 }
 
 /// Push each run of adjacent text-bearing parts as one joined fragment so

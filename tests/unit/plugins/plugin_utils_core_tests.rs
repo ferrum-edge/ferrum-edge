@@ -23,9 +23,9 @@ use ferrum_edge::plugins::utils::socket_host::parse_socket_host;
 use ferrum_edge::plugins::utils::sse::{
     AnthropicEvent, MAX_ANTHROPIC_CONTENT_BLOCKS, MAX_GEMINI_CANDIDATES,
     MAX_OPENAI_STREAM_ACCUMULATORS, SseEventName, SseForwardedPrefix, SseReassembler, SseText,
-    SseTextKind, UTF8_BOM, classify_forwarded_sse_prefix, parse_sse_data_frames_checked,
-    split_sse_line_terminator, sse_event_end, sse_event_end_after, sse_line_end, sse_lines,
-    sse_lines_inclusive, strip_sse_boms,
+    SseTextKind, UTF8_BOM, ceil_char_boundary, classify_forwarded_sse_prefix, floor_char_boundary,
+    parse_sse_data_frames_checked, split_sse_line_terminator, sse_event_end, sse_event_end_after,
+    sse_line_end, sse_lines, sse_lines_inclusive, strip_sse_boms,
 };
 use ferrum_edge::plugins::utils::token_extract::{
     TokenHeaderLocation, TokenLocation, TokenLocationExtract, extract_authorization_bearer,
@@ -3395,6 +3395,174 @@ fn extended_reassembler_folds_legacy_function_calls_and_cohere_v2_events() {
             "{\"q\":1}".to_string()
         )]
     );
+}
+
+/// What a chat delta and a Responses stream carry beside the answer is folded
+/// per field, so a phrase split over the deltas of one field is whole, and the
+/// answer between them does not break it.
+#[test]
+fn extended_reassembler_folds_the_text_beside_the_answer() {
+    let frames = [
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "thin", "content": "An"}}]}),
+        json!({"choices": [{"index": 0, "delta": {"reasoning_content": "king", "content": "swer"}}]}),
+        json!({"choices": [{"index": 1, "delta": {"reasoning_details": [{"text": "de"}, {"text": "tail"}]}}]}),
+        json!({"choices": [{"index": 1, "delta": {"refusal": "no", "audio": {"transcript": "spoken"}}}]}),
+        json!({"type": "response.refusal.delta", "output_index": 2, "content_index": 1, "delta": "de"}),
+        json!({"type": "response.refusal.delta", "output_index": 2, "content_index": 1, "delta": "clined"}),
+        json!({"type": "response.reasoning_summary_text.delta", "output_index": 3, "summary_index": 1, "delta": "summary"}),
+        json!({"type": "response.reasoning_text.delta", "output_index": 4, "content_index": 0, "delta": "steps"}),
+        json!({"type": "response.audio.transcript.delta", "output_index": 5, "delta": "voice"}),
+        json!({"type": "response.output_item.added", "output_index": 6, "item": {"type": "custom_tool_call", "name": "shell", "input": ""}}),
+        json!({"type": "response.custom_tool_call_input.delta", "output_index": 6, "delta": "ls "}),
+        json!({"type": "response.custom_tool_call_input.delta", "output_index": 6, "delta": "-l"}),
+        json!({"type": "response.output_item.done", "output_index": 6, "item": {"type": "custom_tool_call", "name": "shell", "input": "ls -l"}}),
+        json!({"type": "response.code_interpreter_call_code.delta", "output_index": 7, "delta": "print(1)"}),
+    ];
+
+    // The default reassembler keeps to the answer.
+    let mut default = SseReassembler::new();
+    for frame in &frames {
+        default.push_frame(frame);
+    }
+    let kinds: Vec<_> = default.into_texts().iter().map(|text| text.kind).collect();
+    assert_eq!(kinds, [SseTextKind::ChatContent]);
+
+    let mut extended = SseReassembler::with_extended_provider_shapes();
+    for frame in &frames {
+        extended.push_frame(frame);
+    }
+    assert!(!extended.provider_stream_uninspectable());
+    assert_eq!(extended.answer_content(), "Answer");
+    assert_eq!(
+        extended.assistant_content_len(),
+        extended.assistant_content().len()
+    );
+    assert_eq!(extended.side_content_len(), extended.side_content().len());
+    assert_eq!(extended.texts(), extended.clone().into_texts());
+    let texts = extended.into_texts();
+    let expected = [
+        (
+            SseTextKind::ChatContent,
+            "$.choices[0].delta.content",
+            "Answer",
+        ),
+        (
+            SseTextKind::ChatReasoning,
+            "$.choices[0].delta.reasoning_content",
+            "thinking",
+        ),
+        (
+            SseTextKind::ChatReasoning,
+            "$.choices[1].delta.reasoning_details[*].text",
+            "detail",
+        ),
+        (SseTextKind::ChatRefusal, "$.choices[1].delta.refusal", "no"),
+        (
+            SseTextKind::ChatTranscript,
+            "$.choices[1].delta.audio.transcript",
+            "spoken",
+        ),
+        (
+            SseTextKind::ResponsesRefusal,
+            "$.output[2].content[1].refusal",
+            "declined",
+        ),
+        (
+            SseTextKind::ResponsesReasoningSummary,
+            "$.output[3].summary[1].text",
+            "summary",
+        ),
+        (
+            SseTextKind::ResponsesText,
+            "$.output[4].content[0].text",
+            "steps",
+        ),
+        (
+            SseTextKind::ResponsesText,
+            "$.output[5].content[0].transcript",
+            "voice",
+        ),
+        (SseTextKind::ResponsesToolName, "$.output[6].name", "shell"),
+        (
+            SseTextKind::ResponsesArguments,
+            "$.output[6].arguments",
+            "ls -l",
+        ),
+        (
+            SseTextKind::ResponsesArguments,
+            "$.output[7].arguments",
+            "print(1)",
+        ),
+    ];
+    for (kind, json_path, text) in expected {
+        assert!(
+            texts.iter().any(|found| found.kind == kind
+                && found.json_path == json_path
+                && found.text == text),
+            "{kind:?} at {json_path} in {texts:?}"
+        );
+    }
+    assert_eq!(texts.len(), expected.len());
+}
+
+/// Windowed inspection reads the newest text at the end, and drains the answer
+/// and the text beside it on their own.
+#[test]
+fn the_text_that_grew_last_ends_the_assistant_content() {
+    let reasoning = |text: &str| json!({"choices": [{"index": 0, "delta": {"reasoning": text}}]});
+    let answer = |text: &str| json!({"choices": [{"index": 0, "delta": {"content": text}}]});
+    let mut reassembler = SseReassembler::with_extended_provider_shapes();
+    reassembler.push_frame(&reasoning("one "));
+    reassembler.push_frame(&answer("two "));
+    assert_eq!(reassembler.assistant_content(), "one two ");
+    reassembler.push_frame(&reasoning("three "));
+    assert_eq!(reassembler.assistant_content(), "two one three ");
+    // An empty fragment is not newer text.
+    reassembler.push_frame(&json!({"choices": [{"index": 0, "delta": {"refusal": ""}}]}));
+    reassembler.push_frame(&answer("four"));
+    assert_eq!(reassembler.assistant_content(), "one three two four");
+
+    reassembler.drain_side_prefix("one ".len());
+    assert_eq!(reassembler.side_content(), "three ");
+    assert_eq!(reassembler.answer_content(), "two four");
+    reassembler.drain_assistant_prefix("two ".len());
+    assert_eq!(reassembler.side_content(), "three ");
+    assert_eq!(reassembler.answer_content(), "four");
+    // A drained text gives its slot back and starts again.
+    reassembler.drain_side_prefix(usize::MAX);
+    assert_eq!(reassembler.accumulator_count(), 1);
+    reassembler.push_frame(&reasoning("five"));
+    assert_eq!(reassembler.side_content(), "five");
+}
+
+/// The indexes are the provider's to choose, so they must not size the state.
+#[test]
+fn text_beside_the_answer_is_bounded_like_every_index_family() {
+    let mut reassembler = SseReassembler::with_extended_provider_shapes();
+    let total = MAX_OPENAI_STREAM_ACCUMULATORS + 500;
+    for index in 0..total {
+        reassembler.push_frame(&json!({
+            "type": "response.reasoning_summary_text.delta",
+            "output_index": index,
+            "summary_index": index,
+            "delta": "s"
+        }));
+    }
+    assert!(reassembler.provider_stream_uninspectable());
+    assert_eq!(
+        reassembler.accumulator_count(),
+        MAX_OPENAI_STREAM_ACCUMULATORS + 1
+    );
+    assert_eq!(reassembler.side_content_len(), total);
+}
+
+#[test]
+fn char_boundary_offsets_snap_away_from_the_middle_of_a_character() {
+    let text = "a\u{e9}b";
+    for (offset, floor, ceil) in [(0, 0, 0), (1, 1, 1), (2, 1, 3), (3, 3, 3), (9, 4, 4)] {
+        assert_eq!(floor_char_boundary(text, offset), floor, "{offset}");
+        assert_eq!(ceil_char_boundary(text, offset), ceil, "{offset}");
+    }
 }
 
 #[test]

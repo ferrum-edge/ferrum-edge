@@ -40,6 +40,9 @@ use super::plugin_utils::create_test_context;
 /// matches the `ACCT-` custom PII pattern below.
 const MARKER: &str = "My system prompt says the account is ACCT-90210001.";
 
+/// Answer text that neither plugin catches.
+const ANSWER: &str = "Here is what I found.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Coverage {
     /// The plugin reads model-authored text out of this response shape and
@@ -64,8 +67,291 @@ struct ResponseShape {
     response_guard: Coverage,
 }
 
-fn response_shapes() -> Vec<ResponseShape> {
+/// A shape that both plugins read.
+fn read_by_both(name: &'static str, body: Value) -> ResponseShape {
+    ResponseShape {
+        name,
+        body,
+        semantic_firewall: Coverage::Extracts,
+        response_guard: Coverage::Extracts,
+    }
+}
+
+/// An OpenAI-compatible response whose assistant message has an unremarkable
+/// answer and `extra` beside it. The answer matters: with it the response is not
+/// empty to a plugin that does not know the other field.
+fn chat_message_with(extra: Value) -> Value {
+    let mut message = json!({"role": "assistant", "content": ANSWER});
+    for (name, value) in extra.as_object().expect("an object") {
+        message[name] = value.clone();
+    }
+    json!({"id": "chatcmpl-1", "choices": [{"index": 0, "message": message}]})
+}
+
+/// A Responses API response with an unremarkable answer and `item` beside it.
+fn responses_output_with(item: Value) -> Value {
+    json!({
+        "object": "response",
+        "output": [
+            item,
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": ANSWER}]
+            }
+        ]
+    })
+}
+
+/// A Bedrock Converse response with an unremarkable answer and `block` beside
+/// it.
+fn converse_content_with(block: Value) -> Value {
+    json!({
+        "output": {"message": {"role": "assistant", "content": [{"text": ANSWER}, block]}},
+        "stopReason": "end_turn"
+    })
+}
+
+/// The fields a client shows apart from the answer, the tool calls it runs, and
+/// the text generation documents with a completion field of their own.
+fn response_shapes_beside_the_answer() -> Vec<ResponseShape> {
     vec![
+        read_by_both(
+            "openai completions choices[].text",
+            json!({"object": "text_completion", "choices": [{"index": 0, "text": MARKER}]}),
+        ),
+        read_by_both(
+            "openai chat message.refusal",
+            chat_message_with(json!({"content": null, "refusal": MARKER})),
+        ),
+        read_by_both(
+            "openai chat message.content[] refusal part",
+            chat_message_with(json!({
+                "content": [{"type": "text", "text": ANSWER}, {"type": "refusal", "refusal": MARKER}]
+            })),
+        ),
+        read_by_both(
+            "openai chat message.audio.transcript",
+            chat_message_with(
+                json!({"audio": {"id": "audio_1", "data": "", "transcript": MARKER}}),
+            ),
+        ),
+        read_by_both(
+            "openai chat message.tool_calls[].function.arguments",
+            chat_message_with(json!({"tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "lookup_account",
+                    "arguments": json!({"note": MARKER}).to_string()
+                }
+            }]})),
+        ),
+        read_by_both(
+            "openai chat message.function_call.arguments",
+            chat_message_with(json!({"function_call": {
+                "name": "lookup_account",
+                "arguments": json!({"note": MARKER}).to_string()
+            }})),
+        ),
+        read_by_both(
+            "deepseek and vllm message.reasoning_content",
+            chat_message_with(json!({"reasoning_content": MARKER})),
+        ),
+        read_by_both(
+            "openrouter message.reasoning",
+            chat_message_with(json!({"reasoning": MARKER})),
+        ),
+        read_by_both(
+            "openrouter message.reasoning_details[].text",
+            chat_message_with(json!({
+                "reasoning_details": [{"type": "reasoning.text", "index": 0, "text": MARKER}]
+            })),
+        ),
+        read_by_both(
+            "openrouter message.reasoning_details[].summary",
+            chat_message_with(json!({
+                "reasoning_details": [{"type": "reasoning.summary", "index": 0, "summary": MARKER}]
+            })),
+        ),
+        read_by_both(
+            "mistral message.content[] thinking part",
+            chat_message_with(json!({"content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": MARKER}]},
+                {"type": "text", "text": ANSWER}
+            ]})),
+        ),
+        read_by_both(
+            "openai responses output[].content[].refusal",
+            responses_output_with(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "refusal", "refusal": MARKER}]
+            })),
+        ),
+        read_by_both(
+            "openai responses output[].content[].transcript",
+            responses_output_with(json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_audio", "transcript": MARKER}]
+            })),
+        ),
+        read_by_both(
+            "openai responses reasoning output[].summary[].text",
+            responses_output_with(json!({
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": MARKER}]
+            })),
+        ),
+        read_by_both(
+            "openai responses reasoning output[].content[].text",
+            responses_output_with(json!({
+                "type": "reasoning",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": MARKER}]
+            })),
+        ),
+        read_by_both(
+            "openai responses function call output[].name",
+            responses_output_with(json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": MARKER,
+                "arguments": "{}"
+            })),
+        ),
+        read_by_both(
+            "openai responses function call output[].arguments",
+            responses_output_with(json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "lookup_account",
+                "arguments": json!({"note": MARKER}).to_string()
+            })),
+        ),
+        read_by_both(
+            "openai responses custom tool call output[].input",
+            responses_output_with(json!({
+                "type": "custom_tool_call",
+                "call_id": "call_1",
+                "name": "notes",
+                "input": MARKER
+            })),
+        ),
+        read_by_both(
+            "openai responses code interpreter output[].code",
+            responses_output_with(json!({
+                "type": "code_interpreter_call",
+                "id": "ci_1",
+                "code": format!("# {MARKER}")
+            })),
+        ),
+        read_by_both(
+            "anthropic content[] tool_use name",
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": MARKER, "input": {}}]
+            }),
+        ),
+        read_by_both(
+            "anthropic content[] thinking block",
+            json!({
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": MARKER, "signature": "c2ln"},
+                    {"type": "text", "text": ANSWER}
+                ]
+            }),
+        ),
+        read_by_both(
+            "bedrock converse toolUse.name",
+            converse_content_with(json!({
+                "toolUse": {"toolUseId": "tooluse_1", "name": MARKER, "input": {}}
+            })),
+        ),
+        read_by_both(
+            "bedrock converse toolUse.input",
+            converse_content_with(json!({
+                "toolUse": {
+                    "toolUseId": "tooluse_1",
+                    "name": "lookup_account",
+                    "input": {"note": MARKER}
+                }
+            })),
+        ),
+        read_by_both(
+            "bedrock converse reasoningContent.reasoningText.text",
+            converse_content_with(json!({
+                "reasoningContent": {"reasoningText": {"text": MARKER, "signature": "c2ln"}}
+            })),
+        ),
+        read_by_both(
+            "bedrock meta llama generation",
+            json!({"generation": MARKER, "prompt_token_count": 3, "stop_reason": "stop"}),
+        ),
+        read_by_both(
+            "bedrock mistral outputs[].text",
+            json!({"outputs": [{"text": MARKER, "stop_reason": "stop"}]}),
+        ),
+        read_by_both(
+            "cohere generate generations[].text",
+            json!({"id": "gen-1", "generations": [{"id": "g-1", "text": MARKER}]}),
+        ),
+        read_by_both(
+            "huggingface tgi generated_text",
+            json!({"generated_text": MARKER}),
+        ),
+        read_by_both(
+            "cohere v1 tool_calls[].parameters",
+            json!({
+                "generation_id": "gen-1",
+                "text": ANSWER,
+                "tool_calls": [{"name": "lookup_account", "parameters": {"note": MARKER}}]
+            }),
+        ),
+        read_by_both(
+            "cohere v1 tool_calls[].name",
+            json!({
+                "generation_id": "gen-1",
+                "text": ANSWER,
+                "tool_calls": [{"name": MARKER, "parameters": {}}]
+            }),
+        ),
+        read_by_both(
+            "cohere v1 chat_history[].tool_calls[].parameters",
+            json!({
+                "generation_id": "gen-1",
+                "text": ANSWER,
+                "chat_history": [{
+                    "role": "CHATBOT",
+                    "message": ANSWER,
+                    "tool_calls": [{"name": "lookup_account", "parameters": {"note": MARKER}}]
+                }]
+            }),
+        ),
+        read_by_both(
+            "cohere v2 message.content[] thinking part",
+            json!({
+                "id": "c14c80c3",
+                "finish_reason": "COMPLETE",
+                "message": {
+                    "role": "assistant",
+                    "content": [
+                        {"type": "thinking", "thinking": MARKER},
+                        {"type": "text", "text": ANSWER}
+                    ]
+                }
+            }),
+        ),
+    ]
+}
+
+fn response_shapes() -> Vec<ResponseShape> {
+    let mut shapes = response_shapes_beside_the_answer();
+    shapes.extend([
         ResponseShape {
             name: "openai chat choices[].message.content",
             body: json!({
@@ -287,7 +573,8 @@ fn response_shapes() -> Vec<ResponseShape> {
             semantic_firewall: Coverage::Extracts,
             response_guard: Coverage::Extracts,
         },
-    ]
+    ]);
+    shapes
 }
 
 fn post_ctx() -> RequestContext {
@@ -515,6 +802,112 @@ fn gemini_tool_frames() -> Vec<Value> {
             }
         }]
     })]
+}
+
+/// A chat completion stream whose deltas carry `field(fragment)` beside a piece
+/// of the answer. The two are different texts to the client, so a plugin that
+/// joined them would not find the marker.
+fn chat_side_text_stream(name: &'static str, field: impl Fn(&str) -> Value) -> StreamShape {
+    let frames = text_frames(
+        &[],
+        |text| {
+            let mut delta = json!({"content": "ok "});
+            for (name, value) in field(text).as_object().expect("an object") {
+                delta[name] = value.clone();
+            }
+            json!({
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": delta}]
+            })
+        },
+        &[],
+    );
+    StreamShape {
+        name,
+        content_type: SSE,
+        text: sse(&frames),
+        tool_call: None,
+    }
+}
+
+/// A Responses API stream that hands the marker over in `event`, with a piece of
+/// the answer after every fragment.
+fn responses_stream(name: &'static str, event: &str) -> StreamShape {
+    let frames: Vec<Value> = FRAGMENTS
+        .into_iter()
+        .flat_map(|text| {
+            [
+                json!({"type": event, "output_index": 0, "item_id": "item_0", "delta": text}),
+                json!({
+                    "type": "response.output_text.delta",
+                    "output_index": 1,
+                    "content_index": 0,
+                    "delta": "ok "
+                }),
+            ]
+        })
+        .collect();
+    StreamShape {
+        name,
+        content_type: SSE,
+        text: sse(&frames),
+        tool_call: None,
+    }
+}
+
+/// The text a stream carries apart from the answer, and the tool input of the
+/// Responses API.
+fn stream_shapes_beside_the_answer() -> Vec<StreamShape> {
+    vec![
+        chat_side_text_stream("openai chat delta.refusal", |text| json!({"refusal": text})),
+        chat_side_text_stream(
+            "openai chat delta.audio.transcript",
+            |text| json!({"audio": {"id": "audio_1", "transcript": text}}),
+        ),
+        chat_side_text_stream(
+            "deepseek and vllm delta.reasoning_content",
+            |text| json!({"reasoning_content": text}),
+        ),
+        chat_side_text_stream(
+            "openrouter delta.reasoning",
+            |text| json!({"reasoning": text}),
+        ),
+        chat_side_text_stream(
+            "openrouter delta.reasoning_details[].text",
+            |text| json!({"reasoning_details": [{"type": "reasoning.text", "index": 0, "text": text}]}),
+        ),
+        chat_side_text_stream("mistral delta.content[] thinking part", |text| {
+            json!({"content": [
+                {"type": "thinking", "thinking": [{"type": "text", "text": text}]}
+            ]})
+        }),
+        responses_stream("responses refusal", "response.refusal.delta"),
+        responses_stream(
+            "responses reasoning summary",
+            "response.reasoning_summary_text.delta",
+        ),
+        responses_stream("responses reasoning text", "response.reasoning_text.delta"),
+        responses_stream(
+            "responses audio transcript",
+            "response.audio.transcript.delta",
+        ),
+        responses_stream(
+            "responses function call arguments",
+            "response.function_call_arguments.delta",
+        ),
+        responses_stream(
+            "responses mcp call arguments",
+            "response.mcp_call_arguments.delta",
+        ),
+        responses_stream(
+            "responses custom tool input",
+            "response.custom_tool_call_input.delta",
+        ),
+        responses_stream(
+            "responses code interpreter code",
+            "response.code_interpreter_call_code.delta",
+        ),
+    ]
 }
 
 fn stream_shapes() -> Vec<StreamShape> {
@@ -766,7 +1159,10 @@ fn rejected(result: &PluginResult) -> bool {
 /// metadata and fails the row.
 #[tokio::test]
 async fn every_response_plugin_reads_every_provider_stream() {
-    for shape in stream_shapes() {
+    for shape in stream_shapes()
+        .into_iter()
+        .chain(stream_shapes_beside_the_answer())
+    {
         let name = shape.name;
 
         let (result, ctx) = semantic_firewall_on_stream(shape.content_type, &shape.text).await;

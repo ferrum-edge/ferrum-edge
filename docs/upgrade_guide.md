@@ -461,6 +461,34 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### `ai_semantic_firewall` evaluates the text beside the answer
+
+**Behavior change.** With response inspection on, the default
+`extraction.response_json_paths` now also cover:
+
+- refusals, reasoning, and audio transcripts of OpenAI-compatible, Responses API,
+  Anthropic, Bedrock Converse, Ollama, and Cohere v2 responses;
+- the name and input of a Bedrock Converse `toolUse` block, a Cohere v1 tool
+  call, and every Responses API tool kind;
+- the Bedrock InvokeModel `generation` and `outputs[].text`, Cohere
+  `generations[].text`, and single Hugging Face TGI `generated_text` documents.
+
+Streams are covered like documents. A rule such as `response_leakage` can
+therefore match in reasoning that the answer does not repeat, and a response with
+long reasoning sends more text to the embedding provider. A stream of
+`generation`, `outputs[]`, or `generations[]` fragments cannot be joined and
+follows `on_error`.
+
+**What to do.** Nothing if your rules should apply to this text. To see what they
+match first, run the plugin with `mode: dry_run`. To leave a kind of text out,
+list `extraction.response_json_paths` without its path; the
+[path table](plugins/ai_semantic_firewall.md) names one path per kind. A
+configuration that already sets `response_json_paths` keeps exactly the paths it
+lists, so add the new ones there if you want them. On a proxy that also serves
+other JSON, note that `generation`, `generated_text`, `outputs[].text`,
+`generations[].text`, `output[].name`, and `tool_calls[]` are read whatever the
+rest of the document looks like.
+
 ### A hostless HTTPRoute is served on every listener it attaches to (#7845)
 
 **Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
