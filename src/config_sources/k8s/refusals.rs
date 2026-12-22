@@ -65,7 +65,7 @@ impl ObjectRefusal {
 /// Every object one pass refused. Never empty.
 #[derive(Debug)]
 pub(super) struct PassRefusals {
-    first: ObjectRefusal,
+    first: Box<ObjectRefusal>,
     rest: Vec<ObjectRefusal>,
 }
 
@@ -74,7 +74,7 @@ impl PassRefusals {
     pub(super) fn from_refusals(refusals: Vec<ObjectRefusal>) -> Option<Self> {
         let mut refusals = refusals.into_iter();
         Some(Self {
-            first: refusals.next()?,
+            first: Box::new(refusals.next()?),
             rest: refusals.collect(),
         })
     }
@@ -90,7 +90,7 @@ impl IntoIterator for PassRefusals {
         std::iter::Chain<std::iter::Once<ObjectRefusal>, std::vec::IntoIter<ObjectRefusal>>;
 
     fn into_iter(self) -> Self::IntoIter {
-        std::iter::once(self.first).chain(self.rest)
+        std::iter::once(*self.first).chain(self.rest)
     }
 }
 
