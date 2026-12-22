@@ -36134,7 +36134,11 @@ components:
         `filename` or a single bounded RFC 5987/8187 `filename*` (UTF-8 only;
         unquoted ext-value) and rejects continuations, quoted `filename*`,
         bare/non-token parameter segments, conflicts, and hostile extended
-        values.
+        values. Multipart framing is exact: a boundary on its own CRLF line
+        and nowhere else, one plain `boundary` and one plain `name`, no text
+        outside the parts, and no `Content-Transfer-Encoding` other than
+        7bit, 8bit or binary. A form or multipart body that supplies one
+        object property in two serializations is rejected.
         XML conversion honors OpenAPI XML Object fields
         `name`, `namespace`, `prefix`, `attribute`, and `wrapped` (namespace
         matching uses the URI; `prefix` is serialization metadata only;
