@@ -90,7 +90,9 @@ impl MeshDns {
         let answers = usize::from(u16::from_be_bytes([response[6], response[7]]));
         // Each answer is a name pointer, ten fixed bytes and the address.
         let mut addresses: Vec<Ipv4Addr> = response[query.len()..len]
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .take(answers)
             .map(|record| Ipv4Addr::new(record[12], record[13], record[14], record[15]))
             .collect();
