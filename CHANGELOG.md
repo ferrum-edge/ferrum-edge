@@ -683,8 +683,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway SVID file bundle `run` cannot load (expired or CA leaf, key that does
   not match the leaf), for `FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`
   without UDP capture, and for a localized mesh document whose runtime
-  preparation fails (such as a DestinationRule `ISTIO_MUTUAL` with
-  `FERRUM_MESH_CA_BACKEND`). It now runs the same SVID loader (in every
+  preparation fails. It now runs the same SVID loader (in every
   proxy-serving mode), UDP capture parser and slice preparation as `run`,
   without binding anything. **Upgrade note:** `validate` now exits `1` where
   it used to pass for these configurations, including a pipeline that runs
