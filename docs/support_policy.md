@@ -124,7 +124,7 @@ example the node-waypoint mesh topology.
 | Removing or renaming a documented `FERRUM_*` variable, config field, or API field | major |
 | Changing a documented default to a different behaviour | major |
 | Removing an endpoint, metric, or built-in plugin | major |
-| Tightening validation so a previously accepted configuration is refused | major |
+| Refusing a configuration or request that earlier releases accepted | depends on what the old behaviour was; see [Tighter validation](#tighter-validation) |
 | Adding a variable, field, endpoint, metric, or plugin | minor |
 | Adding an optional field with a backward-compatible default | minor |
 | Deprecating a documented surface ([below](#deprecation-notice-period)) | minor |
@@ -134,6 +134,37 @@ example the node-waypoint mesh topology.
 A security fix that **must** break a documented surface to close the issue may
 ship in a minor or patch release. When that happens it is called out in the
 release notes, the upgrade guide, and the advisory, and the reason is stated.
+
+#### Tighter validation
+
+A gateway that accepts a setting it cannot honour gives a false sense of
+protection, so Ferrum Edge keeps closing such gaps between major releases. What a
+release may start to refuse depends on what the value did before:
+
+| What earlier releases did with the value | Earliest release that may refuse it |
+|---|---|
+| Ignored it, did something other than its documentation says, or was unsafe with it (for example a TLS parameter in a database URL that the driver never used) | minor |
+| Accepted it without any limit, and a new size or count limit now protects the gateway | minor |
+| Honoured it as documented | major, after the [deprecation period](#deprecation-notice-period) |
+| Any of these, when only a refusal closes a vulnerability | patch |
+
+A minor release that refuses more than the release before it:
+
+- marks each such change **Breaking.** in the release notes and the upgrade guide,
+  which say who is affected, how to find the values, and what to use instead;
+- refuses the value with an error that names the field, instead of ignoring it;
+- sets a new limit well above ordinary use and states the number.
+
+Before a minor upgrade, run the new release's
+[`ferrum-edge validate`](cli.md) with the production settings, and
+`validate --backup` on a `GET /backup` export of every namespace. The upgrade
+guide names the changes these commands cannot see, such as a change to which
+requests a plugin accepts.
+
+This rule was adopted on 2026-12-23. Before that, the policy reserved every
+tightening for a major release, but [1.1.0](upgrade_guide.md#upgrading-to-110) and
+[1.2.0](upgrade_guide.md#upgrading-to-120) already refused some values and requests
+that earlier releases accepted. Their upgrade notes list them.
 
 ### Supported versions
 
@@ -152,8 +183,9 @@ release notes, the upgrade guide, and the advisory, and the reason is stated.
   ([Semantic versioning](#semantic-versioning)), and a deprecated surface keeps
   working for the full [deprecation period](#deprecation-notice-period). Read
   the upgrade guide for the exceptions this policy allows in a minor release:
-  Beta and Experimental features, the custom-plugin Rust API, and a security fix
-  that must break a documented surface.
+  Beta and Experimental features, the custom-plugin Rust API,
+  [tighter validation](#tighter-validation), and a security fix that must break a
+  documented surface.
 - **A new major line.** When a new major (for example 2.0.0) is published, its
   release notes state when support for the previous major ends. Fixes after that
   release still come only from `main`, so a release of the previous major line
@@ -347,8 +379,8 @@ so a `GET /backup` export (which carries `ferrum_version`, `exported_at`,
   1.x release is accepted by `POST /restore` and by `FERRUM_DB_CONFIG_BACKUP_PATH`
   on every later 1.x release, and a file-mode configuration file that a 1.x
   release accepts is accepted by file mode on every later 1.x release, apart from
-  surfaces removed after their deprecation period, which only happens in a major
-  release. A change that would make either document unreadable either keeps the
+  values refused under [Tighter validation](#tighter-validation) and surfaces
+  removed after their deprecation period, which only happens in a major release. A change that would make either document unreadable either keeps the
   old shape accepted (a minor change) or increments `version`; the release that
   increments it ships the migration step on every entry point listed above for
   that document, `POST /restore` included, and the upgrade guide says so.
