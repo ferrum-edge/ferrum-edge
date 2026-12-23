@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   detected changes is the same, including a credential or policy that changed
   under a reused `updated_at`. The time to apply a change still grows with the
   size of the whole configuration.
+- **Redis connections set `TCP_NODELAY`.** Requests share a few Redis
+  connections. With Nagle's algorithm on, a command written while an earlier
+  one on the same connection was unacknowledged could wait for that
+  acknowledgement. Every connection a Redis-backed plugin opens now turns it
+  off. With a rate limit in Redis 1 ms away and 8 requests in flight, median
+  latency fell from about 2.1 ms to 1.2 to 1.3 ms. The cost is gateway CPU when
+  the connections are busy: 7 to 9% more per request with 32 in flight, and 6
+  to 10% with 64. A gateway already at its CPU limit lost 5 to 9% of its
+  throughput in the same test.
 
 ## [1.2.1] - 2026-12-23
 

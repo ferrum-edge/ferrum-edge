@@ -1395,6 +1395,11 @@ fn normalized_url_hostname(url: &Url) -> Option<String> {
 /// stripped first; the fragment is re-appended only when `tls_no_verify` is
 /// set from `FERRUM_TLS_NO_VERIFY`. This is the single construction path for
 /// both the main client and the background health-check reconnect.
+///
+/// It also sets `TCP_NODELAY`, which redis-rs leaves off. Requests share a few
+/// multiplexed sockets, and with Nagle on, a command, or the last part of one,
+/// written while an earlier one is unacknowledged can wait for that
+/// acknowledgement.
 fn open_screened_redis_client(
     url: &str,
     tls_no_verify: bool,
@@ -1412,7 +1417,10 @@ fn open_screened_redis_client(
         without_fragment.to_string()
     };
 
-    let mut conn_info = conn_info_url.as_str().into_connection_info()?;
+    let mut conn_info = conn_info_url
+        .as_str()
+        .into_connection_info()?
+        .set_tcp_settings(redis::io::tcp::TcpSettings::default().set_nodelay(true));
     if username.is_some() || password.is_some() {
         let mut redis_settings = conn_info.redis_settings().clone();
         if let Some(username) = username {
