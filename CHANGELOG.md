@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`POST /batch` and restore re-check `udp_rate_limiting` attachments inside the
+  write transaction.** The re-check after the write already covered
+  `tcp_connection_throttle` but skipped a graph whose only protocol-bound plugin
+  was `udp_rate_limiting`. The check before the write already refused an
+  attachment to a TCP or HTTP proxy, so this closes a gap in the second check,
+  not in the first.
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It
