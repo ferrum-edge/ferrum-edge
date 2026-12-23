@@ -565,7 +565,7 @@ fn process_cpu_seconds(pid: u32) -> Option<f64> {
         let ticks = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
         // SAFETY: sysconf has no preconditions.
         let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
-        (hz > 0).then(|| ticks / hz as f64)
+        (hz > 0).then_some(ticks / hz as f64)
     }
     #[cfg(not(target_os = "linux"))]
     {

@@ -253,7 +253,7 @@ fn pool_profile_sampling_and_purpose_have_fixed_independent_denominators() {
         for family in [Family::H2, Family::Grpc] {
             for purpose in [Purpose::Request, Purpose::Capability] {
                 for _ in 0..65 {
-                    let mut future = Box::pin(profile::acquisition(family, purpose, async {
+                    let mut future = std::pin::pin!(profile::acquisition(family, purpose, async {
                         profile::event(Event::WarmHit);
                         Err::<(), _>(17)
                     }));

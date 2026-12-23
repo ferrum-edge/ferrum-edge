@@ -115,7 +115,7 @@ impl<'a> ClaimListener<'a> {
     fn of(key: &'a GatewayApiRouteConflictKey) -> Self {
         key.listener
             .as_ref()
-            .map_or_else(|| Self::ParentRef(key.parent_ref.as_str()), Self::Listener)
+            .map_or(Self::ParentRef(key.parent_ref.as_str()), Self::Listener)
     }
 }
 
