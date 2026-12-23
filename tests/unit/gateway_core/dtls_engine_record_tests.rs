@@ -1571,7 +1571,11 @@ const SERVERS: [(Version, bool); 5] = [
 /// into very small datagrams.
 fn auto_client_and_splitting_server(server: Version, cookie: bool) -> Pair {
     let mut pair = Pair::with_config(Version::Auto, server, config_builder());
-    let config = config_builder().use_server_cookie(cookie).mtu(100);
+    // At this MTU a DTLS 1.3 flight is longer than the default queue.
+    let config = config_builder()
+        .use_server_cookie(cookie)
+        .mtu(100)
+        .max_queue_tx(100);
     let config = Arc::new(config.build().expect("build config"));
     pair.server = Endpoint::new(server, false, config, certificate_chain(1), pair.now);
     pair
