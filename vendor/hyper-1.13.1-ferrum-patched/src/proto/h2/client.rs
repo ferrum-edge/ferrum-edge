@@ -1116,27 +1116,28 @@ mod ferrum_parked_request_tests {
             .expect_err("the connection ended")
     }
 
-    fn h2_source(err: &crate::Error) -> &h2::Error {
+    fn source<E: std::error::Error + 'static>(err: &crate::Error) -> &E {
         assert!(
             !err.is_canceled(),
             "canceled claims it was never sent: {err:?}"
         );
         assert!(!err.is_user(), "the caller did nothing wrong: {err:?}");
         err.source()
-            .and_then(|source| source.downcast_ref::<h2::Error>())
-            .expect("the stream's own h2 error")
+            .and_then(|source| source.downcast_ref::<E>())
+            .unwrap_or_else(|| panic!("not the stream's own error: {err:?}"))
     }
 
     #[tokio::test]
     async fn a_lost_transport_is_reported_as_one() {
         let err = parked_request_error(End::Transport).await;
-        assert!(h2_source(&err).is_io(), "{err:?}");
+        // `crate::Error::new_h2` takes the I/O error out of the `h2::Error`.
+        source::<std::io::Error>(&err);
     }
 
     #[tokio::test]
     async fn a_goaway_that_excludes_the_stream_is_reported_as_a_refusal() {
         let err = parked_request_error(End::Refused).await;
-        let source = h2_source(&err);
+        let source = source::<h2::Error>(&err);
         assert!(source.is_go_away() && source.is_remote(), "{err:?}");
         assert_eq!(source.reason(), Some(h2::Reason::NO_ERROR));
     }
@@ -1144,7 +1145,7 @@ mod ferrum_parked_request_tests {
     #[tokio::test]
     async fn a_goaway_that_does_not_exclude_the_stream_proves_nothing() {
         let err = parked_request_error(End::Graceful).await;
-        let source = h2_source(&err);
+        let source = source::<h2::Error>(&err);
         assert!(!source.is_go_away() && !source.is_remote(), "{err:?}");
         assert_eq!(source.reason(), Some(h2::Reason::CANCEL));
     }
