@@ -419,6 +419,9 @@ async fn a_zero_process_limit_verifies_every_request() {
             assert_eq!(plugin.verified_token_cached_for_test(&token), [false]);
         }
     }
+    // Not merely an empty cache: without one, no token is hashed and neither
+    // the fingerprint table nor the sweep is used.
+    assert!(VerifiedTokens::new(0).is_none());
 }
 
 // ─── Key set and trust ──────────────────────────────────────────────────
