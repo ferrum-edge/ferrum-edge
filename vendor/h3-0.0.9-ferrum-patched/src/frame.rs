@@ -481,9 +481,19 @@ mod tests {
     use assert_matches::assert_matches;
     use bytes::{BufMut, Bytes, BytesMut};
     use futures_util::future::poll_fn;
-    use std::{cell::Cell, collections::VecDeque, rc::Rc};
+    use std::{
+        cell::Cell,
+        collections::VecDeque,
+        rc::Rc,
+        sync::atomic::{AtomicUsize, Ordering},
+        task::{Wake, Waker},
+    };
 
-    use crate::proto::{coding::Encode, frame::FrameType, varint::VarInt};
+    use crate::{
+        connection::RequestStream,
+        error::{ConnectionError, LocalError, StreamError},
+        proto::{coding::Encode, frame::FrameType, varint::VarInt},
+    };
 
     // Decoder
 
@@ -1131,6 +1141,172 @@ mod tests {
         );
     }
 
+    // ---------------------------------------------------------------
+    // Empty DATA frames in a body (Ferrum patch 007)
+    // ---------------------------------------------------------------
+
+    /// An empty DATA frame as it is on the wire: type 0, length 0.
+    const EMPTY_DATA_FRAME: &[u8] = &[0x00, 0x00];
+
+    /// A request stream whose transport delivers `chunks`, then `error`, or FIN
+    /// without one. Also returns the count of transport reads.
+    fn ferrum_body_stream(
+        chunks: impl IntoIterator<Item = &'static [u8]>,
+        error: Option<StreamErrorIncoming>,
+    ) -> (RequestStream<FakeRecv, ()>, Rc<Cell<usize>>) {
+        let mut recv = FakeRecv {
+            error,
+            ..FakeRecv::default()
+        };
+        for chunk in chunks {
+            recv.chunk(Bytes::from_static(chunk));
+        }
+        let reads = recv.poll_count.clone();
+        let stream = FrameStream::new(BufRecvStream::new(recv));
+        let stream = RequestStream::new(stream, u64::MAX, Arc::default(), false);
+        (stream, reads)
+    }
+
+    fn ferrum_poll_body(
+        stream: &mut RequestStream<FakeRecv, ()>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<Option<Bytes>, StreamError>> {
+        stream
+            .poll_recv_data(cx)
+            .map_ok(|data| data.map(|mut data| data.copy_to_bytes(data.remaining())))
+    }
+
+    /// Read a body to its end the way every caller does: until `None`.
+    async fn ferrum_read_body(
+        stream: &mut RequestStream<FakeRecv, ()>,
+    ) -> Result<Vec<u8>, StreamError> {
+        let mut body = Vec::new();
+        while let Some(data) = poll_fn(|cx| ferrum_poll_body(stream, cx)).await? {
+            assert!(!data.is_empty(), "an empty DATA frame must not surface");
+            body.extend_from_slice(&data);
+        }
+        Ok(body)
+    }
+
+    #[tokio::test]
+    async fn ferrum_empty_data_frames_do_not_end_the_body() {
+        let bodies: [(&str, &'static [u8]); 5] = [
+            ("in the middle", b"\x00\x01a\x00\x00\x00\x01b"),
+            ("first", b"\x00\x00\x00\x02ab"),
+            (
+                "several in a row",
+                b"\x00\x01a\x00\x00\x00\x00\x00\x00\x00\x01b",
+            ),
+            ("before FIN", b"\x00\x02ab\x00\x00"),
+            (
+                "around an ignored frame",
+                b"\x00\x01a\x00\x00\x21\x01x\x00\x00\x00\x01b",
+            ),
+        ];
+        for (case, wire) in bodies {
+            // As one transport chunk, then byte by byte.
+            for chunk_len in [wire.len(), 1] {
+                let (mut stream, _) = ferrum_body_stream(wire.chunks(chunk_len), None);
+                let body = ferrum_read_body(&mut stream).await.expect(case);
+                assert_eq!(body, b"ab", "{case}, {chunk_len}-byte chunks");
+            }
+        }
+
+        // A body of empty DATA frames only is an empty body.
+        let (mut stream, _) = ferrum_body_stream([EMPTY_DATA_FRAME; 2], None);
+        assert_eq!(ferrum_read_body(&mut stream).await.unwrap(), b"");
+    }
+
+    #[tokio::test]
+    async fn ferrum_empty_data_frame_before_trailers_keeps_the_trailers() {
+        // HEADERS: a QPACK prefix and one literal field line, `x: y`.
+        let wire = b"\x00\x02ab\x00\x00\x01\x06\x00\x00\x21x\x01y";
+        let (mut stream, _) = ferrum_body_stream([&wire[..]], None);
+
+        assert_eq!(ferrum_read_body(&mut stream).await.unwrap(), b"ab");
+        let trailers = poll_fn(|cx| stream.poll_recv_trailers(cx)).await;
+        let trailers = trailers.unwrap().expect("trailers");
+        assert_eq!(trailers.len(), 1);
+        assert_eq!(trailers["x"], "y");
+    }
+
+    /// The 64-frame budget is per poll: a long run yields, wakes its task, and
+    /// still reaches the body behind it.
+    #[test]
+    fn ferrum_a_run_of_empty_data_frames_yields_and_completes() {
+        #[derive(Default)]
+        struct CountWakes(AtomicUsize);
+
+        impl Wake for CountWakes {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // One transport chunk per frame, so reads count the frames taken.
+        let run = std::iter::repeat(EMPTY_DATA_FRAME).take(130);
+        let (mut stream, reads) = ferrum_body_stream(run.chain([&b"\x00\x02ab"[..]]), None);
+        let wakes = Arc::new(CountWakes::default());
+        let waker = Waker::from(wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        for yielded in 1..=2 {
+            assert_matches!(ferrum_poll_body(&mut stream, &mut cx), Poll::Pending);
+            assert_eq!(reads.get(), yielded * 64);
+            assert_eq!(wakes.0.load(Ordering::Relaxed), yielded);
+        }
+        assert_matches!(
+            ferrum_poll_body(&mut stream, &mut cx),
+            Poll::Ready(Ok(Some(data))) if &*data == b"ab"
+        );
+        assert_matches!(
+            ferrum_poll_body(&mut stream, &mut cx),
+            Poll::Ready(Ok(None))
+        );
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn ferrum_errors_after_an_empty_data_frame_still_surface() {
+        let malformed: [(&str, &'static [u8], Code); 4] = [
+            (
+                "truncated payload",
+                b"\x00\x00\x00\x04b",
+                Code::H3_FRAME_ERROR,
+            ),
+            ("missing payload", b"\x00\x00\x00\x04", Code::H3_FRAME_ERROR),
+            (
+                "truncated frame header",
+                b"\x00\x00\x00",
+                Code::H3_FRAME_ERROR,
+            ),
+            (
+                "SETTINGS on a request stream",
+                b"\x00\x00\x04\x00",
+                Code::H3_FRAME_UNEXPECTED,
+            ),
+        ];
+        for (case, wire, expected) in malformed {
+            let (mut stream, _) = ferrum_body_stream([wire], None);
+            match ferrum_read_body(&mut stream).await {
+                Err(StreamError::ConnectionError(ConnectionError::Local {
+                    error: LocalError::Application { code, .. },
+                })) => assert_eq!(code, expected, "{case}"),
+                other => panic!("{case}: {other:?}"),
+            }
+        }
+
+        // A reset is not the end of the body either.
+        let reset = StreamErrorIncoming::StreamTerminated {
+            error_code: Code::H3_REQUEST_CANCELLED.value(),
+        };
+        let (mut stream, _) = ferrum_body_stream([EMPTY_DATA_FRAME], Some(reset));
+        assert_matches!(
+            ferrum_read_body(&mut stream).await,
+            Err(StreamError::RemoteTerminate { code }) if code == Code::H3_REQUEST_CANCELLED
+        );
+    }
+
     #[tokio::test]
     async fn poll_data_eos_but_buffered_data() {
         let mut recv = FakeRecv::default();
@@ -1169,6 +1345,8 @@ mod tests {
     #[derive(Default)]
     struct FakeRecv {
         chunks: VecDeque<Bytes>,
+        // FERRUM PATCH 007: reported once after the chunks, instead of the end.
+        error: Option<StreamErrorIncoming>,
         poll_count: Rc<Cell<usize>>,
     }
 
@@ -1187,6 +1365,11 @@ mod tests {
             _: &mut Context<'_>,
         ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
             self.poll_count.set(self.poll_count.get() + 1);
+            if self.chunks.is_empty() {
+                if let Some(error) = self.error.take() {
+                    return Poll::Ready(Err(error));
+                }
+            }
             Poll::Ready(Ok(self.chunks.pop_front()))
         }
 

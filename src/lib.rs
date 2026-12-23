@@ -20740,7 +20740,7 @@ pub mod _test_support {
 
     /// Run the H3 CORS preflight end-of-stream proof (issue #6110) exactly as
     /// the dispatcher does, over a stand-in for the request stream's next-DATA
-    /// future (`Ok(None)` is the FIN, `Ok(Some(_))` a DATA frame).
+    /// future (`Ok(None)` is the end of the body, `Ok(Some(_))` a DATA payload).
     pub async fn h3_request_stream_ends_without_data_for_test<F>(
         recv_data: F,
         backend_read_timeout_ms: u64,

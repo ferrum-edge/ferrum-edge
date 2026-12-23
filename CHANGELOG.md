@@ -178,6 +178,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edit of another stream proxy. A TCP listener could relay new connections to the
   backend of the new HTTP proxy, past its HTTP plugins. A listener now also
   refuses new connections and sessions in the short time before it closes.
+- **An empty DATA frame no longer ends an HTTP/3 body (#8236).** RFC 9114 allows
+  a DATA frame of length 0 anywhere in a request or response body. Ferrum read
+  it as the end of the body, with these effects when more data followed:
+  - An upload with a `content-length` was refused as malformed. For any other
+    upload the gateway closed the client's connection with
+    `H3_FRAME_UNEXPECTED`, which also failed the other requests on it. A backend
+    never received a shortened upload as a complete one.
+  - A response from an HTTP/3 backend failed in the same way. Without a
+    `content-length`, and when the rest came later than
+    `backend_read_timeout_ms`, the client instead received the shortened
+    response as a complete one.
+  - A WebSocket or CONNECT-UDP tunnel over HTTP/3 ended.
+  - A CORS preflight with a body behind the empty frame passed as one without a
+    body. On a route with `grpc_method_router`, the `cors` plugin then answered
+    it instead of the `403` that a preflight with a body gets. It was not
+    forwarded to the backend.
+
+  Ferrum now skips these frames and reads on. A single empty DATA frame directly
+  before the end of the body or before trailers already worked and still does.
+  The fix is in the vendored h3 (patch 007).
 
 ## [1.2.1] - 2026-12-23
 

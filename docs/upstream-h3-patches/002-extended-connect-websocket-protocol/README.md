@@ -46,7 +46,7 @@ are still refused exactly as upstream refuses them.
 |---|---|
 | `issue.md` | Bug report for hyperium/h3 (case-sensitive `:protocol` parsing). |
 | `pr-description.md` | PR description for the fix. |
-| `h3-ext-rs.patch` | Unified diff against stock `h3` 0.0.9 (`h3/src/ext.rs`), the first patch in the ordered 002–005 stack. Its tests use a `match`-based parse helper because `InvalidProtocol` has no `Debug`. |
+| `h3-ext-rs.patch` | Unified diff against stock `h3` 0.0.9 (`h3/src/ext.rs`), the first patch in the ordered stack (002–005, then 007). Its tests use a `match`-based parse helper because `InvalidProtocol` has no `Debug`. |
 
 ## Hand-off — how to file the upstream issue + PR
 
@@ -86,7 +86,7 @@ both working:
 
 1. **Update the registry floor.** Bump `h3 = "X.Y.Z"` in `Cargo.toml` to the
    release whose `Protocol::from_str` matches ASCII-case-insensitively.
-2. **Drop the vendored crate** — but ONLY if patches 003, 004, and 005 have
+2. **Drop the vendored crate** — but ONLY if patches 003, 004, 005, and 007 have
    also been retired (co-retirement group `h3-all`):
    - Remove the `h3 = { path = "vendor/h3-0.0.9-ferrum-patched" }` line
      from the `[patch.crates-io]` block in `Cargo.toml` and its mirrors in

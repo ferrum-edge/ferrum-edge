@@ -1241,6 +1241,15 @@ impl Http3ConnectionStream {
         Ok(())
     }
 
+    /// FIN the request direction of a stream opened with `finish_body: false`.
+    pub async fn finish(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        tokio::time::timeout(Duration::from_secs(15), self.stream.finish())
+            .await
+            .map_err(|_| "finish timed out")?
+            .map_err(|e| format!("finish: {e}"))?;
+        Ok(())
+    }
+
     /// Await response headers on this multiplexed stream.
     pub async fn recv_response(
         &mut self,

@@ -56,7 +56,7 @@ the assertion message. It runs in the `Vendored Patch Regressions` job
 |---|---|
 | `issue.md` | Bug/API gap report for hyperium/h3. |
 | `pr-description.md` | PR description for the API addition. |
-| `h3-peek-buffered-trailers.patch` | Unified diff against stock `h3` 0.0.9, stacked on the lower-numbered active patches (apply 002–005 in order). |
+| `h3-peek-buffered-trailers.patch` | Unified diff against stock `h3` 0.0.9, stacked on the lower-numbered active patches (apply 002–005, then 007, in order). |
 
 ## Hand-off - how to file upstream
 
@@ -71,7 +71,7 @@ the assertion message. It runs in the `Vendored Patch Regressions` job
 Once `hyperium/h3` releases a version with equivalent API:
 
 1. Bump the workspace `h3` dependency to that release.
-2. Keep the vendored h3 crate until patches 002, 004, and 005 are also retired (co-retirement group `h3-all`).
+2. Keep the vendored h3 crate until patches 002, 004, 005, and 007 are also retired (co-retirement group `h3-all`).
 3. When all active h3 patches are available upstream, remove the h3 `[patch.crates-io]` entry (root, `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`), regenerate the three lockfiles, and then delete `vendor/h3-0.0.9-ferrum-patched` ([retirement procedure](../../dependency-policy.md#retiring-a-vendored-patch)).
 4. Move this directory under `docs/upstream-h3-patches/_retired/003-peek-buffered-trailers-before-fin/` with a `STATUS.md` noting the upstream merge and release.
 5. Keep Ferrum's delayed-FIN trailer regression tests; they should continue to pass against the registry crate.

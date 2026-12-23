@@ -198,6 +198,10 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([issue](upstream-h3-patches/005-max-buffered-frame-len/issue.md),
   [PR text](upstream-h3-patches/005-max-buffered-frame-len/pr-description.md),
   [patch](upstream-h3-patches/005-max-buffered-frame-len/h3-max-buffered-frame-len.patch))
+- 007 — [an empty DATA frame does not end a body](upstream-h3-patches/007-skip-empty-data-frames/README.md)
+  (upstream [hyperium/h3#372](https://github.com/hyperium/h3/issues/372) /
+  [#373](https://github.com/hyperium/h3/pull/373),
+  [patch](upstream-h3-patches/007-skip-empty-data-frames/h3-skip-empty-data-frames.patch))
 
 ### h3-quinn
 

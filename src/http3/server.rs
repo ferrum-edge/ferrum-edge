@@ -4745,7 +4745,7 @@ async fn handle_h3_request(
         .has(crate::plugin_cache::PluginCapabilities::OMITS_ROUTE_ADMISSION_POLICY)
         .then(|| h3_grpc_intended_refusal_exempts(&req, request_protocol, grpc_web_request, caps));
     // HTTP/3 may carry DATA with no `Content-Length`, so the declared framing
-    // proves nothing: the request stream must also END with no DATA frame,
+    // proves nothing: the request stream must also END with no DATA payload,
     // within a fixed small wait. An exempted preflight is answered by `cors`
     // or refused after the `on_request_received` phase; it is never
     // forwarded upstream.
@@ -12909,7 +12909,7 @@ async fn handle_h3_request(
 /// (not gRPC-Web) of a gRPC-intended route whose view carries a
 /// preflight-answering `cors` instance (`caps`) (issue #6110). The request
 /// DATA frames have not been read yet, so this judges only the declared
-/// framing; the dispatcher then requires the stream to end with no DATA frame
+/// framing; the dispatcher then requires the stream to end with no DATA payload
 /// ([`boxed_h3_request_stream_ends_without_data`]). Evaluated only once a view
 /// is marked.
 fn h3_grpc_intended_refusal_exempts(
@@ -12934,11 +12934,13 @@ fn h3_grpc_intended_refusal_exempts(
 /// FIN with its HEADERS frame, so the wait normally ends at once.
 pub(crate) const H3_PREFLIGHT_END_OF_STREAM_WAIT_MS: u64 = 2_000;
 
-/// Whether the H3 request stream ENDS with no DATA frame: the transport proof
+/// Whether the H3 request stream ENDS with no DATA payload: the transport proof
 /// that an exempted CORS preflight carries no body (issue #6110). HTTP/3 allows
 /// DATA without `Content-Length`, so the declared framing alone is not enough.
-/// `recv_data` is the stream's next-DATA future: `Ok(None)` is the FIN. A DATA
-/// frame (even an empty one), a stream error, or no FIN within
+/// `recv_data` is the stream's next-DATA future: `Ok(None)` is the end of the
+/// body. It reads past empty DATA frames (vendored h3 patch 007), so a stream
+/// with only those before its end carries no body, and a payload behind one is
+/// still seen. A payload, a stream error, or no end within
 /// `min(backend_read_timeout_ms, H3_PREFLIGHT_END_OF_STREAM_WAIT_MS)` (the
 /// fixed cap alone when the route's timeout is `0`) is not proof, and the
 /// preflight is then refused like the rest of the view.
