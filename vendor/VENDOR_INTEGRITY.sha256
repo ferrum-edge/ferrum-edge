@@ -21,7 +21,7 @@ c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4  vendor/dimpl-0
 b11c250576e50c550cd7236eec6464e2058211abfcd2b692bd89086128a13fc5  vendor/dimpl-0.6.1-ferrum-patched/cargo_deny.sh
 d10ea9bda37371ca7dafa463a0d3173b2d6e26ef56014bff09ee059a7ad31572  vendor/dimpl-0.6.1-ferrum-patched/clippy.toml
 e03c98143e694653963665100c2c65b16aa14282f7c3a9462d1e3810ce2fbedf  vendor/dimpl-0.6.1-ferrum-patched/deny.toml
-af5529e30506e7f817f318643b0a3e79e8001e2cc5dd5931f436cdca0202d689  vendor/dimpl-0.6.1-ferrum-patched/src/auto.rs
+e845bae595141e4930183539418123d83e1a3e0968fe47ece3910556c137ee8d  vendor/dimpl-0.6.1-ferrum-patched/src/auto.rs
 75174572a6e844007308215e80c80c496cad69158e01a9f82a919fa78bbebbda  vendor/dimpl-0.6.1-ferrum-patched/src/buffer.rs
 45f8a23d2dbbfcbbc5e0e07ff3131382574f41e04983b135776fdd5e6ad70fcc  vendor/dimpl-0.6.1-ferrum-patched/src/certificate.rs
 bef0fc5667169d83886573b701049bec97bf81a91a31922d3b6351860f0745aa  vendor/dimpl-0.6.1-ferrum-patched/src/config.rs
@@ -81,9 +81,9 @@ d35118493f2a72e59e65efc81e1161dc1ee455c2d5d17d64fbcce3a972cb561a  vendor/dimpl-0
 1d498d8a4e5e315963bb55b1b24a35adaadfc91b3c4617a04c81471d5e216163  vendor/dimpl-0.6.1-ferrum-patched/src/dtls12/mod.rs
 02b0b9d877aeb0f7389d6f7abf03c1343108f94dc32b127422269af4a53d3d29  vendor/dimpl-0.6.1-ferrum-patched/src/dtls12/queue.rs
 f5e39b7260944bdce463d3654d985faa3ec7859655cbec5bc024cda43ba81f55  vendor/dimpl-0.6.1-ferrum-patched/src/dtls12/server.rs
-50415f462ec8902ac648ff05949e61dadb46ba25ec45221726eb2af9bfc2350e  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/client.rs
-5689bce274126626a6ee9e6d91a5ed399b2adb1359417dee869ea90a484e6d57  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/engine.rs
-6c0ca765f1784af55c62a60c1a778920c4f3942995e5f396bcc4f2609865bc3b  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/incoming.rs
+5218ab884582af75b43bb774cef0a4813c2e8e815b5378f26cf98a05ec00ebf5  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/client.rs
+577390a0098679c004085345cf28ce4826ec890cfa005f7135db867f761810b1  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/engine.rs
+f3b97df29e5ecedd5965217adfba4310889dc1af54b6776a65da3d172e9dadad  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/incoming.rs
 99b7ecc4e53290a9bffc2a6e3f7f10614a001396727b3067877323da629bd647  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/certificate.rs
 19d1d9df34d4318f72fd9258ad970581593b01b8a76453b8e29856c890c1f728  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/certificate_verify.rs
 96125f2cb2cc10177a324874ba1419ea3e261e56a20646cdbcde07e74d3594a0  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/client_hello.rs
@@ -98,7 +98,7 @@ ddbe418e40ffb5fcc6bb93e72541c070d0fdf30b8970ed51f75e8d998bf4561c  vendor/dimpl-0
 93a99e3f0ee819b0a8311e63b4cc1992237a1ee89f24a073e6326e2ab9b8e246  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/extensions/supported_versions.rs
 091ac3ecf2abdfb5e73d67a075b1e8b9dcae3b2f2276f59a3804ac7dfb39e59d  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/extensions/use_srtp.rs
 cf1a77ee6009e5479f360d87892c3185ec7647002a82183f9bbca3538a73684e  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/finished.rs
-05d38405cdabedb2fc75913a62ca949421346b3f1ddb891e7af3df543670a4b7  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/handshake.rs
+3ed0c2d8a81aadd38fc533ec5515306812640de201f9fbc9458a171c70f9395e  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/handshake.rs
 6fd0470d1546d5e9de4766a1e022dff3fe6ec07d16e97d7e2a3277029badf6e5  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/id.rs
 757e82954a8ba2b3188d3d9337255fe0454358223597983e537f33fa45fd4764  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/mod.rs
 1db9d8bb156d4873635838b3886cbc6176acee27ad7dcc30c889e4fe6504cb9f  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/record.rs
@@ -106,9 +106,9 @@ cf1a77ee6009e5479f360d87892c3185ec7647002a82183f9bbca3538a73684e  vendor/dimpl-0
 1fc1d0fd0943687b2f514e7417ae6bed61c5a8831767c63cb719fafe233166c0  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/message/wrapped.rs
 bd4d5e738169c73253e4cc1522b1bb06048af71cf4f715d3eb006cc47190e9ae  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/mod.rs
 8f80a4c75fcb6d559c212dbcef8c1019b5fe873b58a4849f0df133805da38073  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/queue.rs
-3bad191ce0e0f3872f1a22ff194383d5918b49a9af5b43ea5a264d4609d0c134  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/server.rs
+67723a5d2354ac8888331e219c7025d45fd80127012f65fc0a8e5bd8055af121  vendor/dimpl-0.6.1-ferrum-patched/src/dtls13/server.rs
 86baeacfb53745cee38cbc156c688ba6a85b06811c78fc8b8c6e382e43bb972d  vendor/dimpl-0.6.1-ferrum-patched/src/error.rs
-6f04dd023d81e96b18a88323c0e76af7897ab86bde38e19fc18fb08e607dc5b6  vendor/dimpl-0.6.1-ferrum-patched/src/lib.rs
+897c99d749654be722af0c75028fba540cacbaf8afdaaae092ee432fee156d6b  vendor/dimpl-0.6.1-ferrum-patched/src/lib.rs
 fae07477be7a08625fc6bdc9d949b08b744ce8d7d0119f3616f56e80ad5ad1d1  vendor/dimpl-0.6.1-ferrum-patched/src/rng.rs
 49caabfeb201e65a21a4f0cb1ef76020030ca985997d4ba063322f0d2889ceba  vendor/dimpl-0.6.1-ferrum-patched/src/time_tricks.rs
 f134d1fb91dc327fed41cf9667be7e44a4413658aff2846d3fb61bfc77e0f5e6  vendor/dimpl-0.6.1-ferrum-patched/src/timer.rs
@@ -119,7 +119,7 @@ a1cb37855f204e083c1cce1de7d20a0eaed0ed3cd2c31ebcab455aea54acd9b2  vendor/dimpl-0
 6400a32ff10d50ae67610c758e66311c85e6d911fb9ade54085b9c3023c7dfbf  vendor/dimpl-0.6.1-ferrum-patched/tests/auto/common.rs
 09e7bc55ff38fd55ac0e8de0d400356357be4e85e1fdddad697600615da0bdbf  vendor/dimpl-0.6.1-ferrum-patched/tests/auto/credential_security.rs
 da6f21a9834e18db2c2179844d881b3b50af36564b10942123294b665353d5ac  vendor/dimpl-0.6.1-ferrum-patched/tests/auto/cross_matrix.rs
-5e82af344984b77082d34361d4f13da85d1591a60ea7f07271e4188a46bfdeb9  vendor/dimpl-0.6.1-ferrum-patched/tests/auto/handshake.rs
+4ef1351176c71c8cfc17ed32eaab657f4331b3a687ecac8efec0fa1444de253b  vendor/dimpl-0.6.1-ferrum-patched/tests/auto/handshake.rs
 47217a596d69d523c7f3b9142fa2aa459d65135fa635dbd6363b2bc43dbb03d9  vendor/dimpl-0.6.1-ferrum-patched/tests/auto/main.rs
 eb201cc10afa5598175ef83a47d8d30db37a28c46c19ac957497af8c35f08adb  vendor/dimpl-0.6.1-ferrum-patched/tests/auto/server_fallback.rs
 dbbc57dab6af51681cb45b57222f84df447d808946836316a51df6f1d97f0c15  vendor/dimpl-0.6.1-ferrum-patched/tests/auto/srtp_offer.rs

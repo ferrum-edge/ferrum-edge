@@ -1804,16 +1804,7 @@ impl DtlsConnection {
                         trace!("DTLS handshake dropped an invalid datagram: {}", e);
                     }
                 }
-                _ = tokio::time::sleep(sleep_dur) => {
-                    if let Some(t) = next_timeout
-                        && Instant::now() >= t
-                    {
-                        if let Err(e) = dtls.handle_timeout(Instant::now()) {
-                            return Err(anyhow::anyhow!("DTLS handshake timeout error: {}", e));
-                        }
-                        next_timeout = None;
-                    }
-                }
+                _ = tokio::time::sleep(sleep_dur) => {}
                 // Defense in depth: ensure the deadline fires even if the
                 // socket recv arm and the dimpl retransmit timer never wake
                 // up (e.g., backend silently drops every datagram).
@@ -1823,6 +1814,15 @@ impl DtlsConnection {
                         connect_timeout.as_millis()
                     ));
                 }
+            }
+
+            // Run a due timer after a received datagram as well, so that a steady
+            // stream of datagrams cannot hold back a retransmission.
+            if next_timeout.is_some_and(|t| Instant::now() >= t) {
+                if let Err(e) = dtls.handle_timeout(Instant::now()) {
+                    return Err(anyhow::anyhow!("DTLS handshake timeout error: {}", e));
+                }
+                next_timeout = None;
             }
 
             // Drain outputs — check for Connected, validate peer cert

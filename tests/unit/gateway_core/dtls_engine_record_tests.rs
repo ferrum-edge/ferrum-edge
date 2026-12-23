@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::crypto::NamedGroup;
+use dimpl::crypto::{
+    Aad, Buf, Cipher, CryptoProvider, Dtls13CipherSuite, HashAlgorithm, NamedGroup, Nonce,
+    SupportedDtls13CipherSuite, TmpBuf, aws_lc_rs,
+};
 use dimpl::{Config, ConfigBuilder, Dtls, DtlsCertificateChain, Output};
 use ferrum_edge::_test_support::{
     dtls_output_buf_size_for_test, dtls_packet_error_is_droppable_for_test,
@@ -34,6 +37,7 @@ const ACK: u8 = 26;
 
 const CLIENT_HELLO: u8 = 1;
 const SERVER_HELLO: u8 = 2;
+const NEW_SESSION_TICKET: u8 = 4;
 const CERTIFICATE: u8 = 11;
 const CERTIFICATE_REQUEST: u8 = 13;
 const CLIENT_KEY_EXCHANGE: u8 = 16;
@@ -906,10 +910,10 @@ fn an_auto_client_still_connects_after_a_cut_off_server_hello() {
         pair.client.tick(pair.now);
 
         let cut_off = server_hello([0x13, 0x01], &[0, 4, 0, EXT_SUPPORTED_VERSIONS as u8, 0, 2]);
-        assert!(
-            pair.client.dtls.handle_packet(&cut_off).is_err(),
-            "the response does not identify a version"
-        );
+        pair.client
+            .dtls
+            .handle_packet(&cut_off)
+            .expect("wait for an answer that tells the version");
 
         pair.connect(|_| Vec::new());
         pair.exchange("connected");
@@ -1398,19 +1402,21 @@ fn a_damaged_client_hello_gives_way_to_its_retransmission() {
 fn a_damaged_server_hello_gives_way_to_its_retransmission() {
     // Damage the length of the session id, or a length in an extension. A
     // DTLS 1.3 server that asks for a cookie does so in a HelloRetryRequest.
-    for (version, use_cookie, damaged) in [
+    for (client, version, use_cookie, damaged) in [
         (Version::Dtls12, false, None),
         (Version::Dtls12, false, Some((EXT_USE_SRTP, 0))),
         (Version::Dtls13, false, None),
         (Version::Dtls13, false, Some((EXT_KEY_SHARE, 2))),
         (Version::Dtls13, true, None),
         (Version::Dtls13, true, Some((EXT_COOKIE, 0))),
-    ] {
-        let name = format!("{version:?}, cookie {use_cookie}, {damaged:?}");
-        let mut pair = Pair::new(version);
-        let builder = Config::builder().use_server_cookie(use_cookie);
-        let config = Arc::new(builder.build().expect("build config"));
-        pair.server = Endpoint::new(version, false, config, certificate_chain(1), pair.now);
+    ]
+    .into_iter()
+    .flat_map(|case| [(case.0, case), (Version::Auto, case)])
+    .map(|(client, (version, use_cookie, damaged))| (client, version, use_cookie, damaged))
+    {
+        let name = format!("{client:?} to {version:?}, cookie {use_cookie}, {damaged:?}");
+        let config = Config::builder().use_server_cookie(use_cookie);
+        let mut pair = Pair::with_config(client, version, config);
         pair.client.tick(pair.now);
         pair.server.tick(pair.now);
         for datagram in pair.client.poll() {
@@ -1537,10 +1543,10 @@ fn a_handshake_recovers_from_the_loss_of_any_one_flight() {
 
 #[test]
 fn a_handshake_recovers_from_the_loss_of_any_one_datagram() {
-    for version in VERSIONS {
+    for (client, server) in ENDPOINTS {
         for lost in 0.. {
-            println!("{version:?}: datagram {lost} is lost");
-            let mut pair = Pair::with_config(version, version, config_builder().mtu(220));
+            println!("{client:?} to {server:?}: datagram {lost} is lost");
+            let mut pair = Pair::with_config(client, server, config_builder().mtu(220));
             let datagrams = Cell::new(0);
             pair.connect_over(&mut lose_datagram(lost, &datagrams));
             if datagrams.get() <= lost {
@@ -1548,6 +1554,167 @@ fn a_handshake_recovers_from_the_loss_of_any_one_datagram() {
                 break;
             }
         }
+    }
+}
+
+/// What an auto-sensing client can meet: a version, and whether the server asks for a
+/// cookie. With DTLS 1.3 it does so in a HelloRetryRequest.
+const SERVERS: [(Version, bool); 5] = [
+    (Version::Dtls12, false),
+    (Version::Dtls12, true),
+    (Version::Dtls13, false),
+    (Version::Dtls13, true),
+    (Version::Auto, false),
+];
+
+/// An auto-sensing client and a server that splits its messages, a ServerHello too,
+/// into very small datagrams.
+fn auto_client_and_splitting_server(server: Version, cookie: bool) -> Pair {
+    let mut pair = Pair::with_config(Version::Auto, server, config_builder());
+    let config = config_builder().use_server_cookie(cookie).mtu(100);
+    let config = Arc::new(config.build().expect("build config"));
+    pair.server = Endpoint::new(server, false, config, certificate_chain(1), pair.now);
+    pair
+}
+
+#[test]
+fn an_auto_client_connects_when_the_first_answer_arrives_out_of_order() {
+    for (server, cookie) in SERVERS {
+        for first in 0_usize.. {
+            println!("{server:?}, cookie {cookie}: datagram {first} arrives first");
+            let mut pair = auto_client_and_splitting_server(server, cookie);
+            let mut parts = 0;
+            pair.connect_over(&mut |side, flight: &mut Vec<Vec<u8>>| {
+                if side == Side::Server && parts == 0 {
+                    parts = flight.len();
+                    flight.rotate_left(first.min(parts - 1));
+                }
+            });
+            if first + 1 >= parts {
+                // A HelloVerifyRequest is too short to be split.
+                assert!(parts > 1 || (server, cookie) == (Version::Dtls12, true));
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn an_auto_client_recovers_from_the_loss_of_a_part_of_the_first_answer() {
+    for (server, cookie) in SERVERS {
+        for lost in 0.. {
+            println!("{server:?}, cookie {cookie}: datagram {lost} is lost");
+            let mut pair = auto_client_and_splitting_server(server, cookie);
+            let datagrams = Cell::new(0);
+            pair.connect_over(&mut lose_datagram(lost, &datagrams));
+            if datagrams.get() <= lost {
+                break;
+            }
+        }
+    }
+}
+
+/// Datagrams from which a client cannot tell the version of the server.
+fn datagrams_without_a_version() -> Vec<(&'static str, Vec<u8>)> {
+    let hello = server_hello([0xC0, 0x2B], &extension_block(&[]));
+    let mut in_a_later_epoch = hello.clone();
+    in_a_later_epoch[4] = 1;
+    let mut later_fragment = hello.clone();
+    later_fragment[21] = 1;
+    let mut long_session_id = hello.clone();
+    long_session_id[HELLO_SESSION_ID] = 0xFF;
+    let cut_off = [0, 4, 0, EXT_SUPPORTED_VERSIONS as u8, 0, 2];
+
+    vec![
+        ("nothing", Vec::new()),
+        ("no record at all", vec![0xFF; 64]),
+        ("the start of a record", hello[..40].to_vec()),
+        ("a later epoch", in_a_later_epoch),
+        ("a later fragment", later_fragment),
+        ("a damaged session id length", long_session_id),
+        ("a cut off extension", server_hello([0x13, 0x01], &cut_off)),
+        (
+            "a later message",
+            handshake_record(CERTIFICATE, 1, 1, &[0; 40]),
+        ),
+        ("a protected record", unified_record(2, 0, &[0x5A; 40])),
+        (
+            "application data",
+            record(APPLICATION_DATA, 1, 1, &[0x5A; 40]),
+        ),
+        ("a ChangeCipherSpec", record(CHANGE_CIPHER_SPEC, 0, 1, &[1])),
+        ("a warning", record(ALERT, 0, 0, &[1, 0])),
+        ("a protected alert", record(ALERT, 1, 0, &[2, 40])),
+    ]
+}
+
+#[test]
+fn an_auto_client_ignores_what_does_not_tell_the_version() {
+    for (name, datagram) in &datagrams_without_a_version() {
+        for (server, cookie) in SERVERS {
+            let name = format!("{name}, {server:?} server, cookie {cookie}");
+            println!("{name}");
+            let config = config_builder().use_server_cookie(cookie);
+            let mut pair = Pair::with_config(Version::Auto, server, config);
+            let mut extra = Some(datagram.clone());
+            pair.run_until(pair.now, &mut |side, flight: &mut Vec<Vec<u8>>| {
+                if side == Side::Server
+                    && let Some(extra) = extra.take()
+                {
+                    flight.insert(0, extra);
+                }
+            });
+            assert!(
+                pair.client.connected && pair.server.connected,
+                "{name}: the genuine answer behind it is used at once"
+            );
+            pair.connect_over(&mut |_, _| {});
+        }
+    }
+}
+
+#[test]
+fn ignored_datagrams_do_not_hold_back_the_client_hello() {
+    let step = Duration::from_millis(10);
+    let send_times = |ignored: &[(&str, Vec<u8>)]| {
+        let mut now = Instant::now();
+        let mut client = Endpoint::client(Version::Auto, now);
+        let mut times = Vec::new();
+        for at in 0..1000 {
+            for (_, datagram) in ignored {
+                client.deliver(datagram);
+            }
+            let (datagrams, deadline) = client.poll_cycle(OUTPUT_BUFFER);
+            times.extend(vec![at; datagrams.len()]);
+            if deadline <= now {
+                client.tick(now);
+            }
+            now += step;
+        }
+        times
+    };
+
+    let undisturbed = send_times(&[]);
+    assert!(undisturbed.len() >= 3, "{undisturbed:?}");
+    assert_eq!(send_times(&datagrams_without_a_version()), undisturbed);
+}
+
+#[test]
+fn a_fatal_alert_ends_the_attempt_to_connect() {
+    for version in [Version::Dtls12, Version::Dtls13, Version::Auto] {
+        let now = Instant::now();
+        let mut client = Endpoint::client(version, now);
+        client.tick(now);
+        assert_eq!(client.poll().len(), 1, "{version:?}: the ClientHello");
+
+        let handshake_failure = record(ALERT, 0, 0, &[2, 40]);
+        let error = client
+            .dtls
+            .handle_packet(&handshake_failure)
+            .expect_err("the server refuses the ClientHello");
+        assert!(error.to_string().contains("fatal alert"), "{error}");
+        assert!(!dtls_packet_error_is_droppable_for_test(&error));
+        client.poll();
     }
 }
 
@@ -1760,6 +1927,31 @@ fn a_key_update_recovers_from_the_loss_of_any_one_flight() {
 }
 
 #[test]
+fn a_key_update_is_answered_without_another_event() {
+    for client_updates in [true, false] {
+        let mut pair = pair_with_key_updates(client_updates, !client_updates);
+        let now = pair.now;
+        let (updating, answering) = if client_updates {
+            (&mut pair.client, &mut pair.server)
+        } else {
+            (&mut pair.server, &mut pair.client)
+        };
+        for _ in 0..KEY_UPDATE_LIMIT {
+            answering.deliver(&seal(updating, b"data"));
+        }
+        updating.tick(now);
+
+        // No time passes, and there is no application data to carry the answer.
+        pair.run_until(now, &mut |_, _| {});
+        for endpoint in [&mut pair.client, &mut pair.server] {
+            assert_ne!(epoch_bits(&seal(endpoint, b"with new keys")), 3);
+        }
+        pair.run_until(now + LONG_AFTER, &mut |_, _| {});
+        pair.exchange_without_timers("much later");
+    }
+}
+
+#[test]
 fn keys_can_be_updated_through_every_value_of_the_epoch_bits() {
     const MESSAGES: usize = 100;
 
@@ -1780,4 +1972,190 @@ fn keys_can_be_updated_through_every_value_of_the_epoch_bits() {
 
     pair.run_until(pair.now + LONG_AFTER, &mut |_, _| {});
     pair.exchange_without_timers("much later");
+}
+
+/// The first cipher suite of the default provider, for a side that sends handshake
+/// messages after the handshake. The engine itself never sends a session ticket.
+#[derive(Debug)]
+struct PostHandshakeSuite;
+
+static POST_HANDSHAKE_SUITES: &[&dyn SupportedDtls13CipherSuite] = &[&PostHandshakeSuite];
+
+impl PostHandshakeSuite {
+    fn suite_in_use() -> &'static dyn SupportedDtls13CipherSuite {
+        aws_lc_rs::default_provider().dtls13_cipher_suites[0]
+    }
+}
+
+impl SupportedDtls13CipherSuite for PostHandshakeSuite {
+    fn suite(&self) -> Dtls13CipherSuite {
+        Self::suite_in_use().suite()
+    }
+
+    fn hash_algorithm(&self) -> HashAlgorithm {
+        Self::suite_in_use().hash_algorithm()
+    }
+
+    fn key_len(&self) -> usize {
+        Self::suite_in_use().key_len()
+    }
+
+    fn iv_len(&self) -> usize {
+        Self::suite_in_use().iv_len()
+    }
+
+    fn tag_len(&self) -> usize {
+        Self::suite_in_use().tag_len()
+    }
+
+    fn create_cipher(&self, key: &[u8]) -> Result<Box<dyn Cipher>, String> {
+        let cipher = Self::suite_in_use().create_cipher(key)?;
+        Ok(Box::new(PostHandshakeCipher(cipher)))
+    }
+
+    fn encrypt_sn(&self, sn_key: &[u8], sample: &[u8; 16]) -> [u8; 16] {
+        Self::suite_in_use().encrypt_sn(sn_key, sample)
+    }
+}
+
+/// Sends application data that starts like a handshake message as one. The type of a
+/// protected record is its last byte before encryption.
+#[derive(Debug)]
+struct PostHandshakeCipher(Box<dyn Cipher>);
+
+impl Cipher for PostHandshakeCipher {
+    fn encrypt(&mut self, plaintext: &mut Buf, aad: Aad, nonce: Nonce) -> Result<(), String> {
+        if let [NEW_SESSION_TICKET | CERTIFICATE_REQUEST, .., content_type] = &mut plaintext[..]
+            && *content_type == APPLICATION_DATA
+        {
+            *content_type = HANDSHAKE;
+        }
+        self.0.encrypt(plaintext, aad, nonce)
+    }
+
+    fn decrypt(&mut self, ciphertext: &mut TmpBuf, aad: Aad, nonce: Nonce) -> Result<(), String> {
+        self.0.decrypt(ciphertext, aad, nonce)
+    }
+}
+
+/// The number of the server's first message after the handshake. ServerHello,
+/// EncryptedExtensions, CertificateRequest, Certificate, CertificateVerify and Finished
+/// come before it.
+const FIRST_AFTER_THE_HANDSHAKE: u16 = 6;
+
+/// A connected DTLS 1.3 pair. `seal` makes a handshake record of what
+/// `message_after_the_handshake` returns.
+fn pair_with_messages_after_the_handshake() -> Pair {
+    let provider = CryptoProvider {
+        dtls13_cipher_suites: POST_HANDSHAKE_SUITES,
+        ..aws_lc_rs::default_provider()
+    };
+    let config = config_builder().with_crypto_provider(provider);
+    let mut pair = Pair::with_config(Version::Dtls13, Version::Dtls13, config);
+    pair.run_until(pair.now + RECOVERY, &mut |_, _| {});
+    assert!(pair.client.connected && pair.server.connected);
+    pair
+}
+
+/// The `n`th message after the handshake, with the body of a session ticket.
+fn message_after_the_handshake(msg_type: u8, n: u16) -> Vec<u8> {
+    // Lifetime, age_add, no nonce, a ticket of one byte and no extensions.
+    let ticket = [0, 0, 0, 60, 0, 0, 0, 0, 0, 0, 1, 42, 0, 0];
+    let message_seq = FIRST_AFTER_THE_HANDSHAKE + n;
+    handshake_record(msg_type, 0, message_seq, &ticket)[13..].to_vec()
+}
+
+#[test]
+fn a_client_acknowledges_session_tickets_and_goes_on() {
+    let mut pair = pair_with_messages_after_the_handshake();
+    let ticket = |n| message_after_the_handshake(NEW_SESSION_TICKET, n);
+
+    // What the server sends in one datagram, one record each, and whether the client
+    // has something to acknowledge.
+    for (name, records, acknowledged) in [
+        ("a ticket", vec![ticket(0)], true),
+        ("the same ticket again", vec![ticket(0)], true),
+        ("a repeated and a new one", vec![ticket(0), ticket(1)], true),
+        (
+            "a repeated and a new one in one record",
+            vec![[ticket(1), ticket(2)].concat()],
+            true,
+        ),
+        ("one that is early", vec![ticket(4)], false),
+        ("the one before it", vec![ticket(3)], true),
+        ("all of them again", (0..5).map(ticket).collect(), true),
+        ("the next one", vec![ticket(5)], true),
+    ] {
+        for record in &records {
+            pair.server
+                .dtls
+                .send_application_data(record)
+                .expect("send a ticket");
+        }
+        let datagrams = pair.server.poll();
+        assert_eq!(datagrams.len(), 1, "{name}");
+        pair.client
+            .dtls
+            .handle_packet(&datagrams[0])
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let answer = pair.client.poll();
+        assert_eq!(answer.len(), usize::from(acknowledged), "{name}");
+        for datagram in &answer {
+            pair.server.deliver(datagram);
+        }
+    }
+    assert!(pair.client.app_data.is_empty(), "tickets are not delivered");
+    assert!(pair.server.app_data.is_empty());
+
+    pair.exchange_without_timers("after the tickets");
+    pair.run_until(pair.now + LONG_AFTER, &mut |_, _| {});
+    pair.exchange_without_timers("much later");
+}
+
+#[test]
+fn session_tickets_behind_application_data_do_not_fill_the_receive_queue() {
+    const MESSAGES: u16 = 100;
+
+    let mut pair = pair_with_messages_after_the_handshake();
+    for n in 0..MESSAGES {
+        for message in [
+            b"data".to_vec(),
+            message_after_the_handshake(NEW_SESSION_TICKET, n),
+        ] {
+            pair.server
+                .dtls
+                .send_application_data(&message)
+                .expect("send application data");
+        }
+        let datagrams = pair.server.poll();
+        assert_eq!(datagrams.len(), 1, "both share a datagram");
+        pair.client.deliver(&datagrams[0]);
+        pair.client.poll();
+    }
+    assert_eq!(pair.client.app_data, vec![b"data"; usize::from(MESSAGES)]);
+    pair.exchange_without_timers("after the tickets");
+}
+
+#[test]
+fn other_messages_after_the_handshake_are_refused_without_an_answer() {
+    let mut pair = pair_with_messages_after_the_handshake();
+    let request = message_after_the_handshake(CERTIFICATE_REQUEST, 0);
+    let ticket = message_after_the_handshake(NEW_SESSION_TICKET, 0);
+    let to_client = seal(&mut pair.server, &request);
+    // Only a server issues tickets.
+    let to_server = seal(&mut pair.client, &ticket);
+
+    for (endpoint, datagram) in [(&mut pair.client, to_client), (&mut pair.server, to_server)] {
+        let error = endpoint
+            .dtls
+            .handle_packet(&datagram)
+            .expect_err("refuse the message");
+        assert!(
+            matches!(error, dimpl::Error::RenegotiationAttempt),
+            "{error}"
+        );
+        assert!(dtls_packet_error_is_droppable_for_test(&error));
+        assert!(endpoint.poll().is_empty(), "nothing to acknowledge");
+    }
+    pair.exchange_without_timers("the session goes on");
 }
