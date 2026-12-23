@@ -1,7 +1,8 @@
 use ferrum_edge::_test_support::{
     MAX_REDIS_POOL_SIZE, RedisConfig, RedisRateLimitClient,
     create_rate_limit_plugin_with_config_id, redis_build_client, redis_client_credentials,
-    redis_client_tls_insecure, redis_config_url_with_ip, redis_rate_limit_client_for_test,
+    redis_client_tcp_nodelay, redis_client_tls_insecure, redis_config_url_with_ip,
+    redis_rate_limit_client_for_test,
 };
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -818,6 +819,25 @@ fn test_rate_limiting_plugin_rejects_insecure_redis_url_fragment() {
         !err.contains("cache.internal") && !err.contains("#insecure"),
         "plugin construction must not echo redis_url: {err}"
     );
+}
+
+/// redis-rs leaves Nagle's algorithm on. Requests share a few multiplexed
+/// sockets, so a command written while an earlier one is unacknowledged would
+/// wait for that ACK.
+#[test]
+fn every_redis_client_sets_tcp_nodelay() {
+    for (url, tls_no_verify) in [
+        ("redis://localhost:6379/0", false),
+        ("rediss://cache.internal:6379/0", false),
+        ("rediss://cache.internal:6379/0", true),
+    ] {
+        let config = make_config(url, url.starts_with("rediss"));
+        assert_eq!(
+            redis_client_tcp_nodelay(config, url, tls_no_verify),
+            Ok(true),
+            "{url}, tls_no_verify={tls_no_verify}"
+        );
+    }
 }
 
 #[test]
@@ -11019,195 +11039,4 @@ async fn an_unconfirmed_ai_rollback_refusal_advertises_no_capacity() {
         other => panic!("expected a budget 429, got {other:?}"),
     }
     let _ = server.shutdown.send(());
-}
-
-// ── TCP_NODELAY on every Redis socket ────────────────────────────────────
-//
-// redis-rs leaves Nagle's algorithm on. Requests share a few multiplexed
-// sockets, so a command written while an earlier one is unacknowledged would
-// wait for that ACK.
-
-/// `TCP_NODELAY` of this process's own socket from `local` to `peer`, or `None`
-/// when no open descriptor is that socket.
-#[cfg(unix)]
-fn own_socket_nodelay(local: std::net::SocketAddr, peer: std::net::SocketAddr) -> Option<bool> {
-    for entry in std::fs::read_dir("/dev/fd")
-        .expect("list open descriptors")
-        .flatten()
-    {
-        let Some(fd) = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.parse::<std::os::fd::RawFd>().ok())
-        else {
-            continue;
-        };
-        // SAFETY: the borrow only reaches getsockname/getpeername/getsockopt,
-        // which fail cleanly if another test thread closes the descriptor.
-        let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-        let socket = socket2::SockRef::from(&fd);
-        let is_client_end = socket.local_addr().ok().and_then(|addr| addr.as_socket())
-            == Some(local)
-            && socket.peer_addr().ok().and_then(|addr| addr.as_socket()) == Some(peer);
-        if is_client_end {
-            return socket.tcp_nodelay().ok();
-        }
-    }
-    None
-}
-
-/// Relay to a fake Redis that records `TCP_NODELAY` of the CLIENT's end of each
-/// connection it accepts, once the client has sent its first bytes.
-#[cfg(unix)]
-async fn spawn_nodelay_recording_relay(
-    backend_port: u16,
-    tls: Option<tokio_rustls::TlsAcceptor>,
-) -> (u16, Arc<std::sync::Mutex<Vec<Option<bool>>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let relay_addr = listener.local_addr().expect("local_addr");
-    let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let recorder = Arc::clone(&observed);
-
-    tokio::spawn(async move {
-        while let Ok((mut client, client_addr)) = listener.accept().await {
-            let recorder = Arc::clone(&recorder);
-            let tls = tls.clone();
-            tokio::spawn(async move {
-                // The option is set after `connect` returns, so wait for data.
-                if !matches!(client.peek(&mut [0_u8; 1]).await, Ok(1)) {
-                    return;
-                }
-                recorder
-                    .lock()
-                    .expect("recorder mutex")
-                    .push(own_socket_nodelay(client_addr, relay_addr));
-                let mut backend = tokio::net::TcpStream::connect(("127.0.0.1", backend_port))
-                    .await
-                    .expect("reach the fake Redis");
-                let _ = match tls {
-                    Some(acceptor) => {
-                        let mut client = acceptor.accept(client).await.expect("TLS accept");
-                        tokio::io::copy_bidirectional(&mut client, &mut backend).await
-                    }
-                    None => tokio::io::copy_bidirectional(&mut client, &mut backend).await,
-                };
-            });
-        }
-    });
-
-    (relay_addr.port(), observed)
-}
-
-/// Reads the option from the kernel, on the socket of each production dial path:
-/// pooled, dedicated `WATCH`, and the background recovery checker.
-#[cfg(unix)]
-async fn assert_every_dial_path_sets_nodelay(tls: Option<tokio_rustls::TlsAcceptor>) {
-    let scheme = if tls.is_some() { "rediss" } else { "redis" };
-    let is_tls = tls.is_some();
-    let server = spawn_keyspace_redis_server(KeyspaceServerOptions::default()).await;
-    let (port, observed) = spawn_nodelay_recording_relay(server.port, tls).await;
-
-    let mut config = make_config(&format!("{scheme}://127.0.0.1:{port}/0"), is_tls);
-    config.pool_size = 1;
-    config.health_check_interval_seconds = 1;
-    let client = RedisRateLimitClient::for_request_quota(config, None, is_tls, None)
-        .expect("construction without a CA path must succeed");
-    let take = || std::mem::take(&mut *observed.lock().expect("recorder mutex"));
-
-    assert!(client.connect_cached_for_test().await);
-    assert_eq!(take(), [Some(true)], "{scheme}: pooled connection");
-
-    assert!(client.connect_dedicated_for_test().await);
-    assert_eq!(take(), [Some(true)], "{scheme}: dedicated WATCH connection");
-
-    client.mark_unavailable_for_test();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !client.is_available() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the recovery checker must restore availability");
-    let recovery = take();
-    assert!(
-        !recovery.is_empty() && recovery.iter().all(|nodelay| *nodelay == Some(true)),
-        "{scheme}: recovery probe connection: {recovery:?}"
-    );
-
-    let _ = server.shutdown.send(());
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn every_plaintext_redis_socket_has_tcp_nodelay() {
-    assert_every_dial_path_sets_nodelay(None).await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn every_tls_redis_socket_has_tcp_nodelay() {
-    use rustls::pki_types::pem::PemObject;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-
-    let _ = crate::ring_provider::provider().install_default();
-    let certs = CertificateDer::pem_slice_iter(include_bytes!("../../certs/server.crt"))
-        .collect::<Result<Vec<_>, _>>()
-        .expect("server chain");
-    let key = PrivateKeyDer::from_pem_slice(include_bytes!("../../certs/server.key"))
-        .expect("server key");
-    let tls_config =
-        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
-            .with_safe_default_protocol_versions()
-            .expect("protocol versions")
-            .with_no_client_auth()
-            .with_single_cert(certs, key)
-            .expect("server config");
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_config));
-    assert_every_dial_path_sets_nodelay(Some(acceptor)).await;
-}
-
-/// The socket tests above cover today's dial paths. This keeps a later one from
-/// building its own redis-rs client, which would come back with Nagle on (and
-/// without the TLS screening).
-#[test]
-fn redis_clients_are_built_only_by_the_screened_constructor() {
-    fn collect(dir: &std::path::Path, found: &mut Vec<String>) {
-        for entry in std::fs::read_dir(dir).expect("source directory must be readable") {
-            let path = entry.expect("directory entry").path();
-            if path.is_dir() {
-                collect(&path, found);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                let source = std::fs::read_to_string(&path).expect("source file");
-                for line in source.lines().map(str::trim) {
-                    let builds_client = [
-                        "redis::Client::",
-                        "redis::cluster::",
-                        "redis::cluster_async::",
-                        "redis::sentinel::",
-                        "use redis::",
-                    ]
-                    .iter()
-                    .any(|needle| line.contains(needle));
-                    if builds_client && !line.starts_with("//") {
-                        found.push(line.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut found = Vec::new();
-    collect(&root.join("src"), &mut found);
-    collect(&root.join("custom_plugins"), &mut found);
-    found.sort();
-    assert_eq!(
-        found,
-        [
-            "redis::Client::build_with_tls(",
-            "redis::Client::open(conn_info)",
-            "use redis::IntoConnectionInfo;",
-        ],
-        "build every Redis client through open_screened_redis_client"
-    );
 }

@@ -8820,6 +8820,17 @@ pub mod _test_support {
         }
     }
 
+    /// Whether the client built from `config + url` sets `TCP_NODELAY`.
+    pub fn redis_client_tcp_nodelay(
+        config: RedisConfig,
+        url: &str,
+        tls_no_verify: bool,
+    ) -> Result<bool, String> {
+        let client = RedisRateLimitClient::new(config, None, tls_no_verify, None)?;
+        let redis_client = client.build_client(url).map_err(|e| e.to_string())?;
+        Ok(redis_client.get_connection_info().tcp_settings().nodelay())
+    }
+
     /// A request-quota client: the kind that screens `TIME` on every connection
     /// and charges the shared sub-bucket ladder.
     pub fn redis_rate_limit_client_for_test(config: RedisConfig) -> RedisRateLimitClient {

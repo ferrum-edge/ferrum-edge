@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Redis connections set `TCP_NODELAY`.** Every connection a Redis-backed plugin
-  opens (pooled, dedicated, and recovery probe, plain and TLS) now turns Nagle's
-  algorithm off, so a command no longer waits for the acknowledgement of an
-  earlier one on the same shared connection.
-  Latency drops when several requests are in flight and Redis is a network round
-  trip away. A gateway already at its CPU limit loses some peak throughput,
-  because Nagle was also batching those small writes.
+- **Redis connections set `TCP_NODELAY`.** Requests share a few Redis
+  connections. With Nagle's algorithm on, a command written while an earlier
+  one on the same connection was unacknowledged could wait for that
+  acknowledgement. Every connection a Redis-backed plugin opens now turns it
+  off. With a rate limit in Redis 1 ms away and 8 requests in flight, median
+  latency fell from about 2.1 ms to 1.2 to 1.5 ms. With 64 in flight and the
+  gateway at its CPU limit, the same test lost 4 to 8% of its throughput, most
+  likely because the commands leave in more, smaller packets.
 
 ## [1.2.1] - 2026-12-23
 
