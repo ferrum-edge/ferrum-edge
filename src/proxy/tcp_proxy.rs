@@ -6123,7 +6123,14 @@ async fn handle_tcp_connection_inner(
             // only path for TLS backends. Never splice a TLS stream that the
             // kernel does not own.
             let tls_stream = *tls_stream;
-            let buf_size = adaptive_buffer.get_buffer_size(&proxy.namespace, proxy_id);
+            let buf_size = match &backend_stream {
+                BackendStream::Tls(_) => {
+                    adaptive_buffer.get_tls_relay_buffer_size(&proxy.namespace, proxy_id)
+                }
+                BackendStream::Plain(_) => {
+                    adaptive_buffer.get_buffer_size(&proxy.namespace, proxy_id)
+                }
+            };
             // Wrap the frontend leg when the session carries an authorization
             // deadline. Expiry surfaces to the relay as an ordinary client-side
             // transport failure, so byte counters, first-failure attribution,

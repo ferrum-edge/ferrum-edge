@@ -2165,6 +2165,8 @@ pub(crate) async fn handle_h3_websocket(
         request_path: original_request_path.clone(),
         handshake_status_code: 200,
         listen_port: crate::proxy::websocket_session_listen_port(&ctx, true, &state.env_config),
+        // The client side is QUIC, not a rustls stream.
+        tls_on_both_sides: false,
         connection_id: ws_conn_id,
         consumer_username: ctx.effective_identity().map(str::to_owned),
         principal_origin: ctx.principal_origin(),

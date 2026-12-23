@@ -19851,6 +19851,7 @@ async fn handle_websocket_request_authenticated(
         request_path: original_request_path.clone(),
         handshake_status_code: ws_status_code,
         listen_port,
+        tls_on_both_sides: is_tls && matches!(proxy.backend_scheme, Some(BackendScheme::Https)),
         // Same admission ID passed into the relay / on_ws_frame so disconnect
         // hooks (including upgrade-handoff failure below) correlate without a
         // per-frame lookup map.
@@ -22566,6 +22567,9 @@ pub struct WsSessionMeta {
     /// Successful handshake status (`101` for HTTP/1.1, `200` for Extended CONNECT).
     pub handshake_status_code: u16,
     pub listen_port: u16,
+    /// Whether rustls encrypts both the client and the backend side. It limits
+    /// the copy buffer of the raw tunnel.
+    pub tls_on_both_sides: bool,
     /// Process-local accepted session ID allocated at upgrade admission and
     /// preserved through every teardown path that builds `WsDisconnectContext`.
     /// Same value as the `connection_id` argument to `on_ws_frame` / the relay.
@@ -25063,7 +25067,11 @@ where
             .await;
             return Ok(());
         }
-        let buf_size = adaptive_buffer.get_buffer_size(&session_meta.namespace, proxy_id);
+        let buf_size = if session_meta.tls_on_both_sides {
+            adaptive_buffer.get_tls_relay_buffer_size(&session_meta.namespace, proxy_id)
+        } else {
+            adaptive_buffer.get_buffer_size(&session_meta.namespace, proxy_id)
+        };
         // With the WebSocket idle timeout disabled, pass a non-zero relay cap
         // so the shared TCP relay uses its direction-tracking path instead of
         // Tokio's opaque fast path. That preserves per-direction byte counters

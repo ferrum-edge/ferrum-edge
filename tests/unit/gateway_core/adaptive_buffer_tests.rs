@@ -147,6 +147,55 @@ fn test_independent_proxy_state() {
     assert_eq!(tracker.get_buffer_size(NS, "proxy-2"), 256 * 1024); // Tier 3
 }
 
+#[test]
+fn tls_relays_adapt_up_to_64_kib() {
+    let bulk_buffers = |buffer_enabled, min, max, default| {
+        let tracker =
+            AdaptiveBufferTracker::new(buffer_enabled, false, 300, min, max, default, 6000);
+        tracker.record_connection(NS, "bulk", 10 * 1024 * 1024);
+        (
+            tracker.get_buffer_size(NS, "bulk"),
+            tracker.get_tls_relay_buffer_size(NS, "bulk"),
+        )
+    };
+    const KIB: usize = 1024;
+    assert_eq!(
+        bulk_buffers(true, 8 * KIB, 256 * KIB, 64 * KIB),
+        (256 * KIB, 64 * KIB)
+    );
+    // The operator's own limits still apply, in both directions.
+    assert_eq!(
+        bulk_buffers(true, 128 * KIB, 256 * KIB, 128 * KIB),
+        (256 * KIB, 128 * KIB)
+    );
+    assert_eq!(
+        bulk_buffers(true, 8 * KIB, 32 * KIB, 32 * KIB),
+        (32 * KIB, 32 * KIB)
+    );
+    assert_eq!(
+        bulk_buffers(false, 8 * KIB, 256 * KIB, 256 * KIB),
+        (256 * KIB, 256 * KIB)
+    );
+}
+
+#[test]
+fn tls_relays_use_the_same_smaller_tiers() {
+    let tracker = AdaptiveBufferTracker::new(true, false, 300, 8192, 262_144, 65_536, 6000);
+    assert_eq!(tracker.get_tls_relay_buffer_size(NS, "unseen"), 64 * 1024);
+    for (id, bytes) in [
+        ("small", 2 * 1024),
+        ("medium", 100 * 1024),
+        ("large", 1024 * 1024),
+    ] {
+        tracker.record_connection(NS, id, bytes);
+        assert_eq!(
+            tracker.get_tls_relay_buffer_size(NS, id),
+            tracker.get_buffer_size(NS, id),
+            "{id}"
+        );
+    }
+}
+
 // ── Batch limit tests ───────────────────────────────────────────────────────
 
 #[test]
