@@ -4242,8 +4242,10 @@ async fn handle_tcp_connection_inner(
     // An edit can turn this proxy into an HTTP or UDP proxy. The listener runs
     // until the reconcile closes it; do not relay raw TCP to the backend of the
     // new proxy in the meantime, past its HTTP plugins.
-    let scheme = proxy.effective_scheme();
-    if !scheme.is_stream() || scheme.is_udp() {
+    if !matches!(
+        proxy.effective_scheme(),
+        BackendScheme::Tcp | BackendScheme::Tcps
+    ) {
         return Err(anyhow::anyhow!(
             "Proxy {proxy_namespace}/{proxy_id} is no longer a TCP proxy"
         ));

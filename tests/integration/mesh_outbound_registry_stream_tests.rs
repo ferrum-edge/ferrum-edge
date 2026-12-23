@@ -595,7 +595,7 @@ async fn tcp_listener_refuses_a_proxy_that_became_http() {
 
     let (listen_port, shutdown_tx, join, _metrics) = spawn_tcp_listener_for_proxy_with_retry(
         |port| edited_into_http(tcp_proxy(port, backend_port)),
-        |_| ferrum_edge::modes::mesh::outbound_enforcement::empty_slot(),
+        |_| empty_slot(),
     )
     .await;
 
@@ -629,7 +629,7 @@ async fn udp_listener_refuses_a_proxy_that_became_http() {
 
     let (listen_port, shutdown_tx, join) = spawn_udp_listener_for_proxy_with_retry(
         |port| edited_into_http(udp_proxy(port, backend_port)),
-        |_| ferrum_edge::modes::mesh::outbound_enforcement::empty_slot(),
+        |_| empty_slot(),
     )
     .await;
 
