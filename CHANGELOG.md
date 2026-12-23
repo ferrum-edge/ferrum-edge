@@ -17,7 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   poll. Bursts share polls, and a long poll is followed by a longer pause, so a
   bulk load does not turn into back-to-back reloads. Writes taken by another
   control plane, direct database writes, and writes sent with `?apply=async`
-  still wait for the tick. See
+  still wait for the tick. Each request can now reach the data planes on its
+  own: a route created in one request and secured in the next is served without
+  its plugin for a couple of seconds. Send resources that belong together in one
+  `POST /batch` or API spec, or use `?apply=async` on all but the last request.
+  See
   [How soon an admin write reaches the data planes](docs/cp_dp_mode.md#how-soon-an-admin-write-reaches-the-data-planes).
 
 ## [1.2.1] - 2026-12-23

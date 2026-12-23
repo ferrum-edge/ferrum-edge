@@ -975,13 +975,11 @@ async fn deferred_without_poll_loop_stays_plain_success_and_status_is_absent() {
     assert_eq!(status, 404, "{body}");
 }
 
-/// A control plane has no live apply to wait for: every kind of committed
-/// mutation answers as it does without a poll loop and raises one wake, and a
-/// deferred, refused, or read request raises none.
-#[tokio::test]
-async fn control_plane_mutations_wake_the_poll_loop_once_and_do_not_wait() {
-    let (store, _tmp) = sqlite_store().await;
-    let wake = Arc::new(ConfigChangeWakeSignal::new());
+/// The admin state of a control plane that serves the default namespace.
+fn control_plane_state(
+    store: Arc<DatabaseStore>,
+    wake: &Arc<ConfigChangeWakeSignal>,
+) -> AdminState {
     let mut state = live_admin_state(
         store,
         proxy_state(),
@@ -992,7 +990,17 @@ async fn control_plane_mutations_wake_the_poll_loop_once_and_do_not_wait() {
         scope: CpScope::Single(default_namespace()),
         signal: wake.clone(),
     });
-    let (base, _shutdown) = start_admin(state).await;
+    state
+}
+
+/// A control plane has no live apply to wait for: every kind of committed
+/// mutation answers as it does without a poll loop and raises one wake, and a
+/// deferred, refused, or read request raises none.
+#[tokio::test]
+async fn control_plane_mutations_wake_the_poll_loop_once_and_do_not_wait() {
+    let (store, _tmp) = sqlite_store().await;
+    let wake = Arc::new(ConfigChangeWakeSignal::new());
+    let (base, _shutdown) = start_admin(control_plane_state(store, &wake)).await;
     let token = admin_token();
 
     let proxy = |listen_path: &str| {
@@ -1073,6 +1081,74 @@ async fn control_plane_mutations_wake_the_poll_loop_once_and_do_not_wait() {
     )
     .await;
     assert_eq!(status, 404, "{body}");
+}
+
+/// An unconditional restore commits its clear before its import, so a poll that
+/// another write wakes can publish the gap. A restore that succeeded and one
+/// that was rolled back both wake the control plane; an incomplete rollback does
+/// not, and a rollback in database mode still raises no wake.
+#[tokio::test]
+async fn control_plane_restore_wakes_the_poll_loop_on_success_and_after_a_rollback() {
+    async fn restore(base: &str, query: &str, proxy_id: &str) -> (u16, Value) {
+        let mut proxy = proxy_payload("/restored");
+        proxy["id"] = json!(proxy_id);
+        let (status, _headers, body) = admin_request(
+            reqwest::Method::POST,
+            base,
+            &format!("/restore?confirm=true{query}"),
+            &admin_token(),
+            Some(&json!({"proxies": [proxy]})),
+        )
+        .await;
+        (status, body)
+    }
+    let (store, _tmp) = sqlite_store().await;
+    let fail_insert_of = async |proxy_id: &str| {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER \"fail_{proxy_id}\" BEFORE INSERT ON proxies \
+             WHEN NEW.id = '{proxy_id}' \
+             BEGIN SELECT RAISE(FAIL, 'injected persistence failure'); END"
+        )))
+        .execute(&store.pool())
+        .await
+        .expect("install the fault trigger");
+    };
+
+    let wake = Arc::new(ConfigChangeWakeSignal::new());
+    let (base, _shutdown) = start_admin(control_plane_state(store.clone(), &wake)).await;
+
+    let (status, body) = restore(&base, "", "kept").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(wake.signals_total(), 1, "a successful restore");
+    let (status, body) = restore(&base, "&apply=async", "kept").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(wake.signals_total(), 1, "a deferred restore");
+
+    fail_insert_of("refused").await;
+    let (status, body) = restore(&base, "", "refused").await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["rollback"], "completed", "{body}");
+    assert_eq!(wake.signals_total(), 2, "a rolled-back restore");
+
+    let apply = Arc::new(RuntimeConfigApply::at_epoch(default_namespace(), 0, 0));
+    let (database_base, _database_shutdown) = start_admin(live_admin_state(
+        store.clone(),
+        proxy_state(),
+        apply.clone(),
+    ))
+    .await;
+    let (status, body) = restore(&database_base, "", "refused").await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["rollback"], "completed", "{body}");
+    assert_eq!(apply.wake_signal().signals_total(), 0, "database mode");
+
+    // The replay of the snapshot now fails as well. This leaves the namespace
+    // fenced, so it runs last.
+    fail_insert_of("kept").await;
+    let (status, body) = restore(&base, "", "refused").await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(body["rollback"], "incomplete", "{body}");
+    assert_eq!(wake.signals_total(), 2, "an incomplete rollback");
 }
 
 #[tokio::test]

@@ -10551,8 +10551,9 @@ components:
         as the synchronous success body. Prove convergence with
         `GET /config/apply-status` using the `X-Ferrum-Config-Cursor` header.
         Only returned in database mode when this process serves the written
-        namespace; otherwise `?apply=async` is a no-op and the synchronous
-        success status is returned.
+        namespace; otherwise the synchronous success status is returned. On a
+        control plane `?apply=async` still leaves the change to the next
+        `FERRUM_DB_POLL_INTERVAL` tick instead of waking the poll loop.
       headers:
         X-Ferrum-Config-Cursor:
           $ref: "#/components/headers/X-Ferrum-Config-Cursor"

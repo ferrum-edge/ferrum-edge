@@ -856,6 +856,10 @@ async fn test_cp_admin_write_reaches_the_dp_without_a_poll_tick() {
 
     create_route("/single").await;
     wait_until_served("/single").await;
+    // The data plane can serve the route before the poll's log line is captured.
+    cp.wait_for_captured_output(|log| log.contains(PUBLISHED), Duration::from_secs(10))
+        .await
+        .expect("control plane log");
     let polls_before = published_polls();
     assert!(polls_before >= 1, "the woken poll must be logged");
 

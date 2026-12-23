@@ -622,6 +622,22 @@ impl AdminState {
         false
     }
 
+    /// Wake a control plane's poll loop after a failed restore was rolled back.
+    /// The restore's clear and import commit separately, so a poll that another
+    /// write woke may have published the gap between them, and the error
+    /// response skips [`Self::complete_live_config_mutation_after_commit`].
+    /// `?apply=async` does not suppress this wake: it repairs what the data
+    /// planes hold rather than publishing the client's change. The caller still
+    /// holds its pins, which can only delay a reconnect until it returns. A
+    /// no-op outside control-plane mode.
+    fn wake_control_plane_after_rollback(&self, namespace: &str) {
+        if let Some(AdminWriteApply::Wake { scope, signal }) = self.runtime_config_apply.as_ref()
+            && scope.includes(namespace)
+        {
+            signal.signal();
+        }
+    }
+
     /// After a config-database mutation commits, capture the covering
     /// `config_changes` watermark from the **same pinned write topology**
     /// that just persisted the row (issue #3926).
@@ -9641,6 +9657,12 @@ async fn finish_failed_restore(
         log_audit_enqueue_failure(&error);
     }
 
+    // An incomplete rollback gets no wake: a half-restored namespace must not
+    // reach the data planes any sooner than the periodic poll takes it there.
+    if rollback_status == "completed" {
+        state.wake_control_plane_after_rollback(namespace);
+    }
+
     let error_message = match rollback_status {
         "completed" => "Restore failed; restore rolled back and prior config retained",
         // "incomplete"
@@ -9749,6 +9771,10 @@ async fn finish_failed_restore_after_intervening_clear(
     .with_outcome(audit::AuditOutcome::Failure);
     if let Err(error) = audit::record(state.admin_audit_enabled, db, event).await {
         log_audit_enqueue_failure(&error);
+    }
+
+    if rollback_status == "completed" {
+        state.wake_control_plane_after_rollback(namespace);
     }
 
     let mut response = json!({

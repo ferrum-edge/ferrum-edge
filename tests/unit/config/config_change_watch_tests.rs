@@ -251,8 +251,6 @@ async fn admin_immediate_signal_skips_rejected_delta_backoff() {
     );
 }
 
-// ── Bounded reconnect backoff ────────────────────────────────────────────────
-
 // ── Control-plane admin-write pacing ─────────────────────────────────────────
 
 /// Drives the pacer exactly as the control-plane poll loop does, with a poll
@@ -362,6 +360,8 @@ async fn a_paced_admin_wake_never_runs_later_than_the_tick_it_replaces() {
         );
     }
 }
+
+// ── Bounded reconnect backoff ────────────────────────────────────────────────
 
 #[test]
 fn watch_backoff_starts_at_initial_doubles_and_caps() {

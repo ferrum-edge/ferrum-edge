@@ -544,8 +544,10 @@ pub const ADMIN_WRITE_POLL_DEBOUNCE: Duration = Duration::from_millis(250);
 /// which the poll's own duration does not show.
 pub const ADMIN_WRITE_POLL_MIN_GAP: Duration = Duration::from_secs(2);
 
-/// Idle time after a poll, as a multiple of how long that poll took: woken
-/// polls may use at most a tenth of the time.
+/// Idle time after a poll, as a multiple of how long that poll took: loading and
+/// publishing for woken polls use at most a tenth of the time. Sending is not
+/// counted. Each data plane's stream does it after the poll has ended, so
+/// continuous full reloads still send a full snapshot every few seconds.
 const ADMIN_WRITE_POLL_GAP_FACTOR: u32 = 9;
 
 /// Paces a control plane's poll loop between periodic ticks and admin-write

@@ -509,12 +509,14 @@ request that already committed stays committed if a later one fails. Keep
 resources that must be installed together (a proxy, its upstream, and its
 plugins) in the same request.
 
-For large-scale provisioning, send resources in chunks rather than one massive request (the request body limit is 1 MiB). About 100 resources per request balances throughput and memory use. In `database` mode, add `?apply=async` to each chunk and wait once on the last returned cursor with `GET /config/apply-status` to avoid one live reload per request (see [Deferred apply](admin_api.md#deferred-apply-for-bulk-provisioning-applyasync)):
+For large-scale provisioning, send resources in chunks rather than one massive request (the request body limit is 1 MiB). About 100 resources per request balances throughput and memory use. Add `?apply=async` to every chunk but the last to avoid one live reload per request in `database` mode, and repeated polls and broadcasts on a control plane. The last chunk then makes the whole load live: `database` mode waits for it, and a control plane [polls and broadcasts soon after it](cp_dp_mode.md#how-soon-an-admin-write-reaches-the-data-planes). In `database` mode you can instead defer every chunk and wait once on the last returned cursor with `GET /config/apply-status` (see [Deferred apply](admin_api.md#deferred-apply-for-bulk-provisioning-applyasync)):
 
 ```bash
 # Example: create 3,000 consumers in 30 batch requests
 for chunk in $(seq 0 100 2900); do
-  curl -s -X POST http://localhost:9000/batch \
+  apply=async
+  [ "$chunk" -eq 2900 ] && apply=sync
+  curl -s -X POST "http://localhost:9000/batch?apply=$apply" \
     -H "Authorization: Bearer $TOKEN" \
     -H "Content-Type: application/json" \
     -d "{\"consumers\": $(generate_chunk $chunk 100)}"
