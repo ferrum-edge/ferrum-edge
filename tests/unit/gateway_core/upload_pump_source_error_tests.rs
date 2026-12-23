@@ -1,4 +1,4 @@
-//! Direct upload-pump regressions for Hyper 1.10's explicit inbound H2 errors.
+//! Direct upload-pump regressions for the inbound H2 errors hyper reports.
 //!
 //! Loaded by upload_pump.rs in the library test target so these exercise the
 //! private production relay without widening its API or adding a test shim.
@@ -28,8 +28,9 @@ use super::{BoxError, PUMP_CANCELLED, PUMP_SOURCE_ERROR, PUMP_SOURCE_RESET};
 use super::{ClientUploadFault, UnpumpedUploadWait};
 use super::{UploadPumpJoin, UploadPumpOutcome, UploadPumpSource};
 use super::{
-    is_h2_source_cancel, source_already_reset, source_reset_probe_polls, spawn_upload_pump,
-    spawn_upload_pump_with_deferred_write, upload_pump_error_message,
+    h2_error_in_chain, is_h2_client_no_error_reset, is_h2_source_cancel, source_already_reset,
+    source_reset_probe_polls, spawn_upload_pump, spawn_upload_pump_with_deferred_write,
+    upload_pump_error_message,
 };
 
 const PRIVATE_DETAIL: &str = "private client detail: CANCEL credential=must-not-escape";
@@ -518,6 +519,7 @@ fn cyclic_source_chains_fail_closed() {
     }
 
     assert!(!is_h2_source_cancel(Box::new(CyclicError)));
+    assert!(!is_h2_client_no_error_reset(&CyclicError));
 }
 
 #[test]
@@ -543,7 +545,7 @@ fn production_incoming_and_infallible_bodies_satisfy_both_spawn_bounds() {
 enum ProbeEnd {
     /// An explicit `RST_STREAM(CANCEL)`.
     Cancel,
-    /// A masked `RST_STREAM(NO_ERROR)`: EOF without END_STREAM.
+    /// EOF without END_STREAM.
     MaskedReset,
     /// The client's own END_STREAM.
     EndStream,
@@ -1865,4 +1867,183 @@ async fn a_backend_response_keeps_a_held_upload_flowing() {
         .expect("a client frame")
         .expect("client DATA");
     assert_eq!(second.into_data().ok(), Some(Bytes::from_static(b"more")));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #6022: an HTTP/2 client's RST_STREAM(NO_ERROR) before its END_STREAM.
+// hyper reports it as a body error since 1.13.1 and masked it as a clean end of
+// body before. Every reader of the client body must refuse it exactly as it
+// refuses an end without END_STREAM: the backend sees CANCEL, and the recorded
+// fault is an incomplete upload, not a client that left.
+// ---------------------------------------------------------------------------
+
+/// A real HTTP/2 upload whose client sent [`PARTIAL_UPLOAD`] and then reset the
+/// stream. `body` is the frontend's view of it after that DATA was read.
+struct ResetH2Upload {
+    body: Incoming,
+    _client: h2::client::SendRequest<Bytes>,
+    _response: h2::client::ResponseFuture,
+    _stream: h2::SendStream<Bytes>,
+}
+
+impl ResetH2Upload {
+    async fn with_reason(reason: h2::Reason) -> Self {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (body_tx, mut body_rx) = tokio::sync::mpsc::unbounded_channel::<Incoming>();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request: hyper::Request<Incoming>| {
+                let _ = body_tx.send(request.into_body());
+                // Never answers: the reset ends the exchange.
+                std::future::pending::<
+                    Result<hyper::Response<http_body_util::Empty<Bytes>>, std::convert::Infallible>,
+                >()
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_io), service)
+                .await;
+        });
+
+        let (client, connection) = h2::client::handshake(client_io)
+            .await
+            .expect("h2 client handshake");
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let mut client = client.ready().await.expect("h2 client ready");
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("http://upload.test/upload")
+            .body(())
+            .expect("request");
+        let (response, mut stream) = client
+            .send_request(request, false)
+            .expect("request HEADERS");
+        stream
+            .send_data(Bytes::from_static(PARTIAL_UPLOAD), false)
+            .expect("partial DATA");
+        let mut body = tokio::time::timeout(RELEASE_WAIT, body_rx.recv())
+            .await
+            .expect("the frontend dispatches the request")
+            .expect("frontend service");
+        let first = tokio::time::timeout(RELEASE_WAIT, http_body_util::BodyExt::frame(&mut body))
+            .await
+            .expect("the first DATA frame arrives")
+            .expect("a client frame")
+            .expect("client DATA");
+        assert_eq!(
+            first.into_data().ok(),
+            Some(Bytes::from_static(PARTIAL_UPLOAD))
+        );
+        stream.send_reset(reason);
+        Self {
+            body,
+            _client: client,
+            _response: response,
+            _stream: stream,
+        }
+    }
+}
+
+/// The next read of `body` fails with the reset the backend transport relays
+/// as `RST_STREAM(CANCEL)`.
+async fn assert_relays_cancel<B>(body: &mut B, case: &str)
+where
+    B: http_body::Body<Data = Bytes, Error = BoxError> + Unpin,
+{
+    let error = tokio::time::timeout(RELEASE_WAIT, next_frame(body))
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the client reset never arrived"))
+        .unwrap_or_else(|| panic!("{case}: a reset upload ended cleanly"))
+        .expect_err("a reset upload has no more frames");
+    let reason = h2_error_in_chain(error.as_ref()).and_then(h2::Error::reason);
+    assert_eq!(reason, Some(h2::Reason::CANCEL), "{case}: {error:?}");
+}
+
+#[tokio::test]
+async fn every_upload_reader_refuses_a_client_no_error_reset_as_incomplete() {
+    // CANCEL is the control: it proves the client gave up on the request.
+    for (reason, fault) in [
+        (h2::Reason::NO_ERROR, ClientUploadFault::Malformed),
+        (h2::Reason::CANCEL, ClientUploadFault::Disconnected),
+    ] {
+        // Every buffered collect reads through this gate.
+        let upload = ResetH2Upload::with_reason(reason).await;
+        let mut gated = crate::proxy::body::H2EndStreamGated::new(upload.body, true);
+        assert_relays_cancel(&mut gated, &format!("{reason:?}, buffered")).await;
+
+        let upload = ResetH2Upload::with_reason(reason).await;
+        let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let wait = Arc::new(UnpumpedUploadWait::default());
+        let mut limited = SizeLimitedIncoming::new_with_counter_and_completion(
+            upload.body,
+            usize::MAX,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            completion_tx,
+            cancel_rx,
+        )
+        .with_h2_end_stream_required(true)
+        .with_unpumped_upload_wait(Arc::clone(&wait));
+        assert_relays_cancel(&mut limited, &format!("{reason:?}, size limited")).await;
+        assert_eq!(wait.client_fault(), Some(fault), "{reason:?}, size limited");
+        assert_eq!(completion_rx.await.ok(), Some(RequestBodyOutcome::Errored));
+
+        let upload = ResetH2Upload::with_reason(reason).await;
+        let wait = Arc::new(UnpumpedUploadWait::default());
+        let mut counted =
+            CountingIncoming::new_with_counter(upload.body, Arc::new(AtomicU64::new(0)))
+                .with_h2_end_stream_required(true)
+                .with_unpumped_upload_wait(Arc::clone(&wait));
+        assert_relays_cancel(&mut counted, &format!("{reason:?}, counted")).await;
+        assert_eq!(wait.client_fault(), Some(fault), "{reason:?}, counted");
+
+        let upload = ResetH2Upload::with_reason(reason).await;
+        let latch = Arc::new(DirectH2BytesLatch::new());
+        latch.upload_wait().hold_client_body(upload.body);
+        let mut passthrough = passthrough_upload(None, Arc::clone(&latch));
+        if let DirectH2RequestBody::Passthrough {
+            require_end_stream, ..
+        } = &mut passthrough
+        {
+            *require_end_stream = true;
+        }
+        assert_relays_cancel(&mut passthrough, &format!("{reason:?}, passthrough")).await;
+        assert_eq!(
+            latch.upload_wait().client_fault(),
+            Some(fault),
+            "{reason:?}, passthrough"
+        );
+
+        let upload = ResetH2Upload::with_reason(reason).await;
+        let (mut source, join) = spawn_upload_pump(upload.body, None, 0, true);
+        let error = tokio::time::timeout(
+            RELEASE_WAIT,
+            std::future::poll_fn(|cx| source.poll_frame(cx)),
+        )
+        .await
+        .expect("the pump relays the reset")
+        .expect("one non-clean terminal")
+        .expect_err("a reset upload has no more frames");
+        assert_eq!(
+            h2_error_in_chain(error.as_ref()).and_then(h2::Error::reason),
+            Some(h2::Reason::CANCEL),
+            "{reason:?}, pumped"
+        );
+        assert_eq!(
+            join.published_terminal(),
+            (Some(UploadPumpOutcome::SourceError), Some(fault)),
+            "{reason:?}, pumped"
+        );
+
+        // A cancelled pump finds the reset without waiting for it.
+        let mut upload = ResetH2Upload::with_reason(reason).await;
+        let found = tokio::time::timeout(RELEASE_WAIT, async {
+            while !source_already_reset(&mut upload.body, 256 * 1024) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert!(found.is_ok(), "{reason:?}: the probe missed the reset");
+    }
 }

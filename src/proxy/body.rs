@@ -36,6 +36,7 @@ use crate::proxy::response_watchdog::{
     AuthorizationCancellableBody, AuthorizationTerminalOwner, ResponsePumpGuard,
     SettledWatchdogGuard,
 };
+use crate::proxy::upload_pump::{h2_error_in_chain, is_h2_client_no_error_reset};
 
 /// Authorization-lifetime state carried on a client-visible response body.
 ///
@@ -51,6 +52,23 @@ struct StreamAuthDeadlineState {
     /// [`ClientGrpcDeadlineState::terminal_emitted`].
     terminal_emitted: Arc<AtomicBool>,
     termination: crate::proxy::auth_lifetime::StreamAuthTermination,
+}
+
+/// Replace a response-body error that carries the HTTP/2 reason `NO_ERROR`.
+///
+/// hyper resets the client's HTTP/2 stream with the h2 reason it finds in the
+/// body error. A backend that resets a response with `NO_ERROR` before its
+/// END_STREAM cut that response short, but `RST_STREAM(NO_ERROR)` tells the
+/// client that the response was complete (RFC 9113 §8.1). The client gets
+/// `INTERNAL_ERROR` instead. The logged class comes from the original error.
+#[cold]
+#[inline(never)]
+fn replace_h2_no_error(error: &mut ProxyBodyError) {
+    let no_error = h2_error_in_chain(&**error)
+        .is_some_and(|error| error.reason() == Some(h2::Reason::NO_ERROR));
+    if no_error {
+        *error = h2::Error::from(h2::Reason::INTERNAL_ERROR).into();
+    }
 }
 
 /// Client RPC deadline state carried on a client-visible response body.
@@ -2198,11 +2216,11 @@ impl http_body::Body for ProxyBody {
             return Poll::Ready(Some(Ok(this.emit_request_framing_invalid_trailers())));
         }
         #[cfg(feature = "bench-h1-profile")]
-        let result = crate::h1_profile::in_scope(crate::h1_profile::Scope::BodyOutput, || {
+        let mut result = crate::h1_profile::in_scope(crate::h1_profile::Scope::BodyOutput, || {
             this.poll_kind(cx)
         });
         #[cfg(not(feature = "bench-h1-profile"))]
-        let result = this.poll_kind(cx);
+        let mut result = this.poll_kind(cx);
         if this
             .request_framing_invalid
             .as_ref()
@@ -2425,6 +2443,9 @@ impl http_body::Body for ProxyBody {
             lease.release_on_clean_eof();
         }
 
+        if let Poll::Ready(Some(Err(error))) = &mut result {
+            replace_h2_no_error(error);
+        }
         result
     }
 
@@ -3369,12 +3390,13 @@ pub struct SizeLimitedIncoming {
     upload_end: Option<crate::proxy::grpc_proxy::UploadEndGuard>,
 }
 
-/// The error a frontend HTTP/2 upload yields when its EOF is not backed by the
-/// client's own END_STREAM (issue #6022). hyper reports an inbound
-/// `RST_STREAM(NO_ERROR)` as a clean end of body, but h2's receive state still
-/// tells that reset apart from END_STREAM. Returning this error makes the
-/// backend transport reset its stream, so the backend never sees the truncated
-/// upload as a complete request. Out of line: only a reset client reaches it.
+/// The error a frontend HTTP/2 upload yields when its end is not backed by the
+/// client's own END_STREAM (issue #6022): an EOF that h2's receive state tells
+/// apart from END_STREAM, or the client's `RST_STREAM(NO_ERROR)`, which hyper
+/// reports as a body error since 1.13.1 and masked as that EOF before
+/// ([`is_h2_client_no_error_reset`]). Returning this error makes the backend
+/// transport reset its stream, so the backend never sees the truncated upload
+/// as a complete request. Out of line: only a reset client reaches it.
 #[cold]
 #[inline(never)]
 pub(crate) fn h2_upload_reset_error() -> BoxError {
@@ -3386,14 +3408,14 @@ pub(crate) fn h2_upload_reset_error() -> BoxError {
 /// (issue #6022).
 ///
 /// The buffered collectors (the early `before_proxy` prebuffer, the H1/H2
-/// retry/body-plugin collect, and the native gRPC collect) used to accept an
-/// HTTP/2 client's `RST_STREAM(NO_ERROR)` as a complete body, because hyper
-/// reports it as a clean end of body. hyper's server does drop the service
-/// future when it sees the reset, but only if that future is still pending:
-/// when the last DATA and the reset are read in the same poll, the collect
-/// finishes first and the truncated body is dispatched. With the gate set, that
-/// EOF yields [`h2_upload_reset_error`] instead, which every collector already
-/// reports as a client disconnect.
+/// retry/body-plugin collect, and the native gRPC collect) must not accept an
+/// HTTP/2 client's upload that ended without END_STREAM as a complete body.
+/// hyper's server does drop the service future when it sees the client's
+/// reset, but only if that future is still pending: when the last DATA and the
+/// reset are read in the same poll, the collect finishes first. With the gate
+/// set, an EOF without END_STREAM and a client `RST_STREAM(NO_ERROR)` both
+/// yield [`h2_upload_reset_error`], which every collector already reports as a
+/// client disconnect.
 ///
 /// Never set for HTTP/1.1: a valid chunked EOF need not update
 /// `is_end_stream()`. One bool and no allocation; the check runs once, at EOF.
@@ -3432,7 +3454,13 @@ where
         let this = self.get_mut();
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => Poll::Ready(Some(Ok(frame))),
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
+            Poll::Ready(Some(Err(error))) => {
+                let error: BoxError = error.into();
+                if this.require_end_stream && is_h2_client_no_error_reset(error.as_ref()) {
+                    return Poll::Ready(Some(Err(h2_upload_reset_error())));
+                }
+                Poll::Ready(Some(Err(error)))
+            }
             Poll::Ready(None) if this.require_end_stream && !this.inner.is_end_stream() => {
                 Poll::Ready(Some(Err(h2_upload_reset_error())))
             }
@@ -3625,9 +3653,9 @@ impl SizeLimitedIncoming {
     }
 
     /// Require a frontend HTTP/2 upload's EOF to be backed by the client's own
-    /// END_STREAM (issue #6022). hyper reports an inbound
-    /// `RST_STREAM(NO_ERROR)` as a clean end of body; with this set, that reset
-    /// reaches the backend as [`h2_upload_reset_error`] instead of a complete
+    /// END_STREAM (issue #6022). With this set, an EOF without it and the
+    /// client's `RST_STREAM(NO_ERROR)` ([`is_h2_client_no_error_reset`]) reach
+    /// the backend as [`h2_upload_reset_error`] instead of a complete
     /// request. Set it BEFORE [`Self::with_gateway_upload_pump`], which hands
     /// the requirement to the pump that then owns the client body. Never set
     /// for HTTP/1.1: a valid chunked EOF need not update `is_end_stream()`.
@@ -4062,6 +4090,14 @@ impl http_body::Body for DirectH2RequestBody {
                         }
                         Poll::Ready(Some(Ok(frame)))
                     }
+                    // Ends like the EOF without END_STREAM below.
+                    Poll::Ready(Some(Err(e)))
+                        if *require_end_stream && is_h2_client_no_error_reset(&e) =>
+                    {
+                        latch.upload_wait().record_client_truncation();
+                        publish_passthrough_request_bytes(observed, *seen, published, latch);
+                        Poll::Ready(Some(Err(h2_upload_reset_error())))
+                    }
                     Poll::Ready(Some(Err(e))) => {
                         latch.upload_wait().record_client_failure(&e);
                         publish_passthrough_request_bytes(observed, *seen, published, latch);
@@ -4319,6 +4355,16 @@ impl http_body::Body for SizeLimitedIncoming {
             {
                 this.signal_completion(RequestBodyOutcome::Abandoned);
                 Poll::Ready(Some(Err(e)))
+            }
+            // Ends like the EOF without END_STREAM below.
+            Poll::Ready(Some(Err(e)))
+                if this.require_end_stream && is_h2_client_no_error_reset(e.as_ref()) =>
+            {
+                if let Some(wait) = this.unpumped_wait.as_deref() {
+                    wait.record_client_truncation();
+                }
+                this.signal_completion(RequestBodyOutcome::Errored);
+                Poll::Ready(Some(Err(h2_upload_reset_error())))
             }
             Poll::Ready(Some(Err(e))) => {
                 if let Some(wait) = this.unpumped_wait.as_deref() {
@@ -4749,8 +4795,19 @@ impl http_body::Body for CountingIncoming {
                 // A release that landed after the check above took the body out
                 // from under this poll: the gateway's own doing, not a client
                 // fault.
+                let released = this
+                    .unpumped_wait
+                    .as_deref()
+                    .is_some_and(|wait| wait.client_body_released());
+                // Ends like the EOF without END_STREAM below.
+                if !released && this.require_end_stream && is_h2_client_no_error_reset(e.as_ref()) {
+                    if let Some(wait) = this.unpumped_wait.as_deref() {
+                        wait.record_client_truncation();
+                    }
+                    return Poll::Ready(Some(Err(h2_upload_reset_error())));
+                }
                 if let Some(wait) = this.unpumped_wait.as_deref()
-                    && !wait.client_body_released()
+                    && !released
                 {
                     wait.record_client_failure(e.as_ref());
                 }

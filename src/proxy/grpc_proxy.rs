@@ -819,6 +819,16 @@ impl http_body::Body for GrpcBody {
                         if let Some(accounting) = request_bytes.as_mut() {
                             accounting.publish(*bytes_seen as u64);
                         }
+                        // Ends like the EOF without END_STREAM below.
+                        if *require_end_stream
+                            && crate::proxy::upload_pump::is_h2_client_no_error_reset(e.as_ref())
+                        {
+                            if let Some(evidence) = client_wait.as_deref() {
+                                evidence.client_fault.record_truncation();
+                            }
+                            let reset = crate::proxy::body::h2_upload_reset_error();
+                            return Poll::Ready(Some(Err(reset)));
+                        }
                         if let Some(evidence) = client_wait.as_deref() {
                             evidence.client_fault.record_error(e.as_ref());
                         }
@@ -828,12 +838,11 @@ impl http_body::Body for GrpcBody {
                         if let Some(accounting) = request_bytes.as_mut() {
                             accounting.publish(*bytes_seen as u64);
                         }
-                        // hyper 1.10 surfaces an inbound H2 CANCEL as a body
-                        // error, but still reports RST_STREAM(NO_ERROR) as body
-                        // EOF; h2's receive state distinguishes that reset from
-                        // END_STREAM. The authenticated pump checks that
-                        // original receive state before converting EOF into its
-                        // own terminal; this check covers the bare Incoming.
+                        // h2's receive state tells an EOF backed by the client's
+                        // END_STREAM apart from any other end of the body. The
+                        // authenticated pump checks that original receive state
+                        // before converting EOF into its own terminal; this
+                        // check covers the bare Incoming.
                         if *require_end_stream && !incoming.is_end_stream() {
                             if let Some(evidence) = client_wait.as_deref() {
                                 evidence.client_fault.record_truncation();
@@ -7830,9 +7839,10 @@ pub(crate) async fn proxy_grpc_request_core(
         map_grpc_dispatch_send_error(e, |e| {
             // `hyper::Error::is_canceled()` is a wire-boundary proof, not a
             // statement about the body carrier: every `Kind::Canceled`
-            // producer in hyper 1.x fires before the request is handed to the
-            // h2 layer, and a request that reached h2 surfaces as
-            // `Kind::Http2` instead. Slicing the SAME fully collected buffer
+            // producer in the vendored hyper fires before the request is handed
+            // to the h2 layer (patch 014 keeps that true for a request that
+            // waits in h2 for a stream slot), and a request that reached h2
+            // surfaces as `Kind::Http2` instead. Slicing the SAME fully collected buffer
             // across a capacity-1 bridge (issue #4055) does not move that
             // boundary, and the caller still owns the buffered `Bytes` it
             // cloned into this attempt, so a redial replays the identical

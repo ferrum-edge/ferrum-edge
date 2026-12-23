@@ -1,5 +1,6 @@
 diff --git a/src/ext/h2_body_write_timeout.rs b/src/ext/h2_body_write_timeout.rs
 new file mode 100644
+index 0000000000..0ec3797dc0
 --- /dev/null
 +++ b/src/ext/h2_body_write_timeout.rs
 @@ -0,0 +1,55 @@
@@ -59,33 +60,35 @@ new file mode 100644
 +    }
 +}
 diff --git a/src/ext/mod.rs b/src/ext/mod.rs
+index ba6886b835..3fa790f18b 100644
 --- a/src/ext/mod.rs
 +++ b/src/ext/mod.rs
-@@ -53,6 +53,11 @@
- mod h1_reason_phrase;
+@@ -54,6 +54,11 @@ mod h1_reason_phrase;
  #[cfg(any(feature = "http1", feature = "ffi"))]
  pub use h1_reason_phrase::ReasonPhrase;
-+
+ 
 +#[cfg(feature = "http2")]
 +mod h2_body_write_timeout;
 +#[cfg(feature = "http2")]
 +pub use h2_body_write_timeout::Http2BodyWriteTimeout;
- 
++
  #[cfg(all(feature = "http1", feature = "client"))]
  mod informational;
+ #[cfg(all(feature = "http1", feature = "client"))]
 diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
+index 4bbd25c9ef..aa9c396122 100644
 --- a/src/proto/h2/client.rs
 +++ b/src/proto/h2/client.rs
-@@ -177,7 +177,7 @@
+@@ -177,7 +177,7 @@ where
  
      let (conn, ping) = if ping_config.is_enabled() {
          let pp = conn.ping_pong().expect("conn.ping_pong");
--        let (recorder, ponger) = ping::channel(pp, ping_config, timer);
-+        let (recorder, ponger) = ping::channel(pp, ping_config, timer.clone());
+-        let (recorder, ponger) = ping::channel(pp, &ping_config, timer);
++        let (recorder, ponger) = ping::channel(pp, &ping_config, timer.clone());
  
          let conn: Conn<_, B> = Conn::new(ponger, conn);
          (Either::left(conn), recorder)
-@@ -195,6 +195,7 @@
+@@ -195,6 +195,7 @@ where
  
      Ok(ClientTask {
          ping,
@@ -93,7 +96,7 @@ diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
          conn_drop_ref,
          conn_eof,
          executor: exec,
-@@ -418,6 +419,8 @@
+@@ -420,6 +421,8 @@ where
      body_tx: SendStream<SendBuf<B::Data>>,
      body: B,
      cb: Callback<Request<B>, Response<IncomingBody>>,
@@ -102,7 +105,7 @@ diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
  }
  
  impl<B: Body> Unpin for FutCtx<B> {}
-@@ -428,6 +431,9 @@
+@@ -430,6 +433,9 @@ where
      E: Unpin,
  {
      ping: ping::Recorder,
@@ -112,7 +115,7 @@ diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
      conn_drop_ref: ConnDropRef,
      conn_eof: ConnEof,
      executor: E,
-@@ -533,6 +539,12 @@
+@@ -536,6 +542,12 @@ where
          let send_stream = if !f.is_connect {
              if !f.eos {
                  let mut pipe = PipeToSendStream::new(f.body, f.body_tx);
@@ -125,7 +128,7 @@ diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
  
                  // eagerly see if the body pipe is ready and
                  // can thus skip allocating in the executor
-@@ -732,6 +744,23 @@
+@@ -781,6 +793,23 @@ where
                          req.extensions_mut().insert(protocol.into_inner());
                      }
  
@@ -149,7 +152,7 @@ diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
                      let (fut, body_tx) = match self.h2_tx.send_request(req, !is_connect && eos) {
                          Ok(ok) => ok,
                          Err(err) => {
-@@ -751,6 +780,7 @@
+@@ -801,6 +830,7 @@ where
                          body_tx,
                          body,
                          cb,
@@ -158,9 +161,10 @@ diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
  
                      // Check poll_ready() again.
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
+index 2549746325..78a3863f74 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
-@@ -91,8 +91,79 @@
+@@ -106,11 +106,82 @@ pin_project! {
          // FERRUM PATCH 002: a polled DATA chunk (and its end-of-stream flag)
          // waiting for any positive assigned capacity (empty DATA needs none).
          pending_data: Option<(S::Data, bool)>,
@@ -168,9 +172,9 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
 +        write_timeout: Option<WriteTimeout>,
          #[pin]
          stream: S,
-+    }
-+}
-+
+     }
+ }
+ 
 +/// FERRUM PATCH 004: the running state of an `Http2BodyWriteTimeout`.
 +///
 +/// A window-limited upload stalls many times per request (each wait for a
@@ -237,27 +241,32 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
 +    /// A chunk was handed to h2: the stall, if any, is over.
 +    fn progressed(&mut self) {
 +        self.stalled_since = None;
-     }
- }
- 
-@@ -105,8 +176,16 @@
++    }
++}
++
+ impl<S> PipeToSendStream<S>
+ where
+     S: Body,
+@@ -120,10 +191,18 @@ where
              body_tx: tx,
              data_done: false,
              pending_data: None,
 +            write_timeout: None,
              stream,
          }
-+    }
-+
+     }
+ 
 +    /// FERRUM PATCH 004: bound how long a polled chunk may wait to be written.
 +    #[cfg(feature = "client")]
 +    pub(crate) fn with_write_timeout(mut self, write_timeout: WriteTimeout) -> Self {
 +        self.write_timeout = Some(write_timeout);
 +        self
-     }
- 
++    }
++
      #[cfg(feature = "client")]
-@@ -145,6 +224,18 @@
+     fn send_reset(self: Pin<&mut Self>, reason: h2::Reason) {
+         self.project().body_tx.send_reset(reason);
+@@ -160,6 +239,18 @@ where
                  while chunk.has_remaining() && me.body_tx.capacity() == 0 {
                      match me.body_tx.poll_capacity(cx) {
                          Poll::Pending => {
@@ -276,7 +285,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
                              *me.pending_data = Some((chunk, is_eos));
                              return Poll::Pending;
                          }
-@@ -162,6 +253,9 @@
+@@ -177,6 +268,9 @@ where
                  me.body_tx
                      .send_data(SendBuf::Buf(chunk), is_eos)
                      .map_err(crate::Error::new_body_write)?;
@@ -286,7 +295,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
                  if is_eos {
                      return Poll::Ready(Ok(()));
                  }
-@@ -417,3 +511,279 @@
+@@ -456,3 +550,279 @@ mod ferrum_h2_flow_control_progress_tests {
          assert_eq!(first_b, 1);
      }
  }

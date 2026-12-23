@@ -1,7 +1,8 @@
 diff --git a/src/client/conn/http1.rs b/src/client/conn/http1.rs
+index 43c2564280..3fa6683d34 100644
 --- a/src/client/conn/http1.rs
 +++ b/src/client/conn/http1.rs
-@@ -76,7 +76,12 @@
+@@ -76,7 +76,12 @@ where
      ///
      /// Only works for HTTP/1 connections. HTTP/2 connections will panic.
      pub fn into_parts(self) -> Parts<T> {
@@ -15,7 +16,7 @@ diff --git a/src/client/conn/http1.rs b/src/client/conn/http1.rs
          Parts { io, read_buf }
      }
  
-@@ -591,7 +596,7 @@
+@@ -632,7 +637,7 @@ impl Builder {
  }
  
  mod upgrades {
@@ -24,7 +25,7 @@ diff --git a/src/client/conn/http1.rs b/src/client/conn/http1.rs
      use crate::body::Body;
      use crate::proto::Dispatched;
      use crate::upgrade::Upgraded;
-@@ -631,12 +636,14 @@
+@@ -672,12 +677,14 @@ mod upgrades {
              {
                  Ok(Dispatched::Shutdown) => Poll::Ready(Ok(())),
                  Ok(Dispatched::Upgrade(pending)) => {
@@ -43,9 +44,10 @@ diff --git a/src/client/conn/http1.rs b/src/client/conn/http1.rs
                  }
                  Err(e) => Poll::Ready(Err(e)),
 diff --git a/src/common/io/rewind.rs b/src/common/io/rewind.rs
+index 533a85a074..83c01889ac 100644
 --- a/src/common/io/rewind.rs
 +++ b/src/common/io/rewind.rs
-@@ -10,6 +10,9 @@
+@@ -10,6 +10,9 @@ use crate::rt::{Read, ReadBufCursor, Write};
  #[derive(Debug)]
  pub(crate) struct Rewind<T> {
      pre: Option<Bytes>,
@@ -55,7 +57,7 @@ diff --git a/src/common/io/rewind.rs b/src/common/io/rewind.rs
      inner: T,
  }
  
-@@ -22,6 +25,7 @@
+@@ -22,6 +25,7 @@ impl<T> Rewind<T> {
      pub(crate) fn new(io: T) -> Self {
          Rewind {
              pre: None,
@@ -63,24 +65,26 @@ diff --git a/src/common/io/rewind.rs b/src/common/io/rewind.rs
              inner: io,
          }
      }
-@@ -29,8 +33,16 @@
+@@ -29,10 +33,18 @@ impl<T> Rewind<T> {
      pub(crate) fn new_buffered(io: T, buf: Bytes) -> Self {
          Rewind {
              pre: Some(buf),
 +            read_error: None,
              inner: io,
          }
-+    }
-+
+     }
+ 
 +    /// FERRUM PATCH 003: return `error` from the first read after the
 +    /// buffered bytes, before reading `inner` again.
 +    pub(crate) fn with_read_error(mut self, error: Option<io::Error>) -> Self {
 +        self.read_error = error;
 +        self
-     }
- 
++    }
++
      #[cfg(all(
-@@ -43,8 +55,8 @@
+         test,
+         any(feature = "client", feature = "server"),
+@@ -43,8 +55,8 @@ impl<T> Rewind<T> {
          self.pre = Some(bs);
      }
  
@@ -91,20 +95,21 @@ diff --git a/src/common/io/rewind.rs b/src/common/io/rewind.rs
      }
  
      #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
-@@ -76,6 +88,9 @@
- 
+@@ -77,6 +89,9 @@ where
                  return Poll::Ready(Ok(()));
              }
-+        }
+         }
 +        if let Some(error) = self.read_error.take() {
 +            return Poll::Ready(Err(error));
-         }
++        }
          Pin::new(&mut self.inner).poll_read(cx, buf)
      }
+ }
 diff --git a/src/proto/h1/conn.rs b/src/proto/h1/conn.rs
+index f7ddc5740f..4fd6778e0f 100644
 --- a/src/proto/h1/conn.rs
 +++ b/src/proto/h1/conn.rs
-@@ -156,7 +156,7 @@
+@@ -161,7 +161,7 @@ where
          self.state.date_header = false;
      }
  
@@ -114,9 +119,10 @@ diff --git a/src/proto/h1/conn.rs b/src/proto/h1/conn.rs
      }
  
 diff --git a/src/proto/h1/dispatch.rs b/src/proto/h1/dispatch.rs
+index 26c62391ec..36eee04241 100644
 --- a/src/proto/h1/dispatch.rs
 +++ b/src/proto/h1/dispatch.rs
-@@ -99,9 +99,9 @@
+@@ -104,9 +104,9 @@ where
          }
      }
  
@@ -130,9 +136,10 @@ diff --git a/src/proto/h1/dispatch.rs b/src/proto/h1/dispatch.rs
  
      /// Run this dispatcher until HTTP says this connection is done,
 diff --git a/src/proto/h1/io.rs b/src/proto/h1/io.rs
+index 1a0d96eb1f..10b3115081 100644
 --- a/src/proto/h1/io.rs
 +++ b/src/proto/h1/io.rs
-@@ -33,6 +33,7 @@
+@@ -33,6 +33,7 @@ pub(crate) struct Buffered<T, B> {
      flush_pipeline: bool,
      io: T,
      partial_len: Option<usize>,
@@ -140,20 +147,20 @@ diff --git a/src/proto/h1/io.rs b/src/proto/h1/io.rs
      read_blocked: bool,
      read_buf: BytesMut,
      read_buf_strategy: ReadStrategy,
-@@ -50,6 +51,12 @@
-             .finish()
+@@ -51,6 +52,12 @@ where
      }
  }
-+
+ 
 +/// FERRUM PATCH 003: a read at least this large (one maximum TLS record's
 +/// plaintext) suggests more is ready behind it.
 +const GREEDY_READ_MIN: usize = 16 * 1024;
 +/// FERRUM PATCH 003: bound on extra reads per `poll_read_from_io`.
 +const GREEDY_READ_MAX_ROUNDS: usize = 16;
- 
++
  impl<T, B> Buffered<T, B>
  where
-@@ -67,6 +74,7 @@
+     T: Read + Write + Unpin,
+@@ -67,6 +74,7 @@ where
              flush_pipeline: false,
              io,
              partial_len: None,
@@ -161,20 +168,20 @@ diff --git a/src/proto/h1/io.rs b/src/proto/h1/io.rs
              read_blocked: false,
              read_buf: BytesMut::with_capacity(0),
              read_buf_strategy: ReadStrategy::default(),
-@@ -222,6 +230,9 @@
+@@ -230,6 +238,9 @@ where
  
      pub(crate) fn poll_read_from_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
          self.read_blocked = false;
 +        if let Some(error) = self.pending_read_error.take() {
 +            return Poll::Ready(Err(error));
 +        }
-         let next = self.read_buf_strategy.next();
-         if self.read_buf_remaining_mut() < next {
-             self.read_buf.reserve(next);
-@@ -233,6 +244,33 @@
+         // Get the next amount to allocate, but make sure we don't go over
+         // the max read buf size configured.
+         let next = cmp::min(
+@@ -248,6 +259,33 @@ where
          let mut buf = ReadBuf::uninit(dst);
          match Pin::new(&mut self.io).poll_read(cx, buf.unfilled()) {
-             Poll::Ready(Ok(_)) => {
+             Poll::Ready(Ok(())) => {
 +                // FERRUM PATCH 003: a userspace TLS stream (tokio-rustls)
 +                // returns one decrypted record per read, so a bulk body moves
 +                // through the dispatcher 16 KiB at a time, paying the whole
@@ -204,8 +211,8 @@ diff --git a/src/proto/h1/io.rs b/src/proto/h1/io.rs
 +                }
                  let n = buf.filled().len();
                  trace!("received {} bytes", n);
-                 unsafe {
-@@ -252,8 +290,11 @@
+                 // Safety: we just read that many bytes into the
+@@ -267,8 +305,11 @@ where
          }
      }
  
@@ -218,8 +225,8 @@ diff --git a/src/proto/h1/io.rs b/src/proto/h1/io.rs
 +        (self.io, self.read_buf.freeze(), self.pending_read_error)
      }
  
-     pub(crate) fn io_mut(&mut self) -> &mut T {
-@@ -682,6 +723,341 @@
+     pub(crate) fn is_read_blocked(&self) -> bool {
+@@ -697,6 +738,341 @@ mod tests {
          // io_buf.flush().await.expect("should short-circuit flush");
      }
  
@@ -562,9 +569,10 @@ diff --git a/src/proto/h1/io.rs b/src/proto/h1/io.rs
      #[tokio::test]
      async fn parse_reads_until_blocked() {
 diff --git a/src/server/conn/http1.rs b/src/server/conn/http1.rs
+index acee1e181c..0f7a4637a7 100644
 --- a/src/server/conn/http1.rs
 +++ b/src/server/conn/http1.rs
-@@ -148,7 +148,12 @@
+@@ -150,7 +150,12 @@ where
      /// # Panics
      /// This method will panic if this connection is using an h2 protocol.
      pub fn into_parts(self) -> Parts<I, S> {
@@ -578,7 +586,7 @@ diff --git a/src/server/conn/http1.rs b/src/server/conn/http1.rs
          Parts {
              io,
              read_buf,
-@@ -552,13 +557,14 @@
+@@ -574,13 +579,14 @@ where
              match ready!(Pin::new(&mut conn.conn).poll(cx)) {
                  Ok(proto::Dispatched::Shutdown) => Poll::Ready(Ok(())),
                  Ok(proto::Dispatched::Upgrade(pending)) => {
@@ -596,9 +604,10 @@ diff --git a/src/server/conn/http1.rs b/src/server/conn/http1.rs
                  }
                  Err(e) => Poll::Ready(Err(e)),
 diff --git a/src/upgrade.rs b/src/upgrade.rs
+index 5ee1f10683..acde295231 100644
 --- a/src/upgrade.rs
 +++ b/src/upgrade.rs
-@@ -145,19 +145,43 @@
+@@ -148,6 +148,23 @@ impl Upgraded {
          }
      }
  
@@ -621,8 +630,10 @@ diff --git a/src/upgrade.rs b/src/upgrade.rs
 +
      /// Tries to downcast the internal trait object to the type passed.
      ///
-     /// On success, returns the downcasted parts. On error, returns the
-     /// `Upgraded` back.
+     /// On success, returns the downcasted parts.
+@@ -155,14 +172,21 @@ impl Upgraded {
+     /// # Errors
+     /// On error, returns the `Upgraded` back.
      pub fn downcast<T: Read + Write + Unpin + 'static>(self) -> Result<Parts<T>, Self> {
 -        let (io, buf) = self.io.into_inner();
 +        let (io, buf, read_error) = self.io.into_inner();

@@ -2169,37 +2169,6 @@ jobs:
           echo "Testing ${manifests[0]}"
           cargo test --manifest-path "${manifests[0]}" --no-default-features --features _rt-tokio,_tls-rustls-ring-webpki --lib tls_rustls::tests
 
-      - name: Run vendored hyper-util HTTP/1 dispatch-close regressions
-        # An HTTP/1 request queued while the connection closes can miss the
-        # dispatcher's drain; the legacy client must release the connection's
-        # only sender so the stranded request fails as unsent instead of
-        # waiting for backend_read_timeout_ms (issue #5714). The legacy_client
-        # suite re-checks ordinary keep-alive, reuse, and close behavior
-        # through the patched send path.
-        # The standalone manifest has no lockfile, so without the patch it
-        # resolves the newest crates.io hyper rather than the vendored hyper
-        # the gateway ships. hyper 1.13.0 hands a request queued on a
-        # connection that is already dead back as `Canceled`, which broke
-        # legacy_client's error-shape assertions without any change on our
-        # side. That hyper also fixes the hang, so a pull request that adopts
-        # it retires hyper-util patch 001 and has nothing to run here.
-        run: |
-          if [ ! -d docs/upstream-hyper-util-patches/001-release-h1-sender-on-dispatch-close ]; then
-            echo "hyper-util patch 001 is retired; nothing to test"
-            exit 0
-          fi
-          shopt -s nullglob
-          vendored=(vendor/hyper-[0-9]*-ferrum-patched)
-          if [ "${#vendored[@]}" -ne 1 ]; then
-            echo "::error::expected exactly one vendor/hyper-*-ferrum-patched, found ${#vendored[@]}: ${vendored[*]}"
-            exit 1
-          fi
-          hyper_vendored="patch.crates-io.hyper.path=\"${vendored[0]}\""
-          cargo test --manifest-path vendor/hyper-util-0.1.21-ferrum-patched/Cargo.toml --features full --lib ferrum_release_on_close_tests \
-            --config "$hyper_vendored"
-          cargo test --manifest-path vendor/hyper-util-0.1.21-ferrum-patched/Cargo.toml --features full --test legacy_client \
-            --config "$hyper_vendored"
-
       - name: Run vendored hyper upgraded-stream reset regressions
         # An HBONE relay that ends on a socket error must reset its upgraded
         # HTTP/2 CONNECT stream with RST_STREAM(CONNECT_ERROR) instead of the

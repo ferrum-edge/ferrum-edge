@@ -30,7 +30,7 @@ Ferrum Edge enforces configurable size limits on request headers, request bodies
 
 ### Layer 1: Protocol Layer (hyper)
 
-For **HTTP/1.1**, `max_buf_size` is set on the hyper HTTP/1.1 builder. This limits the internal buffer used for reading request headers. When the header block exceeds this size, hyper automatically rejects the request before the application layer ever sees it.
+For **HTTP/1.1**, `max_buf_size` is set on the hyper HTTP/1.1 builder. This limits the internal buffer used for reading the request head, which holds the request line and all headers with their separators and line ends. When the head exceeds this size (`FERRUM_MAX_HEADER_SIZE_BYTES`, at least 8 KiB), hyper rejects the request before the application layer ever sees it, usually with a `431` without a body.
 
 For **HTTP/2**, `max_header_list_size` is set via the hyper-util auto builder. This controls the maximum size of the HPACK-decoded header list. HTTP/2 clients exceeding this limit receive a protocol-level error.
 

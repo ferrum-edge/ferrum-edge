@@ -676,21 +676,33 @@ async fn h2_stream_reset_classified_as_protocol_error() {
     );
 }
 
-// A response-side CANCEL after DATA is still a backend protocol failure.
-// In particular, Hyper 1.10 exposes CANCEL as a body error; only NO_ERROR is
-// deliberately masked. `classify_body_error` reads the remote `h2::Error`
-// under hyper's body error, so the access log records `protocol_error` and
-// the reset counts against backend health.
+// A backend reset after DATA and before END_STREAM is a backend protocol
+// failure, whatever its reason. `classify_body_error` reads the remote
+// `h2::Error` under hyper's body error, so the access log records
+// `protocol_error` and the reset counts against backend health.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn h2_backend_cancel_mid_response_is_logged_as_protocol_error() {
+    assert_backend_reset_mid_response_is_a_protocol_error("CANCEL", 8).await;
+}
+
+// `NO_ERROR` after a complete response is only a request to stop the upload
+// (RFC 9113 §8.1). Before END_STREAM it cuts the response short like any other
+// reset; hyper masked it as a clean end of body up to 1.13.0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h2_backend_no_error_mid_response_is_logged_as_protocol_error() {
+    assert_backend_reset_mid_response_is_a_protocol_error("NO_ERROR", 0).await;
+}
+
+async fn assert_backend_reset_mid_response_is_a_protocol_error(name: &str, error_code: u32) {
     let reservation = reserve_port().await.expect("reserve port");
     let backend_port = reservation.port;
     let _backend = ScriptedGrpcBackend::builder_plain(reservation.into_listener())
         .step(GrpcStep::AcceptStreamingRpc(MatchRpc::any()))
         .step(GrpcStep::SendInitialHeaders)
         .step(GrpcStep::RespondMessage(Bytes::from_static(b"partial")))
-        .step(GrpcStep::SendRstStream { error_code: 8 }) // CANCEL
+        .step(GrpcStep::SendRstStream { error_code })
         .spawn()
         .expect("spawn backend");
 
@@ -717,7 +729,7 @@ async fn h2_backend_cancel_mid_response_is_logged_as_protocol_error() {
         client.unary("/grpc/ferrum.Echo/Ping", Bytes::from_static(b"request")),
     )
     .await
-    .expect("backend CANCEL response timeout")
+    .unwrap_or_else(|_| panic!("backend {name} response timeout"))
     .expect("response surfaced");
 
     assert_eq!(response.http_status, 200);
@@ -726,14 +738,14 @@ async fn h2_backend_cancel_mid_response_is_logged_as_protocol_error() {
     // never be followed by anything else.
     assert!(
         response.messages.is_empty() || response.messages == [Bytes::from_static(b"partial")],
-        "unexpected messages after backend CANCEL: {:?}",
+        "unexpected messages after backend {name}: {:?}",
         response.messages
     );
     assert!(
         response.stream_error.is_some()
             || response.grpc_status().is_some_and(|status| status != 0)
             || response.trailers.is_none(),
-        "backend CANCEL must not become a clean truncated gRPC 200: {response:?}"
+        "backend {name} must not become a clean truncated gRPC 200: {response:?}"
     );
 
     // The reset can win the race with the gateway committing response headers.
@@ -747,7 +759,7 @@ async fn h2_backend_cancel_mid_response_is_logged_as_protocol_error() {
         || logs.contains("\"body_error_class\":\"protocol_error\"");
     assert!(
         body_protocol_error || has_pre_header_backend_failure_signal(&logs),
-        "backend CANCEL must be recorded as a backend failure; logs:\n{logs}"
+        "backend {name} must be recorded as a backend failure; logs:\n{logs}"
     );
 }
 
@@ -4434,11 +4446,10 @@ async fn direct_h2_rejects_streaming_oversized_request_under_nonzero_limits() {
     }
 }
 
-/// Issue #6022: hyper reports an inbound `RST_STREAM(NO_ERROR)` as a clean end
-/// of the client body. A non-gRPC upload relayed through the direct-H2 pool
-/// must still reach the backend as a reset, never as a complete request, on
-/// both the unlimited passthrough arm and the size-limited arm. An explicit
-/// client CANCEL is reset the same way.
+/// Issue #6022: a non-gRPC upload relayed through the direct-H2 pool whose
+/// client resets it with `RST_STREAM(NO_ERROR)` must reach the backend as a
+/// reset, never as a complete request, on both the unlimited passthrough arm
+/// and the size-limited arm. An explicit client CANCEL is reset the same way.
 ///
 /// `write_timeout_ms > 0` additionally installs the consumer-armed upload pump
 /// on the size-limited arm, proving the pump forwards the frontend body's
@@ -6755,7 +6766,7 @@ async fn grpc_affinity_releases_pumped_translated_web_data_and_trailers() {
 /// cancellation. The gateway logs `CANCELLED` with the `client_disconnect`
 /// error class, never a gateway `INTERNAL` charged through the dispatch
 /// pipeline, and never dials the backend. Covers the client's `CANCEL` and the
-/// masked `NO_ERROR` reset the END_STREAM gate refuses.
+/// `NO_ERROR` reset the END_STREAM gate refuses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn grpc_buffered_upload_client_reset_is_logged_as_a_client_disconnect() {

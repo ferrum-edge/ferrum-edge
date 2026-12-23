@@ -3,15 +3,16 @@
 //! The HBONE inner HTTP/1.1 pool and the Unix-socket backend pool hold the
 //! connection's only `SendRequest` while they await the response. A request
 //! published by tokio's two-step channel send just after the connection task
-//! drained its queue and exited is never dequeued, and its callback only fires
-//! when the last sender drops — so, held, it waits for
-//! `backend_read_timeout_ms`, or forever when that is `0`.
+//! went away is never dequeued, and its callback only fires when the last sender
+//! drops — so, held, it waits for `backend_read_timeout_ms`, or forever when
+//! that is `0`. Since hyper 1.13.0 a dispatcher that ends by itself waits for
+//! such a request (`h1_dispatch_close_tests.rs`); a connection task that is
+//! dropped does not.
 //!
 //! The race sits between two instructions inside tokio's
 //! `UnboundedSender::send`, so no public API can schedule it. These tests build
-//! the state it leaves behind directly, mirroring the vendored hyper-util
-//! regressions for #5714: a queued request whose callback fires only when the
-//! connection handle drops, on a connection whose dispatcher has stopped
+//! the state it leaves behind directly: a queued request whose callback fires
+//! only when the connection handle drops, on a connection whose dispatcher has stopped
 //! reading. They poll by hand with no timers and no threads. The last two
 //! tests pin the real hyper behaviour the watch relies on. That both dispatch
 //! call sites use it is pinned in `shared_invariant_parity_tests.rs`.

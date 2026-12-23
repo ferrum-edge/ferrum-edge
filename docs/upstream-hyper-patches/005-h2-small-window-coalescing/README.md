@@ -1,7 +1,7 @@
 # hyper: coalesce DATA frames cut from small HTTP/2 window increments
 
 > Governance: tracked in [docs/dependency-policy.md](../../dependency-policy.md).
-> Any change to `vendor/hyper-1.10.0-ferrum-patched/` must regenerate the
+> Any change to `vendor/hyper-1.13.1-ferrum-patched/` must regenerate the
 > drift manifest (`scripts/update_vendor_integrity.sh`).
 
 ## Status
@@ -56,7 +56,7 @@ rest of the chunk from later increments.
 
 The unified diff is
 [`hyper-h2-small-window-coalescing.patch`](hyper-h2-small-window-coalescing.patch),
-against the published hyper 1.10.0 crate with patches 001–004 applied. Apply
+against the published hyper 1.13.1 crate with patches 001–004 applied. Apply
 [the complete ordered stack](../README.md).
 
 - **`PipeToSendStream`** (`src/proto/h2/mod.rs`) can carry a `Coalesce` state,
@@ -98,6 +98,12 @@ against the published hyper 1.10.0 crate with patches 001–004 applied. Apply
   a backend that stops reading with its window open would no longer be cut
   after `backend_write_timeout_ms`. Response pipes and uploads without a write
   timeout take the covered path.
+- **It needs the whole-chunk reservation of
+  [patch 002](../002-min-data-frame-capacity/README.md#the-reservation-is-the-whole-chunk).**
+  The wait ends early only when h2 assigns at least the threshold, and h2 never
+  assigns more than the pipe reserved. With the one byte that upstream reserves
+  since hyper 1.11.1, nearly every chunk that waits for window would wait the
+  full 2 ms.
 - The 256-byte minimum is h2's `DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD`. Frames
   at or above it are never charged against a receiver's budget.
 - **The client** (`src/proto/h2/client.rs`) enables coalescing on every
@@ -279,7 +285,7 @@ CI runs the module in the vendored-hyper step's `--lib ferrum_` pass on the
 vendored h2:
 
 ```bash
-cargo test --manifest-path vendor/hyper-1.10.0-ferrum-patched/Cargo.toml --features full --lib ferrum_h2_small_window_coalescing \
+cargo test --manifest-path vendor/hyper-1.13.1-ferrum-patched/Cargo.toml --features full --lib ferrum_h2_small_window_coalescing \
   --config 'patch.crates-io.h2.path="vendor/h2-0.4.20-ferrum-patched"'
 ```
 

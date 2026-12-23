@@ -1,7 +1,7 @@
 # hyper: box the HTTP/2 client connection task so per-request tasks stay small
 
 > Governance: tracked in [docs/dependency-policy.md](../../dependency-policy.md).
-> Any change to `vendor/hyper-1.10.0-ferrum-patched/` must regenerate the
+> Any change to `vendor/hyper-1.13.1-ferrum-patched/` must regenerate the
 > drift manifest (`scripts/update_vendor_integrity.sh`).
 
 ## Status
@@ -49,7 +49,7 @@ Apply [the complete ordered stack](../README.md) for reproducible vendor source.
 
 The change is confined to `src/proto/h2/client.rs`. The unified diff is
 [`hyper-h2-client-conn-task-box.patch`](hyper-h2-client-conn-task-box.patch),
-taken against the published hyper 1.10.0 crate with patches 001 to 008 applied.
+taken against the published hyper 1.13.1 crate with patches 001 to 008 applied.
 
 `H2ClientFuture::Task` holds `Pin<Box<ConnTask<T, B>>>` instead of an inline,
 pin-projected `ConnTask<T, B>`. `handshake` boxes the connection task once when
@@ -92,7 +92,7 @@ of the change in total CPU per request.
 - `proto::h2::client::ferrum_client_conn_task_box_tests` in the vendored crate
   asserts that the spawned future is no larger than its largest per-request
   variant plus the enum tag, and smaller than the connection task. Run with
-  `cargo test --manifest-path vendor/hyper-1.10.0-ferrum-patched/Cargo.toml --features full --lib ferrum_client_conn_task_box`.
+  `cargo test --manifest-path vendor/hyper-1.13.1-ferrum-patched/Cargo.toml --features full --lib ferrum_client_conn_task_box`.
 - Behaviour is unchanged, so the gateway's existing live HTTP/2 client
   coverage is the behavioural regression. hyper drives the socket of every
   HTTP/2 client connection from the connection task, so a test that sends a

@@ -110,11 +110,13 @@ mod grpc_capability_probe_log_tests;
 mod grpc_proxy_tests;
 mod gso_batch_buf_tests;
 mod h1_closing_dispatcher_tests;
+mod h1_dispatch_close_tests;
 #[cfg(feature = "bench-h1-profile")]
 mod h1_profile_tests;
 mod h1_send_release_tests;
 mod h1_write_recheck_flush_tests;
 mod h2_client_builder_tests;
+mod h2_connect_content_length_tests;
 mod h2_dispatch_close_tests;
 mod h2_tls_write_batch_tests;
 mod h3_backend_upload_bound_tests;

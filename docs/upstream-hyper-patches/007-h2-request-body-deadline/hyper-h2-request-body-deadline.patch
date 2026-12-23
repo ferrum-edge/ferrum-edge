@@ -1,6 +1,6 @@
 diff --git a/src/ext/h2_body_deadline.rs b/src/ext/h2_body_deadline.rs
 new file mode 100644
-index 0000000..088788c
+index 0000000000..088788cff6
 --- /dev/null
 +++ b/src/ext/h2_body_deadline.rs
 @@ -0,0 +1,37 @@
@@ -42,7 +42,7 @@ index 0000000..088788c
 +    }
 +}
 diff --git a/src/ext/mod.rs b/src/ext/mod.rs
-index 8690f25..a2d93cc 100644
+index a16ecebf3e..116d9bb5a0 100644
 --- a/src/ext/mod.rs
 +++ b/src/ext/mod.rs
 @@ -59,6 +59,11 @@ mod h2_body_write_timeout;
@@ -58,10 +58,10 @@ index 8690f25..a2d93cc 100644
  mod h2_stream_termination;
  #[cfg(all(feature = "http2", feature = "server"))]
 diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
-index 0fa6c99..4e0a232 100644
+index 1ef42121dd..02c0e01133 100644
 --- a/src/proto/h2/client.rs
 +++ b/src/proto/h2/client.rs
-@@ -421,6 +421,8 @@ where
+@@ -423,6 +423,8 @@ where
      cb: Callback<Request<B>, Response<IncomingBody>>,
      // FERRUM PATCH 004: the request's `Http2BodyWriteTimeout`, if any.
      write_timeout: Option<crate::ext::Http2BodyWriteTimeout>,
@@ -70,7 +70,7 @@ index 0fa6c99..4e0a232 100644
  }
  
  impl<B: Body> Unpin for FutCtx<B> {}
-@@ -473,6 +475,8 @@ pin_project! {
+@@ -476,6 +478,8 @@ pin_project! {
          #[pin]
          ping: Option<Recorder>,
          cancel_rx: Option<oneshot::Receiver<()>>,
@@ -79,7 +79,7 @@ index 0fa6c99..4e0a232 100644
      }
  }
  
-@@ -506,6 +510,19 @@ where
+@@ -509,6 +513,19 @@ where
              Some(Poll::Pending) | None => {}
          }
  
@@ -99,7 +99,7 @@ index 0fa6c99..4e0a232 100644
          match Pin::new(&mut this.pipe).poll(cx) {
              Poll::Ready(result) => {
                  if let Err(_e) = result {
-@@ -560,11 +577,23 @@ where
+@@ -563,11 +580,23 @@ where
                          // still sending...
                          let ping = ping.clone();
  
@@ -123,7 +123,7 @@ index 0fa6c99..4e0a232 100644
                          };
                          // Clear send task
                          self.executor
-@@ -764,6 +793,13 @@ where
+@@ -813,6 +842,13 @@ where
                          continue;
                      }
  
@@ -137,7 +137,7 @@ index 0fa6c99..4e0a232 100644
                      let (fut, body_tx) = match self.h2_tx.send_request(req, !is_connect && eos) {
                          Ok(ok) => ok,
                          Err(err) => {
-@@ -784,6 +820,7 @@ where
+@@ -834,6 +870,7 @@ where
                          body,
                          cb,
                          write_timeout,

@@ -4208,10 +4208,10 @@ fn every_pre_relay_write_flushes_before_the_relay_starts() {
 /// `SendRequest` across the response wait (issue #5720): the HBONE inner pool,
 /// the Unix-socket pool, and the direct HTTP/1.1 pool (#5588), all in
 /// `src/proxy/mod.rs`. A request tokio
-/// publishes just after the connection task drained its queue stays stranded
+/// publishes just after the connection task was dropped stays stranded
 /// until that sender drops, so each site must await its response through the
-/// release helper. The reqwest HTTP/1.1 path carries the same fix inside the
-/// vendored hyper-util (issue #5714). HTTP/2 senders are clones shared with
+/// release helper. The reqwest HTTP/1.1 path relies on hyper's own drain
+/// (issue #5714). HTTP/2 senders are clones shared with
 /// their pool, so dropping one cannot release the channel, and they are not
 /// sites of this invariant.
 const DIRECT_H1_DISPATCH_SITES: &[(&str, usize)] = &[("src/proxy/mod.rs", 3)];

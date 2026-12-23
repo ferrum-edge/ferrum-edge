@@ -1,4 +1,4 @@
-//! Regression for issue #8062 (Hyper patch 012 / hyperium/hyper#4086): an
+//! Regression for issue #8062 (hyperium/hyper#4086, formerly Hyper patch 012): an
 //! HTTP/1.1 client connection whose response future is dropped while its
 //! request body is still pending must finish and drop that body.
 //!
@@ -6,7 +6,7 @@
 //! the request head (`poll_read` runs before the head is written), so Ferrum's
 //! release guard wakes the task through the waker that last polled the body
 //! (`UnpumpedUploadWait::release_client_body`). On that poll `poll_read_head`
-//! sees the canceled callback and closes the dispatcher. In stock Hyper 1.10.0
+//! sees the canceled callback and closes the dispatcher. Before Hyper 1.10.1
 //! `Dispatcher::can_write_again` stayed `true` while `body_rx` held the body,
 //! so `poll_loop` kept continuing and yielding and never reached `is_done()`:
 //! the connection task never finished and spun, and the body (in Ferrum, the

@@ -5482,13 +5482,13 @@ impl Http3ConnectionPool {
     /// frontend body, FIN the send side, and read the response headers. The
     /// backend stream is already open, so nothing here may be replayed.
     ///
-    /// hyper reports an HTTP/2 client's `RST_STREAM(NO_ERROR)` as a clean end
-    /// of the request body (issue #6022). With `require_h2_end_stream` set (an
-    /// HTTP/2 frontend), only the client's own END_STREAM may FIN the backend
-    /// stream; a masked reset returns a post-wire client-disconnect error, so
-    /// the reset guard cancels the backend stream with `H3_REQUEST_CANCELLED`
-    /// instead of finishing a truncated upload. Never set for HTTP/1.1, whose
-    /// valid chunked EOF need not update `is_end_stream()`.
+    /// With `require_h2_end_stream` set (an HTTP/2 frontend), only the client's
+    /// own END_STREAM may FIN the backend stream (issue #6022). An upload that
+    /// ended without it, a client `RST_STREAM(NO_ERROR)` included, returns a
+    /// post-wire incomplete-upload error, so the reset guard cancels the
+    /// backend stream with `H3_REQUEST_CANCELLED` instead of finishing a
+    /// truncated upload. Never set for HTTP/1.1, whose valid chunked EOF need
+    /// not update `is_end_stream()`.
     #[allow(clippy::too_many_arguments)]
     async fn forward_incoming_body_and_read_response(
         mut backend_stream: H3RequestStream,
@@ -5521,7 +5521,18 @@ impl Http3ConnectionPool {
                 })
                 .await?
             {
-                let frame = frame_result.map_err(|e| h1h2_client_upload_read_error(&e))?;
+                let frame = match frame_result {
+                    Ok(frame) => frame,
+                    // Ends without END_STREAM, so the check after this loop
+                    // refuses it.
+                    Err(e)
+                        if require_h2_end_stream
+                            && crate::proxy::upload_pump::is_h2_client_no_error_reset(&e) =>
+                    {
+                        break;
+                    }
+                    Err(e) => return Err(h1h2_client_upload_read_error(&e)),
+                };
                 let Ok(chunk) = frame.into_data() else {
                     continue;
                 };
@@ -5572,8 +5583,8 @@ impl Http3ConnectionPool {
                 .await?;
             }
             if require_h2_end_stream && !hyper::body::Body::is_end_stream(&frontend_body) {
-                // A reset hyper reported as a clean end carries no proof the
-                // client left (issue #6776): an incomplete upload, `400`, never a
+                // An end without END_STREAM carries no proof the client left
+                // (issue #6776): an incomplete upload, `400`, never a
                 // client-closed request.
                 return Err(H3PoolError::client_request(
                     H3ClientRequestFault::MalformedBody,

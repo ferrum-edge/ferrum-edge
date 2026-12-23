@@ -58,22 +58,23 @@ backend send half with `H3_REQUEST_CANCELLED`; dropping Quinn's send stream alon
 partial upload into clean EOF. This covers buffered bodies, borrowed H3 frontend streams, and
 Hyper `Incoming` uploads, including cancellation while waiting for more frontend DATA.
 
-An HTTP/2 frontend upload has the matching rule. hyper reports a client's `RST_STREAM(NO_ERROR)`
-as a clean end of the request body, so every streaming upload adapter relaying an HTTP/2 client's
-`Incoming` requires the client's own `END_STREAM` before it ends the backend upload. This covers
+An HTTP/2 frontend upload has the matching rule. Every streaming upload adapter relaying an HTTP/2
+client's `Incoming` requires the client's own `END_STREAM` before it ends the backend upload, and a
+client's `RST_STREAM(NO_ERROR)` counts as an end without it. This covers
 native gRPC, the direct HTTP/2 pool, the reqwest path, the direct HTTP/1.1 pool, sidecar mesh
 mTLS, HBONE, Unix sockets, and the native HTTP/3 backend. When the gateway-owned upload pump owns
 the client body, the pump applies the same check. A reset client instead yields a CANCEL error. An
 HTTP/2 backend sees `RST_STREAM(CANCEL)`. An HTTP/1.1 backend sees an aborted body and a closed
 connection, never the terminal chunk. A native HTTP/3 backend sees its request stream reset with
-`H3_REQUEST_CANCELLED`, never a FIN, and the request ends as a `499` client disconnect. HTTP/1.1
+`H3_REQUEST_CANCELLED`, never a FIN. The request ends as a `499` client disconnect, except after a
+`NO_ERROR` reset: that does not say the client left, so it is an incomplete upload (`400`). HTTP/1.1
 frontends skip the check: a valid chunked EOF need not update `is_end_stream()`.
 
 Buffered request intake applies the same check. A body the gateway collects before dispatch (the
 early `before_proxy` prebuffer, which also prepares HBONE and sidecar mesh-mTLS bodies, the H1/H2
 retry and body-plugin collect, the native HTTP/3 backend collect, and the native gRPC buffered
 collect) is read through the same END_STREAM gate. hyper drops the service future on a client
-reset only while that future is pending, so a collect that read the last DATA and a masked reset in
+reset only while that future is pending, so a collect that read the last DATA and a reset in
 the same poll fails as a client disconnect, and nothing is dispatched: a `499` on the HTTP paths, and gRPC `CANCELLED` on the native gRPC collect.
 
 When hyper drops the service future instead — the reset arrives while the handler is pending, or an
@@ -104,7 +105,7 @@ with smaller frames than that can still be missed: its backend sees `INTERNAL_ER
 still a reset and never a complete body.
 
 The native gRPC buffered collect reports every failed read of the client's upload (a `CANCEL` or
-masked `NO_ERROR` reset, or a dropped connection) as the client's own cancellation. The gateway
+`NO_ERROR` reset, or a dropped connection) as the client's own cancellation. The gateway
 answers Trailers-Only `grpc-status: 1` (`CANCELLED`), runs the reject-path hooks, and logs the
 request under `rejection_phase` `client_disconnect_buffered_grpc_upload` with the
 `client_disconnect` error class. It releases a circuit-breaker probe and any backend admission
@@ -262,7 +263,7 @@ upload's typed terminals, the same ones the direct-HTTP/2 early-response refusal
   is gone counts as a departure: an HTTP/2 `RST_STREAM` or `GOAWAY` the client sent, or a reset,
   aborted, or broken connection. An early EOF does not count: a client may half-close its write
   side mid-upload and keep reading. Neither does an HTTP/2 stream that ended without `END_STREAM`
-  and without a reset the client sent, a body hyper's HTTP/1.1 decoder rejected, or a stream h2
+  and without a reset the client sent, or with a `NO_ERROR` reset from the client, a body hyper's HTTP/1.1 decoder rejected, or a stream h2
   reset because the client broke the protocol. Each of those is a malformed or incomplete upload.
   - The client is proven gone: a client-closed request, `499` with `{"error":"Client disconnected"}`
     (Trailers-Only `CANCELLED` for gRPC). The terminal transaction summary is marked

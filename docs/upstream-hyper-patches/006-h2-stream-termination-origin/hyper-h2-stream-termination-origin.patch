@@ -1,6 +1,6 @@
 diff --git a/src/ext/h2_stream_termination.rs b/src/ext/h2_stream_termination.rs
 new file mode 100644
-index 000000000..0a82ac12b
+index 0000000000..0a82ac12b1
 --- /dev/null
 +++ b/src/ext/h2_stream_termination.rs
 @@ -0,0 +1,58 @@
@@ -63,7 +63,7 @@ index 000000000..0a82ac12b
 +    }
 +}
 diff --git a/src/ext/mod.rs b/src/ext/mod.rs
-index e17d98b20..8690f2502 100644
+index 3fa790f18b..a16ecebf3e 100644
 --- a/src/ext/mod.rs
 +++ b/src/ext/mod.rs
 @@ -59,6 +59,15 @@ mod h2_body_write_timeout;
@@ -83,7 +83,7 @@ index e17d98b20..8690f2502 100644
  mod informational;
  #[cfg(all(feature = "http1", feature = "client"))]
 diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
-index 5c8ae7884..d826975c7 100644
+index 4db20f8fd2..2e31f8d4c8 100644
 --- a/src/proto/h2/server.rs
 +++ b/src/proto/h2/server.rs
 @@ -17,6 +17,8 @@ use crate::common::date;
@@ -95,7 +95,7 @@ index 5c8ae7884..d826975c7 100644
  use crate::headers;
  use crate::proto::h2::ping::Recorder;
  use crate::proto::Dispatched;
-@@ -377,6 +379,9 @@ pin_project! {
+@@ -378,6 +380,9 @@ pin_project! {
          // FERRUM PATCH 005: bounds the response body pipe's coalescing wait.
          timer: Time,
          exec: E,
@@ -105,7 +105,7 @@ index 5c8ae7884..d826975c7 100644
      }
  }
  
-@@ -404,6 +409,27 @@ struct ConnectParts {
+@@ -405,6 +410,27 @@ struct ConnectParts {
      recv_stream: RecvStream,
  }
  
@@ -133,7 +133,7 @@ index 5c8ae7884..d826975c7 100644
  impl<F, B, E> H2Stream<F, B, E>
  where
      B: Body,
-@@ -422,6 +448,7 @@ where
+@@ -423,6 +449,7 @@ where
              date_header,
              timer,
              exec,
@@ -141,7 +141,7 @@ index 5c8ae7884..d826975c7 100644
          }
      }
  }
-@@ -461,13 +488,43 @@ where
+@@ -462,13 +489,43 @@ where
                          Poll::Pending => {
                              // Response is not yet ready, so we want to check if the client has sent a
                              // RST_STREAM frame which would cancel the current request.
