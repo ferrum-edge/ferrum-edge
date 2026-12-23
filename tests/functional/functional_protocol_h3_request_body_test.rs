@@ -683,18 +683,38 @@ fn parse_upload(raw: &[u8]) -> ReceivedUpload {
             break;
         }
         if kind == 0x01 && !upload.frames.is_empty() {
-            let mut block = payload;
-            let trailers = h3::qpack::decode_stateless(&mut block, u64::MAX).expect("trailers");
-            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-            upload.trailers = trailers
-                .fields
-                .iter()
-                .map(|field| (text(&field.name), text(&field.value)))
-                .collect();
+            upload.trailers = decode_header_section(payload);
         }
         offset = end;
     }
     upload
+}
+
+fn decode_header_section(mut block: &[u8]) -> Vec<(String, String)> {
+    let section = h3::qpack::decode_stateless(&mut block, u64::MAX).expect("header section");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    section
+        .fields
+        .iter()
+        .map(|field| (text(&field.name), text(&field.value)))
+        .collect()
+}
+
+/// The fields of every header section in a raw response stream.
+fn response_fields(raw: &[u8]) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    let mut offset = 0;
+    while let (Some(kind), Some(len)) = (
+        decode_h3_varint(raw, &mut offset),
+        decode_h3_varint(raw, &mut offset),
+    ) {
+        let payload = &raw[offset..offset + len as usize];
+        if kind == 0x01 {
+            fields.extend(decode_header_section(payload));
+        }
+        offset += payload.len();
+    }
+    fields
 }
 
 fn push_header_section(stream: &mut Vec<u8>, fields: &[(&str, &str)]) {
@@ -713,9 +733,18 @@ async fn spawn_upload_gateway(
     write_timeout_ms: u64,
     plugins: Vec<Value>,
 ) -> (GatewayHarness, u16) {
+    spawn_upload_gateway_with_env(origin, write_timeout_ms, plugins, &[]).await
+}
+
+async fn spawn_upload_gateway_with_env(
+    origin: &UploadOrigin,
+    write_timeout_ms: u64,
+    plugins: Vec<Value>,
+    env: &[(&str, &str)],
+) -> (GatewayHarness, u16) {
     let mut proxy = base_proxy("https", origin.port);
     proxy["backend_write_timeout_ms"] = serde_json::json!(write_timeout_ms);
-    let (harness, https_port) = spawn_h3_gateway(gateway_yaml(proxy, plugins), &[]).await;
+    let (harness, https_port) = spawn_h3_gateway(gateway_yaml(proxy, plugins), env).await;
     wait_for_h3_supported(&harness).await;
     (harness, https_port)
 }
@@ -1096,6 +1125,66 @@ async fn functional_h3_upload_overrun_inside_a_batch_resets_the_backend_upload()
         body.starts_with(&received.body),
         "the relayed prefix changed"
     );
+}
+
+/// An upload without a `content-length` that passes the body limit inside its
+/// first batch is refused on all three relays, although all of it would fit in
+/// that batch: nothing past the limit is relayed, and the backend upload is reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn functional_h3_upload_over_the_body_limit_inside_a_batch_is_refused() {
+    const LIMIT: usize = 4_000;
+    let limit = LIMIT.to_string();
+    let env = [
+        ("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", limit.as_str()),
+        ("FERRUM_MAX_GRPC_RECV_SIZE_BYTES", limit.as_str()),
+    ];
+    // Three messages, each below the limit on its own.
+    let grpc_body = grpc_frame(&patterned_body(1_995)).repeat(3);
+    let body = patterned_body(grpc_body.len());
+    let check = |relay: &str, received: ReceivedUpload, sent: &[u8]| {
+        assert_eq!(received.ended, Some(UploadEnd::Reset), "{relay}");
+        assert!(
+            received.frames.iter().sum::<usize>() <= LIMIT,
+            "{relay}: bytes past the limit were relayed: {:?}",
+            received.frames
+        );
+        assert!(
+            sent.starts_with(&received.body),
+            "{relay}: the relayed prefix changed"
+        );
+    };
+
+    for (path, body, refusal) in [
+        (UPLOAD_PATH, &body, (":status", "413")),
+        (GRPC_PATH, &grpc_body, ("grpc-status", "8")),
+    ] {
+        let origin = UploadOrigin::spawn(Origin::Reads).await;
+        let (_harness, https_port) =
+            spawn_upload_gateway_with_env(&origin, 60_000, Vec::new(), &env).await;
+        let mut upload = RawUpload::open(https_port, path, &[]).await;
+        upload.send_data(body).await;
+        upload.finish_and_deliver().await;
+        origin.release();
+
+        check(path, origin.wait_for_end().await, body);
+        let response = response_fields(&upload.response().await.expect("a response"));
+        assert!(
+            response
+                .iter()
+                .any(|(name, value)| (name.as_str(), value.as_str()) == refusal),
+            "{path}: {response:?}"
+        );
+    }
+
+    let origin = UploadOrigin::spawn(Origin::Reads).await;
+    let (harness, _) = spawn_upload_gateway_with_env(&origin, 60_000, Vec::new(), &env).await;
+    let answered = http2_upload(&harness, &body, 1_000).await;
+    sleep(Duration::from_millis(500)).await;
+    origin.release();
+    check("HTTP/2 client", origin.wait_for_end().await, &body);
+    let status = answered.await.expect("upload task").expect("a response");
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
 
 /// A gRPC framing violation found while a batch is topped up is refused after
