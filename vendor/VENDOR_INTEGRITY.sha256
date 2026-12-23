@@ -289,10 +289,11 @@ a85877dfc0d233dacf6df0568d135ee7b0abb1f54873cc237bbdf4e14240edf5  vendor/hyper-1
 348a438955d3984b0244090bd8f37c10e6626ecc675bdc08f964b5217b1f9ef1  vendor/hyper-1.13.1-ferrum-patched/src/common/time.rs
 07a2ac7fd3a4d7d5af9903382be6c0c7fbb868c1519968e5a469572b39268823  vendor/hyper-1.13.1-ferrum-patched/src/error.rs
 14ce65c6ab3d8f5437ccbf7296e02d7a57f25e82d6146ae4b220efe289f2ceeb  vendor/hyper-1.13.1-ferrum-patched/src/ext/h1_reason_phrase.rs
+b0688064254f17dddc58780a74137b9edf6b92326e58fd6c42af76b15d358aba  vendor/hyper-1.13.1-ferrum-patched/src/ext/h2_body_deadline.rs
 e8b1f5e927d276a792ef441ae24cf3d0fc4eb64cb9d0e83788cb7365d4da0cd7  vendor/hyper-1.13.1-ferrum-patched/src/ext/h2_body_write_timeout.rs
 a064a160e1e8535588343b96423c7bfad327401849915b91d0bf80f2f5bb64a1  vendor/hyper-1.13.1-ferrum-patched/src/ext/h2_stream_termination.rs
 1e5618061f60f55beacc7790f7b817be3dd1997ed1356668161802a6bfd73bc0  vendor/hyper-1.13.1-ferrum-patched/src/ext/informational.rs
-3f639c72fc3eb39d6ed7f61021a4d1954d96103d55bfcf6033249f1c4bd75288  vendor/hyper-1.13.1-ferrum-patched/src/ext/mod.rs
+79f41217a4b34d398abe87902c999480da0ac9b08cd34b4a6952809865a87241  vendor/hyper-1.13.1-ferrum-patched/src/ext/mod.rs
 614955cfca938025a7b471d9bc91004edfd1ff028b66553ce757b5b0ec040dce  vendor/hyper-1.13.1-ferrum-patched/src/ffi/body.rs
 7da8af38624d2059e6a7f03eeaeeff44bb6424fb580ad41a361663c9342ce5bf  vendor/hyper-1.13.1-ferrum-patched/src/ffi/client.rs
 dd269cd749cfe2679ba499e9dc0832469cbf4f8101157fd88d00c0fb526868d8  vendor/hyper-1.13.1-ferrum-patched/src/ffi/error.rs
@@ -311,7 +312,7 @@ c00e7c9c3a992f5f821103e46fc490a32767ce64173fa33bcfab4274d4c0b4ca  vendor/hyper-1
 d47a5b2b252fe576d749c2284b096570481a8c9c54979c34f48506f008afb423  vendor/hyper-1.13.1-ferrum-patched/src/proto/h1/io.rs
 05b17cb5763dcbd4624f2247f666311869afbeafce70c572959d883ffce386c3  vendor/hyper-1.13.1-ferrum-patched/src/proto/h1/mod.rs
 b24621054b218cdb3e98cc984369038433ea950623b43f66ead54cc468e93ad6  vendor/hyper-1.13.1-ferrum-patched/src/proto/h1/role.rs
-46ddbd8684cad721a9abd11043e359ee98254f925fa1c620d7d495179de522b3  vendor/hyper-1.13.1-ferrum-patched/src/proto/h2/client.rs
+9072f7fa34ed544ac23a41707bb097f53ef3b3e98ed2ceeaa4b587b924a74698  vendor/hyper-1.13.1-ferrum-patched/src/proto/h2/client.rs
 85a7d6237ef8b97a7899ed07bcb34ff2ccf0d4f7f7ce85e22ab0e32637fa8eab  vendor/hyper-1.13.1-ferrum-patched/src/proto/h2/mod.rs
 ca4f6aa3fa8e96ad4be65b44d27f448c5b4fae84a6e6de8c07b61f20548e4e16  vendor/hyper-1.13.1-ferrum-patched/src/proto/h2/ping.rs
 f0e310fcc65e600ad1a4d47a1ef3ec44b951cb38d5b96aa90a5db2c65eec3bbb  vendor/hyper-1.13.1-ferrum-patched/src/proto/h2/server.rs
