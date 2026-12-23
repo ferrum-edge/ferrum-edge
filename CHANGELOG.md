@@ -14,8 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `16384`. Uploads above 16 KiB from clients that use the larger frames take
   less gateway CPU per request; downloads, small requests and clients that keep
   to 16 KiB frames are unaffected. A connection can hold one partly received
-  frame in memory, now up to 128 KiB. Set the variable to `16384` to restore the
-  previous behavior.
+  frame in memory, now up to 128 KiB. On a slow link, small requests that share a
+  connection with several uploads can wait longer, up to one frame per upload.
+  Set the variable to `16384` to restore the previous behavior.
 - **HTTP/2 header blocks are bounded independently of the frame size.** A client
   or backend may announce at most 112 KiB of encoded headers for one message, or
   at least a quarter more than `FERRUM_MAX_HEADER_SIZE_BYTES` when that is
