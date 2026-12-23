@@ -25,7 +25,7 @@
 //!
 //! # v2 — Optional Semantic Similarity
 //!
-//! When `semantic_similarity_enabled` is set, exact Redis/local lookups still run
+//! When `semantic_similarity_enabled` is set, exact local/Redis lookups still run
 //! first. On an exact miss, the plugin computes an embedding through a
 //! configurable embedding provider, searches a local HNSW vector index
 //! (`instant-distance`), and returns cached responses whose cosine similarity is
@@ -1919,6 +1919,43 @@ impl AiSemanticCache {
         }
 
         None
+    }
+
+    /// Fresh exact entry from this process's map. An expired one is removed.
+    fn lookup_local_exact(&self, cache_key: &str) -> Option<CachedResponse> {
+        let entry = self.cache.get(cache_key)?;
+        if Instant::now().duration_since(entry.inserted_at) < self.ttl {
+            return Some(CachedResponse {
+                status_code: entry.status_code,
+                headers: entry.headers.clone(),
+                body: entry.body.clone(),
+            });
+        }
+        // Expired — remove. Lease releases when `removed` drops (including
+        // when the embedding guard fails after remove succeeds).
+        let observed_generation = entry.generation;
+        drop(entry);
+        if let Some(removed) =
+            Self::remove_expired_entry_with_hook(&self.cache, cache_key, observed_generation, || {})
+            && removed.embedding.is_some()
+        {
+            self.mark_vector_index_dirty();
+            self.signal_vector_index_refresh_if_due();
+        }
+        None
+    }
+
+    /// Answer an exact hit, local or Redis.
+    fn replay_exact_hit(&self, ctx: &mut RequestContext, cached: CachedResponse) -> PluginResult {
+        let mut headers = cached.headers;
+        headers.insert("x-ai-cache-status".to_string(), "HIT".to_string());
+        self.clear_instance_staging(ctx);
+        self.set_cache_status(ctx, "HIT");
+        PluginResult::RejectBinary {
+            status_code: cached.status_code,
+            body: cached.body,
+            headers,
+        }
     }
 
     fn mark_vector_index_dirty(&self) {
@@ -5493,7 +5530,15 @@ impl Plugin for AiSemanticCache {
         // request pays the full-map scan / oldest-entry eviction.
         self.signal_cleanup_if_due();
 
-        // Check Redis first (centralized cache across instances). Redis is an
+        // The local map comes first: its entries passed store admission in this
+        // process, under a key that binds everything the Redis key binds, so a
+        // fresh one needs no Redis round trip.
+        if let Some(cached) = self.lookup_local_exact(&cache_key) {
+            debug!("ai_semantic_cache: cache HIT, returning cached response");
+            return self.replay_exact_hit(ctx, cached);
+        }
+
+        // Then Redis (centralized cache across instances). Redis is an
         // untrusted trust boundary: every hit is byte-bounded before allocation
         // and re-validated against the same status/content-type/size/JSON/header
         // admission contract as a local store, and any entry that fails is
@@ -5533,16 +5578,7 @@ impl Plugin for AiSemanticCache {
                                     "ai_semantic_cache: Redis cache HIT, returning cached response"
                                 );
                                 self.redis_quarantine.clear(&cache_key);
-                                let mut response_headers = cached.headers;
-                                response_headers
-                                    .insert("x-ai-cache-status".to_string(), "HIT".to_string());
-                                self.clear_instance_staging(ctx);
-                                self.set_cache_status(ctx, "HIT");
-                                return PluginResult::RejectBinary {
-                                    status_code: cached.status_code,
-                                    body: cached.body,
-                                    headers: response_headers,
-                                };
+                                return self.replay_exact_hit(ctx, cached);
                             }
                             RedisHitVerdict::NotFresh => {
                                 // Authentic but expired or sealed beyond the
@@ -5632,36 +5668,12 @@ impl Plugin for AiSemanticCache {
                     }
                     Err(()) => {}
                 }
-            }
-        }
-
-        // Check local cache
-        if let Some(entry) = self.cache.get(&cache_key) {
-            if Instant::now().duration_since(entry.inserted_at) < self.ttl {
-                debug!("ai_semantic_cache: cache HIT, returning cached response");
-                let mut response_headers = entry.headers.clone();
-                response_headers.insert("x-ai-cache-status".to_string(), "HIT".to_string());
-                self.clear_instance_staging(ctx);
-                self.set_cache_status(ctx, "HIT");
-                return PluginResult::RejectBinary {
-                    status_code: entry.status_code,
-                    body: entry.body.clone(),
-                    headers: response_headers,
-                };
-            }
-            // Expired — remove. Lease releases when `removed` drops (including
-            // when the embedding guard fails after remove succeeds).
-            let observed_generation = entry.generation;
-            drop(entry);
-            if let Some(removed) = Self::remove_expired_entry_with_hook(
-                &self.cache,
-                &cache_key,
-                observed_generation,
-                || {},
-            ) && removed.embedding.is_some()
-            {
-                self.mark_vector_index_dirty();
-                self.signal_vector_index_refresh_if_due();
+                // A concurrent request may have stored this key locally while
+                // this one waited for Redis.
+                if let Some(cached) = self.lookup_local_exact(&cache_key) {
+                    debug!("ai_semantic_cache: cache HIT, returning cached response");
+                    return self.replay_exact_hit(ctx, cached);
+                }
             }
         }
 

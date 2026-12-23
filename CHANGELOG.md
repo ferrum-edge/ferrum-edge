@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`ai_semantic_cache` in Redis mode answers from local memory first.** An
+  exact lookup read Redis on every request, even when this process had stored
+  the entry itself, and used its local copy only when Redis supplied none. It now
+  reads Redis only when there is no fresh local entry. This helps repeats served
+  by the gateway that stored the response; an entry stored by another gateway is
+  still read from Redis on every hit. `ttl_seconds`, keys and the Redis format
+  are unchanged. If you replace a key in Redis, the gateway that stored the
+  entry keeps serving its own answer until `ttl_seconds` ends, the entry is
+  evicted, a configuration change rebuilds the plugin or the gateway restarts.
+  Likewise, two gateways that store the same key at about the same time each
+  serve their own answer; before, both served the one written to Redis last.
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It
