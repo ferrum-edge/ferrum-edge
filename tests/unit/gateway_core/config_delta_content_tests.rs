@@ -540,6 +540,18 @@ fn structural_differences_without_a_content_change_are_not_reported() {
         &with_proxy(touched.clone())
     ));
 
+    // The serialized comparison treats both zeros as equal, and so does `==`.
+    let zero = |factor: f32| {
+        let mut proxy = proxy.clone();
+        proxy.udp_max_response_amplification_factor = Some(factor);
+        with_proxy(proxy)
+    };
+    assert_eq!(serde_json::json!(0.0_f32), serde_json::json!(-0.0_f32));
+    assert!(!projected_route_proxy_content_changed_for_test(
+        &zero(0.0),
+        &zero(-0.0)
+    ));
+
     // Projected state on a stream proxy has its own detection path.
     touched.resolved_tls.sni = Some("other.example.test".to_string());
     touched.dispatch_port_overrides = Some(HashMap::from([(

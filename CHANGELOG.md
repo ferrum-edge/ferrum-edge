@@ -9,16 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **A small change to a large configuration is applied in about half the time.**
-  Each database poll or control-plane delta compared every configured resource
-  with its previous version by converting both to JSON, and did so twice.
-  Resources that are equal are now recognized without the conversion, and the
-  comparison runs once unless the configuration was replaced in the meantime.
-  With 30,000 resources, applying a change to one proxy took 90 to 123 ms
-  instead of 190 to 234 ms in a benchmark. The set of detected changes is the
-  same, including a credential or policy that changed under a reused
-  `updated_at`. The time to apply a change still grows with the size of the
-  whole configuration.
+- **A change to a large configuration is applied faster.** Each database poll or
+  control-plane delta compared most configured resources with their previous
+  version by converting both to JSON, partly twice. Resources that are equal are
+  now recognized without the conversion, and the second comparison is skipped
+  when neither configuration was replaced in the meantime. In a benchmark with
+  30,000 resources, applying a change to one proxy took 90 to 123 ms instead of
+  190 to 234 ms; loading the change is not included. A change to most of the
+  configuration gains less. The set of detected changes is the same, including a
+  credential or policy that changed under a reused `updated_at`. The time to
+  apply a change still grows with the size of the whole configuration.
 
 ## [1.2.1] - 2026-12-23
 
