@@ -1280,7 +1280,7 @@ async fn incremental_same_timestamp_edit_preserves_live_service_discovery_target
     assert_eq!(
         (upstream.targets[0].host.as_str(), upstream.targets[0].port),
         ("10.0.0.9", 8080),
-        "the edit must not roll the discovered target back to the authored one"
+        "the edit must not drop the discovered target"
     );
 }
 

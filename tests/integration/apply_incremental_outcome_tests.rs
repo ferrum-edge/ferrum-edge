@@ -2971,11 +2971,12 @@ async fn upstream_only_tls_change_reaches_the_stream_listener(new_timestamp: boo
         .await
         .expect("restarted stream listener should bind");
 
-    // Without a delta the listener restarts in a spawned task.
+    // Without a delta the listener restarts in a spawned task; with one, the
+    // apply has already waited for it.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     let echoed = loop {
         let echoed = try_relay_round_trip(proxy_port).await.unwrap_or_default();
-        if !echoed.is_empty() || tokio::time::Instant::now() >= deadline {
+        if new_timestamp || !echoed.is_empty() || tokio::time::Instant::now() >= deadline {
             break echoed;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -3814,7 +3815,7 @@ async fn incremental_runtime_only_target_change_reaches_the_balancer_and_the_doc
     let mut rekeyed = upstream;
     rekeyed.targets[0].service_port_policy_key = Some(61422);
     let outcome = apply_upstream_upsert(&state, rekeyed).await;
-    assert!(outcome.accepted(), "{outcome:?}");
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
 
     let stored_key = state.config.load().upstreams[0].targets[0].service_port_policy_key;
     let served_key = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
@@ -3827,10 +3828,7 @@ async fn incremental_runtime_only_target_change_reaches_the_balancer_and_the_doc
     .expect("balancer for u1")
     .target
     .service_port_policy_key;
-    assert_eq!(
-        stored_key, served_key,
-        "the stored document must match the live load balancer ({outcome:?})"
-    );
+    assert_eq!((stored_key, served_key), (Some(61422), Some(61422)));
 }
 
 /// The target port of `upstream_id` in the stored document, in the request
