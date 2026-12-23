@@ -61,14 +61,14 @@ mod inner {
     use crate::config::db_backend::{
         ApiSpecDocumentTooLarge, ApiSpecListFilter, ApiSpecSortBy, BatchConfigWriteMode,
         ConditionalNamespaceRestore, ConditionalNamespaceSnapshot, DatabaseBackend,
-        DeleteAllResourcesError, DeleteMode, FullConfigLoadPurpose, IncrementalResult,
-        LIST_REVISION_READ_ATTEMPTS, MtlsDnsAdmissionUnavailable, MtlsDnsIdentityConflict,
-        NamespaceConfigAdmissionLeaseBackend, NamespacePreconditionFailed, NamespaceResourceCounts,
-        NamespaceSnapshotTooLarge, NamespacedResourceId, PROXY_ROUTE_CONFLICT_ERROR,
-        PaginatedResult, PluginAssociationPreconditionFailed, ProxyDeleteAtomicityUnsupported,
-        RevisionedListRead, SnapshotDataIntegrityError, SnapshotDigest, SortOrder,
-        TcpConnectionThrottleAttachmentConflict, is_namespace_snapshot_too_large,
-        store_revision_token,
+        DeleteAllResourcesError, DeleteMode, FullConfigLoadPurpose, IncrementalBatchReadRejected,
+        IncrementalResult, LIST_REVISION_READ_ATTEMPTS, MtlsDnsAdmissionUnavailable,
+        MtlsDnsIdentityConflict, NamespaceConfigAdmissionLeaseBackend, NamespacePreconditionFailed,
+        NamespaceResourceCounts, NamespaceSnapshotTooLarge, NamespacedResourceId,
+        PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, PluginAssociationPreconditionFailed,
+        ProxyDeleteAtomicityUnsupported, RevisionedListRead, SnapshotDataIntegrityError,
+        SnapshotDigest, SortOrder, TcpConnectionThrottleAttachmentConflict,
+        is_namespace_snapshot_too_large, store_revision_token,
     };
     use crate::config::db_loader::{
         GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, credential_value_hash,
@@ -616,6 +616,20 @@ mod inner {
     ) -> bool {
         mode == MongoLockMode::UntilExplicitRelease
             && state == DurableAdmissionMutationState::InFlightOrUncertain
+    }
+
+    /// Mark a batched read that the server refused, so the poll falls back to a
+    /// full reload. A network error or an aborted transaction stays an ordinary
+    /// load error: the next poll can succeed.
+    fn batched_read_error(error: mongodb::error::Error) -> anyhow::Error {
+        let refused = matches!(error.kind.as_ref(), mongodb::error::ErrorKind::Command(_))
+            && !error.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR);
+        let error = anyhow::Error::new(error);
+        if refused {
+            error.context(IncrementalBatchReadRejected)
+        } else {
+            error
+        }
     }
 
     /// Whether a returned MongoDB error leaves a dispatched write's durable
@@ -5895,9 +5909,9 @@ mod inner {
         /// holds at most 16 MiB.
         ///
         /// AWS DocumentDB rejects `getMore` inside transactions (issue #7486),
-        /// so the reply is read as a plain command result instead of through a
-        /// driver cursor, which would send `getMore` for a cursor the server
-        /// left open. `singleBatch` asks the server to close it.
+        /// so this polls the cursor exactly once: that yields the reply the
+        /// driver already holds, and only a second poll could ask for more. The
+        /// negative limit sends `singleBatch`, so the server closes the cursor.
         async fn load_id_batch_in_session(
             &self,
             collection: &Collection<Document>,
@@ -5905,37 +5919,32 @@ mod inner {
             namespace: &str,
             ids: &[String],
         ) -> Result<HashMap<String, Document>, anyhow::Error> {
-            let count = i64::try_from(ids.len())?;
-            let mut reply = collection
-                .client()
-                .database(&collection.namespace().db)
-                .run_command(doc! {
-                    "find": collection.name(),
-                    "filter": { "namespace": namespace, "_id": { "$in": ids } },
-                    "limit": count,
-                    // The server's default first batch is 101 documents.
-                    "batchSize": count,
-                    "singleBatch": true,
-                })
-                // `run_command` ignores the client's read preference.
-                .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+            let count = u32::try_from(ids.len())?;
+            let mut cursor = collection
+                .find(doc! { "namespace": namespace, "_id": { "$in": ids } })
+                .limit(-i64::from(count))
+                // The server's default first batch is 101 documents.
+                .batch_size(count)
                 .session(&mut *session)
-                .await?;
-            let Some(Bson::Array(first_batch)) = reply
-                .get_document_mut("cursor")
-                .ok()
-                .and_then(|cursor| cursor.remove("firstBatch"))
+                .batch()
+                .await
+                .map_err(batched_read_error)?;
+            let Some(reply) = futures_util::StreamExt::next(&mut cursor.stream(session)).await
             else {
-                anyhow::bail!("MongoDB find reply has no `cursor.firstBatch` array");
+                anyhow::bail!("MongoDB find returned no reply");
             };
-            let mut batch = HashMap::with_capacity(first_batch.len());
-            for entry in first_batch {
+            let reply = reply?;
+            let mut batch = HashMap::with_capacity(ids.len());
+            for entry in reply.doc_slices()? {
                 // String equality also matches a BSON Symbol, so a hand-written
                 // `_id` need not be a string. The caller reads it on its own.
-                if let Bson::Document(doc) = entry
-                    && let Ok(id) = doc.get_str("_id").map(str::to_string)
+                if let Some(raw) = entry?.as_document()
+                    && let Ok(id) = raw.get_str("_id")
                 {
-                    batch.insert(id, doc);
+                    // Decode as `find_one` and the full-load cursors do.
+                    // `Document::try_from(raw)` reads Extended JSON keys such as
+                    // `$oid` differently and copies every nesting level.
+                    batch.insert(id.to_string(), mongodb::bson::from_slice(raw.as_bytes())?);
                 }
             }
             Ok(batch)

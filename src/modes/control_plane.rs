@@ -786,9 +786,11 @@ async fn load_incremental_config_multi<B: CpIncrementalLoadSource + ?Sized>(
                 // credential rehydration is not safe to partition. A
                 // standalone MongoDB refuses incremental loads for every
                 // namespace by design, so it takes the same full-reload
-                // path instead of an ERROR per namespace (#7682).
+                // path instead of an ERROR per namespace (#7682). A refused
+                // batched read would be refused again on every poll.
                 if db_backend::is_incremental_full_reload_required(&error)
                     || db_backend::is_standalone_mongo_incremental_refusal(&error)
+                    || db_backend::is_incremental_batch_read_rejected(&error)
                 {
                     // Admit nothing more. Loads already started run to
                     // completion (never dropped mid-query) and are discarded.

@@ -2054,6 +2054,8 @@ pub fn incremental_fallback_reason(error: &anyhow::Error) -> &'static str {
         "cursor behind the retained change log"
     } else if message.contains("non-transactional config_changes") {
         "standalone MongoDB change log"
+    } else if is_incremental_batch_read_rejected(error) {
+        "batched read refused by the database"
     } else {
         "incremental load error"
     }
@@ -2086,6 +2088,28 @@ pub fn is_standalone_mongo_incremental_refusal(error: &anyhow::Error) -> bool {
     error
         .chain()
         .any(|cause| cause.is::<StandaloneMongoIncrementalUnsupported>())
+}
+
+/// Context on an incremental-load error when the database refused the batched
+/// read of changed resources.
+///
+/// A MongoDB-compatible database could refuse that query and still answer the
+/// plain reads of a full load. The next incremental poll would send the same
+/// query again, so pollers must take the full-reload path instead of leaving
+/// the namespace on its old configuration.
+#[derive(Debug)]
+pub struct IncrementalBatchReadRejected;
+
+impl std::fmt::Display for IncrementalBatchReadRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the database refused a batched read of changed resources")
+    }
+}
+
+/// Whether an incremental load failed because the database refused its batched
+/// read (see [`IncrementalBatchReadRejected`]).
+pub fn is_incremental_batch_read_rejected(error: &anyhow::Error) -> bool {
+    error.is::<IncrementalBatchReadRejected>()
 }
 
 /// `true` the first time a poller in this process takes the standalone

@@ -37,11 +37,11 @@ use crate::common::{
 };
 use ferrum_edge::time_compat::UtcTimestamp;
 use jsonwebtoken::{EncodingKey, Header, encode};
-use mongodb::bson::{Bson, Document, doc};
+use mongodb::bson::{Bson, DateTime, Document, doc};
 use mongodb::options::ClientOptions;
 use mongodb::{Client as MongoClient, Database as MongoDatabase};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -4883,6 +4883,27 @@ async fn seed_changed_plugin_configs(
     cursor
 }
 
+/// Delete one seeded plugin config, edit it and insert it again. An update
+/// could not change its `_id`, and MongoDB 4.4 refuses one that writes keys
+/// starting with `$`.
+async fn rewrite_plugin_config(
+    observer: &MongoDatabase,
+    doc_id: &str,
+    edit: impl FnOnce(&mut Document),
+) {
+    let plugin_configs = observer.collection::<Document>("plugin_configs");
+    let mut document = plugin_configs
+        .find_one_and_delete(doc! { "_id": doc_id })
+        .await
+        .expect("take the plugin config")
+        .expect("seeded plugin config");
+    edit(&mut document);
+    plugin_configs
+        .insert_one(document)
+        .await
+        .expect("store the edited plugin config");
+}
+
 /// The delta holds every existing document once, in id order and with its own
 /// content, and reports every id without a document as removed.
 fn assert_plugin_config_delta(
@@ -5073,17 +5094,10 @@ async fn test_mongodb_incremental_load_accepts_symbol_ids() {
     };
     let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
     let cursor = seed_changed_plugin_configs(&store, &observer, 3, 0, &[]).await;
-    let plugin_configs = observer.collection::<Document>("plugin_configs");
-    let mut document = plugin_configs
-        .find_one_and_delete(doc! { "_id": "ferrum:p0001" })
-        .await
-        .expect("take p0001")
-        .expect("p0001 document");
-    document.insert("_id", Bson::Symbol("ferrum:p0001".to_string()));
-    plugin_configs
-        .insert_one(document)
-        .await
-        .expect("store p0001 under a Symbol key");
+    rewrite_plugin_config(&observer, "ferrum:p0001", |document| {
+        document.insert("_id", Bson::Symbol("ferrum:p0001".to_string()));
+    })
+    .await;
 
     start_profiling(&observer).await;
     let delta = store
@@ -5096,6 +5110,203 @@ async fn test_mongodb_incremental_load_accepts_symbol_ids() {
     assert_single_reply_finds(&reads);
     // One batch, plus the lookup of the id the batch could not key.
     assert_eq!(reads.len(), 2, "{reads:?}");
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// A stored document gives the same configuration through a batched poll, a
+/// poll that reads it alone, and a full load. The driver turns Extended JSON
+/// keys in a stored map into BSON values, so a read that kept the keys would
+/// publish another configuration than the next full load.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_decodes_like_a_full_load() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::PluginConfig;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 2, 0, &[]).await;
+    // A full load builds enabled plugins, which would refuse these configs.
+    observer
+        .collection::<Document>("plugin_configs")
+        .update_many(doc! {}, doc! { "$set": { "enabled": false } })
+        .await
+        .expect("disable the seeded plugin configs");
+    rewrite_plugin_config(&observer, "ferrum:p0000", |document| {
+        let config = document.get_document_mut("config").expect("plugin config");
+        config.extend(doc! {
+            "long": { "$numberLong": "7" },
+            "double": { "$numberDouble": "1.5" },
+            "oid": { "$oid": "507f1f77bcf86cd799439011" },
+            "date": { "$date": "2026-01-02T03:04:05Z" },
+            "nested": [[{ "$numberInt": "8" }], { "list": [1, "two", { "$numberLong": "9" }] }],
+            "native": [Bson::Int64(10), Bson::DateTime(DateTime::from_millis(11)), Bson::Null],
+        });
+    })
+    .await;
+
+    // `p0000` has the later change row, so a poll that starts between the two
+    // rows reads it alone.
+    let batched = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("batched load");
+    let single = store
+        .load_incremental_config("ferrum", cursor + 1)
+        .await
+        .expect("single load");
+    assert_eq!(batched.added_or_modified_plugin_configs.len(), 2);
+    assert_eq!(single.added_or_modified_plugin_configs.len(), 1);
+    let full = store.load_full_config("ferrum").await.expect("full load");
+
+    let p0000 = |plugins: &[PluginConfig]| {
+        let plugin = plugins.iter().find(|plugin| plugin.id == "p0000");
+        serde_json::to_value(plugin.expect("p0000 loaded")).expect("plugin config as JSON")
+    };
+    let full = p0000(&full.plugin_configs);
+    assert_eq!(full["config"]["long"], json!(7));
+    assert_eq!(full["config"]["nested"][1]["list"], json!([1, "two", 9]));
+    assert_eq!(p0000(&single.added_or_modified_plugin_configs), full);
+    assert_eq!(p0000(&batched.added_or_modified_plugin_configs), full);
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// `VmRSS` (resident memory) or `VmHWM` (its peak) of this process, in bytes.
+#[cfg(target_os = "linux")]
+fn own_memory_bytes(field: &str) -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("process status");
+    let kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .expect("memory field");
+    kib * 1024
+}
+
+/// A large document loads in a batch without a copy of it per nesting level.
+/// 40 levels are possible: `openapi_validator` configs may be 14 MiB and 64
+/// levels deep.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_decodes_nested_documents_in_place() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    const LEVELS: usize = 40;
+    const LEAF: usize = 8 * 1024 * 1024;
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 2, 0, &[]).await;
+    rewrite_plugin_config(&observer, "ferrum:p0000", |document| {
+        let mut nested = Bson::String("x".repeat(LEAF));
+        for _ in 0..LEVELS {
+            nested = Bson::Document(doc! { "level": nested });
+        }
+        let config = document.get_document_mut("config").expect("plugin config");
+        config.insert("nested", nested);
+    })
+    .await;
+
+    start_profiling(&observer).await;
+    // `5` resets the peak to the current resident size.
+    #[cfg(target_os = "linux")]
+    let before = {
+        std::fs::write("/proc/self/clear_refs", "5").expect("reset the memory peak");
+        own_memory_bytes("VmRSS")
+    };
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    #[cfg(target_os = "linux")]
+    {
+        let growth = own_memory_bytes("VmHWM").saturating_sub(before) / (1024 * 1024);
+        println!("peak memory growth: {growth} MiB");
+        assert!(
+            growth < 128,
+            "loading one 8 MiB document needed {growth} MiB more memory"
+        );
+    }
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_single_reply_finds(&reads);
+    assert_eq!(reads.len(), 1, "both documents load in one batch");
+    assert_eq!(delta.added_or_modified_plugin_configs.len(), 2);
+    let plugin = &delta.added_or_modified_plugin_configs[0];
+    assert_eq!(plugin.id, "p0000");
+    let mut value = &plugin.config["nested"];
+    for _ in 0..LEVELS {
+        value = &value["level"];
+    }
+    assert_eq!(value.as_str().map(str::len), Some(LEAF));
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// A control plane that serves several namespaces must run a full reload when
+/// the server refuses one namespace's batched read, because every later poll
+/// would be refused too. An aborted transaction is not a refusal: only that
+/// namespace waits for the next poll.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_refused_batched_read_forces_a_control_plane_full_reload() {
+    use ferrum_edge::config::db_backend::is_incremental_batch_read_rejected;
+    use ferrum_edge::modes::control_plane::load_incremental_config_multi_for_test;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 2, 0, &[]).await;
+    let namespaces = ["quiet".to_string(), "ferrum".to_string()];
+    let cursors = HashMap::from(namespaces.clone().map(|namespace| (namespace, cursor)));
+
+    let admin = observer.client().database("admin");
+    let mut polls = Vec::new();
+    for mut failure in [
+        doc! { "errorCode": 2 },
+        doc! { "errorCode": 251, "errorLabels": ["TransientTransactionError"] },
+    ] {
+        failure.extend(doc! {
+            "failCommands": ["find"],
+            "namespace": format!("{}.plugin_configs", observer.name()),
+        });
+        admin
+            .run_command(doc! {
+                "configureFailPoint": "failCommand",
+                "mode": "alwaysOn",
+                "data": failure,
+            })
+            .await
+            .expect("fail reads of plugin_configs");
+        polls.push(load_incremental_config_multi_for_test(&store, &namespaces, &cursors, 1).await);
+    }
+    // The fail point is server-wide, so switch it off before any assertion.
+    admin
+        .run_command(doc! { "configureFailPoint": "failCommand", "mode": "off" })
+        .await
+        .expect("disable the fail point");
+
+    let aborted = polls.pop().expect("second poll");
+    let refused = polls.pop().expect("first poll");
+    match refused {
+        Err(error) => assert!(is_incremental_batch_read_rejected(&error), "{error:#}"),
+        Ok(_) => panic!("a refused batched read must fail the whole poll"),
+    }
+    let aborted = aborted.unwrap_or_else(|error| panic!("one namespace loaded: {error:#}"));
+    let failed: Vec<&str> = aborted
+        .load_failures
+        .iter()
+        .map(|(namespace, _)| namespace.as_str())
+        .collect();
+    assert_eq!(failed, ["ferrum"]);
+    assert_eq!(
+        aborted.next_sequences,
+        HashMap::from([("quiet".to_string(), cursor)])
+    );
     observer.drop().await.expect("drop per-run database");
 }
 
