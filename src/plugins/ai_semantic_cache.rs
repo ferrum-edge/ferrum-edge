@@ -288,6 +288,9 @@ const MAX_REDIS_LOCAL_COPY_BYTES_HARD_CAP: u64 = 1024 * 1024 * 1024; // 1 GiB
 /// hold them (map entry, eviction records, header table).
 const PEER_COPY_OVERHEAD_BYTES: usize = 1024;
 const PEER_COPY_HEADER_OVERHEAD_BYTES: usize = 128;
+/// Attempts to free evicted copies before an admission is skipped. One is enough
+/// unless another thread is in the middle of a moka operation.
+const PEER_COPY_RECLAIM_RUNS: usize = 4;
 /// Hard ceiling on a Redis envelope transfer. JSON expansion of the body plus
 /// headers/MAC framing stays under this regardless of saturating arithmetic on
 /// the configured entry size.
@@ -478,8 +481,13 @@ struct PeerCopies {
     /// Not told when a copy expires: it would reclaim all that expired together
     /// on one request.
     entries: moka::sync::Cache<String, Arc<PeerCopy>>,
-    /// Held to insert and to sweep. A new entry is visible before the limit
-    /// applies, so one admission at a time bounds the excess to one entry.
+    /// `redis_local_copy_max_bytes`.
+    limit: usize,
+    /// Charged for each copy until its memory is freed, which is some time after
+    /// `entries` evicted it and stopped counting it.
+    allocated: ByteBudget,
+    /// Held to insert and to sweep. One admission at a time, which starts only
+    /// with `allocated` within the limit, bounds the excess to one entry.
     /// Requests only try it, and no holder awaits.
     admission: Mutex<()>,
 }
@@ -494,6 +502,9 @@ struct PeerCopy {
     expires_at: Option<Instant>,
     /// Set by a lookup that found it expired, so that it stays so.
     retired: AtomicBool,
+    /// Its share of [`PeerCopies::allocated`], `None` for a hit not kept. Last,
+    /// so that it is released after the memory it stands for.
+    _lease: Option<Arc<ByteLease>>,
 }
 
 impl PeerCopy {
@@ -513,6 +524,20 @@ impl PeerCopy {
 }
 
 impl PeerCopies {
+    /// Charge a new copy. Refused while the ones not freed yet exceed the limit.
+    fn reserve(&self, bytes: usize) -> Option<Arc<ByteLease>> {
+        let mut runs = 0;
+        while self.allocated.used() > self.limit {
+            if runs == PEER_COPY_RECLAIM_RUNS {
+                return None;
+            }
+            // Frees what earlier runs evicted, once no thread can still read it.
+            self.entries.run_pending_tasks();
+            runs += 1;
+        }
+        self.allocated.try_acquire(bytes)
+    }
+
     /// Reclaim expired copies. Admissions are skipped meanwhile, so none can
     /// replace a copy between the check and its removal.
     fn sweep(&self, ttl: Duration, after_expiry_check: impl Fn()) {
@@ -1444,11 +1469,15 @@ impl AiSemanticCache {
         }
 
         let peer_copies = (redis_client.is_some() && redis_local_copy_max_bytes > 0).then(|| {
+            let limit = redis_local_copy_max_bytes as usize;
             Arc::new(PeerCopies {
                 entries: moka::sync::Cache::builder()
                     .max_capacity(redis_local_copy_max_bytes)
                     .weigher(|key: &String, copy: &Arc<PeerCopy>| copy.weight(key))
                     .build(),
+                limit,
+                // An admission starts within the limit and adds at most as much.
+                allocated: ByteBudget::new("ai_semantic_cache", 2 * limit),
                 admission: Mutex::new(()),
             })
         });
@@ -2057,24 +2086,33 @@ impl AiSemanticCache {
     }
 
     /// Keep a copy of an admitted Redis hit, if copies are enabled. Skipped
-    /// while another admission or a sweep is under way; the next hit tries again.
+    /// while another admission or a sweep is under way, or evicted copies still
+    /// take up the room; the next hit tries again.
     fn keep_peer_copy(&self, cache_key: &str, hit: &PeerCopy, after_insert: impl FnOnce()) {
         let Some(copies) = self.peer_copies.as_ref() else {
             return;
         };
-        let limit = copies.entries.policy().max_capacity();
-        if limit < Some(hit.weight(cache_key).into()) {
+        let bytes = hit.weight(cache_key) as usize;
+        if bytes > copies.limit {
             return;
         }
         self.run_store_post_admit_hook();
         let Ok(_admission) = copies.admission.try_lock() else {
             return;
         };
-        // The first fresh copy stays: this one may come from an older read.
-        let current = copies.entries.get(cache_key);
-        if current.is_some_and(|copy| copy.is_fresh(self.ttl)) {
-            return;
+        if let Some(current) = copies.entries.get(cache_key) {
+            // The first fresh copy stays: this one may come from an older read.
+            if current.is_fresh(self.ttl) {
+                return;
+            }
+            // Never replace a copy in place. If a local store removed the new one
+            // before moka counted it, moka would subtract its weight in place of
+            // the old one's, and its total would stay wrong.
+            copies.entries.invalidate(cache_key);
         }
+        let Some(lease) = copies.reserve(bytes) else {
+            return;
+        };
         let copy = PeerCopy {
             response: CachedResponse {
                 // The decoded body can own up to twice its length.
@@ -2082,6 +2120,7 @@ impl AiSemanticCache {
                 ..hit.response.clone()
             },
             retired: AtomicBool::new(false),
+            _lease: Some(lease),
             ..*hit
         };
         copies.entries.insert(cache_key.to_string(), Arc::new(copy));
@@ -2251,6 +2290,7 @@ impl AiSemanticCache {
             sealed_at_epoch_seconds: entry.sealed_at_epoch_seconds,
             expires_at: now.checked_add(remaining),
             retired: AtomicBool::new(false),
+            _lease: None,
         })
     }
 
@@ -2663,6 +2703,7 @@ impl AiSemanticCache {
                     .expires_at
                     .map(|at| at.checked_sub(elapsed).unwrap_or_else(Instant::now)),
                 retired: AtomicBool::new(copy.retired.load(Ordering::Relaxed)),
+                _lease: copy._lease.clone(),
             };
             copies.entries.insert((*key).clone(), Arc::new(copy));
         }
@@ -2686,6 +2727,7 @@ impl AiSemanticCache {
             sealed_at_epoch_seconds: current_epoch_seconds(),
             expires_at: Instant::now().checked_add(remaining),
             retired: AtomicBool::new(false),
+            _lease: None,
         };
         self.keep_peer_copy(cache_key, &hit, after_insert);
     }
