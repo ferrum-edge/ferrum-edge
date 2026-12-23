@@ -1,5 +1,8 @@
+use super::extensions::cookie::parse_cookie_extension;
 use super::{CompressionMethod, Dtls13CipherSuite, ProtocolVersion};
 use super::{Cookie, Extension, Random, SessionId};
+use super::{ExtensionType, KeyShareClientHello, SignatureAlgorithmsExtension};
+use super::{SupportedGroupsExtension, SupportedVersionsClientHello, UseSrtpExtension};
 use arrayvec::ArrayVec;
 use nom::bytes::complete::take;
 use nom::error::{Error, ErrorKind};
@@ -130,6 +133,29 @@ impl ClientHello {
         Ok((remaining, extensions))
     }
 
+    /// Whether every extension payload the server reads is well formed.
+    ///
+    /// Not part of `parse`: an auto-sense server falls back to DTLS 1.2 when
+    /// `parse` fails, but a hello that parses offers a DTLS 1.3 cipher suite.
+    pub fn has_valid_extension_payloads(&self, source_buf: &[u8]) -> bool {
+        self.extensions.iter().all(|ext| {
+            let data = ext.extension_data(source_buf);
+            match ext.extension_type {
+                ExtensionType::SupportedGroups => SupportedGroupsExtension::parse(data).is_ok(),
+                ExtensionType::SignatureAlgorithms => {
+                    SignatureAlgorithmsExtension::parse(data).is_ok()
+                }
+                ExtensionType::UseSrtp => UseSrtpExtension::parse(data).is_ok(),
+                ExtensionType::SupportedVersions => {
+                    SupportedVersionsClientHello::parse(data).is_ok()
+                }
+                ExtensionType::KeyShare => KeyShareClientHello::parse(data, 0).is_ok(),
+                ExtensionType::Cookie => parse_cookie_extension(data).is_ok(),
+                _ => true,
+            }
+        })
+    }
+
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
         output.extend_from_slice(&self.legacy_version.as_u16().to_be_bytes());
         self.random.serialize(output);
@@ -166,7 +192,6 @@ impl ClientHello {
 mod tests {
     use super::*;
     use crate::buffer::Buf;
-    use crate::dtls13::message::ExtensionType;
 
     const MESSAGE: &[u8] = &[
         0xFE, 0xFD, // ProtocolVersion::DTLS1_2 (legacy)

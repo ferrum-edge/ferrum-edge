@@ -132,6 +132,15 @@ impl ServerHello {
                                 ErrorKind::LengthValue,
                             )));
                         }
+                        // A malformed payload fails the message here, before it reaches
+                        // the transcript. Ranges are absolute, while this input starts
+                        // at base_offset.
+                        if ext.extension_type == ExtensionType::UseSrtp {
+                            let range = &ext.extension_data_range;
+                            let data =
+                                &original_input[range.start - base_offset..range.end - base_offset];
+                            UseSrtpExtension::parse(data)?;
+                        }
                         extensions_vec.try_push(ext).map_err(|_| {
                             Err::Failure(Error::new(current_input, ErrorKind::LengthValue))
                         })?;

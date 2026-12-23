@@ -46,7 +46,7 @@ fn dtls12_resends_each_flight_epoch_and_sequence_increase() {
         server.handle_packet(&p).expect("server recv f1");
     }
 
-    // FLIGHT 2 (HelloVerifyRequest): capture initial from server, block, deliver resend
+    // FLIGHT 2 (HelloVerifyRequest): block initial, deliver the answer to a repeated flight 1
     server.handle_timeout(now).expect("server arm flight 2");
     let init2_pkts = collect_packets(&mut server);
     assert!(
@@ -55,6 +55,14 @@ fn dtls12_resends_each_flight_epoch_and_sequence_increase() {
     );
     let init2_hdrs = collect_headers(&init2_pkts);
     trigger_timeout(&mut server, &mut now);
+    assert!(
+        collect_packets(&mut server).is_empty(),
+        "no timer-driven resend of flight 2"
+    );
+    trigger_timeout(&mut client, &mut now);
+    for p in collect_packets(&mut client) {
+        server.handle_packet(&p).expect("server recv repeated f1");
+    }
     let resend2_pkts = collect_packets(&mut server);
     let resend2_hdrs = collect_headers(&resend2_pkts);
     assert_epochs_and_seq_increased(&init2_hdrs, &resend2_hdrs);

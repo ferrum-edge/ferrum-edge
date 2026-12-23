@@ -269,8 +269,10 @@ impl Server {
         self.engine.parse_packet(packet)?;
         self.make_progress()?;
 
-        // Once past AwaitClientHello, DTLS 1.3 is committed — free the buffer.
-        if self.auto_mode && self.state != State::AwaitClientHello {
+        // Once past AwaitClientHello, or after a HelloRetryRequest, DTLS 1.3 is
+        // committed — free the buffer. A damaged second ClientHello is then lost
+        // like any other datagram instead of causing a fallback.
+        if self.auto_mode && (self.state != State::AwaitClientHello || self.hello_retry) {
             self.retained_hello.clear();
             self.auto_mode = false;
         }
@@ -413,6 +415,15 @@ impl State {
         let Body::ClientHello(ref client_hello) = handshake.body else {
             unreachable!()
         };
+
+        if !client_hello.has_valid_extension_payloads(&server.defragment_buffer) {
+            // Discard the whole hello, so that a retransmission can take its
+            // place. There is nothing to replay to a DTLS 1.2 server.
+            debug!("Discarding ClientHello with a malformed extension");
+            server.engine.transcript.resize(transcript_len_before, 0);
+            server.retained_hello.clear();
+            return Ok(self);
+        }
 
         // Validate legacy_version
         if client_hello.legacy_version != ProtocolVersion::DTLS1_2 {
@@ -1133,7 +1144,10 @@ impl State {
             }
         }
 
-        server.engine.release_application_data();
+        // If this ACK is lost, the client repeats its flight and we acknowledge it again
+        server
+            .engine
+            .release_application_data_retaining_handshake_keys();
 
         debug!("Handshake complete; ready for application data");
 
@@ -1165,8 +1179,9 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates
-        if server.pending_key_update_response {
+        // Send pending KeyUpdate response before processing new KeyUpdates. It waits
+        // for the ACK of our own KeyUpdate, which would not be resent after it.
+        if server.pending_key_update_response && !server.engine.is_key_update_in_flight() {
             server
                 .engine
                 .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
@@ -1257,7 +1272,7 @@ fn send_hello_retry_request(
     let hrr_random = Random { bytes: HRR_RANDOM };
     let client_session_id = server.client_session_id.unwrap_or_else(SessionId::empty);
 
-    server.engine.flight_begin(2);
+    server.engine.flight_begin_without_timer(2);
 
     // Build extension data into a local buffer
     let mut ext_buf = Buf::new();

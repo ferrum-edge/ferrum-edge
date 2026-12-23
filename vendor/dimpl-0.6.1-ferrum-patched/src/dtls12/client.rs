@@ -26,7 +26,7 @@ use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
 use crate::dtls12::message::{ClientPskKeys, ServerKeyExchangeParams};
-use crate::dtls12::message::{CompressionMethod, ContentType, Cookie};
+use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
 use crate::dtls12::message::{DigitallySigned, Dtls12CipherSuite};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{Random, SessionId, SignatureAndHashAlgorithm, UseSrtpExtension};
@@ -673,12 +673,29 @@ impl State {
             )
         };
 
+        // Only named curves are currently supported
+        if curve_type != CurveType::NamedCurve {
+            return Err(Error::CryptoError(
+                "Unsupported curve type in ServerKeyExchange".to_string(),
+            ));
+        }
+
         // unwrap: is ok because we verify the order of the flight
         let client_random = client.random.unwrap();
         let server_random = client.server_random.unwrap();
 
         // Drop maybe to release the buffer borrow
         drop(maybe);
+
+        // Ensure the server picked a group from the client's supported_groups
+        let config = client.engine.config();
+        let group_offered = config.kx_groups().any(|g| g.name() == named_group);
+        if !group_offered {
+            return Err(Error::CryptoError(format!(
+                "Key exchange group not offered by client: {:?}",
+                named_group
+            )));
+        }
 
         // Now we can access the buffer to get the actual bytes
         let signature_bytes = &client.defragment_buffer[signature_range];
