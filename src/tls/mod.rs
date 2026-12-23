@@ -565,8 +565,9 @@ where
 /// 16 KiB size, and as a multiple of 16 KiB it splits a longer write into
 /// full-size records.
 ///
-/// A peer that stops reading can pin this much ciphertext per connection, on
-/// top of the socket send buffer, so do not raise it without a measurement.
+/// A connection whose peer reads more slowly than the gateway sends holds up to
+/// this much ciphertext, on top of the socket send buffer, so do not raise it
+/// without a measurement.
 pub const HTTP_TLS_WRITE_BUFFER_LIMIT: usize = 80 * 1024;
 
 /// Apply [`HTTP_TLS_WRITE_BUFFER_LIMIT`] to an established session that hyper

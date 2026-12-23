@@ -14,10 +14,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   headers is a few bytes larger, so its last bytes left in a write call of their
   own. The limit is now 80 KiB on client-facing HTTPS and on the backend HTTP/2,
   gRPC, direct HTTP/1.1, mesh mTLS and HBONE pools. In the gateway benchmark,
-  with HTTP/2 and gRPC bodies of 70 KiB to 5 MiB, that saved about a third of the
-  write calls and 3 to 6% of gateway CPU per request; responses sent in small
-  pieces gain nothing. A peer that stops reading can hold 16 KiB more unsent
-  data per connection.
+  with HTTP/2 and gRPC bodies of 70 KiB to 5 MiB and peers that accept large
+  frames, that saved about a third of the write calls and 3 to 6% of gateway CPU
+  per request; responses sent in small pieces gain nothing. A connection whose
+  peer reads more slowly than the gateway sends can hold 16 KiB more unsent
+  data.
 
 ## [1.2.1] - 2026-12-23
 
