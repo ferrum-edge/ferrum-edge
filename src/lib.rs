@@ -7391,11 +7391,12 @@ pub mod _test_support {
         plugin.peer_copies_for_tests()
     }
 
-    pub fn ai_semantic_cache_shift_peer_copy_seals_for_test(
+    pub fn ai_semantic_cache_shift_peer_copies_for_test(
         plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
         seconds: i64,
+        elapsed: std::time::Duration,
     ) {
-        plugin.shift_peer_copy_seals_for_tests(seconds);
+        plugin.shift_peer_copies_for_tests(seconds, elapsed);
     }
 
     pub fn ai_semantic_cache_keep_peer_copy_for_test(

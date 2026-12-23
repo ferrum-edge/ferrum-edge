@@ -30,7 +30,7 @@ use ferrum_edge::_test_support::{
     ai_semantic_cache_set_singleflight_wait_override_for_test,
     ai_semantic_cache_set_store_post_admit_hook_for_test,
     ai_semantic_cache_set_vector_index_rebuild_blocked_for_test,
-    ai_semantic_cache_shift_peer_copy_seals_for_test,
+    ai_semantic_cache_shift_peer_copies_for_test,
     ai_semantic_cache_size_accounting_snapshot_for_test,
     ai_semantic_cache_staging_metadata_key_for_test, ai_semantic_cache_sweep_peer_copies_for_test,
     ai_semantic_cache_vector_index_dirty_for_test,
@@ -10593,9 +10593,9 @@ async fn peer_copy_expired_by_a_clock_step_stays_expired() {
         (true, 0)
     );
 
-    ai_semantic_cache_shift_peer_copy_seals_for_test(&reader, -300);
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, -300, Duration::ZERO);
     assert!(!hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
-    ai_semantic_cache_shift_peer_copy_seals_for_test(&reader, 300);
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, 300, Duration::ZERO);
     assert!(!hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
 }
 
@@ -10604,29 +10604,25 @@ async fn peer_copy_expired_by_a_clock_step_stays_expired() {
 #[tokio::test]
 async fn peer_copy_lifetime_is_bounded_by_elapsed_time() {
     let redis = CountingRedis::start().await;
-    let writer = redis.plugin(json!({"ttl_seconds": 4}));
+    let writer = redis.plugin(json!({"ttl_seconds": 600}));
     store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
-    reseal_redis_values(&redis, &writer, 1);
-    let reader = copying_plugin(&redis, json!({"ttl_seconds": 4}));
+    reseal_redis_values(&redis, &writer, 200);
+    let reader = copying_plugin(&redis, json!({"ttl_seconds": 600}));
     assert!(hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
     redis.values.lock().unwrap().clear();
 
-    // 30 seconds back: by wall clock the copy is fresh for half a minute more.
-    ai_semantic_cache_shift_peer_copy_seals_for_test(&reader, 30);
+    // 200 seconds back: by wall clock the copy is as fresh as when it was
+    // stored, but only 400 seconds were left when Redis was read.
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, 200, Duration::from_secs(300));
     assert_eq!(
         hit_and_commands(&redis, &reader, ORDER_REQUEST).await,
         (true, 0)
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the copy must end with the lifetime it was admitted with");
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, 0, Duration::from_secs(150));
+    assert!(!hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
 
     // The expired copy does not stand in the way of the next one.
-    let later = redis.plugin(json!({"ttl_seconds": 4}));
+    let later = redis.plugin(json!({"ttl_seconds": 600}));
     store_response(&later, ORDER_REQUEST, None, ORDER_RESPONSE).await;
     assert!(hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
     let repeat = hit_and_commands(&redis, &reader, ORDER_REQUEST).await;
@@ -10647,7 +10643,7 @@ async fn peer_copy_lifetime_follows_the_readers_ttl() {
     for reader in [&shorter, &longer] {
         assert!(hit_and_commands(&redis, reader, ORDER_REQUEST).await.0);
         // 250 seconds later the writer's key is gone from Redis.
-        ai_semantic_cache_shift_peer_copy_seals_for_test(reader, -250);
+        ai_semantic_cache_shift_peer_copies_for_test(reader, -250, Duration::ZERO);
     }
     redis.values.lock().unwrap().clear();
     assert!(!hit_and_commands(&redis, &shorter, ORDER_REQUEST).await.0);
@@ -10655,7 +10651,7 @@ async fn peer_copy_lifetime_follows_the_readers_ttl() {
         hit_and_commands(&redis, &longer, ORDER_REQUEST).await,
         (true, 0)
     );
-    ai_semantic_cache_shift_peer_copy_seals_for_test(&longer, -250);
+    ai_semantic_cache_shift_peer_copies_for_test(&longer, -250, Duration::ZERO);
     assert!(!hit_and_commands(&redis, &longer, ORDER_REQUEST).await.0);
 }
 
@@ -10664,11 +10660,12 @@ async fn peer_copy_lifetime_follows_the_readers_ttl() {
 #[tokio::test]
 async fn cleanup_worker_reclaims_expired_peer_copies() {
     let redis = CountingRedis::start().await;
-    let writer = redis.plugin(json!({"ttl_seconds": 2}));
+    let writer = redis.plugin(json!({"ttl_seconds": 600}));
     store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
-    let reader = copying_plugin(&redis, json!({"ttl_seconds": 2}));
+    let reader = copying_plugin(&redis, json!({"ttl_seconds": 600}));
     assert!(hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
     let entries = || ai_semantic_cache_peer_copies_for_test(&reader).unwrap().2;
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, -900, Duration::ZERO);
     assert_eq!(entries(), 1);
     reader.start_background_tasks().unwrap();
     reader.commit_background_tasks();

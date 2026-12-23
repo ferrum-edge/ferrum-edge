@@ -1272,9 +1272,10 @@ pub struct AiSemanticCache {
     /// Lifecycle-owned maintenance handles cancelled on drop/reload. Blocking
     /// work already scheduled may complete before releasing its bounded lease.
     maintenance: Mutex<Option<MaintenanceHandles>>,
-    /// Optional test-only callback after byte-budget admission succeeds and
-    /// before `DashMap` insert. Production keeps this empty; the
-    /// `ArcSwap` load of `None` is lock-free on the store path.
+    /// Optional test-only callback before an insert: on the store path once the
+    /// byte budget has admitted the entry, and on a Redis hit before its copy is
+    /// made, if copies are enabled. Production keeps this empty; the `ArcSwap`
+    /// load of `None` is lock-free on both.
     store_post_admit_hook: Arc<ArcSwapOption<StorePostAdmitHook>>,
 }
 
@@ -2634,8 +2635,8 @@ impl AiSemanticCache {
     }
 
     /// Move the seal time of every copy, as a wall-clock step of the opposite
-    /// sign would. The monotonic bound stays.
-    pub(crate) fn shift_peer_copy_seals_for_tests(&self, seconds: i64) {
+    /// sign would, and let `elapsed` pass on the monotonic clock.
+    pub(crate) fn shift_peer_copies_for_tests(&self, seconds: i64, elapsed: Duration) {
         let Some(copies) = self.peer_copies.as_ref() else {
             return;
         };
@@ -2645,7 +2646,9 @@ impl AiSemanticCache {
                 sealed_at_epoch_seconds: copy
                     .sealed_at_epoch_seconds
                     .saturating_add_signed(seconds),
-                expires_at: copy.expires_at,
+                expires_at: copy
+                    .expires_at
+                    .map(|at| at.checked_sub(elapsed).unwrap_or_else(Instant::now)),
                 retired: AtomicBool::new(copy.retired.load(Ordering::Relaxed)),
             };
             copies.entries.insert((*key).clone(), Arc::new(copy));
@@ -2715,9 +2718,9 @@ impl AiSemanticCache {
         }
     }
 
-    /// Install (or clear) a callback that runs after byte-budget admission and
-    /// before insert. Used by external tests to park concurrent stores that
-    /// have already reserved leases.
+    /// Install (or clear) the `store_post_admit_hook` callback. Used by external
+    /// tests to park concurrent stores that have already reserved leases, and
+    /// Redis hits about to be copied.
     pub(crate) fn set_store_post_admit_hook_for_tests(
         &self,
         hook: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
