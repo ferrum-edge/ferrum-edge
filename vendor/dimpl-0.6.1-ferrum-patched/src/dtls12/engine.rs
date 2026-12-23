@@ -576,6 +576,11 @@ impl Engine {
         }
 
         match (self.connect_timeout, self.flight_timeout) {
+            // Keep this before the `(Armed, _)` arms. A new flight resets its timer to
+            // Unarmed while the connection deadline stays armed. Returning that deadline
+            // would hide the flight timer until the whole handshake has expired. Current
+            // time asks for the handle_timeout call that arms it.
+            (Timeout::Unarmed, _) | (_, Timeout::Unarmed) => now,
             (Timeout::Armed(c), Timeout::Armed(f)) => {
                 if c < f {
                     c
@@ -585,8 +590,6 @@ impl Engine {
             }
             (Timeout::Armed(c), _) => c,
             (_, Timeout::Armed(f)) => f,
-            // Both Unarmed or mixed Unarmed/Disabled: return current time
-            // to trigger handle_timeout on the next cycle.
             _ => now,
         }
     }
@@ -597,6 +600,14 @@ impl Engine {
         self.flight_clear_resends();
         self.flight_timeout = Timeout::Unarmed;
         self.flight_dupe_timeout = Timeout::Disabled;
+    }
+
+    /// Begin a flight that is resent only when the peer repeats its own.
+    ///
+    /// The server runs no timer for a HelloVerifyRequest (RFC 6347 §3.2.1).
+    pub fn flight_begin_without_timer(&mut self, flight_no: u8) {
+        self.flight_begin(flight_no);
+        self.flight_timeout = Timeout::Disabled;
     }
 
     pub fn flight_stop_resend_timers(&mut self) {
@@ -1152,8 +1163,8 @@ impl Engine {
         // Clear queued incoming handshakes so the next ClientHello (with cookie)
         // isn't rejected as a duplicate of the first ClientHello (without cookie).
         self.queue_rx.clear();
-        // Note: Don't clear flight_saved_records here - the HelloVerifyRequest should
-        // still be resendable via timeout until we receive the valid ClientHello with cookie.
+        // Note: Don't clear flight_saved_records here - the HelloVerifyRequest is resent
+        // when the client repeats its first ClientHello, until we receive the valid one with cookie.
         // The flight_begin(4) call when processing the cookie-bearing ClientHello will
         // clear the old records.
     }

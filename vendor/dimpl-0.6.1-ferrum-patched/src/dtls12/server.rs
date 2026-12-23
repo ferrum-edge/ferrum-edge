@@ -369,8 +369,8 @@ impl State {
             debug!("Invalid/missing cookie; sending HelloVerifyRequest");
 
             let cookie = compute_cookie(hmac_provider, &server.cookie_secret, client_random)?;
-            // Start/restart flight timer for server Flight 2 (HelloVerifyRequest)
-            server.engine.flight_begin(2);
+            // Server Flight 2 (HelloVerifyRequest)
+            server.engine.flight_begin_without_timer(2);
             server
                 .engine
                 .create_handshake(MessageType::HelloVerifyRequest, |body, _engine| {

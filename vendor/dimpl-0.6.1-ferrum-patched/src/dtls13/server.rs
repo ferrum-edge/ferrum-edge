@@ -1144,7 +1144,10 @@ impl State {
             }
         }
 
-        server.engine.release_application_data();
+        // If this ACK is lost, the client repeats its flight and we acknowledge it again
+        server
+            .engine
+            .release_application_data_retaining_handshake_keys();
 
         debug!("Handshake complete; ready for application data");
 
@@ -1176,8 +1179,9 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates
-        if server.pending_key_update_response {
+        // Send pending KeyUpdate response before processing new KeyUpdates. It waits
+        // for the ACK of our own KeyUpdate, which would not be resent after it.
+        if server.pending_key_update_response && !server.engine.is_key_update_in_flight() {
             server
                 .engine
                 .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
@@ -1268,7 +1272,7 @@ fn send_hello_retry_request(
     let hrr_random = Random { bytes: HRR_RANDOM };
     let client_session_id = server.client_session_id.unwrap_or_else(SessionId::empty);
 
-    server.engine.flight_begin(2);
+    server.engine.flight_begin_without_timer(2);
 
     // Build extension data into a local buffer
     let mut ext_buf = Buf::new();

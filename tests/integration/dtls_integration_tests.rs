@@ -2177,6 +2177,78 @@ async fn test_backend_dtls_client_hello_omits_use_srtp_and_keeps_offer_after_hel
     );
 }
 
+/// The driver of a backend connection takes over the timer of the client's last
+/// flight. It repeats that flight although the backend stays silent and no
+/// application data moves.
+#[tokio::test]
+async fn test_backend_dtls13_client_repeats_its_unacknowledged_last_flight() {
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+
+    let server_socket = UdpSocket::bind_test("127.0.0.1:0").await.unwrap();
+    let client_socket = UdpSocket::bind_test("127.0.0.1:0").await.unwrap();
+    client_socket
+        .connect(server_socket.local_addr().unwrap())
+        .await
+        .unwrap();
+    let certificate =
+        || dimpl::certificate::generate_self_signed_certificate().expect("generate certificate");
+    let params = ferrum_edge::dtls::BackendDtlsParams {
+        config: Arc::new(dimpl::Config::builder().build().expect("client config")),
+        certificate: certificate().into(),
+        server_name: None,
+        server_cert_verifier: None,
+        connect_timeout_ms: 10_000,
+    };
+    let connect = tokio::spawn(ferrum_edge::dtls::DtlsConnection::connect(
+        client_socket,
+        params,
+    ));
+
+    let config = dimpl::Config::builder().use_server_cookie(false).build();
+    let config = Arc::new(config.expect("server config"));
+    let mut server = dimpl::Dtls::new_13(config, certificate(), Instant::now());
+    server.handle_timeout(Instant::now()).expect("start server");
+    let mut buf = vec![0u8; 4096];
+    let mut out_buf = vec![0u8; 4096];
+
+    // Complete the handshake, but keep the acknowledgement that ends it.
+    let mut completed = false;
+    while !completed {
+        let (len, client_addr) =
+            tokio::time::timeout(Duration::from_secs(5), server_socket.recv_from(&mut buf))
+                .await
+                .expect("handshake datagram within 5s")
+                .unwrap();
+        server.handle_packet(&buf[..len]).expect("client flight");
+        loop {
+            match server.poll_output(&mut out_buf) {
+                dimpl::Output::Connected => completed = true,
+                dimpl::Output::Packet(data) if !completed => {
+                    server_socket.send_to(data, client_addr).await.unwrap();
+                }
+                dimpl::Output::Timeout(_) => break,
+                _ => {}
+            }
+        }
+    }
+    let connection = tokio::time::timeout(Duration::from_secs(5), connect)
+        .await
+        .expect("client connects within 5s")
+        .expect("connect task")
+        .expect("client handshake");
+
+    let (len, _) = tokio::time::timeout(Duration::from_secs(5), server_socket.recv_from(&mut buf))
+        .await
+        .expect("the last flight is repeated within 5s")
+        .unwrap();
+    server.handle_packet(&buf[..len]).expect("repeated flight");
+    assert!(
+        matches!(server.poll_output(&mut out_buf), dimpl::Output::Packet(_)),
+        "the server acknowledges the repeated flight"
+    );
+    connection.close().await;
+}
+
 #[derive(Clone, Default)]
 struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
 

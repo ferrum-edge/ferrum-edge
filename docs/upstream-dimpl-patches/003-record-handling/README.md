@@ -99,6 +99,24 @@ State:
 - An auto-sense server stays with DTLS 1.3 once it has sent a HelloRetryRequest.
 - Full queues are logged at `debug`.
 
+Timers and ACKs:
+
+- `poll_output` asks for a `handle_timeout` call as soon as a flight, a KeyUpdate or
+  a resend starts a timer, also while the handshake deadline is running. Each lost
+  flight is resent by its sender.
+- A completed DTLS 1.3 handshake ends the handshake deadline. The client still
+  repeats its last flight until the server acknowledges it, and ends the session
+  when all retries are used up.
+- A HelloVerifyRequest or HelloRetryRequest is sent only in answer to a ClientHello
+  and has no timer (RFC 6347 §3.2.1, RFC 9147 §3.1).
+- After a DTLS 1.3 handshake, a protected handshake message that has already been
+  processed is acknowledged again (RFC 9147 §5.8.1). The server keeps the keys of
+  the handshake epoch for that; an application epoch with the same low bits takes
+  precedence.
+- An ACK can name any of the last nine transmissions of a record.
+- The answer to a KeyUpdate waits until this endpoint's own KeyUpdate has been
+  acknowledged (RFC 9147 §8).
+
 Behavior that a peer can notice: a DTLS 1.2 `NewSessionTicket` that arrives in
 plaintext before the ChangeCipherSpec is ignored once the ChangeCipherSpec is
 processed. A server only sends one to a client that offered the `session_ticket`
@@ -121,19 +139,28 @@ are written against this tree:
 | #167 | receive buffers come from the pool | 0.7.5 |
 | #224 | a DTLS 1.3 flight can have more than 12 records | 0.10.0 (tag only) |
 | [#144](https://github.com/algesten/dimpl/pull/144), [#174](https://github.com/algesten/dimpl/pull/174) | parse a handshake message before it enters the transcript | 0.7.0, 0.8.0 |
+| [#147](https://github.com/algesten/dimpl/pull/147) | acknowledge a repeated last flight of the client | 0.7.0 |
+| [#160](https://github.com/algesten/dimpl/pull/160) | start the timer of a flight while the handshake deadline is running | 0.7.3 |
+| [#162](https://github.com/algesten/dimpl/pull/162) | end the handshake deadline when the handshake completes | 0.8.0 |
 | [#169](https://github.com/algesten/dimpl/pull/169) | back off resends that a repeated message triggers | 0.7.5 |
+| [#173](https://github.com/algesten/dimpl/pull/173) | accept ACKs that name an earlier transmission | 0.8.0 |
+| [#180](https://github.com/algesten/dimpl/pull/180) | acknowledge a repeated KeyUpdate | 0.8.0 |
 | [#207](https://github.com/algesten/dimpl/pull/207) | curve type and group in the DTLS 1.2 ServerKeyExchange | 0.10.0 |
 | [#228](https://github.com/algesten/dimpl/pull/228) | pace DTLS 1.3 handshake ACKs while a flight has a gap | 0.10.0 |
 | [#230](https://github.com/algesten/dimpl/pull/230) | stop reading a datagram after four failed decryptions | 0.10.0 |
 | [#233](https://github.com/algesten/dimpl/pull/233) | keep the receive queue free for the next message | 0.10.0 |
 
-The last six rows are taken in this scope:
+The rows with links are taken in this scope:
 
 - #144, #174: the order of parsing and transcript, and the extension checks for
   ClientHello and ServerHello. A DTLS 1.3 server discards a ClientHello with a
   malformed extension instead of failing to parse it, because a parse error makes
   this version's auto-sense server fall back to DTLS 1.2.
+- #147, #180: the repeated ACK.
+- #160: the timer rule, here for DTLS 1.3 as well.
+- #162: the end of the deadline.
 - #169: the back-off, here for DTLS 1.3 as well.
+- #173: the ACK check.
 - #207: the two ServerKeyExchange checks.
 - #228: as upstream.
 - #230: the limit.
@@ -153,9 +180,13 @@ Two alternatives were considered:
 - `tests/unit/gateway_core/dtls_engine_record_tests.rs` drives two endpoints in
   memory through the changes above that can be observed from outside the engine,
   for DTLS 1.2, DTLS 1.3 and the auto-sense constructors, as client and as server.
+  Its last group runs both on a simulated clock, calls their timers only at the
+  deadlines they ask for, and loses each flight and each datagram of a handshake once.
 - `tests/integration/dtls_integration_tests.rs`
   `test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer` sends
-  such records to Ferrum's real DTLS listener in the middle of a session.
+  such records to Ferrum's real DTLS listener in the middle of a session, and
+  `test_backend_dtls13_client_repeats_its_unacknowledged_last_flight` checks that a
+  backend connection keeps the engine's timers running after the handshake.
 - The unit tests in the vendored `src/` modules mostly came with the upstream
   hunks. The `Vendored Patch Regressions` CI job compiles them; its filters
   do not select them.
