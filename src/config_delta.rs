@@ -16,12 +16,16 @@
 //! be classified as unchanged (GHSA-2wrj-vq9m-75jg). That fingerprint
 //! deliberately covers a resource's own persisted fields only — see
 //! `HasNamespacedIdAndTimestamp::persisted_content_changed`.
+//! Every retained row of those kinds is compared on every apply, whatever the
+//! change contains; structurally equal rows skip the serialized comparison so
+//! that this stays cheap on a large configuration.
 //! Proxy/plugin association membership is compared directly because
 //! junction-table changes can arrive without advancing the owning proxy's
 //! timestamp.
 
 use crate::time_compat::UtcTimestamp;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::config::db_backend::NamespacedResourceId;
 use crate::config::types::{Consumer, GatewayConfig, PluginConfig, PluginScope, Proxy, Upstream};
@@ -111,6 +115,25 @@ impl ConfigDelta {
             added_upstreams: diff_added(&old.upstreams, &new.upstreams),
             removed_upstream_ids: diff_removed_ids(&old.upstreams, &new.upstreams),
             modified_upstreams: diff_modified(&old.upstreams, &new.upstreams),
+        }
+    }
+
+    /// The delta from `current` to `new`, for a publisher that computed
+    /// `prospective` from `prospective_base` to the same `new` before it held
+    /// the publication lock.
+    ///
+    /// `prospective` is only valid while `prospective_base` is still the
+    /// published configuration, which `Arc` identity proves. The caller passes
+    /// `None` when it changed or replaced `new` after computing it.
+    pub fn reuse_or_compute(
+        prospective: Option<Self>,
+        prospective_base: &Arc<GatewayConfig>,
+        current: &Arc<GatewayConfig>,
+        new: &GatewayConfig,
+    ) -> Self {
+        match prospective {
+            Some(delta) if Arc::ptr_eq(prospective_base, current) => delta,
+            _ => Self::compute(current, new),
         }
     }
 
@@ -283,11 +306,21 @@ trait HasNamespacedIdAndTimestamp {
 /// A serialization failure counts as changed: a reload must never silently
 /// retain revoked credentials or superseded policy because the comparison
 /// itself could not be made.
+///
+/// This runs for every row with an unchanged timestamp, and serializing both
+/// sides is the expensive part, so equal rows return first. Only the "equal"
+/// answer is used: these types derive `PartialEq` over every field, so `==`
+/// implies the same serialized value. Rows that differ, even only in
+/// timestamps or `#[serde(skip)]` state, still go through the serialized
+/// comparison.
 fn timestamp_neutral_content_changed<T, F>(old: &T, new: &T, neutralize_timestamps: F) -> bool
 where
-    T: Clone + serde::Serialize,
+    T: Clone + PartialEq + serde::Serialize,
     F: Fn(&mut T),
 {
+    if old == new {
+        return false;
+    }
     let mut old_normalized = old.clone();
     let mut new_normalized = new.clone();
     neutralize_timestamps(&mut old_normalized);

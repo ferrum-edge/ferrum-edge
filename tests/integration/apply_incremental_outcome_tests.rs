@@ -2784,11 +2784,17 @@ fn spawn_tls_echo_server(
 /// bytes (empty when the proxy closed the relay, e.g. backend TLS handshake
 /// failure).
 async fn relay_round_trip(proxy_port: u16) -> Vec<u8> {
+    try_relay_round_trip(proxy_port)
+        .await
+        .expect("connect to stream proxy frontend")
+}
+
+/// [`relay_round_trip`] that reports a refused connection, for a listener that
+/// may be restarting.
+async fn try_relay_round_trip(proxy_port: u16) -> std::io::Result<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", proxy_port))
-        .await
-        .expect("connect to stream proxy frontend");
+    let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", proxy_port)).await?;
     // Tolerate write errors: when the backend TLS handshake fails the proxy
     // may have already closed the relay (broken pipe), which is exactly the
     // failure mode the empty-echo assertion captures.
@@ -2799,19 +2805,18 @@ async fn relay_round_trip(proxy_port: u16) -> Vec<u8> {
         client.read_to_end(&mut buf),
     )
     .await;
-    buf
+    Ok(buf)
 }
 
-/// Start a TCP+TLS stream proxy, re-reserving a **fresh** frontend port and
-/// rebuilding `Proxy` / `GatewayConfig` / `ProxyState` on every attempt.
+/// Start the stream proxy of `config_for_port`, re-reserving a **fresh**
+/// frontend port and rebuilding `GatewayConfig` / `ProxyState` on every attempt.
 ///
 /// `drop_and_take_port` cannot stay held: `initial_reconcile_stream_listeners`
 /// binds its own socket. Reusing a stolen number loses the same race. Returns
 /// the port that actually bound so later `relay_round_trip` dials it.
-async fn start_tls_stream_proxy_with_retry(
-    backend_port: u16,
-    ca_a_path: &std::path::Path,
-) -> (ProxyState, Upstream, u16) {
+async fn start_stream_proxy_with_retry(
+    config_for_port: impl Fn(u16) -> GatewayConfig,
+) -> (ProxyState, u16) {
     let mut last_port = 0u16;
     let mut last_error = String::from("no stream listener error recorded");
     for attempt in 1..=BIND_DROP_SPAWN_ATTEMPTS {
@@ -2819,24 +2824,7 @@ async fn start_tls_stream_proxy_with_retry(
         let proxy_port = frontend.drop_and_take_port();
         last_port = proxy_port;
 
-        let mut upstream = test_upstream("u-tls", "127.0.0.1", backend_port);
-        upstream.backend_tls_verify_server_cert = true;
-        upstream.backend_tls_server_ca_cert_path =
-            Some(ca_a_path.to_str().expect("utf-8 temp path").to_string());
-
-        let mut proxy = test_proxy("p-tcp-tls", "/unused");
-        proxy.listen_path = None;
-        proxy.listen_port = Some(proxy_port);
-        proxy.backend_scheme = Some(BackendScheme::Tcps);
-        proxy.dispatch_kind = DispatchKind::from(BackendScheme::Tcps);
-        proxy.upstream_id = Some("u-tls".to_string());
-
-        let mut config = GatewayConfig {
-            proxies: vec![proxy],
-            upstreams: vec![upstream.clone()],
-            loaded_at: UtcTimestamp::now(),
-            ..GatewayConfig::default()
-        };
+        let mut config = config_for_port(proxy_port);
         config.normalize_fields();
         let state = proxy_state_with_config(config);
 
@@ -2855,7 +2843,7 @@ async fn start_tls_stream_proxy_with_retry(
                     state.stream_listener_manager.shutdown_all().await;
                     continue;
                 }
-                return (state, upstream, proxy_port);
+                return (state, proxy_port);
             }
             Err(error) => {
                 last_error = format!(
@@ -2870,6 +2858,104 @@ async fn start_tls_stream_proxy_with_retry(
         "initial stream listener reconcile failed after {BIND_DROP_SPAWN_ATTEMPTS} \
          fresh-port attempts; last port {last_port}: {last_error}"
     );
+}
+
+/// [`start_stream_proxy_with_retry`] for a TCP+TLS proxy whose upstream trusts
+/// `ca_a_path`.
+async fn start_tls_stream_proxy_with_retry(
+    backend_port: u16,
+    ca_a_path: &std::path::Path,
+) -> (ProxyState, Upstream, u16) {
+    let mut upstream = test_upstream("u-tls", "127.0.0.1", backend_port);
+    upstream.backend_tls_verify_server_cert = true;
+    upstream.backend_tls_server_ca_cert_path =
+        Some(ca_a_path.to_str().expect("utf-8 temp path").to_string());
+
+    let (state, proxy_port) = start_stream_proxy_with_retry(|proxy_port| {
+        let mut proxy = test_proxy("p-tcp-tls", "/unused");
+        proxy.listen_path = None;
+        proxy.listen_port = Some(proxy_port);
+        proxy.backend_scheme = Some(BackendScheme::Tcps);
+        proxy.dispatch_kind = DispatchKind::from(BackendScheme::Tcps);
+        proxy.upstream_id = Some("u-tls".to_string());
+        GatewayConfig {
+            proxies: vec![proxy],
+            upstreams: vec![upstream.clone()],
+            loaded_at: UtcTimestamp::now(),
+            ..GatewayConfig::default()
+        }
+    })
+    .await;
+    (state, upstream, proxy_port)
+}
+
+/// An edit that turns a TCP proxy into an HTTP proxy must close its listener.
+/// Otherwise the port, which no configuration declares anymore, keeps relaying
+/// raw TCP to the backend of the new HTTP proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_proxy_that_becomes_http_closes_its_listener() {
+    for incremental in [false, true] {
+        let (state, _) = start_stream_proxy_with_retry(|proxy_port| {
+            let mut proxy = test_proxy("p-family", "/unused");
+            proxy.listen_path = None;
+            proxy.listen_port = Some(proxy_port);
+            proxy.backend_scheme = Some(BackendScheme::Tcp);
+            proxy.dispatch_kind = DispatchKind::from(BackendScheme::Tcp);
+            GatewayConfig {
+                proxies: vec![proxy],
+                loaded_at: UtcTimestamp::now(),
+                ..GatewayConfig::default()
+            }
+        })
+        .await;
+        assert_eq!(state.stream_listener_manager.active_binds().await.len(), 1);
+
+        let mut http = test_proxy("p-family", "/family");
+        http.updated_at = UtcTimestamp::now()
+            .checked_add(::time::SignedDuration::seconds(1))
+            .unwrap();
+        let outcome = if incremental {
+            state
+                .apply_incremental(IncrementalResult {
+                    added_or_modified_proxies: vec![http],
+                    removed_proxy_ids: vec![],
+                    added_or_modified_consumers: vec![],
+                    removed_consumer_ids: vec![],
+                    added_or_modified_plugin_configs: vec![],
+                    removed_plugin_config_ids: vec![],
+                    added_or_modified_upstreams: vec![],
+                    removed_upstream_ids: vec![],
+                    sequence_cursor: 0,
+                    poll_timestamp: UtcTimestamp::now(),
+                })
+                .await
+        } else {
+            let mut config = GatewayConfig {
+                proxies: vec![http],
+                loaded_at: UtcTimestamp::now(),
+                ..GatewayConfig::default()
+            };
+            config.normalize_fields();
+            state.update_config(config)
+        };
+        assert_eq!(outcome, ConfigApplyOutcome::Applied);
+
+        // A full reload reconciles the listeners in a spawned task.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !state
+            .stream_listener_manager
+            .active_binds()
+            .await
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the TCP listener outlived its proxy (incremental: {incremental})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        state.stream_listener_manager.shutdown_all().await;
+    }
 }
 
 /// Regression test: an UPSTREAM-only TLS change must trigger stream listener
@@ -2888,6 +2974,17 @@ async fn start_tls_stream_proxy_with_retry(
 /// reconciled and the restarted listener rebuilt its cached config.
 #[tokio::test(flavor = "multi_thread")]
 async fn apply_incremental_upstream_only_tls_change_reconciles_stream_listeners() {
+    upstream_only_tls_change_reaches_the_stream_listener(true).await;
+}
+
+/// The same change under the `updated_at` the upstream already had, which
+/// `ConfigDelta` cannot see (#8224).
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_upstream_tls_change_with_a_repeated_timestamp_reconciles_stream_listeners() {
+    upstream_only_tls_change_reaches_the_stream_listener(false).await;
+}
+
+async fn upstream_only_tls_change_reaches_the_stream_listener(new_timestamp: bool) {
     let _ = crate::ring_provider::provider().install_default();
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2930,7 +3027,9 @@ async fn apply_incremental_upstream_only_tls_change_reconciles_stream_listeners(
     let mut rotated_upstream = upstream;
     rotated_upstream.backend_tls_server_ca_cert_path =
         Some(ca_b_path.to_str().expect("utf-8 temp path").to_string());
-    rotated_upstream.updated_at = UtcTimestamp::now();
+    if new_timestamp {
+        rotated_upstream.updated_at = UtcTimestamp::now();
+    }
     let delta = IncrementalResult {
         added_or_modified_proxies: vec![],
         removed_proxy_ids: vec![],
@@ -2952,7 +3051,16 @@ async fn apply_incremental_upstream_only_tls_change_reconciles_stream_listeners(
         .await
         .expect("restarted stream listener should bind");
 
-    let echoed = relay_round_trip(proxy_port).await;
+    // Without a delta the listener restarts in a spawned task; with one, the
+    // apply has already waited for it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let echoed = loop {
+        let echoed = try_relay_round_trip(proxy_port).await.unwrap_or_default();
+        if new_timestamp || !echoed.is_empty() || tokio::time::Instant::now() >= deadline {
+            break echoed;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     assert_eq!(
         echoed, b"ping",
         "upstream-only TLS change must reconcile the stream listener so the \
@@ -3777,17 +3885,17 @@ fn state_with_upstream_route(upstream: Upstream) -> ProxyState {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn incremental_noop_never_stores_a_runtime_only_target_change_the_balancer_lacks() {
+async fn incremental_runtime_only_target_change_reaches_the_balancer_and_the_document() {
     // `service_port_policy_key` is serde-skipped, so a same-`updated_at`
     // in-process upsert that changes only it is invisible to a JSON
     // comparison. It selects the per-port traffic policy, so the stored base
-    // must not take it unless the live balancer does.
+    // and the live balancer must both take it.
     let upstream = test_upstream("u1", "127.0.0.1", 61421);
     let state = state_with_upstream_route(upstream.clone());
     let mut rekeyed = upstream;
     rekeyed.targets[0].service_port_policy_key = Some(61422);
     let outcome = apply_upstream_upsert(&state, rekeyed).await;
-    assert!(outcome.accepted(), "{outcome:?}");
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
 
     let stored_key = state.config.load().upstreams[0].targets[0].service_port_policy_key;
     let served_key = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
@@ -3800,46 +3908,100 @@ async fn incremental_noop_never_stores_a_runtime_only_target_change_the_balancer
     .expect("balancer for u1")
     .target
     .service_port_policy_key;
-    assert_eq!(
-        stored_key, served_key,
-        "the stored document must match the live load balancer ({outcome:?})"
-    );
+    assert_eq!((stored_key, served_key), (Some(61422), Some(61422)));
+}
+
+/// The target port of `upstream_id` in the stored document, in the request
+/// epoch's document, and as selected by the live load balancer.
+fn stored_epoch_and_served_port(state: &ProxyState, upstream_id: &str) -> (u16, u16, u16) {
+    fn port_in(config: &GatewayConfig, upstream_id: &str) -> u16 {
+        config
+            .upstreams
+            .iter()
+            .find(|upstream| upstream.id == upstream_id)
+            .expect("configured upstream")
+            .targets[0]
+            .port
+    }
+    let served = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
+        &state.load_balancer_cache.load(),
+        &ferrum_edge::config::types::default_namespace(),
+        upstream_id,
+        "key",
+        None,
+    )
+    .expect("live balancer")
+    .target
+    .port;
+    (
+        port_in(&state.config.load(), upstream_id),
+        port_in(state.request_epoch.load().config(), upstream_id),
+        served,
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn incremental_noop_never_stores_content_the_live_balancer_does_not_serve() {
-    // An upstream row can change a target while keeping its `updated_at`.
-    // ConfigDelta compares timestamps, so the incremental apply treats it as
-    // a no-op and does not rebuild the load balancer. The stored document (the
-    // delta base and the ConfigSync comparison input) must then keep matching
-    // what the request path serves instead of advancing past it.
+async fn incremental_upstream_change_with_a_repeated_timestamp_reaches_the_balancer() {
+    // The poll finds an upstream row by its change record, so the row can
+    // carry a new target under the `updated_at` it already had. ConfigDelta
+    // compares upstream timestamps only. The change must still reach the
+    // request path: the poll cursor moves past the row, so nothing would
+    // deliver it again.
     let upstream = test_upstream("u1", "127.0.0.1", 61420);
     let state = state_with_upstream_route(upstream.clone());
 
     let mut moved = upstream;
     moved.targets[0].port = 61421;
-    let outcome = apply_upstream_upsert(&state, moved).await;
-    assert!(outcome.accepted(), "{outcome:?}");
-
-    let stored_port = state.config.load().upstreams[0].targets[0].port;
-    let epoch_port = state.request_epoch.load().config().upstreams[0].targets[0].port;
-    let served_port = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
-        &state.load_balancer_cache.load(),
-        &ferrum_edge::config::types::default_namespace(),
-        "u1",
-        "key",
-        None,
-    )
-    .expect("balancer for u1")
-    .target
-    .port;
+    let outcome = apply_upstream_upsert(&state, moved.clone()).await;
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
     assert_eq!(
-        stored_port, epoch_port,
-        "the stored document must match the request epoch ({outcome:?})"
+        stored_epoch_and_served_port(&state, "u1"),
+        (61421, 61421, 61421)
+    );
+
+    // Delivering the same row again changes nothing.
+    let outcome = apply_upstream_upsert(&state, moved).await;
+    assert_eq!(outcome, ConfigApplyOutcome::Unchanged);
+    assert_eq!(
+        stored_epoch_and_served_port(&state, "u1"),
+        (61421, 61421, 61421)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_repeated_timestamp_route_and_upstream_change_publish_together() {
+    // A proxy and its upstream both change under their old `updated_at`. The
+    // proxy change alone already publishes a new epoch, which carries the new
+    // upstream in its document, so the balancer must move with it.
+    let upstream = test_upstream("u1", "127.0.0.1", 61430);
+    let state = state_with_upstream_route(upstream.clone());
+
+    let mut proxy = state.config.load().proxies[0].clone();
+    proxy.backend_read_timeout_ms = 7_500;
+    let mut moved = upstream;
+    moved.targets[0].port = 61431;
+    let outcome = state
+        .apply_incremental(IncrementalResult {
+            added_or_modified_proxies: vec![proxy],
+            removed_proxy_ids: vec![],
+            added_or_modified_consumers: vec![],
+            removed_consumer_ids: vec![],
+            added_or_modified_plugin_configs: vec![],
+            removed_plugin_config_ids: vec![],
+            added_or_modified_upstreams: vec![moved],
+            removed_upstream_ids: vec![],
+            sequence_cursor: 0,
+            poll_timestamp: UtcTimestamp::now(),
+        })
+        .await;
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
+    assert_eq!(
+        resolved_route(&state, "example.com", "/p1").backend_read_timeout_ms,
+        7_500
     );
     assert_eq!(
-        stored_port, served_port,
-        "the stored document must match the live load balancer ({outcome:?})"
+        stored_epoch_and_served_port(&state, "u1"),
+        (61431, 61431, 61431)
     );
 }
 

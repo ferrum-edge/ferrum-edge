@@ -31,7 +31,9 @@
 //!   does not re-apply, and the route-override backend TLS identity and DNS
 //!   policy. `request_deduplication`'s logical key names an *execution* and
 //!   uses [`append_execution_destination_partition`], which omits the
-//!   response-header policy; its fingerprint binds the full destination.
+//!   response-header policy; its fingerprint binds the full destination. The
+//!   two caches also bind how the matched proxy builds the request
+//!   ([`append_route_construction_partition`]).
 //! * **Request target** — the original client authority, `Host`, method, path,
 //!   and effective outbound query
 //!   ([`append_request_target_partition`]).
@@ -726,6 +728,43 @@ fn append_destination_partition_with(
     append_route_override_partition(hasher, ctx, bind_response_transform);
 }
 
+/// Append how the matched proxy builds and routes the backend request: path
+/// assembly (`backend_path`, `strip_listen_path`), the outbound `Host` policy
+/// (`preserve_host_header`), the narrowed destination (`upstream_subset`,
+/// `dns_override`), and how the backend is reached (`backend_scheme`, resolved
+/// backend TLS). A changed client certificate makes the gateway another caller.
+///
+/// [`append_destination_partition`] does not cover these. A proxy-only reload
+/// can change any of them without changing the proxy id, listen path, upstream
+/// id, backend host/port, or plugins, and a retained *global* or
+/// proxy-group cache instance survives that rebuild. Without them, an entry
+/// stored for `/blue/items` keeps answering after the route assembles
+/// `/green/items`.
+///
+/// Edits of the *upstream* (its targets and their `path`) are not bound: a
+/// plugin has no upstream snapshot, and scaling an upstream must not empty its
+/// cache. `request_deduplication` does not use this: a retry after such an edit
+/// should replay the first result, not execute the operation again.
+///
+/// Every field is a borrowed value or a fixed-width scalar, so this adds no
+/// allocation to the lookup path.
+pub fn append_route_construction_partition(hasher: &mut PartitionHasher, ctx: &RequestContext) {
+    match ctx.matched_proxy.as_ref() {
+        Some(proxy) => {
+            hasher.bool_value("rc.proxy_construction", true);
+            hasher.optional_text("rc.backend_path", proxy.backend_path.as_deref());
+            hasher.bool_value("rc.strip_listen_path", proxy.strip_listen_path);
+            hasher.bool_value("rc.preserve_host_header", proxy.preserve_host_header);
+            hasher.optional_text("rc.upstream_subset", proxy.upstream_subset.as_deref());
+            hasher.optional_text("rc.dns_override", proxy.dns_override.as_deref());
+            let scheme = proxy.backend_scheme.map(|scheme| scheme.to_scheme_str());
+            hasher.optional_text("rc.backend_scheme", scheme);
+            append_backend_tls_partition(hasher, Some(&proxy.resolved_tls));
+        }
+        None => hasher.bool_value("rc.proxy_construction", false),
+    }
+}
+
 /// Append the route-dispatch override dimension.
 ///
 /// Shared by both arms of [`append_destination_partition`] so an override is
@@ -795,7 +834,7 @@ fn append_route_override_partition(
         hasher.text("dst.response_transform_scope", "execution_identity");
     }
 
-    append_route_override_backend_tls_partition(hasher, ctx.route_override_resolved_tls.as_deref());
+    append_backend_tls_partition(hasher, ctx.route_override_resolved_tls.as_deref());
 
     // DNS intent selects which address a same-host direct override dials
     // (`ClearInherited` drops the proxy's `dns_override` pin), so two rules
@@ -807,7 +846,8 @@ fn append_route_override_partition(
     hasher.text("dst.override_dns_policy", dns_policy);
 }
 
-/// Bind the route-override backend TLS identity.
+/// Bind a backend TLS identity: the route override's, or the matched proxy's
+/// ([`append_route_construction_partition`]).
 ///
 /// Two dispatch rules can send the same request target to the same host and
 /// port under different backend TLS: a per-tenant client certificate selected
@@ -831,13 +871,12 @@ fn append_route_override_partition(
 /// * `suppress_global_client_identity` — whether the gateway-global client
 ///   pair may be presented when the per-route pair is unset (bound only when
 ///   set).
+/// * `tls_refused` — whether this node refused the destination's TLS settings,
+///   so that new requests to it fail (bound only when set).
 ///
 /// There is no min-version or ALPN field on `BackendTlsConfig`; those follow
 /// the gateway-global TLS policy, which is identical for every rule.
-fn append_route_override_backend_tls_partition(
-    hasher: &mut PartitionHasher,
-    tls: Option<&BackendTlsConfig>,
-) {
+fn append_backend_tls_partition(hasher: &mut PartitionHasher, tls: Option<&BackendTlsConfig>) {
     let Some(tls) = tls else {
         hasher.bool_value("dst.override_tls_present", false);
         return;
@@ -871,6 +910,12 @@ fn append_route_override_backend_tls_partition(
     // when set, so every existing partition digest is unchanged.
     if tls.suppress_global_client_identity {
         hasher.bool_value("dst.override_tls_suppress_global_client_identity", true);
+    }
+    // This node refused the destination's TLS settings, so new requests to it
+    // fail. An answer stored before that must not hide it. Bound only when set,
+    // as above.
+    if tls.tls_refused {
+        hasher.bool_value("dst.override_tls_refused", true);
     }
 }
 

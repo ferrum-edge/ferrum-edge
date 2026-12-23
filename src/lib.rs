@@ -2805,6 +2805,22 @@ pub mod _test_support {
         crate::proxy::plugin_rebuild_targets_for_incremental_stage(current, candidate, &delta)
     }
 
+    /// Timestamp-neutral route-table change detection for HTTP-family proxies.
+    pub fn projected_route_proxy_content_changed_for_test(
+        old: &crate::config::types::GatewayConfig,
+        new: &crate::config::types::GatewayConfig,
+    ) -> bool {
+        crate::proxy::ProxyState::projected_route_proxy_content_changed(old, new)
+    }
+
+    /// Timestamp-neutral load-balancer change detection for upstreams.
+    pub fn projected_dr_dispatch_changed_upstreams_for_test(
+        old: &crate::config::types::GatewayConfig,
+        new: &crate::config::types::GatewayConfig,
+    ) -> Vec<crate::config::types::Upstream> {
+        crate::proxy::ProxyState::projected_dr_dispatch_changed_upstreams(old, new)
+    }
+
     /// Whether the published plugin cache still holds a proxy plugin list for
     /// `(namespace, id)`.
     pub fn plugin_cache_contains_proxy_for_test(
@@ -7088,6 +7104,53 @@ pub mod _test_support {
         .await
     }
 
+    /// Drive the raw WebSocket tunnel ([`crate::proxy::run_websocket_session`]
+    /// with tunnel mode on) without plugins, a session deadline worth waiting
+    /// for, or an idle timeout. The caller's `adaptive_buffer` picks the copy
+    /// buffer.
+    pub async fn run_websocket_tunnel_for_test<C, B>(
+        client_io: C,
+        backend_ws_stream: tokio_tungstenite::WebSocketStream<B>,
+        proxy_id: &str,
+        session_meta: crate::proxy::WsSessionMeta,
+        adaptive_buffer: &crate::adaptive_buffer::AdaptiveBufferTracker,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let env_config = crate::config::EnvConfig::default();
+        let session_deadline = crate::proxy::WsSessionDeadline {
+            at: tokio::time::Instant::now() + Duration::from_secs(3_600),
+            reason: crate::proxy::WsTerminationReason::MaxLifetime,
+        };
+        crate::proxy::run_websocket_session(
+            client_io,
+            backend_ws_stream,
+            proxy_id,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            session_meta,
+            None,
+            env_config.max_websocket_frame_size_bytes,
+            env_config.websocket_write_buffer_size,
+            true,
+            Duration::from_secs(30),
+            None,
+            session_deadline,
+            None,
+            Arc::new(crate::overload::OverloadState::new()),
+            crate::proxy::WsFragmentPolicy::from_env(&env_config),
+            adaptive_buffer,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Run the production per-session plugin-collection step, including
     /// `Plugin::bind_ws_session` substitution, and return the parser-policy and
     /// post-reassembly hook lists a real upgrade would relay with.
@@ -7382,6 +7445,64 @@ pub mod _test_support {
         plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
     ) {
         plugin.expire_all_entries_for_tests();
+    }
+
+    /// `(servable copies, their charged bytes, entries not yet reclaimed)`.
+    pub fn ai_semantic_cache_peer_copies_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+    ) -> Option<(u64, u64, u64)> {
+        plugin.peer_copies_for_tests()
+    }
+
+    /// The in-memory copy under `cache_key`, alive until its memory is freed.
+    pub fn ai_semantic_cache_peer_copy_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        cache_key: &str,
+    ) -> Option<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
+        plugin.peer_copy_for_tests(cache_key)
+    }
+
+    pub fn ai_semantic_cache_shift_peer_copies_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        seconds: i64,
+        elapsed: std::time::Duration,
+    ) {
+        plugin.shift_peer_copies_for_tests(seconds, elapsed);
+    }
+
+    pub fn ai_semantic_cache_keep_peer_copy_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        cache_key: &str,
+        body: &'static [u8],
+        remaining: std::time::Duration,
+        after_insert: impl FnOnce(),
+    ) {
+        plugin.keep_peer_copy_for_tests(cache_key, body, remaining, after_insert);
+    }
+
+    pub fn ai_semantic_cache_lookup_in_memory_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        cache_key: &str,
+        after_expiry_check: impl FnOnce(),
+    ) -> Option<bytes::Bytes> {
+        plugin.lookup_in_memory_for_tests(cache_key, after_expiry_check)
+    }
+
+    pub fn ai_semantic_cache_sweep_peer_copies_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        after_expiry_check: impl Fn(),
+    ) {
+        plugin.sweep_peer_copies_for_tests(after_expiry_check);
+    }
+
+    pub fn ai_semantic_cache_redis_value_sealed_ago_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        redis_key: &str,
+        headers: &std::collections::HashMap<String, String>,
+        body: &[u8],
+        sealed_seconds_ago: u64,
+    ) -> Option<Vec<u8>> {
+        plugin.redis_value_sealed_ago_for_tests(redis_key, headers, body, sealed_seconds_ago)
     }
 
     pub fn ai_semantic_cache_force_cleanup_for_test(
@@ -8818,6 +8939,17 @@ pub mod _test_support {
             redis::ConnectionAddr::TcpTls { insecure, .. } => Ok(*insecure),
             other => Err(format!("expected Redis TcpTls address, got {other:?}")),
         }
+    }
+
+    /// Whether the client built from `config + url` sets `TCP_NODELAY`.
+    pub fn redis_client_tcp_nodelay(
+        config: RedisConfig,
+        url: &str,
+        tls_no_verify: bool,
+    ) -> Result<bool, String> {
+        let client = RedisRateLimitClient::new(config, None, tls_no_verify, None)?;
+        let redis_client = client.build_client(url).map_err(|e| e.to_string())?;
+        Ok(redis_client.get_connection_info().tcp_settings().nodelay())
     }
 
     /// A request-quota client: the kind that screens `TIME` on every connection
@@ -11935,6 +12067,15 @@ pub mod _test_support {
         crate::proxy::websocket_session_listen_port(ctx, is_tls, env_config)
     }
 
+    /// Whether a WebSocket session's tunnel gets the smaller TLS copy buffer.
+    pub fn websocket_tunnel_is_tls_on_both_sides_for_test(
+        is_tls: bool,
+        is_h2_websocket: bool,
+        backend_scheme: Option<crate::config::types::BackendScheme>,
+    ) -> bool {
+        crate::proxy::websocket_tunnel_is_tls_on_both_sides(is_tls, is_h2_websocket, backend_scheme)
+    }
+
     /// Stage a typed AI usage snapshot on `ctx`, as a built-in AI plugin
     /// does, so hook hand-back tests can observe which context's value wins.
     pub fn stage_ai_usage_export_for_test(
@@ -12607,6 +12748,7 @@ pub mod _test_support {
             request_path: "/".to_string(),
             handshake_status_code: 101,
             listen_port,
+            tls_on_both_sides: false,
             connection_id: 0,
             // Test sessions model a mapped Consumer.
             principal_origin: consumer_username
@@ -12644,6 +12786,7 @@ pub mod _test_support {
             request_path: "/".to_string(),
             handshake_status_code: 101,
             listen_port,
+            tls_on_both_sides: false,
             connection_id: 0,
             // Test sessions model a mapped Consumer.
             principal_origin: consumer_username
@@ -14842,6 +14985,52 @@ pub mod _test_support {
         Other,
     }
 
+    fn native_h3_upload_end(
+        relayed: crate::http3::client::H3PoolResult<()>,
+    ) -> NativeH3UploadEndForTest {
+        match relayed {
+            Ok(()) => NativeH3UploadEndForTest::Relayed,
+            Err(error) if error.authorization_expiry().is_some() => {
+                NativeH3UploadEndForTest::AuthorizationLifetime
+            }
+            Err(error) if error.client_deadline_expired() => {
+                NativeH3UploadEndForTest::ClientDeadline
+            }
+            Err(error)
+                if error.client_request_fault()
+                    == Some(crate::http3::client::H3ClientRequestFault::UploadStalled) =>
+            {
+                NativeH3UploadEndForTest::ClientStalled
+            }
+            Err(error) if error.is_read_timeout() => NativeH3UploadEndForTest::BackendTimeout,
+            Err(_) => NativeH3UploadEndForTest::Other,
+        }
+    }
+
+    /// Drive the production bounds of one upload batch while `write` sends it.
+    pub async fn await_native_h3_upload_write_for_test<F>(
+        client_at: Option<tokio::time::Instant>,
+        auth: Option<&RequestAuthLifetimePlanForTest>,
+        upload_timeout_ms: u64,
+        write_timeout_ms: u64,
+        sending: crate::http3::upload_batch::H3SendingBatch<'_>,
+        write: F,
+    ) -> NativeH3UploadEndForTest
+    where
+        F: std::future::Future<Output = std::io::Result<()>>,
+    {
+        native_h3_upload_end(
+            crate::http3::client::await_h3_upload_write_under_authorization(
+                crate::http3::client::H3Authorization::new(client_at, auth)
+                    .bounding_upload(upload_timeout_ms),
+                write_timeout_ms,
+                sending,
+                write,
+            )
+            .await,
+        )
+    }
+
     /// Drive the production bounds of the native-H3 upload relay loops: each
     /// `(client_gap, backend_gap)` frame takes that long to arrive and then
     /// that long to relay. Returns how the upload ended and whether it armed
@@ -14860,6 +15049,8 @@ pub mod _test_support {
         }
         let auth = crate::http3::client::H3Authorization::new(client_at, auth)
             .bounding_upload(upload_timeout_ms);
+        let bytes = std::sync::atomic::AtomicU64::new(0);
+        let mut account = crate::http3::upload_batch::H3UploadAccount::new(&bytes, None);
         let timer: Option<tokio::time::Sleep> = None;
         tokio::pin!(timer);
         let relayed: crate::http3::client::H3PoolResult<()> = async {
@@ -14870,37 +15061,25 @@ pub mod _test_support {
                     pause(client_gap),
                 )
                 .await?;
-                crate::http3::client::await_h3_write_under_authorization(
+                let frame = crate::http3::upload_batch::H3UploadBatch::new(
+                    bytes::Bytes::from_static(b"frame"),
+                );
+                let (_, sending) = account.begin(frame);
+                crate::http3::client::await_h3_upload_write_under_authorization(
                     auth,
                     write_timeout_ms,
+                    sending,
                     async {
                         pause(backend_gap).await;
                         Ok::<(), std::io::Error>(())
                     },
-                    "send_data",
                 )
                 .await?;
             }
             Ok(())
         }
         .await;
-        let end = match relayed {
-            Ok(()) => NativeH3UploadEndForTest::Relayed,
-            Err(error) if error.authorization_expiry().is_some() => {
-                NativeH3UploadEndForTest::AuthorizationLifetime
-            }
-            Err(error) if error.client_deadline_expired() => {
-                NativeH3UploadEndForTest::ClientDeadline
-            }
-            Err(error)
-                if error.client_request_fault()
-                    == Some(crate::http3::client::H3ClientRequestFault::UploadStalled) =>
-            {
-                NativeH3UploadEndForTest::ClientStalled
-            }
-            Err(error) if error.is_read_timeout() => NativeH3UploadEndForTest::BackendTimeout,
-            Err(_) => NativeH3UploadEndForTest::Other,
-        };
+        let end = native_h3_upload_end(relayed);
         (end, timer.is_some())
     }
 
@@ -20561,7 +20740,7 @@ pub mod _test_support {
 
     /// Run the H3 CORS preflight end-of-stream proof (issue #6110) exactly as
     /// the dispatcher does, over a stand-in for the request stream's next-DATA
-    /// future (`Ok(None)` is the FIN, `Ok(Some(_))` a DATA frame).
+    /// future (`Ok(None)` is the end of the body, `Ok(Some(_))` a DATA payload).
     pub async fn h3_request_stream_ends_without_data_for_test<F>(
         recv_data: F,
         backend_read_timeout_ms: u64,

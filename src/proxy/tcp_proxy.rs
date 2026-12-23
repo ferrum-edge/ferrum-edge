@@ -4239,6 +4239,18 @@ async fn handle_tcp_connection_inner(
         .proxy_by_namespaced_id(proxy_namespace, proxy_id)
         .ok_or_else(|| anyhow::anyhow!("Proxy {proxy_namespace}/{proxy_id} not found in config"))?;
 
+    // An edit can turn this proxy into an HTTP or UDP proxy. The listener runs
+    // until the reconcile closes it; do not relay raw TCP to the backend of the
+    // new proxy in the meantime, past its HTTP plugins.
+    if !matches!(
+        proxy.effective_scheme(),
+        BackendScheme::Tcp | BackendScheme::Tcps
+    ) {
+        return Err(anyhow::anyhow!(
+            "Proxy {proxy_namespace}/{proxy_id} is no longer a TCP proxy"
+        ));
+    }
+
     // Fail closed if the running listener's TLS posture disagrees with the
     // newly published proxy's required transport (e.g. during the window
     // between config publication and asynchronous StreamListenerManager
@@ -6123,7 +6135,14 @@ async fn handle_tcp_connection_inner(
             // only path for TLS backends. Never splice a TLS stream that the
             // kernel does not own.
             let tls_stream = *tls_stream;
-            let buf_size = adaptive_buffer.get_buffer_size(&proxy.namespace, proxy_id);
+            let buf_size = match &backend_stream {
+                BackendStream::Tls(_) => {
+                    adaptive_buffer.get_tls_relay_buffer_size(&proxy.namespace, proxy_id)
+                }
+                BackendStream::Plain(_) => {
+                    adaptive_buffer.get_buffer_size(&proxy.namespace, proxy_id)
+                }
+            };
             // Wrap the frontend leg when the session carries an authorization
             // deadline. Expiry surfaces to the relay as an ordinary client-side
             // transport failure, so byte counters, first-failure attribution,

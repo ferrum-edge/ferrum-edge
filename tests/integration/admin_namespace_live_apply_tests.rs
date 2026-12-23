@@ -162,7 +162,7 @@ fn namespace_admin_state(
         external_ref_loader: std::sync::Arc::new(
             ferrum_edge::admin::api_specs::DefaultExternalDocumentLoader::default(),
         ),
-        runtime_config_apply: apply,
+        runtime_config_apply: apply.map(Into::into),
     }
 }
 
@@ -516,8 +516,8 @@ async fn a_mode_without_a_live_apply_coordinator_never_waits() {
     let dir = TempDir::new().expect("temp dir");
     let store = make_store(&dir).await;
     seed_upstream(&store, "tenant-a", "u-none").await;
-    // CP / DP / file mode and every test harness set `runtime_config_apply:
-    // None`; a rename there must stay non-blocking.
+    // DP / file mode and most test harnesses set `runtime_config_apply: None`;
+    // a rename there must stay non-blocking.
     let db: Arc<dyn DatabaseBackend> = Arc::new(store.clone());
     let (base, _shutdown) = start_admin(namespace_admin_state(db, None)).await;
 

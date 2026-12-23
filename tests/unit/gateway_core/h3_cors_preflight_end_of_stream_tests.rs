@@ -1,12 +1,18 @@
 //! Issue #6110 — the HTTP/3 transport proof that an exempted CORS preflight on
 //! a gRPC-intended route carries no body. HTTP/3 may send DATA without
 //! `Content-Length`, so the dispatcher requires the request stream to END with
-//! no DATA frame, and it waits for that end at most
+//! no DATA payload, and it waits for that end at most
 //! `min(backend_read_timeout_ms, H3_PREFLIGHT_END_OF_STREAM_WAIT_MS)` (the fixed
 //! cap alone when the route's timeout is `0`). The wait runs before any plugin,
 //! so a client that never sends FIN cannot park the stream for the route's
 //! backend read timeout, or forever. Anything short of a clean end is no
 //! exemption, and the preflight gets the ordinary `403`.
+//!
+//! These tests replace the stream's `recv_data` with a stand-in. The live one
+//! reads past empty DATA frames, so a stream with only those before its end is
+//! exempt, and a body behind one is not (issue #8236,
+//! `h3_preflight_with_a_body_behind_an_empty_data_frame_is_refused` in
+//! `tests/functional/functional_grpc_plugins_test.rs`).
 
 use std::time::Duration;
 
@@ -46,7 +52,7 @@ fn assert_waited(waited: Duration, bound: Duration) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_stream_that_ends_with_no_data_frame_is_exempt() {
+async fn a_stream_that_ends_with_no_data_is_exempt() {
     let (exempt, waited) = prove(next_data_after(Duration::ZERO, Ok(None)), 30_000).await;
     assert!(exempt);
     assert_eq!(waited, Duration::ZERO);
@@ -58,15 +64,17 @@ async fn a_preflight_sending_data_without_content_length_is_not_exempt() {
     let (exempt, _) = prove(next_data_after(Duration::ZERO, data), 30_000).await;
     assert!(
         !exempt,
-        "a DATA frame is a body, whatever the declared framing"
+        "a DATA payload is a body, whatever the declared framing"
     );
 }
 
+/// The live `recv_data` never yields an empty chunk. If one ever surfaced, it
+/// would say nothing about what follows it.
 #[tokio::test(start_paused = true)]
-async fn an_empty_data_frame_is_not_exempt() {
+async fn an_empty_chunk_does_not_prove_the_end_of_the_stream() {
     let empty = Ok(Some(Bytes::new()));
     let (exempt, _) = prove(next_data_after(Duration::ZERO, empty), 30_000).await;
-    assert!(!exempt, "only the FIN proves an empty body");
+    assert!(!exempt, "only the end of the body proves an empty body");
 }
 
 #[tokio::test(start_paused = true)]

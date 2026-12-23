@@ -6414,6 +6414,10 @@ fn jwks_auth_schema_and_cache_guide_match_runtime_contract() {
         schema["properties"]["kid_miss_refresh_cooldown_seconds"]["maximum"],
         json!(ferrum_edge::plugins::jwks_auth::MAX_KID_MISS_REFRESH_COOLDOWN_SECONDS)
     );
+    assert_eq!(
+        schema["properties"]["cache_verified_tokens"]["default"],
+        json!(true)
+    );
     // Zero must stay admissible: it is the documented way to disable the
     // on-demand refetch, not an invalid value.
     assert_eq!(

@@ -2646,7 +2646,7 @@ impl GrpcPoolManager {
         conn_slot: Option<SharedBackendConnectionGuard>,
     ) -> Result<GrpcPooledSender, GrpcProxyError> {
         let tls_started = crate::plugins::otel_tracing::backend_attempt_clock();
-        let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+        let mut tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
             // `h2` is the only ALPN protocol this pool offers, so a peer that
             // refuses the offer is up and speaks something else. One that just
             // closes has shown nothing. Everything else (a certificate, another
@@ -2667,6 +2667,7 @@ impl GrpcPoolManager {
             )
         })?;
         crate::plugins::otel_tracing::note_backend_tls_handshake_since(tls_started);
+        crate::tls::raise_http_write_buffer_limit(tls_stream.get_mut().1);
         if !matches!(tls_stream.get_ref().1.alpn_protocol(), Some(b"h2")) {
             // The handshake completed, certificate verification included; the
             // backend just does not serve HTTP/2.

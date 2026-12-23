@@ -9983,8 +9983,12 @@ components:
         accepted; any other value or a duplicate returns `400`, because this
         flag decides whether 2xx still means live. In CP/file/DP modes, and
         for writes to a namespace this process does not serve, the parameter
-        is accepted and has no effect (those writes never wait). Namespace
-        registry mutations (`/namespaces`) do not accept it.
+        is accepted and does not change the response (those writes never
+        wait). On a control plane `async` also leaves the change to the next
+        `FERRUM_DB_POLL_INTERVAL` tick; `sync` makes the control plane poll
+        and broadcast soon after the commit, except on a standalone MongoDB,
+        where it waits for the tick as well. Namespace registry mutations
+        (`/namespaces`) do not accept it.
 
     PaginationOffset:
       name: offset
@@ -10548,8 +10552,9 @@ components:
         as the synchronous success body. Prove convergence with
         `GET /config/apply-status` using the `X-Ferrum-Config-Cursor` header.
         Only returned in database mode when this process serves the written
-        namespace; otherwise `?apply=async` is a no-op and the synchronous
-        success status is returned.
+        namespace; otherwise the synchronous success status is returned. On a
+        control plane `?apply=async` still leaves the change to the next
+        `FERRUM_DB_POLL_INTERVAL` tick instead of waking the poll loop.
       headers:
         X-Ferrum-Config-Cursor:
           $ref: "#/components/headers/X-Ferrum-Config-Cursor"
@@ -26809,6 +26814,18 @@ components:
             refetch, leaving jwks_refresh_interval_secs as the only recovery
             path. Shared stores use the most restrictive value requested by
             active consumers (disabled wins, otherwise the longest cooldown).
+        cache_verified_tokens:
+          type: boolean
+          default: true
+          description: >-
+            Whether later requests can skip the signature check of a token this
+            plugin has already verified twice. Key trust, exp, nbf, and every
+            request-specific check still run on each request. The verified
+            claims stay in process memory until the token expires, for at most
+            15 minutes after the last signature check, also when the request was
+            then refused for its scopes, roles, certificate, or DPoP proof.
+            False verifies every request in full and keeps no claims, and so does
+            FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES=0 for every instance.
         sync_mode:
           type: string
           enum: [local, redis]
@@ -40633,7 +40650,7 @@ components:
         semantic_similarity_enabled:
           type: boolean
           default: false
-          description: Enable embedding-based semantic lookup after exact Redis/local misses. Exact matching remains active when this is disabled or enabled.
+          description: Enable embedding-based semantic lookup after exact local/Redis misses. Exact matching remains active when this is disabled or enabled.
         semantic_embedding_provider:
           type: string
           pattern: '^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*(?:[oO][pP][eE][nN][aA][iI]|[oO][pP][eE][nN][aA][iI]_[cC][oO][mM][pP][aA][tT][iI][bB][lL][eE]|[oO][pP][eE][nN][aA][iI]-[cC][oO][mM][pP][aA][tT][iI][bB][lL][eE]|[aA][zZ][uU][rR][eE]|[aA][zZ][uU][rR][eE]_[oO][pP][eE][nN][aA][iI]|[aA][zZ][uU][rR][eE]-[oO][pP][eE][nN][aA][iI]|[mM][iI][sS][tT][rR][aA][lL]|[vV][oO][yY][aA][gG][eE]|[vV][oO][yY][aA][gG][eE][aA][iI]|[vV][oO][yY][aA][gG][eE]_[aA][iI]|[aA][nN][tT][hH][rR][oO][pP][iI][cC]|[cC][lL][aA][uU][dD][eE]|[cC][oO][hH][eE][rR][eE]|[gG][oO][oO][gG][lL][eE]|[gG][oO][oO][gG][lL][eE]_[gG][eE][mM][iI][nN][iI]|[gG][oO][oO][gG][lL][eE]-[gG][eE][mM][iI][nN][iI]|[gG][eE][mM][iI][nN][iI]|[gG][oO][oO][gG][lL][eE]_[vV][eE][rR][tT][eE][xX]|[gG][oO][oO][gG][lL][eE]-[vV][eE][rR][tT][eE][xX]|[vV][eE][rR][tT][eE][xX]|[vV][eE][rR][tT][eE][xX]_[aA][iI]|[vV][eE][rR][tT][eE][xX]-[aA][iI]|[bB][eE][dD][rR][oO][cC][kK]_[tT][iI][tT][aA][nN]|[bB][eE][dD][rR][oO][cC][kK]-[tT][iI][tT][aA][nN]|[aA][mM][aA][zZ][oO][nN]_[tT][iI][tT][aA][nN]|[aA][mM][aA][zZ][oO][nN]-[tT][iI][tT][aA][nN]|[bB][eE][dD][rR][oO][cC][kK]_[cC][oO][hH][eE][rR][eE]|[bB][eE][dD][rR][oO][cC][kK]-[cC][oO][hH][eE][rR][eE]|[cC][oO][hH][eE][rR][eE]_[bB][eE][dD][rR][oO][cC][kK]|[cC][oO][hH][eE][rR][eE]-[bB][eE][dD][rR][oO][cC][kK])[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*(?![\s\S])'
@@ -40707,7 +40724,7 @@ components:
           type: string
           pattern: '^(?:[lL][oO][cC][aA][lL]|[rR][eE][dD][iI][sS])(?![\s\S])'
           default: local
-          description: "Storage backend: local or redis, ASCII case-insensitive without whitespace trimming. Redis requires redis_url and redis_integrity_key."
+          description: "Storage backend: local or redis, ASCII case-insensitive without whitespace trimming. Redis requires redis_url and redis_integrity_key. In redis mode an exact lookup reads the gateway's own memory first and Redis only when it has no fresh entry, so deleting or replacing a key in Redis does not change what the gateway that stored the entry serves until that entry expires or is evicted. redis_local_copy_max_bytes extends this to entries other gateways stored."
         redis_url:
           type: string
           minLength: 1
@@ -40775,6 +40792,19 @@ components:
             viewer/operator plugin-config reads (full admin reads stay raw so
             rotation by read-modify-write works). Rolling the key quarantines
             prior entries — there is no legacy unauthenticated read path.
+        redis_local_copy_max_bytes:
+          type: integer
+          format: uint64
+          minimum: 0
+          maximum: 1073741824
+          default: 0
+          description: >-
+            Memory limit in bytes for in-memory copies of entries read from
+            Redis (0 keeps none), on top of max_total_size_bytes. Repeats of an
+            entry another gateway stored then cost no Redis round trip. A copy
+            is exact-match only and is served until ttl_seconds after the entry
+            was stored, even if its Redis key is deleted or replaced. Validated
+            in both modes and ignored in local mode.
 
     AiTokenMetricsConfig:
       type: object

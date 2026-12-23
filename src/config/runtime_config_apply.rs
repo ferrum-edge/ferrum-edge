@@ -134,11 +134,13 @@ impl LiveApplyCursor {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum PreparedLiveApplyCovering {
     /// No poll-loop coordinator, or the write targeted a namespace this process
     /// does not serve.
     Noop,
+    /// Control plane: nothing to wait for, but the poll loop should run soon.
+    Wake(Arc<ConfigChangeWakeSignal>),
     Cursor(LiveApplyCursor),
 }
 
@@ -155,11 +157,25 @@ impl PreparedLiveApply {
         }
     }
 
+    pub fn wake_only(signal: Arc<ConfigChangeWakeSignal>) -> Self {
+        Self {
+            covering: PreparedLiveApplyCovering::Wake(signal),
+        }
+    }
+
     /// Topology-bound covering watermark to wait for.
     pub fn covering_cursor(&self) -> Option<LiveApplyCursor> {
         match self.covering {
-            PreparedLiveApplyCovering::Noop => None,
+            PreparedLiveApplyCovering::Noop | PreparedLiveApplyCovering::Wake(_) => None,
             PreparedLiveApplyCovering::Cursor(cursor) => Some(cursor),
+        }
+    }
+
+    /// Raise the poll-loop wake of a [`Self::wake_only`] mutation. A no-op for
+    /// every other mutation.
+    pub fn raise_wake(&self) {
+        if let PreparedLiveApplyCovering::Wake(signal) = &self.covering {
+            signal.signal();
         }
     }
 }

@@ -10,6 +10,8 @@
 //! - Health endpoint reports MongoDB connectivity
 //! - Plugin-config `expected_proxy_ids` precondition, over HTTP and directly
 //!   against `MongoStore` (standalone + replica set)
+//! - Index use of the admission uniqueness checks and batched incremental
+//!   loads, read back from the server's profiler
 //!
 //! Prerequisites:
 //!   1. MongoDB running on localhost:27017 (plaintext test)
@@ -35,11 +37,11 @@ use crate::common::{
 };
 use ferrum_edge::time_compat::UtcTimestamp;
 use jsonwebtoken::{EncodingKey, Header, encode};
-use mongodb::bson::{Bson, Document, doc};
+use mongodb::bson::{Bson, DateTime, Document, doc};
 use mongodb::options::ClientOptions;
 use mongodb::{Client as MongoClient, Database as MongoDatabase};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2365,6 +2367,79 @@ async fn assert_store_delete_expected_enforced(url: &str, replica_set: Option<&s
     observer.drop().await.unwrap();
 }
 
+/// The admission recheck inside a write reads the whole policy graph only when
+/// a stored or written plugin config needs it. Every refusal must survive that,
+/// and a write that needs no graph must not decode one.
+async fn assert_guarded_admission_scope(url: &str, replica_set: Option<&str>) {
+    use crate::common::guarded_admission;
+
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    guarded_admission::assert_guarded_admission_refusals(&store).await;
+    guarded_admission::assert_unrelated_policy_graph_is_not_loaded(
+        &store,
+        |namespace, proxy_id, plugin_id| {
+            let observer = observer.clone();
+            async move {
+                for (collection, field, id) in [
+                    ("proxies", "auth_mode", proxy_id),
+                    ("plugin_configs", "scope", plugin_id),
+                ] {
+                    let updated = observer
+                        .collection::<Document>(collection)
+                        .update_one(
+                            doc! { "_id": mongo_doc_id(&namespace, id) },
+                            doc! { "$set": { field: "damaged" } },
+                        )
+                        .await
+                        .expect("damage a stored document");
+                    assert_eq!(updated.modified_count, 1, "{collection} fixture document");
+                }
+            }
+        },
+    )
+    .await;
+    observer.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_standalone_store_guarded_admission_scope() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    assert_guarded_admission_scope(&url, None).await;
+}
+
+/// Skipped without `FERRUM_TEST_MONGO_REPLICA_SET`.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_replica_set_store_guarded_admission_scope() {
+    let Ok(replica_set) = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET") else {
+        println!("SKIP: FERRUM_TEST_MONGO_REPLICA_SET not set — no replica set available");
+        return;
+    };
+    let url = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET_URL")
+        .or_else(|_| std::env::var("FERRUM_TEST_MONGO_URL"))
+        .unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb-replica-set",
+        mongodb_is_available(&url).await,
+        &format!(
+            "declared but not available at {}",
+            host_port_from_db_url(&url)
+        ),
+    ) {
+        return;
+    }
+    assert_guarded_admission_scope(&url, Some(&replica_set)).await;
+}
+
 /// Standalone `MongoStore`: the pre-mutation check refuses on its own.
 #[tokio::test]
 #[ignore]
@@ -4618,4 +4693,910 @@ async fn test_mongodb_change_watermark_ignores_non_numeric_sequence_rows() {
     );
 
     observer.drop().await.expect("drop per-run database");
+}
+
+/// Record every operation of one per-run database, so a test can assert how
+/// the server executed the store's own query instead of a copy of it.
+async fn start_profiling(database: &MongoDatabase) {
+    for command in [doc! { "profile": 0 }, doc! { "drop": "system.profile" }] {
+        // Dropping a profile collection that does not exist yet is an error.
+        let _ = database.run_command(command).await;
+    }
+    database
+        .run_command(doc! { "profile": 2 })
+        .await
+        .expect("enable the profiler");
+}
+
+/// Stop profiling and return the recorded operations on `collection`.
+async fn stop_profiling(database: &MongoDatabase, collection: &str) -> Vec<Document> {
+    database
+        .run_command(doc! { "profile": 0 })
+        .await
+        .expect("disable the profiler");
+    let mut cursor = database
+        .collection::<Document>("system.profile")
+        .find(doc! { "ns": format!("{}.{collection}", database.name()) })
+        .sort(doc! { "ts": 1 })
+        .await
+        .expect("read the profiler");
+    let mut entries = Vec::new();
+    while cursor.advance().await.expect("advance the profiler cursor") {
+        entries.push(cursor.deserialize_current().expect("profiler entry"));
+    }
+    entries
+}
+
+fn profiled_count(entry: &Document, field: &str) -> i64 {
+    match entry.get(field) {
+        Some(Bson::Int32(value)) => i64::from(*value),
+        Some(Bson::Int64(value)) => *value,
+        other => panic!("profiler `{field}` is not an integer: {other:?} in {entry}"),
+    }
+}
+
+async fn assert_uniqueness_checks_use_partial_indexes(url: &str, replica_set: Option<&str>) {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    const DOCUMENTS: usize = 2_000;
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    let ids = || (0..DOCUMENTS).map(|n| (format!("r{n}"), format!("ferrum:r{n}")));
+    let consumers: Vec<Document> = ids()
+        .map(|(id, doc_id)| {
+            doc! {
+                "_id": doc_id,
+                "id": &id,
+                "namespace": "ferrum",
+                "username": &id,
+                "credentials": {
+                    // The second key pins equality on any element of the array.
+                    "keyauth": [{ "key": format!("old-{id}") }, { "key": format!("key-{id}") }],
+                    "mtls_auth": [{ "identity": format!("cn-{id}") }],
+                },
+            }
+        })
+        .collect();
+    let named: Vec<Document> = ids()
+        .map(|(id, doc_id)| {
+            doc! {
+                "_id": doc_id,
+                "id": &id,
+                "namespace": "ferrum",
+                "name": format!("name-{id}"),
+            }
+        })
+        .collect();
+    for (collection, documents) in [
+        ("consumers", &consumers),
+        ("proxies", &named),
+        ("upstreams", &named),
+    ] {
+        observer
+            .collection::<Document>(collection)
+            .insert_many(documents)
+            .await
+            .expect("seed documents");
+    }
+
+    for (collection, field, taken) in [
+        ("consumers", "credentials.keyauth.key", "key-r7"),
+        ("consumers", "credentials.mtls_auth.identity", "cn-r7"),
+        ("proxies", "name", "name-r7"),
+        ("upstreams", "name", "name-r7"),
+    ] {
+        start_profiling(&observer).await;
+        for (value, exclude, expected) in [
+            ("free", None, true),
+            (taken, None, false),
+            (taken, Some("r7"), true),
+            (taken, Some("r8"), false),
+        ] {
+            let unique = match (collection, field) {
+                ("consumers", "credentials.keyauth.key") => {
+                    store
+                        .check_keyauth_key_unique("ferrum", value, exclude)
+                        .await
+                }
+                ("consumers", _) => {
+                    store
+                        .check_mtls_identity_unique("ferrum", value, exclude)
+                        .await
+                }
+                ("proxies", _) => {
+                    store
+                        .check_proxy_name_unique("ferrum", value, exclude)
+                        .await
+                }
+                _ => {
+                    store
+                        .check_upstream_name_unique("ferrum", value, exclude)
+                        .await
+                }
+            }
+            .expect("uniqueness check");
+            assert_eq!(
+                unique, expected,
+                "{collection}.{field} {value:?} excluding {exclude:?}"
+            );
+        }
+
+        let entries = stop_profiling(&observer, collection).await;
+        assert_eq!(entries.len(), 4, "one query per check: {entries:?}");
+        for entry in &entries {
+            let plan = entry.get_str("planSummary").expect("planSummary");
+            assert!(
+                plan.starts_with("IXSCAN") && plan.contains(field),
+                "{collection}.{field} must use its partial index, got {plan}"
+            );
+            let examined = profiled_count(entry, "docsExamined");
+            assert!(
+                examined <= 1,
+                "{collection}.{field} examined {examined} of {DOCUMENTS} documents"
+            );
+        }
+    }
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// The four admission uniqueness checks read their partial unique index on the
+/// oldest supported server and on the current one. MongoDB ignores a partial
+/// index unless the query repeats its `$type` filter, and then every create
+/// examines every document in the namespace.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_uniqueness_checks_use_partial_indexes() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        assert_uniqueness_checks_use_partial_indexes(&url, None).await;
+    }
+    if let Some((url, replica_set)) = available_replica_set().await {
+        assert_uniqueness_checks_use_partial_indexes(&url, Some(&replica_set)).await;
+    }
+}
+
+/// The declared replica-set fixture as `(url, replica_set)`, or `None` (after
+/// a SKIP line) when this run has none.
+async fn available_replica_set() -> Option<(String, String)> {
+    let Ok(replica_set) = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET") else {
+        println!("SKIP: FERRUM_TEST_MONGO_REPLICA_SET not set — no replica set available");
+        return None;
+    };
+    let url = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET_URL")
+        .or_else(|_| std::env::var("FERRUM_TEST_MONGO_URL"))
+        .unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    continue_if_backend_available(
+        "mongodb-replica-set",
+        mongodb_is_available(&url).await,
+        &format!(
+            "declared but not available at {}",
+            host_port_from_db_url(&url)
+        ),
+    )
+    .then_some((url, replica_set))
+}
+
+/// Write `count` plugin configs named `p0000`, `p0001`, ... straight to the
+/// database, each with `padding` bytes in its config, plus one `upsert` change
+/// row per id. Ids listed in `missing` get only the change row. Returns the
+/// change-log sequence to poll from.
+async fn seed_changed_plugin_configs(
+    store: &ferrum_edge::config::mongo_store::MongoStore,
+    observer: &MongoDatabase,
+    count: usize,
+    padding: usize,
+    missing: &[usize],
+) -> u64 {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::PluginConfig;
+
+    let template: PluginConfig = serde_json::from_value(expected_ids_plugin(
+        "template",
+        "global",
+        "https://a.example",
+    ))
+    .expect("plugin fixture");
+    store
+        .create_plugin_config(&template)
+        .await
+        .expect("create template");
+    let plugin_configs = observer.collection::<Document>("plugin_configs");
+    let template = plugin_configs
+        .find_one(doc! { "id": "template" })
+        .await
+        .expect("read template")
+        .expect("template document");
+    let cursor = store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect("change watermark");
+
+    let padding = "x".repeat(padding);
+    let mut documents = Vec::new();
+    let mut changes = Vec::new();
+    for n in 0..count {
+        let id = format!("p{n:04}");
+        // Descending, so the ascending result order cannot come from the
+        // order of the change rows.
+        let sequence = cursor as i64 + (count - n) as i64;
+        changes.push(doc! {
+            "sequence": sequence,
+            "namespace": "ferrum",
+            "resource_type": "plugin_config",
+            "resource_id": &id,
+            "operation": "upsert",
+        });
+        if missing.contains(&n) {
+            continue;
+        }
+        let mut document = template.clone();
+        document.insert("_id", format!("ferrum:{id}"));
+        document.insert("id", &id);
+        document
+            .get_document_mut("config")
+            .expect("plugin config object")
+            .extend(doc! { "marker": &id, "padding": &padding });
+        documents.push(document);
+    }
+    for chunk in documents.chunks(500) {
+        plugin_configs
+            .insert_many(chunk)
+            .await
+            .expect("seed plugin configs");
+    }
+    observer
+        .collection::<Document>("config_changes")
+        .insert_many(changes)
+        .await
+        .expect("seed change rows");
+    cursor
+}
+
+/// Delete one seeded plugin config, edit it and insert it again. An update
+/// could not change its `_id`, and MongoDB 4.4 refuses one that writes keys
+/// starting with `$`.
+async fn rewrite_plugin_config(
+    observer: &MongoDatabase,
+    doc_id: &str,
+    edit: impl FnOnce(&mut Document),
+) {
+    let plugin_configs = observer.collection::<Document>("plugin_configs");
+    let mut document = plugin_configs
+        .find_one_and_delete(doc! { "_id": doc_id })
+        .await
+        .expect("take the plugin config")
+        .expect("seeded plugin config");
+    edit(&mut document);
+    plugin_configs
+        .insert_one(document)
+        .await
+        .expect("store the edited plugin config");
+}
+
+/// The delta holds every existing document once, in id order and with its own
+/// content, and reports every id without a document as removed.
+fn assert_plugin_config_delta(
+    delta: &ferrum_edge::config::db_backend::IncrementalResult,
+    count: usize,
+    padding: usize,
+    missing: &[usize],
+) {
+    let loaded: Vec<&str> = delta
+        .added_or_modified_plugin_configs
+        .iter()
+        .map(|plugin| plugin.id.as_str())
+        .collect();
+    let expected: Vec<String> = (0..count)
+        .filter(|n| !missing.contains(n))
+        .map(|n| format!("p{n:04}"))
+        .collect();
+    assert_eq!(loaded, expected);
+    for plugin in &delta.added_or_modified_plugin_configs {
+        assert_eq!(plugin.config["marker"], json!(plugin.id));
+        assert_eq!(
+            plugin.config["padding"].as_str().map(str::len),
+            Some(padding)
+        );
+    }
+    let removed: BTreeSet<&str> = delta
+        .removed_plugin_config_ids
+        .iter()
+        .map(|removed| removed.id.as_str())
+        .collect();
+    let absent: Vec<String> = missing.iter().map(|n| format!("p{n:04}")).collect();
+    assert_eq!(removed, absent.iter().map(String::as_str).collect());
+}
+
+/// Every recorded read was a `find` in one transaction whose cursor the server
+/// closed with its first reply: AWS DocumentDB rejects a `getMore` inside a
+/// transaction (issue #7486).
+fn assert_single_reply_finds(entries: &[Document]) {
+    let mut transactions = BTreeSet::new();
+    for entry in entries {
+        assert_eq!(entry.get_str("op").ok(), Some("query"), "{entry}");
+        assert!(
+            entry.get("cursorid").is_none(),
+            "a point-load left a cursor open"
+        );
+        let command = entry.get_document("command").expect("profiled command");
+        assert_eq!(command.get_bool("autocommit").ok(), Some(false));
+        // Only the first command of a transaction may carry these.
+        assert!(!command.contains_key("startTransaction"));
+        assert!(!command.contains_key("readConcern"));
+        transactions.insert(format!(
+            "{:?} {:?}",
+            command.get("lsid"),
+            command.get("txnNumber")
+        ));
+    }
+    assert_eq!(transactions.len(), 1, "one transaction: {transactions:?}");
+}
+
+/// An incremental poll reads changed documents in chunks, not one query per
+/// id, and still tells a deleted document from a loaded one.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_batches_point_loads() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    // The first and last id, and both sides of the first chunk boundary.
+    let missing = [0, 250, 499, 500, 1_199];
+    let cursor = seed_changed_plugin_configs(&store, &observer, 1_200, 0, &missing).await;
+
+    start_profiling(&observer).await;
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_plugin_config_delta(&delta, 1_200, 0, &missing);
+    assert_single_reply_finds(&reads);
+    // Three chunks of at most 500 ids, plus one lookup per missing id.
+    assert_eq!(reads.len(), 3 + missing.len());
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// Changed documents that together exceed MongoDB's 16 MiB reply limit all
+/// load, although their chunk is cut short and no `getMore` may follow.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_exceeds_one_reply() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    const PADDING: usize = 4 * 1024 * 1024;
+    let missing = [2];
+    let cursor = seed_changed_plugin_configs(&store, &observer, 8, PADDING, &missing).await;
+
+    start_profiling(&observer).await;
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_plugin_config_delta(&delta, 8, PADDING, &missing);
+    assert_single_reply_finds(&reads);
+    let batched = reads
+        .iter()
+        .map(|entry| profiled_count(entry, "nreturned"))
+        .max()
+        .expect("a recorded read");
+    assert!(
+        (2..7).contains(&batched),
+        "the chunk must be cut short by the reply limit, got {batched} of 7 documents"
+    );
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// Several change rows for one id fold to the last operation, and a poll that
+/// changed a single resource reads it with one plain point lookup.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_folds_repeated_changes() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 2, 0, &[]).await;
+    // `p0000` ends as an upsert and `p0001` as a delete.
+    let later = [
+        ("p0000", "delete"),
+        ("p0000", "upsert"),
+        ("p0001", "upsert"),
+        ("p0001", "delete"),
+    ];
+    let rows = later.iter().zip(3_i64..).map(|((id, operation), offset)| {
+        doc! {
+            "sequence": cursor as i64 + offset,
+            "namespace": "ferrum",
+            "resource_type": "plugin_config",
+            "resource_id": *id,
+            "operation": *operation,
+        }
+    });
+    observer
+        .collection::<Document>("config_changes")
+        .insert_many(rows)
+        .await
+        .expect("seed later change rows");
+
+    start_profiling(&observer).await;
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_plugin_config_delta(&delta, 2, 0, &[1]);
+    assert_eq!(delta.sequence_cursor, cursor + 6);
+    assert_single_reply_finds(&reads);
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    let filter = reads[0]
+        .get_document("command")
+        .and_then(|command| command.get_document("filter"))
+        .expect("find filter");
+    assert_eq!(filter.get_str("_id").ok(), Some("ferrum:p0000"));
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// String equality also matches a BSON Symbol, so a hand-written document can
+/// answer a point-load with an `_id` that is not a string. It must load, not
+/// fail the whole poll.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_accepts_symbol_ids() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 3, 0, &[]).await;
+    rewrite_plugin_config(&observer, "ferrum:p0001", |document| {
+        document.insert("_id", Bson::Symbol("ferrum:p0001".to_string()));
+    })
+    .await;
+
+    start_profiling(&observer).await;
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_plugin_config_delta(&delta, 3, 0, &[]);
+    assert_single_reply_finds(&reads);
+    // One batch, plus the lookup of the id the batch could not key.
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// A stored document gives the same configuration through a batched poll, a
+/// poll that reads it alone, and a full load. The driver turns Extended JSON
+/// keys in a stored map into BSON values, so a read that kept the keys would
+/// publish another configuration than the next full load.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_decodes_like_a_full_load() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::PluginConfig;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 2, 0, &[]).await;
+    // A full load builds enabled plugins, which would refuse these configs.
+    observer
+        .collection::<Document>("plugin_configs")
+        .update_many(doc! {}, doc! { "$set": { "enabled": false } })
+        .await
+        .expect("disable the seeded plugin configs");
+    rewrite_plugin_config(&observer, "ferrum:p0000", |document| {
+        let config = document.get_document_mut("config").expect("plugin config");
+        config.extend(doc! {
+            "long": { "$numberLong": "7" },
+            "double": { "$numberDouble": "1.5" },
+            "oid": { "$oid": "507f1f77bcf86cd799439011" },
+            "date": { "$date": "2026-01-02T03:04:05Z" },
+            "nested": [[{ "$numberInt": "8" }], { "list": [1, "two", { "$numberLong": "9" }] }],
+            "native": [Bson::Int64(10), Bson::DateTime(DateTime::from_millis(11)), Bson::Null],
+        });
+    })
+    .await;
+
+    // `p0000` has the later change row, so a poll that starts between the two
+    // rows reads it alone.
+    let batched = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("batched load");
+    let single = store
+        .load_incremental_config("ferrum", cursor + 1)
+        .await
+        .expect("single load");
+    assert_eq!(batched.added_or_modified_plugin_configs.len(), 2);
+    assert_eq!(single.added_or_modified_plugin_configs.len(), 1);
+    let full = store.load_full_config("ferrum").await.expect("full load");
+
+    let p0000 = |plugins: &[PluginConfig]| {
+        let plugin = plugins.iter().find(|plugin| plugin.id == "p0000");
+        serde_json::to_value(plugin.expect("p0000 loaded")).expect("plugin config as JSON")
+    };
+    let full = p0000(&full.plugin_configs);
+    assert_eq!(full["config"]["long"], json!(7));
+    assert_eq!(full["config"]["nested"][1]["list"], json!([1, "two", 9]));
+    assert_eq!(p0000(&single.added_or_modified_plugin_configs), full);
+    assert_eq!(p0000(&batched.added_or_modified_plugin_configs), full);
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// `VmRSS` (resident memory) or `VmHWM` (its peak) of this process, in bytes.
+#[cfg(target_os = "linux")]
+fn own_memory_bytes(field: &str) -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").expect("process status");
+    let kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix(field)?.strip_prefix(':'))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())
+        .expect("memory field");
+    kib * 1024
+}
+
+/// A large document loads in a batch without a copy of it per nesting level.
+/// 40 levels are possible: `openapi_validator` configs may be 14 MiB and 64
+/// levels deep.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_decodes_nested_documents_in_place() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    const LEVELS: usize = 40;
+    const LEAF: usize = 8 * 1024 * 1024;
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 2, 0, &[]).await;
+    rewrite_plugin_config(&observer, "ferrum:p0000", |document| {
+        let mut nested = Bson::String("x".repeat(LEAF));
+        for _ in 0..LEVELS {
+            nested = Bson::Document(doc! { "level": nested });
+        }
+        let config = document.get_document_mut("config").expect("plugin config");
+        config.insert("nested", nested);
+    })
+    .await;
+
+    start_profiling(&observer).await;
+    // `5` resets the peak to the current resident size.
+    #[cfg(target_os = "linux")]
+    let before = {
+        std::fs::write("/proc/self/clear_refs", "5").expect("reset the memory peak");
+        own_memory_bytes("VmRSS")
+    };
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    #[cfg(target_os = "linux")]
+    {
+        let growth = own_memory_bytes("VmHWM").saturating_sub(before) / (1024 * 1024);
+        println!("peak memory growth: {growth} MiB");
+        // Only nextest, which CI uses, gives each test its own process. In a
+        // shared one, the growth can come from another test.
+        assert!(
+            growth < 128 || std::env::var_os("NEXTEST").is_none(),
+            "loading one 8 MiB document needed {growth} MiB more memory"
+        );
+    }
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_single_reply_finds(&reads);
+    assert_eq!(reads.len(), 1, "both documents load in one batch");
+    assert_eq!(delta.added_or_modified_plugin_configs.len(), 2);
+    let plugin = &delta.added_or_modified_plugin_configs[0];
+    assert_eq!(plugin.id, "p0000");
+    let mut value = &plugin.config["nested"];
+    for _ in 0..LEVELS {
+        value = &value["level"];
+    }
+    assert_eq!(value.as_str().map(str::len), Some(LEAF));
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// A control plane that serves several namespaces must run a full reload when
+/// the server refuses one namespace's batched read, because every later poll
+/// would be refused too. An aborted transaction is not a refusal: only that
+/// namespace waits for the next poll.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_refused_batched_read_forces_a_control_plane_full_reload() {
+    use ferrum_edge::config::db_backend::is_incremental_batch_read_rejected;
+    use ferrum_edge::modes::control_plane::load_incremental_config_multi_for_test;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 2, 0, &[]).await;
+    let namespaces = ["quiet".to_string(), "ferrum".to_string()];
+    let cursors = HashMap::from(namespaces.clone().map(|namespace| (namespace, cursor)));
+
+    let admin = observer.client().database("admin");
+    let mut polls = Vec::new();
+    for mut failure in [
+        doc! { "errorCode": 2 },
+        doc! { "errorCode": 251, "errorLabels": ["TransientTransactionError"] },
+    ] {
+        failure.extend(doc! {
+            "failCommands": ["find"],
+            "namespace": format!("{}.plugin_configs", observer.name()),
+        });
+        admin
+            .run_command(doc! {
+                "configureFailPoint": "failCommand",
+                "mode": "alwaysOn",
+                "data": failure,
+            })
+            .await
+            .expect("fail reads of plugin_configs");
+        polls.push(load_incremental_config_multi_for_test(&store, &namespaces, &cursors, 1).await);
+    }
+    // The fail point is server-wide, so switch it off before any assertion.
+    admin
+        .run_command(doc! { "configureFailPoint": "failCommand", "mode": "off" })
+        .await
+        .expect("disable the fail point");
+
+    let aborted = polls.pop().expect("second poll");
+    let refused = polls.pop().expect("first poll");
+    match refused {
+        Err(error) => assert!(is_incremental_batch_read_rejected(&error), "{error:#}"),
+        Ok(_) => panic!("a refused batched read must fail the whole poll"),
+    }
+    let aborted = aborted.unwrap_or_else(|error| panic!("one namespace loaded: {error:#}"));
+    let failed: Vec<&str> = aborted
+        .load_failures
+        .iter()
+        .map(|(namespace, _)| namespace.as_str())
+        .collect();
+    assert_eq!(failed, ["ferrum"]);
+    assert_eq!(
+        aborted.next_sequences,
+        HashMap::from([("quiet".to_string(), cursor)])
+    );
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// Two creates race for one API key. The uniqueness check runs before the
+/// write, so the loser may get past it; the unique index then refuses it, and
+/// either way the loser must see `409`.
+async fn assert_concurrent_creates_share_no_api_key(harness: &MongoTestHarness) {
+    const ROUNDS: usize = 20;
+    let client = reqwest::Client::new();
+    let auth_header = format!("Bearer {}", harness.generate_token().expect("token"));
+    let run = Uuid::new_v4().simple().to_string();
+    for round in 0..ROUNDS {
+        let key = format!("shared-key-{run}-{round}");
+        let ids = ["a", "b"].map(|side| format!("race-{run}-{round}-{side}"));
+        let bodies = ids.each_ref().map(|id| {
+            json!({
+                "id": id,
+                "username": id,
+                "credentials": { "keyauth": [{ "key": key }] },
+            })
+        });
+        let create = |body| {
+            admin_call(
+                &client,
+                harness,
+                &auth_header,
+                reqwest::Method::POST,
+                "/consumers",
+                Some(body),
+            )
+        };
+        let (first, second) = tokio::join!(create(&bodies[0]), create(&bodies[1]));
+        let mut statuses = [first.0, second.0];
+        statuses.sort_unstable();
+        assert_eq!(
+            statuses,
+            [201, 409],
+            "round {round}: {first:?} / {second:?}"
+        );
+        let winner = &ids[usize::from(second.0 == 201)];
+        for id in &ids {
+            let (status, body) = admin_call(
+                &client,
+                harness,
+                &auth_header,
+                reqwest::Method::GET,
+                &format!("/consumers/{id}"),
+                None,
+            )
+            .await;
+            let expected = if id == winner { 200 } else { 404 };
+            assert_eq!(status, expected, "round {round}: {id}: {body}");
+        }
+        let (status, body) = admin_call(
+            &client,
+            harness,
+            &auth_header,
+            reqwest::Method::DELETE,
+            &format!("/consumers/{winner}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 204, "cleanup {winner}: {body}");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_concurrent_creates_with_one_api_key_yield_one_conflict() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        let mut harness = MongoTestHarness::new().await.expect("Create harness");
+        harness
+            .start_gateway_plaintext(&url)
+            .await
+            .expect("Start gateway with standalone MongoDB");
+        assert_concurrent_creates_share_no_api_key(&harness).await;
+    }
+    if let Some((url, replica_set)) = available_replica_set().await {
+        let mut harness = MongoTestHarness::new().await.expect("Create harness");
+        harness
+            .start_gateway_replica_set(&url, &replica_set)
+            .await
+            .expect("Start gateway with MongoDB replica set");
+        assert_concurrent_creates_share_no_api_key(&harness).await;
+    }
+}
+
+async fn assert_port_scoped_routes_use_partial_index(url: &str, replica_set: Option<&str>) {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::Proxy;
+
+    const PROXIES: usize = 2_000;
+    const PORTS: usize = 100;
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    let proxy = |id: &str, host: &str, port: u16| -> Proxy {
+        let mut value = expected_ids_proxy(id, &[]);
+        value.as_object_mut().expect("object").remove("listen_path");
+        value["hosts"] = json!([host]);
+        value["listen_port"] = json!(port);
+        serde_json::from_value(value).expect("proxy fixture")
+    };
+    store
+        .create_proxy(&proxy("template", "template.example", 30_000))
+        .await
+        .expect("create template");
+    let proxies = observer.collection::<Document>("proxies");
+    let template = proxies
+        .find_one(doc! { "id": "template" })
+        .await
+        .expect("read template")
+        .expect("template document");
+    // Host-only routes and routes with a path, spread over the same ports.
+    let documents = (0..2 * PROXIES).map(|n| {
+        let mut document = template.clone();
+        document.insert("_id", format!("ferrum:r{n}"));
+        document.insert("id", format!("r{n}"));
+        document.insert("name", format!("name-{n}"));
+        document.insert("listen_port", 20_000 + (n % PORTS) as i32);
+        if n < PROXIES {
+            document.insert("hosts", vec![format!("h{n}.example")]);
+        } else {
+            document.insert("listen_path", format!("/r{n}"));
+        }
+        document
+    });
+    proxies
+        .insert_many(documents)
+        .await
+        .expect("seed proxy documents");
+
+    start_profiling(&observer).await;
+    // The host-only checks run first, so a plan cached for them could leak
+    // into the checks for routes with a path.
+    for (port, path, host, expected) in [
+        (Some(20_007), None, "free.example", true),
+        (Some(20_007), None, "h7.example", false),
+        // Another port is another bucket; a wildcard overlaps an exact host.
+        (Some(20_008), None, "h7.example", true),
+        (Some(20_007), None, "*.example", false),
+        (None, None, "h7.example", true),
+        (Some(20_007), Some("/free"), "h7.example", true),
+        (Some(20_007), Some("/r2007"), "template.example", false),
+        (Some(20_008), Some("/r2007"), "template.example", true),
+    ] {
+        let unique = store
+            .check_listen_path_unique("ferrum", port, path, &[host.to_string()], None)
+            .await
+            .expect("route check");
+        assert_eq!(unique, expected, "{port:?} {path:?} {host}");
+    }
+    // The write repeats the check: in its transaction on a replica set, and as
+    // a reconciliation after the insert on a standalone server.
+    store
+        .create_proxy(&proxy("written", "written.example", 20_007))
+        .await
+        .expect("create a host-only proxy");
+
+    let mut host_only = 0;
+    let mut with_path = 0;
+    for entry in stop_profiling(&observer, "proxies").await {
+        let Ok(filter) = entry
+            .get_document("command")
+            .and_then(|command| command.get_document("filter"))
+        else {
+            continue;
+        };
+        let (Some(port), Some(path)) = (filter.get("listen_port"), filter.get("listen_path"))
+        else {
+            continue;
+        };
+        let plan = entry.get_str("planSummary").expect("planSummary");
+        let examined = profiled_count(&entry, "docsExamined");
+        if *path != Bson::Null {
+            with_path += 1;
+            assert!(
+                plan.contains("listen_path") && examined <= 1,
+                "a route with a path must stay on the listen_path index: {plan}, {examined} documents"
+            );
+        } else if *port != Bson::Null {
+            host_only += 1;
+            assert!(
+                plan.contains("listen_port"),
+                "a port-scoped host-only route must use the listen_port index, got {plan}"
+            );
+            // Both kinds of route on one port, plus the proxy just written.
+            let on_port = (2 * PROXIES / PORTS) as i64 + 1;
+            assert!(examined <= on_port, "examined {examined} documents");
+        }
+    }
+    assert_eq!((host_only, with_path), (5, 3), "every route check profiled");
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// A host-only route on one port reads the proxies on that port, not every
+/// host-only proxy in the namespace, at all three route checks. A route with a
+/// path keeps its own index even after the host-only plans are cached.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_port_scoped_route_checks_use_partial_index() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        assert_port_scoped_routes_use_partial_index(&url, None).await;
+    }
+    if let Some((url, replica_set)) = available_replica_set().await {
+        assert_port_scoped_routes_use_partial_index(&url, Some(&replica_set)).await;
+    }
 }

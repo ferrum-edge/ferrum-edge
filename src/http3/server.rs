@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
+use futures_util::FutureExt as _;
 use h3::quic::{RecvStream, SendStream};
 use h3::server::RequestStream;
 use http::{Response, StatusCode};
@@ -42,6 +43,9 @@ use crate::config::types::{HttpFlavor, Proxy, UpstreamTarget};
 use crate::consumer_index::ConsumerIndex;
 use crate::http3::client::H3AttemptHandoff;
 use crate::http3::frontend_stream::{H3FrontendConnection, H3FrontendStream};
+use crate::http3::upload_batch::{
+    H3UploadAccount, H3UploadBatch, may_join_batch, owned_request_data,
+};
 use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, PluginResult, ProxyProtocol,
     RELEASE_INFLIGHT_ON_COMMIT_METADATA_KEY, RequestContext, ResponseStreamAction,
@@ -4741,7 +4745,7 @@ async fn handle_h3_request(
         .has(crate::plugin_cache::PluginCapabilities::OMITS_ROUTE_ADMISSION_POLICY)
         .then(|| h3_grpc_intended_refusal_exempts(&req, request_protocol, grpc_web_request, caps));
     // HTTP/3 may carry DATA with no `Content-Length`, so the declared framing
-    // proves nothing: the request stream must also END with no DATA frame,
+    // proves nothing: the request stream must also END with no DATA payload,
     // within a fixed small wait. An exempted preflight is answered by `cors`
     // or refused after the `on_request_received` phase; it is never
     // forwarded upstream.
@@ -12905,7 +12909,7 @@ async fn handle_h3_request(
 /// (not gRPC-Web) of a gRPC-intended route whose view carries a
 /// preflight-answering `cors` instance (`caps`) (issue #6110). The request
 /// DATA frames have not been read yet, so this judges only the declared
-/// framing; the dispatcher then requires the stream to end with no DATA frame
+/// framing; the dispatcher then requires the stream to end with no DATA payload
 /// ([`boxed_h3_request_stream_ends_without_data`]). Evaluated only once a view
 /// is marked.
 fn h3_grpc_intended_refusal_exempts(
@@ -12930,11 +12934,13 @@ fn h3_grpc_intended_refusal_exempts(
 /// FIN with its HEADERS frame, so the wait normally ends at once.
 pub(crate) const H3_PREFLIGHT_END_OF_STREAM_WAIT_MS: u64 = 2_000;
 
-/// Whether the H3 request stream ENDS with no DATA frame: the transport proof
+/// Whether the H3 request stream ENDS with no DATA payload: the transport proof
 /// that an exempted CORS preflight carries no body (issue #6110). HTTP/3 allows
 /// DATA without `Content-Length`, so the declared framing alone is not enough.
-/// `recv_data` is the stream's next-DATA future: `Ok(None)` is the FIN. A DATA
-/// frame (even an empty one), a stream error, or no FIN within
+/// `recv_data` is the stream's next-DATA future: `Ok(None)` is the end of the
+/// body. It reads past empty DATA frames (vendored h3 patch 007), so a stream
+/// with only those before its end carries no body, and a payload behind one is
+/// still seen. A payload, a stream error, or no end within
 /// `min(backend_read_timeout_ms, H3_PREFLIGHT_END_OF_STREAM_WAIT_MS)` (the
 /// fixed cap alone when the route's timeout is `0`) is not proof, and the
 /// preflight is then refused like the rest of the view.
@@ -15633,11 +15639,6 @@ impl H3GrpcUploadState {
         self
     }
 
-    fn add_bytes(&self, len: u64) {
-        self.bytes
-            .fetch_add(len, std::sync::atomic::Ordering::Release);
-    }
-
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -15997,8 +15998,10 @@ async fn run_h3_grpc_upload_pump(
             max_request_body_size,
         )
     });
-    let mut grpc_tap = grpc_messages;
+    let mut account = H3UploadAccount::new(&upload.bytes, grpc_messages);
     let mut peeked_prefix = peeked_prefix.filter(|p| !p.is_empty());
+    // The read that ended the last batch, handled once that batch is sent.
+    let mut carried = None;
     // Every `break` carries the exit reason, so there is no initial value that
     // teardown could read by accident. `blocked_on_backend` is published around
     // the backend awaits (and only those) so a response-header wait that expires
@@ -16009,10 +16012,15 @@ async fn run_h3_grpc_upload_pump(
         let data = if let Some(prefix) = peeked_prefix.take() {
             prefix
         } else {
-            let mut chunk = match h3_grpc_upload_await_until_authorization(
+            let chunk = match h3_grpc_upload_await_until_authorization(
                 auth_deadline_plan,
                 shutdown.as_ref(),
-                frontend_recv.recv_data(),
+                async {
+                    match carried.take() {
+                        Some(read) => read,
+                        None => owned_request_data(frontend_recv.recv_data().await),
+                    }
+                },
             )
             .await
             {
@@ -16052,13 +16060,10 @@ async fn run_h3_grpc_upload_pump(
                     }
                 },
             };
-            let len = chunk.remaining();
-            if len == 0 {
+            if chunk.is_empty() {
                 continue;
             }
-            // `Buf::copy_to_bytes` is zero-copy when the buffer is already
-            // `bytes::Bytes` (always true with h3-quinn).
-            chunk.copy_to_bytes(len)
+            chunk
         };
         let len = data.len();
         // Before the chunk reaches the backend: an overrun of the declared
@@ -16079,15 +16084,43 @@ async fn run_h3_grpc_upload_pump(
                 break 'pump H3UploadPumpExit::Halted;
             }
         }
-        // Cloning a `Bytes` is a refcount bump, and only when the metric is
-        // actually observed: `send_data` moves the buffer, but a complete
-        // message may only be counted AFTER the forward succeeds.
-        let metric_data = grpc_tap.as_ref().map(|_| data.clone());
+        let mut batch = H3UploadBatch::new(data);
+        carried = batch.top_up(
+            || {
+                let read = frontend_recv.recv_data().now_or_never()?;
+                Some(owned_request_data(read))
+            },
+            |read, room| {
+                let Ok(Some(chunk)) = read else {
+                    return Err(read);
+                };
+                // A copy, so that a chunk handed back is validated afresh.
+                let mut framing = grpc_framing.clone();
+                let framed = framing
+                    .as_mut()
+                    .is_none_or(|validator| validator.push(&chunk).is_ok());
+                if framed
+                    && may_join_batch(
+                        chunk.len(),
+                        room,
+                        &mut declared_length,
+                        &mut total_sent,
+                        max_request_body_size,
+                    )
+                {
+                    grpc_framing = framing;
+                    Ok(chunk)
+                } else {
+                    Err(Ok(Some(chunk)))
+                }
+            },
+        );
+        let (data, sending) = account.begin(batch);
         upload.set_blocked_on_backend(true);
         let sent = match h3_grpc_upload_await_until_authorization(
             auth_deadline_plan,
             shutdown.as_ref(),
-            backend_send.send_data(data),
+            sending.settle_during(backend_send.send_data(data)),
         )
         .await
         {
@@ -16109,10 +16142,6 @@ async fn run_h3_grpc_upload_pump(
             upload.publish_fault(H3GrpcUploadFault::BackendUploadHalted);
             break 'pump H3UploadPumpExit::Halted;
         }
-        if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
-            tap.push(metric_data);
-        }
-        upload.add_bytes(len as u64);
     };
 
     if exit == H3UploadPumpExit::ClientEof && upload.fault().is_none() {

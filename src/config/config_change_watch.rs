@@ -18,6 +18,10 @@
 //! permit, a wake-up sleeps a short debounce window and then drains any permit
 //! stored during it, so a burst of committed mutations produces one reload and
 //! the wake rate can never exceed one poll per debounce window.
+//!
+//! Control-plane admin writes raise the same signal for the control plane's own
+//! poll loop. They never wait for the poll, so [`AdminWritePollPacer`] also
+//! keeps an idle gap between their polls.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -446,7 +450,8 @@ pub fn truncate_watch_error(text: &str) -> String {
 pub enum ConfigPollWake {
     /// The periodic backstop interval elapsed.
     Interval,
-    /// A backend watcher signalled a committed config change.
+    /// A backend watcher, or a control-plane admin write, signalled a committed
+    /// config change.
     ChangeStream,
     /// An in-process admin mutation is waiting for this reload (issue #3926).
     AdminWrite,
@@ -527,6 +532,92 @@ async fn wait_until_deadline_or_immediate(
                 }
             }
         }
+    }
+}
+
+/// Burst-coalescing window for a control-plane admin-write wake-up. Same value
+/// as the change-stream default.
+pub const ADMIN_WRITE_POLL_DEBOUNCE: Duration = Duration::from_millis(250);
+
+/// Shortest idle time between a control-plane poll and the next woken one. It
+/// also bounds how often every data plane rebuilds its caches for a delta,
+/// which the poll's own duration does not show.
+pub const ADMIN_WRITE_POLL_MIN_GAP: Duration = Duration::from_secs(2);
+
+/// Idle time after a poll, as a multiple of how long that poll took: loading and
+/// publishing for woken polls use at most a tenth of the time. Sending is not
+/// counted. Each data plane's stream does it after the poll has ended, so
+/// continuous full reloads still send a full snapshot every few seconds.
+const ADMIN_WRITE_POLL_GAP_FACTOR: u32 = 9;
+
+/// Paces a control plane's poll loop between periodic ticks and admin-write
+/// wake-ups.
+///
+/// A fixed gap is not enough. Most polls load a small delta, but some changes,
+/// such as a consumer with an `hmac_auth` or `jwt` credential, make the poll a
+/// full reload whose cost grows with the whole config. Continuous full reloads
+/// slow down the writes that cause them, and on a large PostgreSQL store they
+/// starved the namespace admission-lease renewer (issue #4139). The gap
+/// therefore grows with the cost of the last poll, up to the periodic tick: a
+/// pending wake-up never runs later than the tick it replaces.
+#[derive(Debug, Default)]
+pub struct AdminWritePollPacer {
+    last_poll_started: Option<tokio::time::Instant>,
+}
+
+impl AdminWritePollPacer {
+    /// Await the next poll. Call it when the previous poll has ended. Without a
+    /// `wake` this is the periodic tick alone.
+    ///
+    /// Cancel-safe, like [`wait_for_config_poll_wake`].
+    pub async fn next_poll(
+        &mut self,
+        interval: &mut tokio::time::Interval,
+        wake: Option<&Arc<ConfigChangeWakeSignal>>,
+    ) -> ConfigPollWake {
+        let earliest_wake = self.last_poll_started.map(|started| {
+            let ended = tokio::time::Instant::now();
+            let gap = ended
+                .duration_since(started)
+                .saturating_mul(ADMIN_WRITE_POLL_GAP_FACTOR)
+                .max(ADMIN_WRITE_POLL_MIN_GAP);
+            // The debounce runs after this deadline.
+            let tick = started + interval.period().saturating_sub(ADMIN_WRITE_POLL_DEBOUNCE);
+            tick.min(ended + gap)
+        });
+        // The wait below stops watching the interval once a wake arrives, so
+        // hold the tick here for a write that lands just before it.
+        let tick = self
+            .last_poll_started
+            .map(|started| started + interval.period());
+        let source = tokio::select! {
+            biased;
+            source = wait_for_config_poll_wake(
+                interval,
+                wake,
+                ADMIN_WRITE_POLL_DEBOUNCE,
+                earliest_wake,
+            ) => Some(source),
+            _ = sleep_until_some(tick) => None,
+        };
+        let source = source.unwrap_or_else(|| {
+            // This poll covers the pending write and replaces the tick.
+            if let Some(wake) = wake {
+                wake.take_pending();
+            }
+            interval.reset();
+            ConfigPollWake::Interval
+        });
+        self.last_poll_started = Some(tokio::time::Instant::now());
+        source
+    }
+}
+
+/// Sleep until `deadline`, or forever without one.
+async fn sleep_until_some(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
     }
 }
 

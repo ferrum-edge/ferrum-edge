@@ -10,4 +10,5 @@ pub mod peer_identity;
 pub(crate) mod route_deadline;
 pub mod server;
 pub(crate) mod stream_util;
+pub mod upload_batch;
 pub(crate) mod websocket;

@@ -2308,9 +2308,10 @@ policy. One request is exempt: a CORS preflight (`OPTIONS` with `Origin` and
 `Access-Control-Request-Method`) with no body, on a route whose view carries a
 `cors` plugin that answers preflights (one without `preflight_continue`). "No
 body" holds on every protocol: no `Transfer-Encoding`, `Content-Length` absent
-or `0`, and on HTTP/2 and HTTP/3 a request stream that ends with no DATA frame
-(HTTP/3 may send DATA without `Content-Length`, so the declared framing alone
-does not count). HTTP/3 waits at most 2 seconds for that end, or the route's
+or `0`, on HTTP/2 a request stream that ends with its headers, and on HTTP/3 one
+that ends with no DATA payload (HTTP/3 may send DATA without `Content-Length`,
+so the declared framing alone does not count; empty DATA frames carry no body).
+HTTP/3 waits at most 2 seconds for that end, or the route's
 `backend_read_timeout_ms` when it is shorter; a stream that has not ended by
 then gets the refusal. A browser ends the preflight's stream with its headers,
 so the wait costs it nothing. A browser preflights every cross-origin gRPC-Web

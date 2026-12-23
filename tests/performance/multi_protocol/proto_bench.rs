@@ -1436,8 +1436,16 @@ async fn run_ws(args: &BenchArgs) -> anyhow::Result<()> {
             // prints a stderr line, and the aggregated metrics show 0 errors /
             // 0 requests — indistinguishable from "bench didn't run" and
             // suppressed by the aggregator's all-zero scenario filter.
+            //
+            // Nagle's algorithm is off, as for every other protocol here. With
+            // it on, the end of a large message can wait in this client for a
+            // delayed ACK, which adds about 40 ms to a request.
+            let disable_nagle = true;
             let ws = match tokio_tungstenite::connect_async_tls_with_config(
-                &target, None, false, connector,
+                &target,
+                None,
+                disable_nagle,
+                connector,
             )
             .await
             {

@@ -3290,27 +3290,14 @@ impl ResponseCaching {
 ///   replayed onto HTTPS (an RFC 9111 §2 target-URI dimension, and NGINX's
 ///   default `$scheme` key component). Read from private connection
 ///   provenance, never from a client-supplied forwarding header.
-/// * **Matched-proxy path assembly** (`backend_path`, `strip_listen_path`) and
-///   **outbound `Host` policy** (`preserve_host_header`). A proxy-only reload
-///   can change any of these without changing the proxy id, listen path,
-///   backend host/port/scheme, or plugins, and a retained *global* cache
-///   instance survives that rebuild — so without binding them an entry stored
-///   for `/blue/items` keeps answering after the route now assembles
-///   `/green/items`.
+/// * **Matched-proxy path assembly, `Host` policy and narrowed destination**, see
+///   [`replay_partition::append_route_construction_partition`].
 ///
 /// Every field is a borrowed value or a fixed-width scalar, so this adds no
 /// allocation to the lookup path.
 fn append_request_construction_partition(hasher: &mut PartitionHasher, ctx: &RequestContext) {
     hasher.bool_value("rc.frontend_secure", ctx.request_is_secure);
-    match ctx.matched_proxy.as_ref() {
-        Some(proxy) => {
-            hasher.bool_value("rc.proxy_construction", true);
-            hasher.optional_text("rc.backend_path", proxy.backend_path.as_deref());
-            hasher.bool_value("rc.strip_listen_path", proxy.strip_listen_path);
-            hasher.bool_value("rc.preserve_host_header", proxy.preserve_host_header);
-        }
-        None => hasher.bool_value("rc.proxy_construction", false),
-    }
+    replay_partition::append_route_construction_partition(hasher, ctx);
 }
 
 fn skip_etag_ows(bytes: &[u8], position: &mut usize) {

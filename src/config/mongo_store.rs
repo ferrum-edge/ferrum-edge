@@ -61,14 +61,14 @@ mod inner {
     use crate::config::db_backend::{
         ApiSpecDocumentTooLarge, ApiSpecListFilter, ApiSpecSortBy, BatchConfigWriteMode,
         ConditionalNamespaceRestore, ConditionalNamespaceSnapshot, DatabaseBackend,
-        DeleteAllResourcesError, DeleteMode, FullConfigLoadPurpose, IncrementalResult,
-        LIST_REVISION_READ_ATTEMPTS, MtlsDnsAdmissionUnavailable, MtlsDnsIdentityConflict,
-        NamespaceConfigAdmissionLeaseBackend, NamespacePreconditionFailed, NamespaceResourceCounts,
-        NamespaceSnapshotTooLarge, NamespacedResourceId, PROXY_ROUTE_CONFLICT_ERROR,
-        PaginatedResult, PluginAssociationPreconditionFailed, ProxyDeleteAtomicityUnsupported,
-        RevisionedListRead, SnapshotDataIntegrityError, SnapshotDigest, SortOrder,
-        TcpConnectionThrottleAttachmentConflict, is_namespace_snapshot_too_large,
-        store_revision_token,
+        DeleteAllResourcesError, DeleteMode, FullConfigLoadPurpose, IncrementalBatchReadRejected,
+        IncrementalResult, LIST_REVISION_READ_ATTEMPTS, MtlsDnsAdmissionUnavailable,
+        MtlsDnsIdentityConflict, NamespaceConfigAdmissionLeaseBackend, NamespacePreconditionFailed,
+        NamespaceResourceCounts, NamespaceSnapshotTooLarge, NamespacedResourceId,
+        PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, PluginAssociationPreconditionFailed,
+        ProxyDeleteAtomicityUnsupported, RevisionedListRead, SnapshotDataIntegrityError,
+        SnapshotDigest, SortOrder, TcpConnectionThrottleAttachmentConflict,
+        is_namespace_snapshot_too_large, store_revision_token,
     };
     use crate::config::db_loader::{
         GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, credential_value_hash,
@@ -137,6 +137,9 @@ mod inner {
         require_namespace_prefixed_identity, require_namespace_registry_admission_keys,
         require_namespace_registry_admission_leases,
     };
+    use crate::config::policy_graph_scope::{
+        guarded_admission_policy_plugin_names, is_guarded_admission_policy,
+    };
     use regex::escape as regex_escape;
 
     // MongoDB server error codes this module classifies. Source:
@@ -156,6 +159,11 @@ mod inner {
     /// within one server response batch (avoiding `getMore` cursors inside
     /// transactions, which AWS DocumentDB does not support).
     const MONGO_INCREMENTAL_CHANGES_PAGE_SIZE: usize = 500;
+    /// Changed resources read per `find` in `load_change_ids_in_session`. A
+    /// reply holds at most 16 MiB, so a full chunk fits while its documents
+    /// average under 32 KiB. Ids past that cut-off cost one extra `find_one`
+    /// each, so a larger chunk of large documents gains nothing.
+    const MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE: usize = 500;
     const MONGO_MIGRATION_LOCK_ID: &str = "global";
     const MONGO_MIGRATION_LEASE_DURATION: Duration = Duration::from_secs(120);
     const MONGO_MIGRATION_LEASE_DURATION_MILLIS: i64 =
@@ -611,6 +619,20 @@ mod inner {
     ) -> bool {
         mode == MongoLockMode::UntilExplicitRelease
             && state == DurableAdmissionMutationState::InFlightOrUncertain
+    }
+
+    /// Mark a batched read that the server refused, so the poll falls back to a
+    /// full reload. A network error or an aborted transaction stays an ordinary
+    /// load error: the next poll can succeed.
+    fn batched_read_error(error: mongodb::error::Error) -> anyhow::Error {
+        let refused = matches!(error.kind.as_ref(), mongodb::error::ErrorKind::Command(_))
+            && !error.contains_label(mongodb::error::TRANSIENT_TRANSACTION_ERROR);
+        let error = anyhow::Error::new(error);
+        if refused {
+            error.context(IncrementalBatchReadRejected)
+        } else {
+            error
+        }
     }
 
     /// Whether a returned MongoDB error leaves a dispatched write's durable
@@ -3099,20 +3121,32 @@ mod inner {
         where
             F: Fn(&mut GatewayConfig),
         {
-            self.validate_mtls_dns_candidate_with_mode(namespace, mutate, false, false)
+            self.validate_mtls_dns_candidate_with_mode(namespace, [], mutate, false, false)
                 .await
         }
 
-        async fn validate_plugin_graph_admission_candidate<F>(
+        /// `written_plugins` must name every plugin config `mutate` adds or
+        /// replaces, because validation is skipped when neither those nor the
+        /// stored ones can fail it. `mutate` cannot answer that itself: it runs
+        /// only on a full graph, and an update silently does nothing when the
+        /// config it replaces was not loaded.
+        async fn validate_plugin_graph_admission_candidate<'a, F>(
             &self,
             namespace: &str,
+            written_plugins: impl IntoIterator<Item = &'a PluginConfig>,
             mutate: F,
         ) -> Result<(), anyhow::Error>
         where
             F: Fn(&mut GatewayConfig),
         {
-            self.validate_mtls_dns_candidate_with_mode(namespace, mutate, false, true)
-                .await
+            self.validate_mtls_dns_candidate_with_mode(
+                namespace,
+                written_plugins,
+                mutate,
+                false,
+                true,
+            )
+            .await
         }
 
         async fn validate_mtls_dns_repair_delete_candidate<F>(
@@ -3123,7 +3157,7 @@ mod inner {
         where
             F: Fn(&mut GatewayConfig),
         {
-            self.validate_mtls_dns_candidate_with_mode(namespace, mutate, true, false)
+            self.validate_mtls_dns_candidate_with_mode(namespace, [], mutate, true, false)
                 .await
         }
 
@@ -3135,13 +3169,14 @@ mod inner {
         where
             F: Fn(&mut GatewayConfig),
         {
-            self.validate_mtls_dns_candidate_with_mode(namespace, mutate, true, true)
+            self.validate_mtls_dns_candidate_with_mode(namespace, [], mutate, true, true)
                 .await
         }
 
-        async fn validate_mtls_dns_candidate_with_mode<F>(
+        async fn validate_mtls_dns_candidate_with_mode<'a, F>(
             &self,
             namespace: &str,
+            written_plugins: impl IntoIterator<Item = &'a PluginConfig>,
             mutate: F,
             allow_existing_conflicts: bool,
             validate_plugin_graph: bool,
@@ -3149,9 +3184,23 @@ mod inner {
         where
             F: Fn(&mut GatewayConfig),
         {
-            // Most mutations cannot affect DNS-derived identities. Load the
-            // policy graph first and avoid decoding every consumer unless an
-            // enabled effective san_dns policy exists after the mutation.
+            // Most namespaces hold no plugin config either validator acts on.
+            // Load the policy graph only when one is stored or being written,
+            // and every consumer only when an enabled effective san_dns policy
+            // exists after the mutation.
+            let matters: fn(&PluginConfig) -> bool = if validate_plugin_graph {
+                is_guarded_admission_policy
+            } else {
+                PluginConfig::is_mtls_dns_identity_policy
+            };
+            let writes_policy = written_plugins.into_iter().any(matters);
+            if !writes_policy
+                && !self
+                    .stores_guarded_admission_policy(namespace, matters)
+                    .await?
+            {
+                return Ok(());
+            }
             let mut policy_candidate = self.load_mtls_dns_policy_candidate(namespace).await?;
             mutate(&mut policy_candidate);
             policy_candidate.normalize_fields();
@@ -3190,6 +3239,30 @@ mod inner {
                 Ok(()) => Ok(()),
                 Err(errors) => Err(anyhow::Error::new(MtlsDnsIdentityConflict::new(errors))),
             }
+        }
+
+        /// Whether the namespace stores a plugin config that `matters` to a
+        /// guarded admission validator; see the SQL store's
+        /// `stores_guarded_admission_policy_tx`. The caller holds the namespace
+        /// admission lease, so no admin writer can change the answer and no
+        /// snapshot transaction is needed. Unlike the majority-committed
+        /// snapshot of the full load, an ordinary primary read can be stale
+        /// during a failover: it could miss a policy only if this client still
+        /// read from the old primary after the lease client had taken the lease
+        /// on the new one.
+        async fn stores_guarded_admission_policy(
+            &self,
+            namespace: &str,
+            matters: fn(&PluginConfig) -> bool,
+        ) -> Result<bool, anyhow::Error> {
+            let filter = doc! {
+                "namespace": namespace,
+                "plugin_name": { "$in": guarded_admission_policy_plugin_names() },
+            };
+            let stored = self
+                .find_plugin_configs_opt_session(filter, None, true)
+                .await?;
+            Ok(stored.iter().any(matters))
         }
 
         async fn load_mtls_dns_policy_candidate(
@@ -4698,7 +4771,7 @@ mod inner {
         ) -> Result<bool, anyhow::Error> {
             let start = std::time::Instant::now();
             let mut mtls_lease = self.acquire_mtls_dns_admission_lease(&pc.namespace).await?;
-            self.validate_plugin_graph_admission_candidate(&pc.namespace, |candidate| {
+            self.validate_plugin_graph_admission_candidate(&pc.namespace, [pc], |candidate| {
                 if let Some(existing) = candidate
                     .plugin_configs
                     .iter_mut()
@@ -5859,21 +5932,76 @@ mod inner {
                 return Ok(Vec::new());
             }
             let mut docs = Vec::with_capacity(ids.len());
-            // Fetch each changed resource with `find_one` (`limit: 1`,
-            // `singleBatch: true` in the MongoDB driver) so even multi-megabyte
-            // plugin/config documents can never spill across a 16 MiB response
-            // batch and trigger a transactional `getMore` cursor (which AWS
-            // DocumentDB rejects inside transactions).
-            for id in ids {
-                if let Some(doc) = collection
-                    .find_one(doc! { "namespace": namespace, "_id": id.as_str() })
-                    .session(&mut *session)
-                    .await?
-                {
-                    docs.push(doc);
+            for chunk in ids.chunks(MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE) {
+                let mut batch = if chunk.len() > 1 {
+                    self.load_id_batch_in_session(&collection, session, namespace, chunk)
+                        .await?
+                } else {
+                    HashMap::new()
+                };
+                for id in chunk {
+                    // An id missing from the batch was cut off by the reply
+                    // limit or has no document. Only a read of that one id can
+                    // tell, and callers treat an absent document as a removal.
+                    let doc = match batch.remove(id) {
+                        Some(doc) => Some(doc),
+                        None => {
+                            collection
+                                .find_one(doc! { "namespace": namespace, "_id": id.as_str() })
+                                .session(&mut *session)
+                                .await?
+                        }
+                    };
+                    docs.extend(doc);
                 }
             }
             Ok(docs)
+        }
+
+        /// Read `ids` with one `find` and return the documents of its first
+        /// reply by `_id`. The reply may leave out documents that exist: it
+        /// holds at most 16 MiB.
+        ///
+        /// AWS DocumentDB rejects `getMore` inside transactions (issue #7486),
+        /// so this polls the cursor exactly once: that yields the reply the
+        /// driver already holds, and only a second poll could ask for more. The
+        /// negative limit sends `singleBatch`, so the server closes the cursor.
+        async fn load_id_batch_in_session(
+            &self,
+            collection: &Collection<Document>,
+            session: &mut ClientSession,
+            namespace: &str,
+            ids: &[String],
+        ) -> Result<HashMap<String, Document>, anyhow::Error> {
+            let count = u32::try_from(ids.len())?;
+            let mut cursor = collection
+                .find(doc! { "namespace": namespace, "_id": { "$in": ids } })
+                .limit(-i64::from(count))
+                // The server's default first batch is 101 documents.
+                .batch_size(count)
+                .session(&mut *session)
+                .batch()
+                .await
+                .map_err(batched_read_error)?;
+            let Some(reply) = futures_util::StreamExt::next(&mut cursor.stream(session)).await
+            else {
+                anyhow::bail!("MongoDB find returned no reply");
+            };
+            let reply = reply?;
+            let mut batch = HashMap::with_capacity(ids.len());
+            for entry in reply.doc_slices()? {
+                // String equality also matches a BSON Symbol, so a hand-written
+                // `_id` need not be a string. The caller reads it on its own.
+                if let Some(raw) = entry?.as_document()
+                    && let Ok(id) = raw.get_str("_id")
+                {
+                    // Decode as `find_one` and the full-load cursors do.
+                    // `Document::try_from(raw)` reads Extended JSON keys such as
+                    // `$oid` differently and copies every nesting level.
+                    batch.insert(id.to_string(), mongodb::bson::from_slice(raw.as_bytes())?);
+                }
+            }
+            Ok(batch)
         }
 
         /// Count `api_specs` rows that the floored `updated_at` prefilter
@@ -6185,22 +6313,7 @@ mod inner {
             if listen_path.is_none() && hosts.is_empty() {
                 return Ok(false);
             }
-            let mut filter = match listen_path {
-                Some(path) => doc! { "namespace": namespace, "listen_path": path },
-                None => doc! { "namespace": namespace, "listen_path": null },
-            };
-            match listen_port {
-                Some(port) => {
-                    filter.insert("listen_port", i32::from(port));
-                }
-                None => {
-                    filter.insert("listen_port", mongodb::bson::Bson::Null);
-                }
-            }
-            filter.insert(
-                "backend_scheme",
-                doc! { "$nin": ["tcp", "tcps", "udp", "dtls"] },
-            );
+            let mut filter = route_bucket_filter(namespace, listen_port, listen_path);
             if let Some(id) = exclude_proxy_id {
                 filter.insert("_id", doc! { "$ne": namespaced_doc_id(namespace, id) });
             }
@@ -6451,22 +6564,7 @@ mod inner {
             listen_port: Option<u16>,
             listen_path: Option<&str>,
         ) -> Result<Vec<RouteBucketCandidate>, anyhow::Error> {
-            let mut filter = match listen_path {
-                Some(path) => doc! { "namespace": namespace, "listen_path": path },
-                None => doc! { "namespace": namespace, "listen_path": null },
-            };
-            match listen_port {
-                Some(port) => {
-                    filter.insert("listen_port", i32::from(port));
-                }
-                None => {
-                    filter.insert("listen_port", mongodb::bson::Bson::Null);
-                }
-            }
-            filter.insert(
-                "backend_scheme",
-                doc! { "$nin": ["tcp", "tcps", "udp", "dtls"] },
-            );
+            let filter = route_bucket_filter(namespace, listen_port, listen_path);
             let proxies = self.proxies();
             let mut cursor = proxies
                 .find(filter)
@@ -10385,6 +10483,55 @@ mod inner {
         query
     }
 
+    /// Equality on a string field whose index is partial on
+    /// `{ $type: "string" }` (see `mongo_index_plan`). MongoDB uses a partial
+    /// index only when the query repeats its filter: equality with a string
+    /// alone does not qualify, and the query then examines every document in
+    /// the namespace.
+    fn partial_index_string_eq(value: &str) -> Document {
+        doc! { "$eq": value, "$type": "string" }
+    }
+
+    /// Filter for the HTTP-family proxies in one `(listen_port, listen_path)`
+    /// route bucket. A missing port or path is its own bucket.
+    ///
+    /// The partial `{ namespace, listen_port }` index needs the port to repeat
+    /// its `$type` filter. Only a host-only route asks for it: those all share
+    /// the null `listen_path`, so the port is what narrows them. A route with a
+    /// path is already narrow on `{ namespace, listen_path }`. Giving it the
+    /// same query shape would let MongoDB reuse the port plan cached for a
+    /// host-only route and read every proxy on the port.
+    fn route_bucket_filter(
+        namespace: &str,
+        listen_port: Option<u16>,
+        listen_path: Option<&str>,
+    ) -> Document {
+        let listen_port = match listen_port.map(i32::from) {
+            Some(port) if listen_path.is_none() => {
+                Bson::Document(doc! { "$eq": port, "$type": "number" })
+            }
+            port => Bson::from(port),
+        };
+        doc! {
+            "namespace": namespace,
+            "listen_path": listen_path,
+            "listen_port": listen_port,
+            "backend_scheme": { "$nin": ["tcp", "tcps", "udp", "dtls"] },
+        }
+    }
+
+    /// Whether any document matches, stopping at the first one.
+    async fn document_exists(
+        collection: &Collection<Document>,
+        filter: Document,
+    ) -> mongodb::error::Result<bool> {
+        let found = collection
+            .find_one(filter)
+            .projection(doc! { "_id": 1 })
+            .await?;
+        Ok(found.is_some())
+    }
+
     /// Composite MongoDB `_id` for consumer documents.
     ///
     /// Retained as a named alias for [`namespaced_doc_id`] because the
@@ -11550,6 +11697,11 @@ mod inner {
             false
         }
 
+        /// Only a replica set reads the config in one snapshot transaction.
+        fn config_reads_are_snapshots(&self) -> bool {
+            self.replica_set_configured()
+        }
+
         /// Replica-set-gated `config_changes` change-stream watcher (issue
         /// #3330). Returns `None` for standalone topologies, which keeps their
         /// behavior byte-for-byte identical to periodic polling.
@@ -12628,7 +12780,7 @@ mod inner {
             let mut mtls_lease = self
                 .acquire_mtls_dns_admission_lease(&proxy.namespace)
                 .await?;
-            self.validate_plugin_graph_admission_candidate(&proxy.namespace, |candidate| {
+            self.validate_plugin_graph_admission_candidate(&proxy.namespace, [], |candidate| {
                 candidate.proxies.push(proxy.clone());
             })
             .await?;
@@ -12787,7 +12939,7 @@ mod inner {
             let mut mtls_lease = self
                 .acquire_mtls_dns_admission_lease(&proxy.namespace)
                 .await?;
-            self.validate_plugin_graph_admission_candidate(&proxy.namespace, |candidate| {
+            self.validate_plugin_graph_admission_candidate(&proxy.namespace, [], |candidate| {
                 if let Some(existing) = candidate
                     .proxies
                     .iter_mut()
@@ -14198,7 +14350,7 @@ mod inner {
         async fn create_plugin_config(&self, pc: &PluginConfig) -> Result<(), anyhow::Error> {
             let start = std::time::Instant::now();
             let mut mtls_lease = self.acquire_mtls_dns_admission_lease(&pc.namespace).await?;
-            self.validate_plugin_graph_admission_candidate(&pc.namespace, |candidate| {
+            self.validate_plugin_graph_admission_candidate(&pc.namespace, [pc], |candidate| {
                 if let Some(existing) = candidate
                     .plugin_configs
                     .iter_mut()
@@ -15759,22 +15911,7 @@ mod inner {
             // falsely rejected whenever any stream proxy exists in the
             // namespace. Stream proxies use listener-group validation instead.
             // Matches the sqlx impl.
-            let mut filter = match listen_path {
-                Some(path) => doc! { "namespace": namespace, "listen_path": path },
-                None => doc! { "namespace": namespace, "listen_path": null },
-            };
-            match listen_port {
-                Some(port) => {
-                    filter.insert("listen_port", i32::from(port));
-                }
-                None => {
-                    filter.insert("listen_port", mongodb::bson::Bson::Null);
-                }
-            }
-            filter.insert(
-                "backend_scheme",
-                doc! { "$nin": ["tcp", "tcps", "udp", "dtls"] },
-            );
+            let mut filter = route_bucket_filter(namespace, listen_port, listen_path);
             if let Some(id) = exclude_proxy_id {
                 filter.insert("_id", doc! { "$ne": namespaced_doc_id(namespace, id) });
             }
@@ -15782,8 +15919,7 @@ mod inner {
             // `Some(path) + empty hosts` is a catch-all for the path — any
             // existing proxy in this bucket conflicts regardless of hosts.
             if listen_path.is_some() && hosts.is_empty() {
-                let count = self.proxies().count_documents(filter).await?;
-                return Ok(count == 0);
+                return Ok(!document_exists(&self.proxies(), filter).await?);
             }
 
             // Otherwise iterate candidates and check host overlap in Rust so
@@ -15818,12 +15954,11 @@ mod inner {
             name: &str,
             exclude_proxy_id: Option<&str>,
         ) -> Result<bool, anyhow::Error> {
-            let mut filter = doc! { "namespace": namespace, "name": name };
+            let mut filter = doc! { "namespace": namespace, "name": partial_index_string_eq(name) };
             if let Some(id) = exclude_proxy_id {
                 filter.insert("_id", doc! { "$ne": namespaced_doc_id(namespace, id) });
             }
-            let count = self.proxies().count_documents(filter).await?;
-            Ok(count == 0)
+            Ok(!document_exists(&self.proxies(), filter).await?)
         }
 
         async fn check_upstream_name_unique(
@@ -15832,12 +15967,11 @@ mod inner {
             name: &str,
             exclude_upstream_id: Option<&str>,
         ) -> Result<bool, anyhow::Error> {
-            let mut filter = doc! { "namespace": namespace, "name": name };
+            let mut filter = doc! { "namespace": namespace, "name": partial_index_string_eq(name) };
             if let Some(id) = exclude_upstream_id {
                 filter.insert("_id", doc! { "$ne": namespaced_doc_id(namespace, id) });
             }
-            let count = self.upstreams().count_documents(filter).await?;
-            Ok(count == 0)
+            Ok(!document_exists(&self.upstreams(), filter).await?)
         }
 
         async fn check_consumer_identity_unique(
@@ -15915,19 +16049,18 @@ mod inner {
             key: &str,
             exclude_consumer_id: Option<&str>,
         ) -> Result<bool, anyhow::Error> {
-            // Dotted-path equality matches the partial unique index
+            // Served by the partial unique index
             // `{ namespace: 1, "credentials.keyauth.key": 1 }`.
             let mut filter = doc! {
                 "namespace": namespace,
-                "credentials.keyauth.key": key,
+                "credentials.keyauth.key": partial_index_string_eq(key),
             };
             if let Some(id) = exclude_consumer_id {
                 // Consumer `_id` is composite ("{namespace}:{id}") — exclude
                 // by the plain `id` field.
                 filter.insert("id", doc! { "$ne": id });
             }
-            let count = self.consumers().count_documents(filter).await?;
-            Ok(count == 0)
+            Ok(!document_exists(&self.consumers(), filter).await?)
         }
 
         async fn check_mtls_identity_unique(
@@ -15936,19 +16069,18 @@ mod inner {
             identity: &str,
             exclude_consumer_id: Option<&str>,
         ) -> Result<bool, anyhow::Error> {
-            // Dotted-path equality matches the partial unique index
+            // Served by the partial unique index
             // `{ namespace: 1, "credentials.mtls_auth.identity": 1 }`.
             let mut filter = doc! {
                 "namespace": namespace,
-                "credentials.mtls_auth.identity": identity,
+                "credentials.mtls_auth.identity": partial_index_string_eq(identity),
             };
             if let Some(id) = exclude_consumer_id {
                 // Consumer `_id` is composite ("{namespace}:{id}") — exclude
                 // by the plain `id` field.
                 filter.insert("id", doc! { "$ne": id });
             }
-            let count = self.consumers().count_documents(filter).await?;
-            Ok(count == 0)
+            Ok(!document_exists(&self.consumers(), filter).await?)
         }
 
         async fn check_upstream_exists(
@@ -16048,36 +16180,40 @@ mod inner {
             if mode.validates_mtls_dns() && graph.requires_post_write_policy_admission() {
                 for namespace in &admission_namespaces {
                     let namespace = *namespace;
-                    self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
-                        candidate.consumers.extend(
-                            graph
-                                .consumers
-                                .iter()
-                                .filter(|item| item.namespace == namespace)
-                                .cloned(),
-                        );
-                        candidate.proxies.extend(
-                            graph
-                                .proxies
-                                .iter()
-                                .filter(|item| item.namespace == namespace)
-                                .cloned(),
-                        );
-                        candidate.plugin_configs.extend(
-                            graph
-                                .plugin_configs
-                                .iter()
-                                .filter(|item| item.namespace == namespace)
-                                .cloned(),
-                        );
-                        project_proxy_scoped_attachments(
-                            candidate,
-                            graph
-                                .plugin_configs
-                                .iter()
-                                .filter(|item| item.namespace == namespace),
-                        );
-                    })
+                    self.validate_plugin_graph_admission_candidate(
+                        namespace,
+                        graph.plugin_configs,
+                        |candidate| {
+                            candidate.consumers.extend(
+                                graph
+                                    .consumers
+                                    .iter()
+                                    .filter(|item| item.namespace == namespace)
+                                    .cloned(),
+                            );
+                            candidate.proxies.extend(
+                                graph
+                                    .proxies
+                                    .iter()
+                                    .filter(|item| item.namespace == namespace)
+                                    .cloned(),
+                            );
+                            candidate.plugin_configs.extend(
+                                graph
+                                    .plugin_configs
+                                    .iter()
+                                    .filter(|item| item.namespace == namespace)
+                                    .cloned(),
+                            );
+                            project_proxy_scoped_attachments(
+                                candidate,
+                                graph
+                                    .plugin_configs
+                                    .iter()
+                                    .filter(|item| item.namespace == namespace),
+                            );
+                        },
+                    )
                     .await?;
                 }
             }
@@ -16144,7 +16280,7 @@ mod inner {
                     .map(|proxy| proxy.namespace.as_str())
                     .collect();
                 for namespace in namespaces {
-                    self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
+                    self.validate_plugin_graph_admission_candidate(namespace, [], |candidate| {
                         candidate.proxies.extend(
                             proxies
                                 .iter()
@@ -16616,20 +16752,24 @@ mod inner {
                     .map(|config| config.namespace.as_str())
                     .collect();
                 for namespace in namespaces {
-                    self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
-                        candidate.plugin_configs.extend(
-                            configs
-                                .iter()
-                                .filter(|config| config.namespace == namespace)
-                                .cloned(),
-                        );
-                        project_proxy_scoped_attachments(
-                            candidate,
-                            configs
-                                .iter()
-                                .filter(|config| config.namespace == namespace),
-                        );
-                    })
+                    self.validate_plugin_graph_admission_candidate(
+                        namespace,
+                        configs,
+                        |candidate| {
+                            candidate.plugin_configs.extend(
+                                configs
+                                    .iter()
+                                    .filter(|config| config.namespace == namespace)
+                                    .cloned(),
+                            );
+                            project_proxy_scoped_attachments(
+                                candidate,
+                                configs
+                                    .iter()
+                                    .filter(|config| config.namespace == namespace),
+                            );
+                        },
+                    )
                     .await?;
                 }
             }
@@ -17574,18 +17714,22 @@ mod inner {
                 )
                 .collect();
             for namespace in namespaces {
-                self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
-                    if bundle.proxy.namespace == namespace {
-                        candidate.proxies.push(bundle.proxy.clone());
-                    }
-                    candidate.plugin_configs.extend(
-                        bundle
-                            .plugins
-                            .iter()
-                            .filter(|plugin| plugin.namespace == namespace)
-                            .cloned(),
-                    );
-                })
+                self.validate_plugin_graph_admission_candidate(
+                    namespace,
+                    &bundle.plugins,
+                    |candidate| {
+                        if bundle.proxy.namespace == namespace {
+                            candidate.proxies.push(bundle.proxy.clone());
+                        }
+                        candidate.plugin_configs.extend(
+                            bundle
+                                .plugins
+                                .iter()
+                                .filter(|plugin| plugin.namespace == namespace)
+                                .cloned(),
+                        );
+                    },
+                )
                 .await?;
             }
 
@@ -17826,15 +17970,19 @@ mod inner {
             let mut mtls_leases = self
                 .acquire_mtls_dns_admission_leases(std::iter::once(spec.namespace.as_str()))
                 .await?;
-            self.validate_plugin_graph_admission_candidate(&spec.namespace, |candidate| {
-                candidate.proxies.push(bundle.proxy.clone());
-                candidate
-                    .plugin_configs
-                    .extend(bundle.plugins.iter().cloned());
-                candidate
-                    .plugin_configs
-                    .extend(additional_plugins.iter().cloned());
-            })
+            self.validate_plugin_graph_admission_candidate(
+                &spec.namespace,
+                bundle.plugins.iter().chain(additional_plugins),
+                |candidate| {
+                    candidate.proxies.push(bundle.proxy.clone());
+                    candidate
+                        .plugin_configs
+                        .extend(bundle.plugins.iter().cloned());
+                    candidate
+                        .plugin_configs
+                        .extend(additional_plugins.iter().cloned());
+                },
+            )
             .await?;
 
             Self::run_mtls_dns_mutations(&mut mtls_leases, async {
@@ -18254,30 +18402,34 @@ mod inner {
                 )
                 .collect();
             for namespace in namespaces {
-                self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
-                    candidate.plugin_configs.retain(|plugin| {
-                        !old_spec_plugin_ids.contains(&plugin.id)
-                            && !previous_declared_assoc_ids.contains(&plugin.id)
-                    });
-                    if effective_bundle.proxy.namespace == namespace {
-                        if let Some(existing) = candidate
-                            .proxies
-                            .iter_mut()
-                            .find(|proxy| proxy.id == effective_bundle.proxy.id)
-                        {
-                            *existing = effective_bundle.proxy.clone();
-                        } else {
-                            candidate.proxies.push(effective_bundle.proxy.clone());
+                self.validate_plugin_graph_admission_candidate(
+                    namespace,
+                    &effective_bundle.plugins,
+                    |candidate| {
+                        candidate.plugin_configs.retain(|plugin| {
+                            !old_spec_plugin_ids.contains(&plugin.id)
+                                && !previous_declared_assoc_ids.contains(&plugin.id)
+                        });
+                        if effective_bundle.proxy.namespace == namespace {
+                            if let Some(existing) = candidate
+                                .proxies
+                                .iter_mut()
+                                .find(|proxy| proxy.id == effective_bundle.proxy.id)
+                            {
+                                *existing = effective_bundle.proxy.clone();
+                            } else {
+                                candidate.proxies.push(effective_bundle.proxy.clone());
+                            }
                         }
-                    }
-                    candidate.plugin_configs.extend(
-                        effective_bundle
-                            .plugins
-                            .iter()
-                            .filter(|plugin| plugin.namespace == namespace)
-                            .cloned(),
-                    );
-                })
+                        candidate.plugin_configs.extend(
+                            effective_bundle
+                                .plugins
+                                .iter()
+                                .filter(|plugin| plugin.namespace == namespace)
+                                .cloned(),
+                        );
+                    },
+                )
                 .await?;
             }
 
@@ -22096,8 +22248,10 @@ mod inner {
                 !store.replica_set_configured(),
                 "fresh test store should default to standalone MongoDB semantics"
             );
+            assert!(!DatabaseBackend::config_reads_are_snapshots(&store));
 
             store.replica_set_configured.store(true, Ordering::Release);
+            assert!(DatabaseBackend::config_reads_are_snapshots(&store));
 
             assert!(
                 store.replica_set_configured(),

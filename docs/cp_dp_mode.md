@@ -306,11 +306,27 @@ because native ConfigSync and MeshSubscribe still occupy the slots. Under
 
 1. DP connects to CP's gRPC endpoint with JWT authentication
 2. CP sends an immediate `ConfigUpdate` with the full current config (type=FULL_SNAPSHOT)
-3. CP polls the database incrementally every `FERRUM_DB_POLL_INTERVAL` seconds (default 30), reading durable `config_changes` records after its last accepted sequence cursor and point-loading only the changed resources
+3. CP polls the database incrementally every `FERRUM_DB_POLL_INTERVAL` seconds (default 30), and soon after it commits an admin write itself (see [How soon an admin write reaches the data planes](#how-soon-an-admin-write-reaches-the-data-planes)), reading durable `config_changes` records after its last accepted sequence cursor and point-loading only the changed resources
 4. When changes are detected, CP broadcasts a `ConfigUpdate` with type=DELTA containing only the added/modified/removed resources
 5. If gateway-to-mesh trust bundles are configured, the CP includes them in the `trust_bundles_json` side channel on both stream updates and unary full snapshots so DPs can refresh mesh peer trust without placing trust material in the DP-facing `GatewayConfig` JSON
 6. DPs apply the delta surgically — only affected caches (router, plugin, consumer, load balancer) are updated
 7. If the incremental poll fails, CP falls back to a full database reload and broadcasts a FULL_SNAPSHOT
+
+#### How soon an admin write reaches the data planes
+
+A successful config write through a CP's admin API wakes that CP's own poll loop, so the change is normally broadcast within a second instead of at the next tick. The wake only makes the same poll run sooner: the response does not wait for it, and the change log, validation, and partitioning are those of a periodic poll.
+
+- **Bursts share polls.** After a wake the CP waits 250 ms for more writes and then runs one poll for all of them. It then stays idle for at least two seconds, or for nine times as long as that poll took if that is longer, before the next woken poll. A large config under steady writes therefore converges more slowly, but never later than the periodic poll would have run.
+- **Each request can be published on its own.** A route created with `POST /proxies` and secured by a later `POST /plugins/config` is served without that plugin until the next poll: a couple of seconds, or up to the periodic tick for a large config. Send resources that belong together in one [`POST /batch`](admin_batch_api.md) or [API spec](api_specs.md). Sending all but the last request with `?apply=async` narrows the gap, but a tick or another write can still fall between the requests.
+- **These writes wait for the next tick** of `FERRUM_DB_POLL_INTERVAL`:
+  - every write when the store is a standalone MongoDB, that is, one without a configured replica set name. It reads its collections one after another, so a poll started by a write could overlap the next write and publish a mix of old and new resources;
+  - writes taken by another CP replica, or made directly in the database;
+  - writes whose client disconnected before the response, although the write itself may have committed;
+  - writes to a namespace outside this CP's scope, which a CP that serves the namespace must pick up;
+  - writes sent with [`?apply=async`](admin_api.md#deferred-apply-for-bulk-provisioning-applyasync), which do not wake the poll.
+- **Use `?apply=async` for a bulk load,** and send the last write without it to publish the whole load at once. Otherwise the extra polls and broadcasts cost CPU on the CP and on every DP. A load that causes full reloads, such as consumers with `hmac_auth` or `jwt` credentials, also sends a full snapshot to every DP every few seconds. The pause between polls does not count that sending, so allow for its network traffic and for the CP memory that [slow DPs hold](cp_namespace_tenancy.md#memory-footprint).
+- **A rejected namespace makes other tenants' writes more expensive.** Until it is repaired, every third poll that rejects the same change is a full reload that sends a full snapshot to every healthy namespace, so steady writes by other tenants repeat it every few seconds instead of every third tick.
+- MongoDB [change-stream wake-ups](mongodb.md#change-stream-triggered-reloads) are a database-mode feature. In CP mode the admin-write wake and the periodic tick are the only triggers.
 
 #### Admission parity with the data plane
 
@@ -1103,7 +1119,7 @@ in a failover set must use the same value.
 | `FERRUM_ADMIN_JWT_SECRET` | Yes | JWT secret for the Admin API |
 | `FERRUM_DB_TYPE` | Yes | Database type (`postgres`, `mysql`, `sqlite`, or `mongodb`) |
 | `FERRUM_DB_URL` | Yes | Database connection URL |
-| `FERRUM_DB_POLL_INTERVAL` | No | Config poll interval in seconds (default: 30) |
+| `FERRUM_DB_POLL_INTERVAL` | No | Config poll interval in seconds (default: 30). An admin write to this CP also starts a poll soon after its commit |
 | `FERRUM_REAL_IP_HEADER` | No | Cluster-wide authoritative client-IP header; must match every DP and peer CP |
 
 ### Data Plane

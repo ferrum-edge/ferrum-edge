@@ -3,6 +3,7 @@
 //! Complements the SQLite-only migrate/outage suites and the per-backend CRUD
 //! / namespace / TLS entry points:
 //! - baseline migrate `up` + idempotent re-run on PostgreSQL and MySQL
+//! - guarded write admission against each server's collation
 //! - connectivity recovery after pausing the CI database container
 //!
 //! Hosted CI provisions plaintext backends and sets
@@ -114,6 +115,64 @@ async fn test_mysql_migrate_up_is_idempotent() {
     }
     let (url, _isolated_db) = provision_isolated_sql_database(&url);
     assert_migrate_up_idempotent("mysql", &url).await;
+}
+
+/// The admission recheck inside a write selects plugin configs by name in SQL,
+/// so its refusals must hold under each server's own collation and placeholder
+/// syntax. The SQLite cell is in `admin_plugin_graph_scope_tests.rs`.
+async fn assert_guarded_admission_scope(db_type: &str, url: &str) {
+    use crate::common::guarded_admission;
+    use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
+
+    let store = DatabaseStore::connect_with_pool_config(db_type, url, DbPoolConfig::default())
+        .await
+        .expect("connect store");
+    guarded_admission::assert_guarded_admission_refusals(&store).await;
+    guarded_admission::assert_unrelated_policy_graph_is_not_loaded(
+        &store,
+        |namespace, proxy_id, plugin_id| {
+            guarded_admission::corrupt_sql_rows(store.pool(), namespace, proxy_id, plugin_id)
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_postgres_guarded_admission_scope() {
+    ensure_shared_sql_containers_resumed();
+    let Some(url) = postgres_test_url() else {
+        return;
+    };
+    let host_port = host_port_from_db_url(&url);
+    if !continue_if_backend_available(
+        "postgres",
+        tcp_endpoint_reachable(&host_port).await,
+        &format!("not reachable at {host_port}"),
+    ) {
+        return;
+    }
+    let (url, _isolated_db) = provision_isolated_sql_database(&url);
+    assert_guarded_admission_scope("postgres", &url).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mysql_guarded_admission_scope() {
+    ensure_shared_sql_containers_resumed();
+    let Some(url) = mysql_test_url() else {
+        return;
+    };
+    let host_port = host_port_from_db_url(&url);
+    if !continue_if_backend_available(
+        "mysql",
+        tcp_endpoint_reachable(&host_port).await,
+        &format!("not reachable at {host_port}"),
+    ) {
+        return;
+    }
+    let (url, _isolated_db) = provision_isolated_sql_database(&url);
+    assert_guarded_admission_scope("mysql", &url).await;
 }
 
 struct DockerUnpauseGuard {

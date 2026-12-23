@@ -87,6 +87,9 @@ const SIDECAR_ENV_KEYS: &[&str] = &[
     // Issue #7635: the opt-in mesh exporter follows the chart setting into
     // injected sidecars.
     "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED",
+    // The generated RequestAuthentication plugin has no field for this, and a
+    // sidecar's memory limit may be too small for the default.
+    "FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES",
 ];
 const SIDECAR_CONTAINER_NAME: &str = "ferrum-edge";
 const INIT_CONTAINER_NAME: &str = "ferrum-edge-init";

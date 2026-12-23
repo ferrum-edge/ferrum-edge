@@ -2900,7 +2900,7 @@ fn matched_http_route_connect_refusal(
 ///
 /// The declared framing is necessary but not sufficient: each dispatcher also
 /// proves from its own transport that no body follows (H1/H2
-/// `Body::is_end_stream`, H3 the request stream's end with no DATA frame).
+/// `Body::is_end_stream`, H3 the request stream's end with no DATA payload).
 pub(crate) fn is_cors_preflight_request(method: &http::Method, headers: &http::HeaderMap) -> bool {
     method == http::Method::OPTIONS
         && headers.contains_key(http::header::ORIGIN)
@@ -14868,6 +14868,55 @@ impl ProxyState {
             || Self::projected_route_proxy_content_changed(old_config, new_config)
     }
 
+    /// Whether `delta` can change which stream listeners run, or how.
+    ///
+    /// A modified proxy counts when it is a stream proxy now or was one before:
+    /// an edit from TCP to HTTP leaves a listener to close although the new row
+    /// is not a stream proxy.
+    ///
+    /// Any upstream change counts while stream proxies exist. A TCP+TLS stream
+    /// proxy's backend TLS (CA / client cert / verify / SAN list) can be
+    /// supplied by its referenced upstream via `resolved_tls`, and an
+    /// upstream-only update never marks the proxy itself as modified (delta
+    /// diffing is `updated_at`-based). Reconcile is idempotent and only restarts
+    /// listeners whose reload key actually changed. `lb_changed` covers
+    /// upstream edits the delta cannot see.
+    fn delta_stream_listeners_changed(
+        delta: &crate::config_delta::ConfigDelta,
+        old_config: &GatewayConfig,
+        new_config: &GatewayConfig,
+        lb_changed: bool,
+    ) -> bool {
+        let is_stream = |proxy: &Proxy| proxy.dispatch_kind.is_stream();
+        let upstreams_changed = lb_changed
+            || !delta.added_upstreams.is_empty()
+            || !delta.removed_upstream_ids.is_empty()
+            || !delta.modified_upstreams.is_empty();
+
+        if delta.added_proxies.iter().any(is_stream)
+            || delta.modified_proxies.iter().any(is_stream)
+            || (upstreams_changed && new_config.proxies.iter().any(is_stream))
+        {
+            return true;
+        }
+        if delta.modified_proxies.is_empty() && delta.removed_proxy_ids.is_empty() {
+            return false;
+        }
+
+        let old_stream_proxy_ids: std::collections::HashSet<(&str, &str)> = old_config
+            .proxies
+            .iter()
+            .filter(|proxy| is_stream(proxy))
+            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+            .collect();
+        delta
+            .modified_proxies
+            .iter()
+            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+            .chain(delta.removed_proxy_ids.iter().map(|key| key.as_key()))
+            .any(|id| old_stream_proxy_ids.contains(&id))
+    }
+
     /// Whether a route-indexed proxy's effective route-table content changed
     /// without a serialized proxy delta.
     ///
@@ -14880,7 +14929,7 @@ impl ProxyState {
     /// while the route table's stored `Arc<Proxy>` needs to carry new dispatch
     /// policy. Callers must consult this helper from both the non-empty delta
     /// path and the empty-delta publish path (#3243).
-    fn projected_route_proxy_content_changed(
+    pub(crate) fn projected_route_proxy_content_changed(
         old_config: &GatewayConfig,
         new_config: &GatewayConfig,
     ) -> bool {
@@ -14959,11 +15008,16 @@ impl ProxyState {
     /// upstream index current. Compare normalized serialized content plus every
     /// skipped field consumed by dispatch, then rebuild only those upstreams so
     /// unrelated RR/WRR/latency state survives a DR-only reload.
-    fn projected_dr_dispatch_changed_upstreams(
+    pub(crate) fn projected_dr_dispatch_changed_upstreams(
         old_config: &GatewayConfig,
         new_config: &GatewayConfig,
     ) -> Vec<Upstream> {
         fn content_eq(a: &Upstream, b: &Upstream) -> bool {
+            // Same shortcut as `proxy_content_eq`.
+            if a == b {
+                return true;
+            }
+
             // Authored target tags (mesh.mtls / mesh.hbone / SPIFFE pins / …) are
             // ordinary serialized fields, but compare them explicitly here so a
             // same-timestamp tag-only rewrite cannot depend solely on HashMap
@@ -15104,6 +15158,100 @@ impl ProxyState {
         }
     }
 
+    /// Backend hostnames of the HTTP-family proxies whose content changed under
+    /// an unchanged `updated_at`, for DNS warmup after the publication.
+    fn projected_route_hostnames(
+        old_config: &GatewayConfig,
+        new_config: &GatewayConfig,
+    ) -> Vec<(String, Option<String>, Option<u64>)> {
+        let old_route_indexed: HashMap<(&str, &str), &Proxy> = old_config
+            .proxies
+            .iter()
+            .filter(|proxy| !proxy.dispatch_kind.is_stream())
+            .map(|proxy| ((proxy.namespace.as_str(), proxy.id.as_str()), proxy))
+            .collect();
+        new_config
+            .proxies
+            .iter()
+            .filter(|proxy| !proxy.dispatch_kind.is_stream())
+            .filter(|new_proxy| {
+                old_route_indexed
+                    .get(&(new_proxy.namespace.as_str(), new_proxy.id.as_str()))
+                    .is_some_and(|old_proxy| !Self::proxy_content_eq(old_proxy, new_proxy))
+            })
+            .map(|proxy| {
+                (
+                    proxy.backend_host.clone(),
+                    proxy.dns_override.clone(),
+                    proxy.dns_cache_ttl_seconds,
+                )
+            })
+            .collect()
+    }
+
+    /// Reconcile the runtime around an epoch that was published without a
+    /// `ConfigDelta`, because the changed proxies or upstreams kept their
+    /// `updated_at`: target health, DNS warmup, capability refresh, service
+    /// discovery, active health checks and stream listeners (upstream TLS).
+    ///
+    /// Shared by the full-snapshot and the incremental apply, so a change that
+    /// `ConfigDelta` cannot see ends in the same state on both.
+    fn reconcile_projected_publication(
+        &self,
+        new_config: &GatewayConfig,
+        route_hostnames: Vec<(String, Option<String>, Option<u64>)>,
+        changed_upstreams: &[Upstream],
+    ) {
+        self.prune_stale_target_health(new_config);
+        let mut new_hostnames = route_hostnames;
+        for upstream in changed_upstreams {
+            for target in &upstream.targets {
+                if hbone_pool::target_hbone_cross_cluster(target) {
+                    continue;
+                }
+                new_hostnames.push((target.host.clone(), None, None));
+            }
+        }
+        if !new_hostnames.is_empty() {
+            let dns = self.dns_cache.clone();
+            tokio::spawn(async move {
+                dns.warmup(new_hostnames).await;
+            });
+        }
+        warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
+        self.spawn_backend_capability_refresh();
+        let upstreams_changed = !changed_upstreams.is_empty();
+        if upstreams_changed {
+            let new_cfg = self.config.load_full();
+            self.service_discovery_manager.reconcile(&new_cfg, None);
+            self.health_checker
+                .restart_with_shutdown(&new_cfg, self.health_check_shutdown_rx.clone());
+        }
+        let slm = self.stream_listener_manager.clone();
+        if upstreams_changed
+            && new_config
+                .proxies
+                .iter()
+                .any(|p| p.dispatch_kind.is_stream())
+        {
+            tokio::spawn(async move {
+                let failures = slm.reconcile().await;
+                for (proxy_id, port, err) in &failures {
+                    tracing::error!(
+                        proxy_id = %proxy_id,
+                        port = port,
+                        "Stream listener failed to bind on config update: {}",
+                        err
+                    );
+                }
+            });
+        } else {
+            tokio::spawn(async move {
+                slm.sync_node_waypoint_udp_steering().await;
+            });
+        }
+    }
+
     /// Prune target health against one live load-balancer snapshot.
     ///
     /// Direct-backend proxies contribute `namespace|id::backend_host:backend_port`.
@@ -15177,18 +15325,23 @@ impl ProxyState {
     /// fields are skipped by serde and therefore compared explicitly for every
     /// value that can alter dispatch, including LB fields used to decide whether
     /// stream-family mesh relays enter a per-port selection lane.
+    ///
+    /// Equality over every field implies equality here, so it answers for the
+    /// unchanged rows of a large configuration without serializing them.
     fn proxy_content_eq(a: &Proxy, b: &Proxy) -> bool {
+        if a == b {
+            return true;
+        }
+
         if a.resolved_tls != b.resolved_tls {
             return false;
         }
 
-        if !Self::route_dispatch_overrides_eq(
-            &a.dispatch_port_overrides,
-            &b.dispatch_port_overrides,
-        ) || !Self::route_dispatch_override_options_eq(
-            a.dispatch_port_override_fallback.as_ref(),
-            b.dispatch_port_override_fallback.as_ref(),
-        ) {
+        // Whole-value equality on purpose: a hand-written field list missed
+        // `http2_max_requests` when it was added.
+        if a.dispatch_port_overrides != b.dispatch_port_overrides
+            || a.dispatch_port_override_fallback != b.dispatch_port_override_fallback
+        {
             return false;
         }
 
@@ -15214,9 +15367,8 @@ impl ProxyState {
         old_config: &GatewayConfig,
         new_config: &GatewayConfig,
     ) -> bool {
-        let old_projection = Self::mesh_stream_relay_dispatch_overrides(old_config);
-        let new_projection = Self::mesh_stream_relay_dispatch_overrides(new_config);
-        !Self::mesh_stream_relay_dispatch_overrides_eq(&old_projection, &new_projection)
+        Self::mesh_stream_relay_dispatch_overrides(old_config)
+            != Self::mesh_stream_relay_dispatch_overrides(new_config)
     }
 
     fn mesh_stream_relay_dispatch_overrides(
@@ -15306,73 +15458,6 @@ impl ProxyState {
             })
             .collect::<HashMap<_, _>>();
         (!resolved.is_empty()).then_some(resolved)
-    }
-
-    fn mesh_stream_relay_dispatch_overrides_eq(
-        a: &HashMap<
-            NamespacedResourceId,
-            Option<HashMap<u16, crate::config::types::ResolvedPortOverride>>,
-        >,
-        b: &HashMap<
-            NamespacedResourceId,
-            Option<HashMap<u16, crate::config::types::ResolvedPortOverride>>,
-        >,
-    ) -> bool {
-        a.len() == b.len()
-            && a.iter().all(|(upstream_key, a_overrides)| {
-                b.get(upstream_key).is_some_and(|b_overrides| {
-                    Self::route_dispatch_overrides_eq(a_overrides, b_overrides)
-                })
-            })
-    }
-
-    fn route_dispatch_overrides_eq(
-        a: &Option<HashMap<u16, crate::config::types::ResolvedPortOverride>>,
-        b: &Option<HashMap<u16, crate::config::types::ResolvedPortOverride>>,
-    ) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.len() == b.len()
-                    && a.iter().all(|(port, a_override)| {
-                        b.get(port).is_some_and(|b_override| {
-                            Self::route_dispatch_override_eq(a_override, b_override)
-                        })
-                    })
-            }
-            (None, Some(_)) | (Some(_), None) => false,
-        }
-    }
-
-    fn route_dispatch_override_options_eq(
-        a: Option<&crate::config::types::ResolvedPortOverride>,
-        b: Option<&crate::config::types::ResolvedPortOverride>,
-    ) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Self::route_dispatch_override_eq(a, b),
-            (None, Some(_)) | (Some(_), None) => false,
-        }
-    }
-
-    fn route_dispatch_override_eq(
-        a: &crate::config::types::ResolvedPortOverride,
-        b: &crate::config::types::ResolvedPortOverride,
-    ) -> bool {
-        a.connect_timeout_ms == b.connect_timeout_ms
-            && a.algorithm == b.algorithm
-            && a.hash_on == b.hash_on
-            && a.passive_health_check == b.passive_health_check
-            && a.locality_lb_setting == b.locality_lb_setting
-            && a.max_connections == b.max_connections
-            && a.tcp_keepalive == b.tcp_keepalive
-            && a.tcp_idle_timeout_seconds == b.tcp_idle_timeout_seconds
-            && a.http_idle_timeout_ms == b.http_idle_timeout_ms
-            && a.h2_max_concurrent_streams == b.h2_max_concurrent_streams
-            && a.tls == b.tls
-            && a.h2_upgrade_policy == b.h2_upgrade_policy
-            && a.max_retries == b.max_retries
-            && a.http1_max_pending_requests == b.http1_max_pending_requests
     }
 
     /// Whether the `config.mesh` block changed in a way that requires a route
@@ -15979,6 +16064,7 @@ impl ProxyState {
         // the publish mirror and post-publish maintenance. Plain mutable locals
         // would force incompatible mutable/immutable captures across the two
         // `FnOnce` closures even though they never run concurrently.
+        let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
         let projected_routes_changed_flag = std::cell::Cell::new(false);
@@ -16081,32 +16167,8 @@ impl ProxyState {
                     route_changed.set(rebuild_routes);
                     projected_routes_changed_flag.set(projected_routes_changed);
                     if projected_routes_changed {
-                        let old_route_indexed: HashMap<(&str, &str), &Proxy> = current
-                            .config
-                            .proxies
-                            .iter()
-                            .filter(|proxy| !proxy.dispatch_kind.is_stream())
-                            .map(|proxy| ((proxy.namespace.as_str(), proxy.id.as_str()), proxy))
-                            .collect();
-                        projected_route_hostnames_for_warmup = new_config
-                            .proxies
-                            .iter()
-                            .filter(|proxy| !proxy.dispatch_kind.is_stream())
-                            .filter(|new_proxy| {
-                                old_route_indexed
-                                    .get(&(new_proxy.namespace.as_str(), new_proxy.id.as_str()))
-                                    .is_some_and(|old_proxy| {
-                                        !Self::proxy_content_eq(old_proxy, new_proxy)
-                                    })
-                            })
-                            .map(|proxy| {
-                                (
-                                    proxy.backend_host.clone(),
-                                    proxy.dns_override.clone(),
-                                    proxy.dns_cache_ttl_seconds,
-                                )
-                            })
-                            .collect();
+                        projected_route_hostnames_for_warmup =
+                            Self::projected_route_hostnames(&current.config, new_config);
                     }
                     lb_changed.set(projected_lb_changed);
                     projected_lb_upstreams_for_reconcile = projected_lb_modified.clone();
@@ -16157,6 +16219,12 @@ impl ProxyState {
                 )?;
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
+                stream_listeners_changed.set(Self::delta_stream_listeners_changed(
+                    &delta,
+                    &current.config,
+                    new_config,
+                    staged.request_epoch.lb_changed,
+                ));
                 proxy_plugin_rebuild_count.set(staged.proxy_plugin_rebuild_count);
                 applied_delta = Some(delta);
                 Ok(Some(staged.request_epoch))
@@ -16228,54 +16296,11 @@ impl ProxyState {
             let projected_routes = projected_routes_changed_flag.get();
             let projected_lb = lb_changed.get();
             if projected_routes || projected_lb {
-                self.prune_stale_target_health(new_config);
-                let mut new_hostnames = projected_route_hostnames_for_warmup;
-                for upstream in &projected_lb_upstreams_for_reconcile {
-                    for target in &upstream.targets {
-                        if hbone_pool::target_hbone_cross_cluster(target) {
-                            continue;
-                        }
-                        new_hostnames.push((target.host.clone(), None, None));
-                    }
-                }
-                if !new_hostnames.is_empty() {
-                    let dns = self.dns_cache.clone();
-                    tokio::spawn(async move {
-                        dns.warmup(new_hostnames).await;
-                    });
-                }
-                warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
-                self.spawn_backend_capability_refresh();
-                if projected_lb {
-                    let new_cfg = self.config.load_full();
-                    self.service_discovery_manager.reconcile(&new_cfg, None);
-                    self.health_checker
-                        .restart_with_shutdown(&new_cfg, self.health_check_shutdown_rx.clone());
-                }
-                if projected_lb
-                    && new_config
-                        .proxies
-                        .iter()
-                        .any(|p| p.dispatch_kind.is_stream())
-                {
-                    let slm = self.stream_listener_manager.clone();
-                    tokio::spawn(async move {
-                        let failures = slm.reconcile().await;
-                        for (proxy_id, port, err) in &failures {
-                            tracing::error!(
-                                proxy_id = %proxy_id,
-                                port = port,
-                                "Stream listener failed to bind on config update: {}",
-                                err
-                            );
-                        }
-                    });
-                } else {
-                    let slm = self.stream_listener_manager.clone();
-                    tokio::spawn(async move {
-                        slm.sync_node_waypoint_udp_steering().await;
-                    });
-                }
+                self.reconcile_projected_publication(
+                    new_config,
+                    projected_route_hostnames_for_warmup,
+                    &projected_lb_upstreams_for_reconcile,
+                );
                 return ConfigApplyOutcome::Applied;
             }
             debug!("Config update: out-of-band mesh/trust/MMDB generation republished");
@@ -16361,32 +16386,12 @@ impl ProxyState {
         warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
         self.spawn_backend_capability_refresh();
 
-        // Reconcile stream proxy listeners if any proxies changed.
-        //
-        // Upstream changes must also trigger reconcile: a TCP+TLS stream
-        // proxy's backend TLS (CA / client cert / verify / SAN list) can be
-        // supplied by its referenced upstream via `resolved_tls`, and an
-        // upstream-only update never marks the proxy itself as modified
-        // (delta diffing is `updated_at`-based). Conservative trigger — any
-        // upstream change while stream proxies exist — is fine: reconcile is
-        // idempotent and only restarts listeners whose reload key actually
-        // changed.
+        // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
             || !delta.removed_upstream_ids.is_empty()
             || !delta.modified_upstreams.is_empty()
             || lb_changed.get();
-        let stream_proxies_changed = delta
-            .added_proxies
-            .iter()
-            .chain(delta.modified_proxies.iter())
-            .any(|p| p.dispatch_kind.is_stream())
-            || !delta.removed_proxy_ids.is_empty()
-            || (upstreams_changed
-                && new_config
-                    .proxies
-                    .iter()
-                    .any(|p| p.dispatch_kind.is_stream()));
-        if stream_proxies_changed {
+        if stream_listeners_changed.get() {
             let slm = self.stream_listener_manager.clone();
             tokio::spawn(async move {
                 let failures = slm.reconcile().await;
@@ -16563,8 +16568,7 @@ impl ProxyState {
         }
 
         // Patch the stored GatewayConfig: clone current, apply mutations, store.
-        // Hold the pre-mutation snapshot so we can interrogate removed proxies'
-        // `dispatch_kind` after `new_config.proxies` has had them retained-out.
+        // Keep the snapshot this candidate starts from.
         let old_config = self.config.load_full();
         let mut new_config = (*old_config).clone();
         // Merge onto the plugin list as the source delivered it, not onto the
@@ -16791,18 +16795,20 @@ impl ProxyState {
                 &prospective_proxy_rebuilds,
                 prospective_delta.global_plugin_configs_changed,
             );
-        if country_mmdb_preload_required
+        // Bound together and not `mut`: the delta describes this candidate only
+        // while nothing changes it. A replaced one gets its delta at publication.
+        let (new_config, prospective_delta) = if country_mmdb_preload_required
             || body_validator_descriptor_preload_required
             || ai_response_guard_descriptor_preload_required
             || ai_transcript_audit_descriptor_preload_required
         {
-            new_config = match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
+            match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
                 new_config,
                 crate::config::validation_pipeline::ValidationAction::Warn,
             )
             .await
             {
-                Ok(config) => config,
+                Ok(config) => (config, None),
                 Err(error) => {
                     let message = format!("incremental plugin file validation failed: {error}");
                     error!("Incremental config rejected: {}", message);
@@ -16810,8 +16816,10 @@ impl ProxyState {
                         message,
                     ));
                 }
-            };
-        }
+            }
+        } else {
+            (new_config, Some(prospective_delta))
+        };
 
         let candidate_mmdb_generation = new_config.validated_country_mmdb_generation;
         let topology_permit = if let Some((db, expected_epoch)) = database_topology_fence {
@@ -16831,8 +16839,13 @@ impl ProxyState {
         let mut applied_delta = None;
         // See `update_config` rustdoc nearby for why this is a `Cell` and not
         // a plain `let mut bool`.
+        let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
+            Vec::new();
+        let mut projected_lb_upstreams_for_reconcile: Vec<Upstream> = Vec::new();
+        let mut projected_content_changed = false;
         // Publish the candidate itself, not a second full copy of it: a
         // whole-config clone here held three generations of the config at
         // once during every reload (issue #6058).
@@ -16843,7 +16856,12 @@ impl ProxyState {
             explicit_trust,
             &jwt_shared,
             |current| {
-                let delta = crate::config_delta::ConfigDelta::compute(&current.config, new_config);
+                let delta = crate::config_delta::ConfigDelta::reuse_or_compute(
+                    prospective_delta,
+                    &old_config,
+                    &current.config,
+                    new_config,
+                );
                 if delta.is_empty() {
                     // A concurrent writer can make the prospective delta above
                     // disappear after its off-thread MMDB generation was
@@ -16860,10 +16878,21 @@ impl ProxyState {
                     // flip while every resource identity/timestamp remains
                     // unchanged; publish the new table before waking the
                     // listener manager.
-                    let rebuild_routes =
-                        Self::projected_route_proxy_content_changed(&current.config, new_config)
-                            || Self::mesh_route_table_inputs_changed(&current.config, new_config);
-                    if plugin_cache.is_none() && !rebuild_routes {
+                    let projected_routes_changed =
+                        Self::projected_route_proxy_content_changed(&current.config, new_config);
+                    let rebuild_routes = projected_routes_changed
+                        || Self::mesh_route_table_inputs_changed(&current.config, new_config);
+                    // The poll finds a row by its change record, so an
+                    // upstream can arrive with new content and the
+                    // `updated_at` it already had. ConfigDelta does not see
+                    // that change; compare the content, as `update_config`
+                    // does. Otherwise the change is lost, because the poll
+                    // cursor moves past it, or the epoch published for another
+                    // reason claims an upstream its load balancer lacks.
+                    let mut projected_lb_modified =
+                        Self::projected_dr_dispatch_changed_upstreams(&current.config, new_config);
+                    let projected_lb_changed = !projected_lb_modified.is_empty();
+                    if plugin_cache.is_none() && !rebuild_routes && !projected_lb_changed {
                         // Nothing request-visible changed, but the accepted
                         // delta is still the new base, as on the
                         // `update_config` Unchanged path and under the same
@@ -16904,6 +16933,18 @@ impl ProxyState {
                         return Ok(None);
                     }
                     route_changed.set(rebuild_routes);
+                    lb_changed.set(projected_lb_changed);
+                    projected_content_changed = projected_routes_changed || projected_lb_changed;
+                    if projected_routes_changed {
+                        projected_route_hostnames_for_warmup =
+                            Self::projected_route_hostnames(&current.config, new_config);
+                    }
+                    projected_lb_upstreams_for_reconcile = projected_lb_modified.clone();
+                    Self::preserve_live_discovery_targets(
+                        &current.load_balancer,
+                        &current.config,
+                        &mut projected_lb_modified,
+                    );
                     return Ok(Some(StagedRequestEpoch {
                         config: Arc::clone(&staged_config),
                         route_table: if rebuild_routes {
@@ -16914,9 +16955,19 @@ impl ProxyState {
                         plugin_cache: plugin_cache
                             .unwrap_or_else(|| Arc::clone(&current.plugin_cache)),
                         consumer_index: Arc::clone(&current.consumer_index),
-                        load_balancer: Arc::clone(&current.load_balancer),
+                        load_balancer: if projected_lb_changed {
+                            LoadBalancerCache::build_delta_inner(
+                                &current.load_balancer,
+                                new_config,
+                                &[],
+                                &[],
+                                &projected_lb_modified,
+                            )
+                        } else {
+                            Arc::clone(&current.load_balancer)
+                        },
                         route_changed: rebuild_routes,
-                        lb_changed: false,
+                        lb_changed: projected_lb_changed,
                     }));
                 }
                 let staged = self.stage_incremental_request_epoch(
@@ -16928,6 +16979,12 @@ impl ProxyState {
                 )?;
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
+                stream_listeners_changed.set(Self::delta_stream_listeners_changed(
+                    &delta,
+                    &current.config,
+                    new_config,
+                    staged.request_epoch.lb_changed,
+                ));
                 applied_delta = Some(delta);
                 Ok(Some(staged.request_epoch))
             },
@@ -16977,7 +17034,14 @@ impl ProxyState {
         self.bump_config_revision();
 
         let Some(delta) = applied_delta else {
-            debug!("Incremental config: accepted projected route/MMDB generation republished");
+            debug!("Incremental config: accepted projected route/LB/MMDB generation republished");
+            if projected_content_changed {
+                self.reconcile_projected_publication(
+                    new_config,
+                    projected_route_hostnames_for_warmup,
+                    &projected_lb_upstreams_for_reconcile,
+                );
+            }
             return IncrementalApplyResult::Outcome(ConfigApplyOutcome::Applied);
         };
 
@@ -17056,45 +17120,12 @@ impl ProxyState {
         // one in-flight probe + one queued re-run.
         self.spawn_backend_capability_refresh();
 
-        // Reconcile stream proxy listeners if any stream proxies changed.
-        //
-        // Upstream changes must also trigger reconcile: a TCP+TLS stream
-        // proxy's backend TLS (CA / client cert / verify / SAN list) can be
-        // supplied by its referenced upstream via `resolved_tls`, and an
-        // upstream-only update never marks the proxy itself as modified
-        // (delta diffing is `updated_at`-based). Conservative trigger — any
-        // upstream change while stream proxies exist — is fine: reconcile is
-        // idempotent and only restarts listeners whose reload key actually
-        // changed.
-        let removed_had_stream = if !delta.removed_proxy_ids.is_empty() {
-            let removed_set: std::collections::HashSet<(&str, &str)> = delta
-                .removed_proxy_ids
-                .iter()
-                .map(|key| key.as_key())
-                .collect();
-            old_config.proxies.iter().any(|p| {
-                removed_set.contains(&(p.namespace.as_str(), p.id.as_str()))
-                    && p.dispatch_kind.is_stream()
-            })
-        } else {
-            false
-        };
+        // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
             || !delta.removed_upstream_ids.is_empty()
             || !delta.modified_upstreams.is_empty()
             || lb_changed.get();
-        let stream_proxies_changed = delta
-            .added_proxies
-            .iter()
-            .chain(delta.modified_proxies.iter())
-            .any(|p| p.dispatch_kind.is_stream())
-            || removed_had_stream
-            || (upstreams_changed
-                && new_config
-                    .proxies
-                    .iter()
-                    .any(|p| p.dispatch_kind.is_stream()));
-        if stream_proxies_changed {
+        if stream_listeners_changed.get() {
             let failures = self.stream_listener_manager.reconcile().await;
             for (proxy_id, port, err) in &failures {
                 tracing::error!(
@@ -18137,6 +18168,17 @@ pub(crate) fn websocket_session_listen_port(
     } else {
         env_config.proxy_http_port
     })
+}
+
+/// Whether the raw tunnel of a WebSocket session writes into a rustls stream on
+/// both sides. An HTTP/2 client does not count: its tunnel writes into hyper's
+/// HTTP/2 stream, which splits and buffers the data itself.
+pub(crate) fn websocket_tunnel_is_tls_on_both_sides(
+    is_tls: bool,
+    is_h2_websocket: bool,
+    backend_scheme: Option<BackendScheme>,
+) -> bool {
+    is_tls && !is_h2_websocket && backend_scheme == Some(BackendScheme::Https)
 }
 
 /// Handle WebSocket requests AFTER authentication and authorization plugins have run.
@@ -19851,6 +19893,11 @@ async fn handle_websocket_request_authenticated(
         request_path: original_request_path.clone(),
         handshake_status_code: ws_status_code,
         listen_port,
+        tls_on_both_sides: websocket_tunnel_is_tls_on_both_sides(
+            is_tls,
+            is_h2_websocket,
+            proxy.backend_scheme,
+        ),
         // Same admission ID passed into the relay / on_ws_frame so disconnect
         // hooks (including upgrade-handoff failure below) correlate without a
         // per-frame lookup map.
@@ -22566,6 +22613,9 @@ pub struct WsSessionMeta {
     /// Successful handshake status (`101` for HTTP/1.1, `200` for Extended CONNECT).
     pub handshake_status_code: u16,
     pub listen_port: u16,
+    /// Whether the raw tunnel writes into a rustls stream on both sides. It
+    /// limits the tunnel's copy buffer.
+    pub tls_on_both_sides: bool,
     /// Process-local accepted session ID allocated at upgrade admission and
     /// preserved through every teardown path that builds `WsDisconnectContext`.
     /// Same value as the `connection_id` argument to `on_ws_frame` / the relay.
@@ -25063,7 +25113,11 @@ where
             .await;
             return Ok(());
         }
-        let buf_size = adaptive_buffer.get_buffer_size(&session_meta.namespace, proxy_id);
+        let buf_size = if session_meta.tls_on_both_sides {
+            adaptive_buffer.get_tls_relay_buffer_size(&session_meta.namespace, proxy_id)
+        } else {
+            adaptive_buffer.get_buffer_size(&session_meta.namespace, proxy_id)
+        };
         // With the WebSocket idle timeout disabled, pass a non-zero relay cap
         // so the shared TCP relay uses its direction-tracking path instead of
         // Tokio's opaque fast path. That preserves per-direction byte counters
@@ -28408,7 +28462,7 @@ async fn handle_tls_connection(
     let stream =
         crate::h1_profile::io::ObservedIo::new(stream, crate::h1_profile::io::Layer::TlsWireMixed);
     let acceptor = TlsAcceptor::from(tls_config);
-    let tls_stream = crate::tls::accept_with_optional_timeout(
+    let mut tls_stream = crate::tls::accept_with_optional_timeout(
         &acceptor,
         stream,
         state.env_config.frontend_tls_handshake_timeout_seconds,
@@ -28416,6 +28470,7 @@ async fn handle_tls_connection(
         tls_connection_metadata.record_mesh_mtls_metric,
     )
     .await?;
+    crate::tls::raise_http_write_buffer_limit(tls_stream.get_mut().1);
     debug!("TLS connection established from {}", remote_addr.ip());
 
     // Extract peer certificate and chain before wrapping the stream.
@@ -80937,6 +80992,44 @@ mod tests {
     }
 
     #[test]
+    fn proxy_content_eq_sees_a_changed_http2_request_cap() {
+        let capped = |max: u32| {
+            let resolved = crate::config::types::ResolvedPortOverride {
+                http2_max_requests: Some(max),
+                ..Default::default()
+            };
+            let mut proxy = http_route_proxy_with_upstream();
+            proxy.created_at = crate::time_compat::UtcTimestamp::UNIX_EPOCH;
+            proxy.updated_at = crate::time_compat::UtcTimestamp::UNIX_EPOCH;
+            (proxy, resolved)
+        };
+
+        let (mut old_proxy, old_cap) = capped(100);
+        let (mut new_proxy, new_cap) = capped(5);
+        old_proxy.dispatch_port_override_fallback = Some(old_cap.clone());
+        new_proxy.dispatch_port_override_fallback = Some(new_cap.clone());
+        assert!(
+            !ProxyState::proxy_content_eq(&old_proxy, &new_proxy),
+            "a changed top-level http2MaxRequests must rebuild the route table"
+        );
+
+        old_proxy.dispatch_port_override_fallback = None;
+        new_proxy.dispatch_port_override_fallback = None;
+        old_proxy.dispatch_port_overrides = Some(HashMap::from([(8080, old_cap.clone())]));
+        new_proxy.dispatch_port_overrides = Some(HashMap::from([(8080, new_cap)]));
+        assert!(
+            !ProxyState::proxy_content_eq(&old_proxy, &new_proxy),
+            "a changed per-port http2MaxRequests must rebuild the route table"
+        );
+
+        new_proxy.dispatch_port_overrides = Some(HashMap::from([(8080, old_cap)]));
+        assert!(
+            ProxyState::proxy_content_eq(&old_proxy, &new_proxy),
+            "equal caps must keep the route table"
+        );
+    }
+
+    #[test]
     fn proxy_content_eq_ignores_timestamps_but_not_same_timestamp_edits() {
         let t0 = crate::time_compat::UtcTimestamp::now();
         let t1 = t0.checked_add(::time::SignedDuration::seconds(1)).unwrap();
@@ -81051,6 +81144,34 @@ mod tests {
             &old_stream,
             &new_http
         ));
+    }
+
+    #[test]
+    fn delta_stream_listeners_changed_looks_at_both_sides_of_an_edit() {
+        let t0 = crate::time_compat::UtcTimestamp::now();
+        let t1 = t0.checked_add(::time::SignedDuration::seconds(1)).unwrap();
+        let config = |kind, at| route_delta_config(vec![route_delta_proxy("p", kind, at)]);
+        let changed = |old: &GatewayConfig, new: &GatewayConfig, lb_changed| {
+            let delta = crate::config_delta::ConfigDelta::compute(old, new);
+            ProxyState::delta_stream_listeners_changed(&delta, old, new, lb_changed)
+        };
+        let empty = route_delta_config(vec![]);
+        let tcp = config(DispatchKind::TcpRaw, t0);
+        let http = config(DispatchKind::HttpPool, t0);
+
+        assert!(changed(&tcp, &config(DispatchKind::HttpPool, t1), false));
+        assert!(changed(&http, &config(DispatchKind::TcpRaw, t1), false));
+        assert!(changed(&tcp, &config(DispatchKind::TcpRaw, t1), false));
+        assert!(changed(&empty, &tcp, false));
+        assert!(changed(&tcp, &empty, false));
+
+        assert!(!changed(&http, &config(DispatchKind::HttpPool, t1), false));
+        assert!(!changed(&empty, &http, false));
+        assert!(!changed(&http, &empty, false));
+
+        // An upstream edit can change a stream proxy's backend TLS.
+        assert!(changed(&tcp, &tcp, true));
+        assert!(!changed(&http, &http, true));
     }
 
     #[test]

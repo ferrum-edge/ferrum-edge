@@ -1,7 +1,8 @@
 use ferrum_edge::_test_support::{
     MAX_REDIS_POOL_SIZE, RedisConfig, RedisRateLimitClient,
     create_rate_limit_plugin_with_config_id, redis_build_client, redis_client_credentials,
-    redis_client_tls_insecure, redis_config_url_with_ip, redis_rate_limit_client_for_test,
+    redis_client_tcp_nodelay, redis_client_tls_insecure, redis_config_url_with_ip,
+    redis_rate_limit_client_for_test,
 };
 use serde_json::json;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -818,6 +819,25 @@ fn test_rate_limiting_plugin_rejects_insecure_redis_url_fragment() {
         !err.contains("cache.internal") && !err.contains("#insecure"),
         "plugin construction must not echo redis_url: {err}"
     );
+}
+
+/// redis-rs leaves Nagle's algorithm on. Requests share a few multiplexed
+/// sockets, so a command written while an earlier one is unacknowledged would
+/// wait for that ACK.
+#[test]
+fn every_redis_client_sets_tcp_nodelay() {
+    for (url, tls_no_verify) in [
+        ("redis://localhost:6379/0", false),
+        ("rediss://cache.internal:6379/0", false),
+        ("rediss://cache.internal:6379/0", true),
+    ] {
+        let config = make_config(url, url.starts_with("rediss"));
+        assert_eq!(
+            redis_client_tcp_nodelay(config, url, tls_no_verify),
+            Ok(true),
+            "{url}, tls_no_verify={tls_no_verify}"
+        );
+    }
 }
 
 #[test]

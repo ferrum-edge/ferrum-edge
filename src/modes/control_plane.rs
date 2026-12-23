@@ -29,8 +29,9 @@ use tonic::transport::server::Connected;
 use tracing::{debug, error, info, warn};
 
 use crate::admin::jwt_auth::create_jwt_manager_from_env;
-use crate::admin::{self, AdminState};
+use crate::admin::{self, AdminState, AdminWriteApply};
 use crate::config::EnvConfig;
+use crate::config::config_change_watch::{AdminWritePollPacer, ConfigChangeWakeSignal};
 use crate::config::db_backend::{self, DatabaseBackend, FullConfigLoadPurpose, IncrementalResult};
 use crate::config::db_loader::{DatabaseStore, DbPoolConfig};
 use crate::config::gateway_trust::{TrustPublicationScope, detect_gateway_trust_drift};
@@ -786,9 +787,11 @@ async fn load_incremental_config_multi<B: CpIncrementalLoadSource + ?Sized>(
                 // credential rehydration is not safe to partition. A
                 // standalone MongoDB refuses incremental loads for every
                 // namespace by design, so it takes the same full-reload
-                // path instead of an ERROR per namespace (#7682).
+                // path instead of an ERROR per namespace (#7682). A refused
+                // batched read would be refused again on every poll.
                 if db_backend::is_incremental_full_reload_required(&error)
                     || db_backend::is_standalone_mongo_incremental_refusal(&error)
+                    || db_backend::is_incremental_batch_read_rejected(&error)
                 {
                     // Admit nothing more. Loads already started run to
                     // completion (never dropped mid-query) and are discarded.
@@ -3171,6 +3174,9 @@ pub async fn run(
     );
 
     crate::admin::tls_management::set_process_env_config(Arc::new(env_config.clone()));
+    // Committed admin writes wake this process's database poll loop. Other CP
+    // replicas and direct database writers still wait for the periodic tick.
+    let admin_write_wake = Arc::new(ConfigChangeWakeSignal::new());
     let admin_state = AdminState {
         db: Some(db.clone()),
         jwt_manager,
@@ -3211,7 +3217,10 @@ pub async fn run(
                 dns_cache: None,
             },
         ),
-        runtime_config_apply: None,
+        runtime_config_apply: Some(AdminWriteApply::Wake {
+            scope: Arc::new(cp_scope.clone()),
+            signal: admin_write_wake.clone(),
+        }),
     };
     // Clone admin_state before the HTTP listener moves it, so we can reuse
     // the same JwtManager instance for the HTTPS listener (instead of calling
@@ -3813,6 +3822,7 @@ pub async fn run(
         // Match database mode: never burst catch-up full polls after a slow cycle.
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await; // skip first immediate tick
+        let mut poll_pacer = AdminWritePollPacer::default();
 
         // Track the last known set of resolved IPs for the DB hostname.
         let mut last_db_ips: Option<Vec<IpAddr>> = None;
@@ -3834,8 +3844,18 @@ pub async fn run(
             // initial load): if it left the source available, that is the CP's
             // last successful source sync (issue #7639).
             config_source_freshness.observe();
+            // A standalone MongoDB reads its collections one after another. A
+            // poll that a write starts could overlap the next write and publish
+            // a mix of old and new rows, so it keeps to the periodic tick, as
+            // the change-stream watcher does. Asked before every wait, because
+            // a reconnect or failover can change the topology.
+            let poll_wake = db_poll
+                .config_reads_are_snapshots()
+                .then_some(&admin_write_wake);
             tokio::select! {
-                _ = interval.tick() => {
+                // Periodic tick, or the coalesced wake of a local admin write.
+                // Both run the identical authoritative poll below.
+                _ = poll_pacer.next_poll(&mut interval, poll_wake) => {
                     // Check if the database FQDN now resolves to different IPs
                     if let Some(ref hostname) = db_hostname
                         && let Ok(ips) = dns_cache_for_poll.resolve_all(hostname, None, None).await

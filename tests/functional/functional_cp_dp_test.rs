@@ -780,3 +780,101 @@ async fn test_cp_dp_namespace_isolation_over_grpc() {
 
     println!("CP/DP namespace isolation-over-gRPC test PASSED");
 }
+
+/// A route created through a control plane's admin API reaches its data planes
+/// from the write itself, not from the next `FERRUM_DB_POLL_INTERVAL` tick, and
+/// a burst of writes is served complete by a bounded number of polls.
+///
+/// The interval is ten minutes, so no periodic tick can help either half.
+#[ignore]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_cp_admin_write_reaches_the_dp_without_a_poll_tick() {
+    const BULK_WRITES: usize = 200;
+    const PUBLISHED: &str = "Incremental config update validated and pushed to";
+
+    let backend = crate::common::echo_servers::spawn_http_echo()
+        .await
+        .expect("echo backend");
+    let cp = crate::common::TestGateway::builder()
+        .mode_cp(crate::common::DbType::Sqlite, None)
+        .db_poll_interval_seconds(600)
+        .log_level("info")
+        .capture_output()
+        .spawn()
+        .await
+        .expect("spawn control plane");
+    let grpc_port = cp
+        .env_port("FERRUM_CP_GRPC_LISTEN_ADDR")
+        .expect("control plane gRPC port");
+    let dp = crate::common::TestGateway::builder()
+        .mode_dp(vec![format!("http://127.0.0.1:{grpc_port}")])
+        .spawn()
+        .await
+        .expect("spawn data plane");
+
+    let client = reqwest::Client::new();
+    let create_route = async |path: &str| {
+        let response = client
+            .post(cp.admin_url("/proxies"))
+            .header("Authorization", cp.auth_header())
+            .json(&serde_json::json!({
+                "listen_path": path,
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": backend.port,
+            }))
+            .send()
+            .await
+            .expect("admin write");
+        assert_eq!(response.status(), 201, "create {path}");
+    };
+    let wait_until_served = async |path: &str| {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let status = client
+                .get(dp.proxy_url(path))
+                .send()
+                .await
+                .expect("data plane request")
+                .status();
+            if status == 200 {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{path} still answers {status} on the data plane"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let published_polls = || {
+        cp.read_combined_captured_output()
+            .expect("control plane log")
+            .matches(PUBLISHED)
+            .count()
+    };
+
+    create_route("/single").await;
+    wait_until_served("/single").await;
+    // The data plane can serve the route before the poll's log line is captured.
+    cp.wait_for_captured_output(|log| log.contains(PUBLISHED), Duration::from_secs(10))
+        .await
+        .expect("control plane log");
+    let polls_before = published_polls();
+    assert!(polls_before >= 1, "the woken poll must be logged");
+
+    let started = tokio::time::Instant::now();
+    for index in 0..BULK_WRITES {
+        create_route(&format!("/bulk-{index}")).await;
+    }
+    for index in 0..BULK_WRITES {
+        wait_until_served(&format!("/bulk-{index}")).await;
+    }
+    // Woken polls start more than two seconds apart.
+    let bound = started.elapsed().as_secs() as usize / 2 + 2;
+    let polls = published_polls() - polls_before;
+    assert!(
+        polls <= bound,
+        "{BULK_WRITES} writes caused {polls} polls, expected at most {bound}"
+    );
+}

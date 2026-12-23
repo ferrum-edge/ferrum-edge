@@ -14,10 +14,11 @@ Tracks fixes we've drafted for [hyperium/h3](https://github.com/hyperium/h3) tha
 | [003](003-peek-buffered-trailers-before-fin/) | stream: peek already-buffered trailers before terminal FIN | `h3` | Applied (vendored at [`vendor/h3-0.0.9-ferrum-patched/`](../../vendor/h3-0.0.9-ferrum-patched/)) | Ferrum Edge delayed-FIN backend trailer preservation (#1948) |
 | [004](004-send-stream-stopped-watch/) | quic: observe peer STOP_SENDING without exclusive send-stream access | `h3` | Applied (vendored at [`vendor/h3-0.0.9-ferrum-patched/`](../../vendor/h3-0.0.9-ferrum-patched/)) | Ferrum Edge H3 destination-permit release on per-stream cancel (#3775) |
 | [005](005-max-buffered-frame-len/) | frame: configurable ceiling on the declared length of buffered HEADERS/PUSH_PROMISE/SETTINGS frames, narrowing h3 0.0.9's fixed limits | `h3` | Applied (vendored at [`vendor/h3-0.0.9-ferrum-patched/`](../../vendor/h3-0.0.9-ferrum-patched/)) | Ferrum Edge HTTP/3 unauthenticated declared-frame-length OOM (#4261) |
+| [007](007-skip-empty-data-frames/) | stream: an empty DATA frame must not end the body | `h3` | Applied (vendored at [`vendor/h3-0.0.9-ferrum-patched/`](../../vendor/h3-0.0.9-ferrum-patched/)) | Ferrum Edge HTTP/3 bodies that contain an empty DATA frame (#8236); follows [hyperium/h3#373](https://github.com/hyperium/h3/pull/373) |
 
 Each `.patch` is a diff against stock `h3` 0.0.9 stacked on the lower-numbered
-active patches: apply 002, 003, 004, 005 in order to reproduce the vendored
-source (the vendored copy additionally drops upstream's `src/tests/` harness and
+active patches: apply 002, 003, 004, 005, 007 in order to reproduce the
+vendored source (the vendored copy additionally drops upstream's `src/tests/` harness and
 its `server::connection::cancellation_tests`, adds a crate-level lint
 allow in `src/lib.rs`, and strips one trailing-whitespace hard break from the
 crate `README.md` so the repository diff check passes).
@@ -35,7 +36,7 @@ Each subdirectory is `NNN-short-kebab-summary/` with:
 
 - `README.md` — Status, links, hand-off steps, and retirement plan
 - `issue.md` — Bug report draft for upstream
-- `pr-description.md` — PR description draft for upstream
+- `pr-description.md` — PR description draft for upstream (007 has neither draft: upstream already has an issue and a PR for it)
 - `<file>.patch` — The unified diff against the pinned upstream version
 
 When a patch is upstreamed and we've bumped past the affected version, move its directory to `_retired/NNN-...` with a STATUS.md noting the merge commit and the local cleanup that closed it out.

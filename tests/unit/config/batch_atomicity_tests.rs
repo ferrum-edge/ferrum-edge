@@ -248,6 +248,27 @@ fn http_only_graphs_skip_post_write_policy_admission() {
         admission_lease: None,
     };
     assert!(spiffe_graph.requires_post_write_policy_admission());
+
+    // Both stream-only protections can attach to a persisted proxy of the
+    // wrong protocol, and one validator covers both, so either one must
+    // trigger the re-read.
+    for name in ["tcp_connection_throttle", "udp_rate_limiting"] {
+        let mut stream_only = plugin_config("ferrum", "pc-stream-only");
+        stream_only.plugin_name = name.to_string();
+        let stream_only_plugins = vec![stream_only];
+        let stream_only_graph = AtomicBatchGraph {
+            namespace: "ferrum",
+            consumers: &[],
+            upstreams: &[],
+            proxies: &[],
+            plugin_configs: &stream_only_plugins,
+            admission_lease: None,
+        };
+        assert!(
+            stream_only_graph.requires_post_write_policy_admission(),
+            "{name} attachments must be re-checked after the write"
+        );
+    }
 }
 
 #[test]

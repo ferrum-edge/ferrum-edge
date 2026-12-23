@@ -104,6 +104,7 @@ pub mod config_builder;
 pub mod crl_fixtures;
 pub mod echo_servers;
 pub mod gateway_harness;
+pub mod guarded_admission;
 pub mod hmac_helpers;
 pub mod isolated_audit_fallback;
 pub mod protocol_managed_response_headers;

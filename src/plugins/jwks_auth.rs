@@ -34,22 +34,24 @@ use super::utils::dpop::{
     MAX_DPOP_CLOCK_SKEW_SECS,
 };
 use super::utils::header_extract::{ConfiguredHeaderLookup, lookup_configured_header};
+use super::utils::introspection_cache::TokenKey;
 use super::utils::jwks_cache::{
     DiscoveryStoreCandidate, JwksRefreshRequirement, LateActiveRequirement,
     clear_late_active_requirement, get_or_create_jwks_store, last_discovered_jwks_uri,
     publish_late_active_requirement, remember_discovered_jwks_uri,
     retire_jwks_store_if_unreferenced,
 };
+use super::utils::jwks_store::{
+    CachedJwk, JwksKeyStore, canonical_managed_jwks_source, check_managed_jwks_source,
+    redacted_jwks_uri,
+};
 pub use super::utils::jwks_store::{
     DEFAULT_JWKS_MAX_STALE_SECONDS, DEFAULT_KID_MISS_REFRESH_COOLDOWN_SECONDS,
     MAX_JWKS_MAX_STALE_SECONDS, MAX_KID_MISS_REFRESH_COOLDOWN_SECONDS,
 };
-use super::utils::jwks_store::{
-    JwksKeyStore, canonical_managed_jwks_source, check_managed_jwks_source, redacted_jwks_uri,
-};
 use super::utils::jwt_verifier::{
     CompiledJwtValidation, JwtVerifyParams, VerifiedJwt, peek_unverified_issuer,
-    verify_jwt_with_compiled_validation_and_header_typ,
+    verify_jwt_with_trusted_keys,
 };
 use super::utils::redis_rate_limiter::{
     REDIS_PLUGIN_CONFIG_KEYS, RedisConfig, RedisRateLimitClient,
@@ -68,6 +70,7 @@ use super::utils::token_extract::{
     provider_locations_extract_token, push_stripped_credential_header_names,
     query_locations_are_ambiguous, stage_original_token_stripping as stage_token_stripping,
 };
+use super::utils::verified_jwt_cache::{VerifiedTokens, verified_recently};
 use super::{JwtAuthAttributeValue, PluginResult, RequestContext};
 
 /// Default JWKS refresh interval: 15 minutes.
@@ -310,6 +313,9 @@ struct JwksProvider {
     /// compiled once at construction so the request path never rebuilds the
     /// audience/issuer sets per verification.
     validation: CompiledJwtValidation,
+    /// Tokens this provider repeatedly verified and admitted. `None` when
+    /// `cache_verified_tokens` or the process-wide cache is off.
+    verified_tokens: Option<VerifiedTokens>,
     /// Claim values to forward as backend request headers for this provider.
     claim_headers: Vec<ClaimHeaderMapping>,
     /// Per-provider array separator for claim header fan-out.
@@ -401,6 +407,7 @@ const CONFIG_FIELDS: &[&str] = &[
     "claim_headers_separator",
     "emit_mesh_request_principal_metadata",
     "allow_missing_token",
+    "cache_verified_tokens",
     "require_exp",
     "jwks_refresh_interval_secs",
     "jwks_max_stale_seconds",
@@ -648,6 +655,8 @@ impl JwksAuth {
             optional_bool(config_obj, "emit_mesh_request_principal_metadata")?.unwrap_or(false);
         let allow_missing_token =
             optional_bool(config_obj, "allow_missing_token")?.unwrap_or(false);
+        let cache_verified_tokens =
+            optional_bool(config_obj, "cache_verified_tokens")?.unwrap_or(true);
         // Only the mesh-managed RequestAuthentication instance (a reserved
         // plugin-config id operators cannot create) is expected to carry this.
         // Validation construction passes no id and stays quiet; a runtime
@@ -1052,6 +1061,9 @@ impl JwksAuth {
                 token_type_refusal_warned: AtomicBool::new(false),
                 clock_skew_seconds: provider_clock_skew_seconds,
                 validation,
+                verified_tokens: cache_verified_tokens
+                    .then(|| VerifiedTokens::new(provider_clock_skew_seconds))
+                    .flatten(),
                 claim_headers: provider_claim_headers,
                 claim_headers_separator: provider_claim_headers_separator,
                 output_claim_headers: provider_output_claim_headers,
@@ -1293,6 +1305,40 @@ impl JwksAuth {
             .collect()
     }
 
+    /// Per provider, whether `token` would be answered from the verified-token
+    /// cache right now. Test-only visibility for the invalidation contracts.
+    #[doc(hidden)]
+    pub fn verified_token_cached_for_test(&self, token: &str) -> Vec<bool> {
+        let digest = VerifiedTokens::digest(token);
+        let now = auth_flow::now_unix_seconds();
+        self.providers
+            .iter()
+            .map(|provider| {
+                let cached = || {
+                    provider.verified_tokens.as_ref()?.get(
+                        digest.as_ref()?,
+                        &trusted_keys(provider)?,
+                        now,
+                    )
+                };
+                cached().is_some()
+            })
+            .collect()
+    }
+
+    /// Verify `token` with the first provider and return the step that records
+    /// it, so a test can hold that step across a key refresh.
+    #[doc(hidden)]
+    pub fn verify_then_record_for_test(&self, token: &str) -> Option<impl FnOnce() + '_> {
+        let provider = self.providers.first()?;
+        let store = provider.jwks_store.load_full().as_ref().clone()?;
+        let keys = store.trusted_keys()?;
+        let claims = verify_with_provider(provider, token, &store, &keys)?;
+        let digest = VerifiedTokens::digest(token)?;
+        let now = auth_flow::now_unix_seconds();
+        Some(move || record_verified(provider, &digest, &claims, &keys, now))
+    }
+
     /// Per-provider process replay-lane capacities (`None` when DPoP is not
     /// required or the provider claims against the shared authority).
     /// Test-only visibility for default-contract regressions and for proving
@@ -1455,12 +1501,17 @@ impl JwksAuth {
     /// Each candidate from [`Self::candidate_provider_indices`] is verified at
     /// most once. Returns `Ok((claims, provider_index))` on the first
     /// successful validation, or `Err(status_code, body)` if none validates it.
+    ///
+    /// A candidate that verified this exact token before may answer from the
+    /// verified-token cache. Which candidates are asked, their order, and every
+    /// check after a candidate's answer are the same either way.
     async fn validate_token_for_providers(
         &self,
         token: &str,
         provider_indices: &[usize],
-    ) -> Result<(Value, usize), (u16, &'static str)> {
+    ) -> Result<(Arc<Value>, usize), (u16, &'static str)> {
         let candidates = self.candidate_provider_indices(token, provider_indices);
+        let mut digest = None;
         for &idx in candidates.as_slice() {
             let Some(prov) = self.providers.get(idx) else {
                 continue;
@@ -1471,7 +1522,13 @@ impl JwksAuth {
                     attempts.push(idx);
                 }
             }
-            if let Some(claims) = try_validate_with_provider(prov, token).await {
+            let digest = match prov.verified_tokens {
+                Some(_) => digest
+                    .get_or_insert_with(|| VerifiedTokens::digest(token))
+                    .as_ref(),
+                None => None,
+            };
+            if let Some(claims) = try_validate_with_provider(prov, token, digest).await {
                 // An issuer-less provider must not vouch for a token from a
                 // sender-constrained realm: that realm's own provider is tried
                 // first (pinned candidates precede issuer-less ones), so
@@ -2754,26 +2811,83 @@ where
 /// Try to validate a JWT against a single provider's current trusted JWKS.
 ///
 /// Key selection is the JWT header `kid` via
-/// [`verify_jwt_with_compiled_validation_and_header_typ`]: missing, empty, and
-/// unknown identifiers fail closed, and a matching `kid` binds verification to
-/// that one key. The provider's validation policy was compiled at
-/// construction; JWT `exp`/`nbf` use its `clock_skew_seconds` leeway, while
-/// DPoP `dpop_clock_skew` is a separate proof-validation contract.
+/// [`verify_jwt_with_trusted_keys`]: missing, empty, and unknown identifiers
+/// fail closed, and a matching `kid` binds verification to that one key. The
+/// provider's validation policy was compiled at construction; JWT `exp`/`nbf`
+/// use its `clock_skew_seconds` leeway, while DPoP `dpop_clock_skew` is a
+/// separate proof-validation contract.
 ///
 /// After signature, issuer, audience and time verification the provider also
 /// applies its token-type policy ([`token_type_refusal`]). A provider that
 /// refuses the token does not vouch for it, so the token falls through to the
 /// next candidate and, failing every one, to the generic 401.
-async fn try_validate_with_provider(provider: &JwksProvider, token: &str) -> Option<Value> {
+///
+/// `digest` names the token in [`JwksProvider::verified_tokens`]; without one
+/// the cache is not consulted. Only a token that passed all of the above can be
+/// retained there. Everything it passed is a function of the token, the key set,
+/// the provider's immutable policy, and the clock, so a hit re-reads the trusted
+/// key set (none once it is past its maximum stale age or withdrawn), requires
+/// that same set, and re-checks the time window ([`VerifiedTokens::get`]). Every
+/// check that depends on the request belongs in the caller, which runs it on a
+/// hit too.
+async fn try_validate_with_provider(
+    provider: &JwksProvider,
+    token: &str,
+    digest: Option<&TokenKey>,
+) -> Option<Arc<Value>> {
     let guard = provider.jwks_store.load();
     let store = guard.as_ref().as_ref()?;
+    let keys = store.trusted_keys()?;
+    let now = auth_flow::now_unix_seconds();
+    if let (Some(verified), Some(digest)) = (&provider.verified_tokens, digest)
+        && let Some(claims) = verified.get(digest, &keys, now)
+    {
+        return Some(claims);
+    }
+    let claims = verify_with_provider(provider, token, store, &keys)?;
+    if let Some(digest) = digest {
+        record_verified(provider, digest, &claims, &keys, now);
+    }
+    Some(claims)
+}
+
+/// The provider's current trusted key set.
+fn trusted_keys(provider: &JwksProvider) -> Option<Arc<HashMap<String, CachedJwk>>> {
+    provider.jwks_store.load().as_ref().as_ref()?.trusted_keys()
+}
+
+/// The full verification against `keys`, read from `store` for this request.
+fn verify_with_provider(
+    provider: &JwksProvider,
+    token: &str,
+    store: &JwksKeyStore,
+    keys: &HashMap<String, CachedJwk>,
+) -> Option<Arc<Value>> {
     let VerifiedJwt { claims, header_typ } =
-        verify_jwt_with_compiled_validation_and_header_typ(token, store, &provider.validation)?;
+        verify_jwt_with_trusted_keys(token, store, keys, &provider.validation)?;
     if let Some(reason) = token_type_refusal(provider, &claims, header_typ.as_deref()) {
         note_token_type_refusal(provider, reason);
         return None;
     }
-    Some(claims)
+    Some(Arc::new(claims))
+}
+
+/// Record a token `keys` verified, from its second verification on. A refresh
+/// may have replaced that key set in the meantime; recording the token then
+/// would displace what other requests already verified under the current one.
+fn record_verified(
+    provider: &JwksProvider,
+    digest: &TokenKey,
+    claims: &Arc<Value>,
+    keys: &Arc<HashMap<String, CachedJwk>>,
+    now: u64,
+) {
+    if let Some(verified) = &provider.verified_tokens
+        && verified_recently(digest)
+        && trusted_keys(provider).is_some_and(|current| Arc::ptr_eq(&current, keys))
+    {
+        verified.insert(digest, claims, keys, now);
+    }
 }
 
 /// Why a provider refuses a VERIFIED token for its token type, or `None`

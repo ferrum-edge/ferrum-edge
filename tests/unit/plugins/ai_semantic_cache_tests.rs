@@ -8,9 +8,11 @@ use ferrum_edge::_test_support::{
     ai_semantic_cache_expire_all_entries_for_test,
     ai_semantic_cache_expire_redis_quarantine_for_test, ai_semantic_cache_force_cleanup_for_test,
     ai_semantic_cache_force_vector_rebuild_budget_failure_for_test,
-    ai_semantic_cache_instance_id_for_test, ai_semantic_cache_maintenance_committed_for_test,
+    ai_semantic_cache_instance_id_for_test, ai_semantic_cache_keep_peer_copy_for_test,
+    ai_semantic_cache_lookup_in_memory_for_test, ai_semantic_cache_maintenance_committed_for_test,
     ai_semantic_cache_maintenance_handle_count_for_test,
     ai_semantic_cache_maintenance_staged_for_test, ai_semantic_cache_notify_cleanup_for_test,
+    ai_semantic_cache_peer_copies_for_test, ai_semantic_cache_peer_copy_for_test,
     ai_semantic_cache_redis_hit_verdict_for_test, ai_semantic_cache_redis_quarantine_cap_for_test,
     ai_semantic_cache_redis_quarantine_delete_failures_for_test,
     ai_semantic_cache_redis_quarantine_dial_permits_for_test,
@@ -23,12 +25,15 @@ use ferrum_edge::_test_support::{
     ai_semantic_cache_redis_quarantine_suppressed_for_test,
     ai_semantic_cache_redis_quarantine_suppressions_for_test,
     ai_semantic_cache_redis_quarantine_try_claim_for_test,
-    ai_semantic_cache_redis_quarantine_ttl_for_test, ai_semantic_cache_scope_key,
+    ai_semantic_cache_redis_quarantine_ttl_for_test,
+    ai_semantic_cache_redis_value_sealed_ago_for_test, ai_semantic_cache_scope_key,
     ai_semantic_cache_set_singleflight_wait_override_for_test,
     ai_semantic_cache_set_store_post_admit_hook_for_test,
     ai_semantic_cache_set_vector_index_rebuild_blocked_for_test,
+    ai_semantic_cache_shift_peer_copies_for_test,
     ai_semantic_cache_size_accounting_snapshot_for_test,
-    ai_semantic_cache_staging_metadata_key_for_test, ai_semantic_cache_vector_index_dirty_for_test,
+    ai_semantic_cache_staging_metadata_key_for_test, ai_semantic_cache_sweep_peer_copies_for_test,
+    ai_semantic_cache_vector_index_dirty_for_test,
     ai_semantic_cache_vector_snapshot_accounted_bytes_for_test,
     apply_buffered_request_body_normalization_before_before_proxy_for_test,
     rebuild_ai_semantic_cache_vector_index, set_ai_semantic_cache_embedding,
@@ -382,6 +387,12 @@ fn semantic_cache_schema_matches_constructor_admission() {
         (json!({"semantic_vector_max_candidates": 1025}), false),
         (json!({"max_entry_size_bytes": 16777217}), false),
         (json!({"max_total_size_bytes": 1073741825}), false),
+        (json!({"redis_local_copy_max_bytes": 0}), true),
+        (json!({"redis_local_copy_max_bytes": 1073741824}), true),
+        (json!({"redis_local_copy_max_bytes": 1073741825}), false),
+        (json!({"redis_local_copy_max_bytes": -1}), false),
+        (json!({"redis_local_copy_max_bytes": "1"}), false),
+        (json!({"redis_local_copy_max_bytes": null}), false),
         (
             json!({"semantic_embedding_auth_header": "bad header"}),
             false,
@@ -1020,6 +1031,7 @@ fn assert_constructor_debug_fields_withheld(config: Value) {
             "max_entries": "<redacted scalar>",
             "max_entry_size_bytes": "<redacted scalar>",
             "max_total_size_bytes": "<redacted scalar>",
+            "redis_local_copy_max_bytes": "<redacted scalar>",
             "include_model_in_key": "<redacted scalar>",
             "include_params_in_key": "<redacted scalar>",
             "scope_by_consumer": "<redacted scalar>",
@@ -7564,6 +7576,70 @@ async fn exact_key_isolates_one_proxy_id_across_namespaces() {
     );
 }
 
+/// A global or proxy-group instance outlives an edit of the proxy, so an answer
+/// from the old backend path must not be replayed for the new one.
+#[tokio::test]
+async fn exact_key_binds_how_the_route_builds_the_backend_request() {
+    let plugin = make_plugin(json!({ "ttl_seconds": 300, "scope_by_consumer": false }));
+    let ctx_for = |proxy: &ferrum_edge::config::types::Proxy| {
+        partition_ctx(Some(Arc::new(proxy.clone())), "127.0.0.1", None, &[])
+    };
+
+    let mut blue = create_test_proxy();
+    blue.backend_path = Some("/blue".to_string());
+    blue.upstream_id = Some("llm".to_string());
+    partition_store(&plugin, &mut ctx_for(&blue)).await;
+    assert!(
+        partition_is_hit(&plugin, &mut ctx_for(&blue)).await,
+        "an unchanged route must still hit"
+    );
+
+    let edit = |change: fn(&mut ferrum_edge::config::types::Proxy)| {
+        let mut proxy = blue.clone();
+        change(&mut proxy);
+        proxy
+    };
+    for (field, edited) in [
+        (
+            "backend_path",
+            edit(|p| p.backend_path = Some("/green".to_string())),
+        ),
+        (
+            "strip_listen_path",
+            edit(|p| p.strip_listen_path = !p.strip_listen_path),
+        ),
+        (
+            "preserve_host_header",
+            edit(|p| p.preserve_host_header = !p.preserve_host_header),
+        ),
+        (
+            "upstream_subset",
+            edit(|p| p.upstream_subset = Some("v2".to_string())),
+        ),
+        (
+            "dns_override",
+            edit(|p| p.dns_override = Some("192.0.2.7".to_string())),
+        ),
+        (
+            "backend_scheme",
+            edit(|p| p.backend_scheme = Some(ferrum_edge::config::types::BackendScheme::Https)),
+        ),
+        (
+            "backend_tls_client_cert_path",
+            edit(|p| p.resolved_tls.client_cert_path = Some("/etc/other.pem".to_string())),
+        ),
+        (
+            "backend_tls_refused",
+            edit(|p| p.resolved_tls.tls_refused = true),
+        ),
+    ] {
+        assert!(
+            !partition_is_hit(&plugin, &mut ctx_for(&edited)).await,
+            "an answer stored before an edit of {field} must not be replayed after it"
+        );
+    }
+}
+
 /// The raw query is backend-visible and was entirely unbound.
 #[tokio::test]
 async fn exact_key_isolates_query_only_differences() {
@@ -9843,4 +9919,893 @@ async fn staged_synthetic_stores_are_charged_against_the_byte_budget() {
         reserved,
         "publication must transfer, not duplicate, the reservation"
     );
+}
+
+// ── Exact lookup order in Redis mode: local map first ────────────────────────
+
+/// Counting single-endpoint RESP server: a byte keyspace, the connect screens,
+/// and every command the plugin sends.
+struct CountingRedis {
+    port: u16,
+    values: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+    commands: Arc<AtomicUsize>,
+    /// Closed to park cache reads after they arrive.
+    read_gate: Arc<tokio::sync::Semaphore>,
+    read_arrived: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CountingRedis {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl CountingRedis {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let values = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let commands = Arc::new(AtomicUsize::new(0));
+        let read_gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let read_arrived = Arc::new(tokio::sync::Notify::new());
+        let state = (
+            Arc::clone(&values),
+            Arc::clone(&commands),
+            Arc::clone(&read_gate),
+            Arc::clone(&read_arrived),
+        );
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let (values, commands, gate, arrived) = state.clone();
+                connections.spawn(async move {
+                    serve_counting_redis(stream, values, commands, gate, arrived).await;
+                });
+            }
+        });
+        Self {
+            port,
+            values,
+            commands,
+            read_gate,
+            read_arrived,
+            task,
+        }
+    }
+
+    fn commands(&self) -> usize {
+        self.commands.load(Ordering::SeqCst)
+    }
+
+    /// Waits until a lookup has asked Redis for its key.
+    async fn read_arrives(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.read_arrived.notified())
+            .await
+            .expect("a lookup that missed locally must send EXISTS to Redis");
+    }
+
+    fn plugin(&self, overrides: Value) -> AiSemanticCache {
+        let mut config = json!({
+            "sync_mode": "redis",
+            "redis_url": format!("redis://127.0.0.1:{}/0", self.port),
+            "redis_integrity_key": REDIS_INTEGRITY_KEY_FOR_TESTS,
+            // Command counts must not include background health probes.
+            "redis_health_check_interval_seconds": 3600,
+        });
+        for (key, value) in overrides.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        make_plugin(config)
+    }
+}
+
+async fn serve_counting_redis(
+    stream: tokio::net::TcpStream,
+    values: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+    commands: Arc<AtomicUsize>,
+    read_gate: Arc<tokio::sync::Semaphore>,
+    read_arrived: Arc<tokio::sync::Notify>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    async fn read_args(
+        reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    ) -> std::io::Result<Vec<Vec<u8>>> {
+        async fn read_length(
+            reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+        ) -> std::io::Result<usize> {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(line[1..].trim_end().parse().unwrap())
+        }
+        let count = read_length(reader).await?;
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            let length = read_length(reader).await?;
+            let mut value = vec![0; length + 2];
+            reader.read_exact(&mut value).await?;
+            value.truncate(length);
+            args.push(value);
+        }
+        Ok(args)
+    }
+
+    fn apply(values: &std::sync::Mutex<HashMap<String, Vec<u8>>>, args: &[Vec<u8>]) -> Vec<u8> {
+        fn bulk(value: &[u8]) -> Vec<u8> {
+            let mut reply = format!("${}\r\n", value.len()).into_bytes();
+            reply.extend_from_slice(value);
+            reply.extend_from_slice(b"\r\n");
+            reply
+        }
+        let text = |index: usize| String::from_utf8_lossy(&args[index]).into_owned();
+        let mut values = values.lock().unwrap();
+        match text(0).to_ascii_uppercase().as_str() {
+            "PING" => b"+PONG\r\n".to_vec(),
+            "INFO" => bulk(b"# Cluster\r\ncluster_enabled:0\r\n"),
+            "EXISTS" => format!(":{}\r\n", usize::from(values.contains_key(&text(1)))).into_bytes(),
+            "STRLEN" => format!(":{}\r\n", values.get(&text(1)).map_or(0, Vec::len)).into_bytes(),
+            // The cache always reads from offset 0 with an end past the value.
+            "GETRANGE" => bulk(values.get(&text(1)).map_or(&[][..], Vec::as_slice)),
+            "SET" => {
+                values.insert(text(1), args[2].clone());
+                b"+OK\r\n".to_vec()
+            }
+            "EXPIRE" => b":1\r\n".to_vec(),
+            _ => b"+OK\r\n".to_vec(),
+        }
+    }
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let mut queued: Option<Vec<Vec<Vec<u8>>>> = None;
+    while let Ok(args) = read_args(&mut reader).await {
+        commands.fetch_add(1, Ordering::SeqCst);
+        let command = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+        if command == "EXISTS" {
+            read_arrived.notify_one();
+            drop(read_gate.acquire().await.unwrap());
+        }
+        let reply = match command.as_str() {
+            "MULTI" => {
+                queued = Some(Vec::new());
+                b"+OK\r\n".to_vec()
+            }
+            "EXEC" => {
+                let members = queued.take().unwrap_or_default();
+                let mut reply = format!("*{}\r\n", members.len()).into_bytes();
+                for member in &members {
+                    reply.extend_from_slice(&apply(&values, member));
+                }
+                reply
+            }
+            _ => match queued.as_mut() {
+                Some(members) => {
+                    members.push(args);
+                    b"+QUEUED\r\n".to_vec()
+                }
+                None => apply(&values, &args),
+            },
+        };
+        if write_half.write_all(&reply).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn hit_body(result: &PluginResult) -> Option<&[u8]> {
+    match result {
+        PluginResult::RejectBinary {
+            status_code: 200,
+            body,
+            headers,
+        } => {
+            assert_eq!(
+                headers.get("x-ai-cache-status").map(String::as_str),
+                Some("HIT")
+            );
+            Some(body.as_ref())
+        }
+        _ => None,
+    }
+}
+
+const ORDER_REQUEST: &str =
+    r#"{"model":"gpt-4o","messages":[{"role":"user","content":"lookup order"}]}"#;
+const ORDER_RESPONSE: &[u8] = br#"{"answer":"stored"}"#;
+
+/// A fresh entry this process stored answers without a single Redis command. A
+/// lookup it cannot answer still reads Redis.
+#[tokio::test]
+async fn redis_mode_local_exact_hit_issues_no_redis_command() {
+    let redis = CountingRedis::start().await;
+    let plugin = redis.plugin(json!({}));
+    store_response(&plugin, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    assert_eq!(
+        redis.values.lock().unwrap().len(),
+        1,
+        "the store must also reach Redis"
+    );
+
+    let before = redis.commands();
+    let (ctx, result) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert_eq!(staged_status(&plugin, &ctx), Some("HIT"));
+    assert!(!has_staged_cache_key(&plugin, &ctx));
+    assert_eq!(redis.commands(), before, "a local hit must not touch Redis");
+
+    let other = ORDER_REQUEST.replace("lookup order", "another prompt");
+    let (_, result) = run_lookup(&plugin, &other, None).await;
+    assert!(matches!(result, PluginResult::Continue));
+    assert!(redis.commands() > before, "a local miss must read Redis");
+}
+
+/// A local miss still finds an entry only a peer stored, and an exact Redis hit
+/// still precedes the embedding call and the semantic lookup.
+#[tokio::test]
+async fn redis_mode_local_miss_finds_a_peer_entry_before_semantic_lookup() {
+    let redis = CountingRedis::start().await;
+    let embeddings = MockServer::start().await;
+    mount_embedding_mock(&embeddings, 0).await;
+    let writer = redis.plugin(json!({}));
+    store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+
+    let reader = redis.plugin(semantic_config(&embeddings));
+    let before = redis.commands();
+    let (ctx, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert_eq!(staged_match(&reader, &ctx), None, "an exact hit");
+    assert!(redis.commands() > before);
+}
+
+/// When Redis holds another valid answer for the same key, the gateway that
+/// stored its own keeps serving that one until it expires. A gateway that
+/// stored neither reads Redis on every hit, so it follows Redis at once.
+#[tokio::test]
+async fn redis_mode_local_answer_wins_until_it_expires() {
+    const PEER_RESPONSE: &[u8] = br#"{"answer":"stored by a peer"}"#;
+    let redis = CountingRedis::start().await;
+    let owner = redis.plugin(json!({}));
+    store_response(&owner, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    redis.values.lock().unwrap().clear();
+    let peer = redis.plugin(json!({}));
+    store_response(&peer, ORDER_REQUEST, None, PEER_RESPONSE).await;
+    assert_eq!(redis.values.lock().unwrap().len(), 1);
+
+    let before = redis.commands();
+    let (_, result) = run_lookup(&owner, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert_eq!(redis.commands(), before, "a local hit must not touch Redis");
+
+    let reader = redis.plugin(json!({}));
+    for _ in 0..2 {
+        let before = redis.commands();
+        let (_, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+        assert_eq!(hit_body(&result), Some(PEER_RESPONSE));
+        assert!(redis.commands() > before, "a peer entry is not copied");
+    }
+
+    ai_semantic_cache_expire_all_entries_for_test(&owner);
+    let (_, result) = run_lookup(&owner, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(PEER_RESPONSE));
+}
+
+/// An expired local entry is not served; the lookup falls through to Redis.
+#[tokio::test]
+async fn redis_mode_expired_local_entry_falls_through_to_redis() {
+    let redis = CountingRedis::start().await;
+    let plugin = redis.plugin(json!({}));
+    store_response(&plugin, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+
+    ai_semantic_cache_expire_all_entries_for_test(&plugin);
+    let before = redis.commands();
+    let (_, result) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert!(redis.commands() > before);
+
+    ai_semantic_cache_expire_all_entries_for_test(&plugin);
+    redis.values.lock().unwrap().clear();
+    let (_, result) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+    assert!(
+        matches!(result, PluginResult::Continue),
+        "an entry expired here and absent from Redis is a miss"
+    );
+}
+
+/// A lookup that missed locally and is waiting for Redis is still answered by
+/// an entry a concurrent request stores in the meantime, as it was when Redis
+/// was read before the local map.
+#[tokio::test]
+async fn redis_mode_store_during_the_redis_read_still_hits() {
+    let redis = CountingRedis::start().await;
+    let plugin = Arc::new(redis.plugin(json!({"redis_pool_size": 1})));
+
+    let (mut store_ctx, result) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+    assert!(matches!(result, PluginResult::Continue));
+    redis.read_arrives().await;
+
+    let gate = Arc::clone(&redis.read_gate).acquire_owned().await.unwrap();
+    let waiting_plugin = Arc::clone(&plugin);
+    let waiting =
+        tokio::spawn(async move { run_lookup(&waiting_plugin, ORDER_REQUEST, None).await });
+    redis.read_arrives().await;
+
+    // The local store completes at once; its Redis write queues behind the
+    // parked read, which therefore reports the key as absent.
+    let storing_plugin = Arc::clone(&plugin);
+    let storing = tokio::spawn(async move {
+        storing_plugin
+            .on_final_response_body(&mut store_ctx, 200, &json_request_headers(), ORDER_RESPONSE)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while plugin.tracked_keys_count() != Some(1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the concurrent response must be stored locally");
+    drop(gate);
+
+    let (_, result) = waiting.await.unwrap();
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    storing.await.unwrap();
+}
+
+// ── In-memory copies of Redis hits (`redis_local_copy_max_bytes`) ────────────
+
+/// A gateway that keeps copies, unless `overrides` says otherwise.
+fn copying_plugin(redis: &CountingRedis, overrides: Value) -> AiSemanticCache {
+    let mut config = json!({"redis_local_copy_max_bytes": 1_048_576});
+    for (key, value) in overrides.as_object().unwrap() {
+        config[key] = value.clone();
+    }
+    redis.plugin(config)
+}
+
+fn copies_kept(plugin: &AiSemanticCache) -> u64 {
+    ai_semantic_cache_peer_copies_for_test(plugin).unwrap().0
+}
+
+fn prompt(text: &str) -> String {
+    json!({"model": "gpt-4o", "messages": [{"role": "user", "content": text}]}).to_string()
+}
+
+fn answer(size: usize) -> Vec<u8> {
+    serde_json::to_vec(&json!({"answer": "x".repeat(size)})).unwrap()
+}
+
+/// Whether a lookup is a hit, and how many Redis commands it cost.
+async fn hit_and_commands(
+    redis: &CountingRedis,
+    plugin: &AiSemanticCache,
+    request: &str,
+) -> (bool, usize) {
+    let before = redis.commands();
+    let (_, result) = run_lookup(plugin, request, None).await;
+    (hit_body(&result).is_some(), redis.commands() - before)
+}
+
+/// Replace every Redis value with one a trusted peer sealed `seconds_ago`.
+fn reseal_redis_values(redis: &CountingRedis, writer: &AiSemanticCache, seconds_ago: u64) {
+    for (key, value) in redis.values.lock().unwrap().iter_mut() {
+        *value = ai_semantic_cache_redis_value_sealed_ago_for_test(
+            writer,
+            key,
+            &json_request_headers(),
+            ORDER_RESPONSE,
+            seconds_ago,
+        )
+        .unwrap();
+    }
+}
+
+/// Park the first admission of a copy after its Redis read, run `meanwhile`,
+/// then let it publish. Returns the parked lookup's result.
+async fn with_parked_admission<F: Future<Output = ()>>(
+    plugin: &Arc<AiSemanticCache>,
+    meanwhile: impl FnOnce() -> F,
+) -> PluginResult {
+    let (parked_tx, parked_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let resume_rx = std::sync::Mutex::new(Some(resume_rx));
+    ai_semantic_cache_set_store_post_admit_hook_for_test(
+        plugin,
+        Some(Arc::new(move || {
+            let Some(resume) = resume_rx.lock().unwrap().take() else {
+                return;
+            };
+            parked_tx.send(()).unwrap();
+            resume.recv_timeout(Duration::from_secs(10)).unwrap();
+        })),
+    );
+    // On a thread of its own: parking a runtime worker would also park the
+    // tasks queued on it, which `meanwhile` may wait for.
+    let (parked_plugin, runtime) = (Arc::clone(plugin), tokio::runtime::Handle::current());
+    let lookup = std::thread::spawn(move || {
+        runtime
+            .block_on(run_lookup(&parked_plugin, ORDER_REQUEST, None))
+            .1
+    });
+    tokio::task::spawn_blocking(move || parked_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .unwrap();
+    meanwhile().await;
+    resume_tx.send(()).unwrap();
+    let result = tokio::task::spawn_blocking(move || lookup.join().unwrap())
+        .await
+        .unwrap();
+    ai_semantic_cache_set_store_post_admit_hook_for_test(plugin, None);
+    result
+}
+
+/// Copies need Redis mode and a nonzero budget. The schema test above covers
+/// which values are accepted.
+#[tokio::test]
+async fn peer_copies_are_opt_in() {
+    let redis = CountingRedis::start().await;
+    let local = make_plugin(json!({"redis_local_copy_max_bytes": 1024}));
+    let unset = redis.plugin(json!({}));
+    let zero = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": 0}));
+    for plugin in [local, unset, zero] {
+        assert_eq!(ai_semantic_cache_peer_copies_for_test(&plugin), None);
+    }
+    assert_eq!(copies_kept(&copying_plugin(&redis, json!({}))), 0);
+}
+
+/// A Redis hit is kept in memory: repeats cost no Redis command, and nothing is
+/// charged to the budget of this gateway's own entries.
+#[tokio::test]
+async fn peer_copy_answers_repeats_without_redis() {
+    let redis = CountingRedis::start().await;
+    let writer = redis.plugin(json!({}));
+    store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+
+    let reader = copying_plugin(&redis, json!({}));
+    let (hit, commands) = hit_and_commands(&redis, &reader, ORDER_REQUEST).await;
+    assert!(hit && commands > 0);
+    let before = redis.commands();
+    let (ctx, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert_eq!(staged_status(&reader, &ctx), Some("HIT"));
+    assert_eq!(redis.commands(), before);
+    assert_eq!(ai_semantic_cache_cache_budget_used_for_test(&reader), 0);
+}
+
+/// The limit holds as soon as the lookups that filled the copies returned.
+#[tokio::test]
+async fn peer_copies_stay_within_their_budget() {
+    const BUDGET: u64 = 100_000;
+    let redis = CountingRedis::start().await;
+    let writer = redis.plugin(json!({}));
+    let reader = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": BUDGET}));
+    for i in 0..8 {
+        let request = prompt(&format!("budget {i}"));
+        store_response(&writer, &request, None, &answer(20_000)).await;
+    }
+    for i in 0..8 {
+        let request = prompt(&format!("budget {i}"));
+        assert!(hit_and_commands(&redis, &reader, &request).await.0);
+        let (copies, bytes, _) = ai_semantic_cache_peer_copies_for_test(&reader).unwrap();
+        assert!(copies >= 1);
+        assert!(bytes <= BUDGET, "{copies} copies hold {bytes} bytes");
+    }
+}
+
+const COPY_LIFETIME: Duration = Duration::from_secs(60);
+
+fn keep_copy(plugin: &AiSemanticCache, key: &str, body: &'static [u8]) {
+    ai_semantic_cache_keep_peer_copy_for_test(plugin, key, body, COPY_LIFETIME, || {});
+}
+
+fn body_in_memory(plugin: &AiSemanticCache, key: &str) -> Option<bytes::Bytes> {
+    ai_semantic_cache_lookup_in_memory_for_test(plugin, key, || {})
+}
+
+/// An entry over the limit is refused before anything is copied, and before it
+/// takes the turn of one that fits.
+#[tokio::test]
+async fn overweight_peer_copy_is_refused_before_it_is_made() {
+    static BODY: [u8; 20_000] = [b'x'; 20_000];
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": 10_000}));
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&admissions);
+    ai_semantic_cache_set_store_post_admit_hook_for_test(
+        &plugin,
+        Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+    keep_copy(&plugin, "large", &BODY);
+    assert_eq!(admissions.load(Ordering::SeqCst), 0);
+    assert_eq!(body_in_memory(&plugin, "large"), None);
+    keep_copy(&plugin, "small", &BODY[..1000]);
+    assert_eq!(admissions.load(Ordering::SeqCst), 1);
+    assert!(body_in_memory(&plugin, "small").is_some());
+}
+
+/// While one admission has not evicted yet, another is skipped, so the excess is
+/// one entry. The skipped one succeeds on its next try.
+#[tokio::test]
+async fn concurrent_peer_copy_admissions_exceed_the_limit_by_one_entry() {
+    static BODY: [u8; 20_000] = [b'x'; 20_000];
+    const LIMIT: u64 = 50_000;
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": LIMIT}));
+    let bytes = || ai_semantic_cache_peer_copies_for_test(&plugin).unwrap().1;
+    keep_copy(&plugin, "key-1", &BODY);
+    let entry = bytes();
+    keep_copy(&plugin, "key-2", &BODY);
+    let before = bytes();
+    assert_eq!(before, 2 * entry);
+
+    ai_semantic_cache_keep_peer_copy_for_test(&plugin, "key-3", &BODY, COPY_LIFETIME, || {
+        keep_copy(&plugin, "key-4", &BODY);
+        assert_eq!(body_in_memory(&plugin, "key-4"), None);
+        assert_eq!(bytes(), before + entry);
+    });
+    assert!(bytes() <= LIMIT);
+
+    let roomy = copying_plugin(&redis, json!({}));
+    ai_semantic_cache_keep_peer_copy_for_test(&roomy, "a", &BODY, COPY_LIFETIME, || {
+        keep_copy(&roomy, "b", &BODY);
+    });
+    assert_eq!(body_in_memory(&roomy, "b"), None);
+    keep_copy(&roomy, "b", &BODY);
+    assert!(body_in_memory(&roomy, "b").is_some());
+}
+
+/// An evicted copy counts until its memory is freed, which is some time after the
+/// cache let go of it: what is allocated exceeds the limit by at most one entry,
+/// however fast large answers follow each other. Copies are still made.
+#[tokio::test]
+async fn evicted_peer_copies_count_until_their_memory_is_freed() {
+    static BODY: [u8; 20_000] = [b'x'; 20_000];
+    const LIMIT: u64 = 50_000;
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": LIMIT}));
+    keep_copy(&plugin, "key-000000", &BODY);
+    let entry = ai_semantic_cache_peer_copies_for_test(&plugin).unwrap().1;
+    let mut copies = vec![ai_semantic_cache_peer_copy_for_test(&plugin, "key-000000").unwrap()];
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    for i in 1.. {
+        if copies.len() == 20 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "copies must be made");
+        let key = format!("key-{i:06}");
+        ai_semantic_cache_keep_peer_copy_for_test(&plugin, &key, &BODY, COPY_LIFETIME, || {
+            copies.push(ai_semantic_cache_peer_copy_for_test(&plugin, &key).unwrap());
+            let allocated = copies.iter().filter(|copy| copy.strong_count() > 0).count() as u64;
+            assert!(allocated * entry <= LIMIT + entry, "{allocated} allocated");
+        });
+        std::thread::yield_now();
+    }
+}
+
+/// A local store that removes a copy just as it replaces an expired one of
+/// another size leaves the total right: what fits is still accepted, and what is
+/// kept stays within the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_store_during_a_refresh_keeps_the_peer_copy_total() {
+    static BODY: [u8; 50_000] = [b'x'; 50_000];
+    const LIMIT: u64 = 100_000;
+    for (expired, refreshed) in [(50_000, 100), (100, 50_000)] {
+        let redis = CountingRedis::start().await;
+        let plugin = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": LIMIT}));
+        let kept = || ai_semantic_cache_peer_copies_for_test(&plugin).unwrap().1;
+        let (mut store_ctx, _) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+        let staged = staged_cache_key_value(&plugin, &store_ctx);
+        let key = staged.unwrap().to_string();
+        let runtime = tokio::runtime::Handle::current();
+
+        keep_copy(&plugin, "other", &BODY[..30_000]);
+        let other = kept();
+        let old = &BODY[..expired];
+        ai_semantic_cache_keep_peer_copy_for_test(&plugin, &key, old, Duration::ZERO, || {});
+        assert!(kept() > other);
+        let new = &BODY[..refreshed];
+        ai_semantic_cache_keep_peer_copy_for_test(&plugin, &key, new, COPY_LIFETIME, || {
+            assert!(ai_semantic_cache_peer_copy_for_test(&plugin, &key).is_some());
+            let headers = json_request_headers();
+            let store =
+                plugin.on_final_response_body(&mut store_ctx, 200, &headers, ORDER_RESPONSE);
+            tokio::task::block_in_place(|| runtime.block_on(store));
+            assert!(ai_semantic_cache_peer_copy_for_test(&plugin, &key).is_none());
+        });
+        assert_eq!(kept(), other);
+
+        keep_copy(&plugin, "fits", &BODY[..40_000]);
+        assert!(body_in_memory(&plugin, "fits").is_some(), "{expired} bytes");
+        keep_copy(&plugin, "too much", &BODY[..40_000]);
+        assert!(kept() <= LIMIT, "{} bytes kept", kept());
+    }
+}
+
+/// Neither a lookup nor the sweep that found an expired copy removes the fresh
+/// one that replaces it, and an expired copy does not keep a fresh one out.
+#[tokio::test]
+async fn expired_peer_copy_gives_way_to_a_fresh_one() {
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({}));
+    let expired = |key: &str| {
+        ai_semantic_cache_keep_peer_copy_for_test(&plugin, key, b"old", Duration::ZERO, || {});
+    };
+    expired("looked up");
+    let found = ai_semantic_cache_lookup_in_memory_for_test(&plugin, "looked up", || {
+        keep_copy(&plugin, "looked up", b"new");
+    });
+    assert_eq!(found, None);
+    let kept = body_in_memory(&plugin, "looked up");
+    assert_eq!(kept.as_deref(), Some(&b"new"[..]));
+
+    expired("swept");
+    let replaced = std::sync::Mutex::new(None);
+    ai_semantic_cache_sweep_peer_copies_for_test(&plugin, || {
+        keep_copy(&plugin, "swept", b"new");
+        *replaced.lock().unwrap() = Some(body_in_memory(&plugin, "swept"));
+    });
+    let replaced = replaced.lock().unwrap().take();
+    assert_eq!(replaced, Some(body_in_memory(&plugin, "swept")));
+    keep_copy(&plugin, "swept", b"new");
+    assert!(body_in_memory(&plugin, "swept").is_some());
+}
+
+/// A copy keeps the deadline from when its Redis entry was judged, even if the
+/// clock stepped back before the copy was made.
+#[tokio::test]
+async fn peer_copy_deadline_survives_a_clock_step_before_admission() {
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({}));
+    let remaining = Duration::from_millis(300);
+    ai_semantic_cache_keep_peer_copy_for_test(&plugin, "key", b"body", remaining, || {});
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(body_in_memory(&plugin, "key"), None);
+}
+
+/// Copies nobody repeats do not keep out one in demand, or push it out.
+#[tokio::test]
+async fn full_peer_copies_keep_the_one_in_demand() {
+    let redis = CountingRedis::start().await;
+    let writer = redis.plugin(json!({}));
+    let reader = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": 100_000}));
+    let hot = prompt("hot");
+    store_response(&writer, &hot, None, &answer(20_000)).await;
+    let cold = |i: usize| prompt(&format!("cold {i}"));
+    for i in 0..24 {
+        store_response(&writer, &cold(i), None, &answer(20_000)).await;
+    }
+    for i in 0..4 {
+        assert!(hit_and_commands(&redis, &reader, &cold(i)).await.0);
+    }
+    let mut lookups = 0;
+    while hit_and_commands(&redis, &reader, &hot).await != (true, 0) {
+        lookups += 1;
+        assert!(lookups < 20, "a repeated entry must get in");
+    }
+    for i in 4..24 {
+        assert!(hit_and_commands(&redis, &reader, &cold(i)).await.0);
+    }
+    assert_eq!(hit_and_commands(&redis, &reader, &hot).await, (true, 0));
+}
+
+/// A local store of the same key removes an existing copy, and a copy whose
+/// admission was under way does not appear beside the local entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_store_of_the_same_key_removes_the_peer_copy() {
+    const PEER: &[u8] = br#"{"answer":"peer"}"#;
+    for store_during_admission in [false, true] {
+        let redis = CountingRedis::start().await;
+        let reader = Arc::new(copying_plugin(&redis, json!({})));
+        let (mut store_ctx, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+        assert!(matches!(result, PluginResult::Continue));
+        let writer = redis.plugin(json!({}));
+        store_response(&writer, ORDER_REQUEST, None, PEER).await;
+
+        let headers = json_request_headers();
+        let result = if store_during_admission {
+            with_parked_admission(&reader, || async {
+                reader
+                    .on_final_response_body(&mut store_ctx, 200, &headers, ORDER_RESPONSE)
+                    .await;
+            })
+            .await
+        } else {
+            let (_, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+            assert_eq!(copies_kept(&reader), 1);
+            reader
+                .on_final_response_body(&mut store_ctx, 200, &headers, ORDER_RESPONSE)
+                .await;
+            result
+        };
+        assert_eq!(hit_body(&result), Some(PEER));
+        assert_eq!(copies_kept(&reader), 0, "during={store_during_admission}");
+        let (_, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+        assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    }
+}
+
+/// An admission that read an older answer does not replace a fresh copy that
+/// another request published in the meantime.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_admission_does_not_replace_a_fresh_peer_copy() {
+    const NEWER: &[u8] = br#"{"answer":"newer"}"#;
+    let redis = CountingRedis::start().await;
+    let writer = redis.plugin(json!({}));
+    store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    let reader = Arc::new(copying_plugin(&redis, json!({})));
+
+    let result = with_parked_admission(&reader, || async {
+        redis.values.lock().unwrap().clear();
+        let later = redis.plugin(json!({}));
+        store_response(&later, ORDER_REQUEST, None, NEWER).await;
+        let (_, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+        assert_eq!(hit_body(&result), Some(NEWER));
+    })
+    .await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    let before = redis.commands();
+    let (_, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(NEWER));
+    assert_eq!(redis.commands(), before);
+}
+
+/// A lookup whose Redis read found nothing is answered by a copy that another
+/// request published while it waited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn peer_copy_published_during_the_redis_read_still_hits() {
+    let redis = CountingRedis::start().await;
+    let writer = redis.plugin(json!({}));
+    store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    let reader = Arc::new(copying_plugin(&redis, json!({})));
+
+    let waiting = Arc::new(std::sync::Mutex::new(None));
+    let result = with_parked_admission(&reader, || async {
+        // Forget the notifications of the reads so far.
+        let _ = tokio::time::timeout(Duration::from_millis(1), redis.read_arrived.notified()).await;
+        redis.values.lock().unwrap().clear();
+        let gate = Arc::clone(&redis.read_gate).acquire_owned().await.unwrap();
+        let second = Arc::clone(&reader);
+        let lookup = tokio::spawn(async move { run_lookup(&second, ORDER_REQUEST, None).await.1 });
+        redis.read_arrives().await;
+        *waiting.lock().unwrap() = Some((gate, lookup));
+    })
+    .await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert_eq!(copies_kept(&reader), 1);
+    let (gate, lookup) = waiting.lock().unwrap().take().unwrap();
+    drop(gate);
+    assert_eq!(hit_body(&lookup.await.unwrap()), Some(ORDER_RESPONSE));
+}
+
+/// An HNSW point of an expired local entry never resolves to a copy under the
+/// same key.
+#[tokio::test]
+async fn stale_vector_point_never_resolves_to_a_peer_copy() {
+    let redis = CountingRedis::start().await;
+    let embeddings = MockServer::start().await;
+    mount_fixed_embedding(&embeddings).await;
+    let reader = copying_plugin(&redis, semantic_config(&embeddings));
+    store_response(&reader, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    let similar = prompt("lookup order, please");
+    let (ctx, result) = run_lookup(&reader, &similar, None).await;
+    assert!(matches!(result, PluginResult::RejectBinary { .. }));
+    assert_eq!(staged_match(&reader, &ctx), Some("semantic"));
+
+    ai_semantic_cache_set_vector_index_rebuild_blocked_for_test(&reader, true);
+    ai_semantic_cache_expire_all_entries_for_test(&reader);
+    let (hit, commands) = hit_and_commands(&redis, &reader, ORDER_REQUEST).await;
+    assert!(hit && commands > 0);
+    assert_eq!(copies_kept(&reader), 1);
+
+    let (_, result) = run_lookup(&reader, &similar, None).await;
+    assert!(
+        matches!(result, PluginResult::Continue),
+        "a copy must stay exact-only"
+    );
+}
+
+/// A lookup that sees a copy expired by wall clock drops it, so the clock
+/// stepping back does not revive it.
+#[tokio::test]
+async fn peer_copy_expired_by_a_clock_step_stays_expired() {
+    let redis = CountingRedis::start().await;
+    let writer = redis.plugin(json!({}));
+    store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    let reader = copying_plugin(&redis, json!({}));
+    assert!(hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
+    redis.values.lock().unwrap().clear();
+    assert_eq!(
+        hit_and_commands(&redis, &reader, ORDER_REQUEST).await,
+        (true, 0)
+    );
+
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, -300, Duration::ZERO);
+    assert!(!hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, 300, Duration::ZERO);
+    assert!(!hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
+}
+
+/// The clock stepping back cannot extend a copy past the lifetime that was left
+/// when Redis was read.
+#[tokio::test]
+async fn peer_copy_lifetime_is_bounded_by_elapsed_time() {
+    let redis = CountingRedis::start().await;
+    let writer = redis.plugin(json!({"ttl_seconds": 600}));
+    store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    reseal_redis_values(&redis, &writer, 200);
+    let reader = copying_plugin(&redis, json!({"ttl_seconds": 600}));
+    assert!(hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
+    redis.values.lock().unwrap().clear();
+
+    // 200 seconds back: by wall clock the copy is as fresh as when it was
+    // stored, but only 400 seconds were left when Redis was read.
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, 200, Duration::from_secs(300));
+    assert_eq!(
+        hit_and_commands(&redis, &reader, ORDER_REQUEST).await,
+        (true, 0)
+    );
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, 0, Duration::from_secs(150));
+    assert!(!hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
+
+    // The expired copy does not stand in the way of the next one.
+    let later = redis.plugin(json!({"ttl_seconds": 600}));
+    store_response(&later, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    assert!(hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
+    let repeat = hit_and_commands(&redis, &reader, ORDER_REQUEST).await;
+    assert_eq!(repeat, (true, 0));
+}
+
+/// A copy lives for the READER's `ttl_seconds` after the seal: a longer one can
+/// outlive the writer's Redis key, which the envelope does not reveal
+/// (documented), a shorter one ends before it.
+#[tokio::test]
+async fn peer_copy_lifetime_follows_the_readers_ttl() {
+    let redis = CountingRedis::start().await;
+    let writer = redis.plugin(json!({"ttl_seconds": 300}));
+    store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    reseal_redis_values(&redis, &writer, 100);
+    let shorter = copying_plugin(&redis, json!({"ttl_seconds": 200}));
+    let longer = copying_plugin(&redis, json!({"ttl_seconds": 600}));
+    for reader in [&shorter, &longer] {
+        assert!(hit_and_commands(&redis, reader, ORDER_REQUEST).await.0);
+        // 250 seconds later the writer's key is gone from Redis.
+        ai_semantic_cache_shift_peer_copies_for_test(reader, -250, Duration::ZERO);
+    }
+    redis.values.lock().unwrap().clear();
+    assert!(!hit_and_commands(&redis, &shorter, ORDER_REQUEST).await.0);
+    assert_eq!(
+        hit_and_commands(&redis, &longer, ORDER_REQUEST).await,
+        (true, 0)
+    );
+    ai_semantic_cache_shift_peer_copies_for_test(&longer, -250, Duration::ZERO);
+    assert!(!hit_and_commands(&redis, &longer, ORDER_REQUEST).await.0);
+}
+
+/// Without any request, the lifecycle-owned cleanup worker reclaims expired
+/// copies.
+#[tokio::test]
+async fn cleanup_worker_reclaims_expired_peer_copies() {
+    let redis = CountingRedis::start().await;
+    let writer = redis.plugin(json!({"ttl_seconds": 600}));
+    store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    let reader = copying_plugin(&redis, json!({"ttl_seconds": 600}));
+    assert!(hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
+    let entries = || ai_semantic_cache_peer_copies_for_test(&reader).unwrap().2;
+    ai_semantic_cache_shift_peer_copies_for_test(&reader, -900, Duration::ZERO);
+    assert_eq!(entries(), 1);
+    reader.start_background_tasks().unwrap();
+    reader.commit_background_tasks();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while entries() != 0 {
+            ai_semantic_cache_notify_cleanup_for_test(&reader);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the cleanup worker must reclaim expired copies");
 }

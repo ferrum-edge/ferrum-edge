@@ -2742,6 +2742,13 @@ fn resolve_udp_session_epoch_view<'e>(
         .ok_or_else(|| {
             anyhow::anyhow!("Proxy {resolved_namespace}/{resolved_proxy_id} not found")
         })?;
+    // An edit can turn this proxy into an HTTP or TCP proxy while the listener
+    // still runs; open no session to the backend of the new proxy.
+    if !proxy.effective_scheme().is_udp() {
+        return Err(anyhow::anyhow!(
+            "Proxy {resolved_namespace}/{resolved_proxy_id} is no longer a UDP proxy"
+        ));
+    }
     let plugins =
         epoch
             .plugin_cache
@@ -7044,12 +7051,13 @@ async fn start_dtls_frontend_listener(
                     let epoch = handler_request_epoch.load();
                     let Some(proxy) = epoch
                         .proxy_by_namespaced_id(&handler_proxy_namespace, &handler_proxy_id)
+                        .filter(|proxy| proxy.effective_scheme().is_udp())
                     else {
                         client_conn.close().await;
                         warn!(
                             namespace = %handler_proxy_namespace,
                             proxy_id = %handler_proxy_id,
-                            "DTLS listener proxy no longer exists in request epoch"
+                            "DTLS listener proxy no longer exists as a UDP proxy in request epoch"
                         );
                         return;
                     };

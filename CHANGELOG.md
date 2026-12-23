@@ -7,6 +7,197 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`ai_semantic_cache` can keep in-memory copies of entries read from Redis.**
+  The new `redis_local_copy_max_bytes` (default `0`, off; at most 1 GiB) sets a
+  memory limit for them, on top of `max_total_size_bytes`. It helps when several
+  gateways share one Redis and see the same prompts repeatedly: a repeat of an
+  entry another gateway stored then needs no Redis round trip. A copy is served
+  until this gateway's `ttl_seconds` after the entry was stored, even if its
+  Redis key is deleted or replaced in the meantime.
+
+### Changed
+
+- **`ai_semantic_cache` in Redis mode answers from local memory first.** An
+  exact lookup read Redis on every request, even when this process had stored
+  the entry itself, and used its local copy only when Redis supplied none. It now
+  reads Redis only when there is no fresh local entry. This helps repeats served
+  by the gateway that stored the response; an entry stored by another gateway is
+  still read from Redis on every hit by default. `ttl_seconds` and the Redis
+  format are unchanged; the keys change for another reason, see #8232 below. If
+  you replace a key in Redis, the gateway that stored the entry keeps serving
+  its own answer until `ttl_seconds` ends, the entry is evicted, a configuration
+  change rebuilds the plugin or the gateway restarts.
+  Likewise, two gateways that store the same key at about the same time each
+  serve their own answer; before, both served the one written to Redis last.
+- **HTTP over TLS sends large bodies in fewer write calls.** rustls takes at
+  most 64 KiB from one write by default. A full HTTP/2 batch with its frame
+  headers is a few bytes larger, so its last bytes left in a write call of their
+  own. The limit is now 80 KiB on client-facing HTTPS and on the backend HTTP/2,
+  gRPC, direct HTTP/1.1, mesh mTLS and HBONE pools. In the gateway benchmark,
+  with HTTP/2 and gRPC bodies of 70 KiB to 5 MiB, that saved about a third of
+  the write calls and 3 to 6% of gateway CPU per request. The HTTP/2 peers there
+  accept frames of 1 MiB, the gRPC peers the usual 16 KiB. Responses sent in
+  small pieces gain nothing. A connection whose
+  peer reads more slowly than the gateway sends can hold 16 KiB more unsent
+  data.
+- **A change to a large configuration is applied faster.** Each database poll or
+  control-plane delta compared most configured resources with their previous
+  version by converting both to JSON, partly twice. Resources that are equal are
+  now recognized without the conversion, and the second comparison is skipped
+  when neither configuration was replaced in the meantime. In a benchmark with
+  30,000 resources, applying a change to one proxy took 90 to 123 ms instead of
+  190 to 234 ms; loading the change is not included. The more rows a change
+  touches, the smaller the gain: about a third for 12,000 of 120,000. The set of
+  detected changes is the same, including a credential or policy that changed
+  under a reused `updated_at`. The time to apply a change still grows with the
+  size of the whole configuration.
+- **Redis connections set `TCP_NODELAY`.** Requests share a few Redis
+  connections. With Nagle's algorithm on, a command written while an earlier
+  one on the same connection was unacknowledged could wait for that
+  acknowledgement. Every connection a Redis-backed plugin opens now turns it
+  off. With a rate limit in Redis 1 ms away and 8 requests in flight, median
+  latency fell from about 2.1 ms to 1.2 to 1.3 ms. The cost is gateway CPU when
+  the connections are busy: 7 to 9% more per request with 32 in flight, and 6
+  to 10% with 64. A gateway already at its CPU limit lost 5 to 9% of its
+  throughput in the same test.
+- **Batch writes and configuration polls against a large MongoDB config store
+  are faster.** A request that writes one proxy gains little from this
+  change; see the entry about single Admin API writes below.
+  - Creating or updating a consumer with an API key or an mTLS identity, or a
+    proxy or upstream with a name, checks that the value is unique. Those
+    checks did not use their indexes and read every document of that kind in
+    the namespace, so each write became slower as the namespace grew. They now
+    read at most one document. No index changes, and no migration is needed.
+  - The same applied to creating or updating a proxy that has a `listen_port`
+    and `hosts` but no `listen_path`: the route check read every proxy without a
+    `listen_path` in the namespace. It can now use the index on the port, which
+    helps when such proxies are spread over many ports.
+  - On a replica set, an incremental poll read changed resources one at a time.
+    It now reads up to 500 per query, in the same snapshot.
+- **A control plane broadcasts its own admin writes soon after the commit, not
+  at the next poll tick.** A config write through a control plane's admin API
+  used to reach the data planes only at the next `FERRUM_DB_POLL_INTERVAL` tick,
+  15 seconds later on average at the default of 30. The write now wakes that
+  control plane's poll loop. Responses are unchanged and do not wait for the
+  poll. Bursts share polls, and a long poll is followed by a longer pause, so a
+  bulk load does not turn into back-to-back reloads. Writes taken by another
+  control plane, direct database writes, writes sent with `?apply=async`, and
+  all writes on a standalone MongoDB still wait for the tick. Each request can
+  now reach the data planes on its own: a route created in one request and
+  secured in the next is served without its plugin for a couple of seconds. Send
+  resources that belong together in one `POST /batch` or API spec, or use
+  `?apply=async` on all but the last request. See
+  [How soon an admin write reaches the data planes](docs/cp_dp_mode.md#how-soon-an-admin-write-reaches-the-data-planes).
+- **Streamed uploads to an HTTP/3 backend use fewer, larger DATA frames.** The
+  gateway merges small request chunks that an HTTP/3 or HTTP/2 client has already
+  delivered, up to 16 KiB, instead of relaying each QUIC packet or body frame on
+  its own. It never waits for more data, so a small interactive message is still
+  relayed at once. See [Upload batching](docs/http3.md#upload-batching).
+- **TCP relays and HTTP/1.1 WebSocket tunnels with TLS on both sides use copy
+  buffers of at most 64 KiB.** A proxy whose connections carry 4 MiB or more used
+  to get 256 KiB buffers for each direction. By default the TLS library takes at
+  most 64 KiB per write, so the rest mostly cost memory and some CPU. Relays with
+  a plaintext side keep the larger buffers, which save them system calls, and so
+  do HTTP/2 and HTTP/3 WebSocket clients. A `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE`
+  above 64 KiB still applies, a larger `FERRUM_ADAPTIVE_BUFFER_DEFAULT_SIZE`
+  applies until a proxy's traffic is known, and nothing changes when adaptive
+  sizing is off.
+- **Single Admin API writes are faster in a large namespace.** Two checks read
+  every proxy and plugin config of the namespace, and one of them every consumer
+  too, so each write became slower as the namespace grew. No index changes, and
+  no migration is needed.
+  - Inside each write, the store checks again for plugins attached to the wrong
+    kind of proxy and for ambiguous mTLS DNS identities. It now reads the
+    namespace for that only when the namespace holds, or the write adds, an
+    enabled `tcp_connection_throttle`, `udp_rate_limiting`, or `mtls_auth` with
+    `cert_field: san_dns`.
+  - Before a proxy is created or updated, the Admin API checks its `mtls_auth`
+    and `spiffe_identity` plugins. It now reads the namespace for that only when
+    one of them applies to the proxy.
+  - Every write that these checks refused is still refused. One thing changes: a
+    stored row that cannot be decoded no longer blocks creating or updating an
+    HTTP proxy or a plugin config that needs neither check.
+  - Some writes still read the whole namespace for other checks: creating or
+    updating a stream proxy or a proxy with `mtls_auth`, deleting a proxy or a
+    plugin config, and writing a Consumer with an mTLS, HMAC or JWT credential.
+- **`jwks_auth` no longer repeats the signature check for a token that keeps
+  coming back.** A token that is used often costs less CPU per request; one that
+  is used a few times gains nothing, and a changed JWKS document starts it over.
+  What is accepted does not change: a JWKS rotation or withdrawal, a
+  key set past `jwks_max_stale_seconds`, `exp`, `nbf`, scopes, roles, the
+  certificate binding, and the DPoP proof all still apply to every request.
+  The verified claims of such a token, which can include personal data, now
+  stay in process memory until the token expires, for at most 15 minutes after
+  its last signature check. Set the new `cache_verified_tokens: false` to
+  verify every request in full and keep no claims.
+  `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` limits the memory for the whole
+  process (default 64 MiB); `0` turns this off for every instance, including
+  the one mesh mode generates. See **Repeated tokens** in
+  [`jwks_auth`](docs/plugins.md#jwks_auth).
+
+### Fixed
+
+- **An upstream change that keeps its `updated_at` now takes effect when it
+  arrives through incremental polling or a control-plane delta (#8224).** The
+  poll finds a changed row by its change record, but the apply step then compared
+  only `updated_at` for upstreams. A row saved again with the same timestamp was
+  dropped, and because the poll moved on, the gateway kept the old targets until
+  the next full reload or the next edit of that upstream. If a proxy changed the
+  same way in the same poll, the published configuration listed the new targets
+  while the load balancer still used the old ones, and a full reload did not
+  repair that.
+- **`POST /batch` and restore re-check `udp_rate_limiting` attachments under the
+  namespace lease (#8226).** The second check, inside the write transaction on
+  SQL and before it on MongoDB, already ran for `tcp_connection_throttle` but not
+  for a graph whose only reason to run it was a `udp_rate_limiting` plugin. The
+  first check already refused an attachment to a TCP or HTTP proxy, so this
+  closes a gap in the second check, not in the first. If the namespace already
+  holds an invalid attachment, for example from a direct database edit, such a
+  batch is now refused with 409 until that is repaired.
+- **The caches no longer serve an answer stored before an edit of how its proxy
+  reaches the backend (#8232).** A global or proxy-group instance keeps its
+  entries when a proxy is edited, and Redis entries outlive any reload:
+  - `ai_semantic_cache` keys left out the proxy's `backend_path`,
+    `strip_listen_path` and `preserve_host_header`.
+  - `ai_semantic_cache` and `response_caching` keys left out `upstream_subset`,
+    `dns_override`, the backend TLS settings and, on a proxy with an upstream,
+    `backend_scheme`.
+
+  The keys now include all of them. An edit of the upstream's targets still does
+  not change them. **After the upgrade, `ai_semantic_cache` entries in Redis are
+  not used again** and expire by their TTL, so expect more provider calls until
+  the cache is warm. Gateways on the old and the new version do not use each
+  other's entries.
+- **A TCP or UDP proxy that is edited into an HTTP proxy closes its old port
+  (#8234).** The reload looked only at the new version of the proxy and left the
+  listener running, on a port the configuration no longer declares, until
+  something else made the gateway reconcile its stream listeners, such as an
+  edit of another stream proxy. A TCP listener could relay new connections to the
+  backend of the new HTTP proxy, past its HTTP plugins. A listener now also
+  refuses new connections and sessions in the short time before it closes.
+- **An empty DATA frame no longer ends an HTTP/3 body (#8236).** RFC 9114 allows
+  a DATA frame of length 0 anywhere in a request or response body. Ferrum read
+  it as the end of the body, with these effects when more data followed:
+  - An upload with a `content-length` was refused as malformed. For any other
+    upload the gateway closed the client's connection with
+    `H3_FRAME_UNEXPECTED`, which also failed the other requests on it. A backend
+    never received a shortened upload as a complete one.
+  - A response from an HTTP/3 backend failed in the same way. Without a
+    `content-length`, and when the rest came later than
+    `backend_read_timeout_ms`, the client instead received the shortened
+    response as a complete one.
+  - A WebSocket or CONNECT-UDP tunnel over HTTP/3 ended.
+  - A CORS preflight with a body behind the empty frame passed as one without a
+    body. On a route with `grpc_method_router`, the `cors` plugin then answered
+    it instead of the `403` that a preflight with a body gets. It was not
+    forwarded to the backend.
+
+  Ferrum now skips these frames and reads on. A single empty DATA frame directly
+  before the end of the body or before trailers already worked and still does.
+  The fix is in the vendored h3 (patch 007).
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It

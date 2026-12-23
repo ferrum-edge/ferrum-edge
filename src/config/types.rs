@@ -1776,7 +1776,7 @@ pub enum HealthProbeType {
 }
 
 /// Active health check configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActiveHealthCheck {
     #[serde(default = "default_health_path")]
@@ -1969,7 +1969,7 @@ fn default_passive_window() -> u64 {
 }
 
 /// Health check configuration for an upstream.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheckConfig {
     #[serde(default)]
@@ -2289,7 +2289,7 @@ pub struct AdmissionUpstreamRef {
 }
 
 /// An upstream defines a group of backend targets with load balancing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
@@ -3183,7 +3183,7 @@ pub enum PluginScope {
 /// must be set; if both are empty/absent the config is rejected. Stream-family
 /// proxies (`tcp`/`tcps`/`udp`/`dtls`) route on `listen_port` and MUST NOT
 /// set `listen_path`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proxy {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
@@ -3610,7 +3610,7 @@ pub struct Proxy {
 }
 
 /// Links a proxy to a plugin configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginAssociation {
     pub plugin_config_id: String,
@@ -3621,7 +3621,7 @@ pub struct PluginAssociation {
 pub const PLUGIN_ASSOCIATION_FIELDS: &[&str] = &["plugin_config_id"];
 
 /// A consumer resource (API user).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consumer {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
@@ -3655,7 +3655,7 @@ pub struct Consumer {
 /// [`PluginConfig::config`]). The field-level deserialization attributes below
 /// mirror the wire struct's (serde ignores them under `from`); keep the two in
 /// step.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, from = "PluginConfigWire")]
 pub struct PluginConfig {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
@@ -6251,27 +6251,17 @@ impl GatewayConfig {
     /// namespace's Consumers, which keeps ordinary guarded CRUD O(policy graph)
     /// when no enabled `san_dns` policy exists.
     pub(crate) fn has_effective_mtls_dns_identity_policy(&self) -> bool {
-        let is_dns_identity_plugin = |plugin: &PluginConfig| {
-            plugin.enabled
-                && plugin.plugin_name == "mtls_auth"
-                && plugin
-                    .config
-                    .get("cert_field")
-                    .and_then(|value| value.as_str())
-                    == Some("san_dns")
-        };
         // The plugin cache keeps globals as the fallback for every proxy ID
         // absent from its association map, including synthesized mesh relays.
         // Local associations can shadow a global on registered proxies, but
         // cannot make that global dormant for unknown proxy IDs.
-        self.plugin_configs
-            .iter()
-            .any(|plugin| plugin.scope == PluginScope::Global && is_dns_identity_plugin(plugin))
-            || self
-                .effective_mtls_auth_plugins_by_proxy()
-                .into_iter()
-                .flat_map(|(_, plugins)| plugins)
-                .any(&is_dns_identity_plugin)
+        self.plugin_configs.iter().any(|plugin| {
+            plugin.scope == PluginScope::Global && plugin.is_mtls_dns_identity_policy()
+        }) || self
+            .effective_mtls_auth_plugins_by_proxy()
+            .into_iter()
+            .flat_map(|(_, plugins)| plugins)
+            .any(PluginConfig::is_mtls_dns_identity_policy)
     }
 
     /// Canonical DNS identity owners for every currently ambiguous key.
@@ -11908,6 +11898,9 @@ pub(crate) fn normalize_backend_tls_san_allow_list_entry(san: &mut String) {
     *san = san.to_ascii_lowercase();
 }
 
+/// The plugin whose `san_dns` mode makes mTLS identities case-insensitive.
+pub(crate) const MTLS_DNS_IDENTITY_PLUGIN_NAME: &str = "mtls_auth";
+
 impl PluginConfig {
     /// The proxy this config implies an association with: a `scope: proxy`
     /// config's `proxy_id` (issue #4611). Every persistence path that creates
@@ -11918,6 +11911,19 @@ impl PluginConfig {
             PluginScope::Proxy => self.proxy_id.as_deref(),
             _ => None,
         }
+    }
+
+    /// Whether this is an enabled `mtls_auth` config that identifies Consumers
+    /// by DNS SAN. [`GatewayConfig::has_effective_mtls_dns_identity_policy`] is
+    /// false whenever no stored config satisfies this.
+    pub(crate) fn is_mtls_dns_identity_policy(&self) -> bool {
+        self.enabled
+            && self.plugin_name == MTLS_DNS_IDENTITY_PLUGIN_NAME
+            && self
+                .config
+                .get("cert_field")
+                .and_then(|value| value.as_str())
+                == Some("san_dns")
     }
 
     /// Normalize plugin config fields to their canonical in-memory form.

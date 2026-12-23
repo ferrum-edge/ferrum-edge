@@ -8,6 +8,10 @@
 //! Run with: cargo test --test functional_tests functional_grpc_plugins -- --ignored --nocapture
 
 use super::functional_auth_acl_test::{build_rsa_jwks_from_pem, create_rs256_token};
+use super::functional_h3_drain_refusal_hooks_test::{
+    GRPC_PATH, base_proxy, gateway_yaml, proxy_url, spawn_h3_gateway,
+};
+use crate::scaffolding::clients::{GetOptions, Http3Client};
 use crate::scaffolding::ports::reserve_port;
 use bytes::Bytes;
 use ferrum_edge::time_compat::UtcTimestamp;
@@ -1573,4 +1577,86 @@ plugin_configs:
     echo_handle.abort();
     plain_handle.abort();
     println!("test_grpc_plugins_on_plain_http_requests PASSED");
+}
+
+/// Over HTTP/3 only the request stream proves that an exempted preflight has no
+/// body. An empty DATA frame is no body, but it must not hide the body behind it
+/// (issue #8236).
+#[ignore]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_preflight_with_a_body_behind_an_empty_data_frame_is_refused() {
+    const ORIGIN: &str = "https://app.example.com";
+    let (backend_port, backend) = start_plain_http_backend().await;
+    let mut proxy = base_proxy("http", backend_port);
+    proxy["plugins"] = json!([
+        {"plugin_config_id": "cors"},
+        {"plugin_config_id": "grpc-method-router"},
+    ]);
+    let plugins = vec![
+        json!({
+            "id": "cors",
+            "plugin_name": "cors",
+            "scope": "proxy",
+            "proxy_id": proxy["id"],
+            "enabled": true,
+            "config": {"allowed_origins": [ORIGIN], "allowed_methods": ["POST"]},
+        }),
+        json!({
+            "id": "grpc-method-router",
+            "plugin_name": "grpc_method_router",
+            "scope": "proxy",
+            "proxy_id": proxy["id"],
+            "enabled": true,
+            "config": {"allow_methods": ["echo.Echo/Upload"]},
+        }),
+    ];
+    let (harness, https_port) = spawn_h3_gateway(gateway_yaml(proxy, plugins), &[]).await;
+    let url = proxy_url(https_port, GRPC_PATH);
+    let client = Http3Client::insecure().expect("H3 client");
+
+    for (frames, expected) in [(["", ""], 204), (["", "body"], 403)] {
+        // Retried briefly while the QUIC listener comes up.
+        let mut attempts = 0;
+        let mut connection = loop {
+            match client.connect(&url).await {
+                Ok(connection) => break connection,
+                Err(error) => {
+                    attempts += 1;
+                    assert!(attempts < 40, "the H3 connection never opened: {error}");
+                    sleep(Duration::from_millis(250)).await;
+                }
+            }
+        };
+        let preflight = GetOptions::default()
+            .method(http::Method::OPTIONS)
+            .header("origin", ORIGIN)
+            .header("access-control-request-method", "POST");
+        let mut stream = connection
+            .open_stream(&url, preflight, false)
+            .await
+            .expect("open the preflight");
+        // A refusal may stop the request direction before it is complete.
+        for data in frames {
+            let _ = stream.send_data(data).await;
+        }
+        let _ = stream.finish().await;
+
+        let (status, _) = stream.recv_response().await.unwrap_or_else(|error| {
+            panic!(
+                "preflight with DATA {frames:?} got no response: {error}; logs:\n{}",
+                harness.captured_combined().unwrap_or_default()
+            )
+        });
+        assert_eq!(status.as_u16(), expected, "preflight with DATA {frames:?}");
+        if expected == 403 {
+            // The route-admission refusal, not a `cors` one.
+            let body = stream.recv_body().await.expect("refusal body");
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains("Request protocol not permitted on this route"),
+                "unexpected refusal body: {body}"
+            );
+        }
+    }
+    backend.abort();
 }

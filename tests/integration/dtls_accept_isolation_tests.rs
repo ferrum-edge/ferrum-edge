@@ -253,6 +253,7 @@ async fn try_spawn_dtls_gateway(
     cert_path: &str,
     key_path: &str,
     extra_probe: Option<Arc<dyn Plugin>>,
+    became_http: bool,
 ) -> Option<SpawnedDtlsGateway> {
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
@@ -260,7 +261,7 @@ async fn try_spawn_dtls_gateway(
 
     let proxy = dtls_proxy(listen_port, backend_port);
     let proxy_namespace = proxy.namespace.clone();
-    let gateway_config = GatewayConfig {
+    let mut gateway_config = GatewayConfig {
         version: "1".to_string(),
         proxies: vec![proxy],
         consumers: vec![],
@@ -293,6 +294,13 @@ async fn try_spawn_dtls_gateway(
     let load_balancer_cache = Arc::new(ferrum_edge::load_balancer::LoadBalancerCache::new(
         &gateway_config,
     ));
+    if became_http {
+        let proxy = &mut gateway_config.proxies[0];
+        proxy.backend_scheme = Some(BackendScheme::Http);
+        proxy.dispatch_kind = DispatchKind::from(BackendScheme::Http);
+        proxy.listen_port = None;
+        proxy.listen_path = Some("/".to_string());
+    }
     let request_epoch = Arc::new(RequestEpochStore::from_runtime_parts(
         gateway_config,
         &plugin_cache,
@@ -387,6 +395,18 @@ async fn spawn_dtls_gateway_with_retry(
     key_path: &str,
     extra_probe: Option<Arc<dyn Plugin>>,
 ) -> SpawnedDtlsGateway {
+    spawn_dtls_gateway_for_with_retry(backend_port, cert_path, key_path, extra_probe, false).await
+}
+
+/// [`spawn_dtls_gateway_with_retry`]. With `became_http`, the published
+/// configuration says that an edit turned the listener's proxy into an HTTP one.
+async fn spawn_dtls_gateway_for_with_retry(
+    backend_port: u16,
+    cert_path: &str,
+    key_path: &str,
+    extra_probe: Option<Arc<dyn Plugin>>,
+    became_http: bool,
+) -> SpawnedDtlsGateway {
     let mut last_port = 0u16;
     for attempt in 1..=MAX_GATEWAY_ATTEMPTS {
         let frontend = reserve_port().await.expect("reserve frontend port");
@@ -398,6 +418,7 @@ async fn spawn_dtls_gateway_with_retry(
             cert_path,
             key_path,
             extra_probe.clone(),
+            became_http,
         )
         .await
         {
@@ -505,6 +526,45 @@ async fn dtls_accept_loop_progresses_while_first_stream_connect_is_blocked() {
         .recv_datagram_with_timeout(Duration::from_millis(250))
         .await;
     blocked.close().await;
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(TEST_TIMEOUT, join).await;
+    echo.abort();
+}
+
+/// Between a reload and the reconcile that closes the port, a DTLS listener whose
+/// proxy became HTTP must open no session: no admission and no backend traffic.
+#[tokio::test]
+async fn dtls_listener_refuses_a_proxy_that_became_http() {
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+
+    let backend = reserve_udp_port().await.expect("reserve backend UDP port");
+    let backend_port = backend.port;
+    let echo = spawn_udp_echo_backend(Arc::new(backend.into_socket())).await;
+    let temp_dir = tempfile::TempDir::new().expect("temp dir");
+    let (cert_path, key_path) = write_frontend_dtls_material(&temp_dir);
+    let SpawnedDtlsGateway {
+        listen_port,
+        shutdown_tx,
+        join,
+        mut entered_rx,
+        release_tx,
+        ..
+    } = spawn_dtls_gateway_for_with_retry(backend_port, &cert_path, &key_path, None, true).await;
+    // Admission would not block, so a session would echo.
+    release_tx.send(()).expect("gate is waiting");
+
+    // The handshake runs before the gateway looks the proxy up.
+    let client = DtlsClient::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, listen_port)))
+        .await
+        .expect("DTLS handshake");
+    let _ = client.send_datagram(b"ping").await;
+    let reply = client
+        .recv_datagram_with_timeout(Duration::from_millis(500))
+        .await;
+    assert!(reply.is_err(), "relayed to an HTTP backend: {reply:?}");
+    assert!(entered_rx.try_recv().is_err(), "the session was admitted");
+    client.close().await;
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(TEST_TIMEOUT, join).await;
