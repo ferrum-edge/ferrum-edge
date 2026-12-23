@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   opens (pooled, dedicated, and recovery probe, plain and TLS) now turns Nagle's
   algorithm off, so a command no longer waits for the acknowledgement of an
   earlier one on the same shared connection.
+  Latency drops when several requests are in flight and Redis is a network round
+  trip away. A gateway already at its CPU limit loses some peak throughput,
+  because Nagle was also batching those small writes.
 
 ## [1.2.1] - 2026-12-23
 
