@@ -33,6 +33,7 @@ pub(crate) struct Buffered<T, B> {
     flush_pipeline: bool,
     io: T,
     partial_len: Option<usize>,
+    pending_read_error: Option<io::Error>,
     read_blocked: bool,
     read_buf: BytesMut,
     read_buf_strategy: ReadStrategy,
@@ -51,6 +52,12 @@ where
     }
 }
 
+/// FERRUM PATCH 003: a read at least this large (one maximum TLS record's
+/// plaintext) suggests more is ready behind it.
+const GREEDY_READ_MIN: usize = 16 * 1024;
+/// FERRUM PATCH 003: bound on extra reads per `poll_read_from_io`.
+const GREEDY_READ_MAX_ROUNDS: usize = 16;
+
 impl<T, B> Buffered<T, B>
 where
     T: Read + Write + Unpin,
@@ -67,6 +74,7 @@ where
             flush_pipeline: false,
             io,
             partial_len: None,
+            pending_read_error: None,
             read_blocked: false,
             read_buf: BytesMut::with_capacity(0),
             read_buf_strategy: ReadStrategy::default(),
@@ -230,6 +238,9 @@ where
 
     pub(crate) fn poll_read_from_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         self.read_blocked = false;
+        if let Some(error) = self.pending_read_error.take() {
+            return Poll::Ready(Err(error));
+        }
         // Get the next amount to allocate, but make sure we don't go over
         // the max read buf size configured.
         let next = cmp::min(
@@ -248,6 +259,33 @@ where
         let mut buf = ReadBuf::uninit(dst);
         match Pin::new(&mut self.io).poll_read(cx, buf.unfilled()) {
             Poll::Ready(Ok(())) => {
+                // FERRUM PATCH 003: a userspace TLS stream (tokio-rustls)
+                // returns one decrypted record per read, so a bulk body moves
+                // through the dispatcher 16 KiB at a time, paying the whole
+                // per-chunk path (decode, body channel, wakeups, downstream
+                // write) for every record. After a read that returned a full
+                // record's worth, keep reading into the same buffer while the
+                // transport has more ready. A short read stops at once, so a
+                // small message never costs an extra read.
+                let mut last = buf.filled().len();
+                let mut rounds = 0;
+                while last >= GREEDY_READ_MIN
+                    && buf.unfilled().remaining() > 0
+                    && rounds < GREEDY_READ_MAX_ROUNDS
+                {
+                    let before = buf.filled().len();
+                    match Pin::new(&mut self.io).poll_read(cx, buf.unfilled()) {
+                        Poll::Ready(Ok(())) => last = buf.filled().len() - before,
+                        // Pending registered the waker. Preserve a read error
+                        // so it is delivered after the bytes already read.
+                        Poll::Pending => break,
+                        Poll::Ready(Err(error)) => {
+                            self.pending_read_error = Some(error);
+                            break;
+                        }
+                    }
+                    rounds += 1;
+                }
                 let n = buf.filled().len();
                 trace!("received {} bytes", n);
                 // Safety: we just read that many bytes into the
@@ -267,8 +305,11 @@ where
         }
     }
 
-    pub(crate) fn into_inner(self) -> (T, Bytes) {
-        (self.io, self.read_buf.freeze())
+    /// FERRUM PATCH 003: also hands over a read-ahead error still pending, so
+    /// an upgrade can deliver it after the buffered bytes instead of letting
+    /// the tunnel's next read see EOF (ferrum-edge issue #5911).
+    pub(crate) fn into_inner(self) -> (T, Bytes, Option<io::Error>) {
+        (self.io, self.read_buf.freeze(), self.pending_read_error)
     }
 
     pub(crate) fn is_read_blocked(&self) -> bool {
@@ -695,6 +736,341 @@ mod tests {
         // let mock = Mock::new().build();
         // let mut io_buf = Buffered::<_, Cursor<Vec<u8>>>::new(mock);
         // io_buf.flush().await.expect("should short-circuit flush");
+    }
+
+    // FERRUM PATCH 003: full-record reads keep reading while the transport
+    // has more ready; a short read stops at once.
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn ferrum_greedy_read_after_full_records() {
+        let full = vec![b'a'; GREEDY_READ_MIN];
+        let mock = Mock::new()
+            .read(&full)
+            .read(&full)
+            .read(&[b'c'; 1000])
+            .read(b"not read until the next poll")
+            .wait(Duration::from_secs(1))
+            .build();
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        buffered.set_read_buf_exact_size(64 * 1024);
+        let n = futures_util::future::poll_fn(|cx| buffered.poll_read_from_io(cx))
+            .await
+            .expect("read");
+        assert_eq!(n, 2 * GREEDY_READ_MIN + 1000);
+        let n = futures_util::future::poll_fn(|cx| buffered.poll_read_from_io(cx))
+            .await
+            .expect("read");
+        assert_eq!(n, b"not read until the next poll".len());
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn ferrum_greedy_read_skips_short_reads() {
+        let mock = Mock::new()
+            .read(&[b'a'; 1000])
+            .read(&[b'b'; 2000])
+            .build();
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        buffered.set_read_buf_exact_size(64 * 1024);
+        let n = futures_util::future::poll_fn(|cx| buffered.poll_read_from_io(cx))
+            .await
+            .expect("read");
+        assert_eq!(n, 1000, "a short read must not trigger another read");
+        let n = futures_util::future::poll_fn(|cx| buffered.poll_read_from_io(cx))
+            .await
+            .expect("read");
+        assert_eq!(n, 2000);
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn ferrum_greedy_read_preserves_read_ahead_error() {
+        let full = vec![b'a'; GREEDY_READ_MIN];
+        let mock = Mock::new()
+            .read(&full)
+            .read_error(io::Error::from(io::ErrorKind::ConnectionReset))
+            .build();
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        buffered.set_read_buf_exact_size(64 * 1024);
+
+        // Small reads drain every buffered byte before the error surfaces.
+        let mut drained = 0;
+        while drained < GREEDY_READ_MIN {
+            let bytes = futures_util::future::poll_fn(|cx| buffered.read_mem(cx, 1000))
+                .await
+                .expect("buffered bytes must be returned before the read error");
+            assert!(!bytes.is_empty(), "EOF before the buffered bytes drained");
+            drained += bytes.len();
+        }
+        assert_eq!(drained, GREEDY_READ_MIN);
+
+        let error = futures_util::future::poll_fn(|cx| buffered.read_mem(cx, 1000))
+            .await
+            .expect_err("the read-ahead error must be delivered on the next read");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+
+        // Delivered once: the transport's own EOF follows.
+        let bytes = futures_util::future::poll_fn(|cx| buffered.read_mem(cx, 1000))
+            .await
+            .expect("the read after the error reaches the transport's EOF");
+        assert!(bytes.is_empty());
+    }
+
+    /// The motivating case: a close-delimited body whose connection resets
+    /// once during read-ahead must fail, not end as if the peer had closed it.
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn ferrum_greedy_read_error_fails_a_close_delimited_body() {
+        use crate::proto::h1::decode::Decoder;
+
+        let full = vec![b'a'; GREEDY_READ_MIN];
+        let mock = Mock::new()
+            .read(&full)
+            .read_error(io::Error::from(io::ErrorKind::ConnectionReset))
+            .build();
+        let mut buffered = Buffered::<_, Cursor<Vec<u8>>>::new(Compat::new(mock));
+        buffered.set_read_buf_exact_size(64 * 1024);
+        let mut decoder = Decoder::eof();
+
+        let mut body = 0;
+        let error = loop {
+            match futures_util::future::poll_fn(|cx| decoder.decode(cx, &mut buffered)).await {
+                Ok(frame) => {
+                    let data = frame.into_data().expect("data frame");
+                    assert!(!data.is_empty(), "the body ended as if the peer closed it");
+                    body += data.len();
+                }
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(body, GREEDY_READ_MIN);
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(!decoder.is_eof());
+    }
+
+    /// FERRUM PATCH 003: a transport that plays scripted reads once the first
+    /// write has arrived (or at once, when built with `written: true`), then
+    /// reports EOF, and accepts every write. It sets `error_read` when it
+    /// hands out a scripted error. The client and server upgrade tests below
+    /// share it, and this module only builds with one of those features
+    /// enabled, so it needs no feature gate of its own.
+    #[cfg(not(miri))]
+    struct ScriptedIo {
+        reads: std::collections::VecDeque<io::Result<Vec<u8>>>,
+        written: bool,
+        read_waker: Option<std::task::Waker>,
+        error_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(not(miri))]
+    impl Read for ScriptedIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: crate::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            if !self.written {
+                self.read_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            match self.reads.pop_front() {
+                None => Poll::Ready(Ok(())),
+                Some(Err(error)) => {
+                    self.error_read.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Poll::Ready(Err(error))
+                }
+                Some(Ok(mut data)) => {
+                    let n = cmp::min(data.len(), buf.remaining());
+                    buf.put_slice(&data[..n]);
+                    if n < data.len() {
+                        let rest = data.split_off(n);
+                        self.reads.push_front(Ok(rest));
+                    }
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+    }
+
+    #[cfg(not(miri))]
+    impl Write for ScriptedIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.written = true;
+            if let Some(waker) = self.read_waker.take() {
+                waker.wake();
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// ferrum-edge issue #5911: a connection upgraded by a 101 whose
+    /// read-ahead ended in a one-time error must hand the tunnel that error on
+    /// its first read after the buffered bytes, not the transport's EOF.
+    #[cfg(not(miri))]
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn ferrum_greedy_read_error_reaches_the_upgraded_tunnel() {
+        use http_body_util::Empty;
+        use tokio::io::AsyncReadExt;
+
+        let head =
+            b"HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: tunnel\r\n\r\n";
+        let mut first = head.to_vec();
+        first.extend_from_slice(&[b't'; GREEDY_READ_MIN]);
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        let error_read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transport = ScriptedIo {
+            reads: vec![Ok(first), Err(reset)].into(),
+            written: false,
+            read_waker: None,
+            error_read: error_read.clone(),
+        };
+
+        let (mut sender, conn) = crate::client::conn::http1::Builder::new()
+            .read_buf_exact_size(Some(64 * 1024))
+            .handshake::<_, Empty<Bytes>>(transport)
+            .await
+            .expect("handshake");
+        let conn = tokio::spawn(conn.with_upgrades());
+
+        let req = http::Request::builder()
+            .uri("/")
+            .header("connection", "upgrade")
+            .header("upgrade", "tunnel")
+            .body(Empty::new())
+            .expect("request");
+        let res = sender.send_request(req).await.expect("response");
+        assert_eq!(res.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+        let upgraded = crate::upgrade::on(res).await.expect("upgrade");
+        conn.await.expect("connection task").expect("connection");
+        // The connection, not the tunnel, took the reset: it was met while
+        // reading ahead, before the upgrade.
+        assert!(
+            error_read.load(std::sync::atomic::Ordering::SeqCst),
+            "the reset was not read ahead before the upgrade"
+        );
+
+        // Every byte read behind the 101 head reaches the tunnel first.
+        let mut tunnel = Compat::new(upgraded);
+        let mut buf = vec![0; 4096];
+        let mut drained = 0;
+        while drained < GREEDY_READ_MIN {
+            let n = tunnel
+                .read(&mut buf)
+                .await
+                .expect("buffered tunnel bytes must come before the read error");
+            assert!(n > 0, "the tunnel saw EOF before its buffered bytes drained");
+            assert!(buf[..n].iter().all(|b| *b == b't'));
+            drained += n;
+        }
+        assert_eq!(drained, GREEDY_READ_MIN);
+
+        let error = tunnel
+            .read(&mut buf)
+            .await
+            .expect_err("the read-ahead error must reach the upgraded tunnel");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+
+        // Delivered once: the transport's own EOF follows.
+        let n = tunnel.read(&mut buf).await.expect("the transport's EOF");
+        assert_eq!(n, 0);
+    }
+
+    /// ferrum-edge issue #5920: the server half of the same handoff. A client
+    /// that sends tunnel bytes right behind its upgrade request and then
+    /// resets must have its tunnel read those bytes, then the reset, then EOF.
+    #[cfg(not(miri))]
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn ferrum_greedy_read_error_reaches_a_server_upgraded_tunnel() {
+        use crate::body::Incoming;
+        use crate::service::service_fn;
+        use http_body_util::Empty;
+        use tokio::io::AsyncReadExt;
+
+        // The head arrives as an 8 KiB read and a 16 KiB read, which grow the
+        // adaptive read strategy to 32 KiB. The read that follows the parsed
+        // head then returns a full record's worth of tunnel bytes with room to
+        // spare, so the read-ahead meets the one-time reset.
+        let end = b"\r\n\r\n";
+        let mut head = b"GET / HTTP/1.1\r\nhost: example.com\r\n".to_vec();
+        head.extend_from_slice(b"connection: upgrade\r\nupgrade: tunnel\r\nx-pad: ");
+        head.resize(INIT_BUFFER_SIZE + GREEDY_READ_MIN - end.len(), b'p');
+        head.extend_from_slice(end);
+        let rest = head.split_off(INIT_BUFFER_SIZE);
+        let tunnel_bytes = vec![b't'; GREEDY_READ_MIN];
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        let error_read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transport = ScriptedIo {
+            reads: vec![Ok(head), Ok(rest), Ok(tunnel_bytes), Err(reset)].into(),
+            // A server reads first.
+            written: true,
+            read_waker: None,
+            error_read: error_read.clone(),
+        };
+
+        let (upgrade_tx, mut upgrade_rx) = tokio::sync::mpsc::unbounded_channel();
+        let service = service_fn(move |req: http::Request<Incoming>| {
+            let _ = upgrade_tx.send(crate::upgrade::on(req));
+            async {
+                http::Response::builder()
+                    .status(http::StatusCode::SWITCHING_PROTOCOLS)
+                    .header("connection", "upgrade")
+                    .header("upgrade", "tunnel")
+                    .body(Empty::<Bytes>::new())
+            }
+        });
+        let conn = crate::server::conn::http1::Builder::new()
+            .serve_connection(transport, service)
+            .with_upgrades();
+        let conn = tokio::spawn(conn);
+
+        let on_upgrade = upgrade_rx.recv().await.expect("upgrade request");
+        let upgraded = on_upgrade.await.expect("upgrade");
+        conn.await.expect("connection task").expect("connection");
+        // The connection, not the tunnel, took the reset: it was met while
+        // reading ahead, before the upgrade.
+        assert!(
+            error_read.load(std::sync::atomic::Ordering::SeqCst),
+            "the reset was not read ahead before the upgrade"
+        );
+
+        // Every byte read behind the request head reaches the tunnel first.
+        let mut tunnel = Compat::new(upgraded);
+        let mut buf = vec![0; 4096];
+        let mut drained = 0;
+        while drained < GREEDY_READ_MIN {
+            let n = tunnel
+                .read(&mut buf)
+                .await
+                .expect("buffered tunnel bytes must come before the read error");
+            assert!(n > 0, "the tunnel saw EOF before its buffered bytes drained");
+            assert!(buf[..n].iter().all(|b| *b == b't'));
+            drained += n;
+        }
+        assert_eq!(drained, GREEDY_READ_MIN);
+
+        let error = tunnel
+            .read(&mut buf)
+            .await
+            .expect_err("the read-ahead error must reach the upgraded tunnel");
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+
+        // Delivered once: the transport's own EOF follows.
+        let n = tunnel.read(&mut buf).await.expect("the transport's EOF");
+        assert_eq!(n, 0);
     }
 
     #[cfg(not(miri))]

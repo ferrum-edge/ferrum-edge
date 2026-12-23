@@ -76,7 +76,12 @@ where
     ///
     /// Only works for HTTP/1 connections. HTTP/2 connections will panic.
     pub fn into_parts(self) -> Parts<T> {
-        let (io, read_buf, _) = self.inner.into_inner();
+        let (io, read_buf, read_error, _) = self.inner.into_inner();
+        // FERRUM PATCH 003: `Parts` has no place for a pending read-ahead
+        // error, so taking the connection apart drops it.
+        if let Some(_error) = &read_error {
+            debug!("into_parts drops a pending read-ahead error: {}", _error);
+        }
         Parts { io, read_buf }
     }
 
@@ -632,7 +637,7 @@ impl Builder {
 }
 
 mod upgrades {
-    use super::{Connection, Context, Future, Parts, Pin, Poll, Read, StdError, Write};
+    use super::{Connection, Context, Future, Pin, Poll, Read, StdError, Write};
     use crate::body::Body;
     use crate::proto::Dispatched;
     use crate::upgrade::Upgraded;
@@ -672,12 +677,14 @@ mod upgrades {
             {
                 Ok(Dispatched::Shutdown) => Poll::Ready(Ok(())),
                 Ok(Dispatched::Upgrade(pending)) => {
-                    let Parts { io, read_buf } = self
+                    // FERRUM PATCH 003: preserve the read-ahead error on upgrade.
+                    let (io, read_buf, read_error, _) = self
                         .inner
                         .take()
                         .expect("upgradeable client connection missing after upgrade")
-                        .into_parts();
-                    pending.fulfill(Upgraded::new(io, read_buf));
+                        .inner
+                        .into_inner();
+                    pending.fulfill(Upgraded::new_with_read_error(io, read_buf, read_error));
                     Poll::Ready(Ok(()))
                 }
                 Err(e) => Poll::Ready(Err(e)),
