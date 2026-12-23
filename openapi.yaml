@@ -9986,7 +9986,8 @@ components:
         is accepted and does not change the response (those writes never
         wait). On a control plane `async` also leaves the change to the next
         `FERRUM_DB_POLL_INTERVAL` tick; `sync` makes the control plane poll
-        and broadcast soon after the commit. Namespace registry mutations
+        and broadcast soon after the commit, except on a standalone MongoDB,
+        where it waits for the tick as well. Namespace registry mutations
         (`/namespaces`) do not accept it.
 
     PaginationOffset:

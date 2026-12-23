@@ -319,7 +319,7 @@ A successful config write through a CP's admin API wakes that CP's own poll loop
 - **Bursts share polls.** After a wake the CP waits 250 ms for more writes and then runs one poll for all of them. It then stays idle for at least two seconds, or for nine times as long as that poll took if that is longer, before the next woken poll. A large config under steady writes therefore converges more slowly, but never later than the periodic poll would have run.
 - **Each request can be published on its own.** A route created with `POST /proxies` and secured by a later `POST /plugins/config` is served without that plugin until the next poll: a couple of seconds, or up to the periodic tick for a large config. Send resources that belong together in one [`POST /batch`](admin_batch_api.md) or [API spec](api_specs.md). Sending all but the last request with `?apply=async` narrows the gap, but a tick or another write can still fall between the requests.
 - **These writes wait for the next tick** of `FERRUM_DB_POLL_INTERVAL`:
-  - every write when the store is a standalone MongoDB. It reads its collections one after another, so a poll started by a write could overlap the next write and publish a mix of old and new resources;
+  - every write when the store is a standalone MongoDB, that is, one without a configured replica set name. It reads its collections one after another, so a poll started by a write could overlap the next write and publish a mix of old and new resources;
   - writes taken by another CP replica, or made directly in the database;
   - writes whose client disconnected before the response, although the write itself may have committed;
   - writes to a namespace outside this CP's scope, which a CP that serves the namespace must pick up;

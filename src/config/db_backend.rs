@@ -2554,8 +2554,8 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
 
     /// Whether a config read sees one consistent snapshot on the topology that
     /// is active now. When it does not, a read that overlaps a write to several
-    /// resources can combine old and new rows, so callers should not start one
-    /// because a write happened.
+    /// resources can combine old and new rows. A control plane then does not
+    /// start a poll because a write happened: more writes may follow at once.
     fn config_reads_are_snapshots(&self) -> bool {
         true
     }

@@ -148,8 +148,8 @@ soon after the restore too, whether the restore succeeded or failed and was
 rolled back (`"rollback": "completed"`), so its data planes normally
 recover within seconds; see
 [How soon an admin write reaches the data planes](cp_dp_mode.md#how-soon-an-admin-write-reaches-the-data-planes).
-A successful restore sent with `?apply=async` and an incomplete rollback wait
-for the periodic poll.
+A successful restore sent with `?apply=async`, an incomplete rollback, and every
+restore on a standalone MongoDB wait for the periodic poll.
 Use an unconditional restore only on a target that serves no live traffic. On
 a live fleet, use a [conditional restore](#conditional-snapshots-and-restore):
 with `If-Match`, the clear and the whole import commit in one transaction, so
