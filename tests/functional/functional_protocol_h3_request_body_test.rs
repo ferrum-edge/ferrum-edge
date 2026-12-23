@@ -838,6 +838,30 @@ impl RawUpload {
     }
 }
 
+/// A body of undeclared length that ends with its last DATA frame, not with an
+/// empty one behind it.
+struct DataFrames(std::collections::VecDeque<Bytes>);
+
+impl hyper::body::Body for DataFrames {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+        std::task::Poll::Ready(
+            self.0
+                .pop_front()
+                .map(|data| Ok(hyper::body::Frame::data(data))),
+        )
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 /// Upload `body` over HTTP/2 in DATA frames of `frame` bytes.
 async fn http2_upload(
     gateway: &GatewayHarness,
@@ -846,10 +870,7 @@ async fn http2_upload(
 ) -> tokio::task::JoinHandle<Result<StatusCode, hyper::Error>> {
     let url = gateway.proxy_url(UPLOAD_PATH);
     let uri: http::Uri = url.parse().expect("gateway URL");
-    let frames: Vec<_> = body
-        .chunks(frame)
-        .map(|chunk| Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::copy_from_slice(chunk))))
-        .collect();
+    let frames = body.chunks(frame).map(Bytes::copy_from_slice).collect();
     let stream = tokio::net::TcpStream::connect(uri.authority().expect("authority").as_str())
         .await
         .expect("connect to the gateway");
@@ -857,9 +878,7 @@ async fn http2_upload(
         .method("POST")
         .uri(uri)
         .header("content-type", "application/octet-stream")
-        .body(http_body_util::StreamBody::new(futures_util::stream::iter(
-            frames,
-        )))
+        .body(DataFrames(frames))
         .expect("upload request");
     tokio::spawn(async move {
         let executor = hyper_util::rt::TokioExecutor::new();
