@@ -23,8 +23,8 @@
 
 /// How a file starts its gateways.
 enum Spawner {
-    /// The file spawns gateways itself with this many
-    /// `GatewayChildGuard::new(...)` wraps.
+    /// The file spawns gateways itself at this many sites, each through
+    /// `GatewayChildGuard::new(...)` or `GatewayChildGuard::spawn(...)`.
     Own { guarded_spawns: usize },
     /// The file only uses another file's spawner; that file's row covers
     /// the guard, coverage and managed-store rules.
@@ -104,7 +104,7 @@ const SITES: &[Site] = &[
             to: "functional/functional_mesh_mode_test.rs"
         }
     ),
-    site!("functional/functional_mongodb_test.rs", own(3)),
+    site!("functional/functional_mongodb_test.rs", own(1)),
     site!("functional/functional_node_agent_test.rs", own(1)),
     site!(
         "functional/functional_otel_ldap_test.rs",
@@ -265,12 +265,13 @@ fn bespoke_spawners_hold_no_bare_gateway_child() {
 fn bespoke_spawners_wrap_every_gateway_spawn_in_the_guard() {
     for site in SITES {
         let compact = squeezed(&code(site.src));
-        let wraps = compact.matches("GatewayChildGuard::new").count();
+        let wraps = compact.matches("GatewayChildGuard::new").count()
+            + compact.matches("GatewayChildGuard::spawn").count();
         match site.spawner {
             Spawner::Own { guarded_spawns } => assert_eq!(
                 wraps, guarded_spawns,
-                "{}: every gateway spawn site must be wrapped with \
-                 GatewayChildGuard::new(...); update the row when a spawn site is added",
+                "{}: every gateway spawn site must go through GatewayChildGuard::new(...) \
+                 or GatewayChildGuard::spawn(...); update the row when a spawn site is added",
                 site.file
             ),
             Spawner::Delegated { to } => {
