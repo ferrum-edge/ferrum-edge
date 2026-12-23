@@ -7610,7 +7610,7 @@ async fn exact_key_binds_how_the_route_builds_the_backend_request() {
         ),
         (
             "backend_scheme",
-            edit(|p| p.backend_scheme = Some(ferrum_edge::config::types::BackendScheme::Http)),
+            edit(|p| p.backend_scheme = Some(ferrum_edge::config::types::BackendScheme::Https)),
         ),
         (
             "backend_tls_client_cert_path",

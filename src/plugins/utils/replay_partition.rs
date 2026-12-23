@@ -736,7 +736,7 @@ fn append_destination_partition_with(
 ///
 /// [`append_destination_partition`] does not cover these. A proxy-only reload
 /// can change any of them without changing the proxy id, listen path, upstream
-/// id, backend host/port/scheme, or plugins, and a retained *global* or
+/// id, backend host/port, or plugins, and a retained *global* or
 /// proxy-group cache instance survives that rebuild. Without them, an entry
 /// stored for `/blue/items` keeps answering after the route assembles
 /// `/green/items`.
