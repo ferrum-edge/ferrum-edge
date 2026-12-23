@@ -1244,7 +1244,7 @@ See [connection_pooling.md](connection_pooling.md) for the full configuration re
 | `FERRUM_ADAPTIVE_BATCH_LIMIT_ENABLED` | No | `true` | Enable adaptive UDP batch limit sizing |
 | `FERRUM_ADAPTIVE_BUFFER_EWMA_ALPHA` | No | `300` | EWMA smoothing factor, clamped 1..999 |
 | `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE` | No | `8192` | Adaptive buffer floor in bytes. Clamped to `1024..=1048576` |
-| `FERRUM_ADAPTIVE_BUFFER_MAX_SIZE` | No | `262144` | Adaptive buffer ceiling in bytes. Clamped to `1024..=1048576` |
+| `FERRUM_ADAPTIVE_BUFFER_MAX_SIZE` | No | `262144` | Adaptive buffer ceiling in bytes. Clamped to `1024..=1048576`. TCP relays and HTTP/1.1 WebSocket tunnels with TLS on both sides adapt up to `65536` at most, because the TLS library takes no more than that per write by default. HTTP/2 and HTTP/3 WebSocket clients keep the full range |
 | `FERRUM_ADAPTIVE_BUFFER_DEFAULT_SIZE` | No | `65536` | Initial adaptive buffer size before traffic data exists. Clamped to `1024..=1048576` |
 | `FERRUM_ADAPTIVE_BATCH_LIMIT_DEFAULT` | No | `6000` | Initial adaptive UDP batch limit |
 | `FERRUM_TCP_FASTOPEN_ENABLED` | No | `auto` | TCP Fast Open toggle: `auto`, `true`, or `false` |

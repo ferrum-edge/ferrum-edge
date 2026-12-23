@@ -7104,6 +7104,53 @@ pub mod _test_support {
         .await
     }
 
+    /// Drive the raw WebSocket tunnel ([`crate::proxy::run_websocket_session`]
+    /// with tunnel mode on) without plugins, a session deadline worth waiting
+    /// for, or an idle timeout. The caller's `adaptive_buffer` picks the copy
+    /// buffer.
+    pub async fn run_websocket_tunnel_for_test<C, B>(
+        client_io: C,
+        backend_ws_stream: tokio_tungstenite::WebSocketStream<B>,
+        proxy_id: &str,
+        session_meta: crate::proxy::WsSessionMeta,
+        adaptive_buffer: &crate::adaptive_buffer::AdaptiveBufferTracker,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+    where
+        C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let env_config = crate::config::EnvConfig::default();
+        let session_deadline = crate::proxy::WsSessionDeadline {
+            at: tokio::time::Instant::now() + Duration::from_secs(3_600),
+            reason: crate::proxy::WsTerminationReason::MaxLifetime,
+        };
+        crate::proxy::run_websocket_session(
+            client_io,
+            backend_ws_stream,
+            proxy_id,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            session_meta,
+            None,
+            env_config.max_websocket_frame_size_bytes,
+            env_config.websocket_write_buffer_size,
+            true,
+            Duration::from_secs(30),
+            None,
+            session_deadline,
+            None,
+            Arc::new(crate::overload::OverloadState::new()),
+            crate::proxy::WsFragmentPolicy::from_env(&env_config),
+            adaptive_buffer,
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Run the production per-session plugin-collection step, including
     /// `Plugin::bind_ws_session` substitution, and return the parser-policy and
     /// post-reassembly hook lists a real upgrade would relay with.
@@ -12020,6 +12067,15 @@ pub mod _test_support {
         crate::proxy::websocket_session_listen_port(ctx, is_tls, env_config)
     }
 
+    /// Whether a WebSocket session's tunnel gets the smaller TLS copy buffer.
+    pub fn websocket_tunnel_is_tls_on_both_sides_for_test(
+        is_tls: bool,
+        is_h2_websocket: bool,
+        backend_scheme: Option<crate::config::types::BackendScheme>,
+    ) -> bool {
+        crate::proxy::websocket_tunnel_is_tls_on_both_sides(is_tls, is_h2_websocket, backend_scheme)
+    }
+
     /// Stage a typed AI usage snapshot on `ctx`, as a built-in AI plugin
     /// does, so hook hand-back tests can observe which context's value wins.
     pub fn stage_ai_usage_export_for_test(
@@ -12692,6 +12748,7 @@ pub mod _test_support {
             request_path: "/".to_string(),
             handshake_status_code: 101,
             listen_port,
+            tls_on_both_sides: false,
             connection_id: 0,
             // Test sessions model a mapped Consumer.
             principal_origin: consumer_username
@@ -12729,6 +12786,7 @@ pub mod _test_support {
             request_path: "/".to_string(),
             handshake_status_code: 101,
             listen_port,
+            tls_on_both_sides: false,
             connection_id: 0,
             // Test sessions model a mapped Consumer.
             principal_origin: consumer_username

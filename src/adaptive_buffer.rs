@@ -53,6 +53,11 @@ const BUFFER_TIER_THRESHOLDS: [u64; 3] = [
                 // ≥ 4 MiB   → Tier 3
 ];
 
+/// Highest tier for a relay that writes into rustls on both sides. By default
+/// rustls takes at most 64 KiB per write, so a larger read there saves little
+/// and spreads the same work over more memory.
+const TLS_RELAY_MAX_TIER: usize = 2;
+
 // ── UDP batch limit tiers ───────────────────────────────────────────────────
 
 /// Batch limits indexed by tier.
@@ -351,6 +356,17 @@ impl AdaptiveBufferTracker {
     /// Hot path: one DashMap read + one atomic load + three comparisons.
     /// Returns `default_buffer_size` when disabled or no data for this proxy.
     pub fn get_buffer_size(&self, namespace: &str, proxy_id: &str) -> usize {
+        self.buffer_size_up_to(namespace, proxy_id, BUFFER_TIER_SIZES.len() - 1)
+    }
+
+    /// [`Self::get_buffer_size`] for a relay with TLS on both sides, which
+    /// adapts up to 64 KiB only. A larger configured minimum or default size
+    /// still applies.
+    pub fn get_tls_relay_buffer_size(&self, namespace: &str, proxy_id: &str) -> usize {
+        self.buffer_size_up_to(namespace, proxy_id, TLS_RELAY_MAX_TIER)
+    }
+
+    fn buffer_size_up_to(&self, namespace: &str, proxy_id: &str, max_tier: usize) -> usize {
         if !self.buffer_enabled {
             return self.default_buffer_size;
         }
@@ -362,7 +378,7 @@ impl AdaptiveBufferTracker {
         if ewma == UNSET {
             return self.default_buffer_size;
         }
-        let tier = select_tier(ewma, &BUFFER_TIER_THRESHOLDS);
+        let tier = select_tier(ewma, &BUFFER_TIER_THRESHOLDS).min(max_tier);
         BUFFER_TIER_SIZES[tier].clamp(self.min_buffer_size, self.max_buffer_size)
     }
 

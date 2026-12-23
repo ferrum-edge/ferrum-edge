@@ -96,6 +96,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   delivered, up to 16 KiB, instead of relaying each QUIC packet or body frame on
   its own. It never waits for more data, so a small interactive message is still
   relayed at once. See [Upload batching](docs/http3.md#upload-batching).
+- **TCP relays and HTTP/1.1 WebSocket tunnels with TLS on both sides use copy
+  buffers of at most 64 KiB.** A proxy whose connections carry 4 MiB or more used
+  to get 256 KiB buffers for each direction. By default the TLS library takes at
+  most 64 KiB per write, so the rest mostly cost memory and some CPU. Relays with
+  a plaintext side keep the larger buffers, which save them system calls, and so
+  do HTTP/2 and HTTP/3 WebSocket clients. A `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE`
+  above 64 KiB still applies, a larger `FERRUM_ADAPTIVE_BUFFER_DEFAULT_SIZE`
+  applies until a proxy's traffic is known, and nothing changes when adaptive
+  sizing is off.
 
 ## [1.2.1] - 2026-12-23
 
