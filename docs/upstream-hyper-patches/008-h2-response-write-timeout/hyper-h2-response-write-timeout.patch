@@ -1,5 +1,5 @@
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
-index 0aef9ed..5148f0c 100644
+index 67d6d9b28f..7c936c2e2e 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -2,11 +2,12 @@ use std::error::Error as StdError;
@@ -15,9 +15,9 @@ index 0aef9ed..5148f0c 100644
  use bytes::{Buf, Bytes};
 -use futures_core::ready;
  use h2::SendStream;
- use http::header::{HeaderName, CONNECTION, TE, TRANSFER_ENCODING, UPGRADE};
+ use http::header::{HeaderName, CONNECTION, TRANSFER_ENCODING, UPGRADE};
  use http::HeaderMap;
-@@ -95,6 +96,11 @@ pin_project! {
+@@ -110,6 +111,11 @@ pin_project! {
          pending_data: Option<(S::Data, bool)>,
          // FERRUM PATCH 004: bound a ready chunk waiting for send capacity.
          write_timeout: Option<WriteTimeout>,
@@ -29,7 +29,7 @@ index 0aef9ed..5148f0c 100644
          // FERRUM PATCH 005: hold capacity too small for a useful DATA frame,
          // for a bounded time, while the peer opens more of its window.
          coalesce: Option<Coalesce>,
-@@ -103,6 +109,212 @@ pin_project! {
+@@ -118,6 +124,212 @@ pin_project! {
      }
  }
  
@@ -242,7 +242,7 @@ index 0aef9ed..5148f0c 100644
  /// FERRUM PATCH 005: the shortest non-final DATA frame worth cutting while the
  /// peer is still opening its window. It matches h2's
  /// `DEFAULT_DATA_FRAME_OVERHEAD_THRESHOLD`: an h2 0.4.16+ receiver charges
-@@ -205,6 +417,24 @@ trait CapacityAndAssigned {
+@@ -220,6 +432,24 @@ trait CapacityAndAssigned {
      // Unused when the inherent method exists, which is the point.
      #[allow(dead_code)]
      fn capacity_and_assigned(&self) -> (usize, usize);
@@ -267,7 +267,7 @@ index 0aef9ed..5148f0c 100644
  }
  
  impl<B: Buf> CapacityAndAssigned for SendStream<B> {
-@@ -212,6 +442,33 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
+@@ -227,6 +457,33 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
          let capacity = self.capacity();
          (capacity, capacity)
      }
@@ -301,7 +301,7 @@ index 0aef9ed..5148f0c 100644
  }
  
  /// FERRUM PATCH 004: the running state of an `Http2BodyWriteTimeout`.
-@@ -227,7 +484,11 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
+@@ -242,7 +499,11 @@ impl<B: Buf> CapacityAndAssigned for SendStream<B> {
  /// any `Timer`: a `reset` that silently does nothing would leave an elapsed
  /// sleep `Ready` forever.
  pub(crate) struct WriteTimeout {
@@ -314,7 +314,7 @@ index 0aef9ed..5148f0c 100644
      timer: crate::common::time::Time,
      sleep: Option<Pin<Box<dyn crate::rt::Sleep>>>,
      stalled_since: Option<std::time::Instant>,
-@@ -240,17 +501,42 @@ impl WriteTimeout {
+@@ -255,17 +516,42 @@ impl WriteTimeout {
          timer: crate::common::time::Time,
      ) -> Self {
          WriteTimeout {
@@ -359,7 +359,7 @@ index 0aef9ed..5148f0c 100644
          let since = *self.stalled_since.get_or_insert_with(|| self.timer.now());
          // A bound too large to represent never fires.
          let Some(deadline) = since.checked_add(timeout) else {
-@@ -277,6 +563,25 @@ impl WriteTimeout {
+@@ -292,6 +578,25 @@ impl WriteTimeout {
          false
      }
  
@@ -385,7 +385,7 @@ index 0aef9ed..5148f0c 100644
      /// A chunk was handed to h2: the stall, if any, is over.
      fn progressed(&mut self) {
          self.stalled_since = None;
-@@ -293,6 +598,8 @@ where
+@@ -308,6 +613,8 @@ where
              data_done: false,
              pending_data: None,
              write_timeout: None,
@@ -394,7 +394,7 @@ index 0aef9ed..5148f0c 100644
              coalesce: None,
              stream,
          }
-@@ -313,8 +620,13 @@ where
+@@ -328,8 +635,13 @@ where
      }
  
      /// FERRUM PATCH 004: bound how long a polled chunk may wait to be written.
@@ -409,7 +409,7 @@ index 0aef9ed..5148f0c 100644
          self.write_timeout = Some(write_timeout);
          self
      }
-@@ -347,6 +659,47 @@ where
+@@ -362,6 +674,47 @@ where
                  return Poll::Ready(Err(crate::Error::new_body_write(::h2::Error::from(reason))));
              }
  
@@ -457,7 +457,7 @@ index 0aef9ed..5148f0c 100644
              // FERRUM PATCH 002: a ready chunk must make progress with every
              // legal peer window. Waiting for a fixed minimum can deadlock when
              // the peer advertises a smaller stream window or only one byte of
-@@ -367,8 +720,13 @@ where
+@@ -382,8 +735,13 @@ where
                      // is too small for a useful frame and the bounded wait
                      // for more is still running.
                      if capacity > 0 {
@@ -472,7 +472,7 @@ index 0aef9ed..5148f0c 100644
                              && capacity < chunk.remaining()
                              && assigned >= chunk.remaining();
                          if covered
-@@ -385,13 +743,188 @@ where
+@@ -400,13 +758,188 @@ where
                              // written is a write stall; bound it.
                              if capacity == 0 {
                                  if let Some(write_timeout) = me.write_timeout.as_mut() {
@@ -668,7 +668,7 @@ index 0aef9ed..5148f0c 100644
                                      }
                                  }
                              }
-@@ -418,8 +951,14 @@ where
+@@ -433,8 +966,14 @@ where
                      coalesce.release();
                      if !covered && capacity > 0 && chunk.remaining() > capacity {
                          let head = chunk.copy_to_bytes(capacity);
@@ -684,7 +684,7 @@ index 0aef9ed..5148f0c 100644
                              .map_err(crate::Error::new_body_write)?;
                          if let Some(write_timeout) = me.write_timeout.as_mut() {
                              write_timeout.progressed();
-@@ -428,13 +967,30 @@ where
+@@ -443,13 +982,30 @@ where
                          continue;
                      }
                  }
@@ -716,10 +716,10 @@ index 0aef9ed..5148f0c 100644
                      return Poll::Ready(Ok(()));
                  }
                  continue;
-@@ -442,8 +998,37 @@ where
+@@ -457,8 +1013,37 @@ where
  
-             // Hyper 1.10: poll the body before reserving capacity. An idle
-             // body must not pin connection window needed by another stream.
+             // Poll the body before reserving capacity. An idle body must not
+             // pin connection window needed by another stream.
 -            match ready!(me.stream.as_mut().poll_frame(cx)) {
 -                Some(Ok(frame)) => {
 +            match me.stream.as_mut().poll_frame(cx) {
@@ -756,7 +756,7 @@ index 0aef9ed..5148f0c 100644
                      if frame.is_data() {
                          let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
                          let is_eos = me.stream.is_end_stream();
-@@ -464,18 +1049,41 @@ where
+@@ -482,18 +1067,41 @@ where
                          me.body_tx
                              .send_trailers(frame.into_trailers().unwrap_or_else(|_| unreachable!()))
                              .map_err(crate::Error::new_body_write)?;
@@ -801,7 +801,7 @@ index 0aef9ed..5148f0c 100644
                  }
              }
          }
-@@ -515,6 +1123,9 @@ enum SendBuf<B> {
+@@ -533,6 +1141,9 @@ enum SendBuf<B> {
      // FERRUM PATCH 005: the leading part of a chunk split at the assigned
      // capacity.
      Bytes(Bytes),
@@ -811,57 +811,57 @@ index 0aef9ed..5148f0c 100644
  }
  
  impl<B: Buf> Buf for SendBuf<B> {
-@@ -525,6 +1136,8 @@ impl<B: Buf> Buf for SendBuf<B> {
-             Self::Cursor(ref c) => Buf::remaining(c),
+@@ -543,6 +1154,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Cursor(c) => Buf::remaining(c),
              Self::None => 0,
-             Self::Bytes(ref b) => b.remaining(),
-+            Self::TrackedBuf(ref b) => b.remaining(),
-+            Self::TrackedBytes(ref b) => b.remaining(),
+             Self::Bytes(b) => b.remaining(),
++            Self::TrackedBuf(b) => b.remaining(),
++            Self::TrackedBytes(b) => b.remaining(),
          }
      }
  
-@@ -535,6 +1148,8 @@ impl<B: Buf> Buf for SendBuf<B> {
-             Self::Cursor(ref c) => c.chunk(),
+@@ -553,6 +1166,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Cursor(c) => c.chunk(),
              Self::None => &[],
-             Self::Bytes(ref b) => b.chunk(),
-+            Self::TrackedBuf(ref b) => b.chunk(),
-+            Self::TrackedBytes(ref b) => b.chunk(),
+             Self::Bytes(b) => b.chunk(),
++            Self::TrackedBuf(b) => b.chunk(),
++            Self::TrackedBytes(b) => b.chunk(),
          }
      }
  
-@@ -545,6 +1160,22 @@ impl<B: Buf> Buf for SendBuf<B> {
-             Self::Cursor(ref mut c) => c.advance(cnt),
+@@ -563,6 +1178,22 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Cursor(c) => c.advance(cnt),
              Self::None => {}
-             Self::Bytes(ref mut b) => b.advance(cnt),
-+            Self::TrackedBuf(ref mut b) => b.advance(cnt),
-+            Self::TrackedBytes(ref mut b) => b.advance(cnt),
+             Self::Bytes(b) => b.advance(cnt),
++            Self::TrackedBuf(b) => b.advance(cnt),
++            Self::TrackedBytes(b) => b.advance(cnt),
 +        }
 +    }
 +
 +    fn copy_to_bytes(&mut self, len: usize) -> Bytes {
-+        match *self {
-+            Self::Buf(ref mut b) => b.copy_to_bytes(len),
-+            Self::Cursor(ref mut c) => c.copy_to_bytes(len),
++        match self {
++            Self::Buf(b) => b.copy_to_bytes(len),
++            Self::Cursor(c) => c.copy_to_bytes(len),
 +            Self::None => {
 +                assert_eq!(len, 0);
 +                Bytes::new()
 +            }
-+            Self::Bytes(ref mut b) => b.copy_to_bytes(len),
-+            Self::TrackedBuf(ref mut b) => b.copy_to_bytes(len),
-+            Self::TrackedBytes(ref mut b) => b.copy_to_bytes(len),
++            Self::Bytes(b) => b.copy_to_bytes(len),
++            Self::TrackedBuf(b) => b.copy_to_bytes(len),
++            Self::TrackedBytes(b) => b.copy_to_bytes(len),
          }
      }
  
-@@ -554,6 +1185,8 @@ impl<B: Buf> Buf for SendBuf<B> {
-             Self::Cursor(ref c) => c.chunks_vectored(dst),
+@@ -572,6 +1203,8 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Cursor(c) => c.chunks_vectored(dst),
              Self::None => 0,
-             Self::Bytes(ref b) => b.chunks_vectored(dst),
-+            Self::TrackedBuf(ref b) => b.chunks_vectored(dst),
-+            Self::TrackedBytes(ref b) => b.chunks_vectored(dst),
+             Self::Bytes(b) => b.chunks_vectored(dst),
++            Self::TrackedBuf(b) => b.chunks_vectored(dst),
++            Self::TrackedBytes(b) => b.chunks_vectored(dst),
          }
      }
  }
-@@ -1375,3 +2008,303 @@ mod ferrum_h2_small_window_coalescing_tests {
+@@ -1414,3 +2047,303 @@ mod ferrum_h2_small_window_coalescing_tests {
          );
      }
  }
@@ -1166,7 +1166,7 @@ index 0aef9ed..5148f0c 100644
 +    }
 +}
 diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
-index d826975..bb1dd3e 100644
+index 2e31f8d4c8..70fdc7225f 100644
 --- a/src/proto/h2/server.rs
 +++ b/src/proto/h2/server.rs
 @@ -58,6 +58,8 @@ pub(crate) struct Config {
@@ -1195,7 +1195,7 @@ index d826975..bb1dd3e 100644
          close_pending: bool
      }
  }
-@@ -117,6 +122,8 @@ where
+@@ -119,6 +124,8 @@ where
      date_header: bool,
      // FERRUM PATCH 005: bounds each response body pipe's coalescing wait.
      timer: Time,
@@ -1204,7 +1204,7 @@ index d826975..bb1dd3e 100644
  }
  
  impl<T, S, B, E> Server<T, S, B, E>
-@@ -180,6 +187,7 @@ where
+@@ -182,6 +189,7 @@ where
              },
              service,
              date_header: config.date_header,
@@ -1212,15 +1212,15 @@ index d826975..bb1dd3e 100644
              close_pending: false,
          }
      }
-@@ -230,6 +238,7 @@ where
+@@ -232,6 +240,7 @@ where
                          closing: None,
                          date_header: me.date_header,
                          timer: me.timer.clone(),
 +                        response_write_timeout: me.response_write_timeout,
                      })
                  }
-                 State::Serving(ref mut srv) => {
-@@ -318,6 +327,7 @@ where
+                 State::Serving(srv) => {
+@@ -319,6 +328,7 @@ where
                              respond,
                              self.date_header,
                              self.timer.clone(),
@@ -1228,7 +1228,7 @@ index d826975..bb1dd3e 100644
                              exec.clone(),
                          );
  
-@@ -378,6 +388,8 @@ pin_project! {
+@@ -379,6 +389,8 @@ pin_project! {
          date_header: bool,
          // FERRUM PATCH 005: bounds the response body pipe's coalescing wait.
          timer: Time,
@@ -1237,7 +1237,7 @@ index d826975..bb1dd3e 100644
          exec: E,
          // FERRUM PATCH 006: declared after `state`, so it drops after the
          // service future and clears a termination cause nobody took.
-@@ -440,6 +452,7 @@ where
+@@ -441,6 +453,7 @@ where
          respond: SendResponse<SendBuf<B::Data>>,
          date_header: bool,
          timer: Time,
@@ -1245,7 +1245,7 @@ index d826975..bb1dd3e 100644
          exec: E,
      ) -> H2Stream<F, B, E> {
          H2Stream {
-@@ -447,6 +460,7 @@ where
+@@ -448,6 +461,7 @@ where
              state: H2StreamState::Service { fut, connect_parts },
              date_header,
              timer,
@@ -1253,7 +1253,7 @@ index d826975..bb1dd3e 100644
              exec,
              _termination: ClearH2StreamTermination,
          }
-@@ -581,13 +595,32 @@ where
+@@ -585,13 +599,32 @@ where
                              headers::set_content_length_if_missing(res.headers_mut(), len);
                          }
  
@@ -1289,7 +1289,7 @@ index d826975..bb1dd3e 100644
                      } else {
                          reply!(me, res, true);
                          return Poll::Ready(Ok(()));
-@@ -621,3 +654,755 @@ where
+@@ -625,3 +658,755 @@ where
          })
      }
  }
@@ -2046,10 +2046,10 @@ index d826975..bb1dd3e 100644
 +}
 +
 diff --git a/src/server/conn/http2.rs b/src/server/conn/http2.rs
-index 7d8bdb1..09c0744 100644
+index 693cdbb448..6beb6aec39 100644
 --- a/src/server/conn/http2.rs
 +++ b/src/server/conn/http2.rs
-@@ -280,6 +280,27 @@ impl<E> Builder<E> {
+@@ -285,6 +285,27 @@ impl<E> Builder<E> {
          self
      }
  
