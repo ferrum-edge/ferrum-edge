@@ -16803,18 +16803,20 @@ impl ProxyState {
                 &prospective_proxy_rebuilds,
                 prospective_delta.global_plugin_configs_changed,
             );
-        let candidate_replaced = country_mmdb_preload_required
+        // Bound together and not `mut`: the delta describes this candidate only
+        // while nothing changes it. A replaced one gets its delta at publication.
+        let (new_config, prospective_delta) = if country_mmdb_preload_required
             || body_validator_descriptor_preload_required
             || ai_response_guard_descriptor_preload_required
-            || ai_transcript_audit_descriptor_preload_required;
-        if candidate_replaced {
-            new_config = match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
+            || ai_transcript_audit_descriptor_preload_required
+        {
+            match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
                 new_config,
                 crate::config::validation_pipeline::ValidationAction::Warn,
             )
             .await
             {
-                Ok(config) => config,
+                Ok(config) => (config, None),
                 Err(error) => {
                     let message = format!("incremental plugin file validation failed: {error}");
                     error!("Incremental config rejected: {}", message);
@@ -16822,11 +16824,10 @@ impl ProxyState {
                         message,
                     ));
                 }
-            };
-        }
-
-        // A replaced candidate is not the one the prospective delta describes.
-        let prospective_delta = (!candidate_replaced).then_some(prospective_delta);
+            }
+        } else {
+            (new_config, Some(prospective_delta))
+        };
 
         let candidate_mmdb_generation = new_config.validated_country_mmdb_generation;
         let topology_permit = if let Some((db, expected_epoch)) = database_topology_fence {
