@@ -276,7 +276,7 @@ fn bespoke_spawners_wrap_every_gateway_spawn_in_the_guard() {
             ),
             Spawner::Delegated { to } => {
                 assert_eq!(
-                    compact.matches(".spawn()").count(),
+                    compact.matches(".spawn()").count() + wraps,
                     0,
                     "{}: this file must spawn only through {to}",
                     site.file

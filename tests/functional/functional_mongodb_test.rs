@@ -4031,8 +4031,8 @@ async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
         }
         // Likewise, a guard that is still armed here retries a failed explicit
         // database drop through the bounded fresh-client fallback. A transaction
-        // left by the first gateway can make both attempts on its database time
-        // out. That only slows the test down.
+        // left by either killed gateway can make both attempts on its database
+        // time out. That only slows the test down.
     }
 
     println!(
