@@ -26819,7 +26819,8 @@ components:
             claims stay in process memory until the token expires, for at most
             15 minutes after the last signature check, also when the request was
             then refused for its scopes, roles, certificate, or DPoP proof.
-            False verifies every request in full and keeps no claims.
+            False verifies every request in full and keeps no claims, and so does
+            FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES=0 for every instance.
         sync_mode:
           type: string
           enum: [local, redis]

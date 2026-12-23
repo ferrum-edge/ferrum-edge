@@ -12,6 +12,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ferrum_edge::_test_support::request_credential_deadline_at;
 use ferrum_edge::ConsumerIndex;
+use ferrum_edge::config::EnvConfig;
 use ferrum_edge::plugins::utils::cert_hash::sha256_base64url_no_pad;
 use ferrum_edge::plugins::utils::introspection_cache::TokenKey;
 use ferrum_edge::plugins::utils::jwks_cache::refresh_managed_jwks_stores;
@@ -26,6 +27,7 @@ use ferrum_edge::tls::managed::ManagedTlsRecord;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::{Value, json};
 
+use super::jwks_auth_managed_source_tests::run_in_child_process;
 use super::jwks_auth_support::{cache_test_lock, default_client, make_ctx};
 use super::plugin_utils::{assert_continue, assert_reject};
 
@@ -389,6 +391,36 @@ async fn the_off_switch_verifies_every_request() {
     assert!(JwksAuth::new(&config, default_client()).is_err());
 }
 
+/// `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES=0` turns the cache off for every
+/// instance, also where the configuration asks for it. The limit is fixed once
+/// per process, so this runs in a child process.
+#[tokio::test]
+async fn a_zero_process_limit_verifies_every_request() {
+    const CHILD_ENV: &str = "FERRUM_TEST_VERIFIED_TOKEN_CACHE_LIMIT_CHILD";
+    const TEST_NAME: &str = "unit::plugins::jwks_auth_verified_cache_tests::a_zero_process_limit_verifies_every_request";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        run_in_child_process(TEST_NAME, &[(CHILD_ENV, "1".as_ref())]);
+        return;
+    }
+
+    ferrum_edge::startup::initialize_gateway_buffer_budgets(&EnvConfig {
+        jwks_verified_token_cache_max_bytes: 0,
+        ..EnvConfig::default()
+    });
+    let key = signing_key("k1");
+    let default = json!({"providers": [{"issuer": ISSUER, "jwks": jwks_document(&[&key])}]});
+    let mut requested = default.clone();
+    requested["cache_verified_tokens"] = json!(true);
+    let token = token(&key, json!({"sub": "alice"}));
+    for config in [default, requested] {
+        let plugin = plugin(&config);
+        for _ in 0..4 {
+            assert_verifications(&plugin, &token, 1).await;
+            assert_eq!(plugin.verified_token_cached_for_test(&token), [false]);
+        }
+    }
+}
+
 // ─── Key set and trust ──────────────────────────────────────────────────
 
 /// A verification that finishes after a refresh ran under a retired key set.
@@ -404,6 +436,8 @@ async fn a_verification_that_outlives_its_key_set_is_not_recorded() {
     let record = plugin
         .verify_then_record_for_test(&token)
         .expect("the token verifies");
+    let other = signing_key("k2");
+    endpoint.publish(jwks_document(&[&key, &other])).await;
     store.fetch_keys().await.expect("refresh");
     assert_continue(authenticate(&plugin, &token).await);
     assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
@@ -411,6 +445,7 @@ async fn a_verification_that_outlives_its_key_set_is_not_recorded() {
     assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
 
     // Under the key set it ran with, the same step does record.
+    endpoint.publish(jwks_document(&[&other, &key])).await;
     store.fetch_keys().await.expect("refresh");
     let record = plugin
         .verify_then_record_for_test(&token)
@@ -420,9 +455,80 @@ async fn a_verification_that_outlives_its_key_set_is_not_recorded() {
     assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
 }
 
-/// Every refresh installs a new key set, so a cached token is verified again:
-/// it survives a refresh that keeps its key, and is refused once the same
-/// `kid` names another key or the key is gone.
+/// The next request with `bearer` is accepted after `expected` full
+/// verifications.
+async fn assert_verifications(plugin: &JwksAuth, bearer: &str, expected: u64) {
+    let before = verifications_on_this_thread_for_test();
+    assert_continue(authenticate(plugin, bearer).await);
+    assert_eq!(verifications_on_this_thread_for_test() - before, expected);
+}
+
+/// A refresh that reads the same document vouches for the same keys, so tokens
+/// stay cached, whatever caused it. It is still a refresh: the trust deadline
+/// moves and an earlier failure is forgotten.
+#[tokio::test]
+async fn a_refresh_with_the_same_document_keeps_a_cached_token() {
+    let key = signing_key("k1");
+    let endpoint = JwksEndpoint::start(jwks_document(&[&key])).await;
+    let (plugin, store) = remote_plugin(&endpoint).await;
+    let unknown = token(&signing_key("unknown"), json!({"sub": "mallory"}));
+    let token = token(&key, json!({"sub": "alice"}));
+    authenticate_until_cached(&plugin, &token).await;
+
+    let deadline = store.expiry_deadline();
+    store.fetch_keys().await.expect("refresh");
+    assert!(store.expiry_deadline() > deadline, "trust must advance");
+    assert_verifications(&plugin, &token, 0).await;
+
+    // After a failed refresh, which keeps the key set and its document.
+    endpoint.publish(json!({"keys": []})).await;
+    store.fetch_keys().await.expect_err("empty key set");
+    assert_eq!(store.health_snapshot().consecutive_failures, 1);
+    endpoint.publish(jwks_document(&[&key])).await;
+    store.fetch_keys().await.expect("refresh");
+    let health = store.health_snapshot();
+    assert_eq!(
+        (health.last_failure, health.consecutive_failures),
+        (None, 0)
+    );
+    assert_verifications(&plugin, &token, 0).await;
+
+    // A refetch that any client can cause with an unknown `kid`.
+    let refresh = store.start_background_refresh(Duration::from_secs(3_600));
+    let before = store.refresh_completions();
+    assert_reject(authenticate(&plugin, &unknown).await, Some(401));
+    assert_eq!(store.kid_miss_refresh_requests(), 1);
+    store.wait_for_refresh_completion_after(before).await;
+    refresh.abort();
+    assert_verifications(&plugin, &token, 0).await;
+}
+
+/// Only the document installed last counts. Going back to an earlier one is a
+/// change like any other, and must bring back that document's keys.
+#[tokio::test]
+async fn returning_to_an_earlier_document_starts_over_with_its_keys() {
+    let (first, second) = (signing_key("k1"), signing_key("k2"));
+    let endpoint = JwksEndpoint::start(jwks_document(&[&first])).await;
+    let (plugin, store) = remote_plugin(&endpoint).await;
+    let first_token = token(&first, json!({"sub": "alice"}));
+    let second_token = token(&second, json!({"sub": "alice"}));
+    authenticate_until_cached(&plugin, &first_token).await;
+
+    endpoint.publish(jwks_document(&[&second])).await;
+    store.fetch_keys().await.expect("refresh");
+    assert_reject(authenticate(&plugin, &first_token).await, Some(401));
+    authenticate_until_cached(&plugin, &second_token).await;
+
+    endpoint.publish(jwks_document(&[&first])).await;
+    store.fetch_keys().await.expect("refresh");
+    assert_reject(authenticate(&plugin, &second_token).await, Some(401));
+    assert_eq!(plugin.verified_token_cached_for_test(&first_token), [false]);
+    assert_verifications(&plugin, &first_token, 1).await;
+}
+
+/// Another document is a new key set, so a cached token is verified again: it
+/// survives when its key is kept, and is refused once the same `kid` names
+/// another key or the key is gone.
 #[tokio::test]
 async fn a_replaced_or_removed_key_invalidates_a_cached_token() {
     let key = signing_key("k1");
@@ -431,11 +537,13 @@ async fn a_replaced_or_removed_key_invalidates_a_cached_token() {
     let token = token(&key, json!({"sub": "alice"}));
     authenticate_until_cached(&plugin, &token).await;
 
-    // The same document again. One verification under the new key set restores
-    // the entry.
+    // One more key. One verification under the new key set restores the entry.
+    endpoint
+        .publish(jwks_document(&[&key, &signing_key("k2")]))
+        .await;
     store.fetch_keys().await.expect("refresh");
     assert_eq!(plugin.verified_token_cached_for_test(&token), [false]);
-    assert_continue(authenticate(&plugin, &token).await);
+    assert_verifications(&plugin, &token, 1).await;
     assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
 
     // Another key under the same `kid`.
@@ -460,7 +568,7 @@ async fn a_replaced_or_removed_key_invalidates_a_cached_token() {
 
 /// A failed refresh keeps the last key set in bounded grace, so a hit may
 /// continue; once that set is past its maximum stale age nothing is trusted,
-/// cached or not.
+/// cached or not, until a refresh confirms the document again.
 #[tokio::test]
 async fn an_expired_key_set_refuses_a_cached_token() {
     let key = signing_key("k1");
@@ -474,11 +582,21 @@ async fn an_expired_key_set_refuses_a_cached_token() {
     assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
     assert_continue(authenticate(&plugin, &token).await);
 
-    store.configure_trust_policy(Duration::ZERO, Duration::ZERO);
+    let max_stale = Duration::from_secs(600);
+    store.configure_trust_policy(max_stale, max_stale);
+    tokio::time::pause();
+    tokio::time::advance(max_stale).await;
+    tokio::time::resume();
     assert_reject(authenticate(&plugin, &token).await, Some(401));
     assert_eq!(plugin.verified_token_cached_for_test(&token), [false]);
+
+    endpoint.publish(jwks_document(&[&key])).await;
+    store.fetch_keys().await.expect("refresh");
+    assert_verifications(&plugin, &token, 0).await;
 }
 
+/// A managed record follows the same rule on every re-read. Withdrawing it
+/// refuses its tokens at once, and restoring it, even unchanged, starts over.
 #[tokio::test]
 #[serial_test::serial(jwks_remote_global_cache)]
 async fn a_withdrawn_managed_record_refuses_a_cached_token() {
@@ -486,17 +604,20 @@ async fn a_withdrawn_managed_record_refuses_a_cached_token() {
     let store = ferrum_edge::tls::managed::global_store().expect("process managed store");
     let id = format!("verified-cache-{}", uuid::Uuid::new_v4().simple());
     let key = signing_key("managed");
-    store
-        .upsert(
-            ManagedTlsRecord::new_jwks(
-                id.clone(),
-                id.clone(),
-                None,
-                jwks_document(&[&key]).to_string(),
-            ),
-            true,
-        )
-        .expect("upsert managed JWKS");
+    let upsert = || {
+        store
+            .upsert(
+                ManagedTlsRecord::new_jwks(
+                    id.clone(),
+                    id.clone(),
+                    None,
+                    jwks_document(&[&key]).to_string(),
+                ),
+                true,
+            )
+            .expect("upsert managed JWKS")
+    };
+    upsert();
 
     let plugin = plugin(&json!({"providers": [{
         "issuer": ISSUER,
@@ -508,20 +629,21 @@ async fn a_withdrawn_managed_record_refuses_a_cached_token() {
     plugin.commit_background_tasks();
     plugin.warmup_jwks().await;
     let token = token(&key, json!({"sub": "alice"}));
-    // The background task's own first read may still replace the key set once.
-    for _ in 0..200 {
-        assert_continue(authenticate(&plugin, &token).await);
-        if plugin.verified_token_cached_for_test(&token) == [true] {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
+    authenticate_until_cached(&plugin, &token).await;
+
+    refresh_managed_jwks_stores().await;
+    assert_verifications(&plugin, &token, 0).await;
 
     store.delete(&id).expect("delete record");
     refresh_managed_jwks_stores().await;
     assert_reject(authenticate(&plugin, &token).await, Some(401));
     assert_eq!(plugin.verified_token_cached_for_test(&token), [false]);
+
+    upsert();
+    refresh_managed_jwks_stores().await;
+    assert_eq!(plugin.verified_token_cached_for_test(&token), [false]);
+    assert_verifications(&plugin, &token, 1).await;
+    store.delete(&id).expect("delete record");
 }
 
 // ─── Time ───────────────────────────────────────────────────────────────

@@ -314,7 +314,7 @@ struct JwksProvider {
     /// audience/issuer sets per verification.
     validation: CompiledJwtValidation,
     /// Tokens this provider repeatedly verified and admitted. `None` when
-    /// `cache_verified_tokens` is off.
+    /// `cache_verified_tokens` or the process-wide cache is off.
     verified_tokens: Option<VerifiedTokens>,
     /// Claim values to forward as backend request headers for this provider.
     claim_headers: Vec<ClaimHeaderMapping>,
@@ -1062,7 +1062,8 @@ impl JwksAuth {
                 clock_skew_seconds: provider_clock_skew_seconds,
                 validation,
                 verified_tokens: cache_verified_tokens
-                    .then(|| VerifiedTokens::new(provider_clock_skew_seconds)),
+                    .then(|| VerifiedTokens::new(provider_clock_skew_seconds))
+                    .flatten(),
                 claim_headers: provider_claim_headers,
                 claim_headers_separator: provider_claim_headers_separator,
                 output_claim_headers: provider_output_claim_headers,

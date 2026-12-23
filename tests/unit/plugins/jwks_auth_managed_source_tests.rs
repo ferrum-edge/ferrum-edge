@@ -514,7 +514,7 @@ async fn jwks_auth_verifies_rotates_and_refuses_with_a_managed_record() {
 /// set, and require that it ran and passed. The process managed TLS store and
 /// the plugin HTTP client build counter are process-global, so a regression
 /// that depends on their first use or on an exact count needs its own process.
-fn run_in_child_process(test_name: &str, env: &[(&str, &std::ffi::OsStr)]) {
+pub(super) fn run_in_child_process(test_name: &str, env: &[(&str, &std::ffi::OsStr)]) {
     let exe = std::env::current_exe().expect("current test executable");
     let mut command = std::process::Command::new(exe);
     for (key, value) in env {

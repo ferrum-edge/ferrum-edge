@@ -8,8 +8,9 @@
 //!   policy are immutable for its lifetime ([`ProviderId`]);
 //! - the complete token, signature included, through its SHA-256 (the token
 //!   itself is never stored);
-//! - the key set, by identity: a refresh, rotation, or withdrawal installs a
-//!   new one, so every token is verified again under it;
+//! - the key set, by identity: a rotation, a withdrawal, or any other change of
+//!   the JWKS document installs a new one, so every token is verified again
+//!   under it. A refresh that reads the same document keeps the instance;
 //! - the token's own `exp` / `nbf` window, against the caller's clock.
 //!
 //! Anything else is a miss, the caller runs the full verification, and that
@@ -18,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use moka::Expiry;
@@ -33,8 +34,11 @@ use super::jwks_store::CachedJwk;
 pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
 /// Largest charge for one entry.
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024;
-/// Charges all entries of the process may add up to.
-pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Default for the charges all entries of the process may add up to
+/// (`FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES`).
+pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest accepted `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES`.
+pub const HARD_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 /// Longest time an entry is retained after the verification that recorded it.
 pub const MAX_RETENTION: Duration = Duration::from_secs(15 * 60);
 
@@ -49,7 +53,23 @@ const FINGERPRINT_SLOTS: usize = 64 * 1024;
 type KeySet = HashMap<String, CachedJwk>;
 type TokenCache = Cache<CacheKey, Arc<Entry>, ahash::RandomState>;
 
-static CACHE: LazyLock<TokenCache> = LazyLock::new(|| token_cache(MAX_TOTAL_BYTES, MAX_RETENTION));
+static MAX_TOTAL_BYTES: OnceLock<u64> = OnceLock::new();
+static CACHE: LazyLock<TokenCache> =
+    LazyLock::new(|| token_cache(max_total_bytes(), MAX_RETENTION));
+
+/// Publish the operator's process-wide limit; `0` turns the cache off. Called
+/// once at startup from `crate::startup::initialize_gateway_buffer_budgets`,
+/// before any plugin is built. The first call wins.
+pub(crate) fn init(max_total_bytes: u64) {
+    let _ = MAX_TOTAL_BYTES.set(max_total_bytes);
+}
+
+fn max_total_bytes() -> u64 {
+    MAX_TOTAL_BYTES
+        .get()
+        .copied()
+        .unwrap_or(DEFAULT_MAX_TOTAL_BYTES)
+}
 
 /// The cache itself frees expired entries only while it is being used. Claims
 /// must not outlive their deadline on an idle gateway, so the runtime of the
@@ -159,24 +179,25 @@ pub struct VerifiedTokens {
 }
 
 impl VerifiedTokens {
-    /// `leeway_secs` must be the leeway of the verifier whose results are
-    /// recorded here.
-    pub fn new(leeway_secs: u64) -> Self {
-        Self {
-            provider: ProviderId::next(),
-            // Unrepresentable is unreachable for an admitted configuration; no
-            // leeway is the strict reading.
-            leeway: i64::try_from(leeway_secs).unwrap_or(0),
-            isolated: None,
-        }
+    /// `None` while the process-wide limit is `0`. `leeway_secs` must be the
+    /// leeway of the verifier whose results are recorded here.
+    pub fn new(leeway_secs: u64) -> Option<Self> {
+        (max_total_bytes() > 0).then(|| Self::in_cache(None, leeway_secs))
     }
 
     /// [`Self::new`] with a cache of its own, so a test can fill it.
     #[doc(hidden)]
     pub fn isolated_for_test(leeway_secs: u64, max_bytes: u64, max_retention: Duration) -> Self {
+        Self::in_cache(Some(token_cache(max_bytes, max_retention)), leeway_secs)
+    }
+
+    fn in_cache(isolated: Option<TokenCache>, leeway_secs: u64) -> Self {
         Self {
-            isolated: Some(token_cache(max_bytes, max_retention)),
-            ..Self::new(leeway_secs)
+            provider: ProviderId::next(),
+            // Unrepresentable is unreachable for an admitted configuration; no
+            // leeway is the strict reading.
+            leeway: i64::try_from(leeway_secs).unwrap_or(0),
+            isolated,
         }
     }
 

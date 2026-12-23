@@ -4792,6 +4792,37 @@ fn test_env_config_http_client_write_timeout_rejects_values_that_would_never_fir
 }
 
 #[test]
+fn test_env_config_jwks_verified_token_cache_limit_range() {
+    let parse = |value: Option<&str>| {
+        let mut vars = vec![
+            ("FERRUM_MODE", "file"),
+            ("FERRUM_FILE_CONFIG_PATH", "/path/config.yaml"),
+        ];
+        vars.extend(value.map(|value| ("FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES", value)));
+        let mut result = None;
+        with_env_vars(&vars, || {
+            result = Some(EnvConfig::from_env().map(|c| c.jwks_verified_token_cache_max_bytes));
+        });
+        result.expect("the closure runs")
+    };
+    assert_eq!(parse(None), Ok(67_108_864));
+    assert_eq!(
+        parse(None),
+        Ok(EnvConfig::default().jwks_verified_token_cache_max_bytes)
+    );
+    for (value, expected) in [("0", 0), ("1", 1), ("1073741824", 1_073_741_824)] {
+        assert_eq!(parse(Some(value)), Ok(expected));
+    }
+    for value in ["1073741825", "18446744073709551615", "-1", "64MiB"] {
+        let error = parse(Some(value)).expect_err(value);
+        assert!(
+            error.contains("FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES"),
+            "{value}: {error}"
+        );
+    }
+}
+
+#[test]
 fn test_env_config_frontend_tls_handshake_timeout_default() {
     with_env_vars(
         &[

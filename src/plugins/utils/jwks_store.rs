@@ -45,6 +45,7 @@ use url::Url;
 
 use super::PluginHttpClient;
 use super::response_body::{BoundedReadError, read_response_body_bounded};
+use crate::fips::approved::Sha256;
 use crate::tls::managed::{ManagedTlsError, ManagedTlsStore};
 use crate::tls::source::{CertSource, MaterialKind, SourceScheme};
 
@@ -283,7 +284,10 @@ struct ManagedJwksOrigin {
 /// Outcome of one read of a managed JWKS record.
 enum ManagedJwksRead {
     /// The record is present and holds at least one usable signing key.
-    Keys(HashMap<String, CachedJwk>),
+    Keys {
+        keys: HashMap<String, CachedJwk>,
+        document: DocumentDigest,
+    },
     /// The authoritative store says there is no usable key set: the record is
     /// missing, of another kind, oversized, malformed, or keyless. Every key
     /// is withdrawn.
@@ -303,7 +307,10 @@ fn read_managed_jwks(origin: &ManagedJwksOrigin) -> ManagedJwksRead {
     };
     match store.material(&origin.reference, MaterialKind::Jwks) {
         Ok(material) => match parse_jwks_document(&material.bytes) {
-            Ok(keys) => ManagedJwksRead::Keys(keys),
+            Ok(keys) => ManagedJwksRead::Keys {
+                keys,
+                document: Sha256::digest(&material.bytes),
+            },
             Err(class) => ManagedJwksRead::Withdrawn(class),
         },
         Err(error) => match managed_read_failure_class(&error) {
@@ -425,8 +432,15 @@ pub struct CachedJwk {
     pub decoding_key: DecodingKey,
 }
 
+/// SHA-256 of a JWKS document.
+type DocumentDigest = [u8; 32];
+
 struct JwksSnapshot {
     keys: Arc<HashMap<String, CachedJwk>>,
+    /// The document `keys` were read from, for every key set a refresh
+    /// installed. It moves with `keys` only, so an equal digest always means
+    /// equal keys.
+    document: Option<DocumentDigest>,
     last_success: Option<Instant>,
     last_attempt: Option<Instant>,
     last_failure: Option<JwksFailureClass>,
@@ -626,6 +640,7 @@ impl JwksKeyStore {
         Self {
             snapshot: Arc::new(ArcSwap::from_pointee(JwksSnapshot {
                 keys: Arc::new(HashMap::new()),
+                document: None,
                 last_success: None,
                 last_attempt: None,
                 last_failure: None,
@@ -707,6 +722,7 @@ impl JwksKeyStore {
         Ok(Self {
             snapshot: Arc::new(ArcSwap::from_pointee(JwksSnapshot {
                 keys: Arc::new(keys),
+                document: None,
                 last_success: None,
                 last_attempt: None,
                 last_failure: None,
@@ -1032,15 +1048,30 @@ impl JwksKeyStore {
             return self.fail_refresh(JwksFailureClass::Empty);
         }
 
-        Ok(self.publish_keys(new_keys))
+        Ok(self.publish_keys(new_keys, Sha256::digest(&body)))
     }
 
     /// Install a validated non-empty key map and refresh the trust deadline.
-    fn publish_keys(&self, new_keys: HashMap<String, CachedJwk>) -> usize {
+    ///
+    /// The document that is already installed keeps its key set instance:
+    /// [`super::verified_jwt_cache`] ties a verified token to that instance, so
+    /// a new one costs every token another signature check.
+    fn publish_keys(
+        &self,
+        new_keys: HashMap<String, CachedJwk>,
+        document: DocumentDigest,
+    ) -> usize {
         let count = new_keys.len();
         let completed_at = Instant::now();
+        let current = self.snapshot.load();
+        let keys = if current.document == Some(document) {
+            Arc::clone(&current.keys)
+        } else {
+            Arc::new(new_keys)
+        };
         self.snapshot.store(Arc::new(JwksSnapshot {
-            keys: Arc::new(new_keys),
+            keys,
+            document: Some(document),
             last_success: Some(completed_at),
             last_attempt: Some(completed_at),
             last_failure: None,
@@ -1062,7 +1093,7 @@ impl JwksKeyStore {
             .await
             .unwrap_or(ManagedJwksRead::Unavailable);
         match read {
-            ManagedJwksRead::Keys(keys) => Ok(self.publish_keys(keys)),
+            ManagedJwksRead::Keys { keys, document } => Ok(self.publish_keys(keys, document)),
             ManagedJwksRead::Withdrawn(class) => self.withdraw_managed_keys(class),
             ManagedJwksRead::Unavailable => self.fail_refresh(JwksFailureClass::Transport),
         }
@@ -1078,6 +1109,7 @@ impl JwksKeyStore {
         let had_keys = !current.keys.is_empty();
         self.snapshot.store(Arc::new(JwksSnapshot {
             keys: Arc::new(HashMap::new()),
+            document: None,
             last_success: None,
             last_attempt: Some(attempted_at),
             last_failure: Some(class),
@@ -1100,6 +1132,7 @@ impl JwksKeyStore {
         let current = self.snapshot.load();
         self.snapshot.store(Arc::new(JwksSnapshot {
             keys: Arc::clone(&current.keys),
+            document: current.document,
             last_success: current.last_success,
             last_attempt: Some(attempted_at),
             last_failure: Some(class),
