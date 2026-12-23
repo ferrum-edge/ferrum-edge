@@ -105,6 +105,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   above 64 KiB still applies, a larger `FERRUM_ADAPTIVE_BUFFER_DEFAULT_SIZE`
   applies until a proxy's traffic is known, and nothing changes when adaptive
   sizing is off.
+- **Single Admin API writes are faster in a large namespace.** Two checks read
+  every proxy and plugin config of the namespace, and one of them every consumer
+  too, so each write became slower as the namespace grew. No index changes, and
+  no migration is needed.
+  - Inside each write, the store checks again for plugins attached to the wrong
+    kind of proxy and for ambiguous mTLS DNS identities. It now reads the
+    namespace for that only when the namespace holds, or the write adds, an
+    enabled `tcp_connection_throttle`, `udp_rate_limiting`, or `mtls_auth` with
+    `cert_field: san_dns`.
+  - Before a proxy is created or updated, the Admin API checks its `mtls_auth`
+    and `spiffe_identity` plugins. It now reads the namespace for that only when
+    one of them applies to the proxy.
+  - Every write that these checks refused is still refused. One thing changes: a
+    stored row that cannot be decoded no longer blocks creating or updating an
+    HTTP proxy or a plugin config that needs neither check.
+  - Some writes still read the whole namespace for other checks: creating or
+    updating a stream proxy or a proxy with `mtls_auth`, deleting a proxy or a
+    plugin config, and writing a Consumer with an mTLS, HMAC or JWT credential.
 
 ## [1.2.1] - 2026-12-23
 

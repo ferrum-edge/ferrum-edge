@@ -54,6 +54,10 @@ paths:
 - New config fields go in `src/config/types.rs` with `#[serde(default)]` when optional.
 - Env-driven fields also update `src/config/env_config.rs`, `docs/configuration.md`, and `ferrum.conf`.
 - From 1.0.0 onward the V001 baseline in `src/config/migrations/sql_dialect.rs` is frozen (identity pinned by `V001_BASELINE_CHECKSUM` and `tests/unit/config/v001_baseline_golden_tests.rs`). SQL storage changes ship as the next forward migration (`SqlMigration`, appended to `MigrationRunner::shipped_migrations()` in `src/config/migrations/mod.rs`), with parsing in `db_loader.rs`. Releases before 1.0.0 folded changes into V001; see `docs/migrations.md`.
+- The recheck inside a guarded admin write loads the policy graph only when
+  `policy_graph_scope::is_guarded_admission_policy` matches a stored or written plugin config.
+  A new recheck that acts on another plugin must extend that predicate; on MongoDB pass every
+  plugin config the write adds or replaces as `written_plugins`.
 - MongoDB persists through serde BSON unless a queried field needs an index in
   `src/config/mongo_index_plan.rs` (consumed by `MongoStore::run_migrations()`,
   migrate dry-run, and migrate status). Index changes bump

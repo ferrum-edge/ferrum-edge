@@ -2998,6 +2998,45 @@ fn validate_udp_rate_limiting_attachment(
     ))
 }
 
+type StreamProtectionAttachmentValidator = fn(&PluginConfig, &GatewayConfig) -> Result<(), String>;
+
+/// The stream-only protections and their attachment rules.
+/// [`validate_tcp_connection_throttle_attachments`] dispatches from this table,
+/// and guarded admin writes skip loading the policy graph when the namespace
+/// stores none of these plugins
+/// (`policy_graph_scope::is_guarded_admission_policy`), so the two cannot
+/// disagree about which plugins matter.
+const STREAM_PROTECTION_ATTACHMENT_VALIDATORS: &[(&str, StreamProtectionAttachmentValidator)] = &[
+    (
+        "tcp_connection_throttle",
+        validate_tcp_connection_throttle_attachment,
+    ),
+    ("udp_rate_limiting", validate_udp_rate_limiting_attachment),
+];
+
+/// Plugin names in [`STREAM_PROTECTION_ATTACHMENT_VALIDATORS`].
+pub(crate) fn stream_protection_plugin_names() -> impl Iterator<Item = &'static str> {
+    STREAM_PROTECTION_ATTACHMENT_VALIDATORS
+        .iter()
+        .map(|(name, _)| *name)
+}
+
+/// The attachment rule an enabled stream-only protection must satisfy; `None`
+/// for a disabled config and for every other plugin.
+fn stream_protection_attachment_validator(
+    pc: &PluginConfig,
+) -> Option<StreamProtectionAttachmentValidator> {
+    STREAM_PROTECTION_ATTACHMENT_VALIDATORS
+        .iter()
+        .find(|(name, _)| pc.enabled && *name == pc.plugin_name)
+        .map(|(_, validate)| *validate)
+}
+
+/// Whether [`validate_tcp_connection_throttle_attachments`] checks `pc`.
+pub(crate) fn is_stream_protection_policy(pc: &PluginConfig) -> bool {
+    stream_protection_attachment_validator(pc).is_some()
+}
+
 /// Validate protocol attachment semantics for every enabled stream-only
 /// protection — `tcp_connection_throttle` and `udp_rate_limiting` — in a
 /// complete candidate graph. Admin admission and config-source validation use
@@ -3009,13 +3048,9 @@ pub(crate) fn validate_tcp_connection_throttle_attachments(
     let errors: Vec<String> = gateway_config
         .plugin_configs
         .iter()
-        .filter(|pc| pc.enabled)
-        .filter_map(|pc| match pc.plugin_name.as_str() {
-            "tcp_connection_throttle" => {
-                validate_tcp_connection_throttle_attachment(pc, gateway_config).err()
-            }
-            "udp_rate_limiting" => validate_udp_rate_limiting_attachment(pc, gateway_config).err(),
-            _ => None,
+        .filter_map(|pc| {
+            let validate = stream_protection_attachment_validator(pc)?;
+            validate(pc, gateway_config).err()
         })
         .collect();
     if errors.is_empty() {

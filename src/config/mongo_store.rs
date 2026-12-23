@@ -137,6 +137,9 @@ mod inner {
         require_namespace_prefixed_identity, require_namespace_registry_admission_keys,
         require_namespace_registry_admission_leases,
     };
+    use crate::config::policy_graph_scope::{
+        guarded_admission_policy_plugin_names, is_guarded_admission_policy,
+    };
     use regex::escape as regex_escape;
 
     // MongoDB server error codes this module classifies. Source:
@@ -3118,20 +3121,32 @@ mod inner {
         where
             F: Fn(&mut GatewayConfig),
         {
-            self.validate_mtls_dns_candidate_with_mode(namespace, mutate, false, false)
+            self.validate_mtls_dns_candidate_with_mode(namespace, [], mutate, false, false)
                 .await
         }
 
-        async fn validate_plugin_graph_admission_candidate<F>(
+        /// `written_plugins` must name every plugin config `mutate` adds or
+        /// replaces, because validation is skipped when neither those nor the
+        /// stored ones can fail it. `mutate` cannot answer that itself: it runs
+        /// only on a full graph, and an update silently does nothing when the
+        /// config it replaces was not loaded.
+        async fn validate_plugin_graph_admission_candidate<'a, F>(
             &self,
             namespace: &str,
+            written_plugins: impl IntoIterator<Item = &'a PluginConfig>,
             mutate: F,
         ) -> Result<(), anyhow::Error>
         where
             F: Fn(&mut GatewayConfig),
         {
-            self.validate_mtls_dns_candidate_with_mode(namespace, mutate, false, true)
-                .await
+            self.validate_mtls_dns_candidate_with_mode(
+                namespace,
+                written_plugins,
+                mutate,
+                false,
+                true,
+            )
+            .await
         }
 
         async fn validate_mtls_dns_repair_delete_candidate<F>(
@@ -3142,7 +3157,7 @@ mod inner {
         where
             F: Fn(&mut GatewayConfig),
         {
-            self.validate_mtls_dns_candidate_with_mode(namespace, mutate, true, false)
+            self.validate_mtls_dns_candidate_with_mode(namespace, [], mutate, true, false)
                 .await
         }
 
@@ -3154,13 +3169,14 @@ mod inner {
         where
             F: Fn(&mut GatewayConfig),
         {
-            self.validate_mtls_dns_candidate_with_mode(namespace, mutate, true, true)
+            self.validate_mtls_dns_candidate_with_mode(namespace, [], mutate, true, true)
                 .await
         }
 
-        async fn validate_mtls_dns_candidate_with_mode<F>(
+        async fn validate_mtls_dns_candidate_with_mode<'a, F>(
             &self,
             namespace: &str,
+            written_plugins: impl IntoIterator<Item = &'a PluginConfig>,
             mutate: F,
             allow_existing_conflicts: bool,
             validate_plugin_graph: bool,
@@ -3168,9 +3184,23 @@ mod inner {
         where
             F: Fn(&mut GatewayConfig),
         {
-            // Most mutations cannot affect DNS-derived identities. Load the
-            // policy graph first and avoid decoding every consumer unless an
-            // enabled effective san_dns policy exists after the mutation.
+            // Most namespaces hold no plugin config either validator acts on.
+            // Load the policy graph only when one is stored or being written,
+            // and every consumer only when an enabled effective san_dns policy
+            // exists after the mutation.
+            let matters: fn(&PluginConfig) -> bool = if validate_plugin_graph {
+                is_guarded_admission_policy
+            } else {
+                PluginConfig::is_mtls_dns_identity_policy
+            };
+            let writes_policy = written_plugins.into_iter().any(matters);
+            if !writes_policy
+                && !self
+                    .stores_guarded_admission_policy(namespace, matters)
+                    .await?
+            {
+                return Ok(());
+            }
             let mut policy_candidate = self.load_mtls_dns_policy_candidate(namespace).await?;
             mutate(&mut policy_candidate);
             policy_candidate.normalize_fields();
@@ -3209,6 +3239,30 @@ mod inner {
                 Ok(()) => Ok(()),
                 Err(errors) => Err(anyhow::Error::new(MtlsDnsIdentityConflict::new(errors))),
             }
+        }
+
+        /// Whether the namespace stores a plugin config that `matters` to a
+        /// guarded admission validator; see the SQL store's
+        /// `stores_guarded_admission_policy_tx`. The caller holds the namespace
+        /// admission lease, so no admin writer can change the answer and no
+        /// snapshot transaction is needed. Unlike the majority-committed
+        /// snapshot of the full load, an ordinary primary read can be stale
+        /// during a failover: it could miss a policy only if this client still
+        /// read from the old primary after the lease client had taken the lease
+        /// on the new one.
+        async fn stores_guarded_admission_policy(
+            &self,
+            namespace: &str,
+            matters: fn(&PluginConfig) -> bool,
+        ) -> Result<bool, anyhow::Error> {
+            let filter = doc! {
+                "namespace": namespace,
+                "plugin_name": { "$in": guarded_admission_policy_plugin_names() },
+            };
+            let stored = self
+                .find_plugin_configs_opt_session(filter, None, true)
+                .await?;
+            Ok(stored.iter().any(matters))
         }
 
         async fn load_mtls_dns_policy_candidate(
@@ -4717,7 +4771,7 @@ mod inner {
         ) -> Result<bool, anyhow::Error> {
             let start = std::time::Instant::now();
             let mut mtls_lease = self.acquire_mtls_dns_admission_lease(&pc.namespace).await?;
-            self.validate_plugin_graph_admission_candidate(&pc.namespace, |candidate| {
+            self.validate_plugin_graph_admission_candidate(&pc.namespace, [pc], |candidate| {
                 if let Some(existing) = candidate
                     .plugin_configs
                     .iter_mut()
@@ -12726,7 +12780,7 @@ mod inner {
             let mut mtls_lease = self
                 .acquire_mtls_dns_admission_lease(&proxy.namespace)
                 .await?;
-            self.validate_plugin_graph_admission_candidate(&proxy.namespace, |candidate| {
+            self.validate_plugin_graph_admission_candidate(&proxy.namespace, [], |candidate| {
                 candidate.proxies.push(proxy.clone());
             })
             .await?;
@@ -12885,7 +12939,7 @@ mod inner {
             let mut mtls_lease = self
                 .acquire_mtls_dns_admission_lease(&proxy.namespace)
                 .await?;
-            self.validate_plugin_graph_admission_candidate(&proxy.namespace, |candidate| {
+            self.validate_plugin_graph_admission_candidate(&proxy.namespace, [], |candidate| {
                 if let Some(existing) = candidate
                     .proxies
                     .iter_mut()
@@ -14296,7 +14350,7 @@ mod inner {
         async fn create_plugin_config(&self, pc: &PluginConfig) -> Result<(), anyhow::Error> {
             let start = std::time::Instant::now();
             let mut mtls_lease = self.acquire_mtls_dns_admission_lease(&pc.namespace).await?;
-            self.validate_plugin_graph_admission_candidate(&pc.namespace, |candidate| {
+            self.validate_plugin_graph_admission_candidate(&pc.namespace, [pc], |candidate| {
                 if let Some(existing) = candidate
                     .plugin_configs
                     .iter_mut()
@@ -16126,36 +16180,40 @@ mod inner {
             if mode.validates_mtls_dns() && graph.requires_post_write_policy_admission() {
                 for namespace in &admission_namespaces {
                     let namespace = *namespace;
-                    self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
-                        candidate.consumers.extend(
-                            graph
-                                .consumers
-                                .iter()
-                                .filter(|item| item.namespace == namespace)
-                                .cloned(),
-                        );
-                        candidate.proxies.extend(
-                            graph
-                                .proxies
-                                .iter()
-                                .filter(|item| item.namespace == namespace)
-                                .cloned(),
-                        );
-                        candidate.plugin_configs.extend(
-                            graph
-                                .plugin_configs
-                                .iter()
-                                .filter(|item| item.namespace == namespace)
-                                .cloned(),
-                        );
-                        project_proxy_scoped_attachments(
-                            candidate,
-                            graph
-                                .plugin_configs
-                                .iter()
-                                .filter(|item| item.namespace == namespace),
-                        );
-                    })
+                    self.validate_plugin_graph_admission_candidate(
+                        namespace,
+                        graph.plugin_configs,
+                        |candidate| {
+                            candidate.consumers.extend(
+                                graph
+                                    .consumers
+                                    .iter()
+                                    .filter(|item| item.namespace == namespace)
+                                    .cloned(),
+                            );
+                            candidate.proxies.extend(
+                                graph
+                                    .proxies
+                                    .iter()
+                                    .filter(|item| item.namespace == namespace)
+                                    .cloned(),
+                            );
+                            candidate.plugin_configs.extend(
+                                graph
+                                    .plugin_configs
+                                    .iter()
+                                    .filter(|item| item.namespace == namespace)
+                                    .cloned(),
+                            );
+                            project_proxy_scoped_attachments(
+                                candidate,
+                                graph
+                                    .plugin_configs
+                                    .iter()
+                                    .filter(|item| item.namespace == namespace),
+                            );
+                        },
+                    )
                     .await?;
                 }
             }
@@ -16222,7 +16280,7 @@ mod inner {
                     .map(|proxy| proxy.namespace.as_str())
                     .collect();
                 for namespace in namespaces {
-                    self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
+                    self.validate_plugin_graph_admission_candidate(namespace, [], |candidate| {
                         candidate.proxies.extend(
                             proxies
                                 .iter()
@@ -16694,20 +16752,24 @@ mod inner {
                     .map(|config| config.namespace.as_str())
                     .collect();
                 for namespace in namespaces {
-                    self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
-                        candidate.plugin_configs.extend(
-                            configs
-                                .iter()
-                                .filter(|config| config.namespace == namespace)
-                                .cloned(),
-                        );
-                        project_proxy_scoped_attachments(
-                            candidate,
-                            configs
-                                .iter()
-                                .filter(|config| config.namespace == namespace),
-                        );
-                    })
+                    self.validate_plugin_graph_admission_candidate(
+                        namespace,
+                        configs,
+                        |candidate| {
+                            candidate.plugin_configs.extend(
+                                configs
+                                    .iter()
+                                    .filter(|config| config.namespace == namespace)
+                                    .cloned(),
+                            );
+                            project_proxy_scoped_attachments(
+                                candidate,
+                                configs
+                                    .iter()
+                                    .filter(|config| config.namespace == namespace),
+                            );
+                        },
+                    )
                     .await?;
                 }
             }
@@ -17652,18 +17714,22 @@ mod inner {
                 )
                 .collect();
             for namespace in namespaces {
-                self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
-                    if bundle.proxy.namespace == namespace {
-                        candidate.proxies.push(bundle.proxy.clone());
-                    }
-                    candidate.plugin_configs.extend(
-                        bundle
-                            .plugins
-                            .iter()
-                            .filter(|plugin| plugin.namespace == namespace)
-                            .cloned(),
-                    );
-                })
+                self.validate_plugin_graph_admission_candidate(
+                    namespace,
+                    &bundle.plugins,
+                    |candidate| {
+                        if bundle.proxy.namespace == namespace {
+                            candidate.proxies.push(bundle.proxy.clone());
+                        }
+                        candidate.plugin_configs.extend(
+                            bundle
+                                .plugins
+                                .iter()
+                                .filter(|plugin| plugin.namespace == namespace)
+                                .cloned(),
+                        );
+                    },
+                )
                 .await?;
             }
 
@@ -17904,15 +17970,19 @@ mod inner {
             let mut mtls_leases = self
                 .acquire_mtls_dns_admission_leases(std::iter::once(spec.namespace.as_str()))
                 .await?;
-            self.validate_plugin_graph_admission_candidate(&spec.namespace, |candidate| {
-                candidate.proxies.push(bundle.proxy.clone());
-                candidate
-                    .plugin_configs
-                    .extend(bundle.plugins.iter().cloned());
-                candidate
-                    .plugin_configs
-                    .extend(additional_plugins.iter().cloned());
-            })
+            self.validate_plugin_graph_admission_candidate(
+                &spec.namespace,
+                bundle.plugins.iter().chain(additional_plugins),
+                |candidate| {
+                    candidate.proxies.push(bundle.proxy.clone());
+                    candidate
+                        .plugin_configs
+                        .extend(bundle.plugins.iter().cloned());
+                    candidate
+                        .plugin_configs
+                        .extend(additional_plugins.iter().cloned());
+                },
+            )
             .await?;
 
             Self::run_mtls_dns_mutations(&mut mtls_leases, async {
@@ -18332,30 +18402,34 @@ mod inner {
                 )
                 .collect();
             for namespace in namespaces {
-                self.validate_plugin_graph_admission_candidate(namespace, |candidate| {
-                    candidate.plugin_configs.retain(|plugin| {
-                        !old_spec_plugin_ids.contains(&plugin.id)
-                            && !previous_declared_assoc_ids.contains(&plugin.id)
-                    });
-                    if effective_bundle.proxy.namespace == namespace {
-                        if let Some(existing) = candidate
-                            .proxies
-                            .iter_mut()
-                            .find(|proxy| proxy.id == effective_bundle.proxy.id)
-                        {
-                            *existing = effective_bundle.proxy.clone();
-                        } else {
-                            candidate.proxies.push(effective_bundle.proxy.clone());
+                self.validate_plugin_graph_admission_candidate(
+                    namespace,
+                    &effective_bundle.plugins,
+                    |candidate| {
+                        candidate.plugin_configs.retain(|plugin| {
+                            !old_spec_plugin_ids.contains(&plugin.id)
+                                && !previous_declared_assoc_ids.contains(&plugin.id)
+                        });
+                        if effective_bundle.proxy.namespace == namespace {
+                            if let Some(existing) = candidate
+                                .proxies
+                                .iter_mut()
+                                .find(|proxy| proxy.id == effective_bundle.proxy.id)
+                            {
+                                *existing = effective_bundle.proxy.clone();
+                            } else {
+                                candidate.proxies.push(effective_bundle.proxy.clone());
+                            }
                         }
-                    }
-                    candidate.plugin_configs.extend(
-                        effective_bundle
-                            .plugins
-                            .iter()
-                            .filter(|plugin| plugin.namespace == namespace)
-                            .cloned(),
-                    );
-                })
+                        candidate.plugin_configs.extend(
+                            effective_bundle
+                                .plugins
+                                .iter()
+                                .filter(|plugin| plugin.namespace == namespace)
+                                .cloned(),
+                        );
+                    },
+                )
                 .await?;
             }
 
