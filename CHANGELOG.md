@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`ai_semantic_cache` can keep in-memory copies of entries read from Redis.**
+  The new `redis_local_copy_max_bytes` (default `0`, off; at most 1 GiB) sets a
+  memory limit for them, on top of `max_total_size_bytes`. It helps when several
+  gateways share one Redis and see the same prompts repeatedly: a repeat of an
+  entry another gateway stored then needs no Redis round trip. A copy is served
+  until this gateway's `ttl_seconds` after the entry was stored, even if its
+  Redis key is deleted or replaced in the meantime.
+
 ### Changed
 
 - **`ai_semantic_cache` in Redis mode answers from local memory first.** An
@@ -14,10 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the entry itself, and used its local copy only when Redis supplied none. It now
   reads Redis only when there is no fresh local entry. This helps repeats served
   by the gateway that stored the response; an entry stored by another gateway is
-  still read from Redis on every hit. `ttl_seconds`, keys and the Redis format
-  are unchanged. If you replace a key in Redis, the gateway that stored the
-  entry keeps serving its own answer until `ttl_seconds` ends, the entry is
-  evicted, a configuration change rebuilds the plugin or the gateway restarts.
+  still read from Redis on every hit by default. `ttl_seconds`, keys and the
+  Redis format are unchanged. If you replace a key in Redis, the gateway that
+  stored the entry keeps serving its own answer until `ttl_seconds` ends, the
+  entry is evicted, a configuration change rebuilds the plugin or the gateway
+  restarts.
   Likewise, two gateways that store the same key at about the same time each
   serve their own answer; before, both served the one written to Redis last.
 

@@ -40707,7 +40707,7 @@ components:
           type: string
           pattern: '^(?:[lL][oO][cC][aA][lL]|[rR][eE][dD][iI][sS])(?![\s\S])'
           default: local
-          description: "Storage backend: local or redis, ASCII case-insensitive without whitespace trimming. Redis requires redis_url and redis_integrity_key. In redis mode an exact lookup reads the gateway's own memory first and Redis only when it has no fresh entry, so deleting or replacing a key in Redis does not change what the gateway that stored the entry serves until that entry expires or is evicted."
+          description: "Storage backend: local or redis, ASCII case-insensitive without whitespace trimming. Redis requires redis_url and redis_integrity_key. In redis mode an exact lookup reads the gateway's own memory first and Redis only when it has no fresh entry, so deleting or replacing a key in Redis does not change what the gateway that stored the entry serves until that entry expires or is evicted. redis_local_copy_max_bytes extends this to entries other gateways stored."
         redis_url:
           type: string
           minLength: 1
@@ -40775,6 +40775,19 @@ components:
             viewer/operator plugin-config reads (full admin reads stay raw so
             rotation by read-modify-write works). Rolling the key quarantines
             prior entries — there is no legacy unauthenticated read path.
+        redis_local_copy_max_bytes:
+          type: integer
+          format: uint64
+          minimum: 0
+          maximum: 1073741824
+          default: 0
+          description: >-
+            Memory limit in bytes for in-memory copies of entries read from
+            Redis (0 keeps none), on top of max_total_size_bytes. Repeats of an
+            entry another gateway stored then cost no Redis round trip. A copy
+            is exact-match only and is served until ttl_seconds after the entry
+            was stored, even if its Redis key is deleted or replaced. Validated
+            in both modes and ignored in local mode.
 
     AiTokenMetricsConfig:
       type: object

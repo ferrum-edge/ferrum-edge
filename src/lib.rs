@@ -7384,6 +7384,64 @@ pub mod _test_support {
         plugin.expire_all_entries_for_tests();
     }
 
+    /// `(servable copies, their charged bytes, entries not yet reclaimed)`.
+    pub fn ai_semantic_cache_peer_copies_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+    ) -> Option<(u64, u64, u64)> {
+        plugin.peer_copies_for_tests()
+    }
+
+    /// The in-memory copy under `cache_key`, alive until its memory is freed.
+    pub fn ai_semantic_cache_peer_copy_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        cache_key: &str,
+    ) -> Option<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
+        plugin.peer_copy_for_tests(cache_key)
+    }
+
+    pub fn ai_semantic_cache_shift_peer_copies_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        seconds: i64,
+        elapsed: std::time::Duration,
+    ) {
+        plugin.shift_peer_copies_for_tests(seconds, elapsed);
+    }
+
+    pub fn ai_semantic_cache_keep_peer_copy_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        cache_key: &str,
+        body: &'static [u8],
+        remaining: std::time::Duration,
+        after_insert: impl FnOnce(),
+    ) {
+        plugin.keep_peer_copy_for_tests(cache_key, body, remaining, after_insert);
+    }
+
+    pub fn ai_semantic_cache_lookup_in_memory_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        cache_key: &str,
+        after_expiry_check: impl FnOnce(),
+    ) -> Option<bytes::Bytes> {
+        plugin.lookup_in_memory_for_tests(cache_key, after_expiry_check)
+    }
+
+    pub fn ai_semantic_cache_sweep_peer_copies_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        after_expiry_check: impl Fn(),
+    ) {
+        plugin.sweep_peer_copies_for_tests(after_expiry_check);
+    }
+
+    pub fn ai_semantic_cache_redis_value_sealed_ago_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        redis_key: &str,
+        headers: &std::collections::HashMap<String, String>,
+        body: &[u8],
+        sealed_seconds_ago: u64,
+    ) -> Option<Vec<u8>> {
+        plugin.redis_value_sealed_ago_for_tests(redis_key, headers, body, sealed_seconds_ago)
+    }
+
     pub fn ai_semantic_cache_force_cleanup_for_test(
         plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
     ) {
