@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::StatusCode;
+use serde_json::json;
 
 use super::functional_h3_authority_validation_test::{
     RawH3Outcome, encode_h3_varint, encode_qpack_literal, h3_data_payload, insecure_h3_endpoint,
@@ -685,11 +686,17 @@ async fn h3_empty_data_frames_do_not_end_a_native_h3_body() {
             ],
         )
         .await;
-        let (harness, https_port) = spawn_h3_gateway(
-            gateway_yaml(base_proxy("https", backend_port), Vec::new()),
-            &[],
-        )
-        .await;
+        // No plugins: the `response_transformer` in `gateway_yaml` drops every
+        // backend trailer, because its rules may govern any field.
+        let config = json!({
+            "version": "1",
+            "proxies": [base_proxy("https", backend_port)],
+            "consumers": [],
+            "upstreams": [],
+            "plugin_configs": [],
+        });
+        let config = serde_yaml::to_string(&config).expect("yaml serialize");
+        let (harness, https_port) = spawn_h3_gateway(config, &[]).await;
         wait_for_h3_supported(&harness).await;
 
         let answer = upload_with_empty_data_frames(&proxy_url(https_port, UPLOAD_PATH), &[]).await;
