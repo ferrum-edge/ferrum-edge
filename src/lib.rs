@@ -7398,6 +7398,31 @@ pub mod _test_support {
         plugin.shift_peer_copy_seals_for_tests(seconds);
     }
 
+    pub fn ai_semantic_cache_keep_peer_copy_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        cache_key: &str,
+        body: &'static [u8],
+        remaining: std::time::Duration,
+        after_insert: impl FnOnce(),
+    ) {
+        plugin.keep_peer_copy_for_tests(cache_key, body, remaining, after_insert);
+    }
+
+    pub fn ai_semantic_cache_lookup_in_memory_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        cache_key: &str,
+        after_expiry_check: impl FnOnce(),
+    ) -> Option<bytes::Bytes> {
+        plugin.lookup_in_memory_for_tests(cache_key, after_expiry_check)
+    }
+
+    pub fn ai_semantic_cache_sweep_peer_copies_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        after_expiry_check: impl Fn(),
+    ) {
+        plugin.sweep_peer_copies_for_tests(after_expiry_check);
+    }
+
     pub fn ai_semantic_cache_redis_value_sealed_ago_for_test(
         plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
         redis_key: &str,

@@ -8,7 +8,8 @@ use ferrum_edge::_test_support::{
     ai_semantic_cache_expire_all_entries_for_test,
     ai_semantic_cache_expire_redis_quarantine_for_test, ai_semantic_cache_force_cleanup_for_test,
     ai_semantic_cache_force_vector_rebuild_budget_failure_for_test,
-    ai_semantic_cache_instance_id_for_test, ai_semantic_cache_maintenance_committed_for_test,
+    ai_semantic_cache_instance_id_for_test, ai_semantic_cache_keep_peer_copy_for_test,
+    ai_semantic_cache_lookup_in_memory_for_test, ai_semantic_cache_maintenance_committed_for_test,
     ai_semantic_cache_maintenance_handle_count_for_test,
     ai_semantic_cache_maintenance_staged_for_test, ai_semantic_cache_notify_cleanup_for_test,
     ai_semantic_cache_peer_copies_for_test, ai_semantic_cache_redis_hit_verdict_for_test,
@@ -31,7 +32,8 @@ use ferrum_edge::_test_support::{
     ai_semantic_cache_set_vector_index_rebuild_blocked_for_test,
     ai_semantic_cache_shift_peer_copy_seals_for_test,
     ai_semantic_cache_size_accounting_snapshot_for_test,
-    ai_semantic_cache_staging_metadata_key_for_test, ai_semantic_cache_vector_index_dirty_for_test,
+    ai_semantic_cache_staging_metadata_key_for_test, ai_semantic_cache_sweep_peer_copies_for_test,
+    ai_semantic_cache_vector_index_dirty_for_test,
     ai_semantic_cache_vector_snapshot_accounted_bytes_for_test,
     apply_buffered_request_body_normalization_before_before_proxy_for_test,
     rebuild_ai_semantic_cache_vector_index, set_ai_semantic_cache_embedding,
@@ -10327,6 +10329,111 @@ async fn peer_copies_stay_within_their_budget() {
         assert!(copies >= 1);
         assert!(bytes <= BUDGET, "{copies} copies hold {bytes} bytes");
     }
+}
+
+const COPY_LIFETIME: Duration = Duration::from_secs(60);
+
+fn keep_copy(plugin: &AiSemanticCache, key: &str, body: &'static [u8]) {
+    ai_semantic_cache_keep_peer_copy_for_test(plugin, key, body, COPY_LIFETIME, || {});
+}
+
+fn body_in_memory(plugin: &AiSemanticCache, key: &str) -> Option<bytes::Bytes> {
+    ai_semantic_cache_lookup_in_memory_for_test(plugin, key, || {})
+}
+
+/// An entry over the limit is refused before anything is copied, and before it
+/// takes the turn of one that fits.
+#[tokio::test]
+async fn overweight_peer_copy_is_refused_before_it_is_made() {
+    static BODY: [u8; 20_000] = [b'x'; 20_000];
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": 10_000}));
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&admissions);
+    ai_semantic_cache_set_store_post_admit_hook_for_test(
+        &plugin,
+        Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+    keep_copy(&plugin, "large", &BODY);
+    assert_eq!(admissions.load(Ordering::SeqCst), 0);
+    assert_eq!(body_in_memory(&plugin, "large"), None);
+    keep_copy(&plugin, "small", &BODY[..1000]);
+    assert_eq!(admissions.load(Ordering::SeqCst), 1);
+    assert!(body_in_memory(&plugin, "small").is_some());
+}
+
+/// While one admission has not evicted yet, another is skipped, so the excess is
+/// one entry. The skipped one succeeds on its next try.
+#[tokio::test]
+async fn concurrent_peer_copy_admissions_exceed_the_limit_by_one_entry() {
+    static BODY: [u8; 20_000] = [b'x'; 20_000];
+    const LIMIT: u64 = 50_000;
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": LIMIT}));
+    let bytes = || ai_semantic_cache_peer_copies_for_test(&plugin).unwrap().1;
+    keep_copy(&plugin, "key-1", &BODY);
+    let entry = bytes();
+    keep_copy(&plugin, "key-2", &BODY);
+    let before = bytes();
+    assert_eq!(before, 2 * entry);
+
+    ai_semantic_cache_keep_peer_copy_for_test(&plugin, "key-3", &BODY, COPY_LIFETIME, || {
+        keep_copy(&plugin, "key-4", &BODY);
+        assert_eq!(body_in_memory(&plugin, "key-4"), None);
+        assert_eq!(bytes(), before + entry);
+    });
+    assert!(bytes() <= LIMIT);
+
+    let roomy = copying_plugin(&redis, json!({}));
+    ai_semantic_cache_keep_peer_copy_for_test(&roomy, "a", &BODY, COPY_LIFETIME, || {
+        keep_copy(&roomy, "b", &BODY);
+    });
+    assert_eq!(body_in_memory(&roomy, "b"), None);
+    keep_copy(&roomy, "b", &BODY);
+    assert!(body_in_memory(&roomy, "b").is_some());
+}
+
+/// Neither a lookup nor the sweep that found an expired copy removes the fresh
+/// one that replaces it, and an expired copy does not keep a fresh one out.
+#[tokio::test]
+async fn expired_peer_copy_gives_way_to_a_fresh_one() {
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({}));
+    let expired = |key: &str| {
+        ai_semantic_cache_keep_peer_copy_for_test(&plugin, key, b"old", Duration::ZERO, || {});
+    };
+    expired("looked up");
+    let found = ai_semantic_cache_lookup_in_memory_for_test(&plugin, "looked up", || {
+        keep_copy(&plugin, "looked up", b"new");
+    });
+    assert_eq!(found, None);
+    let kept = body_in_memory(&plugin, "looked up");
+    assert_eq!(kept.as_deref(), Some(&b"new"[..]));
+
+    expired("swept");
+    let replaced = std::sync::Mutex::new(None);
+    ai_semantic_cache_sweep_peer_copies_for_test(&plugin, || {
+        keep_copy(&plugin, "swept", b"new");
+        *replaced.lock().unwrap() = Some(body_in_memory(&plugin, "swept"));
+    });
+    let replaced = replaced.lock().unwrap().take();
+    assert_eq!(replaced, Some(body_in_memory(&plugin, "swept")));
+    keep_copy(&plugin, "swept", b"new");
+    assert!(body_in_memory(&plugin, "swept").is_some());
+}
+
+/// A copy keeps the deadline from when its Redis entry was judged, even if the
+/// clock stepped back before the copy was made.
+#[tokio::test]
+async fn peer_copy_deadline_survives_a_clock_step_before_admission() {
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({}));
+    let remaining = Duration::from_millis(300);
+    ai_semantic_cache_keep_peer_copy_for_test(&plugin, "key", b"body", remaining, || {});
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(body_in_memory(&plugin, "key"), None);
 }
 
 /// Copies nobody repeats do not keep out one in demand, or push it out.
