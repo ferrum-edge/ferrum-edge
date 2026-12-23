@@ -1,8 +1,8 @@
 //! The `jwks_auth` verified-token cache skips only the signature check of a
-//! token the same provider already verified. These tests pin what must still
-//! hold when it does: the same outcome, every invalidation (key set, trust
-//! deadline, managed withdrawal, `exp`, `nbf`), provider isolation, the
-//! per-request checks, and the bounds.
+//! token the same provider already verified. These tests pin that it does skip
+//! it, and what must still hold then: the same outcome, every invalidation (key
+//! set, trust deadline, managed withdrawal, `exp`, `nbf`), provider and
+//! generation isolation, the per-request checks, the bounds, and the off switch.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -16,9 +16,9 @@ use ferrum_edge::plugins::utils::cert_hash::sha256_base64url_no_pad;
 use ferrum_edge::plugins::utils::introspection_cache::TokenKey;
 use ferrum_edge::plugins::utils::jwks_cache::refresh_managed_jwks_stores;
 use ferrum_edge::plugins::utils::jwks_store::{CachedJwk, JwksKeyStore};
+use ferrum_edge::plugins::utils::jwt_verifier::verifications_on_this_thread_for_test;
 use ferrum_edge::plugins::utils::verified_jwt_cache::{
-    GUARANTEED_BYTES, MAX_ENTRIES, MAX_ENTRY_BYTES, MAX_PROCESS_RETAINED_BYTES, MAX_RETAINED_BYTES,
-    MAX_TOKEN_BYTES, VerifiedJwtCache,
+    MAX_ENTRY_BYTES, MAX_TOKEN_BYTES, VerifiedTokens,
 };
 use ferrum_edge::plugins::{Plugin, PluginResult, RequestContext, jwks_auth::JwksAuth};
 use ferrum_edge::time_compat::UtcTimestamp;
@@ -104,12 +104,19 @@ async fn authenticate(plugin: &JwksAuth, bearer: &str) -> PluginResult {
     authenticate_ctx(plugin, &mut request(bearer)).await
 }
 
-/// A token is retained from its second verification on: present it twice.
+/// A token is retained from its second verification on, so a token that is used
+/// once leaves nothing behind. A few more verifications are allowed for: the
+/// table that recognizes it is shared with every other test.
 async fn authenticate_until_cached(plugin: &JwksAuth, bearer: &str) {
-    for cached in [false, true] {
+    assert_continue(authenticate(plugin, bearer).await);
+    assert_eq!(plugin.verified_token_cached_for_test(bearer), [false]);
+    for _ in 0..5 {
         assert_continue(authenticate(plugin, bearer).await);
-        assert_eq!(plugin.verified_token_cached_for_test(bearer), [cached]);
+        if plugin.verified_token_cached_for_test(bearer) == [true] {
+            return;
+        }
     }
+    panic!("the token was never cached");
 }
 
 /// A JWKS endpoint whose document a test can replace.
@@ -150,6 +157,17 @@ async fn remote_plugin(endpoint: &JwksEndpoint) -> (JwksAuth, Arc<JwksKeyStore>)
         .pop()
         .expect("remote key store");
     (plugin, store)
+}
+
+/// A plugin as a published configuration generation runs it: its remote stores
+/// are the process-wide ones, shared by every consumer of the same URI. The
+/// caller holds the shared-store test lock.
+fn live_plugin(config: &Value) -> JwksAuth {
+    let plugin = plugin(config);
+    plugin
+        .start_background_tasks()
+        .expect("runtime starts the shared store");
+    plugin
 }
 
 /// Everything a request can observe of one `authenticate` call.
@@ -266,15 +284,21 @@ async fn a_hit_and_a_miss_produce_the_same_outcome() {
             status,
             "{name}: {miss:?}"
         );
-        assert_eq!(miss, outcome(&plugin, &token).await.0, "{name}");
-        assert_eq!(
-            plugin.verified_token_cached_for_test(&token),
-            [true],
-            "{name}"
-        );
+        for _ in 0..5 {
+            assert_eq!(miss, outcome(&plugin, &token).await.0, "{name}");
+            if plugin.verified_token_cached_for_test(&token) == [true] {
+                break;
+            }
+        }
 
+        let verifications = verifications_on_this_thread_for_test();
         let (hit, hit_ctx) = outcome(&plugin, &token).await;
         assert_eq!(miss, hit, "{name}");
+        assert_eq!(
+            verifications_on_this_thread_for_test(),
+            verifications,
+            "{name}: a hit must not verify the token"
+        );
         assert!(
             miss_ctx.authenticated_identity_realm() == hit_ctx.authenticated_identity_realm(),
             "{name}: the identity realm must not depend on the cache"
@@ -345,7 +369,56 @@ async fn tokens_without_exp_and_refused_token_types_are_not_cached() {
     }
 }
 
+#[tokio::test]
+async fn the_off_switch_verifies_every_request() {
+    let key = signing_key("k1");
+    let mut config = json!({
+        "providers": [{"issuer": ISSUER, "jwks": jwks_document(&[&key])}],
+        "cache_verified_tokens": false
+    });
+    let off = plugin(&config);
+    let token = token(&key, json!({"sub": "alice"}));
+    for _ in 0..4 {
+        let verifications = verifications_on_this_thread_for_test();
+        assert_continue(authenticate(&off, &token).await);
+        assert_eq!(verifications_on_this_thread_for_test(), verifications + 1);
+        assert_eq!(off.verified_token_cached_for_test(&token), [false]);
+    }
+
+    config["cache_verified_tokens"] = json!("false");
+    assert!(JwksAuth::new(&config, default_client()).is_err());
+}
+
 // ─── Key set and trust ──────────────────────────────────────────────────
+
+/// A verification that finishes after a refresh ran under a retired key set.
+/// Recording it would displace what the current key set already verified.
+#[tokio::test]
+async fn a_verification_that_outlives_its_key_set_is_not_recorded() {
+    let key = signing_key("k1");
+    let endpoint = JwksEndpoint::start(jwks_document(&[&key])).await;
+    let (plugin, store) = remote_plugin(&endpoint).await;
+    let token = token(&key, json!({"sub": "alice"}));
+    authenticate_until_cached(&plugin, &token).await;
+
+    let record = plugin
+        .verify_then_record_for_test(&token)
+        .expect("the token verifies");
+    store.fetch_keys().await.expect("refresh");
+    assert_continue(authenticate(&plugin, &token).await);
+    assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
+    record();
+    assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
+
+    // Under the key set it ran with, the same step does record.
+    store.fetch_keys().await.expect("refresh");
+    let record = plugin
+        .verify_then_record_for_test(&token)
+        .expect("the token verifies");
+    assert_eq!(plugin.verified_token_cached_for_test(&token), [false]);
+    record();
+    assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
+}
 
 /// Every refresh installs a new key set, so a cached token is verified again:
 /// it survives a refresh that keeps its key, and is refused once the same
@@ -483,30 +556,27 @@ fn key_set(key: &SigningKey) -> Arc<HashMap<String, CachedJwk>> {
         .expect("inline keys are trusted")
 }
 
-/// Record a verified token as its second verification would.
-fn retain(
-    cache: &VerifiedJwtCache,
-    key: &TokenKey,
-    claims: &Arc<Value>,
-    keys: &Arc<HashMap<String, CachedJwk>>,
-    now: u64,
-) {
-    for _ in 0..2 {
-        cache.insert(key, claims, keys, now);
-    }
+fn isolated(leeway: u64) -> VerifiedTokens {
+    VerifiedTokens::isolated_for_test(leeway, 1024 * 1024, Duration::from_secs(900))
 }
 
 /// The boundary instants of `jsonwebtoken`: accepted while
 /// `exp >= now - leeway` and `nbf <= now + leeway`, with a fraction never
 /// widening the window. The clock is injected, so this also covers a wall
-/// clock that steps back across `nbf`.
+/// clock that steps back across `nbf`, or to within the leeway of the epoch,
+/// where the verifier's unsigned arithmetic decides alone.
 #[test]
 fn a_hit_requires_the_time_window_with_the_verifier_leeway() {
     let keys = key_set(&signing_key("k1"));
     let key = TokenKey::from_token("token");
     for (leeway, claims, live, dead) in [
         (0, json!({"exp": 2_000}), vec![0, 1_999, 2_000], vec![2_001]),
-        (30, json!({"exp": 2_000}), vec![2_030], vec![2_031]),
+        (
+            30,
+            json!({"exp": 2_000}),
+            vec![30, 2_030],
+            vec![0, 29, 2_031],
+        ),
         (
             0,
             json!({"exp": 2_000, "nbf": 1_000}),
@@ -526,8 +596,8 @@ fn a_hit_requires_the_time_window_with_the_verifier_leeway() {
             vec![1_000, 2_001],
         ),
     ] {
-        let cache = VerifiedJwtCache::new(4, leeway);
-        retain(&cache, &key, &Arc::new(claims.clone()), &keys, 1_500);
+        let cache = isolated(leeway);
+        cache.insert(&key, &Arc::new(claims.clone()), &keys, 1_500);
         for now in live {
             assert!(
                 cache.get(&key, &keys, now).is_some(),
@@ -553,16 +623,15 @@ fn a_hit_requires_the_same_key_set_instance() {
     let (first, second) = (key_set(&signer), key_set(&signer));
     let key = TokenKey::from_token("token");
     let claims = Arc::new(json!({"exp": 2_000}));
-    let cache = VerifiedJwtCache::new(4, 0);
+    let cache = isolated(0);
 
-    retain(&cache, &key, &claims, &first, 1_000);
+    cache.insert(&key, &claims, &first, 1_000);
     assert!(cache.get(&key, &first, 1_000).is_some());
     assert!(cache.get(&key, &second, 1_000).is_none());
 
     cache.insert(&key, &claims, &second, 1_000);
     assert!(cache.get(&key, &second, 1_000).is_some());
     assert!(cache.get(&key, &first, 1_000).is_none());
-    assert_eq!(cache.entries_for_test(), 1);
 }
 
 #[test]
@@ -577,24 +646,34 @@ fn unusable_numeric_dates_are_not_cached() {
         json!({"exp": 2_000, "nbf": null}),
         json!({"exp": 2_000, "nbf": "1000"}),
     ] {
-        let cache = VerifiedJwtCache::new(4, 0);
-        retain(&cache, &key, &Arc::new(claims.clone()), &keys, 1_000);
-        assert_eq!(cache.entries_for_test(), 0, "{claims}");
+        let cache = isolated(0);
+        cache.insert(&key, &Arc::new(claims.clone()), &keys, 1_000);
+        assert_eq!(cache.sweep_for_test(), 0, "{claims}");
     }
 }
 
 // ─── Providers ──────────────────────────────────────────────────────────
 
-/// Two providers with one key set: the second one's cached answer never stands
-/// in for the first one's refusal, and the first is still asked first.
+/// Two providers with different policy on one shared remote key set, so the key
+/// set cannot tell them apart: the second one's cached answer never stands in
+/// for the first one's refusal, and the first is still asked first.
 #[tokio::test]
-async fn providers_do_not_share_verified_tokens() {
+#[serial_test::serial(jwks_remote_global_cache)]
+async fn providers_that_share_a_key_set_do_not_share_verified_tokens() {
+    let _guard = cache_test_lock().lock().await;
     let key = signing_key("k1");
-    let jwks = jwks_document(&[&key]);
-    let plugin = plugin(&json!({"providers": [
-        {"jwks": jwks, "required_claims": {"tier": "gold"}, "consumer_identity_claim": "sub"},
-        {"jwks": jwks, "consumer_identity_claim": "email"}
+    let endpoint = JwksEndpoint::start(jwks_document(&[&key])).await;
+    let plugin = live_plugin(&json!({"providers": [
+        {
+            "jwks_uri": endpoint.uri(),
+            "required_claims": {"tier": "gold"},
+            "consumer_identity_claim": "sub"
+        },
+        {"jwks_uri": endpoint.uri(), "consumer_identity_claim": "email"}
     ]}));
+    plugin.warmup_jwks().await;
+    let stores = plugin.remote_jwks_stores_for_test();
+    assert!(stores.len() == 2 && Arc::ptr_eq(&stores[0], &stores[1]));
 
     let silver = token(
         &key,
@@ -604,7 +683,7 @@ async fn providers_do_not_share_verified_tokens() {
         &key,
         json!({"sub": "bob", "email": "bob@example.com", "tier": "gold"}),
     );
-    for _ in 0..3 {
+    for _ in 0..5 {
         let (silver_outcome, _) = outcome(&plugin, &silver).await;
         assert_eq!(
             silver_outcome.identity.as_deref(),
@@ -618,12 +697,37 @@ async fn providers_do_not_share_verified_tokens() {
         [false, true]
     );
     assert_eq!(plugin.verified_token_cached_for_test(&gold), [true, false]);
+}
 
-    let other_instance = inline_plugin(&key);
-    assert_eq!(
-        other_instance.verified_token_cached_for_test(&gold),
-        [false]
-    );
+/// A reload builds a new plugin instance on the same shared key set. What the
+/// old policy verified says nothing about the new one.
+#[tokio::test]
+#[serial_test::serial(jwks_remote_global_cache)]
+async fn a_reloaded_policy_does_not_reuse_verified_tokens() {
+    let _guard = cache_test_lock().lock().await;
+    let key = signing_key("k1");
+    let endpoint = JwksEndpoint::start(jwks_document(&[&key])).await;
+    let mut provider = json!({"issuer": ISSUER, "jwks_uri": endpoint.uri()});
+    let before = live_plugin(&json!({"providers": [provider]}));
+    before.warmup_jwks().await;
+    let token = token(&key, json!({"sub": "alice"}));
+    authenticate_until_cached(&before, &token).await;
+
+    let unchanged = live_plugin(&json!({"providers": [provider]}));
+    provider["required_claims"] = json!({"tier": "gold"});
+    let stricter = live_plugin(&json!({"providers": [provider]}));
+    let stores = before.remote_jwks_stores_for_test();
+    for reloaded in [&unchanged, &stricter] {
+        let reloaded_stores = reloaded.remote_jwks_stores_for_test();
+        assert!(Arc::ptr_eq(&stores[0], &reloaded_stores[0]));
+        assert_eq!(reloaded.verified_token_cached_for_test(&token), [false]);
+    }
+    for _ in 0..3 {
+        assert_reject(authenticate(&stricter, &token).await, Some(401));
+        assert_eq!(stricter.verified_token_cached_for_test(&token), [false]);
+    }
+    // The key set never changed, so only the instance separated them.
+    assert_eq!(before.verified_token_cached_for_test(&token), [true]);
 }
 
 /// An issuer-less provider still may not vouch for a token from a realm that
@@ -642,7 +746,7 @@ async fn a_cached_token_from_a_sender_constrained_realm_stays_refused() {
         {"jwks": jwks}
     ]}));
     let token = token(&key, json!({"sub": "alice"}));
-    for _ in 0..3 {
+    for _ in 0..5 {
         assert_reject(authenticate(&plugin, &token).await, Some(401));
     }
     assert_eq!(plugin.verified_token_cached_for_test(&token), [false, true]);
@@ -673,10 +777,10 @@ async fn a_cached_certificate_bound_token_still_needs_its_certificate() {
         ctx
     };
 
-    for cached in [false, true] {
+    for _ in 0..5 {
         assert_continue(authenticate_ctx(&plugin, &mut present(Some(&certificate))).await);
-        assert_eq!(plugin.verified_token_cached_for_test(&token), [cached]);
     }
+    assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
     assert_reject(
         authenticate_ctx(&plugin, &mut present(None)).await,
         Some(401),
@@ -690,152 +794,74 @@ async fn a_cached_certificate_bound_token_still_needs_its_certificate() {
 
 // ─── Bounds ─────────────────────────────────────────────────────────────
 
-fn numbered_key(serial: usize) -> TokenKey {
-    TokenKey::from_token(&format!("token-{serial}"))
-}
-
-fn claims_of(bytes: usize) -> Arc<Value> {
+fn padded_claims(bytes: usize) -> Arc<Value> {
     Arc::new(json!({"exp": 2_000, "pad": "p".repeat(bytes)}))
 }
 
-/// Entry count, byte count, process byte count, and the per-provider floor.
-/// One test, because the process budget is shared by every cache in the test
-/// process.
-#[test]
-fn retention_stays_inside_every_bound() {
-    let keys = key_set(&signing_key("k1"));
-    let now = 1_000;
-
-    // Many small entries stop at the entry bound; the newest are retained.
-    let cache = VerifiedJwtCache::new(4, 0);
-    let small = claims_of(8);
-    for serial in 0..MAX_ENTRIES + 500 {
-        retain(&cache, &numbered_key(serial), &small, &keys, now);
+/// Sweep until `done`: the cache frees memory in batches, and only once no
+/// reader anywhere in the process can still see it.
+fn sweep_until(cache: &VerifiedTokens, what: &str, done: impl Fn(u64) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !done(cache.sweep_for_test()) {
+        assert!(std::time::Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(cache.entries_for_test(), MAX_ENTRIES);
-    assert!(cache.retained_bytes_for_test() <= MAX_RETAINED_BYTES);
-    assert!(cache.get(&numbered_key(0), &keys, now).is_none());
-    assert!(
-        cache
-            .get(&numbered_key(MAX_ENTRIES + 499), &keys, now)
-            .is_some()
-    );
-
-    // A token in use survives a flood of tokens that are never seen again.
-    let hot = MAX_ENTRIES + 100;
-    for serial in 0..2 * MAX_ENTRIES {
-        assert!(
-            cache.get(&numbered_key(hot), &keys, now).is_some(),
-            "evicted after {serial} one-time tokens"
-        );
-        retain(
-            &cache,
-            &numbered_key(1_000_000 + serial),
-            &small,
-            &keys,
-            now,
-        );
-    }
-
-    // Tokens of a replaced key set free their room at once.
-    let rotated = key_set(&signing_key("k2"));
-    let before = cache.entries_for_test();
-    retain(
-        &cache,
-        &TokenKey::from_token("rotated"),
-        &small,
-        &rotated,
-        now,
-    );
-    assert!(cache.entries_for_test() < before);
-    drop(cache);
-
-    // Large entries stop at the byte bound, and an oversized one is refused.
-    let large = claims_of(MAX_ENTRY_BYTES - 2 * 1024);
-    let cache = VerifiedJwtCache::new(4, 0);
-    retain(
-        &cache,
-        &TokenKey::from_token("oversized"),
-        &claims_of(MAX_ENTRY_BYTES),
-        &keys,
-        now,
-    );
-    assert_eq!(cache.entries_for_test(), 0);
-    for serial in 0..2 * MAX_RETAINED_BYTES / MAX_ENTRY_BYTES {
-        retain(&cache, &numbered_key(serial), &large, &keys, now);
-    }
-    assert!(cache.retained_bytes_for_test() <= MAX_RETAINED_BYTES);
-    assert!(cache.retained_bytes_for_test() > MAX_RETAINED_BYTES - MAX_ENTRY_BYTES);
-
-    // Many providers together stop at the process bound, each keeping its floor.
-    let caches: Vec<VerifiedJwtCache> = (0..2 * MAX_PROCESS_RETAINED_BYTES / MAX_RETAINED_BYTES)
-        .map(|_| VerifiedJwtCache::new(4, 0))
-        .collect();
-    let fill = |cache: &VerifiedJwtCache| {
-        for serial in 0..MAX_RETAINED_BYTES / MAX_ENTRY_BYTES + 8 {
-            retain(cache, &numbered_key(serial), &large, &keys, now);
-        }
-    };
-    caches.iter().for_each(fill);
-    let retained: usize = caches
-        .iter()
-        .map(VerifiedJwtCache::retained_bytes_for_test)
-        .sum();
-    assert!(retained <= MAX_PROCESS_RETAINED_BYTES + caches.len() * GUARANTEED_BYTES);
-    for cache in &caches {
-        assert!(cache.retained_bytes_for_test() > GUARANTEED_BYTES - MAX_ENTRY_BYTES);
-    }
-
-    // Dropping a generation returns its share. The margins leave room for what
-    // other tests in this process retain and release meanwhile.
-    let last = VerifiedJwtCache::new(4, 0);
-    fill(&last);
-    assert!(last.retained_bytes_for_test() < MAX_RETAINED_BYTES / 2);
-    drop(caches);
-    fill(&last);
-    assert!(last.retained_bytes_for_test() > MAX_RETAINED_BYTES / 2);
 }
 
-/// Tokens that are used once leave nothing behind and displace nothing.
+/// The byte bound counts claims, and an evicted entry gives its claims back.
 #[test]
-fn a_token_is_retained_from_its_second_verification() {
+fn retained_claims_stay_inside_the_byte_bound() {
     let keys = key_set(&signing_key("k1"));
-    let cache = VerifiedJwtCache::new(4, 0);
-    let claims = claims_of(8);
-    let reused = TokenKey::from_token("reused");
-    cache.insert(&reused, &claims, &keys, 1_000);
-    assert!(cache.get(&reused, &keys, 1_000).is_none());
-    cache.insert(&reused, &claims, &keys, 1_000);
-    assert!(cache.get(&reused, &keys, 1_000).is_some());
-
-    for serial in 0..2 * MAX_ENTRIES {
-        cache.insert(&numbered_key(serial), &claims, &keys, 1_000);
+    let max_bytes = 1024 * 1024;
+    let cache = VerifiedTokens::isolated_for_test(0, max_bytes, Duration::from_secs(900));
+    let entry_bytes = MAX_ENTRY_BYTES - 2 * 1024;
+    let mut retained = Vec::new();
+    for serial in 0..100 {
+        let claims = padded_claims(entry_bytes);
+        let token = TokenKey::from_token(&format!("bounded-{serial}"));
+        cache.insert(&token, &claims, &keys, 1_000);
+        retained.push(Arc::downgrade(&claims));
     }
-    assert_eq!(cache.entries_for_test(), 1);
-    assert!(cache.get(&reused, &keys, 1_000).is_some());
-}
-
-#[test]
-fn concurrent_inserts_and_lookups_keep_the_accounting_consistent() {
-    let keys = key_set(&signing_key("k1"));
-    let cache = VerifiedJwtCache::new(4, 0);
-    let claims = claims_of(8);
-    std::thread::scope(|scope| {
-        for worker in 0..8 {
-            let (cache, claims, keys) = (&cache, &claims, &keys);
-            scope.spawn(move || {
-                for serial in 0..2_000 {
-                    let key = numbered_key(serial * (worker % 3 + 1));
-                    if cache.get(&key, keys, 1_000).is_none() {
-                        retain(cache, &key, claims, keys, 1_000);
-                    }
-                }
-            });
-        }
+    sweep_until(&cache, "charges stay above the bound", |bytes| {
+        bytes <= max_bytes
     });
-    let entries = cache.entries_for_test();
-    assert!(entries > 0 && entries <= MAX_ENTRIES);
-    assert_eq!(cache.retained_bytes_for_test() % entries, 0);
+    assert!(cache.sweep_for_test() > max_bytes / 2, "the bound is used");
+    sweep_until(&cache, "evicted claims stay in memory", |_| {
+        let live = retained.iter().filter(|claims| claims.strong_count() > 0);
+        live.count() * entry_bytes <= max_bytes as usize
+    });
+
+    let cache = isolated(0);
+    let oversized = TokenKey::from_token("oversized claims");
+    cache.insert(&oversized, &padded_claims(MAX_ENTRY_BYTES), &keys, 1_000);
+    assert_eq!(cache.sweep_for_test(), 0);
+}
+
+/// Claims leave memory at the token's expiry or at the retention limit,
+/// whichever is first, although no request touches the cache again. Paused time
+/// makes the periodic sweep run at once; the deadlines are in real time.
+#[tokio::test(start_paused = true)]
+async fn claims_are_released_at_their_deadline_without_further_use() {
+    let keys = key_set(&signing_key("k1"));
+    for (name, max_retention, expires_in) in [
+        ("token expiry", Duration::from_secs(900), 1),
+        (
+            "retention limit",
+            Duration::from_secs(1),
+            i64::from(u32::MAX) * 1_000,
+        ),
+    ] {
+        let cache = VerifiedTokens::isolated_for_test(0, 1024 * 1024, max_retention);
+        let claims = Arc::new(json!({"exp": 1_000 + expires_in, "email": "alice@example.com"}));
+        cache.insert(&TokenKey::from_token(name), &claims, &keys, 1_000);
+        assert!(Arc::strong_count(&claims) > 1, "{name}: retained");
+        let give_up = std::time::Instant::now() + Duration::from_secs(30);
+        while Arc::strong_count(&claims) > 1 {
+            assert!(std::time::Instant::now() < give_up, "{name}: never freed");
+            std::thread::sleep(Duration::from_millis(100));
+            tokio::time::sleep(Duration::from_secs(61)).await;
+        }
+    }
 }
 
 #[tokio::test]

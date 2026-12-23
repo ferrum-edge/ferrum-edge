@@ -1,33 +1,28 @@
-//! Bounded cache of JWTs whose signature one provider already verified.
+//! Process-wide cache of JWTs whose signature a provider already verified.
 //!
-//! The cache is an accelerator, never an authority. [`VerifiedJwtCache::get`]
+//! The cache is an accelerator, never an authority. [`VerifiedTokens::get`]
 //! answers only while the exact inputs of an earlier successful verification
 //! still hold:
 //!
+//! - the provider instance, whose issuer, audience, leeway, and token-type
+//!   policy are immutable for its lifetime ([`ProviderId`]);
 //! - the complete token, signature included, through its SHA-256 (the token
 //!   itself is never stored);
 //! - the key set, by identity: a refresh, rotation, or withdrawal installs a
 //!   new one, so every token is verified again under it;
-//! - the token's own `exp` / `nbf` window, re-checked against the caller's
-//!   clock.
+//! - the token's own `exp` / `nbf` window, against the caller's clock.
 //!
 //! Anything else is a miss, the caller runs the full verification, and that
 //! answer is final. A rejected token is never recorded, so a caller without a
-//! validly signed token can neither fill the cache nor evict from it. A token
-//! is retained from its second verification on: one that is used once would
-//! only cost the memory, and the eviction work, of an entry nobody reads.
-//!
-//! An instance belongs to one provider of one plugin generation. Its issuer,
-//! audience, leeway, and token-type policy are immutable for that lifetime,
-//! which is why an entry does not repeat them; sharing an instance between
-//! providers would be an authentication bypass.
+//! validly signed token can neither fill the cache nor evict from it.
 
-use std::collections::{HashMap, VecDeque};
-use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Weak};
+use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use moka::Expiry;
+use moka::sync::Cache;
 use serde_json::Value;
 
 use super::auth_flow::{NumericDateBound, numeric_date_seconds};
@@ -38,27 +33,69 @@ use super::jwks_store::CachedJwk;
 pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
 /// Largest charge for one entry.
 pub const MAX_ENTRY_BYTES: usize = 32 * 1024;
-/// Entries one provider may retain.
-pub const MAX_ENTRIES: usize = 4096;
-/// Bytes one provider may retain.
-pub const MAX_RETAINED_BYTES: usize = 8 * 1024 * 1024;
-/// Bytes every cache in the process may retain together, beyond each one's
-/// [`GUARANTEED_BYTES`]. A gateway can carry one provider per route, so the
-/// per-provider bound alone would not bound the process.
-pub const MAX_PROCESS_RETAINED_BYTES: usize = 64 * 1024 * 1024;
-/// Bytes a provider may retain even when other providers hold the whole
-/// process budget, so an idle route cannot disable the cache for a busy one.
-pub const GUARANTEED_BYTES: usize = 128 * 1024;
+/// Charges all entries of the process may add up to.
+pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Longest time an entry is retained after the verification that recorded it.
+pub const MAX_RETENTION: Duration = Duration::from_secs(15 * 60);
 
-/// Slots of the table that recognizes a token's second verification (32 KiB).
-const FINGERPRINT_SLOTS: usize = 8192;
-
-/// Entries one insert may examine while it makes room.
-const EVICTION_WORK_LIMIT: usize = 16;
-
-static PROCESS_RETAINED_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// How often expired entries are freed when no request touches the cache.
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+/// Charge for an entry before its claims: the key, the entry, and an allowance
+/// for the cache's own bookkeeping.
+const ENTRY_OVERHEAD_BYTES: usize = 512;
+/// Slots of the table that recognizes a token's second verification (256 KiB).
+const FINGERPRINT_SLOTS: usize = 64 * 1024;
 
 type KeySet = HashMap<String, CachedJwk>;
+type TokenCache = Cache<CacheKey, Arc<Entry>, ahash::RandomState>;
+
+static CACHE: LazyLock<TokenCache> = LazyLock::new(|| token_cache(MAX_TOTAL_BYTES, MAX_RETENTION));
+
+/// The cache itself frees expired entries only while it is being used. Claims
+/// must not outlive their deadline on an idle gateway, so the runtime of the
+/// first request also sweeps it.
+fn token_cache(max_bytes: u64, max_retention: Duration) -> TokenCache {
+    let cache = Cache::builder()
+        .max_capacity(max_bytes)
+        .weigher(|_, entry: &Arc<Entry>| entry.bytes)
+        .time_to_live(max_retention)
+        .expire_after(UntilTokenExpiry)
+        .build_with_hasher(ahash::RandomState::default());
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        let cache = cache.clone();
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(SWEEP_INTERVAL).await;
+                // Removed entries are dropped a few reclamation epochs later,
+                // and each pass advances by one.
+                for _ in 0..4 {
+                    cache.run_pending_tasks();
+                }
+            }
+        });
+    }
+    cache
+}
+
+/// One provider instance of one plugin generation. Process-unique and never
+/// derived from configuration: a verification stands for the whole policy of
+/// the provider that ran it, so answering for another provider, or for the same
+/// provider under changed policy, would be an authentication bypass.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ProviderId(u64);
+
+impl ProviderId {
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct CacheKey {
+    provider: ProviderId,
+    token: TokenKey,
+}
 
 struct Entry {
     claims: Arc<Value>,
@@ -70,96 +107,92 @@ struct Entry {
     expires_at: i64,
     /// `nbf`, a fraction rounded up.
     not_before: Option<i64>,
-    recently_used: AtomicBool,
+    /// Time to `exp` plus the leeway when this was recorded.
+    remaining: Duration,
+    bytes: u32,
 }
 
 impl Entry {
     /// `jsonwebtoken` accepts while `exp >= now - leeway` and
     /// `nbf <= now + leeway`. The stored bounds round inward, so this window
-    /// is never wider than the verifier's.
+    /// is never wider than the verifier's. Its `now - leeway` is unsigned, so a
+    /// clock inside the first `leeway` seconds is left for it to judge.
     fn holds(&self, trusted_keys: &Arc<KeySet>, now: i64, leeway: i64) -> bool {
         self.verified_by.as_ptr() == Arc::as_ptr(trusted_keys)
-            && self.expires_at >= now.saturating_sub(leeway)
+            && now >= leeway
+            && self.expires_at >= now - leeway
             && self
                 .not_before
                 .is_none_or(|not_before| not_before <= now.saturating_add(leeway))
     }
 }
 
-struct Slot {
-    key: TokenKey,
-    bytes: usize,
-}
+struct UntilTokenExpiry;
 
-/// Second-chance queue with one slot per map entry.
-#[derive(Default)]
-struct Evictor {
-    queue: VecDeque<Slot>,
-    retained_bytes: usize,
-}
-
-impl Evictor {
-    fn reserve(&mut self, bytes: usize) -> bool {
-        let retained = self.retained_bytes.saturating_add(bytes);
-        if self.queue.len() >= MAX_ENTRIES || retained > MAX_RETAINED_BYTES {
-            return false;
-        }
-        let process = PROCESS_RETAINED_BYTES
-            .fetch_add(bytes, Ordering::Relaxed)
-            .saturating_add(bytes);
-        if process > MAX_PROCESS_RETAINED_BYTES && retained > GUARANTEED_BYTES {
-            PROCESS_RETAINED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
-            return false;
-        }
-        self.retained_bytes = retained;
-        true
+impl Expiry<CacheKey, Arc<Entry>> for UntilTokenExpiry {
+    fn expire_after_create(
+        &self,
+        _: &CacheKey,
+        entry: &Arc<Entry>,
+        _: Instant,
+    ) -> Option<Duration> {
+        Some(entry.remaining)
     }
 
-    /// Give back `bytes` that an earlier [`Self::reserve`] granted.
-    fn release(&mut self, bytes: usize) {
-        self.retained_bytes -= bytes;
-        PROCESS_RETAINED_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+    fn expire_after_update(
+        &self,
+        _: &CacheKey,
+        entry: &Arc<Entry>,
+        _: Instant,
+        _: Option<Duration>,
+    ) -> Option<Duration> {
+        Some(entry.remaining)
     }
 }
 
-impl Drop for Evictor {
-    fn drop(&mut self) {
-        PROCESS_RETAINED_BYTES.fetch_sub(self.retained_bytes, Ordering::Relaxed);
-    }
-}
-
-pub struct VerifiedJwtCache {
-    /// Built on the first insert: most plugin instances are constructed for
-    /// validation or never see a token, and an empty sharded map is not free.
-    entries: OnceLock<DashMap<TokenKey, Entry>>,
-    shard_amount: usize,
+/// One provider instance's entries in the process-wide cache.
+pub struct VerifiedTokens {
+    provider: ProviderId,
     leeway: i64,
-    /// Fingerprints of recently verified tokens, one per slot. Built like
-    /// `entries`. Lossy by design: it decides only whether to retain a token,
-    /// so a collision costs one more verification or one more entry.
-    fingerprints: OnceLock<Box<[AtomicU32]>>,
-    /// Held by every map mutation and only ever through `try_lock`: a
-    /// contended insert is skipped, and a lookup never touches it.
-    evictor: Mutex<Evictor>,
+    /// `None` is the process-wide cache.
+    isolated: Option<TokenCache>,
 }
 
-impl VerifiedJwtCache {
+impl VerifiedTokens {
     /// `leeway_secs` must be the leeway of the verifier whose results are
     /// recorded here.
-    pub fn new(shard_amount: usize, leeway_secs: u64) -> Self {
+    pub fn new(leeway_secs: u64) -> Self {
         Self {
-            entries: OnceLock::new(),
-            shard_amount,
+            provider: ProviderId::next(),
             // Unrepresentable is unreachable for an admitted configuration; no
             // leeway is the strict reading.
             leeway: i64::try_from(leeway_secs).unwrap_or(0),
-            fingerprints: OnceLock::new(),
-            evictor: Mutex::new(Evictor::default()),
+            isolated: None,
         }
     }
 
-    /// The lookup key for `token`, or `None` when it is too long to cache.
-    pub fn key_for(token: &str) -> Option<TokenKey> {
+    /// [`Self::new`] with a cache of its own, so a test can fill it.
+    #[doc(hidden)]
+    pub fn isolated_for_test(leeway_secs: u64, max_bytes: u64, max_retention: Duration) -> Self {
+        Self {
+            isolated: Some(token_cache(max_bytes, max_retention)),
+            ..Self::new(leeway_secs)
+        }
+    }
+
+    fn cache(&self) -> &TokenCache {
+        self.isolated.as_ref().unwrap_or_else(|| &*CACHE)
+    }
+
+    fn key(&self, token: &TokenKey) -> CacheKey {
+        CacheKey {
+            provider: self.provider,
+            token: token.clone(),
+        }
+    }
+
+    /// The digest that names `token`, or `None` when it is too long to cache.
+    pub fn digest(token: &str) -> Option<TokenKey> {
         (token.len() <= MAX_TOKEN_BYTES).then(|| TokenKey::from_token(token))
     }
 
@@ -167,162 +200,87 @@ impl VerifiedJwtCache {
     /// them and `now_unix` lies inside the token's validity window.
     pub fn get(
         &self,
-        key: &TokenKey,
+        token: &TokenKey,
         trusted_keys: &Arc<KeySet>,
         now_unix: u64,
     ) -> Option<Arc<Value>> {
         let now = i64::try_from(now_unix).ok()?;
-        let entry = self.entries.get()?.get(key)?;
-        if !entry.holds(trusted_keys, now, self.leeway) {
-            return None;
-        }
-        // Store only on change: the flag shares a cache line with the entry
-        // every worker serving this token reads.
-        if !entry.recently_used.load(Ordering::Relaxed) {
-            entry.recently_used.store(true, Ordering::Relaxed);
-        }
-        Some(Arc::clone(&entry.claims))
+        let entry = self.cache().get(&self.key(token))?;
+        entry
+            .holds(trusted_keys, now, self.leeway)
+            .then(|| Arc::clone(&entry.claims))
     }
 
-    /// Whether the token behind `key` was verified here recently. It was from
-    /// now on.
-    fn verified_before(&self, key: &TokenKey) -> bool {
-        let fingerprints = self
-            .fingerprints
-            .get_or_init(|| (0..FINGERPRINT_SLOTS).map(|_| AtomicU32::new(0)).collect());
-        let [a, b, c, d, e, f, g, h, ..] = *key.digest();
-        let slot = u32::from_le_bytes([a, b, c, d]) as usize % FINGERPRINT_SLOTS;
-        let fingerprint = u32::from_le_bytes([e, f, g, h]);
-        fingerprints
-            .get(slot)
-            .is_some_and(|slot| slot.swap(fingerprint, Ordering::Relaxed) == fingerprint)
-    }
-
-    /// Record that `verified_by` verified the token behind `key`.
+    /// Record that `verified_by` verified `token` for this provider.
     ///
-    /// Best effort. The first verification of a token, one without a usable
-    /// `exp`, an oversized entry, a concurrent insert, and a full cache whose
-    /// next entries are all in use each leave the token uncached.
+    /// Best effort: a token without a usable `exp` and an oversized entry are
+    /// not retained.
     pub fn insert(
         &self,
-        key: &TokenKey,
+        token: &TokenKey,
         claims: &Arc<Value>,
         verified_by: &Arc<KeySet>,
         now_unix: u64,
     ) {
-        if !self.verified_before(key) {
-            return;
+        if let Some(entry) = self.entry(claims, verified_by, now_unix) {
+            self.cache().insert(self.key(token), Arc::new(entry));
         }
-        let Ok(now) = i64::try_from(now_unix) else {
-            return;
-        };
-        let Some(expires_at) = claims
-            .get("exp")
-            .and_then(|exp| numeric_date_seconds(exp, NumericDateBound::Upper))
-        else {
-            return;
-        };
-        let not_before = match claims.get("nbf") {
-            None => None,
-            Some(nbf) => match numeric_date_seconds(nbf, NumericDateBound::Lower) {
-                Some(not_before) => Some(not_before),
-                None => return,
-            },
-        };
-        let bytes = size_of::<Entry>()
-            .saturating_add(size_of::<TokenKey>())
-            .saturating_add(size_of::<Slot>())
-            .saturating_add(size_of::<Value>())
-            .saturating_add(heap_bytes(claims));
-        if bytes > MAX_ENTRY_BYTES {
-            return;
-        }
-
-        let Ok(mut evictor) = self.evictor.try_lock() else {
-            return;
-        };
-        let entries = self
-            .entries
-            .get_or_init(|| DashMap::with_shard_amount(self.shard_amount));
-        // The same token carries the same claims; only the key set moved on.
-        if let Some(mut existing) = entries.get_mut(key) {
-            existing.verified_by = Arc::downgrade(verified_by);
-            return;
-        }
-        if !self.make_room(entries, &mut evictor, bytes, verified_by, now) {
-            return;
-        }
-        evictor.queue.push_back(Slot {
-            key: key.clone(),
-            bytes,
-        });
-        entries.insert(
-            key.clone(),
-            Entry {
-                claims: Arc::clone(claims),
-                verified_by: Arc::downgrade(verified_by),
-                expires_at,
-                not_before,
-                recently_used: AtomicBool::new(false),
-            },
-        );
     }
 
-    /// Reserve `bytes` for a new entry, examining at most
-    /// [`EVICTION_WORK_LIMIT`] entries from the front of the queue. One that
-    /// can no longer hit (expired, or verified under a replaced key set) is
-    /// removed even when room is left; a live one is removed only to make room,
-    /// and not if it was used since its last examination.
-    fn make_room(
+    fn entry(
         &self,
-        entries: &DashMap<TokenKey, Entry>,
-        evictor: &mut Evictor,
-        bytes: usize,
-        trusted_keys: &Arc<KeySet>,
-        now: i64,
-    ) -> bool {
-        let mut reserved = evictor.reserve(bytes);
-        for _ in 0..EVICTION_WORK_LIMIT {
-            let Some(slot) = evictor.queue.pop_front() else {
-                break;
-            };
-            let retain = entries
-                .get(&slot.key)
-                .filter(|entry| entry.holds(trusted_keys, now, self.leeway))
-                .is_some_and(|entry| {
-                    reserved || entry.recently_used.swap(false, Ordering::Relaxed)
-                });
-            if !retain {
-                entries.remove(&slot.key);
-                evictor.release(slot.bytes);
-                reserved = reserved || evictor.reserve(bytes);
-            } else if reserved {
-                evictor.queue.push_front(slot);
-                break;
-            } else {
-                evictor.queue.push_back(slot);
-            }
+        claims: &Arc<Value>,
+        verified_by: &Arc<KeySet>,
+        now_unix: u64,
+    ) -> Option<Entry> {
+        let now = i64::try_from(now_unix).ok()?;
+        let expires_at = numeric_date_seconds(claims.get("exp")?, NumericDateBound::Upper)?;
+        let not_before = match claims.get("nbf") {
+            Some(nbf) => Some(numeric_date_seconds(nbf, NumericDateBound::Lower)?),
+            None => None,
+        };
+        let remaining = expires_at.saturating_add(self.leeway).saturating_sub(now);
+        let bytes = ENTRY_OVERHEAD_BYTES.saturating_add(heap_bytes(claims));
+        if bytes > MAX_ENTRY_BYTES {
+            return None;
         }
-        reserved
+        Some(Entry {
+            claims: Arc::clone(claims),
+            verified_by: Arc::downgrade(verified_by),
+            expires_at,
+            not_before,
+            remaining: Duration::from_secs(u64::try_from(remaining).ok()?),
+            bytes: u32::try_from(bytes).ok()?,
+        })
     }
 
-    /// Retained entry count. Test-only visibility for the bounds.
+    /// Run the maintenance that frees expired and evicted entries, and return
+    /// the charges that remain.
     #[doc(hidden)]
-    pub fn entries_for_test(&self) -> usize {
-        self.entries.get().map_or(0, DashMap::len)
-    }
-
-    /// Retained bytes. Test-only visibility for the bounds.
-    #[doc(hidden)]
-    pub fn retained_bytes_for_test(&self) -> usize {
-        self.evictor
-            .lock()
-            .map_or(0, |evictor| evictor.retained_bytes)
+    pub fn sweep_for_test(&self) -> u64 {
+        self.cache().run_pending_tasks();
+        self.cache().weighted_size()
     }
 }
 
-/// Heap bytes behind a parsed JSON value, charging each object for its map
-/// nodes. An estimate that errs high for the small objects a JWT carries.
+/// Whether `token` was verified before, as far as a lossy table of fingerprints
+/// remembers; it does from now on. Callers record repeated tokens only: a token
+/// that is used once would otherwise pay for an entry nobody reads and leave
+/// its claims in memory. A collision costs one more verification or one more
+/// entry.
+pub fn verified_recently(token: &TokenKey) -> bool {
+    static FINGERPRINTS: [AtomicU32; FINGERPRINT_SLOTS] =
+        [const { AtomicU32::new(0) }; FINGERPRINT_SLOTS];
+    let [a, b, c, d, e, f, g, h, ..] = *token.digest();
+    let slot = u32::from_le_bytes([a, b, c, d]) as usize % FINGERPRINT_SLOTS;
+    let fingerprint = u32::from_le_bytes([e, f, g, h]);
+    FINGERPRINTS
+        .get(slot)
+        .is_some_and(|slot| slot.swap(fingerprint, Ordering::Relaxed) == fingerprint)
+}
+
+/// Estimated heap bytes behind a parsed JSON value, charging each object for
+/// its map nodes.
 fn heap_bytes(value: &Value) -> usize {
     const MEMBER_BYTES: usize = size_of::<String>() + size_of::<Value>();
     match value {

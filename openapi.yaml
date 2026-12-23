@@ -26809,6 +26809,17 @@ components:
             refetch, leaving jwks_refresh_interval_secs as the only recovery
             path. Shared stores use the most restrictive value requested by
             active consumers (disabled wins, otherwise the longest cooldown).
+        cache_verified_tokens:
+          type: boolean
+          default: true
+          description: >-
+            Whether later requests can skip the signature check of a token this
+            plugin has already verified twice. Key trust, exp, nbf, and every
+            request-specific check still run on each request. The verified
+            claims stay in process memory until the token expires, for at most
+            15 minutes after the last signature check, also when the request was
+            then refused for its scopes, roles, certificate, or DPoP proof.
+            False verifies every request in full and keeps no claims.
         sync_mode:
           type: string
           enum: [local, redis]

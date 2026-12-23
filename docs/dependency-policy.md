@@ -46,6 +46,7 @@ crate). Keep the version aligned with the transitive copy already in
 |---|---|
 | `crossbeam-utils` | `CachePadded` on hot overload atomics |
 | `crossbeam-queue` | lock-free MPMC ring for router-cache eviction samples |
+| `moka` | byte-weighted, expiring process-wide cache of `jwks_auth` verified tokens; keep on `hickory-resolver`'s 0.12 line and `sync` feature |
 | `crc32fast` | AWS Bedrock event-stream prelude/message CRC32 validation before lengths or usage payloads are trusted |
 | `hyper-timeout`, `tower-http` | with `hyper-rustls`, the parts of the Kubernetes client that `k8s_controller::build_kube_client_from_config` assembles; keep on `kube-client`'s version lines |
 | `aws-smithy-http-client`, `aws-smithy-runtime-api` | HTTPS client of the AWS default credential chain (`secrets-aws`), without TLS session reuse; move with the SDK crates |

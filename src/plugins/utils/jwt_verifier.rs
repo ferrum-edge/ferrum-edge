@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use base64::Engine;
@@ -111,12 +112,11 @@ pub fn verify_jwt_with_compiled_validation(
     store: &JwksKeyStore,
     compiled: &CompiledJwtValidation,
 ) -> Option<Value> {
-    let trusted_keys = store.trusted_keys()?;
-    verify_jwt_with_trusted_keys(token, store, &trusted_keys, compiled)
+    verify_jwt_with_compiled_validation_and_header_typ(token, store, compiled)
         .map(|verified| verified.claims)
 }
 
-/// A token accepted by [`verify_jwt_with_trusted_keys`].
+/// A token accepted by [`verify_jwt_with_compiled_validation_and_header_typ`].
 pub struct VerifiedJwt {
     /// The verified payload claims.
     pub claims: Value,
@@ -126,19 +126,40 @@ pub struct VerifiedJwt {
     pub header_typ: Option<String>,
 }
 
-/// [`verify_jwt_with_compiled_validation`] against the key set the caller read
-/// from `store` for this request ([`JwksKeyStore::trusted_keys`]), so a caller
-/// that records the outcome knows exactly which key set produced it.
-///
-/// Also returns the JOSE header `typ` read from the header this call already
-/// decoded for key selection, so a caller that classifies the token type never
-/// decodes the header again.
-pub fn verify_jwt_with_trusted_keys(
+/// [`verify_jwt_with_compiled_validation`], also returning the JOSE header
+/// `typ` read from the header this call already decoded for key selection,
+/// so a caller that classifies the token type never decodes the header again.
+pub fn verify_jwt_with_compiled_validation_and_header_typ(
+    token: &str,
+    store: &JwksKeyStore,
+    compiled: &CompiledJwtValidation,
+) -> Option<VerifiedJwt> {
+    let trusted_keys = store.trusted_keys()?;
+    verify_jwt_with_trusted_keys(token, store, &trusted_keys, compiled)
+}
+
+thread_local! {
+    static VERIFICATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Full verifications run by the calling thread, so a test can prove that a
+/// request skipped one.
+#[doc(hidden)]
+pub fn verifications_on_this_thread_for_test() -> u64 {
+    VERIFICATIONS.get()
+}
+
+/// [`verify_jwt_with_compiled_validation_and_header_typ`] against the key set
+/// the caller read from this `store` for this request
+/// ([`JwksKeyStore::trusted_keys`]), so a caller that records the outcome knows
+/// exactly which key set produced it.
+pub(crate) fn verify_jwt_with_trusted_keys(
     token: &str,
     store: &JwksKeyStore,
     trusted_keys: &HashMap<String, CachedJwk>,
     compiled: &CompiledJwtValidation,
 ) -> Option<VerifiedJwt> {
+    VERIFICATIONS.set(VERIFICATIONS.get() + 1);
     let header = decode_header(token).ok()?;
     let cached_key = match key_for_header_kid(&header, trusted_keys) {
         Some(cached_key) => cached_key,

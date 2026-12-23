@@ -4041,14 +4041,14 @@ async fn dpop_cached_token_still_needs_a_fresh_proof() {
     let consumer_index = ConsumerIndex::new(&[]);
 
     // The second verification of a token is the one that retains it.
-    for (fixture, cached) in [(&first, false), (&second, true)] {
+    for fixture in [&first, &second] {
         let mut accepted = dpop_ctx(fixture);
         assert_continue(plugin.authenticate(&mut accepted, &consumer_index).await);
-        assert_eq!(
-            plugin.verified_token_cached_for_test(&fixture.access_token),
-            [cached]
-        );
     }
+    assert_eq!(
+        plugin.verified_token_cached_for_test(&second.access_token),
+        [true]
+    );
 
     let mut without_proof = dpop_ctx(&first);
     without_proof.headers.remove("dpop");

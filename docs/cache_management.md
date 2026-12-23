@@ -267,13 +267,13 @@ at construction without disclosing credentials.
 
 ### JWKS Verified-Token Cache
 
-**What it stores:** For each `jwks_auth` provider, the verified claims of tokens whose signature that provider checked at least twice, keyed by the SHA-256 of the whole token. A token that is used once is not stored; a fixed 32 KiB table of token fingerprints recognizes the second use. It skips only the repeated signature check; [plugins.md](plugins.md#jwks_auth) (**Repeated tokens**) lists what every request still evaluates. Rejected tokens are never stored, so a caller without a validly signed token cannot fill it.
+**What it stores:** The verified claims of tokens whose signature a `jwks_auth` provider checked at least twice, in one cache for the whole process. An entry is keyed by the provider instance and the SHA-256 of the whole token, so providers and configuration generations never share one. It skips only the repeated signature check; [plugins.md](plugins.md#jwks_auth) (**Repeated tokens**) lists what every request still evaluates, and which refused requests can leave claims behind. A token that fails verification is never stored, so a caller without a validly signed token cannot fill the cache.
 
-**Default limits:** 4,096 entries and 8 MiB per provider, 32 KiB per entry, and tokens up to 8 KiB. All providers in the process share a further 64 MiB budget; a provider may always retain its first 128 KiB, so with its fingerprint table the process total stays below 64 MiB plus 160 KiB per provider. A provider that has verified no token allocates nothing.
+**Default limits:** 64 MiB for the process, 32 KiB per entry, and tokens up to 8 KiB. The 64 MiB limits the sum of an estimate for each entry: 512 bytes plus the size of its parsed claims, which take several times the space of the token text. It is not an exact limit on memory: the allocator can round each allocation up, and a fixed 256 KiB table of token fingerprints, which recognizes a token's second use, comes on top. In a test with typical access tokens of 15 claims, a full cache held about 11,000 tokens in 58 MiB of allocated memory.
 
-**Config fields:** None. The limits are fixed.
+**Config fields:** `cache_verified_tokens` (default `true`). `false` keeps this plugin instance out of the cache. The limits are fixed.
 
-**Cleanup mechanism:** An insert examines at most 16 entries from the front of a second-chance queue: an entry that is expired or was verified under a replaced key set is removed, and a live one only to make room and only if it was not used since it was last examined. An insert never waits: contention, an oversized entry, or no room leaves the token uncached, and the next request verifies it as usual. A plugin instance that a configuration change replaces takes its cache with it.
+**Cleanup mechanism:** An entry expires at the token's `exp` plus the clock skew, and at most 15 minutes after the signature was last checked. Expired entries are freed while the cache is being used, and by a sweep every minute when it is not. When the cache is full, tokens that are used more often are preferred, so a token can stay out of the cache and is then verified on every request. Entries of a replaced key set or of a replaced plugin instance can no longer be used; they are freed at the same deadlines. Storing a token can make that request wait briefly when many tokens are stored at once.
 
 ### TCP Connection Throttle
 
@@ -350,7 +350,7 @@ at construction without disclosing credentials.
 | `oauth2_introspection` | `providers[].max_cache_total_bytes` | `16777216` | Per-provider total retained bytes, including fixed eviction indexes and entry/key state |
 | `jwks_auth` | `jwks_refresh_interval_secs` | `900` | JWKS key set refresh interval (`1`–`86400`; no greater than effective maximum stale) |
 | `jwks_auth` | `jwks_max_stale_seconds` | `3600` | Maximum trust age for the last validated non-empty remote JWKS (`0` invalid; maximum `86400`) |
-| `jwks_auth` | *(fixed, not configurable)* | `4096` entries, 8 MiB | Verified tokens one provider retains |
+| `jwks_auth` | `cache_verified_tokens` | `true` | Whether repeated tokens skip the signature check (one fixed 64 MiB cache for the process) |
 | `jwks_auth` | `kid_miss_refresh_cooldown_seconds` | `30` | Minimum spacing between out-of-band JWKS refetches triggered by an unknown JWT `kid` (`0` disables; maximum `3600`) |
 | `api_chargeback` | `max_entries` | `100000` | Hard ceiling on retained billing rows (complete registry entry keys) |
 | `api_chargeback` | `max_retained_bytes` | `67108864` | Hard ceiling on retained billing-row bytes |
