@@ -4917,17 +4917,29 @@ fn assert_plugin_config_delta(
     assert_eq!(removed, absent.iter().map(String::as_str).collect());
 }
 
-/// Every recorded read was a `find` whose cursor the server closed with its
-/// first reply: AWS DocumentDB rejects a `getMore` inside a transaction
-/// (issue #7486).
+/// Every recorded read was a `find` in one transaction whose cursor the server
+/// closed with its first reply: AWS DocumentDB rejects a `getMore` inside a
+/// transaction (issue #7486).
 fn assert_single_reply_finds(entries: &[Document]) {
+    let mut transactions = BTreeSet::new();
     for entry in entries {
         assert_eq!(entry.get_str("op").ok(), Some("query"), "{entry}");
         assert!(
             entry.get("cursorid").is_none(),
             "a point-load left a cursor open"
         );
+        let command = entry.get_document("command").expect("profiled command");
+        assert_eq!(command.get_bool("autocommit").ok(), Some(false));
+        // Only the first command of a transaction may carry these.
+        assert!(!command.contains_key("startTransaction"));
+        assert!(!command.contains_key("readConcern"));
+        transactions.insert(format!(
+            "{:?} {:?}",
+            command.get("lsid"),
+            command.get("txnNumber")
+        ));
     }
+    assert_eq!(transactions.len(), 1, "one transaction: {transactions:?}");
 }
 
 /// An incremental poll reads changed documents in chunks, not one query per
@@ -4993,4 +5005,186 @@ async fn test_mongodb_incremental_load_exceeds_one_reply() {
         "the chunk must be cut short by the reply limit, got {batched} of 7 documents"
     );
     observer.drop().await.expect("drop per-run database");
+}
+
+/// Several change rows for one id fold to the last operation, and a poll that
+/// changed a single resource reads it with one plain point lookup.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_folds_repeated_changes() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 2, 0, &[]).await;
+    // `p0000` ends as an upsert and `p0001` as a delete.
+    let later = [
+        ("p0000", "delete"),
+        ("p0000", "upsert"),
+        ("p0001", "upsert"),
+        ("p0001", "delete"),
+    ];
+    let rows = later.iter().zip(3_i64..).map(|((id, operation), offset)| {
+        doc! {
+            "sequence": cursor as i64 + offset,
+            "namespace": "ferrum",
+            "resource_type": "plugin_config",
+            "resource_id": *id,
+            "operation": *operation,
+        }
+    });
+    observer
+        .collection::<Document>("config_changes")
+        .insert_many(rows)
+        .await
+        .expect("seed later change rows");
+
+    start_profiling(&observer).await;
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_plugin_config_delta(&delta, 2, 0, &[1]);
+    assert_eq!(delta.sequence_cursor, cursor + 6);
+    assert_single_reply_finds(&reads);
+    assert_eq!(reads.len(), 1, "{reads:?}");
+    let filter = reads[0]
+        .get_document("command")
+        .and_then(|command| command.get_document("filter"))
+        .expect("find filter");
+    assert_eq!(filter.get_str("_id").ok(), Some("ferrum:p0000"));
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// String equality also matches a BSON Symbol, so a hand-written document can
+/// answer a point-load with an `_id` that is not a string. It must load, not
+/// fail the whole poll.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_accepts_symbol_ids() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    let cursor = seed_changed_plugin_configs(&store, &observer, 3, 0, &[]).await;
+    let plugin_configs = observer.collection::<Document>("plugin_configs");
+    let mut document = plugin_configs
+        .find_one_and_delete(doc! { "_id": "ferrum:p0001" })
+        .await
+        .expect("take p0001")
+        .expect("p0001 document");
+    document.insert("_id", Bson::Symbol("ferrum:p0001".to_string()));
+    plugin_configs
+        .insert_one(document)
+        .await
+        .expect("store p0001 under a Symbol key");
+
+    start_profiling(&observer).await;
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_plugin_config_delta(&delta, 3, 0, &[]);
+    assert_single_reply_finds(&reads);
+    // One batch, plus the lookup of the id the batch could not key.
+    assert_eq!(reads.len(), 2, "{reads:?}");
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// Two creates race for one API key. The uniqueness check runs before the
+/// write, so the loser may get past it; the unique index then refuses it, and
+/// either way the loser must see `409`.
+async fn assert_concurrent_creates_share_no_api_key(harness: &MongoTestHarness) {
+    const ROUNDS: usize = 20;
+    let client = reqwest::Client::new();
+    let auth_header = format!("Bearer {}", harness.generate_token().expect("token"));
+    let run = Uuid::new_v4().simple().to_string();
+    for round in 0..ROUNDS {
+        let key = format!("shared-key-{run}-{round}");
+        let ids = ["a", "b"].map(|side| format!("race-{run}-{round}-{side}"));
+        let bodies = ids.each_ref().map(|id| {
+            json!({
+                "id": id,
+                "username": id,
+                "credentials": { "keyauth": [{ "key": key }] },
+            })
+        });
+        let create = |body| {
+            admin_call(
+                &client,
+                harness,
+                &auth_header,
+                reqwest::Method::POST,
+                "/consumers",
+                Some(body),
+            )
+        };
+        let (first, second) = tokio::join!(create(&bodies[0]), create(&bodies[1]));
+        let mut statuses = [first.0, second.0];
+        statuses.sort_unstable();
+        assert_eq!(
+            statuses,
+            [201, 409],
+            "round {round}: {first:?} / {second:?}"
+        );
+        let winner = &ids[usize::from(second.0 == 201)];
+        for id in &ids {
+            let (status, body) = admin_call(
+                &client,
+                harness,
+                &auth_header,
+                reqwest::Method::GET,
+                &format!("/consumers/{id}"),
+                None,
+            )
+            .await;
+            let expected = if id == winner { 200 } else { 404 };
+            assert_eq!(status, expected, "round {round}: {id}: {body}");
+        }
+        let (status, body) = admin_call(
+            &client,
+            harness,
+            &auth_header,
+            reqwest::Method::DELETE,
+            &format!("/consumers/{winner}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 204, "cleanup {winner}: {body}");
+    }
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_concurrent_creates_with_one_api_key_yield_one_conflict() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        let mut harness = MongoTestHarness::new().await.expect("Create harness");
+        harness
+            .start_gateway_plaintext(&url)
+            .await
+            .expect("Start gateway with standalone MongoDB");
+        assert_concurrent_creates_share_no_api_key(&harness).await;
+    }
+    if let Some((url, replica_set)) = available_replica_set().await {
+        let mut harness = MongoTestHarness::new().await.expect("Create harness");
+        harness
+            .start_gateway_replica_set(&url, &replica_set)
+            .await
+            .expect("Start gateway with MongoDB replica set");
+        assert_concurrent_creates_share_no_api_key(&harness).await;
+    }
 }

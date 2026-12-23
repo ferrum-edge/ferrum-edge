@@ -5865,30 +5865,16 @@ mod inner {
             }
             let mut docs = Vec::with_capacity(ids.len());
             for chunk in ids.chunks(MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE) {
-                // AWS DocumentDB rejects `getMore` inside transactions (issue
-                // #7486), so this must never leave a cursor open. The driver
-                // sends a negative limit as `singleBatch: true`: the server
-                // closes the cursor after one reply, even when the 16 MiB
-                // reply limit cut that reply short. The explicit batch size
-                // replaces the server's default first batch of 101 documents.
-                let batch_len = u32::try_from(chunk.len())?;
-                let mut cursor = collection
-                    .find(doc! { "namespace": namespace, "_id": { "$in": chunk } })
-                    .limit(-i64::from(batch_len))
-                    .batch_size(batch_len)
-                    .session(&mut *session)
-                    .await?;
-                let mut batch = HashMap::with_capacity(chunk.len());
-                while cursor.advance(&mut *session).await? {
-                    let doc = cursor.deserialize_current()?;
-                    batch.insert(doc.get_str("_id")?.to_string(), doc);
-                }
-                drop(cursor);
+                let mut batch = if chunk.len() > 1 {
+                    self.load_id_batch_in_session(&collection, session, namespace, chunk)
+                        .await?
+                } else {
+                    HashMap::new()
+                };
                 for id in chunk {
-                    // An id missing from the reply was either cut off by the
-                    // reply limit or has no document. Only a read of that one
-                    // id can tell, and callers treat an absent document as a
-                    // removal.
+                    // An id missing from the batch was cut off by the reply
+                    // limit or has no document. Only a read of that one id can
+                    // tell, and callers treat an absent document as a removal.
                     let doc = match batch.remove(id) {
                         Some(doc) => Some(doc),
                         None => {
@@ -5902,6 +5888,57 @@ mod inner {
                 }
             }
             Ok(docs)
+        }
+
+        /// Read `ids` with one `find` and return the documents of its first
+        /// reply by `_id`. The reply may leave out documents that exist: it
+        /// holds at most 16 MiB.
+        ///
+        /// AWS DocumentDB rejects `getMore` inside transactions (issue #7486),
+        /// so the reply is read as a plain command result instead of through a
+        /// driver cursor, which would send `getMore` for a cursor the server
+        /// left open. `singleBatch` asks the server to close it.
+        async fn load_id_batch_in_session(
+            &self,
+            collection: &Collection<Document>,
+            session: &mut ClientSession,
+            namespace: &str,
+            ids: &[String],
+        ) -> Result<HashMap<String, Document>, anyhow::Error> {
+            let count = i64::try_from(ids.len())?;
+            let mut reply = collection
+                .client()
+                .database(&collection.namespace().db)
+                .run_command(doc! {
+                    "find": collection.name(),
+                    "filter": { "namespace": namespace, "_id": { "$in": ids } },
+                    "limit": count,
+                    // The server's default first batch is 101 documents.
+                    "batchSize": count,
+                    "singleBatch": true,
+                })
+                // `run_command` ignores the client's read preference.
+                .selection_criteria(SelectionCriteria::ReadPreference(ReadPreference::Primary))
+                .session(&mut *session)
+                .await?;
+            let Some(Bson::Array(first_batch)) = reply
+                .get_document_mut("cursor")
+                .ok()
+                .and_then(|cursor| cursor.remove("firstBatch"))
+            else {
+                anyhow::bail!("MongoDB find reply has no `cursor.firstBatch` array");
+            };
+            let mut batch = HashMap::with_capacity(first_batch.len());
+            for entry in first_batch {
+                // String equality also matches a BSON Symbol, so a hand-written
+                // `_id` need not be a string. The caller reads it on its own.
+                if let Bson::Document(doc) = entry
+                    && let Ok(id) = doc.get_str("_id").map(str::to_string)
+                {
+                    batch.insert(id, doc);
+                }
+            }
+            Ok(batch)
         }
 
         /// Count `api_specs` rows that the floored `updated_at` prefilter

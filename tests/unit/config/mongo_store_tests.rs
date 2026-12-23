@@ -3112,11 +3112,21 @@ fn mongo_query_index_and_transaction_correctness_invariants() {
     );
     let point_load = mongo_method("load_change_ids_in_session(");
     assert!(
-        point_load.contains(".find_one(")
-            && point_load.contains(".limit(-i64::from(batch_len))")
-            && point_load.contains(".batch_size(batch_len)")
-            && point_load.matches(".session(").count() == 2,
-        "load_change_ids_in_session must read each chunk as one single-batch find (negative limit) and re-read ids missing from the reply with find_one, so multi-MiB documents never open a transactional getMore cursor"
+        point_load.contains("if chunk.len() > 1 {")
+            && point_load.contains(".find_one(")
+            && point_load.contains(".session("),
+        "load_change_ids_in_session must re-read ids missing from a batch with find_one in the same session, and read a lone id that way at once"
+    );
+    let id_batch = mongo_method("load_id_batch_in_session(");
+    assert!(
+        id_batch.contains(".run_command(")
+            && id_batch.contains(r#""singleBatch": true"#)
+            && id_batch.contains(r#""batchSize": count"#)
+            && id_batch.contains("ReadPreference::Primary")
+            && id_batch.contains(".session(")
+            && !id_batch.contains(".find(")
+            && !id_batch.contains(".advance("),
+        "load_id_batch_in_session must read one command reply in the session, never through a cursor that could send a transactional getMore"
     );
 
     // 10. mutate_deployment only classifies commit-phase errors as uncertain.
