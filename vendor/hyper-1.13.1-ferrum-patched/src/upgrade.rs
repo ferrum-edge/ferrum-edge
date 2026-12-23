@@ -131,6 +131,9 @@ pub(super) fn pending() -> (Pending, OnUpgrade) {
 
 // ===== impl Upgraded =====
 
+#[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+pub use crate::proto::h2::upgrade::H2SendProgress;
+
 impl Upgraded {
     #[cfg(all(
         any(feature = "client", feature = "server"),
@@ -162,6 +165,43 @@ impl Upgraded {
                 io: Rewind::new_buffered(io, buf),
             }),
         }
+    }
+
+    /// Resets an HTTP/2 upgrade's stream with `RST_STREAM(CONNECT_ERROR)`.
+    ///
+    /// Dropping or shutting down an `Upgraded` that came from an HTTP/2
+    /// `CONNECT` ends its stream with a clean `END_STREAM`, which the peer
+    /// cannot tell apart from a normal close. A tunnel that fails, for example
+    /// because the proxied TCP connection was reset, should reset the stream
+    /// with `CONNECT_ERROR` instead ([RFC 9113, Section 8.5]). This queues that
+    /// reset in place of the `END_STREAM`. Data written but not yet sent may
+    /// be discarded.
+    ///
+    /// Returns `true` if the reset was requested. A send task that is
+    /// already finishing the stream with `END_STREAM` still wins, so `true`
+    /// does not guarantee a reset reaches the wire. Returns `false` and does
+    /// nothing if this is not an HTTP/2 upgrade, if a reset was already
+    /// queued, or if the stream's send side has already finished (for
+    /// example after a completed shutdown).
+    ///
+    /// [RFC 9113, Section 8.5]: https://www.rfc-editor.org/rfc/rfc9113#section-8.5
+    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+    pub fn reset_with_connect_error(&mut self) -> bool {
+        let io: &mut (dyn Io + Send) = &mut **self.io.get_mut();
+        match io.__hyper_downcast_mut::<crate::proto::h2::upgrade::H2Upgraded>() {
+            Some(h2_upgraded) => h2_upgraded.reset(h2::Reason::CONNECT_ERROR),
+            None => false,
+        }
+    }
+
+    /// Returns a monotonic byte-progress tracker for an upgraded HTTP/2
+    /// `CONNECT` stream, updated whenever `h2` advances queued outbound
+    /// bytes past flow control. Returns `None` for non-HTTP/2 upgrades.
+    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+    pub fn send_progress(&mut self) -> Option<H2SendProgress> {
+        let io: &mut (dyn Io + Send) = &mut **self.io.get_mut();
+        io.__hyper_downcast_mut::<crate::proto::h2::upgrade::H2Upgraded>()
+            .map(|h2_upgraded| h2_upgraded.send_progress())
     }
 }
 
@@ -325,6 +365,16 @@ impl dyn Io + Send {
             }
         } else {
             Err(self)
+        }
+    }
+
+    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
+    fn __hyper_downcast_mut<T: Io>(&mut self) -> Option<&mut T> {
+        if self.__hyper_is::<T>() {
+            // Taken from `std::error::Error::downcast_mut()`.
+            unsafe { Some(&mut *(self as *mut (dyn Io + Send) as *mut T)) }
+        } else {
+            None
         }
     }
 }

@@ -1,14 +1,12 @@
 diff --git a/src/common/io/rewind.rs b/src/common/io/rewind.rs
-index b692f438ee..533a85a074 100644
+index 7acd809685..533a85a074 100644
 --- a/src/common/io/rewind.rs
 +++ b/src/common/io/rewind.rs
-@@ -47,9 +47,10 @@ impl<T> Rewind<T> {
+@@ -46,6 +46,11 @@ impl<T> Rewind<T> {
+     pub(crate) fn into_inner(self) -> (T, Bytes) {
          (self.inner, self.pre.unwrap_or_default())
      }
- 
--    // pub(crate) fn get_mut(&mut self) -> &mut T {
--    //     &mut self.inner
--    // }
++
 +    #[cfg(all(any(feature = "client", feature = "server"), feature = "http2"))]
 +    pub(crate) fn get_mut(&mut self) -> &mut T {
 +        &mut self.inner
@@ -17,7 +15,7 @@ index b692f438ee..533a85a074 100644
  
  impl<T> Read for Rewind<T>
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
-index f3159cf96c..e858d26f18 100644
+index 88012a842e..6c05363462 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -1,6 +1,6 @@
@@ -28,7 +26,7 @@ index f3159cf96c..e858d26f18 100644
  use std::pin::Pin;
  use std::task::{Context, Poll};
  
-@@ -268,7 +268,7 @@ impl<B: Buf> SendStreamExt for SendStream<SendBuf<B>> {
+@@ -292,7 +292,7 @@ impl<B: Buf> SendStreamExt for SendStream<SendBuf<B>> {
  #[repr(usize)]
  enum SendBuf<B> {
      Buf(B),
@@ -38,7 +36,7 @@ index f3159cf96c..e858d26f18 100644
  }
  
 diff --git a/src/proto/h2/upgrade.rs b/src/proto/h2/upgrade.rs
-index 80a110b5c2..fc50cbf25d 100644
+index 50addbc998..9e897dc55a 100644
 --- a/src/proto/h2/upgrade.rs
 +++ b/src/proto/h2/upgrade.rs
 @@ -1,7 +1,9 @@
@@ -205,10 +203,11 @@ index 80a110b5c2..fc50cbf25d 100644
              recv_stream,
              ping,
              buf: Bytes::new(),
-@@ -31,12 +167,21 @@ pub(super) fn pair<B>(
+@@ -31,13 +167,21 @@ pub(super) fn pair<B>(
          UpgradedSendStreamTask {
              h2_tx: send_stream,
              rx,
+-            buffered: None,
 +            pending_chunk: None,
 +            pending_flush: None,
 +            progress,
@@ -228,7 +227,7 @@ index 80a110b5c2..fc50cbf25d 100644
      ping: Recorder,
      send_stream: UpgradedSendStreamBridge,
      recv_stream: RecvStream,
-@@ -44,8 +189,12 @@ pub(super) struct H2Upgraded {
+@@ -45,8 +189,12 @@ pub(super) struct H2Upgraded {
  }
  
  struct UpgradedSendStreamBridge {
@@ -242,11 +241,12 @@ index 80a110b5c2..fc50cbf25d 100644
  }
  
  pin_project! {
-@@ -54,8 +203,31 @@ pin_project! {
+@@ -55,9 +203,31 @@ pin_project! {
          #[pin]
          h2_tx: SendStream<SendBuf<B>>,
          #[pin]
 -        rx: mpsc::Receiver<Cursor<Box<[u8]>>>,
+-        buffered: Option<Cursor<Box<[u8]>>>,
 +        rx: mpsc::Receiver<SendItem>,
 +        pending_chunk: Option<Cursor<Box<[u8]>>>,
 +        pending_flush: Option<oneshot::Sender<()>>,
@@ -275,29 +275,30 @@ index 80a110b5c2..fc50cbf25d 100644
      }
  }
  
-@@ -73,14 +245,122 @@ where
+@@ -75,6 +245,8 @@ where
          // one of the sides hanging up, so the task doesn't live around
          // longer than it's meant to.
          loop {
--            // we don't have the next chunk of data yet, so just reserve 1 byte to make
--            // sure there's some capacity available. h2 will handle the capacity management
--            // for the actual body chunk.
--            me.h2_tx.reserve_capacity(1);
 +            // Observe peer RST_STREAM immediately, even while stalled on outer
 +            // flow-control capacity or waiting for h2 to frame buffered data.
-+            match me.h2_tx.poll_reset(cx) {
-+                Poll::Ready(Ok(reason)) => {
-+                    trace!("stream received RST_STREAM: {:?}", reason);
-+                    return Poll::Ready(Err(crate::Error::new_body_write(::h2::Error::from(
-+                        reason,
-+                    ))));
-+                }
-+                Poll::Ready(Err(err)) => {
-+                    return Poll::Ready(Err(crate::Error::new_body_write(err)))
-+                }
-+                Poll::Pending => (),
-+            }
-+
+             match me.h2_tx.poll_reset(cx) {
+                 Poll::Ready(Ok(reason)) => {
+                     trace!("stream received RST_STREAM: {:?}", reason);
+@@ -88,17 +260,114 @@ where
+                 Poll::Pending => (),
+             }
+ 
+-            // A write taken from the mpsc receiver waits here for h2 capacity,
+-            // and the next one isn't pulled until it has been handed to h2, so
+-            // the writer still sees h2 backpressure.
+-            if me.buffered.is_some() {
+-                // poll_capacity oddly needs a loop
+-                while me.h2_tx.capacity() == 0 {
+-                    match ready!(me.h2_tx.poll_capacity(cx)) {
+-                        Some(Ok(0)) => {}
+-                        Some(Ok(_)) => break,
+-                        Some(Err(e)) => return Poll::Ready(Err(crate::Error::new_body_write(e))),
+-                        None => {
 +            // A requested reset wins over any stalled chunk or pending flush.
 +            if me.pending_chunk.is_some() || me.pending_flush.is_some() {
 +                if let Some(reason) = poll_local_reset(me.reset_rx, cx) {
@@ -305,7 +306,7 @@ index 80a110b5c2..fc50cbf25d 100644
 +                    return Poll::Ready(Ok(()));
 +                }
 +            }
- 
++
 +            // Acknowledge a flush barrier only after every previously handed-off
 +            // chunk has been advanced past h2 flow control (so a peer shrinking
 +            // SETTINGS_INITIAL_WINDOW_SIZE mid-flush keeps flush pending). If
@@ -397,48 +398,49 @@ index 80a110b5c2..fc50cbf25d 100644
 +                continue;
 +            }
 +            me.h2_tx.reserve_capacity(remaining);
-             if me.h2_tx.capacity() == 0 {
--                // poll_capacity oddly needs a loop
--                'capacity: loop {
++            if me.h2_tx.capacity() == 0 {
 +                loop {
-                     match me.h2_tx.poll_capacity(cx) {
-                         Poll::Ready(Some(Ok(0))) => {}
-                         Poll::Ready(Some(Ok(_))) => break,
-@@ -95,39 +375,32 @@ where
++                    match me.h2_tx.poll_capacity(cx) {
++                        Poll::Ready(Some(Ok(0))) => {}
++                        Poll::Ready(Some(Ok(_))) => break,
++                        Poll::Ready(Some(Err(e))) => {
++                            return Poll::Ready(Err(crate::Error::new_body_write(e)))
++                        }
++                        Poll::Ready(None) => {
+                             // None means the stream is no longer in a
+                             // streaming state, we either finished it
+                             // somehow, or the remote reset us.
+@@ -106,35 +375,32 @@ where
                                  "send stream capacity unexpectedly closed",
                              )));
                          }
--                        Poll::Pending => break 'capacity,
 +                        Poll::Pending => return Poll::Pending,
                      }
                  }
-             }
 -
--            match me.h2_tx.poll_reset(cx) {
--                Poll::Ready(Ok(reason)) => {
--                    trace!("stream received RST_STREAM: {:?}", reason);
--                    return Poll::Ready(Err(crate::Error::new_body_write(::h2::Error::from(
--                        reason,
--                    ))));
--                }
--                Poll::Ready(Err(err)) => {
--                    return Poll::Ready(Err(crate::Error::new_body_write(err)))
--                }
--                Poll::Pending => (),
+-                let cursor = me.buffered.take().expect("checked is_some above");
+-                me.h2_tx
+-                    .send_data(SendBuf::Cursor(cursor), false)
+-                    .map_err(crate::Error::new_body_write)?;
++            }
 +            let cap = me.h2_tx.capacity();
 +            if cap == 0 {
 +                // A concurrent `SETTINGS_INITIAL_WINDOW_SIZE` decrease can
 +                // revoke capacity between `poll_capacity` and this snapshot;
 +                // loop back to reserve/poll instead of queuing an empty DATA
 +                // frame without advancing `pending_chunk`.
-+                continue;
+                 continue;
              }
 -
 -            match me.rx.as_mut().poll_next(cx) {
 -                Poll::Ready(Some(cursor)) => {
--                    me.h2_tx
--                        .send_data(SendBuf::Cursor(cursor), false)
--                        .map_err(crate::Error::new_body_write)?;
+-                    // Only reserve capacity once there is something to send.
+-                    // Reserving while idle, even a single byte, pins that
+-                    // capacity on the connection-level window (#4003). As in
+-                    // `PipeToSendStream`, h2 raises the request to the
+-                    // buffered length inside `send_data`.
+-                    me.h2_tx.reserve_capacity(1);
+-                    *me.buffered = Some(cursor);
 -                }
 -                Poll::Ready(None) => {
 -                    me.h2_tx
@@ -466,7 +468,7 @@ index 80a110b5c2..fc50cbf25d 100644
              }
          }
      }
-@@ -155,6 +428,28 @@ where
+@@ -162,6 +428,28 @@ where
  
  // ===== impl H2Upgraded =====
  
@@ -495,7 +497,7 @@ index 80a110b5c2..fc50cbf25d 100644
  impl Read for H2Upgraded {
      fn poll_read(
          mut self: Pin<&mut Self>,
-@@ -219,8 +514,12 @@ impl Write for H2Upgraded {
+@@ -224,8 +512,12 @@ impl Write for H2Upgraded {
          }
  
          let n = buf.len();
@@ -510,7 +512,7 @@ index 80a110b5c2..fc50cbf25d 100644
              Err(_task_dropped) => {
                  // if the task dropped, check if there was an error
                  // otherwise i guess its a broken pipe
-@@ -239,14 +538,61 @@ impl Write for H2Upgraded {
+@@ -244,14 +536,61 @@ impl Write for H2Upgraded {
          mut self: Pin<&mut Self>,
          cx: &mut Context<'_>,
      ) -> Poll<Result<(), std::io::Error>> {
@@ -578,7 +580,7 @@ index 80a110b5c2..fc50cbf25d 100644
                      Poll::Pending => Poll::Pending,
                  }
              }
-@@ -279,3 +625,543 @@ fn h2_to_io_error(e: h2::Error) -> std::io::Error {
+@@ -284,3 +623,543 @@ fn h2_to_io_error(e: h2::Error) -> std::io::Error {
          std::io::Error::new(std::io::ErrorKind::Other, e)
      }
  }
@@ -1123,7 +1125,7 @@ index 80a110b5c2..fc50cbf25d 100644
 +    }
 +}
 diff --git a/src/upgrade.rs b/src/upgrade.rs
-index 352ed5e1c7..b69b1caf75 100644
+index bb350e78ed..5ee1f10683 100644
 --- a/src/upgrade.rs
 +++ b/src/upgrade.rs
 @@ -131,6 +131,9 @@ pub(super) fn pending() -> (Pending, OnUpgrade) {
@@ -1136,7 +1138,7 @@ index 352ed5e1c7..b69b1caf75 100644
  impl Upgraded {
      #[cfg(all(
          any(feature = "client", feature = "server"),
-@@ -161,6 +164,43 @@ impl Upgraded {
+@@ -163,6 +166,43 @@ impl Upgraded {
              }),
          }
      }
@@ -1180,7 +1182,7 @@ index 352ed5e1c7..b69b1caf75 100644
  }
  
  impl Read for Upgraded {
-@@ -313,6 +353,16 @@ impl dyn Io + Send {
+@@ -327,6 +367,16 @@ impl dyn Io + Send {
              Err(self)
          }
      }
