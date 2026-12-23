@@ -2190,10 +2190,7 @@ pub(crate) fn h2_error_in_chain<'a>(
         } else {
             source.source()
         };
-        match next {
-            Some(error) => source = error,
-            None => return None,
-        }
+        source = next?;
     }
     None
 }
