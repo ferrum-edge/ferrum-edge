@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- **HTTP/1.1 over TLS reads each record with one `recv`.** rustls asks the
+  socket for 4 KiB at a time, so a 10 KiB record took three `recv` calls on the
+  client side and three on the backend side. The gateway now reads the whole
+  record at once on HTTP/1.1 client connections and on the direct HTTP/1.1
+  backend pool. A connection holds extra memory only while part of a record
+  waits to be decrypted. HTTP/2 and gRPC are unchanged: there the same change
+  did not measure.
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It

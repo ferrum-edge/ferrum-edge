@@ -15,6 +15,12 @@
 //! * EOF and errors come from a later socket read, which happens only once the
 //!   held bytes are gone, so they never overtake data.
 //!
+//! HTTP/1.1 only. A multiplexed HTTP/2 connection usually leaves part of the
+//! next record in rustls, which then offers more than 4 KiB by itself: about 1.3
+//! reads per 10 KiB record, and no measurable CPU to save. The frontend, which
+//! must wrap the socket before ALPN, calls [`TlsReadAheadIo::disable`] once a
+//! client negotiates `h2`.
+//!
 //! The held bytes exist nowhere else once read. Code that takes the socket back
 //! out must first check that there are none ([`TlsReadAheadIo::can_detach`]).
 
@@ -45,6 +51,7 @@ pub struct TlsReadAheadIo<T> {
     inner: T,
     /// Ciphertext read from `inner` and not yet taken by rustls.
     held: Bytes,
+    enabled: bool,
 }
 
 impl<T> TlsReadAheadIo<T> {
@@ -52,7 +59,13 @@ impl<T> TlsReadAheadIo<T> {
         Self {
             inner,
             held: Bytes::new(),
+            enabled: true,
         }
+    }
+
+    /// Read no further ahead. Bytes already held are still delivered first.
+    pub fn disable(&mut self) {
+        self.enabled = false;
     }
 
     /// Ciphertext bytes read from the transport and not yet taken by rustls.
@@ -74,7 +87,16 @@ impl<T> TlsReadAheadIo<ClientWriteStallIo<T>> {
         if !self.held.is_empty() {
             return Err(self);
         }
-        self.inner.try_into_parts().map_err(Self::new)
+        let Self {
+            inner,
+            held,
+            enabled,
+        } = self;
+        inner.try_into_parts().map_err(|inner| Self {
+            inner,
+            held,
+            enabled,
+        })
     }
 }
 
@@ -96,7 +118,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for TlsReadAheadIo<T> {
             }
             return Poll::Ready(Ok(()));
         }
-        if room == 0 || room > RUSTLS_READ_STEP {
+        if !this.enabled || room == 0 || room > RUSTLS_READ_STEP {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 

@@ -2343,7 +2343,6 @@ impl MeshMtlsConnectionPool {
                     pool_config.tcp_keepalive_seconds,
                 );
 
-                let tcp = crate::proxy::tls_read_ahead::TlsReadAheadIo::new(tcp);
                 let tls_stream = connector
                     .connect(server_name, tcp)
                     .await

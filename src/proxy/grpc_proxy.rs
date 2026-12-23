@@ -2646,7 +2646,6 @@ impl GrpcPoolManager {
         conn_slot: Option<SharedBackendConnectionGuard>,
     ) -> Result<GrpcPooledSender, GrpcProxyError> {
         let tls_started = crate::plugins::otel_tracing::backend_attempt_clock();
-        let tcp = crate::proxy::tls_read_ahead::TlsReadAheadIo::new(tcp);
         let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
             // `h2` is the only ALPN protocol this pool offers, so a peer that
             // refuses the offer is up and speaks something else. One that just

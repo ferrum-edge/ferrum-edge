@@ -190,10 +190,36 @@ fn detach_is_refused_until_the_held_bytes_are_taken() {
     assert_eq!(timeout, Some(Duration::from_secs(60)));
 }
 
-/// Idle cost per connection: one empty `Bytes`.
+/// A client that negotiates `h2` turns the read-ahead off after the handshake,
+/// possibly with bytes already held.
 #[test]
-fn the_wrapper_adds_at_most_32_bytes_to_an_idle_connection() {
-    assert!(size_of::<TlsReadAheadIo<TcpStream>>() <= size_of::<TcpStream>() + 32);
+fn disabling_delivers_the_held_bytes_and_then_reads_no_further_ahead() {
+    let sent = payload(3 * READ_AHEAD_BYTES);
+    let mut io = TlsReadAheadIo::new(Script::new([Step::Data(sent.clone())]));
+    let Poll::Ready(Ok(mut got)) = poll_once(&mut io, 100) else {
+        panic!("first read did not complete");
+    };
+    assert_eq!(io.held_bytes(), READ_AHEAD_BYTES - 100);
+    io.disable();
+    loop {
+        let held = io.held_bytes();
+        let Poll::Ready(Ok(more)) = poll_once(&mut io, RUSTLS_READ_STEP) else {
+            panic!("a read did not complete");
+        };
+        if more.is_empty() {
+            break;
+        }
+        got.extend(more);
+        assert!(io.held_bytes() < held || io.held_bytes() == 0);
+    }
+    assert!(got == sent);
+}
+
+/// Idle cost per connection: one empty `Bytes`, which owns no allocation, and
+/// a flag.
+#[test]
+fn the_wrapper_adds_at_most_40_bytes_to_an_idle_connection() {
+    assert!(size_of::<TlsReadAheadIo<TcpStream>>() <= size_of::<TcpStream>() + 40);
 }
 
 /// Real TLS over pipes that fragment the ciphertext at every pipe size, and
@@ -201,6 +227,11 @@ fn the_wrapper_adds_at_most_32_bytes_to_an_idle_connection() {
 #[tokio::test]
 async fn tls_plaintext_survives_fragmented_ciphertext() {
     let (server_config, client_config) = test_tls_configs();
+    // `accept` flushes TLS 1.3 tickets before it returns. This client only
+    // writes, so over the smallest pipe both sides would wait for each other.
+    let mut server_config = (*server_config).clone();
+    server_config.send_tls13_tickets = 0;
+    let server_config = Arc::new(server_config);
     let writes = [1, 100, 4000, 4096, 10_240, 16_384, 40_000];
     let expected: Vec<u8> = writes.iter().flat_map(|&len| payload(len)).collect();
     for pipe in [7, 1000, 4096, 4097, 10_262, 18_432, 262_144] {
@@ -216,14 +247,20 @@ async fn tls_plaintext_survives_fragmented_ciphertext() {
             tls.shutdown().await.unwrap();
             tls
         });
-        let mut tls = TlsAcceptor::from(server_config.clone())
-            .accept(TlsReadAheadIo::new(server))
+        let received = async {
+            let mut tls = TlsAcceptor::from(server_config.clone())
+                .accept(TlsReadAheadIo::new(server))
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            tls.read_to_end(&mut got).await.unwrap();
+            writer.await.unwrap();
+            got
+        };
+        let got = tokio::time::timeout(Duration::from_secs(30), received)
             .await
-            .unwrap();
-        let mut got = Vec::new();
-        tls.read_to_end(&mut got).await.unwrap();
+            .unwrap_or_else(|_| panic!("the transfer stalled over a {pipe}-byte pipe"));
         assert!(got == expected, "plaintext changed over a {pipe}-byte pipe");
-        writer.await.unwrap();
     }
 }
 

@@ -28408,7 +28408,7 @@ async fn handle_tls_connection(
         crate::h1_profile::io::ObservedIo::new(stream, crate::h1_profile::io::Layer::TlsWireMixed);
     let stream = tls_read_ahead::TlsReadAheadIo::new(stream);
     let acceptor = TlsAcceptor::from(tls_config);
-    let tls_stream = crate::tls::accept_with_optional_timeout(
+    let mut tls_stream = crate::tls::accept_with_optional_timeout(
         &acceptor,
         stream,
         state.env_config.frontend_tls_handshake_timeout_seconds,
@@ -28483,6 +28483,7 @@ async fn handle_tls_connection(
     // adapter still disables itself if the bytes are an h2c-style preface.
     let negotiated_h2 = matches!(tls_stream.get_ref().1.alpn_protocol(), Some(b"h2"));
     let (tls_stream, h1_framing_signals) = if negotiated_h2 {
+        tls_stream.get_mut().0.disable();
         (
             h1_framing_guard::MaybeH1FramingGuardIo::passthrough(tls_stream),
             None,
