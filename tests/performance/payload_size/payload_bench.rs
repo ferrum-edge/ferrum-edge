@@ -669,7 +669,9 @@ async fn run_websocket(cli: &Cli, payload: &Arc<Vec<u8>>) -> anyhow::Result<Benc
         handles.push(tokio::spawn(async move {
             let mut metrics = BenchMetrics::new();
 
-            let ws_stream = match bounds.op(tokio_tungstenite::connect_async(&target)).await {
+            // Nagle's algorithm is off, as for the TCP and HTTP clients.
+            let connect = tokio_tungstenite::connect_async_with_config(&target, None, true);
+            let ws_stream = match bounds.op(connect).await {
                 Some(Ok((ws_stream, _))) => ws_stream,
                 Some(Err(_)) => {
                     metrics.record_setup_error();
