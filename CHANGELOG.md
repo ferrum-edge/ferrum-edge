@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **`jwks_auth` no longer repeats the signature check for a token that keeps
-  coming back.** A client that reuses its token costs less CPU per request.
+  coming back.** A token that is used often costs less CPU per request; one that
+  is used a few times gains nothing, and every JWKS refresh starts it over.
   What is accepted does not change: a JWKS refresh, rotation, or withdrawal, a
   key set past `jwks_max_stale_seconds`, `exp`, `nbf`, scopes, roles, the
   certificate binding, and the DPoP proof all still apply to every request.
