@@ -189,8 +189,11 @@ fn run_with_a_zombie_in_the_group(reap_during_cleanup: bool) -> Result<(), Owned
     let dir = tempfile::tempdir().expect("tempdir");
     let pid_file = dir.path().join("shell.pid");
     let go_file = dir.path().join("go");
+    // The loop is bounded so that the shell also ends if this process dies
+    // first. It outlasts the deadline below.
     let script = format!(
-        "echo $$ > {pid}; while [ ! -e {go} ]; do sleep 0.01; done",
+        "echo $$ > {pid}; i=0; \
+         while [ ! -e {go} ] && [ $i -lt 2500 ]; do i=$((i+1)); sleep 0.01; done",
         pid = pid_file.display(),
         go = go_file.display(),
     );
