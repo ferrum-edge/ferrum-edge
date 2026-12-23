@@ -149,6 +149,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   same way in the same poll, the published configuration listed the new targets
   while the load balancer still used the old ones, and a full reload did not
   repair that.
+- **`POST /batch` and restore re-check `udp_rate_limiting` attachments under the
+  namespace lease (#8226).** The second check, inside the write transaction on
+  SQL and before it on MongoDB, already ran for `tcp_connection_throttle` but not
+  for a graph whose only reason to run it was a `udp_rate_limiting` plugin. The
+  first check already refused an attachment to a TCP or HTTP proxy, so this
+  closes a gap in the second check, not in the first. If the namespace already
+  holds an invalid attachment, for example from a direct database edit, such a
+  batch is now refused with 409 until that is repaired.
 
 ## [1.2.1] - 2026-12-23
 

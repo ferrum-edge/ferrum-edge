@@ -187,7 +187,7 @@ impl AtomicBatchGraph<'_> {
     ///
     /// HTTP-only consumer/proxy chunks with empty plugin associations cannot
     /// change mTLS SAN uniqueness, stream mTLS / SPIFFE-identity transport
-    /// compatibility, or TCP-throttle attachments. Skipping the
+    /// compatibility, or TCP-throttle / UDP-rate-limit attachments. Skipping the
     /// O(namespace) candidate reload keeps per-chunk persist cost bounded by
     /// the chunk plus point uniqueness lookups (issue #4234).
     pub fn requires_post_write_policy_admission(&self) -> bool {
@@ -202,6 +202,7 @@ impl AtomicBatchGraph<'_> {
             plugin.plugin_name == "mtls_auth"
                 || plugin.plugin_name == "spiffe_identity"
                 || plugin.plugin_name == "tcp_connection_throttle"
+                || plugin.plugin_name == "udp_rate_limiting"
         }) {
             return true;
         }
