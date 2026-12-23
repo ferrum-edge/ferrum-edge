@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **An empty DATA frame no longer ends an HTTP/3 body.** RFC 9114 allows a DATA
+- **An empty DATA frame no longer ends an HTTP/3 body (#8236).** RFC 9114 allows a DATA
   frame of length 0 anywhere in a request or response body. Ferrum read it as
   the end of the body:
   - An upload with such a frame in the middle was refused as malformed when it
