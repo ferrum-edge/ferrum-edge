@@ -2020,6 +2020,20 @@ async fn validate_mtls_auth_candidate(
     plugin: Option<&PluginConfig>,
     removed_plugin_id: Option<&str>,
 ) -> Result<(), AfterValidateError> {
+    // Whether a proxy write has anything to check depends only on that proxy's
+    // own chain and the globals, which its policy neighborhood holds. Most
+    // proxies have neither plugin and need no namespace snapshot.
+    if let Some(proxy) = proxy {
+        let candidate =
+            plugin_graph_admission_candidate(db, namespace, std::slice::from_ref(proxy), &[], None)
+                .await
+                .map_err(AfterValidateError::Db)?;
+        if !candidate.has_effective_mtls_auth_for_proxy(&proxy.id)
+            && !candidate.has_scoped_spiffe_identity_for_proxy(&proxy.id)
+        {
+            return Ok(());
+        }
+    }
     let mut config = db
         .load_namespace_snapshot(namespace)
         .await

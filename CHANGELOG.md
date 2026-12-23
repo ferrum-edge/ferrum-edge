@@ -9,16 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-- **A single Admin API write no longer loads every proxy and plugin config of its
-  namespace.** Inside each write the store checks the namespace again for plugins
-  attached to the wrong kind of proxy and for ambiguous mTLS DNS identities. It
-  read the whole namespace to do so, so each write became slower as the namespace
-  grew. It now does that only when the namespace holds, or the write adds, an
-  enabled `tcp_connection_throttle`, `udp_rate_limiting`, or `mtls_auth` with
-  `cert_field: san_dns`. Every write refused for one of those reasons is still
-  refused. One thing changes: a stored proxy or plugin config that cannot be
-  decoded no longer blocks unrelated writes in a namespace without those plugins.
-  No index changes, and no migration is needed.
+- **Single Admin API writes are faster in a large namespace.** Two checks read
+  every proxy and plugin config of the namespace, and one of them every consumer
+  too, so each write became slower as the namespace grew. No index changes, and
+  no migration is needed.
+  - Inside each write, the store checks again for plugins attached to the wrong
+    kind of proxy and for ambiguous mTLS DNS identities. It now reads the
+    namespace for that only when the namespace holds, or the write adds, an
+    enabled `tcp_connection_throttle`, `udp_rate_limiting`, or `mtls_auth` with
+    `cert_field: san_dns`.
+  - Before a proxy is created or updated, the Admin API checks its `mtls_auth`
+    and `spiffe_identity` plugins. It now reads the namespace for that only when
+    one of them applies to the proxy.
+  - Every write that these checks refused is still refused. One thing changes: a
+    stored proxy or plugin config that cannot be decoded no longer blocks an
+    unrelated write that needs neither check. Some writes still read the whole
+    namespace for other checks, such as deleting a proxy.
 
 ## [1.2.1] - 2026-12-23
 

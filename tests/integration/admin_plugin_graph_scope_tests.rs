@@ -825,3 +825,121 @@ async fn sql_undecodable_admission_policy_row_still_refuses_writes() {
         .await
         .expect("deleting the damaged row repairs the namespace");
 }
+
+/// The mTLS precheck of a proxy write used to load the whole namespace before
+/// it looked whether the proxy has anything to check. Two damaged rows that the
+/// write never names prove that nothing loads them now.
+#[tokio::test]
+async fn proxy_write_without_mtls_plugins_does_not_load_the_namespace() {
+    let tmp = TempDir::new().unwrap();
+    let db = Arc::new(make_store(&tmp).await);
+    let (base, _shutdown) = start_admin(db.clone()).await;
+    let namespace = "mtls-precheck-scope";
+    let limit = json!({
+        "id": "limit",
+        "plugin_name": "request_size_limiting",
+        "scope": "proxy",
+        "proxy_id": "broken",
+        "config": {"max_bytes": 1024},
+    });
+    let (status, body) = post(
+        &base,
+        "/batch",
+        namespace,
+        &json!({ "proxies": [http_proxy("broken", &[])], "plugin_configs": [limit] }),
+    )
+    .await;
+    assert_eq!(status, 201, "seed: {body}");
+    crate::common::guarded_admission::corrupt_sql_rows(
+        db.pool(),
+        namespace.to_string(),
+        "broken",
+        "limit",
+    )
+    .await;
+
+    let (status, body) = post(&base, "/proxies", namespace, &http_proxy("p1", &[])).await;
+    assert_eq!(status, 201, "create: {body}");
+    let (status, body) = send(
+        reqwest::Method::PUT,
+        &base,
+        "/proxies/p1",
+        namespace,
+        &http_proxy("p1", &[]),
+    )
+    .await;
+    assert_eq!(status, 200, "update: {body}");
+}
+
+/// Every route by which an mTLS or SPIFFE plugin reaches a written proxy still
+/// leads to the full check: a global instance, and an association the write
+/// itself adds.
+#[tokio::test]
+async fn proxy_write_with_mtls_plugins_is_still_checked_against_the_namespace() {
+    let tmp = TempDir::new().unwrap();
+    let db = Arc::new(make_store(&tmp).await);
+    let (base, _shutdown) = start_admin(db.clone()).await;
+    let plugin = |namespace: &str, name: &str, scope: &str, config: Value| -> PluginConfig {
+        serde_json::from_value(json!({
+            "id": "policy",
+            "namespace": namespace,
+            "plugin_name": name,
+            "scope": scope,
+            "enabled": true,
+            "config": config,
+        }))
+        .unwrap()
+    };
+    let tcp_proxy = |plugin_ids: &[&str]| {
+        let mut proxy = http_proxy("tcp", plugin_ids);
+        proxy.as_object_mut().unwrap().remove("listen_path");
+        proxy["backend_scheme"] = json!("tcp");
+        proxy["listen_port"] = json!(19002);
+        proxy
+    };
+
+    let subject_cn = json!({"cert_field": "subject_cn"});
+    db.create_plugin_config(&plugin("global-mtls", "mtls_auth", "global", subject_cn))
+        .await
+        .unwrap();
+    let (status, body) = post(&base, "/proxies", "global-mtls", &tcp_proxy(&[])).await;
+    assert_eq!(
+        status, 400,
+        "plaintext TCP under a global mtls_auth: {body}"
+    );
+    assert!(
+        errors_text(&body).contains("cannot use `mtls_auth`"),
+        "{body}"
+    );
+
+    let spiffe = plugin("group-spiffe", "spiffe_identity", "proxy_group", json!({}));
+    db.create_plugin_config(&spiffe).await.unwrap();
+    let (status, body) = post(&base, "/proxies", "group-spiffe", &tcp_proxy(&["policy"])).await;
+    assert_eq!(status, 400, "plaintext TCP with a spiffe_identity: {body}");
+    assert!(
+        errors_text(&body).contains("cannot use `spiffe_identity`"),
+        "{body}"
+    );
+
+    // Colliding consumers are only visible in the full snapshot. They are
+    // stored while no san_dns policy is effective on any proxy.
+    let namespace = "group-san-dns";
+    for (id, identity) in [("upper", "API.Example.COM"), ("lower", "api.example.com")] {
+        let consumer = serde_json::from_value(json!({
+            "id": id,
+            "namespace": namespace,
+            "username": id,
+            "credentials": {"mtls_auth": [{"identity": identity}]},
+        }))
+        .unwrap();
+        db.create_consumer(&consumer).await.unwrap();
+    }
+    let san_dns = json!({"cert_field": "san_dns"});
+    db.create_plugin_config(&plugin(namespace, "mtls_auth", "proxy_group", san_dns))
+        .await
+        .expect("a proxy_group policy without members constrains nothing");
+    let (status, body) = post(&base, "/proxies", namespace, &http_proxy("p1", &[])).await;
+    assert_eq!(status, 201, "a proxy outside the group: {body}");
+    let (status, body) = post(&base, "/proxies", namespace, &http_proxy("p2", &["policy"])).await;
+    assert_eq!(status, 409, "joining the group: {body}");
+}
