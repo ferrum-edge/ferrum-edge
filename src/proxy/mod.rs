@@ -1031,28 +1031,11 @@ const BACKEND_CAPABILITY_PROBE_TIMEOUT_MS_CAP: u64 = 5_000;
 // or trusted-network deployments.
 pub(crate) const FRONTEND_H2_INITIAL_STREAM_WINDOW_SIZE: u32 = 256 * 1024; // 256 KiB
 pub(crate) const FRONTEND_H2_INITIAL_CONNECTION_WINDOW_SIZE: u32 = 2 * 1024 * 1024; // 2 MiB
+// A client that uses larger frames than RFC 9113's 16 KiB minimum saves gateway
+// CPU on every larger upload. 128 KiB is half the default stream window, so a
+// client never needs a whole window for one frame. The header block a client may
+// leave unfinished does not grow with it (h2 patch 005).
 pub(crate) const FRONTEND_H2_MAX_FRAME_SIZE: u32 = 128 * 1024; // 128 KiB
-
-/// The default for `FERRUM_FRONTEND_H2_MAX_FRAME_SIZE`.
-///
-/// A client that uses the larger frames saves gateway CPU on every upload
-/// larger than one 16 KiB frame. 128 KiB is half the default stream window, so
-/// a client never needs a whole window for one frame.
-///
-/// `h2` derives the number of CONTINUATION frames it accepts from the header
-/// list limit divided by this size, but at least five. Clients may keep
-/// sending 16 KiB frames, so with a header limit above 64 KiB a larger frame
-/// size would refuse header blocks that the limit allows. Those deployments
-/// keep the RFC 9113 minimum.
-pub(crate) fn default_frontend_h2_max_frame_size(max_header_size_bytes: usize) -> u32 {
-    const RFC_9113_MIN_FRAME_SIZE: u32 = 16_384;
-
-    if max_header_size_bytes <= 64 * 1024 {
-        FRONTEND_H2_MAX_FRAME_SIZE
-    } else {
-        RFC_9113_MIN_FRAME_SIZE
-    }
-}
 // Reserved, validation-safe ID for the gateway-injected instance. Keep this
 // deliberately unlike a normal operator-selected ID: the injector treats it
 // as managed state and may replace its contents on SVID rotation/reload.

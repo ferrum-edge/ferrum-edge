@@ -14,9 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `16384`. Uploads above 16 KiB from clients that use the larger frames take
   less gateway CPU per request; downloads, small requests and clients that keep
   to 16 KiB frames are unaffected. A connection can hold one partly received
-  frame in memory, now up to 128 KiB. The default stays `16384` when
-  `FERRUM_MAX_HEADER_SIZE_BYTES` is above `65536`. Set the variable to `16384`
-  to restore the previous behavior.
+  frame in memory, now up to 128 KiB. Set the variable to `16384` to restore the
+  previous behavior.
+- **HTTP/2 header blocks are bounded independently of the frame size.** A client
+  or backend may announce at most 112 KiB of encoded headers for one message, or
+  at least a quarter more than `FERRUM_MAX_HEADER_SIZE_BYTES` when that is
+  80 KiB or higher, before the connection is closed with `ENHANCE_YOUR_CALM`. The
+  previous bound grew with the frame size: up to 7 MiB from a backend at the
+  default 1 MiB pool frame size. A larger frame size also no longer lowers the
+  number of `CONTINUATION` frames accepted, which refused header blocks within
+  a raised header limit. Nothing that was accepted at a 16 KiB frame size is
+  refused.
 
 ## [1.2.1] - 2026-12-23
 
