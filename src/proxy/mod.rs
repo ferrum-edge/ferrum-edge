@@ -2900,7 +2900,7 @@ fn matched_http_route_connect_refusal(
 ///
 /// The declared framing is necessary but not sufficient: each dispatcher also
 /// proves from its own transport that no body follows (H1/H2
-/// `Body::is_end_stream`, H3 the request stream's end with no DATA frame).
+/// `Body::is_end_stream`, H3 the request stream's end with no DATA payload).
 pub(crate) fn is_cors_preflight_request(method: &http::Method, headers: &http::HeaderMap) -> bool {
     method == http::Method::OPTIONS
         && headers.contains_key(http::header::ORIGIN)
