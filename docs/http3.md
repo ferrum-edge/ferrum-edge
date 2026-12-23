@@ -244,6 +244,7 @@ QUIC delivers a request body one packet at a time, about 1.4 KB. The three uploa
 - **The same checks, per chunk.** The declared `content-length`, the request-body ceiling and the gRPC framing are checked for each chunk before it joins a batch.
 - **The same order.** An end of the body, a stream reset or a violation of one of those checks is handled after the batch in front of it is sent. When the client's connection itself fails, the bytes in front of the failure may not reach the backend.
 - **The same accounting and write timeout.** Each chunk is accounted once the backend's stream has accepted all of it, also when the batch is cut short, and `backend_write_timeout_ms` bounds each chunk and not the batch. (The gRPC upload pump arms no write timeout.)
+- **Expiry and cancellation.** Both are checked between polls of a write, so a poll already running when one happens can still hand the backend's stream the rest of that one batch.
 
 ### Committed streaming responses always reset on a non-clean exit (issue #4112 / #4363)
 
