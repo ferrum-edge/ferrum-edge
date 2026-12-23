@@ -754,3 +754,74 @@ async fn sql_policy_neighborhood_matches_restricted_full_graph() {
     let db = make_store(&tmp).await;
     assert_policy_neighborhood_matches_restricted_graph(&db).await;
 }
+
+/// The recheck inside a write skips the policy graph when no stored plugin
+/// config needs it. Every refusal that depends on the graph must survive that,
+/// including writes that introduce or enable such a plugin config themselves.
+#[tokio::test]
+async fn sql_guarded_admission_still_refuses_policy_conflicts() {
+    let tmp = TempDir::new().unwrap();
+    let db = make_store(&tmp).await;
+    crate::common::guarded_admission::assert_guarded_admission_refusals(&db).await;
+}
+
+/// A single write used to decode every proxy and plugin config of the
+/// namespace, so its cost grew with the namespace and one damaged row that it
+/// never touches refused it.
+#[tokio::test]
+async fn sql_guarded_write_does_not_load_the_unrelated_policy_graph() {
+    let tmp = TempDir::new().unwrap();
+    let db = make_store(&tmp).await;
+    crate::common::guarded_admission::assert_unrelated_policy_graph_is_not_loaded(
+        &db,
+        |namespace, proxy_id, plugin_id| {
+            crate::common::guarded_admission::corrupt_sql_rows(
+                db.pool(),
+                namespace,
+                proxy_id,
+                plugin_id,
+            )
+        },
+    )
+    .await;
+}
+
+/// A damaged row of a plugin the recheck does depend on still refuses writes,
+/// and deleting that row still repairs the namespace.
+#[tokio::test]
+async fn sql_undecodable_admission_policy_row_still_refuses_writes() {
+    let tmp = TempDir::new().unwrap();
+    let db = make_store(&tmp).await;
+    let namespace = "damaged-policy";
+    let plugin: PluginConfig = serde_json::from_value(json!({
+        "id": "exact",
+        "namespace": namespace,
+        "plugin_name": "mtls_auth",
+        "scope": "global",
+        "enabled": true,
+        "config": {"cert_field": "subject_cn"},
+    }))
+    .unwrap();
+    db.create_plugin_config(&plugin).await.unwrap();
+    sqlx::query("UPDATE plugin_configs SET config = 'not-json' WHERE namespace = ? AND id = ?")
+        .bind(namespace)
+        .bind("exact")
+        .execute(&db.pool())
+        .await
+        .unwrap();
+
+    let mut proxy: Proxy = serde_json::from_value(http_proxy("p1", &[])).unwrap();
+    proxy.namespace = namespace.to_string();
+    let error = db
+        .create_proxy(&proxy)
+        .await
+        .expect_err("the damaged row may be a san_dns policy");
+    assert!(
+        format!("{error:#}").contains("failed to parse config JSON"),
+        "unexpected refusal: {error:#}"
+    );
+    assert!(db.delete_plugin_config(namespace, "exact").await.unwrap());
+    db.create_proxy(&proxy)
+        .await
+        .expect("deleting the damaged row repairs the namespace");
+}

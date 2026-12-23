@@ -26,7 +26,9 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use crate::config::types::{GatewayConfig, PluginConfig, PluginScope, Proxy};
+use crate::config::types::{
+    GatewayConfig, MTLS_DNS_IDENTITY_PLUGIN_NAME, PluginConfig, PluginScope, Proxy,
+};
 
 /// Plugin types whose admission rule compares instances across proxies, so a
 /// scoped candidate must carry every instance in the namespace:
@@ -44,6 +46,27 @@ pub const NAMESPACE_WIDE_POLICY_PLUGIN_NAMES: &[&str] = &[
 /// Whether `plugin_name` is one of [`NAMESPACE_WIDE_POLICY_PLUGIN_NAMES`].
 pub fn is_namespace_wide_policy_plugin(plugin_name: &str) -> bool {
     NAMESPACE_WIDE_POLICY_PLUGIN_NAMES.contains(&plugin_name)
+}
+
+/// Whether the guarded recheck inside a write can depend on `plugin`.
+///
+/// Every proxy, consumer, and plugin-config write re-reads the namespace under
+/// its admission lock and runs two validators:
+/// `validate_tcp_connection_throttle_attachments` and the mTLS DNS identity
+/// check. Both accept any graph in which no plugin config satisfies this
+/// predicate, so a write may skip loading the graph when neither the stored nor
+/// the written plugin configs do. Each half is defined by the validator it
+/// describes; a third validator in that recheck must be added here.
+pub fn is_guarded_admission_policy(plugin: &PluginConfig) -> bool {
+    crate::plugin_cache::is_stream_protection_policy(plugin) || plugin.is_mtls_dns_identity_policy()
+}
+
+/// Every plugin name [`is_guarded_admission_policy`] can accept, for a store
+/// query that narrows by name before the predicate decides.
+pub fn guarded_admission_policy_plugin_names() -> Vec<&'static str> {
+    crate::plugin_cache::stream_protection_plugin_names()
+        .chain([MTLS_DNS_IDENTITY_PLUGIN_NAME])
+        .collect()
 }
 
 /// The proxies and plugin configs one plugin-graph write can affect.

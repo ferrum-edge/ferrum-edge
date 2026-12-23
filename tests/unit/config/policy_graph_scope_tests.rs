@@ -1,8 +1,12 @@
 //! `PolicyGraphScope`: the neighborhood a plugin-graph write is admitted
 //! against (issue #6056).
 
+use ferrum_edge::_test_support::{
+    mtls_dns_policy_requires_consumer_load, validate_tcp_connection_throttle_attachments,
+};
 use ferrum_edge::config::policy_graph_scope::{
-    NAMESPACE_WIDE_POLICY_PLUGIN_NAMES, PolicyGraphScope, requires_full_policy_graph,
+    NAMESPACE_WIDE_POLICY_PLUGIN_NAMES, PolicyGraphScope, guarded_admission_policy_plugin_names,
+    is_guarded_admission_policy, requires_full_policy_graph,
 };
 use ferrum_edge::config::types::{GatewayConfig, PluginConfig, Proxy};
 use serde_json::json;
@@ -200,4 +204,57 @@ fn every_gateway_composition_rule_is_classified_for_scoped_admission() {
             "{rule} compares every {plugin_name} instance, so scoped admission must load them all"
         );
     }
+}
+
+/// A guarded write skips loading the policy graph when no plugin config
+/// satisfies `is_guarded_admission_policy`. Offer each built-in, in every scope
+/// and against every proxy scheme, to the two validators that recheck runs: one
+/// that reacts to a plugin the predicate or the name list misses would stop
+/// being enforced.
+#[test]
+fn guarded_admission_policy_covers_every_plugin_the_recheck_acts_on() {
+    let mut acted_on = std::collections::BTreeSet::new();
+    for name in ferrum_edge::plugins::available_plugins() {
+        for scope in ["global", "proxy", "proxy_group"] {
+            for scheme in ["http", "https", "tcp", "tcps", "udp", "dtls"] {
+                let mut attached = proxy("p1", &[]);
+                if scope != "global" {
+                    attached = proxy("p1", &["pc"]);
+                }
+                attached.backend_scheme =
+                    Some(serde_json::from_value(json!(scheme)).expect("scheme fixture"));
+                let mut candidate = plugin("pc", name, scope, (scope == "proxy").then_some("p1"));
+                candidate.config = json!({"cert_field": "san_dns"});
+                let graph = GatewayConfig {
+                    proxies: vec![attached],
+                    plugin_configs: vec![candidate.clone()],
+                    ..Default::default()
+                };
+                if validate_tcp_connection_throttle_attachments(&graph).is_err()
+                    || mtls_dns_policy_requires_consumer_load(&graph)
+                {
+                    acted_on.insert(name);
+                    assert!(
+                        is_guarded_admission_policy(&candidate),
+                        "{name} ({scope}) on {scheme} is validated but not covered"
+                    );
+                }
+                candidate.enabled = false;
+                assert!(!is_guarded_admission_policy(&candidate), "disabled {name}");
+            }
+        }
+    }
+    assert_eq!(
+        acted_on,
+        guarded_admission_policy_plugin_names()
+            .into_iter()
+            .collect(),
+        "the names the store filters by must be exactly the plugins acted on"
+    );
+    assert!(!is_guarded_admission_policy(&plugin(
+        "cn",
+        "mtls_auth",
+        "global",
+        None
+    )));
 }

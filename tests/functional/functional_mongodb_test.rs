@@ -2365,6 +2365,79 @@ async fn assert_store_delete_expected_enforced(url: &str, replica_set: Option<&s
     observer.drop().await.unwrap();
 }
 
+/// The admission recheck inside a write reads the whole policy graph only when
+/// a stored or written plugin config needs it. Every refusal must survive that,
+/// and a write that needs no graph must not decode one.
+async fn assert_guarded_admission_scope(url: &str, replica_set: Option<&str>) {
+    use crate::common::guarded_admission;
+
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    guarded_admission::assert_guarded_admission_refusals(&store).await;
+    guarded_admission::assert_unrelated_policy_graph_is_not_loaded(
+        &store,
+        |namespace, proxy_id, plugin_id| {
+            let observer = observer.clone();
+            async move {
+                for (collection, field, id) in [
+                    ("proxies", "auth_mode", proxy_id),
+                    ("plugin_configs", "scope", plugin_id),
+                ] {
+                    let updated = observer
+                        .collection::<Document>(collection)
+                        .update_one(
+                            doc! { "_id": mongo_doc_id(&namespace, id) },
+                            doc! { "$set": { field: "damaged" } },
+                        )
+                        .await
+                        .expect("damage a stored document");
+                    assert_eq!(updated.modified_count, 1, "{collection} fixture document");
+                }
+            }
+        },
+    )
+    .await;
+    observer.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_standalone_store_guarded_admission_scope() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    assert_guarded_admission_scope(&url, None).await;
+}
+
+/// Skipped without `FERRUM_TEST_MONGO_REPLICA_SET`.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_replica_set_store_guarded_admission_scope() {
+    let Ok(replica_set) = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET") else {
+        println!("SKIP: FERRUM_TEST_MONGO_REPLICA_SET not set — no replica set available");
+        return;
+    };
+    let url = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET_URL")
+        .or_else(|_| std::env::var("FERRUM_TEST_MONGO_URL"))
+        .unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb-replica-set",
+        mongodb_is_available(&url).await,
+        &format!(
+            "declared but not available at {}",
+            host_port_from_db_url(&url)
+        ),
+    ) {
+        return;
+    }
+    assert_guarded_admission_scope(&url, Some(&replica_set)).await;
+}
+
 /// Standalone `MongoStore`: the pre-mutation check refuses on its own.
 #[tokio::test]
 #[ignore]

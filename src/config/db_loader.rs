@@ -43,7 +43,9 @@ use crate::config::namespace_registry::{
     NamespaceRegistryRetryableConflict, check_namespace_registry_fault, namespace_registry_fault,
     protected_namespaces_contains, require_namespace_registry_admission_leases,
 };
-use crate::config::policy_graph_scope::PolicyGraphScope;
+use crate::config::policy_graph_scope::{
+    PolicyGraphScope, guarded_admission_policy_plugin_names, is_guarded_admission_policy,
+};
 use crate::config::store_policy::{
     access_control_plugin_allows_consumer, consumer_identity_values,
     consumer_identity_values_from_fields, mesh_route_dispatch_referenced_upstream,
@@ -1582,6 +1584,43 @@ impl DatabaseStore {
         Ok(())
     }
 
+    /// Whether the namespace stores a plugin config that `matters` to a guarded
+    /// admission validator. When it stores none, the validators accept every
+    /// graph and the caller must not load one: that load decodes every proxy
+    /// and plugin config of the namespace. Reads through the caller's
+    /// transaction, so it sees the candidate write. An undecodable row of one
+    /// of these plugins fails exactly as it does in the full load.
+    async fn stores_guarded_admission_policy_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        namespace: &str,
+        purpose: FullLoadPurpose,
+        matters: fn(&PluginConfig) -> bool,
+    ) -> Result<bool, anyhow::Error> {
+        let names = guarded_admission_policy_plugin_names();
+        let name_placeholders = std::iter::repeat_n("?", names.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        // `plugin_name` compares byte for byte on every dialect (`_bin` on
+        // MySQL) and is never normalized, so this matches the Rust predicate.
+        let sql = self.q(&format!(
+            "SELECT * FROM plugin_configs WHERE namespace = ? AND plugin_name IN ({name_placeholders})"
+        ));
+        let mut query = sqlx::query(&sql).bind(namespace);
+        for name in names {
+            query = query.bind(name);
+        }
+        for row in query.fetch_all(&mut **tx).await? {
+            let plugin = row_to_plugin_config(&row).map_err(|error| {
+                purpose.map_row_error("plugin_config", row.try_get("id").ok(), error)
+            })?;
+            if matters(&plugin) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Load the proxy/plugin policy graph once while the caller holds the
     /// namespace admission lock. Combined admission checks share this exact
     /// transaction candidate instead of repeating the full graph read.
@@ -1621,8 +1660,8 @@ impl DatabaseStore {
         Ok(Some(candidate))
     }
 
-    /// Load the policy graph first and avoid reading every Consumer when no
-    /// enabled effective `san_dns` policy exists. The caller already owns the
+    /// Load the policy graph only when a `san_dns` policy is stored, and every
+    /// Consumer only when that policy is also effective. The caller already owns the
     /// namespace lock, so the graph and optional Consumer load describe one
     /// serialized transaction candidate.
     async fn load_mtls_dns_admission_candidate_tx(
@@ -1631,6 +1670,17 @@ impl DatabaseStore {
         namespace: &str,
         purpose: FullLoadPurpose,
     ) -> Result<Option<GatewayConfig>, anyhow::Error> {
+        if !self
+            .stores_guarded_admission_policy_tx(
+                tx,
+                namespace,
+                purpose,
+                PluginConfig::is_mtls_dns_identity_policy,
+            )
+            .await?
+        {
+            return Ok(None);
+        }
         let candidate = self
             .load_namespace_admission_policy_candidate_tx(tx, namespace, purpose)
             .await?;
@@ -1671,7 +1721,8 @@ impl DatabaseStore {
     }
 
     /// Re-read the namespace policy graph once and feed that exact transaction
-    /// candidate to both guarded validators. The caller holds the namespace
+    /// candidate to both guarded validators, or skip the read when no stored
+    /// plugin config can fail either one. The caller holds the namespace
     /// admission row through commit, so a second admin process cannot
     /// invalidate the snapshot between validation and persistence.
     async fn validate_namespace_admission_tx(
@@ -1679,6 +1730,17 @@ impl DatabaseStore {
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
         namespace: &str,
     ) -> Result<(), anyhow::Error> {
+        if !self
+            .stores_guarded_admission_policy_tx(
+                tx,
+                namespace,
+                FullLoadPurpose::AdmissionValidation,
+                is_guarded_admission_policy,
+            )
+            .await?
+        {
+            return Ok(());
+        }
         let candidate = self
             .load_namespace_admission_policy_candidate_tx(
                 tx,
@@ -1835,6 +1897,17 @@ impl DatabaseStore {
         namespace: &str,
         prior_mtls_dns_conflicts: &BTreeMap<String, BTreeSet<String>>,
     ) -> Result<(), anyhow::Error> {
+        if !self
+            .stores_guarded_admission_policy_tx(
+                tx,
+                namespace,
+                FullLoadPurpose::AdmissionValidation,
+                is_guarded_admission_policy,
+            )
+            .await?
+        {
+            return Ok(());
+        }
         let candidate = self
             .load_namespace_admission_policy_candidate_tx(
                 tx,
