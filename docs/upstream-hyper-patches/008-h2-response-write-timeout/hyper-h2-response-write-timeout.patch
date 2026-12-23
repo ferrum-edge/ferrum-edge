@@ -1289,7 +1289,7 @@ index 2e31f8d4c8..70fdc7225f 100644
                      } else {
                          reply!(me, res, true);
                          return Poll::Ready(Ok(()));
-@@ -625,3 +658,755 @@ where
+@@ -625,3 +658,754 @@ where
          })
      }
  }
@@ -2044,7 +2044,6 @@ index 2e31f8d4c8..70fdc7225f 100644
 +        }
 +    }
 +}
-+
 diff --git a/src/server/conn/http2.rs b/src/server/conn/http2.rs
 index 693cdbb448..6beb6aec39 100644
 --- a/src/server/conn/http2.rs
