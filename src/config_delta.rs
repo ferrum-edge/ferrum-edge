@@ -307,11 +307,12 @@ trait HasNamespacedIdAndTimestamp {
 /// retain revoked credentials or superseded policy because the comparison
 /// itself could not be made.
 ///
-/// Serializing both rows is what made an apply scale with the whole
-/// configuration, so equal rows return first. Only the "equal" answer is used:
-/// these types derive `PartialEq` over every field, so `==` implies the same
-/// serialized value. Rows that differ, even only in timestamps or
-/// `#[serde(skip)]` state, still go through the serialized comparison.
+/// This runs for every row with an unchanged timestamp, and serializing both
+/// sides is the expensive part, so equal rows return first. Only the "equal"
+/// answer is used: these types derive `PartialEq` over every field, so `==`
+/// implies the same serialized value. Rows that differ, even only in
+/// timestamps or `#[serde(skip)]` state, still go through the serialized
+/// comparison.
 fn timestamp_neutral_content_changed<T, F>(old: &T, new: &T, neutralize_timestamps: F) -> bool
 where
     T: Clone + PartialEq + serde::Serialize,
