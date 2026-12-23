@@ -4810,10 +4810,19 @@ fn test_env_config_jwks_verified_token_cache_limit_range() {
         parse(None),
         Ok(EnvConfig::default().jwks_verified_token_cache_max_bytes)
     );
-    for (value, expected) in [("0", 0), ("1", 1), ("1073741824", 1_073_741_824)] {
+    for (value, expected) in [("0", 0), ("32768", 32_768), ("1073741824", 1_073_741_824)] {
         assert_eq!(parse(Some(value)), Ok(expected));
     }
-    for value in ["1073741825", "18446744073709551615", "-1", "64MiB"] {
+    // `64` is a likely slip for 64 MiB and would leave a cache that holds nothing.
+    for value in [
+        "1",
+        "64",
+        "32767",
+        "1073741825",
+        "18446744073709551615",
+        "-1",
+        "64MiB",
+    ] {
         let error = parse(Some(value)).expect_err(value);
         assert!(
             error.contains("FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES"),

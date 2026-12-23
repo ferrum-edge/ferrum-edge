@@ -273,7 +273,7 @@ at construction without disclosing credentials.
 
 **Default limits:** 64 MiB for the process, 32 KiB per entry, and tokens up to 8 KiB. The process limit covers the sum of an estimate for each entry: 512 bytes plus the size of its parsed claims, which take several times the space of the token text. It is not an exact limit on memory: the allocator can round each allocation up, and a fixed 256 KiB table of token fingerprints, which recognizes a token's second use, comes on top. In a test with typical access tokens of 15 claims, a full cache held about 11,000 tokens in 58 MiB of allocated memory.
 
-**Env var:** `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` (default `67108864`, maximum `1073741824`) sets the process limit. `0` turns the cache off for every `jwks_auth` instance, including the one that mesh mode generates, and wins over `cache_verified_tokens: true`.
+**Env var:** `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` (default `67108864`, from `32768` to `1073741824`) sets the process limit. `0` turns the cache off for every `jwks_auth` instance, including the one that mesh mode generates, and wins over `cache_verified_tokens: true`.
 
 **Config fields:** `cache_verified_tokens` (default `true`). `false` keeps this plugin instance out of the cache.
 

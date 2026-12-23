@@ -4269,7 +4269,7 @@ pub struct EnvConfig {
     /// Memory limit of the process-wide cache of `jwks_auth` tokens whose
     /// signature was already verified. `0` turns the cache off for every
     /// `jwks_auth` instance, whatever its `cache_verified_tokens` says.
-    /// Default: 64 MiB, maximum 1 GiB.
+    /// Any other value is from 32 KiB to 1 GiB. Default: 64 MiB.
     pub jwks_verified_token_cache_max_bytes: u64,
     /// Maximum entries in the circuit breaker cache. Entries are keyed by
     /// proxy_id::host:port. Stale entries from removed upstream targets are
@@ -7833,14 +7833,20 @@ impl EnvConfig {
             ));
         }
 
-        // A larger value is a typo that would only show as memory use under
-        // load.
-        if self.jwks_verified_token_cache_max_bytes > verified_jwt_cache::HARD_MAX_TOTAL_BYTES {
+        // Outside this range the value is a typo, such as a number of MiB. A
+        // smaller one would silently cache next to nothing, a larger one would
+        // only show as memory use under load.
+        let token_cache_range =
+            verified_jwt_cache::MAX_ENTRY_BYTES as u64..=verified_jwt_cache::HARD_MAX_TOTAL_BYTES;
+        if self.jwks_verified_token_cache_max_bytes != 0
+            && !token_cache_range.contains(&self.jwks_verified_token_cache_max_bytes)
+        {
             return Err(format!(
-                "FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES ({}) exceeds the maximum supported \
-                 value {} (1 GiB). Use 0 to turn the cache off.",
+                "FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES ({}) must be a number of bytes from \
+                 {} (32 KiB) to {} (1 GiB), or 0 to turn the cache off.",
                 self.jwks_verified_token_cache_max_bytes,
-                verified_jwt_cache::HARD_MAX_TOTAL_BYTES
+                token_cache_range.start(),
+                token_cache_range.end()
             ));
         }
 
