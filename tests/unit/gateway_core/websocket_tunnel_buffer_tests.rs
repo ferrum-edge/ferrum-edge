@@ -7,8 +7,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use ferrum_edge::_test_support::{make_ws_session_meta, run_websocket_tunnel_for_test};
+use ferrum_edge::_test_support::{
+    make_ws_session_meta, run_websocket_tunnel_for_test,
+    websocket_tunnel_is_tls_on_both_sides_for_test,
+};
 use ferrum_edge::adaptive_buffer::AdaptiveBufferTracker;
+use ferrum_edge::config::types::BackendScheme;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
@@ -86,4 +90,17 @@ async fn largest_write_of_a_bulk_tunnel(tls_on_both_sides: bool) -> usize {
 async fn a_bulk_tunnel_uses_large_buffers_unless_both_sides_are_tls() {
     assert_eq!(largest_write_of_a_bulk_tunnel(false).await, 256 * 1024);
     assert_eq!(largest_write_of_a_bulk_tunnel(true).await, 64 * 1024);
+}
+
+#[test]
+fn only_an_http1_client_and_backend_that_both_use_tls_count_as_tls_on_both_sides() {
+    let both = websocket_tunnel_is_tls_on_both_sides_for_test;
+    assert!(both(true, false, Some(BackendScheme::Https)));
+    // A plaintext side.
+    assert!(!both(true, false, Some(BackendScheme::Http)));
+    assert!(!both(false, false, Some(BackendScheme::Https)));
+    assert!(!both(false, false, Some(BackendScheme::Http)));
+    assert!(!both(true, false, None));
+    // An HTTP/2 client's tunnel does not write into the TLS stream.
+    assert!(!both(true, true, Some(BackendScheme::Https)));
 }

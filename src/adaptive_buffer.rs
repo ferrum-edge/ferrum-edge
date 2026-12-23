@@ -53,9 +53,9 @@ const BUFFER_TIER_THRESHOLDS: [u64; 3] = [
                 // ≥ 4 MiB   → Tier 3
 ];
 
-/// Highest tier for a relay with TLS on both sides. rustls takes at most
-/// 64 KiB per write, so a larger read there saves no call and only spreads the
-/// same work over more memory.
+/// Highest tier for a relay that writes into rustls on both sides. By default
+/// rustls takes at most 64 KiB per write, so a larger read there saves little
+/// and spreads the same work over more memory.
 const TLS_RELAY_MAX_TIER: usize = 2;
 
 // ── UDP batch limit tiers ───────────────────────────────────────────────────

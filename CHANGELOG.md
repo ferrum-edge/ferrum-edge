@@ -9,13 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **TCP and WebSocket relays with TLS on both sides use copy buffers of at most
-  64 KiB.** A proxy whose connections carry 4 MiB or more used to get 256 KiB
-  buffers for each direction. The TLS library takes at most 64 KiB per write, so
-  the rest only cost memory and some CPU. Relays with a plaintext side keep the
-  larger buffers, which save them system calls. A
-  `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE` above 64 KiB still applies, and nothing
-  changes when adaptive sizing is off.
+- **TCP relays and HTTP/1.1 WebSocket tunnels with TLS on both sides use copy
+  buffers of at most 64 KiB.** A proxy whose connections carry 4 MiB or more used
+  to get 256 KiB buffers for each direction. By default the TLS library takes at
+  most 64 KiB per write, so the rest mostly cost memory and some CPU. Relays with
+  a plaintext side keep the larger buffers, which save them system calls, and so
+  do HTTP/2 and HTTP/3 WebSocket clients. A `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE`
+  above 64 KiB still applies, a larger `FERRUM_ADAPTIVE_BUFFER_DEFAULT_SIZE`
+  applies until a proxy's traffic is known, and nothing changes when adaptive
+  sizing is off.
 
 ## [1.2.1] - 2026-12-23
 

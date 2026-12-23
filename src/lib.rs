@@ -11982,6 +11982,15 @@ pub mod _test_support {
         crate::proxy::websocket_session_listen_port(ctx, is_tls, env_config)
     }
 
+    /// Whether a WebSocket session's tunnel gets the smaller TLS copy buffer.
+    pub fn websocket_tunnel_is_tls_on_both_sides_for_test(
+        is_tls: bool,
+        is_h2_websocket: bool,
+        backend_scheme: Option<crate::config::types::BackendScheme>,
+    ) -> bool {
+        crate::proxy::websocket_tunnel_is_tls_on_both_sides(is_tls, is_h2_websocket, backend_scheme)
+    }
+
     /// Stage a typed AI usage snapshot on `ctx`, as a built-in AI plugin
     /// does, so hook hand-back tests can observe which context's value wins.
     pub fn stage_ai_usage_export_for_test(
