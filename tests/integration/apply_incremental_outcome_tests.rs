@@ -2784,11 +2784,17 @@ fn spawn_tls_echo_server(
 /// bytes (empty when the proxy closed the relay, e.g. backend TLS handshake
 /// failure).
 async fn relay_round_trip(proxy_port: u16) -> Vec<u8> {
+    try_relay_round_trip(proxy_port)
+        .await
+        .expect("connect to stream proxy frontend")
+}
+
+/// [`relay_round_trip`] that reports a refused connection, for a listener that
+/// may be restarting.
+async fn try_relay_round_trip(proxy_port: u16) -> std::io::Result<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", proxy_port))
-        .await
-        .expect("connect to stream proxy frontend");
+    let mut client = tokio::net::TcpStream::connect(format!("127.0.0.1:{}", proxy_port)).await?;
     // Tolerate write errors: when the backend TLS handshake fails the proxy
     // may have already closed the relay (broken pipe), which is exactly the
     // failure mode the empty-echo assertion captures.
@@ -2799,7 +2805,7 @@ async fn relay_round_trip(proxy_port: u16) -> Vec<u8> {
         client.read_to_end(&mut buf),
     )
     .await;
-    buf
+    Ok(buf)
 }
 
 /// Start a TCP+TLS stream proxy, re-reserving a **fresh** frontend port and
@@ -2888,6 +2894,17 @@ async fn start_tls_stream_proxy_with_retry(
 /// reconciled and the restarted listener rebuilt its cached config.
 #[tokio::test(flavor = "multi_thread")]
 async fn apply_incremental_upstream_only_tls_change_reconciles_stream_listeners() {
+    upstream_only_tls_change_reaches_the_stream_listener(true).await;
+}
+
+/// The same change under the `updated_at` the upstream already had, which
+/// `ConfigDelta` cannot see (#8224).
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_upstream_tls_change_with_a_repeated_timestamp_reconciles_stream_listeners() {
+    upstream_only_tls_change_reaches_the_stream_listener(false).await;
+}
+
+async fn upstream_only_tls_change_reaches_the_stream_listener(new_timestamp: bool) {
     let _ = crate::ring_provider::provider().install_default();
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2930,7 +2947,9 @@ async fn apply_incremental_upstream_only_tls_change_reconciles_stream_listeners(
     let mut rotated_upstream = upstream;
     rotated_upstream.backend_tls_server_ca_cert_path =
         Some(ca_b_path.to_str().expect("utf-8 temp path").to_string());
-    rotated_upstream.updated_at = UtcTimestamp::now();
+    if new_timestamp {
+        rotated_upstream.updated_at = UtcTimestamp::now();
+    }
     let delta = IncrementalResult {
         added_or_modified_proxies: vec![],
         removed_proxy_ids: vec![],
@@ -2952,7 +2971,15 @@ async fn apply_incremental_upstream_only_tls_change_reconciles_stream_listeners(
         .await
         .expect("restarted stream listener should bind");
 
-    let echoed = relay_round_trip(proxy_port).await;
+    // Without a delta the listener restarts in a spawned task.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let echoed = loop {
+        let echoed = try_relay_round_trip(proxy_port).await.unwrap_or_default();
+        if !echoed.is_empty() || tokio::time::Instant::now() >= deadline {
+            break echoed;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
     assert_eq!(
         echoed, b"ping",
         "upstream-only TLS change must reconcile the stream listener so the \
@@ -3777,11 +3804,11 @@ fn state_with_upstream_route(upstream: Upstream) -> ProxyState {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn incremental_noop_never_stores_a_runtime_only_target_change_the_balancer_lacks() {
+async fn incremental_runtime_only_target_change_reaches_the_balancer_and_the_document() {
     // `service_port_policy_key` is serde-skipped, so a same-`updated_at`
     // in-process upsert that changes only it is invisible to a JSON
     // comparison. It selects the per-port traffic policy, so the stored base
-    // must not take it unless the live balancer does.
+    // and the live balancer must both take it.
     let upstream = test_upstream("u1", "127.0.0.1", 61421);
     let state = state_with_upstream_route(upstream.clone());
     let mut rekeyed = upstream;

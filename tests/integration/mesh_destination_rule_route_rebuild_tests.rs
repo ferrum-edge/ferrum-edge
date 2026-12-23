@@ -1224,6 +1224,68 @@ async fn empty_delta_dr_rebuild_preserves_live_service_discovery_targets() {
     );
 
     let (state, _handles) = new_proxy_state(old_config);
+    discover_reviews_target(&state).await;
+
+    assert_eq!(state.update_config(new_config), ConfigApplyOutcome::Applied);
+    assert_eq!(route_fallback_idle_ms(&state), Some(9_000));
+    let after = state.load_balancer_cache.load();
+    let upstream = LoadBalancerCache::get_upstream_from(&after, "default", "reviews-u")
+        .expect("reviews upstream after DR rebuild");
+    assert_eq!(
+        (upstream.targets[0].host.as_str(), upstream.targets[0].port),
+        ("10.0.0.9", 8080),
+        "a DR-only policy rebuild must not roll back the live discovered target set to authored static targets"
+    );
+}
+
+/// The incremental counterpart: an upstream row that arrives with new content
+/// and its old `updated_at` rebuilds the balancer and keeps discovered targets.
+#[tokio::test]
+async fn incremental_same_timestamp_edit_preserves_live_service_discovery_targets() {
+    let stamp = UtcTimestamp::now()
+        .checked_sub(::time::SignedDuration::seconds(30))
+        .unwrap();
+    let config = prepared_mesh_sd_with_dr(stamp, 1_000);
+    let mut edited = config
+        .upstreams
+        .iter()
+        .find(|upstream| upstream.id == "reviews-u")
+        .expect("reviews upstream")
+        .clone();
+    assert_ne!(edited.algorithm, LoadBalancerAlgorithm::Random);
+    edited.algorithm = LoadBalancerAlgorithm::Random;
+
+    let (state, _handles) = new_proxy_state(config);
+    discover_reviews_target(&state).await;
+
+    let outcome = state
+        .apply_incremental(ferrum_edge::config::db_loader::IncrementalResult {
+            added_or_modified_proxies: vec![],
+            removed_proxy_ids: vec![],
+            added_or_modified_consumers: vec![],
+            removed_consumer_ids: vec![],
+            added_or_modified_plugin_configs: vec![],
+            removed_plugin_config_ids: vec![],
+            added_or_modified_upstreams: vec![edited],
+            removed_upstream_ids: vec![],
+            sequence_cursor: 0,
+            poll_timestamp: UtcTimestamp::now(),
+        })
+        .await;
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
+    let after = state.load_balancer_cache.load();
+    let upstream = LoadBalancerCache::get_upstream_from(&after, "default", "reviews-u")
+        .expect("reviews upstream after the edit");
+    assert_eq!(upstream.algorithm, LoadBalancerAlgorithm::Random);
+    assert_eq!(
+        (upstream.targets[0].host.as_str(), upstream.targets[0].port),
+        ("10.0.0.9", 8080),
+        "the edit must not roll the discovered target back to the authored one"
+    );
+}
+
+/// Start service discovery and wait until it has published its target.
+async fn discover_reviews_target(state: &ProxyState) {
     state.start_service_discovery(None);
 
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -1243,15 +1305,4 @@ async fn empty_delta_dr_rebuild_preserves_live_service_discovery_targets() {
     })
     .await
     .expect("mesh service discovery should publish its first target set");
-
-    assert_eq!(state.update_config(new_config), ConfigApplyOutcome::Applied);
-    assert_eq!(route_fallback_idle_ms(&state), Some(9_000));
-    let after = state.load_balancer_cache.load();
-    let upstream = LoadBalancerCache::get_upstream_from(&after, "default", "reviews-u")
-        .expect("reviews upstream after DR rebuild");
-    assert_eq!(
-        (upstream.targets[0].host.as_str(), upstream.targets[0].port),
-        ("10.0.0.9", 8080),
-        "a DR-only policy rebuild must not roll back the live discovered target set to authored static targets"
-    );
 }

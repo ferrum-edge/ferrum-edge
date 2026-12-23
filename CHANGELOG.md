@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dropped, and because the poll moved on, the gateway kept the old targets until
   the next full reload or the next edit of that upstream. If a proxy changed the
   same way in the same poll, the published configuration listed the new targets
-  while the load balancer still used the old ones. Full reloads were not
-  affected.
+  while the load balancer still used the old ones, and a full reload did not
+  repair that.
 
 ## [1.2.1] - 2026-12-23
 
