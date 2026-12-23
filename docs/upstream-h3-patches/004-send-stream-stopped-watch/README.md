@@ -8,9 +8,11 @@
 | Target crate | `h3` |
 | Target version | 0.0.9 (re-applied unchanged in substance when Ferrum moved from 0.0.8) |
 | State | **Applied via vendored crate at `vendor/h3-0.0.9-ferrum-patched`** |
-| Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
-| Upstream PR | _Deliberate fork — unfiled upstream; no published fork ref yet (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
+| Upstream issue | [hyperium/h3#350](https://github.com/hyperium/h3/issues/350) (open, not ours). Deliberate fork ([policy](../../dependency-policy.md#deliberate-fork-policy-and-sla)) |
+| Upstream PR | [hyperium/h3#404](https://github.com/hyperium/h3/pull/404) (open, not ours); its method takes `&mut self`, so it does not replace this patch |
 | Tracks | Ferrum Edge H3 destination-permit release on per-stream cancel (#3775) |
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: h3 0.0.9 and main (059daa9) have no `STOP_SENDING` watch that works without exclusive access to the send stream; the open issue hyperium/h3#350 covers it, but the `&mut self` method of the open third-party pull request hyperium/h3#404 would not replace this patch.
 
 ## Why this directory exists
 
@@ -54,13 +56,13 @@ MSRV-aware resolver), which Ferrum does not test.
 | `pr-description.md` | PR description for the API addition. |
 | `h3-send-stream-stopped-watch.patch` | Unified diff against stock `h3` 0.0.9, stacked on the lower-numbered active patches (apply 002–005, then 007, in order). |
 
-## Hand-off - how to file upstream
+## Upstream hand-off
 
-1. Open an upstream issue in `hyperium/h3` using `issue.md`.
-2. Replace the `Fixes #NNN` placeholder in `pr-description.md`.
-3. Apply `h3-send-stream-stopped-watch.patch` to an h3 checkout and run `cargo test -p h3`.
-4. Push a fork branch, for example `feat/send-stream-stopped-watch`.
-5. Open the PR with `pr-description.md` and update this README with the issue and PR numbers.
+Do not open a second issue; the thread is [hyperium/h3#350](https://github.com/hyperium/h3/issues/350).
+hyperium accepts only
+[human-written](../../dependency-policy.md#deliberate-fork-policy-and-sla)
+issue and pull request text. `issue.md` and
+`pr-description.md` are background, not text to paste.
 
 ## Retirement
 

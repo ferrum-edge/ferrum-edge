@@ -6,13 +6,15 @@
 
 ## Status
 
-Deliberate fork, unfiled upstream. Owner: Ferrum Edge maintainers. This patch
-resolves Ferrum issue #8098 and follows the weekly review and stable-release
-checkpoint in [dependency policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: SQLx 0.9.1 is still the newest release and still builds its own rustls provider; transact-rs/sqlx#4553 (merged 2026-12-17, not released) adds `AnyConnectOptions::rustls_config`, which can replace this patch, so the fork stays until the next SQLx release.
+
+Owner: Ferrum Edge maintainers. This patch resolves Ferrum issue #8098 and
+follows the weekly review and stable-release checkpoint in [dependency
+policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
 
 Upstream will not take it in this form.
 [transact-rs/sqlx#4553](https://github.com/transact-rs/sqlx/pull/4553) (merged
-2026-12-17, in no release as of 2026-12-21; the newest is 0.9.1) deliberately
+2026-12-17, in no release as of 2026-12-23; the newest is 0.9.1) deliberately
 keeps ignoring `CryptoProvider::get_default()`, because rustls 0.24 deletes that
 function. It adds explicit options instead: `rustls_crypto_provider` on the
 PostgreSQL and MySQL connect options, and `rustls_config` (a whole
@@ -103,7 +105,7 @@ Gateway-level end-to-end coverage lives in
 
 ## Retirement
 
-Retire on the first compatible SQLx release that contains
+Retire on the next SQLx release, the first that contains
 [transact-rs/sqlx#4553](https://github.com/transact-rs/sqlx/pull/4553). Do not
 wait for SQLx to read `CryptoProvider::get_default()`; it will not. Instead,
 pass a `rustls::ClientConfig` built from `fips::base_crypto_provider()` through

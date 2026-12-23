@@ -6,8 +6,11 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: h2 main still has only the buffer-capped `capacity()`, and no upstream thread covers the assigned window (the nearest is hyperium/hyper#4228); hyperium accepts only human-written reports, so it stays unfiled until a maintainer writes one.
+
+Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Upstream threads:
+[hyperium/hyper#4228](https://github.com/hyperium/hyper/issues/4228).
 Owner: Ferrum Edge maintainers. It exists for
 [Hyper patch 005](../../upstream-hyper-patches/005-h2-small-window-coalescing/README.md)
 and retires with it.

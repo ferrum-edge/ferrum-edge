@@ -8,9 +8,11 @@
 | Target crate | `h3` |
 | Target version | 0.0.9 — the vendored crate at `vendor/h3-0.0.9-ferrum-patched` |
 | State | **Applied via vendored crate at `vendor/h3-0.0.9-ferrum-patched`** |
-| Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
-| Upstream PR | _Deliberate fork — unfiled upstream; no published fork ref yet (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
+| Upstream issue | None. Deliberate fork ([policy](../../dependency-policy.md#deliberate-fork-policy-and-sla)) |
+| Upstream PR | None |
 | Tracks | Ferrum Edge RFC 9220 (WebSocket-over-HTTP/3) and RFC 9298 (CONNECT-UDP) Extended CONNECT |
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: h3 0.0.9 and main (059daa9) still compare `:protocol` tokens byte for byte, and no upstream thread covers it; hyperium accepts only human-written reports, so it stays unfiled until a maintainer writes one.
 
 ## History: what h3 0.0.9 absorbed
 
@@ -29,10 +31,11 @@ h3 0.0.9's `Protocol::from_str` matches tokens byte-exactly
 `:protocol = WebSocket` or `:protocol = CONNECT-UDP` is refused as malformed.
 
 `:protocol` values are HTTP Upgrade Token Registry entries (RFC 8441 §4,
-RFC 9220 §3). RFC 9110 §7.8 says a protocol-name token is case-insensitive and
-recipients SHOULD compare it case-insensitively. Ferrum's HTTP/2 frontend
-already accepts the mixed-case token, so exact matching on HTTP/3 alone would
-be a protocol-parity regression.
+RFC 9220 §3). RFC 9110 §16.7 says a protocol-name token is case-insensitive, and
+§7.8 says recipients SHOULD compare it case-insensitively. (The comment in the
+vendored `src/ext.rs` cites §7.8 for both.) Ferrum's HTTP/2 frontend already
+accepts the mixed-case token, so exact matching on HTTP/3 alone would be a
+protocol-parity regression.
 
 The remaining patch is a single function. `Protocol::from_str` compares each
 registered token (`webtransport`, `connect-udp`, `connect-ip`, `websocket`)
@@ -44,27 +47,18 @@ are still refused exactly as upstream refuses them.
 
 | File | Purpose |
 |---|---|
-| `issue.md` | Bug report for hyperium/h3 (case-sensitive `:protocol` parsing). |
-| `pr-description.md` | PR description for the fix. |
+| `issue.md` | Background for a report (case-sensitive `:protocol` parsing). |
+| `pr-description.md` | Background for a PR. |
 | `h3-ext-rs.patch` | Unified diff against stock `h3` 0.0.9 (`h3/src/ext.rs`), the first patch in the ordered stack (002–005, then 007). Its tests use a `match`-based parse helper because `InvalidProtocol` has no `Debug`. |
 
-## Hand-off — how to file the upstream issue + PR
+## Upstream hand-off
 
-1. **Open the issue.** GitHub → hyperium/h3 → New issue → paste `issue.md`. Capture the issue number.
-2. **Update `pr-description.md`** — replace the `Fixes #NNN` placeholder with the real number.
-3. **Push the fork branch.**
-   ```bash
-   git clone https://github.com/jeremyjpj0916/h3.git
-   cd h3
-   git checkout -b fix/protocol-token-case-insensitive
-   git apply <ferrum-edge>/docs/upstream-h3-patches/002-extended-connect-websocket-protocol/h3-ext-rs.patch
-   cargo test -p h3 ext::tests
-   git commit -am "ext: parse :protocol tokens case-insensitively"
-   git push origin fix/protocol-token-case-insensitive
-   ```
-4. **Open the PR** with `pr-description.md` as the body and link the issue.
-5. **Update this README**, `docs/vendored-patch-lifecycle.json`, and the
-   `docs/dependency-policy.md` inventory row with the issue and PR numbers.
+hyperium accepts only
+[human-written](../../dependency-policy.md#deliberate-fork-policy-and-sla)
+issue and pull request text. A maintainer writes the report and the PR by
+hand; `issue.md` and `pr-description.md` are background, not text to paste.
+Then record the numbers here, in `docs/vendored-patch-lifecycle.json`, and in the
+`docs/dependency-policy.md` inventory row.
 
 ## Ferrum consumers of `:protocol` decoding
 
@@ -106,7 +100,7 @@ both working:
 
 - **Take upstream's exact match and drop the patch.** This is the smaller
   vendor diff. But a client sending `:protocol = WebSocket`, which RFC 9110
-  §7.8 allows, would get a stream reset on HTTP/3 while the same request
+  §16.7 allows, would get a stream reset on HTTP/3 while the same request
   succeeds on HTTP/2. Rejected: protocol correctness and frontend parity come
   before a one-function vendor delta.
 - **Lowercase the token in Ferrum before parsing.** Impossible: h3 parses

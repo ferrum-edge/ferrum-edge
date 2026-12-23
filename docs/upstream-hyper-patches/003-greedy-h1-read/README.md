@@ -6,21 +6,24 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: tokio-rustls 0.26.5 and later return more than one record per read (rustls/tokio-rustls#198) and Ferrum locks 0.26.6, so this patch is superseded one layer down; it stays until hosted runs confirm its removal.
+
+Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Upstream threads:
+[rustls/tokio-rustls#198](https://github.com/rustls/tokio-rustls/pull/198).
 Owner: Ferrum Edge maintainers. Part of Ferrum issue
 [#5588](https://github.com/ferrum-edge/ferrum-edge/issues/5588). The behaviour
 it works around comes from the transport rather than from hyper itself (see
-below), so the fix could equally land in tokio-rustls; the retirement trigger
-accepts either.
+below), and tokio-rustls 0.26.5 fixed it there.
 
 ## The problem
 
 hyper's HTTP/1 `Buffered::poll_read_from_io` issues exactly one `poll_read` per
 call. Over a plain socket that one read returns everything the kernel holds,
-up to the buffer size. Over tokio-rustls it does not: `TlsStream::poll_read`
-returns as soon as any plaintext is available, which is one decrypted TLS
-record (at most 16 KiB), even when the socket already holds many more.
+up to the buffer size. Over tokio-rustls before 0.26.5 it does not:
+`TlsStream::poll_read` returns as soon as any plaintext is available, which is
+one decrypted TLS record (at most 16 KiB), even when the socket already holds
+many more.
 
 So a bulk HTTP/1 body over TLS crosses hyper 16 KiB at a time. On Ferrum's
 reqwest backend leg every record became its own body chunk: a decode, a
@@ -125,9 +128,9 @@ cargo test --manifest-path vendor/hyper-1.10.0-ferrum-patched/Cargo.toml --featu
 
 ## Retirement plan
 
-Retire when hyper (or tokio-rustls, by filling the caller's buffer from every
-record already readable) stops handing HTTP/1 bodies over one TLS record per
-read, or when the vendored hyper is retired as a whole. Drop the patch's hunks
-(the read-ahead and the upgrade handoff go together) from the vendored copy,
-the inventory row, the lifecycle entry and the CI command, then regenerate
-`vendor/VENDOR_INTEGRITY.sha256`.
+tokio-rustls 0.26.5 and later fill the caller's buffer from every record already
+readable, which was the condition for retirement. Retire once hosted functional
+and benchmark runs pass without this patch, or when the vendored hyper is
+retired as a whole. Drop the patch's hunks (the read-ahead and the upgrade
+handoff go together) from the vendored copy, the inventory row, the lifecycle
+entry and the CI command, then regenerate `vendor/VENDOR_INTEGRITY.sha256`.

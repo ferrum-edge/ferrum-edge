@@ -81,8 +81,12 @@ lifetime.
 
 ## Upstream tracking
 
-- Status: **deliberate fork, unfiled.** It extends the patch-003 trait, which is
-  itself an unfiled deliberate fork, so it cannot be filed independently.
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: The reqwest owner declined to expose the file descriptor in seanmonstar/reqwest#1330 (closed as out of scope), so this patch stays with patch 003; the open issue seanmonstar/reqwest#2403 asks for a write timeout in reqwest itself.
+
+- Threads: [seanmonstar/reqwest#1330](https://github.com/seanmonstar/reqwest/issues/1330) (closed)
+  and [seanmonstar/reqwest#2403](https://github.com/seanmonstar/reqwest/issues/2403) (open),
+  neither ours. This patch extends the patch-003 trait, so it cannot be filed
+  independently.
 - Retirement trigger: retire together with
   [patch 003](../003-connection-admission-hook/README.md) — reqwest exposes a
   connection-lifecycle hook that carries the connection's socket (or un-seals

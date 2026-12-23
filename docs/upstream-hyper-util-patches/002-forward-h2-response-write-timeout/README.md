@@ -6,8 +6,11 @@
 
 ## Status
 
-Deliberate fork with no upstream filing, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: This patch only forwards the setting of hyper patch 008, which upstream hyper does not have; the open issue hyperium/hyper#4228 covers that bound.
+
+Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Upstream threads:
+[hyperium/hyper#4228](https://github.com/hyperium/hyper/issues/4228).
 Owner: Ferrum Edge maintainers. It exists only to reach
 [hyper patch 008](../../upstream-hyper-patches/008-h2-response-write-timeout/README.md)
 and retires with it.

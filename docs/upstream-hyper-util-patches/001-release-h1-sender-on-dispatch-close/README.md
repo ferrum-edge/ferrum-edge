@@ -6,12 +6,19 @@
 
 ## Status
 
-Deliberate fork with no upstream PR, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
-The bug is reported upstream as
+Fixed upstream in hyper, not in hyper-util. We reported the bug as
 [hyperium/hyper#4202](https://github.com/hyperium/hyper/issues/4202)
 (`hyperium/hyper-util` has issues disabled, and the stranding happens in
-hyper's HTTP/1 dispatcher). Owner: Ferrum Edge maintainers. This patch fixes
+hyper's HTTP/1 dispatcher). The third-party PR
+[hyperium/hyper#4222](https://github.com/hyperium/hyper/pull/4222) (merge commit
+`97fff93e53f9e6a993f2d6a25d50883b7b8752a7`) fixed it in hyper
+[v1.13.0](https://github.com/hyperium/hyper/releases/tag/v1.13.0). Ferrum still
+vendors hyper 1.10.0, which lacks that HTTP/1 drain, so this patch is held until
+the vendored hyper moves to 1.13.x. The hold tracks the hyper-util release.
+
+Release hold reviewed 2026-12-23 by Ferrum Edge maintainers; latest stable 0.1.22; expires 2027-01-22.
+
+Owner: Ferrum Edge maintainers. This patch fixes
 Ferrum issue [#5714](https://github.com/ferrum-edge/ferrum-edge/issues/5714)
 (first seen as the #5575 flake). The filed issue text is kept in
 [`issue.md`](issue.md).
@@ -205,10 +212,9 @@ hyper-util and get the same release in Ferrum code:
 
 ## Retirement plan
 
-Retire when a hyper-util release stops holding the only HTTP/1 sender across
-the response wait after its dispatcher closes, or when a hyper release stops
-stranding a racing send (for example, the dispatcher drains the channel until
-in-progress sends publish). Then:
+Retire when the vendored hyper moves to 1.13.0 or later, whose HTTP/1 dispatcher
+drains the channel until in-progress sends publish (`hyperium/hyper#4222`), and
+the regressions above pass without this patch. Then:
 
 1. Remove the `hyper-util` line from `[patch.crates-io]` in `Cargo.toml`,
    `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`.

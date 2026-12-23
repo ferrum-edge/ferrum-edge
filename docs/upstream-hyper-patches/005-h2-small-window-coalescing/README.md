@@ -6,8 +6,12 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: This is Ferrum's own tuning for small send windows and for peers without the DATA frame budget change of h2 0.4.20 (hyperium/h2#965), the receiver-side answer to hyperium/hyper#4211; it is not proposed upstream.
+
+Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Upstream threads:
+[hyperium/hyper#4211](https://github.com/hyperium/hyper/issues/4211),
+[hyperium/h2#965](https://github.com/hyperium/h2/pull/965).
 Owner: Ferrum Edge maintainers. Ferrum issue
 [#6033](https://github.com/ferrum-edge/ferrum-edge/issues/6033), from the
 2026-10-06 audit of [patch 002](../002-min-data-frame-capacity/README.md)
@@ -238,22 +242,16 @@ messages.
 
 **HTTP/2 CONNECT tunnels** (#6038). WebSocket over HTTP/2 (RFC 8441) on the
 frontend and inbound HBONE write through hyper's upgraded send task
-(`src/proto/h2/upgrade.rs`), not through `PipeToSendStream`. That task hands
-each write to h2 as soon as it arrives, so h2 still cuts one DATA frame from
-each small window increment on a tunnel. The task also never waits for the
-peer's window before it takes the next write: hyper does not apply flow-control
-backpressure to a tunnel writer. A bounded hold therefore cannot be added
-without changing more than framing:
+(`src/proto/h2/upgrade.rs`), not through `PipeToSendStream`. With
+[patch 001](../001-upgraded-h2-connect-error-reset/README.md) that task holds
+one write, waits until the peer has granted window, and hands h2 no more than
+the assigned capacity, so a tunnel writer does see flow-control backpressure.
+It has no coalescing wait: it sends as soon as any capacity is assigned, so h2
+still cuts one DATA frame from each small window increment on a tunnel.
 
-- If the task stopped taking writes while it held bytes, every tunnel writer
-  would gain window backpressure, and `poll_shutdown` would wait for the peer
-  to open its window instead of returning once END_STREAM is queued. The H2
-  WebSocket and HBONE relays would need review for both.
-- Keeping today's write semantics needs the task to queue writes itself and
-  split them by capacity, a rewrite of that task rather than this patch's
-  hold.
-
-Either needs its own change and tunnel-specific regressions.
+A bounded hold in that task would also delay `poll_flush` and `poll_shutdown`,
+which already wait until the queued bytes have window. It needs its own change,
+a review of the H2 WebSocket and HBONE relays, and tunnel-specific regressions.
 
 ## Regression coverage
 
