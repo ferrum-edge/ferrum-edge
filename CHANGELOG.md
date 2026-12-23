@@ -25,10 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reads Redis only when there is no fresh local entry. This helps repeats served
   by the gateway that stored the response; an entry stored by another gateway is
   still read from Redis on every hit by default. `ttl_seconds`, keys and the
-  Redis format are unchanged. If you delete or replace a key in Redis, the
-  gateway that stored the entry keeps serving its own answer until `ttl_seconds`
-  ends, the entry is evicted, the plugin's configuration changes or the gateway
+  Redis format are unchanged. If you replace a key in Redis, the gateway that
+  stored the entry keeps serving its own answer until `ttl_seconds` ends, the
+  entry is evicted, a configuration change rebuilds the plugin or the gateway
   restarts.
+  Likewise, two gateways that store the same key at about the same time each
+  serve their own answer; before, both served the one written to Redis last.
 
 ## [1.2.1] - 2026-12-23
 
