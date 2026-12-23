@@ -7391,6 +7391,14 @@ pub mod _test_support {
         plugin.peer_copies_for_tests()
     }
 
+    /// The in-memory copy under `cache_key`, alive until its memory is freed.
+    pub fn ai_semantic_cache_peer_copy_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        cache_key: &str,
+    ) -> Option<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
+        plugin.peer_copy_for_tests(cache_key)
+    }
+
     pub fn ai_semantic_cache_shift_peer_copies_for_test(
         plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
         seconds: i64,

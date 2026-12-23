@@ -12,8 +12,8 @@ use ferrum_edge::_test_support::{
     ai_semantic_cache_lookup_in_memory_for_test, ai_semantic_cache_maintenance_committed_for_test,
     ai_semantic_cache_maintenance_handle_count_for_test,
     ai_semantic_cache_maintenance_staged_for_test, ai_semantic_cache_notify_cleanup_for_test,
-    ai_semantic_cache_peer_copies_for_test, ai_semantic_cache_redis_hit_verdict_for_test,
-    ai_semantic_cache_redis_quarantine_cap_for_test,
+    ai_semantic_cache_peer_copies_for_test, ai_semantic_cache_peer_copy_for_test,
+    ai_semantic_cache_redis_hit_verdict_for_test, ai_semantic_cache_redis_quarantine_cap_for_test,
     ai_semantic_cache_redis_quarantine_delete_failures_for_test,
     ai_semantic_cache_redis_quarantine_dial_permits_for_test,
     ai_semantic_cache_redis_quarantine_fingerprint_content_for_test,
@@ -10393,6 +10393,73 @@ async fn concurrent_peer_copy_admissions_exceed_the_limit_by_one_entry() {
     assert_eq!(body_in_memory(&roomy, "b"), None);
     keep_copy(&roomy, "b", &BODY);
     assert!(body_in_memory(&roomy, "b").is_some());
+}
+
+/// An evicted copy counts until its memory is freed, which is some time after the
+/// cache let go of it: what is allocated exceeds the limit by at most one entry,
+/// however fast large answers follow each other. Copies are still made.
+#[tokio::test]
+async fn evicted_peer_copies_count_until_their_memory_is_freed() {
+    static BODY: [u8; 20_000] = [b'x'; 20_000];
+    const LIMIT: u64 = 50_000;
+    let redis = CountingRedis::start().await;
+    let plugin = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": LIMIT}));
+    keep_copy(&plugin, "key-000000", &BODY);
+    let entry = ai_semantic_cache_peer_copies_for_test(&plugin).unwrap().1;
+    let mut copies = vec![ai_semantic_cache_peer_copy_for_test(&plugin, "key-000000").unwrap()];
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    for i in 1.. {
+        if copies.len() == 20 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "copies must be made");
+        let key = format!("key-{i:06}");
+        ai_semantic_cache_keep_peer_copy_for_test(&plugin, &key, &BODY, COPY_LIFETIME, || {
+            copies.push(ai_semantic_cache_peer_copy_for_test(&plugin, &key).unwrap());
+            let allocated = copies.iter().filter(|copy| copy.strong_count() > 0).count() as u64;
+            assert!(allocated * entry <= LIMIT + entry, "{allocated} allocated");
+        });
+        std::thread::yield_now();
+    }
+}
+
+/// A local store that removes a copy just as it replaces an expired one of
+/// another size leaves the total right: what fits is still accepted, and what is
+/// kept stays within the limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_store_during_a_refresh_keeps_the_peer_copy_total() {
+    static BODY: [u8; 50_000] = [b'x'; 50_000];
+    const LIMIT: u64 = 100_000;
+    for (expired, refreshed) in [(50_000, 100), (100, 50_000)] {
+        let redis = CountingRedis::start().await;
+        let plugin = copying_plugin(&redis, json!({"redis_local_copy_max_bytes": LIMIT}));
+        let kept = || ai_semantic_cache_peer_copies_for_test(&plugin).unwrap().1;
+        let (mut store_ctx, _) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+        let staged = staged_cache_key_value(&plugin, &store_ctx);
+        let key = staged.unwrap().to_string();
+        let runtime = tokio::runtime::Handle::current();
+
+        keep_copy(&plugin, "other", &BODY[..30_000]);
+        let other = kept();
+        let old = &BODY[..expired];
+        ai_semantic_cache_keep_peer_copy_for_test(&plugin, &key, old, Duration::ZERO, || {});
+        assert!(kept() > other);
+        let new = &BODY[..refreshed];
+        ai_semantic_cache_keep_peer_copy_for_test(&plugin, &key, new, COPY_LIFETIME, || {
+            assert!(ai_semantic_cache_peer_copy_for_test(&plugin, &key).is_some());
+            let headers = json_request_headers();
+            let store =
+                plugin.on_final_response_body(&mut store_ctx, 200, &headers, ORDER_RESPONSE);
+            tokio::task::block_in_place(|| runtime.block_on(store));
+            assert!(ai_semantic_cache_peer_copy_for_test(&plugin, &key).is_none());
+        });
+        assert_eq!(kept(), other);
+
+        keep_copy(&plugin, "fits", &BODY[..40_000]);
+        assert!(body_in_memory(&plugin, "fits").is_some(), "{expired} bytes");
+        keep_copy(&plugin, "too much", &BODY[..40_000]);
+        assert!(kept() <= LIMIT, "{} bytes kept", kept());
+    }
 }
 
 /// Neither a lookup nor the sweep that found an expired copy removes the fresh

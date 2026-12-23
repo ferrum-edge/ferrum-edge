@@ -60,12 +60,14 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use instant_distance::{Builder as HnswBuilder, HnswMap, Point as HnswPoint, Search as HnswSearch};
 use serde_json::{Value, json};
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::mem;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, Semaphore, watch};
@@ -2632,6 +2634,17 @@ impl AiSemanticCache {
             bytes += u64::from(copy.weight(&key));
         }
         Some((servable, bytes, copies.entries.entry_count()))
+    }
+
+    /// The copy under `cache_key`, alive until its memory is freed.
+    pub(crate) fn peer_copy_for_tests(
+        &self,
+        cache_key: &str,
+    ) -> Option<Weak<dyn Any + Send + Sync>> {
+        let mut copies = self.peer_copies.as_ref()?.entries.iter();
+        let (_, copy) = copies.find(|(key, _)| key.as_str() == cache_key)?;
+        let copy: Arc<dyn Any + Send + Sync> = copy;
+        Some(Arc::downgrade(&copy))
     }
 
     /// Move the seal time of every copy, as a wall-clock step of the opposite
