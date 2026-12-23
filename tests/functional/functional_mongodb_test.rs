@@ -3863,10 +3863,11 @@ async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
     const FALLBACK_MAX_BACKOFF_SECS: u32 = 30;
 
     // Use a second database. The first gateway was killed just after the
-    // reconnect woke its config poll. That poll reads `config_changes` in a
-    // transaction, and MongoDB keeps a dead client's transaction open for up to
-    // 60s. Phase 2 also dropped `config_changes`, so a gateway started on the
-    // same database has to rebuild its index and waits for that transaction.
+    // reconnect woke its config poll, which reads `config_changes` in a
+    // transaction. If the kill lands inside that transaction, MongoDB keeps it
+    // open for 60 to 90s. Phase 2 also dropped `config_changes`, so a gateway
+    // started on the same database has to rebuild its index and would wait for
+    // the transaction.
     let fallback_database = format!("{mongo_database}_fallback");
     let fallback_db_guard = IsolatedMongoDbGuard {
         mongo_url: mongo_url.clone(),
@@ -4029,7 +4030,9 @@ async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
             guard.disarm();
         }
         // Likewise, a guard that is still armed here retries a failed explicit
-        // database drop through the bounded fresh-client fallback.
+        // database drop through the bounded fresh-client fallback. A transaction
+        // left by the first gateway can make both attempts on its database time
+        // out. That only slows the test down.
     }
 
     println!(
