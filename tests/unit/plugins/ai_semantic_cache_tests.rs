@@ -9902,6 +9902,13 @@ impl CountingRedis {
         self.commands.load(Ordering::SeqCst)
     }
 
+    /// Waits until a lookup has asked Redis for its key.
+    async fn read_arrives(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.read_arrived.notified())
+            .await
+            .expect("a lookup that missed locally must send EXISTS to Redis");
+    }
+
     fn plugin(&self, overrides: Value) -> AiSemanticCache {
         let mut config = json!({
             "sync_mode": "redis",
@@ -10077,6 +10084,38 @@ async fn redis_mode_local_miss_finds_a_peer_entry_before_semantic_lookup() {
     assert!(redis.commands() > before);
 }
 
+/// When Redis holds another valid answer for the same key, the gateway that
+/// stored its own keeps serving that one until it expires. A gateway that
+/// stored neither reads Redis on every hit, so it follows Redis at once.
+#[tokio::test]
+async fn redis_mode_local_answer_wins_until_it_expires() {
+    const PEER_RESPONSE: &[u8] = br#"{"answer":"stored by a peer"}"#;
+    let redis = CountingRedis::start().await;
+    let owner = redis.plugin(json!({}));
+    store_response(&owner, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    redis.values.lock().unwrap().clear();
+    let peer = redis.plugin(json!({}));
+    store_response(&peer, ORDER_REQUEST, None, PEER_RESPONSE).await;
+    assert_eq!(redis.values.lock().unwrap().len(), 1);
+
+    let before = redis.commands();
+    let (_, result) = run_lookup(&owner, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert_eq!(redis.commands(), before, "a local hit must not touch Redis");
+
+    let reader = redis.plugin(json!({}));
+    for _ in 0..2 {
+        let before = redis.commands();
+        let (_, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+        assert_eq!(hit_body(&result), Some(PEER_RESPONSE));
+        assert!(redis.commands() > before, "a peer entry is not copied");
+    }
+
+    ai_semantic_cache_expire_all_entries_for_test(&owner);
+    let (_, result) = run_lookup(&owner, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(PEER_RESPONSE));
+}
+
 /// An expired local entry is not served; the lookup falls through to Redis.
 #[tokio::test]
 async fn redis_mode_expired_local_entry_falls_through_to_redis() {
@@ -10109,13 +10148,13 @@ async fn redis_mode_store_during_the_redis_read_still_hits() {
 
     let (mut store_ctx, result) = run_lookup(&plugin, ORDER_REQUEST, None).await;
     assert!(matches!(result, PluginResult::Continue));
-    redis.read_arrived.notified().await;
+    redis.read_arrives().await;
 
     let gate = Arc::clone(&redis.read_gate).acquire_owned().await.unwrap();
     let waiting_plugin = Arc::clone(&plugin);
     let waiting =
         tokio::spawn(async move { run_lookup(&waiting_plugin, ORDER_REQUEST, None).await });
-    redis.read_arrived.notified().await;
+    redis.read_arrives().await;
 
     // The local store completes at once; its Redis write queues behind the
     // parked read, which therefore reports the key as absent.

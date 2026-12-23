@@ -40707,7 +40707,7 @@ components:
           type: string
           pattern: '^(?:[lL][oO][cC][aA][lL]|[rR][eE][dD][iI][sS])(?![\s\S])'
           default: local
-          description: "Storage backend: local or redis, ASCII case-insensitive without whitespace trimming. Redis requires redis_url and redis_integrity_key."
+          description: "Storage backend: local or redis, ASCII case-insensitive without whitespace trimming. Redis requires redis_url and redis_integrity_key. In redis mode an exact lookup reads the gateway's own memory first and Redis only when it has no fresh entry, so deleting or replacing a key in Redis does not change what the gateway that stored the entry serves until that entry expires or is evicted."
         redis_url:
           type: string
           minLength: 1
