@@ -3226,7 +3226,11 @@ mod inner {
         /// guarded admission validator; see the SQL store's
         /// `stores_guarded_admission_policy_tx`. The caller holds the namespace
         /// admission lease, so no admin writer can change the answer and no
-        /// snapshot transaction is needed.
+        /// snapshot transaction is needed. Unlike the majority-committed
+        /// snapshot of the full load, an ordinary primary read can be stale
+        /// during a failover: it could miss a policy only if this client still
+        /// read from the old primary after the lease client had taken the lease
+        /// on the new one.
         async fn stores_guarded_admission_policy(
             &self,
             namespace: &str,

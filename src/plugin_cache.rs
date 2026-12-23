@@ -3000,11 +3000,12 @@ fn validate_udp_rate_limiting_attachment(
 
 type StreamProtectionAttachmentValidator = fn(&PluginConfig, &GatewayConfig) -> Result<(), String>;
 
-/// The stream-only protections and their attachment rules. This table is the
-/// only place that names them: [`validate_tcp_connection_throttle_attachments`]
-/// dispatches from it, and guarded admin writes skip loading the policy graph
-/// when the namespace stores none of these plugins
-/// (`policy_graph_scope::is_guarded_admission_policy`).
+/// The stream-only protections and their attachment rules.
+/// [`validate_tcp_connection_throttle_attachments`] dispatches from this table,
+/// and guarded admin writes skip loading the policy graph when the namespace
+/// stores none of these plugins
+/// (`policy_graph_scope::is_guarded_admission_policy`), so the two cannot
+/// disagree about which plugins matter.
 const STREAM_PROTECTION_ATTACHMENT_VALIDATORS: &[(&str, StreamProtectionAttachmentValidator)] = &[
     (
         "tcp_connection_throttle",

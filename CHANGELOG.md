@@ -22,9 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     and `spiffe_identity` plugins. It now reads the namespace for that only when
     one of them applies to the proxy.
   - Every write that these checks refused is still refused. One thing changes: a
-    stored proxy or plugin config that cannot be decoded no longer blocks an
-    unrelated write that needs neither check. Some writes still read the whole
-    namespace for other checks, such as deleting a proxy.
+    stored row that cannot be decoded no longer blocks creating or updating an
+    HTTP proxy or a plugin config that needs neither check.
+  - Some writes still read the whole namespace for other checks: creating or
+    updating a stream proxy or a proxy with `mtls_auth`, deleting a proxy or a
+    plugin config, and writing a Consumer with an mTLS, HMAC or JWT credential.
 
 ## [1.2.1] - 2026-12-23
 

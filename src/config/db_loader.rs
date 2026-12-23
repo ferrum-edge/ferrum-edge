@@ -1826,9 +1826,9 @@ impl DatabaseStore {
     /// Issue #2997: this read happens BEFORE the row is removed, so it decodes
     /// the very reachable-but-undecodable row the DELETE is repairing. Failing
     /// here would make the in-band admin repair path impossible for exactly the
-    /// resource kinds whose rows are always read into this baseline (proxies and
-    /// plugin configs unconditionally, consumers under an effective `san_dns`
-    /// policy). Fall back to an EMPTY baseline instead — the strictest possible
+    /// resource kinds whose rows are read into this baseline (`mtls_auth` plugin
+    /// configs always, proxies and the other plugin configs when a `san_dns`
+    /// policy is stored, consumers when one is effective). Fall back to an EMPTY baseline instead — the strictest possible
     /// comparison, because `introduces_new_mtls_dns_identity_conflict` then
     /// requires the post-delete graph to be entirely conflict-free. The
     /// post-mutation validator re-reads the graph and remains the authority, so
