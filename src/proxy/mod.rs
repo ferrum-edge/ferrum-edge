@@ -14868,6 +14868,55 @@ impl ProxyState {
             || Self::projected_route_proxy_content_changed(old_config, new_config)
     }
 
+    /// Whether `delta` can change which stream listeners run, or how.
+    ///
+    /// A modified proxy counts when it is a stream proxy now or was one before:
+    /// an edit from TCP to HTTP leaves a listener to close although the new row
+    /// is not a stream proxy.
+    ///
+    /// Any upstream change counts while stream proxies exist. A TCP+TLS stream
+    /// proxy's backend TLS (CA / client cert / verify / SAN list) can be
+    /// supplied by its referenced upstream via `resolved_tls`, and an
+    /// upstream-only update never marks the proxy itself as modified (delta
+    /// diffing is `updated_at`-based). Reconcile is idempotent and only restarts
+    /// listeners whose reload key actually changed. `lb_changed` covers
+    /// upstream edits the delta cannot see.
+    fn delta_stream_listeners_changed(
+        delta: &crate::config_delta::ConfigDelta,
+        old_config: &GatewayConfig,
+        new_config: &GatewayConfig,
+        lb_changed: bool,
+    ) -> bool {
+        let is_stream = |proxy: &Proxy| proxy.dispatch_kind.is_stream();
+        let upstreams_changed = lb_changed
+            || !delta.added_upstreams.is_empty()
+            || !delta.removed_upstream_ids.is_empty()
+            || !delta.modified_upstreams.is_empty();
+
+        if delta.added_proxies.iter().any(is_stream)
+            || delta.modified_proxies.iter().any(is_stream)
+            || (upstreams_changed && new_config.proxies.iter().any(is_stream))
+        {
+            return true;
+        }
+        if delta.modified_proxies.is_empty() && delta.removed_proxy_ids.is_empty() {
+            return false;
+        }
+
+        let old_stream_proxy_ids: std::collections::HashSet<(&str, &str)> = old_config
+            .proxies
+            .iter()
+            .filter(|proxy| is_stream(proxy))
+            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+            .collect();
+        delta
+            .modified_proxies
+            .iter()
+            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+            .chain(delta.removed_proxy_ids.iter().map(|key| key.as_key()))
+            .any(|id| old_stream_proxy_ids.contains(&id))
+    }
+
     /// Whether a route-indexed proxy's effective route-table content changed
     /// without a serialized proxy delta.
     ///
@@ -15981,6 +16030,7 @@ impl ProxyState {
         // `FnOnce` closures even though they never run concurrently.
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let stream_listeners_changed = std::cell::Cell::new(false);
         let projected_routes_changed_flag = std::cell::Cell::new(false);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
@@ -16157,6 +16207,12 @@ impl ProxyState {
                 )?;
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
+                stream_listeners_changed.set(Self::delta_stream_listeners_changed(
+                    &delta,
+                    &current.config,
+                    new_config,
+                    staged.request_epoch.lb_changed,
+                ));
                 proxy_plugin_rebuild_count.set(staged.proxy_plugin_rebuild_count);
                 applied_delta = Some(delta);
                 Ok(Some(staged.request_epoch))
@@ -16361,32 +16417,12 @@ impl ProxyState {
         warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
         self.spawn_backend_capability_refresh();
 
-        // Reconcile stream proxy listeners if any proxies changed.
-        //
-        // Upstream changes must also trigger reconcile: a TCP+TLS stream
-        // proxy's backend TLS (CA / client cert / verify / SAN list) can be
-        // supplied by its referenced upstream via `resolved_tls`, and an
-        // upstream-only update never marks the proxy itself as modified
-        // (delta diffing is `updated_at`-based). Conservative trigger — any
-        // upstream change while stream proxies exist — is fine: reconcile is
-        // idempotent and only restarts listeners whose reload key actually
-        // changed.
+        // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
             || !delta.removed_upstream_ids.is_empty()
             || !delta.modified_upstreams.is_empty()
             || lb_changed.get();
-        let stream_proxies_changed = delta
-            .added_proxies
-            .iter()
-            .chain(delta.modified_proxies.iter())
-            .any(|p| p.dispatch_kind.is_stream())
-            || !delta.removed_proxy_ids.is_empty()
-            || (upstreams_changed
-                && new_config
-                    .proxies
-                    .iter()
-                    .any(|p| p.dispatch_kind.is_stream()));
-        if stream_proxies_changed {
+        if stream_listeners_changed.get() {
             let slm = self.stream_listener_manager.clone();
             tokio::spawn(async move {
                 let failures = slm.reconcile().await;
@@ -16833,6 +16869,7 @@ impl ProxyState {
         // a plain `let mut bool`.
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let stream_listeners_changed = std::cell::Cell::new(false);
         // Publish the candidate itself, not a second full copy of it: a
         // whole-config clone here held three generations of the config at
         // once during every reload (issue #6058).
@@ -16928,6 +16965,12 @@ impl ProxyState {
                 )?;
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
+                stream_listeners_changed.set(Self::delta_stream_listeners_changed(
+                    &delta,
+                    &current.config,
+                    new_config,
+                    staged.request_epoch.lb_changed,
+                ));
                 applied_delta = Some(delta);
                 Ok(Some(staged.request_epoch))
             },
@@ -17056,45 +17099,12 @@ impl ProxyState {
         // one in-flight probe + one queued re-run.
         self.spawn_backend_capability_refresh();
 
-        // Reconcile stream proxy listeners if any stream proxies changed.
-        //
-        // Upstream changes must also trigger reconcile: a TCP+TLS stream
-        // proxy's backend TLS (CA / client cert / verify / SAN list) can be
-        // supplied by its referenced upstream via `resolved_tls`, and an
-        // upstream-only update never marks the proxy itself as modified
-        // (delta diffing is `updated_at`-based). Conservative trigger — any
-        // upstream change while stream proxies exist — is fine: reconcile is
-        // idempotent and only restarts listeners whose reload key actually
-        // changed.
-        let removed_had_stream = if !delta.removed_proxy_ids.is_empty() {
-            let removed_set: std::collections::HashSet<(&str, &str)> = delta
-                .removed_proxy_ids
-                .iter()
-                .map(|key| key.as_key())
-                .collect();
-            old_config.proxies.iter().any(|p| {
-                removed_set.contains(&(p.namespace.as_str(), p.id.as_str()))
-                    && p.dispatch_kind.is_stream()
-            })
-        } else {
-            false
-        };
+        // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
             || !delta.removed_upstream_ids.is_empty()
             || !delta.modified_upstreams.is_empty()
             || lb_changed.get();
-        let stream_proxies_changed = delta
-            .added_proxies
-            .iter()
-            .chain(delta.modified_proxies.iter())
-            .any(|p| p.dispatch_kind.is_stream())
-            || removed_had_stream
-            || (upstreams_changed
-                && new_config
-                    .proxies
-                    .iter()
-                    .any(|p| p.dispatch_kind.is_stream()));
-        if stream_proxies_changed {
+        if stream_listeners_changed.get() {
             let failures = self.stream_listener_manager.reconcile().await;
             for (proxy_id, port, err) in &failures {
                 tracing::error!(
@@ -81051,6 +81061,34 @@ mod tests {
             &old_stream,
             &new_http
         ));
+    }
+
+    #[test]
+    fn delta_stream_listeners_changed_looks_at_both_sides_of_an_edit() {
+        let t0 = crate::time_compat::UtcTimestamp::now();
+        let t1 = t0.checked_add(::time::SignedDuration::seconds(1)).unwrap();
+        let config = |kind, at| route_delta_config(vec![route_delta_proxy("p", kind, at)]);
+        let changed = |old: &GatewayConfig, new: &GatewayConfig, lb_changed| {
+            let delta = crate::config_delta::ConfigDelta::compute(old, new);
+            ProxyState::delta_stream_listeners_changed(&delta, old, new, lb_changed)
+        };
+        let empty = route_delta_config(vec![]);
+        let tcp = config(DispatchKind::TcpRaw, t0);
+        let http = config(DispatchKind::HttpPool, t0);
+
+        assert!(changed(&tcp, &config(DispatchKind::HttpPool, t1), false));
+        assert!(changed(&http, &config(DispatchKind::TcpRaw, t1), false));
+        assert!(changed(&tcp, &config(DispatchKind::TcpRaw, t1), false));
+        assert!(changed(&empty, &tcp, false));
+        assert!(changed(&tcp, &empty, false));
+
+        assert!(!changed(&http, &config(DispatchKind::HttpPool, t1), false));
+        assert!(!changed(&empty, &http, false));
+        assert!(!changed(&http, &empty, false));
+
+        // An upstream edit can change a stream proxy's backend TLS.
+        assert!(changed(&tcp, &tcp, true));
+        assert!(!changed(&http, &http, true));
     }
 
     #[test]

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A TCP or UDP proxy that is edited into an HTTP proxy closes its old port
+  (#8234).** The reload looked only at the new version of the proxy and left the
+  listener running, on a port the configuration no longer declares, until the
+  next change of a stream proxy or a restart. A TCP listener could relay new
+  connections to the backend of the new HTTP proxy, past its HTTP plugins.
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It
