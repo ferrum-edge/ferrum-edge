@@ -123,6 +123,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Some writes still read the whole namespace for other checks: creating or
     updating a stream proxy or a proxy with `mtls_auth`, deleting a proxy or a
     plugin config, and writing a Consumer with an mTLS, HMAC or JWT credential.
+- **`jwks_auth` no longer repeats the signature check for a token that keeps
+  coming back.** A token that is used often costs less CPU per request; one that
+  is used a few times gains nothing, and a changed JWKS document starts it over.
+  What is accepted does not change: a JWKS rotation or withdrawal, a
+  key set past `jwks_max_stale_seconds`, `exp`, `nbf`, scopes, roles, the
+  certificate binding, and the DPoP proof all still apply to every request.
+  The verified claims of such a token, which can include personal data, now
+  stay in process memory until the token expires, for at most 15 minutes after
+  its last signature check. Set the new `cache_verified_tokens: false` to
+  verify every request in full and keep no claims.
+  `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` limits the memory for the whole
+  process (default 64 MiB); `0` turns this off for every instance, including
+  the one mesh mode generates. See **Repeated tokens** in
+  [`jwks_auth`](docs/plugins.md#jwks_auth).
 
 ## [1.2.1] - 2026-12-23
 

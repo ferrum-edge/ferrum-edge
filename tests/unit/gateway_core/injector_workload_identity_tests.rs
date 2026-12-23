@@ -303,6 +303,24 @@ fn static_key_id_is_injected_as_a_plain_value() {
     );
 }
 
+/// The generated RequestAuthentication plugin has no field for the verified-token
+/// cache, so the injector's own setting is the only way to turn it off in a
+/// sidecar.
+#[test]
+fn the_verified_token_cache_limit_follows_the_injector_into_the_sidecar() {
+    const LIMIT: &str = "FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES";
+    let limit = |vars: &[(&str, &str)]| {
+        let config = parse(vars).expect("config");
+        let injected = apply(&pod(), &patch_ops(&admit(&config, &pod())));
+        env_entry(sidecar(&injected), LIMIT).cloned()
+    };
+    assert_eq!(limit(&[]), None);
+    assert_eq!(
+        limit(&[(LIMIT, "0")]),
+        Some(json!({"name": LIMIT, "value": "0"}))
+    );
+}
+
 #[test]
 fn secret_key_id_is_read_from_the_signing_secret_in_the_pod_namespace() {
     let config = parse(&[

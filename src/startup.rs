@@ -201,10 +201,11 @@ pub fn publish_gateway_stream_settings(env_config: &crate::config::EnvConfig) {
     env_config.publish_process_wide_stream_settings();
 }
 
-/// Install the executable's process buffer budgets from its accepted configuration.
+/// Install the executable's process buffer budgets, and the limit of the
+/// `jwks_auth` verified-token cache, from its accepted configuration.
 ///
 /// Call once during startup, before listeners or request-processing tasks start.
-/// The three budgets retain their existing first-initialization-wins behavior;
+/// The limits retain their existing first-initialization-wins behavior;
 /// changing a running process's limits requires a restart. Keeping this narrow
 /// adapter in the library leaves the budget implementation private while the
 /// executable owns CLI parsing, runtime construction and mode dispatch.
@@ -237,6 +238,8 @@ pub fn initialize_gateway_buffer_budgets(env_config: &crate::config::EnvConfig) 
         env_config.request_buffer_fallback_max_bytes,
         env_config.request_buffer_max_total_bytes,
     );
+
+    crate::plugins::utils::verified_jwt_cache::init(env_config.jwks_verified_token_cache_max_bytes);
 }
 
 const SANITIZED_LISTENER_FAILURE: &str = "listener serve task exited after successful bind";

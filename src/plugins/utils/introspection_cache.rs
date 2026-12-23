@@ -35,7 +35,6 @@ impl TokenKey {
         Self { digest }
     }
 
-    #[cfg(test)]
     pub fn digest(&self) -> &[u8; 32] {
         &self.digest
     }

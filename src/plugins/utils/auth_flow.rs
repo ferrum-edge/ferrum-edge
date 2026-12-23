@@ -394,7 +394,7 @@ pub enum CredentialDeadline {
 /// Wall-clock seconds since the Unix epoch, saturating for a host clock that
 /// predates it. The conversions below then read that saturation as "nothing
 /// remains", which is the fail-closed direction.
-fn now_unix_seconds() -> u64 {
+pub(crate) fn now_unix_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -530,15 +530,10 @@ pub(crate) use numeric_date::{NumericDateBound, numeric_date_seconds};
 /// RFC 7519 §2 NumericDate normalization, shared by every Ferrum-owned reader
 /// of a validated time claim.
 ///
-/// Deliberately crate-private. Ferrum itself only normalizes `exp`
-/// (`credential_deadline_from_claims_at` and the `oidc_relying_party` claim
-/// lifetime); `nbf` presence and validation are delegated to the JWT
-/// validation layer, so `NumericDateBound::Lower` has no production caller
-/// today. Publishing it would advertise a direction this crate does not
-/// implement, so the variant is kept — the truncation contract is only
-/// meaningful as a pair, and the tests cover both ends — but neither name is
-/// part of the public API. External tests reach both through
-/// `crate::_test_support`.
+/// Deliberately crate-private. `nbf` presence and validation are delegated to
+/// the JWT validation layer; the only reader of `NumericDateBound::Lower` is
+/// the verified-token cache, which re-checks a window that layer already
+/// accepted. External tests reach both through `crate::_test_support`.
 pub(crate) mod numeric_date {
     /// Which side of a validity window a NumericDate claim bounds.
     ///
@@ -557,8 +552,7 @@ pub(crate) mod numeric_date {
         Upper,
         /// `nbf` / `iat` — the start of the window. Fractional seconds round
         /// up, so a credential can only become usable at or after the stated
-        /// instant. No Ferrum-owned reader selects this direction yet: the
-        /// `nbf` claim is enforced by the JWT validation layer.
+        /// instant.
         Lower,
     }
 

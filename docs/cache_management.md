@@ -27,6 +27,7 @@ Ferrum Edge uses several in-memory caches to achieve lock-free, zero-allocation 
   - [LDAP Auth Cache](#ldap-auth-cache)
   - [OAuth2 Introspection Cache](#oauth2-introspection-cache)
   - [JWKS Cache](#jwks-cache)
+  - [JWKS Verified-Token Cache](#jwks-verified-token-cache)
   - [TCP Connection Throttle](#tcp-connection-throttle)
   - [API Chargeback](#api-chargeback)
   - [Prometheus Metrics](#prometheus-metrics)
@@ -264,6 +265,20 @@ at construction without disclosing credentials.
 
 **Cleanup mechanism:** Periodic background refresh (`jwks_refresh_interval_secs`, default `900` seconds). The global JWKS store is keyed by provider URL, so duplicate URLs across plugin instances share a single cache entry and deterministically use the minimum refresh interval and minimum maximum-stale requirement of active consumers. The store records monotonic last-success and last-attempt times plus a bounded failure class/count. Failed, empty, malformed, oversized, or non-2xx refreshes preserve the key map for diagnostics and a finite grace interval without advancing trust; verification fails closed after the deadline. Empty and failed refreshes use a 5s/15s/30s capped retry sequence (or the shorter configured refresh interval). A later valid non-empty response atomically replaces keys and restores trust. Discovery success alone does not refresh key age. A `discovery_url` provider re-runs OIDC discovery every `jwks_refresh_interval_secs` after its first resolution; a changed `jwks_uri` is adopted only once its key set has usable keys, and the superseded store is retired when nothing else references it. Independently of the periodic cadence, a token naming a non-empty `kid` the trusted key set does not contain asks the store for one out-of-band fetch, rate-limited to at most one per `kid_miss_refresh_cooldown_seconds` (default `30`, `0` disables) so a key rotation does not cost a full refresh interval of blanket 401s; the triggering request still fails closed and the periodic deadline and retry backoff are left unchanged. Authenticated metrics and `/health`/`/status` detail aggregate **active remote** stores only by `fresh`/`grace`/`expired` and fixed failure class, never by URL or key/token data. "Active" means claimed by a committed plugin generation: a store an OIDC discovery task resolves after that generation was published becomes active immediately, without waiting for another reload, while a staged or rejected generation never contributes. Unauthenticated `/health`/`/status` keep the coarse `status`+`ready` shape: grace degrades while remaining ready, expiry makes the gateway not-ready/`unavailable`, and no active remote JWKS stays neutral — all from an O(1) precomputed aggregate with monotonic deadlines. See the [`jwks_auth` plugin reference](plugins.md#jwks_auth).
 
+### JWKS Verified-Token Cache
+
+**What it stores:** The verified claims of tokens whose signature a `jwks_auth` provider checked at least twice, in one cache for the whole process. An entry is keyed by the provider instance and the SHA-256 of the whole token, so providers and configuration generations never share one. It skips only the repeated signature check; [plugins.md](plugins.md#jwks_auth) (**Repeated tokens**) lists what every request still evaluates, and which refused requests can leave claims behind. A token that fails verification is never stored, so a caller without a validly signed token cannot fill the cache.
+
+**What it saves:** Each token is verified in full on its first two requests, and at least once more after anything that ends its entry: the 15-minute limit, a JWKS refresh that returns another document, a withdrawn managed record, eviction, or a configuration change that rebuilds the plugin. A refresh that returns the same document, byte for byte, ends nothing. The share of requests that skip the check therefore depends on how often each token is used. By calculation, with default settings, even use, and an unchanged JWKS document, 512 tokens that live for one hour skip about 93% of the checks at 10 requests per second in total and 52% at 1 request per second. An identity provider whose response differs each time, for example in the order of its keys, lowers this to about 92% and 42%, and to 24% at 10 requests per second while clients with unknown `kid` values cause a refetch every 30 seconds (`kid_miss_refresh_cooldown_seconds`).
+
+**Default limits:** 64 MiB for the process, 32 KiB per entry, and tokens up to 8 KiB. The process limit covers the sum of an estimate for each entry: 512 bytes plus the size of its parsed claims, which take several times the space of the token text. It is not an exact limit on memory: the allocator can round each allocation up, and a fixed 256 KiB table of token fingerprints, which recognizes a token's second use, comes on top. In a test with typical access tokens of 15 claims, a full cache held about 11,000 tokens in 58 MiB of allocated memory.
+
+**Env var:** `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` (default `67108864`, from `32768` to `1073741824`) sets the process limit. `0` turns the cache off for every `jwks_auth` instance, including the one that mesh mode generates, and wins over `cache_verified_tokens: true`.
+
+**Config fields:** `cache_verified_tokens` (default `true`). `false` keeps this plugin instance out of the cache.
+
+**Cleanup mechanism:** An entry expires at the token's `exp` plus the clock skew, and at most 15 minutes after the signature was last checked. Expired entries are freed while the cache is being used, and by a sweep every minute when it is not. When the cache is full, tokens that are used more often are preferred, so a token can stay out of the cache and is then verified on every request. Entries of a replaced key set or of a replaced plugin instance can no longer be used; they are freed at the same deadlines. Storing a token can make that request wait briefly when many tokens are stored at once.
+
 ### TCP Connection Throttle
 
 **What it stores:** Active TCP/TCP+TLS connection counts per consumer or canonical client IP. Accounting is process-local, and the map uses the normalized `FERRUM_POOL_SHARD_AMOUNT`. Every replica has an independent map, so aggregate deployment capacity is the configured per-key limit multiplied by the number of replicas receiving that key's connections.
@@ -308,6 +323,7 @@ at construction without disclosing credentials.
 | `FERRUM_WEBSOCKET_MAX_CONNECTIONS_PER_IP` | `0` | Per-IP upgraded WebSocket session limit (`0` = disabled) |
 | `FERRUM_PER_IP_CLEANUP_INTERVAL_SECONDS` | `60` | Cleanup interval for per-IP zero-count entries |
 | `FERRUM_CIRCUIT_BREAKER_CACHE_MAX_ENTRIES` | `10000` | Maximum circuit breaker state entries |
+| `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` | `67108864` | Memory limit of the `jwks_auth` verified-token cache (`0` = disabled) |
 | `FERRUM_POOL_CLEANUP_INTERVAL_SECONDS` | `30` | Connection pool cleanup sweep interval |
 | `FERRUM_UDP_CLEANUP_INTERVAL_SECONDS` | `10` | UDP session cleanup sweep interval |
 | `FERRUM_UDP_MAX_SESSIONS` | `10000` | Maximum concurrent UDP sessions per proxy |
@@ -340,6 +356,7 @@ at construction without disclosing credentials.
 | `oauth2_introspection` | `providers[].max_cache_total_bytes` | `16777216` | Per-provider total retained bytes, including fixed eviction indexes and entry/key state |
 | `jwks_auth` | `jwks_refresh_interval_secs` | `900` | JWKS key set refresh interval (`1`–`86400`; no greater than effective maximum stale) |
 | `jwks_auth` | `jwks_max_stale_seconds` | `3600` | Maximum trust age for the last validated non-empty remote JWKS (`0` invalid; maximum `86400`) |
+| `jwks_auth` | `cache_verified_tokens` | `true` | Whether repeated tokens skip the signature check (one cache for the process, limited by `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES`) |
 | `jwks_auth` | `kid_miss_refresh_cooldown_seconds` | `30` | Minimum spacing between out-of-band JWKS refetches triggered by an unknown JWT `kid` (`0` disables; maximum `3600`) |
 | `api_chargeback` | `max_entries` | `100000` | Hard ceiling on retained billing rows (complete registry entry keys) |
 | `api_chargeback` | `max_retained_bytes` | `67108864` | Hard ceiling on retained billing-row bytes |

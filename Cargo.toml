@@ -257,7 +257,8 @@ xxhash-rust = { version = "0.8.16", default-features = false }
 arc-swap = "1"
 # HNSW vector index used by the optional ai_semantic_cache semantic-similarity path.
 instant-distance = "0.6.1"
-# Byte-weighted cache for the optional in-memory copies of ai_semantic_cache
+# Byte-weighted cache for the jwks_auth verified-token cache (with per-entry
+# expiry) and the optional in-memory copies of ai_semantic_cache
 # (`redis_local_copy_max_bytes`). Already transitive via hickory-resolver with
 # the same feature; it starts no threads. 0.12.16 fixes entries that stay
 # counted for ever after an insert races a removal of the same key.

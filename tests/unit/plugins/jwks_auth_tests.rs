@@ -4024,6 +4024,50 @@ async fn dpop_exact_proof_replay_is_rejected() {
     );
 }
 
+/// The verified-token cache skips the access token's signature check only. The
+/// proof is per request: the same cached token needs a fresh one every time.
+#[tokio::test]
+async fn dpop_cached_token_still_needs_a_fresh_proof() {
+    // Three proofs for one access token; its `exp` has one-second resolution.
+    let (first, second, third, jwks) = loop {
+        let (first, jwks) = build_dpop_fixture("dpop-cached-1");
+        let (second, _) = build_dpop_fixture("dpop-cached-2");
+        let (third, _) = build_dpop_fixture("dpop-cached-3");
+        if first.access_token == third.access_token {
+            break (first, second, third, jwks);
+        }
+    };
+    let plugin = dpop_plugin(&jwks, "dpop-cached-token");
+    let consumer_index = ConsumerIndex::new(&[]);
+
+    // The second verification of a token is the one that retains it.
+    for fixture in [&first, &second] {
+        let mut accepted = dpop_ctx(fixture);
+        assert_continue(plugin.authenticate(&mut accepted, &consumer_index).await);
+    }
+    assert_eq!(
+        plugin.verified_token_cached_for_test(&second.access_token),
+        [true]
+    );
+
+    let mut without_proof = dpop_ctx(&first);
+    without_proof.headers.remove("dpop");
+    let mut replayed = dpop_ctx(&first);
+    let mut other_target = dpop_ctx(&third);
+    other_target
+        .headers
+        .insert("host".to_string(), "other.example.com".to_string());
+    for refused in [&mut without_proof, &mut replayed, &mut other_target] {
+        assert_reject(
+            plugin.authenticate(refused, &consumer_index).await,
+            Some(401),
+        );
+    }
+
+    let mut fresh = dpop_ctx(&third);
+    assert_continue(plugin.authenticate(&mut fresh, &consumer_index).await);
+}
+
 /// The reload opening from issue #3834: a rebuilt plugin generation must
 /// inherit the retired generation's replay markers instead of starting empty.
 #[tokio::test]

@@ -18,6 +18,7 @@ use crate::k8s_controller::watcher::{
     K8S_WATCH_IDLE_RELIST_SECS_MIN,
 };
 use crate::plugins::utils::fault_delay::DEFAULT_MAX_CONCURRENT_FAULT_DELAYS;
+use crate::plugins::utils::verified_jwt_cache;
 use crate::tls::inventory_cache::DEFAULT_SNAPSHOT_TTL_SECONDS;
 use crate::util::cidr::CidrSet;
 use std::collections::{HashMap, HashSet};
@@ -4265,6 +4266,11 @@ pub struct EnvConfig {
     /// injected delays entirely. Exceeding the budget skips the delay rather
     /// than queueing it. Default: 256.
     pub max_concurrent_fault_delays: usize,
+    /// Memory limit of the process-wide cache of `jwks_auth` tokens whose
+    /// signature was already verified. `0` turns the cache off for every
+    /// `jwks_auth` instance, whatever its `cache_verified_tokens` says.
+    /// Any other value is from 32 KiB to 1 GiB. Default: 64 MiB.
+    pub jwks_verified_token_cache_max_bytes: u64,
     /// Maximum entries in the circuit breaker cache. Entries are keyed by
     /// proxy_id::host:port. Stale entries from removed upstream targets are
     /// pruned during config reload. This cap prevents unbounded growth from
@@ -4928,6 +4934,7 @@ impl Default for EnvConfig {
             per_ip_ipv6_prefix: 64,
             per_ip_cleanup_interval_seconds: 60,
             max_concurrent_fault_delays: DEFAULT_MAX_CONCURRENT_FAULT_DELAYS,
+            jwks_verified_token_cache_max_bytes: verified_jwt_cache::DEFAULT_MAX_TOTAL_BYTES,
             circuit_breaker_cache_max_entries: 10_000,
             pool_shard_amount: 0,
             status_counts_max_entries: 200,
@@ -5702,6 +5709,7 @@ impl EnvConfig {
             per_ip_ipv6_prefix: u8 = "FERRUM_PER_IP_IPV6_PREFIX" => 64u8;
             per_ip_cleanup_interval_seconds: u64 = "FERRUM_PER_IP_CLEANUP_INTERVAL_SECONDS" => 60u64;
             max_concurrent_fault_delays: usize = "FERRUM_MAX_CONCURRENT_FAULT_DELAYS" => DEFAULT_MAX_CONCURRENT_FAULT_DELAYS;
+            jwks_verified_token_cache_max_bytes: u64 = "FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES" => verified_jwt_cache::DEFAULT_MAX_TOTAL_BYTES;
             circuit_breaker_cache_max_entries: usize = "FERRUM_CIRCUIT_BREAKER_CACHE_MAX_ENTRIES" => 10_000usize;
             pool_shard_amount: usize = "FERRUM_POOL_SHARD_AMOUNT" => 0usize;
             status_counts_max_entries: usize = "FERRUM_STATUS_COUNTS_MAX_ENTRIES" => 200usize;
@@ -6495,6 +6503,7 @@ impl EnvConfig {
             per_ip_ipv6_prefix,
             per_ip_cleanup_interval_seconds,
             max_concurrent_fault_delays,
+            jwks_verified_token_cache_max_bytes,
             circuit_breaker_cache_max_entries,
             pool_shard_amount,
             status_counts_max_entries,
@@ -7821,6 +7830,23 @@ impl EnvConfig {
                 "FERRUM_SHUTDOWN_PREDRAIN_SECONDS must be at most {} seconds (0 disables the \
                  pre-drain window)",
                 crate::overload::MAX_SHUTDOWN_PREDRAIN_SECONDS
+            ));
+        }
+
+        // Outside this range the value is a typo, such as a number of MiB. A
+        // smaller one would silently cache next to nothing, a larger one would
+        // only show as memory use under load.
+        let token_cache_range =
+            verified_jwt_cache::MAX_ENTRY_BYTES as u64..=verified_jwt_cache::HARD_MAX_TOTAL_BYTES;
+        if self.jwks_verified_token_cache_max_bytes != 0
+            && !token_cache_range.contains(&self.jwks_verified_token_cache_max_bytes)
+        {
+            return Err(format!(
+                "FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES ({}) must be a number of bytes from \
+                 {} (32 KiB) to {} (1 GiB), or 0 to turn the cache off.",
+                self.jwks_verified_token_cache_max_bytes,
+                token_cache_range.start(),
+                token_cache_range.end()
             ));
         }
 
