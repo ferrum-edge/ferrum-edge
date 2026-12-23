@@ -9,10 +9,11 @@ use super::functional_h3_authority_validation_test::{
 };
 use super::functional_h3_drain_refusal_hooks_test::{
     GRPC_PATH, UPLOAD_PATH, base_proxy, gateway_yaml, grpc_frame, reserve_native_h3_backend,
-    spawn_h3_gateway, wait_for_h3_supported,
+    spawn_h3_gateway, wait_for_h3_supported, wait_for_transaction,
 };
 use crate::common::TestGateway;
 use crate::scaffolding::clients::bind_quinn_client_endpoint;
+use crate::scaffolding::harness::GatewayHarness;
 
 use bytes::{Buf, Bytes};
 use http::{Request, StatusCode};
@@ -443,13 +444,26 @@ async fn functional_h3_streaming_request_logs_request_body_bytes_via_cross_proto
 // Streamed uploads to a native HTTP/3 backend are batched
 // ────────────────────────────────────────────────────────────────────────────
 
-/// The stream receive window of [`UploadOrigin`]. While the origin reads
-/// nothing, the gateway can relay no more than this plus the write it is
-/// blocked on, so the rest of the upload queues at the gateway.
-const ORIGIN_WINDOW: usize = 16 * 1024;
+/// The stream receive window of [`UploadOrigin`]: how much of an upload the
+/// gateway can relay to an origin that reads nothing. Smaller than a batch.
+const ORIGIN_WINDOW: usize = 8 * 1024;
 
-/// The most one relayed DATA frame may carry (`H3_UPLOAD_BATCH_MAX_BYTES`).
+/// The most chunks are merged up to (`H3_UPLOAD_BATCH_MAX_BYTES`).
 const MAX_BATCH: usize = 16 * 1024;
+
+/// What the origin does with an upload.
+#[derive(Clone, Copy, Debug)]
+enum Origin {
+    Reads,
+    /// Reads 512 bytes at a time, with a pause after each.
+    ReadsSlowly(Duration),
+    /// Reads nothing.
+    Stalls,
+    /// Reads nothing. Once its window is full, sends STOP_SENDING and answers.
+    Stops,
+    /// Reads nothing. Once its window is full, answers.
+    AnswersEarly,
+}
 
 /// What the origin received of one upload.
 #[derive(Clone, Debug, Default)]
@@ -457,6 +471,7 @@ struct ReceivedUpload {
     /// The payload length of each DATA frame.
     frames: Vec<usize>,
     body: Vec<u8>,
+    trailers: Vec<(String, String)>,
     ended: Option<UploadEnd>,
 }
 
@@ -466,14 +481,16 @@ enum UploadEnd {
     Reset,
 }
 
-/// A raw HTTP/3 origin for one upload. h3's receive API does not say where a
-/// DATA frame ends, so this parses the request stream itself. It reads the first
-/// DATA frame, waits for `release`, and then takes the rest at `pace`: that many
-/// bytes, then that long a pause.
+/// A raw HTTP/3 origin. h3's receive API does not say where a DATA frame ends,
+/// so this parses the request stream itself.
+///
+/// It grants no request stream until [`Self::release`]. The gateway reads an
+/// upload only once its backend stream is open, so an upload the client has
+/// delivered before that is all ready for the first batch.
 struct UploadOrigin {
     port: u16,
     upload: tokio::sync::watch::Receiver<ReceivedUpload>,
-    release: Arc<tokio::sync::Notify>,
+    released: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -484,7 +501,7 @@ impl Drop for UploadOrigin {
 }
 
 impl UploadOrigin {
-    async fn spawn(pace: Option<(usize, Duration)>) -> Self {
+    async fn spawn(behavior: Origin) -> Self {
         let (port, udp, tls) = reserve_native_h3_backend("h3-upload-origin").await;
         let tls = tls.build_server_config().expect("origin TLS config");
         let quic_tls =
@@ -492,6 +509,7 @@ impl UploadOrigin {
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
         let mut transport = quinn::TransportConfig::default();
         transport.stream_receive_window((ORIGIN_WINDOW as u32).into());
+        transport.max_concurrent_bidi_streams(0u32.into());
         server_config.transport_config(Arc::new(transport));
         let udp = udp.into_std().expect("std udp socket");
         udp.set_nonblocking(true).expect("nonblocking");
@@ -505,11 +523,10 @@ impl UploadOrigin {
 
         let (upload_tx, upload) = tokio::sync::watch::channel(ReceivedUpload::default());
         let upload_tx = Arc::new(upload_tx);
-        let release = Arc::new(tokio::sync::Notify::new());
-        let released = release.clone();
+        let (released, release) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
-                let (upload_tx, released) = (upload_tx.clone(), released.clone());
+                let (upload_tx, mut release) = (upload_tx.clone(), release.clone());
                 tokio::spawn(async move {
                     let Ok(connection) = incoming.await else {
                         return;
@@ -518,6 +535,12 @@ impl UploadOrigin {
                     // header block below is stateless.
                     let mut control = connection.open_uni().await.expect("control stream");
                     let _ = control.write_all(&[0x00, 0x04, 0x00]).await;
+                    let streams = connection.clone();
+                    tokio::spawn(async move {
+                        if release.wait_for(|released| *released).await.is_ok() {
+                            streams.set_max_concurrent_bi_streams(16u32.into());
+                        }
+                    });
                     let mut client_streams = Vec::new();
                     loop {
                         tokio::select! {
@@ -526,10 +549,11 @@ impl UploadOrigin {
                                 Err(_) => return,
                             },
                             stream = connection.accept_bi() => {
-                                let Ok((send, recv)) = stream else { return };
-                                let (upload_tx, released) = (upload_tx.clone(), released.clone());
+                                let Ok(stream) = stream else { return };
+                                let (connection, upload_tx) =
+                                    (connection.clone(), upload_tx.clone());
                                 tokio::spawn(async move {
-                                    receive_upload(send, recv, pace, &upload_tx, &released).await
+                                    receive_upload(behavior, &connection, stream, &upload_tx).await
                                 });
                             }
                         }
@@ -540,9 +564,14 @@ impl UploadOrigin {
         Self {
             port,
             upload,
-            release,
+            released,
             task,
         }
+    }
+
+    /// Let the gateway open its backend streams.
+    fn release(&self) {
+        self.released.send_replace(true);
     }
 
     async fn wait_for(
@@ -564,52 +593,79 @@ impl UploadOrigin {
             )
         })
     }
+
+    async fn wait_for_end(&self) -> ReceivedUpload {
+        self.wait_for("the end of the upload", |upload| upload.ended.is_some())
+            .await
+    }
 }
 
 async fn receive_upload(
-    mut send: quinn::SendStream,
-    mut recv: quinn::RecvStream,
-    pace: Option<(usize, Duration)>,
+    behavior: Origin,
+    connection: &quinn::Connection,
+    (mut send, mut recv): (quinn::SendStream, quinn::RecvStream),
     upload_tx: &tokio::sync::watch::Sender<ReceivedUpload>,
-    release: &tokio::sync::Notify,
 ) {
+    let (max, pause) = match behavior {
+        Origin::Reads => (usize::MAX, None),
+        Origin::ReadsSlowly(pause) => (512, Some(pause)),
+        Origin::Stalls | Origin::Stops | Origin::AnswersEarly => {
+            if !matches!(behavior, Origin::Stalls) {
+                wait_for_blocked_upload(connection).await;
+                if matches!(behavior, Origin::Stops) {
+                    let _ = recv.stop(0x100u32.into()); // H3_NO_ERROR
+                }
+                answer_upload(&mut send).await;
+            }
+            // Dropping the stream would send a STOP_SENDING of its own.
+            let _ = recv.received_reset().await;
+            return;
+        }
+    };
     let mut raw = Vec::new();
-    let mut held = true;
     let ended = loop {
-        let max = pace.map_or(usize::MAX, |(bytes, _)| bytes);
         match recv.read_chunk(max, true).await {
             Ok(Some(chunk)) => raw.extend_from_slice(&chunk.bytes),
             Ok(None) => break UploadEnd::Finished,
             Err(_) => break UploadEnd::Reset,
         }
-        let received = parse_upload(&raw);
-        let first_frame = !received.body.is_empty();
-        upload_tx.send_replace(received);
-        if held && first_frame {
-            release.notified().await;
-            held = false;
-        }
-        if let Some((_, pause)) = pace {
+        upload_tx.send_replace(parse_upload(&raw));
+        if let Some(pause) = pause {
             sleep(pause).await;
         }
     };
     upload_tx.send_modify(|upload| upload.ended = Some(ended));
     if ended == UploadEnd::Finished {
-        // `:status 200` (gRPC reads its own status from the trailers).
-        let mut response = Vec::new();
-        for fields in [
-            &[(":status", "200"), ("content-type", "application/grpc")][..],
-            &[("grpc-status", "0")][..],
-        ] {
-            push_header_section(&mut response, fields);
-        }
-        let _ = send.write_all(&response).await;
-        let _ = send.finish();
-        let _ = send.stopped().await;
+        answer_upload(&mut send).await;
     }
 }
 
-/// The DATA frames of a raw request stream, complete or not.
+/// Wait until the gateway has relayed all that the window lets it.
+async fn wait_for_blocked_upload(connection: &quinn::Connection) {
+    loop {
+        let before = connection.stats().udp_rx.bytes;
+        sleep(Duration::from_millis(300)).await;
+        let received = connection.stats().udp_rx.bytes - before;
+        if before > ORIGIN_WINDOW as u64 && received < 100 {
+            return;
+        }
+    }
+}
+
+/// `:status 200`. gRPC reads its own status from the trailers.
+async fn answer_upload(send: &mut quinn::SendStream) {
+    let mut response = Vec::new();
+    push_header_section(
+        &mut response,
+        &[(":status", "200"), ("content-type", "application/grpc")],
+    );
+    push_header_section(&mut response, &[("grpc-status", "0")]);
+    let _ = send.write_all(&response).await;
+    let _ = send.finish();
+    let _ = send.stopped().await;
+}
+
+/// The DATA frames and trailers of a raw request stream, complete or not.
 fn parse_upload(raw: &[u8]) -> ReceivedUpload {
     let mut upload = ReceivedUpload::default();
     let mut offset = 0;
@@ -618,14 +674,23 @@ fn parse_upload(raw: &[u8]) -> ReceivedUpload {
         decode_h3_varint(raw, &mut offset),
     ) {
         let end = offset.saturating_add(len as usize);
+        let payload = &raw[offset..end.min(raw.len())];
         if kind == 0x00 {
             upload.frames.push(len as usize);
-            upload
-                .body
-                .extend_from_slice(&raw[offset..end.min(raw.len())]);
+            upload.body.extend_from_slice(payload);
         }
         if end > raw.len() {
             break;
+        }
+        if kind == 0x01 && !upload.frames.is_empty() {
+            let mut block = payload;
+            let trailers = h3::qpack::decode_stateless(&mut block, u64::MAX).expect("trailers");
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            upload.trailers = trailers
+                .fields
+                .iter()
+                .map(|field| (text(&field.name), text(&field.value)))
+                .collect();
         }
         offset = end;
     }
@@ -646,10 +711,11 @@ fn push_header_section(stream: &mut Vec<u8>, fields: &[(&str, &str)]) {
 async fn spawn_upload_gateway(
     origin: &UploadOrigin,
     write_timeout_ms: u64,
-) -> (crate::scaffolding::harness::GatewayHarness, u16) {
+    plugins: Vec<Value>,
+) -> (GatewayHarness, u16) {
     let mut proxy = base_proxy("https", origin.port);
     proxy["backend_write_timeout_ms"] = serde_json::json!(write_timeout_ms);
-    let (harness, https_port) = spawn_h3_gateway(gateway_yaml(proxy, Vec::new()), &[]).await;
+    let (harness, https_port) = spawn_h3_gateway(gateway_yaml(proxy, plugins), &[]).await;
     wait_for_h3_supported(&harness).await;
     (harness, https_port)
 }
@@ -683,11 +749,18 @@ impl RawUpload {
             .expect("SETTINGS");
         let (mut send, recv) = connection.open_bi().await.expect("request stream");
         let authority = format!("localhost:{https_port}");
+        let content_type = if path == GRPC_PATH {
+            "application/grpc"
+        } else {
+            "application/octet-stream"
+        };
         let mut head = vec![
             (":method", "POST"),
             (":scheme", "https"),
             (":authority", authority.as_str()),
             (":path", path),
+            ("content-type", content_type),
+            ("te", "trailers"),
         ];
         head.extend_from_slice(fields);
         let mut section = Vec::new();
@@ -711,6 +784,12 @@ impl RawUpload {
         self.send.write_all(&frame).await.expect("request DATA");
     }
 
+    async fn send_trailers(&mut self, fields: &[(&str, &str)]) {
+        let mut section = Vec::new();
+        push_header_section(&mut section, fields);
+        self.send.write_all(&section).await.expect("trailers");
+    }
+
     /// End the request, and wait until the gateway's QUIC stack has
     /// acknowledged all of it.
     async fn finish_and_deliver(&mut self) {
@@ -730,129 +809,191 @@ impl RawUpload {
     }
 }
 
+/// Upload `body` over HTTP/2 in DATA frames of `frame` bytes.
+async fn http2_upload(
+    gateway: &GatewayHarness,
+    body: &[u8],
+    frame: usize,
+) -> tokio::task::JoinHandle<Result<StatusCode, hyper::Error>> {
+    let url = gateway.proxy_url(UPLOAD_PATH);
+    let uri: http::Uri = url.parse().expect("gateway URL");
+    let frames: Vec<_> = body
+        .chunks(frame)
+        .map(|chunk| Ok::<_, Infallible>(hyper::body::Frame::data(Bytes::copy_from_slice(chunk))))
+        .collect();
+    let stream = tokio::net::TcpStream::connect(uri.authority().expect("authority").as_str())
+        .await
+        .expect("connect to the gateway");
+    let request = HyperRequest::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/octet-stream")
+        .body(http_body_util::StreamBody::new(futures_util::stream::iter(
+            frames,
+        )))
+        .expect("upload request");
+    tokio::spawn(async move {
+        let executor = hyper_util::rt::TokioExecutor::new();
+        let (mut client, connection) =
+            hyper::client::conn::http2::handshake(executor, TokioIo::new(stream)).await?;
+        tokio::spawn(connection);
+        let response = client.send_request(request).await?;
+        let status = response.status();
+        response.into_body().collect().await?;
+        Ok(status)
+    })
+}
+
 /// A body whose bytes show a lost, repeated or reordered chunk.
 fn patterned_body(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i / 7 + i / 251) as u8).collect()
 }
 
 /// An upload that arrives as many QUIC packets reaches the backend intact and
-/// in far fewer DATA frames, on the plain relay and on the gRPC upload pump. The
-/// first bytes are relayed at once, on their own: batching never waits for more.
+/// in far fewer DATA frames, on the plain relay and on the gRPC upload pump. A
+/// lone chunk is relayed at once, on its own: batching never waits for more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn functional_h3_upload_packets_are_batched_without_waiting_for_more() {
     const LEN: usize = 200 * 1024;
-    let grpc_message = patterned_body(LEN);
-    for (case, path, content_type, body) in [
-        (
-            "plain",
-            UPLOAD_PATH,
-            "application/octet-stream",
-            patterned_body(LEN),
-        ),
-        (
-            "grpc",
-            GRPC_PATH,
-            "application/grpc",
-            grpc_frame(&grpc_message),
-        ),
+    for (path, body) in [
+        (UPLOAD_PATH, patterned_body(LEN)),
+        (GRPC_PATH, grpc_frame(&patterned_body(LEN))),
     ] {
-        let origin = UploadOrigin::spawn(None).await;
-        let (harness, https_port) = spawn_upload_gateway(&origin, 60_000).await;
-        let mut upload = RawUpload::open(
-            https_port,
-            path,
-            &[("content-type", content_type), ("te", "trailers")],
-        )
-        .await;
-
-        // A lone chunk, with nothing behind it: relayed at once.
-        let (first, rest) = body.split_at(5);
-        upload.send_data(first).await;
-        let received = origin
-            .wait_for("the first bytes of an idle upload", |u| u.body.len() >= 5)
-            .await;
-        assert_eq!(received.frames, [5], "{case}");
-
-        // The origin reads nothing, so the rest of the upload is ready at the
-        // gateway before most of it can be relayed.
-        upload.send_data(rest).await;
+        let origin = UploadOrigin::spawn(Origin::Reads).await;
+        let (harness, https_port) = spawn_upload_gateway(&origin, 60_000, Vec::new()).await;
+        let mut upload = RawUpload::open(https_port, path, &[]).await;
+        upload.send_data(&body).await;
         upload.finish_and_deliver().await;
-        origin.release.notify_one();
+        origin.release();
 
-        let received = origin
-            .wait_for("the end of the upload", |u| u.ended.is_some())
-            .await;
+        let received = origin.wait_for_end().await;
         let logs = || harness.captured_combined().unwrap_or_default();
         assert_eq!(
             received.ended,
             Some(UploadEnd::Finished),
-            "{case}: {}",
+            "{path}: {}",
             logs()
         );
-        assert!(received.body == body, "{case}: the body was changed");
+        assert!(received.body == body, "{path}: the body was changed");
         // A packet carries at most about 1.4 KB, so relaying each one on its own
         // takes over 140 frames.
-        assert!(
-            received.frames.len() <= 40,
-            "{case}: {} frames: {:?}",
-            received.frames.len(),
-            received.frames
-        );
+        eprintln!("{path}: {LEN} bytes in frames of {:?}", received.frames);
+        assert!(received.frames.len() <= 40, "{path}: {:?}", received.frames);
         assert!(
             received.frames.iter().all(|&len| len <= MAX_BATCH),
-            "{case}: {:?}",
+            "{path}: {:?}",
             received.frames
         );
         upload
             .response()
             .await
-            .unwrap_or_else(|error| panic!("{case}: no response: {error}; {}", logs()));
-        eprintln!("{case}: {} frames for {} bytes", received.frames.len(), LEN);
+            .unwrap_or_else(|error| panic!("{path}: no response: {error}; {}", logs()));
+
+        // The start of a second upload, with nothing behind it yet.
+        let mut upload = RawUpload::open(https_port, path, &[]).await;
+        upload.send_data(&body[..5]).await;
+        let received = origin
+            .wait_for("the first bytes of an idle upload", |upload| {
+                upload.body.len() == 5
+            })
+            .await;
+        assert_eq!(received.frames, [5], "{path}");
     }
 }
 
-/// `backend_write_timeout_ms` is an idle bound. A backend that takes the upload
-/// slowly but steadily needs far longer than it for one full batch, and must not
-/// be timed out for that.
+/// The DATA frames of an HTTP/2 client are batched too. (Those of an HTTP/1.1
+/// client are not: hyper hands over the next one only once the relay waits.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn functional_h3_upload_batches_the_body_frames_of_an_http2_client() {
+    const FRAME: usize = 1_000;
+    let body = patterned_body(64 * FRAME);
+    let origin = UploadOrigin::spawn(Origin::Reads).await;
+    let (harness, _) = spawn_upload_gateway(&origin, 60_000, Vec::new()).await;
+    let answered = http2_upload(&harness, &body, FRAME).await;
+    sleep(Duration::from_millis(500)).await;
+    origin.release();
+
+    let received = origin.wait_for_end().await;
+    assert_eq!(received.ended, Some(UploadEnd::Finished));
+    assert!(received.body == body, "the body was changed");
+    assert!(
+        received.frames.len() <= 16,
+        "64 body frames were not batched: {:?}",
+        received.frames
+    );
+    let status = answered.await.expect("upload task").expect("a response");
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// Client trailers behind a merged batch reach the backend after all of its
+/// DATA, on both HTTP/3 relays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn functional_h3_upload_trailers_follow_a_merged_batch() {
+    const LEN: usize = 40 * 1024;
+    for (path, body) in [
+        (UPLOAD_PATH, patterned_body(LEN)),
+        (GRPC_PATH, grpc_frame(&patterned_body(LEN))),
+    ] {
+        let origin = UploadOrigin::spawn(Origin::Reads).await;
+        let (harness, https_port) = spawn_upload_gateway(&origin, 60_000, Vec::new()).await;
+        let mut upload = RawUpload::open(https_port, path, &[]).await;
+        upload.send_data(&body).await;
+        upload
+            .send_trailers(&[("x-upload-checksum", "abc123")])
+            .await;
+        upload.finish_and_deliver().await;
+        origin.release();
+
+        let received = origin.wait_for_end().await;
+        assert_eq!(
+            received.ended,
+            Some(UploadEnd::Finished),
+            "{path}: {}",
+            harness.captured_combined().unwrap_or_default()
+        );
+        assert!(received.body == body, "{path}: the body was changed");
+        // The packets make about 30 frames when each is relayed on its own.
+        assert!(received.frames.len() <= 8, "{path}: {:?}", received.frames);
+        assert_eq!(
+            received.trailers,
+            [("x-upload-checksum".to_string(), "abc123".to_string())],
+            "{path}"
+        );
+    }
+}
+
+/// `backend_write_timeout_ms` bounds each chunk of a batch, not the batch. A
+/// backend that takes the upload slowly but steadily needs far longer than it
+/// for one full batch, and must not be timed out for that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn functional_h3_upload_to_a_slow_but_progressing_backend_does_not_time_out() {
-    const LEN: usize = 48 * 1024;
+    const LEN: usize = 48_000;
     const WRITE_TIMEOUT_MS: u64 = 700;
-    // 16 KiB takes 1.6s at this pace; the backend is never idle for long.
-    let pace = (512, Duration::from_millis(50));
-
     let body = patterned_body(LEN);
-    for frontend in ["h3", "http/1.1"] {
-        let origin = UploadOrigin::spawn(Some(pace)).await;
-        origin.release.notify_one();
-        let (harness, https_port) = spawn_upload_gateway(&origin, WRITE_TIMEOUT_MS).await;
-        let started = Instant::now();
-        let answered = if frontend == "h3" {
-            let mut upload = RawUpload::open(
-                https_port,
-                UPLOAD_PATH,
-                &[("content-type", "application/octet-stream")],
-            )
-            .await;
-            upload.send_data(&body).await;
-            upload.send.finish().expect("request FIN");
-            upload.response().await.map_err(|error| error.to_string())
+    for frontend in ["h3", "h2"] {
+        // 16 KiB takes 1.6s at this pace.
+        let origin = UploadOrigin::spawn(Origin::ReadsSlowly(Duration::from_millis(50))).await;
+        let (harness, https_port) =
+            spawn_upload_gateway(&origin, WRITE_TIMEOUT_MS, Vec::new()).await;
+        let mut upload = None;
+        let mut answered = None;
+        if frontend == "h3" {
+            let mut raw = RawUpload::open(https_port, UPLOAD_PATH, &[]).await;
+            raw.send_data(&body).await;
+            raw.finish_and_deliver().await;
+            upload = Some(raw);
         } else {
-            reqwest::Client::new()
-                .post(harness.proxy_url(UPLOAD_PATH))
-                .header("content-type", "application/octet-stream")
-                .body(body.clone())
-                .send()
-                .await
-                .and_then(|response| response.error_for_status())
-                .map(|_| Vec::new())
-                .map_err(|error| error.to_string())
-        };
-        let received = origin
-            .wait_for("the end of the upload", |u| u.ended.is_some())
-            .await;
+            answered = Some(http2_upload(&harness, &body, 1_000).await);
+            sleep(Duration::from_millis(500)).await;
+        }
+        let started = Instant::now();
+        origin.release();
+
+        let received = origin.wait_for_end().await;
         let logs = harness.captured_combined().unwrap_or_default();
         assert_eq!(
             received.ended,
@@ -862,11 +1003,67 @@ async fn functional_h3_upload_to_a_slow_but_progressing_backend_does_not_time_ou
             received.body.len()
         );
         assert!(received.body == body, "{frontend}: the body was changed");
-        answered.unwrap_or_else(|error| panic!("{frontend}: {error}; logs:\n{logs}"));
+        assert!(
+            received.frames.iter().any(|&len| len > MAX_BATCH / 2),
+            "{frontend}: no large batch to time: {:?}",
+            received.frames
+        );
         assert!(
             started.elapsed() > Duration::from_millis(WRITE_TIMEOUT_MS * 3),
             "{frontend}: the backend was not slow enough to test the timeout"
         );
+        if let Some(mut upload) = upload {
+            upload.response().await.expect("a response");
+        }
+        if let Some(answered) = answered {
+            let status = answered.await.expect("upload task").expect("a response");
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+}
+
+/// A batch the backend takes only in part is accounted like the separate sends
+/// it replaces: the access log has the bytes, and the gRPC messages, of every
+/// chunk that was accepted in full. Here the first batch is cut, so accounting
+/// whole batches would log none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn functional_h3_upload_cut_inside_a_batch_logs_what_the_backend_accepted() {
+    const MESSAGE: usize = 200;
+    let body = grpc_frame(&[7u8; MESSAGE - 5]).repeat(200);
+    for (path, behavior, write_timeout_ms) in [
+        // The write timeout ends it.
+        (UPLOAD_PATH, Origin::Stalls, 700),
+        // A STOP_SENDING ends it.
+        (UPLOAD_PATH, Origin::Stops, 60_000),
+        (GRPC_PATH, Origin::Stops, 60_000),
+        // The RPC is over, so the gateway cancels the upload pump.
+        (GRPC_PATH, Origin::AnswersEarly, 60_000),
+    ] {
+        let origin = UploadOrigin::spawn(behavior).await;
+        let (harness, https_port) =
+            spawn_upload_gateway(&origin, write_timeout_ms, Vec::new()).await;
+        let mut upload = RawUpload::open(https_port, path, &[]).await;
+        upload.send_data(&body).await;
+        upload.finish_and_deliver().await;
+        origin.release();
+
+        let entry = wait_for_transaction(&harness, path, "the upload", |_| true).await;
+        let bytes = entry["bytes_sent"].as_u64().unwrap_or(0) as usize;
+        // The window also holds the request HEADERS and the frame header, and
+        // its last bytes complete no chunk.
+        assert!(
+            (ORIGIN_WINDOW - 3_000..=ORIGIN_WINDOW).contains(&bytes),
+            "{path}, {behavior:?}: {bytes} bytes logged: {entry}"
+        );
+        if path == GRPC_PATH {
+            assert_eq!(
+                entry["grpc_request_messages"],
+                bytes / MESSAGE,
+                "{path}, {behavior:?}: {entry}"
+            );
+            assert_eq!(entry["response_status_code"], 200, "{path}, {behavior:?}");
+        }
     }
 }
 
@@ -878,29 +1075,16 @@ async fn functional_h3_upload_to_a_slow_but_progressing_backend_does_not_time_ou
 async fn functional_h3_upload_overrun_inside_a_batch_resets_the_backend_upload() {
     const DECLARED: usize = 100 * 1024 + 700;
     let body = patterned_body(200 * 1024);
-    let origin = UploadOrigin::spawn(None).await;
-    let (harness, https_port) = spawn_upload_gateway(&origin, 60_000).await;
+    let origin = UploadOrigin::spawn(Origin::Reads).await;
+    let (harness, https_port) = spawn_upload_gateway(&origin, 60_000, Vec::new()).await;
     let declared = DECLARED.to_string();
-    let mut upload = RawUpload::open(
-        https_port,
-        UPLOAD_PATH,
-        &[
-            ("content-type", "application/octet-stream"),
-            ("content-length", &declared),
-        ],
-    )
-    .await;
-    upload.send_data(&body[..5]).await;
-    origin
-        .wait_for("the first bytes", |u| u.body.len() >= 5)
-        .await;
-    upload.send_data(&body[5..]).await;
+    let mut upload =
+        RawUpload::open(https_port, UPLOAD_PATH, &[("content-length", &declared)]).await;
+    upload.send_data(&body).await;
     upload.finish_and_deliver().await;
-    origin.release.notify_one();
+    origin.release();
 
-    let received = origin
-        .wait_for("the end of the upload", |u| u.ended.is_some())
-        .await;
+    let received = origin.wait_for_end().await;
     let logs = harness.captured_combined().unwrap_or_default();
     assert_eq!(received.ended, Some(UploadEnd::Reset), "logs:\n{logs}");
     assert!(
@@ -911,6 +1095,49 @@ async fn functional_h3_upload_overrun_inside_a_batch_resets_the_backend_upload()
     assert!(
         body.starts_with(&received.body),
         "the relayed prefix changed"
+    );
+}
+
+/// A gRPC framing violation found while a batch is topped up is refused after
+/// the batch is sent: the messages before it are relayed and counted, and none of
+/// its own bytes are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn functional_h3_upload_grpc_framing_refusal_follows_the_accepted_messages() {
+    // With room for the violation in the same batch.
+    const MESSAGE: usize = 400;
+    const MESSAGES: usize = 30;
+    let valid = grpc_frame(&[7u8; MESSAGE - 5]).repeat(MESSAGES);
+    let origin = UploadOrigin::spawn(Origin::Reads).await;
+    // This guard passes framed gRPC through, and has the relay check the framing.
+    let guard = serde_json::json!({
+        "id": "h3-upload-framing",
+        "plugin_name": "ai_request_guard",
+        "scope": "global",
+        "enabled": true,
+        "config": {"max_messages": 100},
+    });
+    let (harness, https_port) = spawn_upload_gateway(&origin, 60_000, vec![guard]).await;
+    let mut upload = RawUpload::open(https_port, GRPC_PATH, &[]).await;
+    upload.send_data(&valid).await;
+    // No gRPC message has the flag 0x07.
+    upload.send_data(&[0x07; 500]).await;
+    upload.finish_and_deliver().await;
+    origin.release();
+
+    let entry = wait_for_transaction(&harness, GRPC_PATH, "the refusal", |_| true).await;
+    assert_eq!(entry["bytes_sent"], valid.len(), "{entry}");
+    assert_eq!(entry["grpc_request_messages"], MESSAGES, "{entry}");
+    let received = origin.wait_for_end().await;
+    assert_eq!(received.ended, Some(UploadEnd::Reset));
+    assert!(
+        valid.starts_with(&received.body),
+        "bytes of the invalid message were relayed"
+    );
+    assert!(
+        received.frames.iter().any(|&len| len > MAX_BATCH / 2),
+        "the messages before the violation were not batched: {:?}",
+        received.frames
     );
 }
 

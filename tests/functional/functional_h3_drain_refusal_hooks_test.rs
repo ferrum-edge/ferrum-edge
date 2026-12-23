@@ -489,7 +489,7 @@ async fn wait_for_rejection_phase(harness: &GatewayHarness, expected_phase: &str
 
 /// Wait for the `stdout_logging` transaction entry for this proxy's `path`
 /// that `matches` accepts.
-async fn wait_for_transaction(
+pub(super) async fn wait_for_transaction(
     harness: &GatewayHarness,
     path: &str,
     what: &str,

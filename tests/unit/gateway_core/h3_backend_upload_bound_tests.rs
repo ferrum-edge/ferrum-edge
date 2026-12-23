@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use ferrum_edge::_test_support::{
     NativeH3UploadEndForTest as UploadEnd, drive_native_h3_upload_for_test,
-    drive_native_h3_upload_write_for_test,
 };
 use ferrum_edge::proxy::auth_lifetime::{
     StreamAuthDeadline, StreamAuthProtocolFamily, StreamAuthTermination, StreamAuthTerminationLatch,
@@ -105,54 +104,6 @@ async fn a_backend_that_stops_taking_the_upload_is_not_the_clients_timeout() {
     let (end, elapsed, _) = drive(None, None, BOUND_MS, 0, &[(ms(BOUND_MS), NOW)]).await;
     assert_eq!(end, UploadEnd::BackendTimeout);
     assert_ended_at("frame at the bound", elapsed, BOUND_MS);
-}
-
-/// Drive one coalesced write whose parts the backend accepts after `accepts`,
-/// under a 400ms write timeout. Returns how it ended, and when.
-async fn drive_batch(
-    credential_expiry: Option<Duration>,
-    upload_timeout_ms: u64,
-    accepts: &[Duration],
-) -> (UploadEnd, Duration) {
-    let started = tokio::time::Instant::now();
-    let plan = credential_expiry.map(|after| {
-        (
-            StreamAuthDeadline {
-                at: started + after,
-                termination: StreamAuthTermination::CredentialExpired,
-            },
-            StreamAuthProtocolFamily::Http,
-            StreamAuthTerminationLatch::default(),
-        )
-    });
-    let end =
-        drive_native_h3_upload_write_for_test(None, plan.as_ref(), upload_timeout_ms, 400, accepts)
-            .await;
-    (end, started.elapsed())
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_write_timeout_restarts_whenever_the_backend_accepts_part_of_a_batch() {
-    // Slow but steady: far past the write timeout in total, never idle for it.
-    let (end, elapsed) = drive_batch(None, 0, &[ms(300); 20]).await;
-    assert_eq!(end, UploadEnd::Relayed);
-    assert_ended_at("slow but steady", elapsed, 6_000);
-
-    // A backend that stops partway is timed out from the last byte it took.
-    let (end, elapsed) = drive_batch(None, 0, &[ms(300), ms(300), ms(60_000)]).await;
-    assert_eq!(end, UploadEnd::BackendTimeout);
-    assert_ended_at("stopped partway", elapsed, 600 + 400);
-}
-
-#[tokio::test(start_paused = true)]
-async fn progress_within_a_batch_extends_no_absolute_bound() {
-    let (end, elapsed) = drive_batch(None, BOUND_MS, &[ms(300); 20]).await;
-    assert_eq!(end, UploadEnd::BackendTimeout);
-    assert_ended_at("response-header bound", elapsed, BOUND_MS);
-
-    let (end, elapsed) = drive_batch(Some(ms(700)), BOUND_MS, &[ms(300); 20]).await;
-    assert_eq!(end, UploadEnd::AuthorizationLifetime);
-    assert_ended_at("credential expiry", elapsed, 700);
 }
 
 #[tokio::test(start_paused = true)]

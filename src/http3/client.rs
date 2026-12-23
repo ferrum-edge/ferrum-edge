@@ -31,7 +31,8 @@ use crate::config::PoolConfig;
 use crate::config::types::Proxy;
 use crate::http3::stream_util::H3RequestBodyLength;
 use crate::http3::upload_batch::{
-    H3BackendData, H3UploadBatch, H3UploadProgress, may_join_batch, owned_request_data,
+    H3BackendData, H3SendingBatch, H3UploadAccount, H3UploadBatch, may_join_batch,
+    owned_request_data,
 };
 use crate::pool::{GenericPool, PoolCreateCaller, PoolManager};
 use crate::proxy::client_abort::ProvenClientAbort;
@@ -2608,17 +2609,16 @@ where
     }
 }
 
-/// [`await_h3_write_under_authorization`] for streamed upload DATA, where
-/// `timeout_ms` bounds how long the backend accepts nothing at all.
+/// [`await_h3_write_under_authorization`] for the write of an upload batch, which
+/// settles the batch's chunks as the backend accepts them.
 ///
-/// A batch is much larger than the packet-sized chunk it replaces. Each byte the
-/// transport accepts from it starts a new idle wait, so a backend that grants
-/// flow-control credit slowly is not timed out for the size of the batch. The
-/// absolute bounds in `auth` are not extended.
+/// `timeout_ms` bounds each of those chunks, as if each were sent on its own: it
+/// restarts when the backend has accepted one in full. The absolute bounds in
+/// `auth` are not extended.
 pub(crate) async fn await_h3_upload_write_under_authorization<F, E>(
     auth: H3Authorization<'_>,
     timeout_ms: u64,
-    progress: &H3UploadProgress,
+    mut sending: H3SendingBatch<'_>,
     write: F,
 ) -> H3PoolResult<()>
 where
@@ -2629,13 +2629,16 @@ where
 
     tokio::pin!(write);
     loop {
-        let accepted = progress.accepted();
-        let written_or_advanced = std::future::poll_fn(|cx| match write.as_mut().poll(cx) {
-            Poll::Ready(result) => Poll::Ready(result.map(|()| true)),
-            Poll::Pending if progress.accepted() != accepted => Poll::Ready(Ok(false)),
-            Poll::Pending => Poll::Pending,
+        let sent_or_settled = std::future::poll_fn(|cx| {
+            let written = write.as_mut().poll(cx);
+            let settled = sending.settle();
+            match written {
+                Poll::Ready(result) => Poll::Ready(result.map(|()| true)),
+                Poll::Pending if settled => Poll::Ready(Ok(false)),
+                Poll::Pending => Poll::Pending,
+            }
         });
-        if await_h3_write_under_authorization(auth, timeout_ms, written_or_advanced, "send_data")
+        if await_h3_write_under_authorization(auth, timeout_ms, sent_or_settled, "send_data")
             .await?
         {
             return Ok(());
@@ -4955,10 +4958,9 @@ impl Http3ConnectionPool {
         // to the backend. `carried` is the read that ended the last batch,
         // handled once that batch is sent.
         let mut carried = None;
-        let progress = H3UploadProgress::default();
+        let mut account = H3UploadAccount::new(&bytes_seen, grpc_messages);
         let mut total_sent: usize = 0;
         let mut declared_length = H3RequestBodyLength::new(declared_content_length);
-        let mut grpc_tap = grpc_messages;
         // The upload phase ends within the response-header bound; the wait for
         // the response head after it keeps its own.
         let response_auth = auth;
@@ -5026,22 +5028,14 @@ impl Http3ConnectionPool {
                         read => Err(read),
                     },
                 );
-                let data = batch.into_bytes();
-                let len = data.len();
-                let metric_data = grpc_tap.as_ref().map(|_| data.clone());
+                let (data, sending) = account.begin(batch);
                 await_h3_upload_write_under_authorization(
                     auth,
                     proxy.backend_write_timeout_ms,
-                    &progress,
-                    upload
-                        .stream
-                        .send_data(H3BackendData::tracked(data, &progress)),
+                    sending,
+                    upload.stream.send_data(data),
                 )
                 .await?;
-                if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
-                    tap.push(metric_data);
-                }
-                bytes_seen.fetch_add(len as u64, Ordering::Release);
             }
             // The DATA frames have ended: a body short of its declared length is
             // malformed too, and must never FIN the backend stream.
@@ -5509,9 +5503,8 @@ impl Http3ConnectionPool {
         let mut upload = H3UploadResetGuard::new(&mut backend_stream);
         // The read that ended the last batch, handled once that batch is sent.
         let mut carried = None;
-        let progress = H3UploadProgress::default();
+        let mut account = H3UploadAccount::new(&bytes_seen, grpc_messages);
         let mut total_sent: usize = 0;
-        let mut grpc_tap = grpc_messages;
         // The upload phase ends within the response-header bound; the wait for
         // the response head after it keeps its own.
         let response_auth = auth;
@@ -5569,22 +5562,14 @@ impl Http3ConnectionPool {
                         }
                     },
                 );
-                let data = batch.into_bytes();
-                let len = data.len();
-                let metric_data = grpc_tap.as_ref().map(|_| data.clone());
+                let (data, sending) = account.begin(batch);
                 await_h3_upload_write_under_authorization(
                     auth,
                     proxy.backend_write_timeout_ms,
-                    &progress,
-                    upload
-                        .stream
-                        .send_data(H3BackendData::tracked(data, &progress)),
+                    sending,
+                    upload.stream.send_data(data),
                 )
                 .await?;
-                if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
-                    tap.push(metric_data);
-                }
-                bytes_seen.fetch_add(len as u64, Ordering::Release);
             }
             if require_h2_end_stream && !hyper::body::Body::is_end_stream(&frontend_body) {
                 // A reset hyper reported as a clean end carries no proof the

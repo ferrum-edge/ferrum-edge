@@ -14864,33 +14864,25 @@ pub mod _test_support {
         }
     }
 
-    /// Drive the production bound of one coalesced upload write: the backend's
-    /// stream accepts one more part of the batch after each gap in `accepts`.
-    pub async fn drive_native_h3_upload_write_for_test(
+    /// Drive the production bounds of one upload batch while `write` sends it.
+    pub async fn await_native_h3_upload_write_for_test<F>(
         client_at: Option<tokio::time::Instant>,
         auth: Option<&RequestAuthLifetimePlanForTest>,
         upload_timeout_ms: u64,
         write_timeout_ms: u64,
-        accepts: &[std::time::Duration],
-    ) -> NativeH3UploadEndForTest {
-        let progress = crate::http3::upload_batch::H3UploadProgress::default();
-        let mut batch = crate::http3::upload_batch::H3BackendData::tracked(
-            bytes::Bytes::from(vec![0; accepts.len()]),
-            &progress,
-        );
+        sending: crate::http3::upload_batch::H3SendingBatch<'_>,
+        write: F,
+    ) -> NativeH3UploadEndForTest
+    where
+        F: std::future::Future<Output = std::io::Result<()>>,
+    {
         native_h3_upload_end(
             crate::http3::client::await_h3_upload_write_under_authorization(
                 crate::http3::client::H3Authorization::new(client_at, auth)
                     .bounding_upload(upload_timeout_ms),
                 write_timeout_ms,
-                &progress,
-                async {
-                    for &gap in accepts {
-                        tokio::time::sleep(gap).await;
-                        bytes::Buf::advance(&mut batch, 1);
-                    }
-                    Ok::<(), std::io::Error>(())
-                },
+                sending,
+                write,
             )
             .await,
         )
@@ -14914,6 +14906,8 @@ pub mod _test_support {
         }
         let auth = crate::http3::client::H3Authorization::new(client_at, auth)
             .bounding_upload(upload_timeout_ms);
+        let bytes = std::sync::atomic::AtomicU64::new(0);
+        let mut account = crate::http3::upload_batch::H3UploadAccount::new(&bytes, None);
         let timer: Option<tokio::time::Sleep> = None;
         tokio::pin!(timer);
         let relayed: crate::http3::client::H3PoolResult<()> = async {
@@ -14924,10 +14918,14 @@ pub mod _test_support {
                     pause(client_gap),
                 )
                 .await?;
+                let frame = crate::http3::upload_batch::H3UploadBatch::new(
+                    bytes::Bytes::from_static(b"frame"),
+                );
+                let (_, sending) = account.begin(frame);
                 crate::http3::client::await_h3_upload_write_under_authorization(
                     auth,
                     write_timeout_ms,
-                    &crate::http3::upload_batch::H3UploadProgress::default(),
+                    sending,
                     async {
                         pause(backend_gap).await;
                         Ok::<(), std::io::Error>(())

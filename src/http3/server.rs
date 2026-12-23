@@ -44,7 +44,7 @@ use crate::consumer_index::ConsumerIndex;
 use crate::http3::client::H3AttemptHandoff;
 use crate::http3::frontend_stream::{H3FrontendConnection, H3FrontendStream};
 use crate::http3::upload_batch::{
-    H3BackendData, H3UploadBatch, may_join_batch, owned_request_data,
+    H3UploadAccount, H3UploadBatch, may_join_batch, owned_request_data,
 };
 use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, PluginResult, ProxyProtocol,
@@ -15637,11 +15637,6 @@ impl H3GrpcUploadState {
         self
     }
 
-    fn add_bytes(&self, len: u64) {
-        self.bytes
-            .fetch_add(len, std::sync::atomic::Ordering::Release);
-    }
-
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -16001,7 +15996,7 @@ async fn run_h3_grpc_upload_pump(
             max_request_body_size,
         )
     });
-    let mut grpc_tap = grpc_messages;
+    let mut account = H3UploadAccount::new(&upload.bytes, grpc_messages);
     let mut peeked_prefix = peeked_prefix.filter(|p| !p.is_empty());
     // The read that ended the last batch, handled once that batch is sent.
     let mut carried = None;
@@ -16118,18 +16113,12 @@ async fn run_h3_grpc_upload_pump(
                 }
             },
         );
-        let data = batch.into_bytes();
-        let len = data.len();
-        // Cloning a `Bytes` is a refcount bump, and only when the metric is
-        // actually observed: `send_data` moves the buffer, but a complete
-        // message may only be counted AFTER the forward succeeds.
-        let metric_data = grpc_tap.as_ref().map(|_| data.clone());
-        let data = H3BackendData::from(data);
+        let (data, sending) = account.begin(batch);
         upload.set_blocked_on_backend(true);
         let sent = match h3_grpc_upload_await_until_authorization(
             auth_deadline_plan,
             shutdown.as_ref(),
-            backend_send.send_data(data),
+            sending.settle_during(backend_send.send_data(data)),
         )
         .await
         {
@@ -16151,10 +16140,6 @@ async fn run_h3_grpc_upload_pump(
             upload.publish_fault(H3GrpcUploadFault::BackendUploadHalted);
             break 'pump H3UploadPumpExit::Halted;
         }
-        if let (Some(tap), Some(metric_data)) = (grpc_tap.as_mut(), metric_data.as_ref()) {
-            tap.push(metric_data);
-        }
-        upload.add_bytes(len as u64);
     };
 
     if exit == H3UploadPumpExit::ClientEof && upload.fault().is_none() {
