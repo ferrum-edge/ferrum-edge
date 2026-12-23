@@ -47,8 +47,8 @@ applies after patches 001–009. It changes only `src/proto/h2/client.rs`.
 2. Otherwise it polls the stream's `ResponseFuture` once. If the stream has
    failed, that `h2::Error` is the answer. A lost transport stays an I/O error,
    and a `GOAWAY` whose last stream ID excludes the stream stays a remote
-   `GOAWAY`, which is real proof that the peer did not process it. Ferrum's gRPC
-   retry rule for refused streams reads exactly that.
+   `GOAWAY`, which is real proof that the peer did not process it. Ferrum reads
+   exactly that proof in `retry::error_chain_is_protocol_nack`.
 3. If the stream has no outcome, the request is reported as
    `h2::Error` with reason `CANCEL`: dropping its handles cancels the stream,
    whether or not it was opened.
