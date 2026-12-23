@@ -1776,7 +1776,7 @@ pub enum HealthProbeType {
 }
 
 /// Active health check configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActiveHealthCheck {
     #[serde(default = "default_health_path")]
@@ -1969,7 +1969,7 @@ fn default_passive_window() -> u64 {
 }
 
 /// Health check configuration for an upstream.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HealthCheckConfig {
     #[serde(default)]
@@ -2289,7 +2289,7 @@ pub struct AdmissionUpstreamRef {
 }
 
 /// An upstream defines a group of backend targets with load balancing.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upstream {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
@@ -3183,7 +3183,7 @@ pub enum PluginScope {
 /// must be set; if both are empty/absent the config is rejected. Stream-family
 /// proxies (`tcp`/`tcps`/`udp`/`dtls`) route on `listen_port` and MUST NOT
 /// set `listen_path`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proxy {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
@@ -3610,7 +3610,7 @@ pub struct Proxy {
 }
 
 /// Links a proxy to a plugin configuration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PluginAssociation {
     pub plugin_config_id: String,
@@ -3621,7 +3621,7 @@ pub struct PluginAssociation {
 pub const PLUGIN_ASSOCIATION_FIELDS: &[&str] = &["plugin_config_id"];
 
 /// A consumer resource (API user).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Consumer {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
@@ -3655,7 +3655,7 @@ pub struct Consumer {
 /// [`PluginConfig::config`]). The field-level deserialization attributes below
 /// mirror the wire struct's (serde ignores them under `from`); keep the two in
 /// step.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, from = "PluginConfigWire")]
 pub struct PluginConfig {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.

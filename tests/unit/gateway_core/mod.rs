@@ -42,6 +42,7 @@ mod cni_install_mode_tests;
 mod cni_ownership_tests;
 mod cni_recovery_owner_scope_tests;
 mod collection_object_admission_tests;
+mod config_delta_content_tests;
 mod config_delta_namespace_prune_tests;
 mod config_delta_tests;
 mod configsync_lifecycle_tests;

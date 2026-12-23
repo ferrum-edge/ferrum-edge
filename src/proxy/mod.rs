@@ -14880,7 +14880,7 @@ impl ProxyState {
     /// while the route table's stored `Arc<Proxy>` needs to carry new dispatch
     /// policy. Callers must consult this helper from both the non-empty delta
     /// path and the empty-delta publish path (#3243).
-    fn projected_route_proxy_content_changed(
+    pub(crate) fn projected_route_proxy_content_changed(
         old_config: &GatewayConfig,
         new_config: &GatewayConfig,
     ) -> bool {
@@ -14959,11 +14959,16 @@ impl ProxyState {
     /// upstream index current. Compare normalized serialized content plus every
     /// skipped field consumed by dispatch, then rebuild only those upstreams so
     /// unrelated RR/WRR/latency state survives a DR-only reload.
-    fn projected_dr_dispatch_changed_upstreams(
+    pub(crate) fn projected_dr_dispatch_changed_upstreams(
         old_config: &GatewayConfig,
         new_config: &GatewayConfig,
     ) -> Vec<Upstream> {
         fn content_eq(a: &Upstream, b: &Upstream) -> bool {
+            // Same shortcut as `proxy_content_eq`.
+            if a == b {
+                return true;
+            }
+
             // Authored target tags (mesh.mtls / mesh.hbone / SPIFFE pins / …) are
             // ordinary serialized fields, but compare them explicitly here so a
             // same-timestamp tag-only rewrite cannot depend solely on HashMap
@@ -15177,7 +15182,14 @@ impl ProxyState {
     /// fields are skipped by serde and therefore compared explicitly for every
     /// value that can alter dispatch, including LB fields used to decide whether
     /// stream-family mesh relays enter a per-port selection lane.
+    ///
+    /// Equality over every field implies equality here, so it answers for the
+    /// unchanged rows of a large configuration without serializing them.
     fn proxy_content_eq(a: &Proxy, b: &Proxy) -> bool {
+        if a == b {
+            return true;
+        }
+
         if a.resolved_tls != b.resolved_tls {
             return false;
         }
@@ -16791,18 +16803,20 @@ impl ProxyState {
                 &prospective_proxy_rebuilds,
                 prospective_delta.global_plugin_configs_changed,
             );
-        if country_mmdb_preload_required
+        // Bound together and not `mut`: the delta describes this candidate only
+        // while nothing changes it. A replaced one gets its delta at publication.
+        let (new_config, prospective_delta) = if country_mmdb_preload_required
             || body_validator_descriptor_preload_required
             || ai_response_guard_descriptor_preload_required
             || ai_transcript_audit_descriptor_preload_required
         {
-            new_config = match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
+            match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
                 new_config,
                 crate::config::validation_pipeline::ValidationAction::Warn,
             )
             .await
             {
-                Ok(config) => config,
+                Ok(config) => (config, None),
                 Err(error) => {
                     let message = format!("incremental plugin file validation failed: {error}");
                     error!("Incremental config rejected: {}", message);
@@ -16810,8 +16824,10 @@ impl ProxyState {
                         message,
                     ));
                 }
-            };
-        }
+            }
+        } else {
+            (new_config, Some(prospective_delta))
+        };
 
         let candidate_mmdb_generation = new_config.validated_country_mmdb_generation;
         let topology_permit = if let Some((db, expected_epoch)) = database_topology_fence {
@@ -16843,7 +16859,12 @@ impl ProxyState {
             explicit_trust,
             &jwt_shared,
             |current| {
-                let delta = crate::config_delta::ConfigDelta::compute(&current.config, new_config);
+                let delta = crate::config_delta::ConfigDelta::reuse_or_compute(
+                    prospective_delta,
+                    &old_config,
+                    &current.config,
+                    new_config,
+                );
                 if delta.is_empty() {
                     // A concurrent writer can make the prospective delta above
                     // disappear after its off-thread MMDB generation was
