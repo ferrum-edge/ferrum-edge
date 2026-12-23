@@ -1,7 +1,7 @@
 # hyper: bound how long an HTTP/2 response body may wait for client window
 
 > Governance: tracked in [docs/dependency-policy.md](../../dependency-policy.md).
-> Any change to `vendor/hyper-1.10.0-ferrum-patched/` must regenerate the
+> Any change to `vendor/hyper-1.13.1-ferrum-patched/` must regenerate the
 > drift manifest (`scripts/update_vendor_integrity.sh`).
 
 ## Status
@@ -59,7 +59,7 @@ cannot see a flow-control stall.
 
 The unified diff is
 [`hyper-h2-response-write-timeout.patch`](hyper-h2-response-write-timeout.patch),
-against the published hyper 1.10.0 crate with patches 001–007 applied. It reuses
+against the published hyper 1.13.1 crate with patches 001–007 applied. It reuses
 [patch 004](../004-h2-body-write-timeout/README.md)'s write-stall timer, which
 bounds the same pipe on the client side.
 
@@ -177,7 +177,7 @@ h2 client on tokio's paused clock:
 - `a_bound_without_a_timer_resets_the_stream`: fail closed.
 
 ```bash
-cargo test --manifest-path vendor/hyper-1.10.0-ferrum-patched/Cargo.toml --features full \
+cargo test --manifest-path vendor/hyper-1.13.1-ferrum-patched/Cargo.toml --features full \
   --lib ferrum_response_write_timeout \
   --config 'patch.crates-io.h2.path="vendor/h2-0.4.20-ferrum-patched"'
 ```

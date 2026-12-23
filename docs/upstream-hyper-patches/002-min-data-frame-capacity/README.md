@@ -1,7 +1,7 @@
 # hyper: preserve HTTP/2 body progress at every positive window
 
 > Governance: tracked in [docs/dependency-policy.md](../../dependency-policy.md).
-> Any change to `vendor/hyper-1.10.0-ferrum-patched/` must regenerate the
+> Any change to `vendor/hyper-1.13.1-ferrum-patched/` must regenerate the
 > drift manifest (`scripts/update_vendor_integrity.sh`).
 
 ## Status
@@ -63,19 +63,40 @@ minimum DATA-frame size:
 
 - an empty end-of-stream chunk requires no capacity;
 - a non-empty chunk waits only while assigned capacity is zero;
-- Hyper 1.10's body-first polling and reservation for the real chunk length
-  are retained, so an idle body cannot pin a byte of connection window;
+- hyper's body-first polling is retained, and the real length of the pending
+  chunk is reserved, so an idle body cannot pin a byte of connection window;
 - every positive assigned capacity still allows a legal small peer window
   and the last byte of connection capacity to make progress;
 - h2 expands the reservation for the remaining buffered data after
   `send_data`.
 
 [`hyper-min-data-frame-capacity.patch`](hyper-min-data-frame-capacity.patch)
-is the complete patch against the published Hyper 1.10.0 crate with patch 001
+is the complete patch against the published Hyper 1.13.1 crate with patch 001
 applied. It introduces the pending-body foundation and progress regressions;
 it does not require the former patch 002 or patch 004 as a preimage. Apply
 [the complete ordered stack](../README.md) to reconstruct the current vendor
 source, including patch 004's timeout integration.
+
+### The reservation is the whole chunk
+
+hyper's own pipe also polls the body first and holds the chunk until h2 assigns
+capacity. Up to 1.11.0 it reserved the whole chunk, as this patch does. Since
+1.11.1 ([hyperium/hyper#4149](https://github.com/hyperium/hyper/pull/4149)) it
+reserves **one byte**, so that a stream waiting on a contended connection window
+claims as little of it as possible, and h2 asks for the rest when it takes the
+chunk.
+
+The port to 1.13.1 keeps the whole-chunk reservation. h2 assigns no more than a
+stream asked for, so with one byte reserved the pipe would hold a chunk of any
+size with a capacity of one, and
+[patch 005](../005-h2-small-window-coalescing/README.md) would read that as a
+small window: it would wait its full 2 ms before almost every chunk that waited
+for window. Ferrum's HTTP/2 throughput and small-window behaviour were measured
+with the whole-chunk reservation. The cost is the one upstream avoids: on a
+connection whose window is exhausted, a waiting stream with a large chunk is
+assigned freed window before the streams behind it. The tests below keep the
+part that must hold either way: every stream makes progress on whatever it is
+assigned.
 
 ## Regression coverage
 
@@ -85,7 +106,7 @@ in-memory transport. It verifies both a complete 2 KiB upload through a
 byte of connection capacity. Run it with:
 
 ```bash
-cargo test --manifest-path vendor/hyper-1.10.0-ferrum-patched/Cargo.toml --features full --lib ferrum_h2_flow_control_progress
+cargo test --manifest-path vendor/hyper-1.13.1-ferrum-patched/Cargo.toml --features full --lib ferrum_h2_flow_control_progress
 ```
 
 The ignored functional test exercises the same 512-byte window through the

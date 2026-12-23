@@ -4,15 +4,12 @@
 //! The pooled HTTP/1.1 carriers Ferrum drives directly — the HBONE inner
 //! HTTP/1.1 pool and the Unix-socket backend pool — hold the connection's
 //! only `hyper::client::conn::http1::SendRequest` while they await the
-//! response. That is the same exposure the vendored hyper-util legacy client
-//! had (issue #5714):
+//! response. That exposes them to a request that nobody will ever answer:
 //!
 //! 1. hyper queues the request on a tokio unbounded channel, and tokio's
 //!    `UnboundedSender::send` checks that the channel is open and publishes the
 //!    message as two separate steps.
-//! 2. If the connection task closes the channel between them — the backend
-//!    reset the connection, or closed it while it sat idle in the pool — the
-//!    dispatcher's final `try_recv` sees nothing, and dropping its receiver
+//! 2. If the connection task goes away between them, dropping its receiver
 //!    drains only messages that were already published.
 //! 3. The request is then published into a channel nobody reads. Its callback
 //!    resolves only when the channel itself is dropped, which needs every
@@ -20,14 +17,19 @@
 //!    future waits for `backend_read_timeout_ms` (`504`), or forever when that
 //!    timeout is `0`.
 //!
-//! [`await_h1_response_or_release`] closes that gap the same way the vendored
-//! hyper-util patch does: while the response is outstanding it also watches
-//! the sender's readiness, and once the dispatcher is gone or has closed its
-//! queue it drops the connection handle. That drops the last sender, the
-//! channel's destructor drops the stranded envelope, and hyper fails the
-//! callback with a canceled error that carries the unsent request
-//! (`TrySendError::take_message()` is `Some`). The dispatch then takes its
-//! ordinary pre-wire path: a reused connection is replayed once on a fresh
+//! Since hyper 1.13.0 (hyperium/hyper#4222) a dispatcher that ends by itself,
+//! because the backend reset or closed the connection, closes the channel and
+//! waits until every send in progress has been published and canceled. A
+//! connection task that is dropped before it gets there still leaves the gap:
+//! the runtime is shutting down, or the task panicked.
+//!
+//! [`await_h1_response_or_release`] closes it: while the response is
+//! outstanding it also watches the sender's readiness, and once the dispatcher
+//! is gone or has closed its queue it drops the connection handle. That drops
+//! the last sender, the channel's destructor drops the stranded envelope, and
+//! hyper fails the callback with a canceled error that carries the unsent
+//! request (`TrySendError::take_message()` is `Some`). The dispatch then takes
+//! its ordinary pre-wire path: a reused connection is replayed once on a fresh
 //! one, and a fresh connection reports `ConnectionPoolError`.
 //!
 //! No byte of such a request reached the backend, whatever its body: hyper

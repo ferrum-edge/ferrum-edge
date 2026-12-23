@@ -27,15 +27,16 @@ about, such as hyper patch 008's `response_write_timeout`.
 ## Patch
 
 [`hyper-util-forward-h2-response-write-timeout.patch`](hyper-util-forward-h2-response-write-timeout.patch)
-applies after hyper-util patch 001, against hyper-util 0.1.21.
+applies to the published hyper-util 0.1.21 crate. Hyper-util patch 001 came before
+it in the stack until hyper 1.13 retired that one
+([record](../_retired/001-release-h1-sender-on-dispatch-close/STATUS.md)).
 
 - `Http2Builder::response_write_timeout(impl Into<Option<Duration>>)`
   (`src/server/conn/auto/mod.rs`) forwards to the hyper builder, like the
   existing `timer` and `keep_alive_interval` forwards.
 - The method is behind a new crate feature, `ferrum-h2-response-write-timeout`,
-  which enables `server-auto`. It is not part of `full`. The
-  `test-vendor-patches` job tests this crate standalone against stock hyper
-  from crates.io, which has no such method. Ferrum's root `Cargo.toml` enables
+  which enables `server-auto`. It is not part of `full`: this crate built
+  standalone uses stock hyper from crates.io, which has no such method. Ferrum's root `Cargo.toml` enables
   the feature, so the gateway build uses the forward. If the vendored copy
   ever stops providing the feature, that build fails instead of silently
   dropping the bound.

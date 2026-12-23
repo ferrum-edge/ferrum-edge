@@ -1,7 +1,7 @@
 # hyper: reset an upgraded HTTP/2 CONNECT stream with `CONNECT_ERROR`
 
 > Governance: tracked in [docs/dependency-policy.md](../../dependency-policy.md).
-> Any change to `vendor/hyper-1.10.0-ferrum-patched/` must regenerate the
+> Any change to `vendor/hyper-1.13.1-ferrum-patched/` must regenerate the
 > drift manifest (`scripts/update_vendor_integrity.sh`).
 
 ## Status
@@ -33,7 +33,7 @@ same either way: the stream has already ended. Edge does not need the change
 for correctness: its only caller, `end_hbone_connect_stream` in
 `src/proxy/hbone_proxy.rs`, uses the return value only to decide whether to
 log a debug line, then drops the stream. The vendored copy is left as is, so
-the 1.10.0 security rebase retains that local behavior. Adopting the
+the ports to 1.10.0 and 1.13.1 retain that local behavior. Adopting the
 upstream form remains a separate reviewed behavior change at retirement.
 
 ## The problem
@@ -44,8 +44,8 @@ it from hyper as `hyper::upgrade::Upgraded` and relays it to a TCP backend
 relay ends, the gateway drops the `Upgraded`, or the byte-stream copy shuts
 it down after the backend's FIN.
 
-In hyper 1.10.0 (`src/proto/h2/upgrade.rs`), both paths end the stream with a
-clean `END_STREAM`:
+In published hyper (`src/proto/h2/upgrade.rs`, checked in 1.10.0 and 1.13.1),
+both paths end the stream with a clean `END_STREAM`:
 
 - `H2Upgraded` holds only an mpsc sender. The `h2::SendStream` belongs to a
   spawned `UpgradedSendStreamTask`.
@@ -61,17 +61,15 @@ RFC 9113 section 8.5 has a proxy treat any error in the tunnelled TCP
 connection as a stream error of type `CONNECT_ERROR`. #5765 recorded the
 cause in the gateway's transaction log, but the client could not see it.
 
-hyper `master` (1.11.1 when this was written) has the same limitation.
-
 ## Patch
 
-The base is the crates.io `hyper` 1.10.0 source (package checksum
-`eb92f162bf56536459fc83c79b974bb12837acfed43d6bc370a7916d0ae15ecc`, upstream
-commit `79dbab620bf14b96cd5d53a60ca35d7fe2ddbaf1`). Only three files under
+The base is the crates.io `hyper` 1.13.1 source (package checksum
+`0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c`, upstream
+commit `16ac4b5f42b0933d95ae9782c635d5d4c7173afc`). Only three files under
 `src/` differ; the unified diff is
 [`hyper-upgraded-h2-connect-error-reset.patch`](hyper-upgraded-h2-connect-error-reset.patch).
 It is patch 001 of [the complete ordered stack](../README.md), based on the
-published Hyper 1.10.0 crate archive.
+published Hyper 1.13.1 crate archive.
 The crate's `Cargo.lock`, `Cargo.toml.orig` and `.cargo_vcs_info.json` are not
 vendored.
 
@@ -92,6 +90,13 @@ vendored.
   still wins over the `END_STREAM` a closed channel would send, and the task
   calls `SendStream::send_reset(reason)` and ends. A dropped sender (no
   reset) clears the receiver, and the task then behaves as before.
+
+hyper 1.11.0 made writes wait for h2 capacity too
+([hyperium/hyper#4102](https://github.com/hyperium/hyper/pull/4102)): the send
+task keeps a write it cannot hand over in a `buffered` field and stops reading
+the channel. This patch's task already did that for its flush barrier, so the
+port drops upstream's field and keeps the patch's `pending_chunk`, which holds
+one item, data or barrier, in channel order.
 
 A reset discards data that was written but not yet handed to h2; RST_STREAM
 discards it on the wire anyway.
@@ -157,7 +162,7 @@ In the vendored crate:
 The `Vendored Patch Regressions` CI job runs them with
 
 ```bash
-cargo test --manifest-path vendor/hyper-1.10.0-ferrum-patched/Cargo.toml --features full --lib ferrum_connect_error_reset
+cargo test --manifest-path vendor/hyper-1.13.1-ferrum-patched/Cargo.toml --features full --lib ferrum_connect_error_reset
 ```
 
 End to end, `tests/integration/mesh_hbone_tests.rs` drives real HBONE
@@ -193,15 +198,15 @@ Ferrum Edge depends on from this patch:
    (`src/proxy/client_write_stall.rs`) to refresh write-stall deadlines on
    partial progress without extending them past the configured timeout.
 
-The vendored hyper copy also carries patches 002–013 (see
+The vendored hyper copy also carries patches 002–009 and 014 (see
 [`../series`](../series)), and production code uses Ferrum-only APIs from them
 (for example patch 004's `hyper::ext::Http2BodyWriteTimeout`). So:
 
-- **While any of patches 002–013 is still needed:** migrate
+- **While any of those patches is still needed:** migrate
   `src/proxy/hbone_proxy.rs`, `src/proxy/service_waypoint_l7_proxy.rs`, and
   `src/proxy/client_write_stall.rs` to the upstream reset, flush-barrier, and
   send-progress APIs, drop only this patch's hunks from
-  `vendor/hyper-1.10.0-ferrum-patched/`, remove it from `series`, and
+  `vendor/hyper-1.13.1-ferrum-patched/`, remove it from `series`, and
   regenerate the remaining patch stack and the drift manifest. Keep the
   `[patch.crates-io]` entries and the vendor copy.
 - **Only when every hyper patch has an adopted upstream replacement:**
@@ -212,6 +217,6 @@ The vendored hyper copy also carries patches 002–013 (see
    `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`.
 3. Restore the registry `source`/`checksum` lines in `Cargo.lock`,
    `fuzz/Cargo.lock` and `tests/performance/mesh/Cargo.lock` with a normal
-   lockfile update, then `git rm -r vendor/hyper-1.10.0-ferrum-patched/`.
+   lockfile update, then `git rm -r vendor/hyper-1.13.1-ferrum-patched/`.
 4. Remove the inventory row and the lifecycle entry, drop the CI step, and
    regenerate `vendor/VENDOR_INTEGRITY.sha256`.

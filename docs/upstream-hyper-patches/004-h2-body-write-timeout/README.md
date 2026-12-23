@@ -1,7 +1,7 @@
 # hyper: bound how long an HTTP/2 request body may wait to be written
 
 > Governance: tracked in [docs/dependency-policy.md](../../dependency-policy.md).
-> Any change to `vendor/hyper-1.10.0-ferrum-patched/` must regenerate the
+> Any change to `vendor/hyper-1.13.1-ferrum-patched/` must regenerate the
 > drift manifest (`scripts/update_vendor_integrity.sh`).
 
 ## Status
@@ -20,9 +20,9 @@ Owner: Ferrum Edge maintainers. Part of Ferrum issue
 `backend_write_timeout_ms` bounds how long the backend may stop taking a
 request body. For an HTTP/2 backend, the stall happens inside hyper's body pipe
 (`PipeToSendStream`, `src/proto/h2/mod.rs`). When the backend stops granting
-flow-control window, the pipe parks in `SendStream::poll_capacity`, and it
-waits for capacity before it polls the request body. So nothing the gateway
-puts in the body can observe the stall, because a parked pipe polls nothing.
+flow-control window, the pipe parks in `SendStream::poll_capacity` and polls the
+request body no further. So nothing the gateway puts in the body can observe the
+stall.
 
 Ferrum therefore moved every bounded HTTP/2 upload into a gateway-owned "upload
 pump": a separate future that owns the client body, relays it to hyper through
@@ -44,7 +44,7 @@ default).
 
 The unified diff is
 [`hyper-h2-body-write-timeout.patch`](hyper-h2-body-write-timeout.patch),
-against the published hyper 1.10.0 crate with patches 001–003 applied.
+against the published hyper 1.13.1 crate with patches 001–003 applied.
 Apply [the complete ordered stack](../README.md); patch 002 supplies the
 pending-body foundation and permits progress at every positive capacity.
 Patch 004 never requires or restores the former fixed 1 KiB threshold.
@@ -70,8 +70,8 @@ Patch 004 never requires or restores the former fixed 1 KiB threshold.
   for real, the pipe sets the flag, sends
   `RST_STREAM(CANCEL)` and fails the body. Dropping the pipe releases the
   request body.
-- **The pipe polls the body before waiting for capacity**, preserving Hyper
-  1.10's scheduling with or without the extension. Time spent waiting for the
+- **The pipe polls the body before waiting for capacity**, as published hyper
+  does, with or without the extension. Time spent waiting for the
   client to send more is never counted as a write stall. It holds at most one
   chunk and reserves only that chunk's actual length; an idle body cannot claim
   connection window needed by another stream. Without the extension, the
@@ -170,7 +170,7 @@ real `hyper::client::conn::http2` connection against an in-process h2 server.
 Run them with:
 
 ```bash
-cargo test --manifest-path vendor/hyper-1.10.0-ferrum-patched/Cargo.toml --features full --lib ferrum_body_write_timeout
+cargo test --manifest-path vendor/hyper-1.13.1-ferrum-patched/Cargo.toml --features full --lib ferrum_body_write_timeout
 ```
 
 They cover five cases:

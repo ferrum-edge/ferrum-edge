@@ -142,9 +142,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exceeds a new protective limit. A value that worked as documented still keeps
   working until a major release. See
   [Tighter validation](docs/support_policy.md#tighter-validation).
+- **The vendored hyper moves from 1.10.0 to 1.13.1.** hyper is the HTTP/1.1 and
+  HTTP/2 library of the gateway. The new version contains the fixes of five of
+  our own patches, which are gone (hyper 010 to 013 and hyper-util 001). No
+  setting changes. You may notice:
+  - **Retries through the reqwest client.** A backend can close a fresh HTTP/1.1
+    connection before the gateway has sent anything on it. hyper now says that
+    the request was never sent, so the gateway logs `connection_pool_error`
+    instead of `connection_closed` or `connection_reset`, and
+    `retry_on_connect_failure` applies whatever the method. The direct HTTP/1.1
+    pool already worked this way. The reqwest client carries retries, requests
+    that body plugins still work on, and all HTTP/1.1 backend requests with
+    `FERRUM_POOL_HTTP1_DIRECT=false`.
+  - **Strict line ends in HTTP/1.1 trailers.** A chunked body whose trailer
+    section contains a bare LF is refused. Before, hyper read past it.
+  - **Oversized HTTP/1.1 request heads.** The size of the whole head, request
+    line included, is checked more strictly against
+    `FERRUM_MAX_HEADER_SIZE_BYTES` (at least 8 KiB). A head above it was already
+    refused, with `431` or `400` depending on how it arrived. It is now more
+    often the `431` without a body.
+  - **`Content-Length` next to `Transfer-Encoding`.** When an HTTP/1.1 backend
+    sends both, the response is read as chunked and `Content-Length` is no longer
+    passed on.
 
 ### Fixed
 
+- **A response that an HTTP/2 backend cuts short with `RST_STREAM(NO_ERROR)` is no
+  longer passed on as complete.** hyper reported such a reset as the ordinary end
+  of the body, so the client could receive a shortened response without an error
+  unless `Content-Length` gave it away. The response now fails: the client's
+  HTTP/2 stream is reset with `INTERNAL_ERROR`, an HTTP/1.1 connection is closed
+  without the final chunk, and a response that the gateway buffers becomes a
+  `502`. The log has `body_error_class`
+  `protocol_error`, and the failure counts against the backend like any other
+  reset during the response. A backend that ends its response first and then
+  sends the reset, to say that it does not need the rest of the upload, is not
+  affected.
 - **An upstream change that keeps its `updated_at` now takes effect when it
   arrives through incremental polling or a control-plane delta (#8224).** The
   poll finds a changed row by its change record, but the apply step then compared

@@ -26,7 +26,7 @@ Full policy: `docs/dependency-policy.md`. These are the load-bearing rules.
   `[patch.crates-io]` in `Cargo.toml`: `sqlx-core 0.9.1` (patches 001 and 003), `reqwest 0.13.4`,
   `h3 0.0.9` (patches 002–005, 007), `h3-quinn 0.0.12`, `tungstenite 0.29.0`,
   `tokio-tungstenite 0.29.0`, `dimpl 0.6.1` (patches 001–003), `hyper-util 0.1.21`
-  (patches 001–002), `hyper 1.10.0` (patches 001–013), and `h2 0.4.20` (coalescing,
+  (patch 002), `hyper 1.13.1` (patches 001–009 and 014), and `h2 0.4.20` (coalescing,
   assigned-send-capacity, and reset-origin patches).
 - Each patch has a retirement plan under `docs/upstream-*-patches/` and a row in
   the inventory table in `docs/dependency-policy.md` plus a matching entry in
@@ -232,17 +232,19 @@ sections:
   directly and ignores `CryptoProvider::get_default()`, bypassing Ferrum's
   pinned key-exchange order and record-layer backend; on a `fips` build the
   patch also refuses a non-FIPS process-default provider fail-closed.
-- hyper-util HTTP/1 sender release (issue #5714): the vendored
-  `--lib ferrum_release_on_close_tests` in
-  `vendor/hyper-util-0.1.21-ferrum-patched/src/client/legacy/client.rs` plus
-  the vendored `--test legacy_client` suite, run by the `test-vendor-patches`
-  job. A request enqueued while its pooled HTTP/1 connection closes can miss
-  the dispatcher's drain; releasing the only sender lets tokio drop the stranded
-  envelope, so the request fails as unsent instead of hanging until
-  `backend_read_timeout_ms`.
+- A request handed to a closing hyper client connection (issue #5714):
+  `tests/unit/gateway_core/h1_dispatch_close_tests.rs` and
+  `h2_dispatch_close_tests.rs`. hyper's dispatchers wait for their request
+  channel to drain since 1.13.0 (hyperium/hyper#4222, #4242), so the request
+  fails as unsent instead of hanging until `backend_read_timeout_ms`. A lockfile
+  that resolves an older hyper brings the hang back.
+- hyper HTTP/2 request that waits for a stream slot when its connection ends
+  (hyper patch 014): the vendored `--lib ferrum_parked_request` tests. It must
+  never report `is_canceled()`, which Ferrum reads as "never sent" and may
+  replay whatever the method.
 - hyper upgraded-stream reset (issue #5781): the vendored
   `--lib ferrum_connect_error_reset` tests in
-  `vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/upgrade.rs`, run by the
+  `vendor/hyper-1.13.1-ferrum-patched/src/proto/h2/upgrade.rs`, run by the
   `test-vendor-patches` job, plus the HBONE relay
   tests in `tests/integration/mesh_hbone_tests.rs`
   (`*_sends_rst_stream_connect_error`, `*_still_ends_stream_cleanly`). A relay
@@ -250,7 +252,7 @@ sections:
   `RST_STREAM(CONNECT_ERROR)`; stock hyper can only send `END_STREAM`.
 - hyper HTTP/2 response flow-control stall (hyper patch 008 + hyper-util
   patch 002, #6998 follow-up): the vendored `--lib ferrum_response_write_timeout`
-  tests in `vendor/hyper-1.10.0-ferrum-patched/src/proto/h2/server.rs` (run on
+  tests in `vendor/hyper-1.13.1-ferrum-patched/src/proto/h2/server.rs` (run on
   the vendored h2 by the `test-vendor-patches` `--lib ferrum_` pass) plus
   `tests/unit/gateway_core/frontend_h2_response_write_stall_tests.rs`. A
   client that never sends `WINDOW_UPDATE` parks the response pipe with an idle

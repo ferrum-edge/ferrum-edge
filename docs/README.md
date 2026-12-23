@@ -240,17 +240,8 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([patch](upstream-hyper-patches/008-h2-response-write-timeout/hyper-h2-response-write-timeout.patch))
 - 009 — [box the HTTP/2 client connection task](upstream-hyper-patches/009-h2-client-conn-task-box/README.md)
   ([patch](upstream-hyper-patches/009-h2-client-conn-task-box/hyper-h2-client-conn-task-box.patch))
-- 010 — [reset only the stream on HTTP/2 CONNECT with nonzero Content-Length](upstream-hyper-patches/010-h2-connect-content-length-stream-reset/README.md)
-  ([patch](upstream-hyper-patches/010-h2-connect-content-length-stream-reset/hyper-h2-connect-content-length-stream-reset.patch))
-- 011 — [flush HTTP/1 bytes buffered by the write re-check before yielding](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/README.md)
-  (upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143),
-  [patch](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/hyper-h1-flush-buffered-write-before-yield.patch))
-- 012 — [stop re-polling the HTTP/1 write side once the dispatcher is closing](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/README.md)
-  (upstream [hyperium/hyper#4086](https://github.com/hyperium/hyper/pull/4086),
-  [patch](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/hyper-h1-closing-dispatcher-releases-body.patch))
-- 013 — [cancel queued HTTP/2 requests before the client dispatcher ends](upstream-hyper-patches/013-h2-drain-dispatch-on-close/README.md)
-  (upstream [hyperium/hyper#4242](https://github.com/hyperium/hyper/pull/4242),
-  [patch](upstream-hyper-patches/013-h2-drain-dispatch-on-close/hyper-h2-drain-dispatch-on-close.patch))
+- 014 — [report a request waiting for an HTTP/2 stream by its stream's own outcome](upstream-hyper-patches/014-h2-parked-request-outcome/README.md)
+  ([patch](upstream-hyper-patches/014-h2-parked-request-outcome/hyper-h2-parked-request-outcome.patch))
 
 ### h2
 
@@ -265,9 +256,6 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
 
 ### hyper-util
 
-- 001 — [release an HTTP/1 sender once its dispatcher stops reading](upstream-hyper-util-patches/001-release-h1-sender-on-dispatch-close/README.md)
-  ([issue](upstream-hyper-util-patches/001-release-h1-sender-on-dispatch-close/issue.md),
-  [patch](upstream-hyper-util-patches/001-release-h1-sender-on-dispatch-close/hyper-util-release-h1-sender-on-dispatch-close.patch))
 - 002 — [forward the HTTP/2 response write-stall bound from the auto builder](upstream-hyper-util-patches/002-forward-h2-response-write-timeout/README.md)
   ([patch](upstream-hyper-util-patches/002-forward-h2-response-write-timeout/hyper-util-forward-h2-response-write-timeout.patch))
 

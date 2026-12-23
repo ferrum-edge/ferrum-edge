@@ -6,10 +6,12 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
+Deliberate fork, new with the move to hyper 1.13.1 and governed by the
 [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
-Owner: Ferrum Edge maintainers. The change has no Ferrum-specific surface and is
-suitable for upstream. The numbers 010–013 belonged to patches that
+No upstream thread covers it. Owner: Ferrum Edge maintainers. The change has no
+Ferrum-specific surface and is suitable for upstream, whose maintainers accept only
+[human-written](../../dependency-policy.md#deliberate-fork-policy-and-sla) reports, so
+this directory has no draft. The numbers 010–013 belonged to patches that
 [retired](../_retired/) with the move to hyper 1.13.1 and are not reused.
 
 ## The problem
