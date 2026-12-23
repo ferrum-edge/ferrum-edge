@@ -7,6 +7,7 @@
 //! (issue #4965, GHSA-2wrj-vq9m-75jg).
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use ferrum_edge::_test_support::{
     projected_dr_dispatch_changed_upstreams_for_test,
@@ -27,7 +28,7 @@ const NOT_CONTENT: &[&str] = &["/id", "/namespace", "/created_at", "/updated_at"
 /// its type accepts, so unrelated spellings are harmless.
 const ENUM_VALUES: &[&str] = &[
     "https", "udp", "multi", "stream", "strip", "global", "random", "tcp", "UPGRADE", "absent",
-    "all", "grpc", "IPv6", "consul", "retain", "sidecar", "DISABLE",
+    "all", "grpc", "IPv6", "consul", "retain", "ambient", "DISABLE",
 ];
 
 fn pointers(value: &Value, prefix: &str, out: &mut Vec<String>) {
@@ -620,4 +621,55 @@ fn projected_state_changes_still_rebuild_routes_and_balancers() {
             1
         );
     }
+}
+
+/// A delta computed before the publication lock may only be published when the
+/// configuration it was computed against is still the live one.
+#[test]
+fn prospective_delta_is_recomputed_when_the_base_was_replaced() {
+    let consumer: Consumer = row(&consumer_document());
+    let base = Arc::new(GatewayConfig {
+        consumers: vec![consumer.clone()],
+        ..Default::default()
+    });
+    let mut rotated = consumer.clone();
+    rotated.credentials.insert(
+        "keyauth".to_string(),
+        json!([{"key": "rotated-test-key-0123456789"}]),
+    );
+    let candidate = GatewayConfig {
+        consumers: vec![consumer],
+        ..Default::default()
+    };
+    // The candidate changes nothing against its base, but a concurrent writer
+    // published a rotated key that the candidate rolls back.
+    let concurrent = Arc::new(GatewayConfig {
+        consumers: vec![rotated],
+        ..Default::default()
+    });
+    let prospective = || Some(ConfigDelta::compute(&base, &candidate));
+
+    let delta = ConfigDelta::reuse_or_compute(prospective(), &base, &concurrent, &candidate);
+    assert_eq!(delta.modified_consumers.len(), 1);
+    let delta = ConfigDelta::reuse_or_compute(prospective(), &base, &base, &candidate);
+    assert!(delta.is_empty());
+
+    // An equal configuration in another allocation is not proof of identity,
+    // and no prospective delta means the candidate was replaced.
+    let equal_base = Arc::new((*base).clone());
+    let marker = || {
+        Some(ConfigDelta::compute(
+            &base,
+            &GatewayConfig {
+                consumers: Vec::new(),
+                ..Default::default()
+            },
+        ))
+    };
+    let delta = ConfigDelta::reuse_or_compute(marker(), &base, &equal_base, &candidate);
+    assert!(delta.is_empty());
+    let delta = ConfigDelta::reuse_or_compute(None, &base, &base, &candidate);
+    assert!(delta.is_empty());
+    let delta = ConfigDelta::reuse_or_compute(marker(), &base, &base, &candidate);
+    assert_eq!(delta.removed_consumer_ids.len(), 1);
 }

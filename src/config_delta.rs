@@ -16,6 +16,9 @@
 //! be classified as unchanged (GHSA-2wrj-vq9m-75jg). That fingerprint
 //! deliberately covers a resource's own persisted fields only — see
 //! `HasNamespacedIdAndTimestamp::persisted_content_changed`.
+//! Every retained row is compared on every apply, whatever the change contains;
+//! structurally equal rows skip the serialized comparison so that this stays
+//! cheap on a large configuration.
 //! Proxy/plugin association membership is compared directly because
 //! junction-table changes can arrive without advancing the owning proxy's
 //! timestamp.
