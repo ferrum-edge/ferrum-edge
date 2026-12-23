@@ -7564,6 +7564,45 @@ async fn exact_key_isolates_one_proxy_id_across_namespaces() {
     );
 }
 
+/// A global or proxy-group instance outlives an edit of the proxy, so an answer
+/// from the old backend path must not be replayed for the new one.
+#[tokio::test]
+async fn exact_key_binds_how_the_route_builds_the_backend_request() {
+    let plugin = make_plugin(json!({ "ttl_seconds": 300, "scope_by_consumer": false }));
+    let ctx_for = |proxy: &ferrum_edge::config::types::Proxy| {
+        partition_ctx(Some(Arc::new(proxy.clone())), "127.0.0.1", None, &[])
+    };
+
+    let mut blue = create_test_proxy();
+    blue.backend_path = Some("/blue".to_string());
+    partition_store(&plugin, &mut ctx_for(&blue)).await;
+    assert!(
+        partition_is_hit(&plugin, &mut ctx_for(&blue)).await,
+        "an unchanged route must still hit"
+    );
+
+    let mut green = blue.clone();
+    green.backend_path = Some("/green".to_string());
+    assert!(
+        !partition_is_hit(&plugin, &mut ctx_for(&green)).await,
+        "a changed backend_path must not replay the old path's answer"
+    );
+
+    let mut unstripped = blue.clone();
+    unstripped.strip_listen_path = !blue.strip_listen_path;
+    assert!(
+        !partition_is_hit(&plugin, &mut ctx_for(&unstripped)).await,
+        "a changed strip_listen_path must not replay the old path's answer"
+    );
+
+    let mut preserved = blue.clone();
+    preserved.preserve_host_header = !blue.preserve_host_header;
+    assert!(
+        !partition_is_hit(&plugin, &mut ctx_for(&preserved)).await,
+        "a changed preserve_host_header must not replay the old Host's answer"
+    );
+}
+
 /// The raw query is backend-visible and was entirely unbound.
 #[tokio::test]
 async fn exact_key_isolates_query_only_differences() {

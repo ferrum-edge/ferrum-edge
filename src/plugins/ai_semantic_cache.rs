@@ -3118,9 +3118,12 @@ fn append_identity_key_parts(
     // upstream/host/port/scheme, rewritten path, and authority, and frames the
     // unmatched-proxy case explicitly — the previous hand-rolled encoding
     // omitted the namespace entirely, so one proxy ID in two namespaces shared a
-    // partition.
+    // partition. The route's path assembly and `Host` policy are bound as well:
+    // a proxy-only reload can point the same proxy at another provider path
+    // while a global or proxy-group instance and its entries live on.
     let mut destination = PartitionHasher::new(AI_SEMANTIC_CACHE_DESTINATION_DOMAIN);
     replay_partition::append_destination_partition(&mut destination, ctx);
+    replay_partition::append_route_construction_partition(&mut destination, ctx);
     start_key_part(key_input, has_part);
     key_input.push_str("dst:");
     key_input.push_str(&destination.hex());

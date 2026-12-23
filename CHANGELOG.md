@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`ai_semantic_cache` no longer serves an answer from a route's old backend
+  path (#8232).** Its keys left out the matched proxy's `backend_path`,
+  `strip_listen_path` and `preserve_host_header`. An edit of one of these fields
+  keeps a global or proxy-group instance and its entries, and Redis entries
+  outlive any reload, so an answer stored before the edit could be served after
+  it. The keys now include the three fields, as those of `response_caching`
+  already did. Entries stored before the upgrade are not used again and expire
+  by their TTL.
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It

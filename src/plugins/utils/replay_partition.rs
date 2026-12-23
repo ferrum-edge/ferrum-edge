@@ -726,6 +726,31 @@ fn append_destination_partition_with(
     append_route_override_partition(hasher, ctx, bind_response_transform);
 }
 
+/// Append how the matched proxy builds the backend request: path assembly
+/// (`backend_path`, `strip_listen_path`) and the outbound `Host` policy
+/// (`preserve_host_header`).
+///
+/// [`append_destination_partition`] does not cover these. A proxy-only reload
+/// can change any of them without changing the proxy id, listen path, backend
+/// host/port/scheme, or plugins, and a retained *global* or proxy-group cache
+/// instance survives that rebuild. Without them, an entry stored for
+/// `/blue/items` keeps answering after the route assembles `/green/items`.
+///
+/// Every field is a borrowed value or a fixed-width scalar, so this adds no
+/// allocation to the lookup path. The labels are part of the stored
+/// `response_caching` key format.
+pub fn append_route_construction_partition(hasher: &mut PartitionHasher, ctx: &RequestContext) {
+    match ctx.matched_proxy.as_ref() {
+        Some(proxy) => {
+            hasher.bool_value("rc.proxy_construction", true);
+            hasher.optional_text("rc.backend_path", proxy.backend_path.as_deref());
+            hasher.bool_value("rc.strip_listen_path", proxy.strip_listen_path);
+            hasher.bool_value("rc.preserve_host_header", proxy.preserve_host_header);
+        }
+        None => hasher.bool_value("rc.proxy_construction", false),
+    }
+}
+
 /// Append the route-dispatch override dimension.
 ///
 /// Shared by both arms of [`append_destination_partition`] so an override is
