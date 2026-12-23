@@ -22,6 +22,7 @@
 
 use crate::time_compat::UtcTimestamp;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::config::db_backend::NamespacedResourceId;
 use crate::config::types::{Consumer, GatewayConfig, PluginConfig, PluginScope, Proxy, Upstream};
@@ -111,6 +112,25 @@ impl ConfigDelta {
             added_upstreams: diff_added(&old.upstreams, &new.upstreams),
             removed_upstream_ids: diff_removed_ids(&old.upstreams, &new.upstreams),
             modified_upstreams: diff_modified(&old.upstreams, &new.upstreams),
+        }
+    }
+
+    /// The delta from `current` to `new`, for a publisher that computed
+    /// `prospective` from `prospective_base` to the same `new` before it held
+    /// the publication lock.
+    ///
+    /// `prospective` is only valid while `prospective_base` is still the
+    /// published configuration, which `Arc` identity proves. The caller passes
+    /// `None` when it changed or replaced `new` after computing it.
+    pub fn reuse_or_compute(
+        prospective: Option<Self>,
+        prospective_base: &Arc<GatewayConfig>,
+        current: &Arc<GatewayConfig>,
+        new: &GatewayConfig,
+    ) -> Self {
+        match prospective {
+            Some(delta) if Arc::ptr_eq(prospective_base, current) => delta,
+            _ => Self::compute(current, new),
         }
     }
 

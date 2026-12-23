@@ -16803,11 +16803,11 @@ impl ProxyState {
                 &prospective_proxy_rebuilds,
                 prospective_delta.global_plugin_configs_changed,
             );
-        if country_mmdb_preload_required
+        let candidate_replaced = country_mmdb_preload_required
             || body_validator_descriptor_preload_required
             || ai_response_guard_descriptor_preload_required
-            || ai_transcript_audit_descriptor_preload_required
-        {
+            || ai_transcript_audit_descriptor_preload_required;
+        if candidate_replaced {
             new_config = match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
                 new_config,
                 crate::config::validation_pipeline::ValidationAction::Warn,
@@ -16824,6 +16824,9 @@ impl ProxyState {
                 }
             };
         }
+
+        // A replaced candidate is not the one the prospective delta describes.
+        let prospective_delta = (!candidate_replaced).then_some(prospective_delta);
 
         let candidate_mmdb_generation = new_config.validated_country_mmdb_generation;
         let topology_permit = if let Some((db, expected_epoch)) = database_topology_fence {
@@ -16855,7 +16858,12 @@ impl ProxyState {
             explicit_trust,
             &jwt_shared,
             |current| {
-                let delta = crate::config_delta::ConfigDelta::compute(&current.config, new_config);
+                let delta = crate::config_delta::ConfigDelta::reuse_or_compute(
+                    prospective_delta,
+                    &old_config,
+                    &current.config,
+                    new_config,
+                );
                 if delta.is_empty() {
                     // A concurrent writer can make the prospective delta above
                     // disappear after its off-thread MMDB generation was
