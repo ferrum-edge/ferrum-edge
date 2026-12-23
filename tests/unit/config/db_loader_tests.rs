@@ -4646,10 +4646,15 @@ fn mongo_standalone_route_bucket_candidates_scope_by_listen_port() {
         .expect("listen_path_bucket_candidates followed by another method");
     let body = &tail[..end];
     assert!(
-        body.contains("listen_port: Option<u16>")
-            && body.contains("i32::from(port)")
-            && body.contains("Bson::Null"),
+        body.contains("route_bucket_filter(namespace, listen_port, listen_path)"),
         "standalone Mongo bucket lookup must scope by listen_port:\n{body}"
+    );
+    // The pre-write and in-transaction checks must read the same bucket.
+    assert_eq!(
+        source
+            .matches("= route_bucket_filter(namespace, listen_port, listen_path);")
+            .count(),
+        3
     );
 }
 
