@@ -16028,9 +16028,9 @@ impl ProxyState {
         // the publish mirror and post-publish maintenance. Plain mutable locals
         // would force incompatible mutable/immutable captures across the two
         // `FnOnce` closures even though they never run concurrently.
+        let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
-        let stream_listeners_changed = std::cell::Cell::new(false);
         let projected_routes_changed_flag = std::cell::Cell::new(false);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
@@ -16867,9 +16867,9 @@ impl ProxyState {
         let mut applied_delta = None;
         // See `update_config` rustdoc nearby for why this is a `Cell` and not
         // a plain `let mut bool`.
+        let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
-        let stream_listeners_changed = std::cell::Cell::new(false);
         // Publish the candidate itself, not a second full copy of it: a
         // whole-config clone here held three generations of the config at
         // once during every reload (issue #6058).
