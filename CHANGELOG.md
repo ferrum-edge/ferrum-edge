@@ -62,6 +62,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the connections are busy: 7 to 9% more per request with 32 in flight, and 6
   to 10% with 64. A gateway already at its CPU limit lost 5 to 9% of its
   throughput in the same test.
+- **Batch writes and configuration polls against a large MongoDB config store
+  are faster.** A request that writes one proxy gains little (up to 7% with
+  26,000 proxies): most of its time goes to a check that still loads every proxy
+  and plugin configuration of the namespace.
+  - Creating or updating a consumer with an API key or an mTLS identity, or a
+    proxy or upstream with a name, checks that the value is unique. Those
+    checks did not use their indexes and read every document of that kind in
+    the namespace, so each write became slower as the namespace grew. They now
+    read at most one document. No index changes, and no migration is needed.
+  - The same applied to creating or updating a proxy that has a `listen_port`
+    and `hosts` but no `listen_path`: the route check read every proxy without a
+    `listen_path` in the namespace. It can now use the index on the port, which
+    helps when such proxies are spread over many ports.
+  - On a replica set, an incremental poll read changed resources one at a time.
+    It now reads up to 500 per query, in the same snapshot.
 
 ## [1.2.1] - 2026-12-23
 

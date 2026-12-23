@@ -25,7 +25,8 @@ use ferrum_edge::_test_support::{
     mongo_store_try_publish_reconnected_bundle_for_test, mtls_dns_policy_requires_consumer_load,
 };
 use ferrum_edge::config::db_backend::{
-    DatabaseBackend, MtlsDnsAdmissionUnavailable, incremental_fallback_reason,
+    DatabaseBackend, IncrementalBatchReadRejected, MtlsDnsAdmissionUnavailable,
+    incremental_fallback_reason, is_incremental_batch_read_rejected,
     is_incremental_full_reload_required, is_standalone_mongo_incremental_refusal,
 };
 use ferrum_edge::config::types::{GatewayConfig, PluginConfig, PluginScope};
@@ -3012,17 +3013,19 @@ fn mongo_query_index_and_transaction_correctness_invariants() {
         "load_full_consumers_opt_session must sort by `_id` to use (namespace, _id) index"
     );
 
-    // 2. Partial unique credential indexes use dotted paths, never $elemMatch.
+    // 2. Partial unique credential indexes need dotted paths, never
+    //    $elemMatch, and a query that repeats the index's `$type` filter.
     let keyauth = mongo_method("check_keyauth_key_unique(");
     assert!(
-        keyauth.contains(r#""credentials.keyauth.key": key"#) && !keyauth.contains("$elemMatch"),
-        "check_keyauth_key_unique must use dotted path to hit partial unique index"
+        keyauth.contains(r#""credentials.keyauth.key": partial_index_string_eq(key)"#)
+            && !keyauth.contains("$elemMatch"),
+        "check_keyauth_key_unique must use a typed dotted path to hit partial unique index"
     );
     let mtls = mongo_method("check_mtls_identity_unique(");
     assert!(
-        mtls.contains(r#""credentials.mtls_auth.identity": identity"#)
+        mtls.contains(r#""credentials.mtls_auth.identity": partial_index_string_eq(identity)"#)
             && !mtls.contains("$elemMatch"),
-        "check_mtls_identity_unique must use dotted path to hit partial unique index"
+        "check_mtls_identity_unique must use a typed dotted path to hit partial unique index"
     );
 
     // 3. Global change sequence sorts exact reverse of `(namespace: 1, sequence: 1)` + $first.
@@ -3110,10 +3113,20 @@ fn mongo_query_index_and_transaction_correctness_invariants() {
     );
     let point_load = mongo_method("load_change_ids_in_session(");
     assert!(
-        point_load.contains(".find_one(")
-            && point_load.contains(".session(")
-            && !point_load.contains("cursor.advance"),
-        "load_change_ids_in_session must use single-document find_one inside the session so multi-MiB documents never open a transactional getMore cursor"
+        point_load.contains("if chunk.len() > 1 {")
+            && point_load.contains(".find_one(")
+            && point_load.contains(".session("),
+        "load_change_ids_in_session must re-read ids missing from a batch with find_one in the same session, and read a lone id that way at once"
+    );
+    let id_batch = mongo_method("load_id_batch_in_session(");
+    assert!(
+        id_batch.contains(".limit(-i64::from(count))")
+            && id_batch.contains(".batch_size(count)")
+            && id_batch.contains(".session(")
+            && id_batch.contains(".batch()")
+            && id_batch.matches("StreamExt::next(").count() == 1
+            && !id_batch.contains(".advance("),
+        "load_id_batch_in_session must take exactly one reply from its cursor in the session, because reading on could send a transactional getMore"
     );
 
     // 10. mutate_deployment only classifies commit-phase errors as uncertain.
@@ -3209,6 +3222,23 @@ async fn standalone_incremental_refusal_is_typed_not_a_poll_failure() {
 
     let real_failure = anyhow::anyhow!("connection reset by peer");
     assert!(!is_standalone_mongo_incremental_refusal(&real_failure));
+}
+
+/// A refused batched read is its own category: pollers fall back to a full
+/// reload and log it at WARN, unlike the two designed full-reload paths.
+#[test]
+fn refused_batched_read_is_typed_apart_from_other_poll_failures() {
+    let error = anyhow::anyhow!("Command failed").context(IncrementalBatchReadRejected);
+    assert!(is_incremental_batch_read_rejected(&error));
+    assert_eq!(
+        incremental_fallback_reason(&error),
+        "batched read refused by the database"
+    );
+    assert!(!is_incremental_full_reload_required(&error));
+    assert!(!is_standalone_mongo_incremental_refusal(&error));
+
+    let real_failure = anyhow::anyhow!("connection reset by peer");
+    assert!(!is_incremental_batch_read_rejected(&real_failure));
 }
 
 /// Both pollers route the standalone refusal away from the WARN branch.
