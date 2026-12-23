@@ -283,6 +283,30 @@ Because the permit pools are per listener, some listeners have none, and the pro
 
 **`FERRUM_WEBSOCKET_MAX_CONNECTIONS_PER_IP`** — Caps those same upgraded sessions per resolved client IP so one source cannot consume the entire global budget, including over multiplexed H2/H3 Extended CONNECT. Default `0` disables the per-IP cap. Source IP follows the trusted-proxy walk: forwarding headers are ignored from untrusted peers.
 
+### HTTP/2 Request Frame Size
+
+`FERRUM_FRONTEND_H2_MAX_FRAME_SIZE` is the largest HTTP/2 frame a client may send. The default is 16 KiB. A larger value saves gateway CPU when clients upload large bodies over HTTP/2 or gRPC, but only for clients that use it, and only when the application passes the body in large pieces:
+
+- **Use larger frames when allowed:** Go `net/http`, grpc-java, and Rust clients built on hyper, including tonic.
+- **Stay at 16 KiB whatever the value:** Chrome, Firefox, curl, and grpc-go.
+
+Measured on hosted CI runners with a Rust client and a backend that echoes the body, as an average over bodies of 70 KiB to 5 MiB, compared with 16 KiB:
+
+| Value | HTTP/2 CPU per request | HTTP/2 requests/s | gRPC CPU per request | gRPC requests/s |
+|-------|------------------------|-------------------|----------------------|-----------------|
+| `65536` | -8% | +7% | -6% | +6% |
+| `131072` | -14% | +12% | -8% | +8% |
+
+The smallest of these bodies gain least: gRPC at 70 KiB saved 3% with `65536`. `262144` was at most 2 points better than `131072`; nothing above it was measured.
+
+A larger value has three costs:
+
+- **Slow links.** A small request that shares a connection with uploads can wait for one frame of each upload. With four uploads on one 100 Mbit/s connection, its median latency was 24 ms at 16 KiB, 40 ms at 64 KiB and 63 ms at 128 KiB for a client that keeps little unsent data in its socket and whose own link is the slow part. Otherwise it was 71, 85, and 85 to 96 ms. With one upload there was little difference. Without a link limit, on one machine, larger frames were quicker with four uploads.
+- **Memory.** A connection can hold one partly received frame. An unfinished header block can hold about seven frames: a client that did this on purpose used 126 KB per connection at 16 KiB and 1.1 MB at 128 KiB. Seven frames of 64 KiB are 448 KiB, and seven of 1 MiB are 7 MiB; a higher `FERRUM_MAX_HEADER_SIZE_BYTES` allows more. An upload whose backend reads slowly can also hold about two received frames, whatever the flow-control windows are: 128 such uploads are about 4 MiB at 16 KiB, 16 MiB at 64 KiB and 32 MiB at 128 KiB (calculated, not measured). Keep the default on listeners that untrusted clients can reach.
+- **Large headers.** A larger frame size can also lower the number of header frames a client may send. With `FERRUM_MAX_HEADER_SIZE_BYTES` above 112 KiB, a client that keeps to 16 KiB frames can then be disconnected for headers over about 112 KiB that the header limit allows.
+
+Leave the default unless uploads from such clients use a large share of the CPU. Then try `65536` first.
+
 ### Runtime Threading
 
 | Variable | Default | Description |
