@@ -1334,7 +1334,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "An h2 release containing hyperium/h2#903 (or another change that batches DATA frames into one write) is adopted, or Ferrum stops using h2. The assigned-send-capacity (003) and reset-origin (004) patches must also retire before removing the vendored crate.",
+        "trigger": "An h2 release containing hyperium/h2#903 (or another change that batches DATA frames into one write) is adopted, or Ferrum stops using h2. The assigned-send-capacity (003), reset-origin (004) and header-block-budget (005) patches must also retire before removing the vendored crate.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",
@@ -1405,6 +1405,38 @@
       },
       "regression_tests": [
         "tests/unit/gateway_core/client_abort_accounting_tests.rs (h2_local_protocol_reset_is_a_protocol_error_not_a_client_abort)"
+      ]
+    },
+    {
+      "id": "h2-005-header-block-budget",
+      "label": "h2 bounds a header block independently of the frame size",
+      "crate": "h2",
+      "vendored_version": "0.4.20",
+      "vendor_path": "vendor/h2-0.4.20-ferrum-patched",
+      "docs_path": "docs/upstream-h2-patches/005-header-block-budget/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "h2 limits a header block by a CONTINUATION frame count derived from the header list limit divided by the receive frame size, at least five. A larger frame size therefore multiplies the bytes a peer can leave in an unfinished header block (896 KiB at 128 KiB frames, 7 MiB at the backend pools' 1 MiB) and refuses blocks within a raised header limit that arrive in 16 KiB frames. The patch counts as for 16 KiB frames and bounds the block's payload bytes by the same amount. The 128 KiB default of FERRUM_FRONTEND_H2_MAX_FRAME_SIZE depends on it.",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "hyperium/h2",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "An h2 release bounds the bytes of a header block independently of the receive frame size and accepts a block within the header list limit in 16 KiB frames at every frame size, or Ferrum stops using h2.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "not_started",
+          "notes": null
+        }
+      },
+      "regression_tests": [
+        "vendor/h2-0.4.20-ferrum-patched (codec::framed_read::ferrum_header_block_budget_tests)",
+        "tests/unit/gateway_core/frontend_h2_frame_size_tests.rs",
+        "tests/unit/gateway_core/h2_client_builder_tests.rs (an_unfinished_response_header_block_is_refused_at_the_bound)"
       ]
     }
   ]

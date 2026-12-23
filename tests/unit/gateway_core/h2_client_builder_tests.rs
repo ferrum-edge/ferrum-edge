@@ -2,7 +2,7 @@
 //! constructs (`pool::hyper_h2_client_builder`): direct H2, gRPC, mesh mTLS and
 //! the nested-HBONE gRPC dial. hyper's `Builder` has no getters, but it derives
 //! `Debug` over its full HTTP/2 config, so most of these tests compare that
-//! rendering; the last three drive a real handshake over an in-memory transport.
+//! rendering; the last four drive a real handshake over an in-memory transport.
 //!
 //! Since issue #7071 every site gets the same wire settings, so the expected
 //! builder is the one the direct-H2 and gRPC pools always had. The structural
@@ -18,7 +18,12 @@ use http_body_util::Empty;
 use hyper::Request;
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
-use tokio::io::{AsyncReadExt, DuplexStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+use super::frontend_h2_admission_tests::h2_frame;
+use super::frontend_h2_frame_size_tests::{
+    ENHANCE_YOUR_CALM, HEADERS, SETTINGS, frame_head, read_frame, read_go_away,
+};
 
 fn debug(builder: &http2::Builder<TokioExecutor>) -> String {
     format!("{builder:?}")
@@ -376,4 +381,34 @@ async fn pool_keepalive_tears_down_a_silent_peer_while_idle() {
         "the pool must see the dead connection as closed"
     );
     silent_peer.abort();
+}
+
+/// The pools advertise 1 MiB frames, and h2 used to bound a response header
+/// block by a number of frames, whatever their size (h2 patch 005). A backend
+/// must not be able to make the gateway hold more of one than 112 KiB.
+#[tokio::test]
+async fn an_unfinished_response_header_block_is_refused_at_the_bound() {
+    let pool_config = PoolConfig::default();
+    assert_eq!(pool_config.http2_max_frame_size, 1_048_576);
+    let (client_io, mut backend) = tokio::io::duplex(1 << 16);
+    let (mut sender, connection) = hyper_h2_client_builder_for_test(&pool_config)
+        .handshake::<_, Empty<Bytes>>(TokioIo::new(client_io))
+        .await
+        .expect("client handshake");
+    let driver = tokio::spawn(connection);
+    let response = tokio::spawn(sender.send_request(get_request()));
+
+    let mut preface = vec![0; H2_PREFACE.len()];
+    let read = backend.read_exact(&mut preface).await;
+    read.expect("the client preface");
+    let settings = h2_frame(SETTINGS, 0, 0, &[]);
+    backend.write_all(&settings).await.expect("write SETTINGS");
+    while read_frame(&mut backend).await.kind != HEADERS {}
+
+    let headers = frame_head(HEADERS, 0, 131_072);
+    backend.write_all(&headers).await.expect("write HEADERS");
+    assert_eq!(read_go_away(&mut backend).await, ENHANCE_YOUR_CALM);
+    let response = response.await.expect("the request task must not panic");
+    assert!(response.is_err(), "the request must fail");
+    driver.abort();
 }

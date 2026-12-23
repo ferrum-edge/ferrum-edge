@@ -34,6 +34,8 @@ For **HTTP/1.1**, `max_buf_size` is set on the hyper HTTP/1.1 builder. This limi
 
 For **HTTP/2**, `max_header_list_size` is set via the hyper-util auto builder. This controls the maximum size of the HPACK-decoded header list. HTTP/2 clients exceeding this limit receive a protocol-level error.
 
+The encoded header block of one HTTP/2 request is bounded as well, across its `HEADERS` and `CONTINUATION` frames: 112 KiB for header limits below 80 KiB, and otherwise at least a quarter more than `FERRUM_MAX_HEADER_SIZE_BYTES` (352 KiB at 256 KiB). A client that announces more receives `GOAWAY` with `ENHANCE_YOUR_CALM`, as does one that splits the block into too many frames. Neither bound depends on `FERRUM_FRONTEND_H2_MAX_FRAME_SIZE`. The response headers of an HTTP/2 backend are bounded in the same way, whatever `FERRUM_POOL_HTTP2_MAX_FRAME_SIZE` is.
+
 ### Layer 2: Application Layer (header validation)
 
 After headers are parsed by hyper, the gateway validates:

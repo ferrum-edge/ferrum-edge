@@ -180,6 +180,7 @@ advisories against 0.4.20 manually.
 | `h2-001-coalesce-data-frame-writes` | `h2` | 0.4.20 | `FramedWrite` copies DATA payloads into its write buffer (up to about 64 KiB) so the frames staged in one `Prioritize` pass leave in one write | issue [hyperium/h2#902](https://github.com/hyperium/h2/issues/902), PR [hyperium/h2#903](https://github.com/hyperium/h2/pull/903) (third-party, open since 2026-05-05) | Ferrum Edge maintainers | Each DATA frame cost its own `writev`, peer wakeup and, over TLS, an extra 9-byte record; coalescing made HTTP/2 8–24% faster (gRPC 5–7%) (#5588) | An h2 release containing PR #903 (or another change that batches DATA frames into one write) is adopted, or Ferrum stops using h2; the assigned-send-capacity patch must also retire before dropping the crate | [docs/upstream-h2-patches/001-…](upstream-h2-patches/001-coalesce-data-frame-writes/README.md) |
 | `h2-003-assigned-send-capacity` | `h2` | 0.4.20 | `SendStream::capacity_and_assigned()`, `queued_send_state()`, `reset_if_no_capacity()`, and `reset_if_queued_stalled()`: atomic assigned-window/queue snapshots and lock-atomic stall-checked stream resets | **Deliberate fork** — no upstream filing yet ([policy](#deliberate-fork-policy-and-sla)) | Ferrum Edge maintainers | Hyper patch 005 needs unclaimed assigned window apart from the send buffer to avoid splitting large chunks (3–9% at 500 KiB–1 MiB on HTTP/2), and Hyper patch 008 relies on `queued_send_state()` plus lock-atomic stall resets for race-free response write timeouts | Co-retire with Hyper patches 005 and 008, or when an h2 release exposes equivalent assigned-window, queued-DATA state, and atomic stall-reset semantics | [docs/upstream-h2-patches/003-…](upstream-h2-patches/003-assigned-send-capacity/README.md) |
 | `h2-004-reset-origin` | `h2` | 0.4.20 | Read-only `SendResponse::reset_is_local()`: whether the reset or `GOAWAY` that closed a stream was local or the peer's | **Deliberate fork** — no upstream filing yet ([policy](#deliberate-fork-policy-and-sla)) | Ferrum Edge maintainers | `poll_reset` reports library-generated resets (a `content-length` overrun `PROTOCOL_ERROR`) like a peer `RST_STREAM`; Hyper patch 006 needs the initiator | Retire with Hyper patch 006, or when an h2 release exposes the reset initiator | [docs/upstream-h2-patches/004-…](upstream-h2-patches/004-reset-origin/README.md) |
+| `h2-005-header-block-budget` | `h2` | 0.4.20 | `FramedRead` counts `CONTINUATION` frames as if they were 16 KiB and bounds the payload bytes of one header block by the same amount, whatever the receive frame size, also while a frame is still arriving | **Deliberate fork** — no upstream filing yet ([policy](#deliberate-fork-policy-and-sla)) | Ferrum Edge maintainers | The count is the header limit divided by the frame size, at least five: at a 128 KiB frame size a client could hold 896 KiB of an unfinished header block, and a block within a raised header limit was refused in 16 KiB frames | An h2 release bounds header block bytes independently of the frame size and accepts a block within the header list limit in 16 KiB frames at every frame size | [docs/upstream-h2-patches/005-…](upstream-h2-patches/005-header-block-budget/README.md) |
 
 > Ownership note: `vendor/`, `deny.toml`, this doc, `docs/vendored-patch-lifecycle.json`,
 > `docs/upstream-*-patches/`, and the vendored-patch scripts are owned via
@@ -223,7 +224,7 @@ marked **Deliberate fork** (`upstream.filing: deliberate_fork_unfiled` in the
 lifecycle JSON): sqlx-core 001 and 003, reqwest 002–004, h3 002–004, both h3-quinn
 patches, the tungstenite / tokio-tungstenite extensions other than lossless
 takeover (tungstenite 002–006, tokio-tungstenite 004), dimpl 001–003, Hyper 002–010,
-h2 003–004, and hyper-util 001–002 (001 has upstream issue
+h2 003–005, and hyper-util 001–002 (001 has upstream issue
 [hyperium/hyper#4202](https://github.com/hyperium/hyper/issues/4202) but no
 upstream PR). These are not untracked TODOs; they are carried as
 **deliberate, time-boxed forks** and are governed as follows:
@@ -649,6 +650,15 @@ of the vendor copy and must keep passing after retirement:
   (hyperium/h2#965, released in h2 0.4.20) — upstream's budget regressions,
   run on the patched vendored crate with
   `cargo test --manifest-path vendor/h2-0.4.20-ferrum-patched/Cargo.toml --lib budget`.
+- An HTTP/2 header block may take the same number of encoded bytes and
+  `CONTINUATION` frames at every receive frame size, a refused frame is refused
+  from its head, and a block within the header list limit is accepted in 16 KiB
+  frames — the vendored h2 regressions
+  `codec::framed_read::ferrum_header_block_budget_tests`, which the same
+  `--lib budget` command selects, plus
+  `tests/unit/gateway_core/frontend_h2_frame_size_tests.rs` and
+  `tests/unit/gateway_core/h2_client_builder_tests.rs`
+  (`an_unfinished_response_header_block_is_refused_at_the_bound`).
 - An HBONE relay that ends on a socket error resets its CONNECT stream with
   `RST_STREAM(CONNECT_ERROR)`, while a normal close still ends it with
   `END_STREAM` (issue #5781) — the vendored hyper regressions

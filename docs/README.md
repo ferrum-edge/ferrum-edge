@@ -258,6 +258,8 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([patch](upstream-h2-patches/003-assigned-send-capacity/h2-assigned-send-capacity.patch))
 - 004 — [report whether a stream's reset was local or the peer's](upstream-h2-patches/004-reset-origin/README.md)
   ([patch](upstream-h2-patches/004-reset-origin/h2-reset-origin.patch))
+- 005 — [bound a header block independently of the frame size](upstream-h2-patches/005-header-block-budget/README.md)
+  ([patch](upstream-h2-patches/005-header-block-budget/h2-header-block-budget.patch))
 
 ### hyper-util
 

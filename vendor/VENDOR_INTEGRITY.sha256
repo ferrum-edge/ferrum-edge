@@ -154,7 +154,7 @@ b21623012e6c453d944b0342c515b631cfcbf30704c2621b291526b69c10724d  vendor/h2-0.4.
 5981f9df0b61ed7e098fb802b154f892401ceea00fd83cf43fc55b11a4dee303  vendor/h2-0.4.20-ferrum-patched/README.md
 5e762a292d9e97953c4985d785504f12c418672a8119ae09466f4bf7bd4c2c1a  vendor/h2-0.4.20-ferrum-patched/src/client.rs
 4384868a883fc21676888f61380ddf43cd15703bd6377b79d2eec2183e8edecf  vendor/h2-0.4.20-ferrum-patched/src/codec/error.rs
-f9020eef96af3158f54349e05e3f159b4840281e7ed19d037f8415306271726b  vendor/h2-0.4.20-ferrum-patched/src/codec/framed_read.rs
+3bda0dd1e5782f0f234083016b7a398583da0c11b726aba697b43b2cc6b6097c  vendor/h2-0.4.20-ferrum-patched/src/codec/framed_read.rs
 9e634d75a9701dfe33c77ae500e82822242567a0c5bc1d62e13f43448c40e476  vendor/h2-0.4.20-ferrum-patched/src/codec/framed_write.rs
 7cfd67434af9b3730e961b9368d304188eab37f5786d3746cb204d178ef0c6b2  vendor/h2-0.4.20-ferrum-patched/src/codec/mod.rs
 b05dc52f36a29b29b1b3e0705a3f1ecf102a89896e173356f3e5fb1165dd6090  vendor/h2-0.4.20-ferrum-patched/src/error.rs
