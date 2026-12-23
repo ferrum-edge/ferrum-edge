@@ -171,6 +171,9 @@ impl Drop for IsolatedSqlDatabase {
         // MySQL rejects DROP DATABASE while sessions still hold the schema;
         // gateway Drop kills the child, but server-side cleanup can lag briefly.
         // Postgres uses WITH (FORCE); MySQL gets a short sync retry loop.
+        // A failed assertion can also leave an in-process store's transaction
+        // open while this runs. MySQL would wait a year for its metadata lock,
+        // so bound that wait: the test must fail, not hang.
         let attempts = match self.kind {
             IsolatedSqlKind::Postgres => 1,
             IsolatedSqlKind::Mysql => 5,
@@ -203,7 +206,10 @@ impl Drop for IsolatedSqlDatabase {
                         "mysql",
                         &format!("-u{}", self.user),
                         "-e",
-                        &format!("DROP DATABASE IF EXISTS `{}`;", self.db_name),
+                        &format!(
+                            "SET SESSION lock_wait_timeout = 2; DROP DATABASE IF EXISTS `{}`;",
+                            self.db_name
+                        ),
                     ])
                     .output(),
             };
