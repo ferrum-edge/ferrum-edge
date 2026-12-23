@@ -16599,8 +16599,7 @@ impl ProxyState {
         }
 
         // Patch the stored GatewayConfig: clone current, apply mutations, store.
-        // Hold the pre-mutation snapshot so we can interrogate removed proxies'
-        // `dispatch_kind` after `new_config.proxies` has had them retained-out.
+        // Keep the snapshot this candidate starts from.
         let old_config = self.config.load_full();
         let mut new_config = (*old_config).clone();
         // Merge onto the plugin list as the source delivered it, not onto the

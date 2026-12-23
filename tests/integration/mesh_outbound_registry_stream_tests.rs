@@ -223,7 +223,7 @@ async fn spawn_udp_echo_backend(
 /// bind-drop-rebind race or timeout (retried by the outer loop).
 async fn try_spawn_tcp_listener(
     listen_port: u16,
-    backend_port: u16,
+    proxy: Proxy,
     enforcement: SharedMeshOutboundEnforcement,
 ) -> Result<
     (
@@ -234,7 +234,6 @@ async fn try_spawn_tcp_listener(
     ),
     String,
 > {
-    let proxy = tcp_proxy(listen_port, backend_port);
     let gateway_config = GatewayConfig {
         version: "1".to_string(),
         proxies: vec![proxy],
@@ -360,6 +359,23 @@ async fn spawn_tcp_listener_with_retry(
     tokio::task::JoinHandle<Result<(), anyhow::Error>>,
     Arc<TcpProxyMetrics>,
 ) {
+    spawn_tcp_listener_for_proxy_with_retry(
+        |listen_port| tcp_proxy(listen_port, backend_port),
+        enforcement_for_port,
+    )
+    .await
+}
+
+/// [`spawn_tcp_listener_with_retry`] for a proxy that the caller builds.
+async fn spawn_tcp_listener_for_proxy_with_retry(
+    proxy_for_port: impl Fn(u16) -> Proxy,
+    enforcement_for_port: impl Fn(u16) -> SharedMeshOutboundEnforcement,
+) -> (
+    u16,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<Result<(), anyhow::Error>>,
+    Arc<TcpProxyMetrics>,
+) {
     let mut last_port = 0u16;
     let mut last_error = String::from("no listener error recorded");
     for attempt in 1..=MAX_GATEWAY_ATTEMPTS {
@@ -368,7 +384,7 @@ async fn spawn_tcp_listener_with_retry(
         last_port = frontend_port;
         match try_spawn_tcp_listener(
             frontend_port,
-            backend_port,
+            proxy_for_port(frontend_port),
             enforcement_for_port(frontend_port),
         )
         .await
@@ -555,11 +571,89 @@ async fn tcp_skips_enforcement_when_listener_not_in_capture_ports() {
     let _ = tokio::time::timeout(TEST_TIMEOUT, join).await;
 }
 
+// ── A listener whose proxy is no longer a stream proxy ────────────────────
+
+/// `proxy` after an edit that makes it an HTTP proxy with the same backend.
+fn edited_into_http(mut proxy: Proxy) -> Proxy {
+    proxy.backend_scheme = Some(BackendScheme::Http);
+    proxy.dispatch_kind = DispatchKind::from(BackendScheme::Http);
+    proxy.listen_port = None;
+    proxy.listen_path = Some("/".to_string());
+    proxy
+}
+
+/// Between a reload and the reconcile that closes the port, the listener of a
+/// proxy that became HTTP must not relay raw TCP to the HTTP backend.
+#[tokio::test]
+async fn tcp_listener_refuses_a_proxy_that_became_http() {
+    let backend_listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("backend bind");
+    let backend_port = backend_listener.local_addr().expect("backend addr").port();
+    let accept_counter = Arc::new(AtomicU64::new(0));
+    let _backend = spawn_tcp_echo_backend(backend_listener, accept_counter.clone()).await;
+
+    let (listen_port, shutdown_tx, join, _metrics) = spawn_tcp_listener_for_proxy_with_retry(
+        |port| edited_into_http(tcp_proxy(port, backend_port)),
+        |_| ferrum_edge::modes::mesh::outbound_enforcement::empty_slot(),
+    )
+    .await;
+
+    let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, listen_port))
+        .await
+        .expect("connect to gateway");
+    let _ = stream.write_all(b"hello").await;
+    let mut echoed = Vec::new();
+    // A reset is as good as an orderly close here.
+    let _ = tokio::time::timeout(TEST_TIMEOUT, stream.read_to_end(&mut echoed))
+        .await
+        .expect("the gateway must close the connection");
+    assert!(echoed.is_empty(), "relayed to an HTTP backend: {echoed:?}");
+    assert_eq!(accept_counter.load(Ordering::Relaxed), 0);
+
+    shutdown_tx.send(true).expect("shutdown");
+    let _ = tokio::time::timeout(TEST_TIMEOUT, join).await;
+}
+
+/// The UDP side of [`tcp_listener_refuses_a_proxy_that_became_http`].
+#[tokio::test]
+async fn udp_listener_refuses_a_proxy_that_became_http() {
+    let backend_socket = Arc::new(
+        UdpSocket::bind_test("127.0.0.1:0")
+            .await
+            .expect("backend bind"),
+    );
+    let backend_port = backend_socket.local_addr().expect("backend addr").port();
+    let backend_bytes = Arc::new(AtomicU64::new(0));
+    let _backend = spawn_udp_echo_backend(backend_socket, backend_bytes.clone()).await;
+
+    let (listen_port, shutdown_tx, join) = spawn_udp_listener_for_proxy_with_retry(
+        |port| edited_into_http(udp_proxy(port, backend_port)),
+        |_| ferrum_edge::modes::mesh::outbound_enforcement::empty_slot(),
+    )
+    .await;
+
+    let client = UdpSocket::bind_test("127.0.0.1:0")
+        .await
+        .expect("client bind");
+    client
+        .send_to(b"ping", (Ipv4Addr::LOCALHOST, listen_port))
+        .await
+        .expect("send");
+    let mut buf = [0u8; 64];
+    let read = tokio::time::timeout(Duration::from_millis(500), client.recv_from(&mut buf)).await;
+    assert!(read.is_err(), "relayed a datagram to an HTTP backend");
+    assert_eq!(backend_bytes.load(Ordering::Relaxed), 0);
+
+    shutdown_tx.send(true).expect("shutdown");
+    let _ = tokio::time::timeout(TEST_TIMEOUT, join).await;
+}
+
 // ── UDP enforcement ───────────────────────────────────────────────────────
 
 async fn try_spawn_udp_listener(
     listen_port: u16,
-    backend_port: u16,
+    proxy: Proxy,
     enforcement: SharedMeshOutboundEnforcement,
 ) -> Result<
     (
@@ -569,7 +663,6 @@ async fn try_spawn_udp_listener(
     ),
     String,
 > {
-    let proxy = udp_proxy(listen_port, backend_port);
     let gateway_config = GatewayConfig {
         version: "1".to_string(),
         proxies: vec![proxy],
@@ -674,6 +767,22 @@ async fn spawn_udp_listener_with_retry(
     watch::Sender<bool>,
     tokio::task::JoinHandle<Result<(), anyhow::Error>>,
 ) {
+    spawn_udp_listener_for_proxy_with_retry(
+        |listen_port| udp_proxy(listen_port, backend_port),
+        enforcement_for_port,
+    )
+    .await
+}
+
+/// [`spawn_udp_listener_with_retry`] for a proxy that the caller builds.
+async fn spawn_udp_listener_for_proxy_with_retry(
+    proxy_for_port: impl Fn(u16) -> Proxy,
+    enforcement_for_port: impl Fn(u16) -> SharedMeshOutboundEnforcement,
+) -> (
+    u16,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<Result<(), anyhow::Error>>,
+) {
     let mut last_port = 0u16;
     let mut last_error = String::from("no listener error recorded");
     for attempt in 1..=MAX_GATEWAY_ATTEMPTS {
@@ -682,7 +791,7 @@ async fn spawn_udp_listener_with_retry(
         last_port = frontend_port;
         match try_spawn_udp_listener(
             frontend_port,
-            backend_port,
+            proxy_for_port(frontend_port),
             enforcement_for_port(frontend_port),
         )
         .await
