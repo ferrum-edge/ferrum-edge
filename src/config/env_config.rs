@@ -2409,7 +2409,7 @@ pub struct EnvConfig {
     pub db_rejected_delta_backoff_initial_seconds: u64,
     /// Database-mode maximum rejected-delta retry backoff, in seconds.
     pub db_rejected_delta_backoff_max_seconds: u64,
-    /// Database-mode number of identical rejected deltas before the poller
+    /// Number of identical rejected deltas, in database and CP mode, before the poller
     /// attempts an authoritative primary-backed full reload.
     pub db_rejected_delta_full_reload_threshold: u64,
     pub db_tls_mode: Option<DbTlsMode>,
