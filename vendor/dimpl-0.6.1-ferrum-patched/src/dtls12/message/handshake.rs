@@ -181,7 +181,21 @@ impl Handshake {
             return Err(crate::Error::ParseIncomplete);
         }
 
-        // If transcript is provided, write the handshake header + body before parsing
+        // The fragments stay handled when parsing fails, so that a retransmission
+        // can take their place. Nothing of the message is in the transcript then.
+        let (rest, body) = Body::parse(buffer, 0, first_handshake.header.msg_type, cipher_suite)?;
+
+        if !rest.is_empty()
+            && first_handshake
+                .header
+                .msg_type
+                .rejects_trailing_body_bytes()
+        {
+            debug!("Defragmentation failed. Body::parse() did not consume the entire buffer");
+            return Err(crate::Error::ParseIncomplete);
+        }
+
+        // If transcript is provided, write the handshake header + body after parsing succeeds.
         if let Some(transcript) = transcript {
             transcript.push(first_handshake.header.msg_type.as_u8());
             transcript.extend_from_slice(&first_handshake.header.length.to_be_bytes()[1..]);
@@ -190,13 +204,6 @@ impl Handshake {
             transcript.extend_from_slice(&0u32.to_be_bytes()[1..]);
             transcript.extend_from_slice(&first_handshake.header.length.to_be_bytes()[1..]);
             transcript.extend_from_slice(&buffer[..first_handshake.header.length as usize]);
-        }
-
-        let (rest, body) = Body::parse(buffer, 0, first_handshake.header.msg_type, cipher_suite)?;
-
-        if !rest.is_empty() && first_handshake.header.msg_type == MessageType::Finished {
-            debug!("Defragmentation failed. Body::parse() did not consume the entire buffer");
-            return Err(crate::Error::ParseIncomplete);
         }
 
         let handshake = Handshake {
@@ -350,6 +357,10 @@ impl MessageType {
             MessageType::Finished => 20,
             MessageType::Unknown(value) => *value,
         }
+    }
+
+    fn rejects_trailing_body_bytes(&self) -> bool {
+        !matches!(self, MessageType::Unknown(_))
     }
 
     pub fn parse(input: &[u8]) -> IResult<&[u8], MessageType> {
@@ -664,5 +675,44 @@ mod tests {
         assert_eq!(parsed, handshake);
 
         assert!(rest.is_empty());
+    }
+
+    #[test]
+    fn failed_defragment_parse_discards_candidate_without_writing_transcript() {
+        // Cut the last cipher suite in half.
+        let mut body = MESSAGE[12..].to_vec();
+        body[38] = 0;
+        body[39] = 3;
+
+        assert_discarded(MessageType::ClientHello, &body);
+    }
+
+    #[test]
+    fn known_body_rejects_trailing_bytes() {
+        assert_discarded(MessageType::HelloRequest, &[0]);
+    }
+
+    fn assert_discarded(msg_type: MessageType, body: &[u8]) {
+        let handshake = Handshake::new(
+            msg_type,
+            body.len() as u32,
+            0,
+            0,
+            body.len() as u32,
+            Body::Fragment(0..body.len()),
+        );
+
+        let mut defragmented_buffer = Buf::new();
+        let mut transcript = Buf::new();
+        let result = Handshake::defragment(
+            std::iter::once((&handshake, body)),
+            &mut defragmented_buffer,
+            None,
+            Some(&mut transcript),
+        );
+
+        assert!(result.is_err());
+        assert!(handshake.is_handled());
+        assert!(transcript.is_empty());
     }
 }

@@ -1,18 +1,22 @@
 //! What the DTLS engine does with records it cannot use.
 //!
 //! Each test drives two `dimpl::Dtls` endpoints in memory and puts extra or
-//! rewritten records next to the genuine ones. A record that is malformed, out of
-//! phase or repeated must be dropped or reported as an error; it must never stop
-//! the process, reach the application, or keep the genuine session from working.
+//! rewritten records next to the genuine ones, or leaves some out. A record that
+//! is malformed, out of phase or repeated must be dropped or reported as an error;
+//! it must never stop the process, reach the application, or keep the genuine
+//! session from working. The last group of tests runs both endpoints on a simulated
+//! clock and checks that whatever is lost on the way is sent again.
 //!
 //! The engine is the vendored one. `docs/upstream-dimpl-patches/003-record-handling/`
 //! describes the changes these tests cover.
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dimpl::certificate::generate_self_signed_certificate;
+use dimpl::crypto::NamedGroup;
 use dimpl::{Config, ConfigBuilder, Dtls, DtlsCertificateChain, Output};
 use ferrum_edge::_test_support::{
     dtls_output_buf_size_for_test, dtls_packet_error_is_droppable_for_test,
@@ -30,7 +34,9 @@ const ACK: u8 = 26;
 
 const CLIENT_HELLO: u8 = 1;
 const SERVER_HELLO: u8 = 2;
+const CERTIFICATE: u8 = 11;
 const CERTIFICATE_REQUEST: u8 = 13;
+const CLIENT_KEY_EXCHANGE: u8 = 16;
 const FINISHED: u8 = 20;
 
 const EXT_SUPPORTED_GROUPS: u16 = 10;
@@ -54,6 +60,21 @@ enum Version {
 }
 
 const VERSIONS: [Version; 2] = [Version::Dtls12, Version::Dtls13];
+
+/// Client and server versions that can connect. Ferrum's own endpoints are `Auto`.
+const ENDPOINTS: [(Version, Version); 4] = [
+    (Version::Dtls12, Version::Dtls12),
+    (Version::Dtls13, Version::Dtls13),
+    (Version::Auto, Version::Auto),
+    (Version::Auto, Version::Dtls12),
+];
+
+/// How long a handshake may take when something is lost once. The engine itself
+/// gives up after 40 seconds.
+const RECOVERY: Duration = Duration::from_secs(5);
+
+/// Long enough for every timer of a handshake to have run out.
+const LONG_AFTER: Duration = Duration::from_secs(300);
 
 fn config_builder() -> ConfigBuilder {
     Config::builder().use_server_cookie(false)
@@ -128,13 +149,18 @@ impl Endpoint {
         self.poll_into(OUTPUT_BUFFER)
     }
 
-    /// Run one poll cycle and return the datagrams to send.
     fn poll_into(&mut self, buffer_size: usize) -> Vec<Vec<u8>> {
+        self.poll_cycle(buffer_size).0
+    }
+
+    /// Run one poll cycle. Returns the datagrams to send and when the engine wants
+    /// its timers to run next.
+    fn poll_cycle(&mut self, buffer_size: usize) -> (Vec<Vec<u8>>, Instant) {
         let mut buf = vec![0; buffer_size];
         let mut datagrams = Vec::new();
         loop {
             match self.dtls.poll_output(&mut buf) {
-                Output::Timeout(_) => return datagrams,
+                Output::Timeout(deadline) => return (datagrams, deadline),
                 Output::Packet(datagram) => datagrams.push(datagram.to_vec()),
                 Output::Connected => self.connected = true,
                 Output::ApplicationData(data) => self.app_data.push(data.to_vec()),
@@ -143,6 +169,12 @@ impl Endpoint {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Client,
+    Server,
 }
 
 struct Pair {
@@ -154,10 +186,15 @@ struct Pair {
 
 impl Pair {
     fn new(version: Version) -> Self {
+        Self::with_config(version, version, config_builder())
+    }
+
+    fn with_config(client: Version, server: Version, config: ConfigBuilder) -> Self {
         let now = Instant::now();
+        let config = Arc::new(config.build().expect("build config"));
         Self {
-            client: Endpoint::client(version, now),
-            server: Endpoint::server(version, now),
+            client: Endpoint::new(client, true, config.clone(), certificate_chain(1), now),
+            server: Endpoint::new(server, false, config, certificate_chain(1), now),
             now,
             sent_by_client: Vec::new(),
         }
@@ -199,8 +236,90 @@ impl Pair {
         );
     }
 
+    /// Deliver what both sides send until they are quiet. `network` sees every
+    /// flight, which is what one side sends in one poll cycle, and can take
+    /// datagrams out of it. Returns when each side wants its timers to run next.
+    fn settle(&mut self, network: &mut impl FnMut(Side, &mut Vec<Vec<u8>>)) -> (Instant, Instant) {
+        loop {
+            let (mut from_client, client_deadline) = self.client.poll_cycle(OUTPUT_BUFFER);
+            let (mut from_server, server_deadline) = self.server.poll_cycle(OUTPUT_BUFFER);
+            if from_client.is_empty() && from_server.is_empty() {
+                return (client_deadline, server_deadline);
+            }
+            for (side, flight, receiver) in [
+                (Side::Client, &mut from_client, &mut self.server),
+                (Side::Server, &mut from_server, &mut self.client),
+            ] {
+                if !flight.is_empty() {
+                    network(side, flight);
+                }
+                for datagram in flight.iter() {
+                    receiver.deliver(datagram);
+                }
+            }
+        }
+    }
+
+    /// Let the clock run to `end`. As in Ferrum's session drivers, the timers of a
+    /// side run only at the deadlines it asks for.
+    fn run_until(&mut self, end: Instant, network: &mut impl FnMut(Side, &mut Vec<Vec<u8>>)) {
+        let mut wakes_at_this_instant = 0;
+        loop {
+            let (client_deadline, server_deadline) = self.settle(network);
+            let next = client_deadline.min(server_deadline);
+            if next > end {
+                self.now = end;
+                return;
+            }
+            if next > self.now {
+                self.now = next;
+                wakes_at_this_instant = 0;
+            } else {
+                wakes_at_this_instant += 1;
+            }
+            assert!(
+                wakes_at_this_instant < 20,
+                "the engine asks for a timer call again without time passing"
+            );
+            if client_deadline <= self.now {
+                self.client.tick(self.now);
+            }
+            if server_deadline <= self.now {
+                self.server.tick(self.now);
+            }
+        }
+    }
+
+    /// Connect over `network`, and check that the session lives on after it.
+    fn connect_over(&mut self, network: &mut impl FnMut(Side, &mut Vec<Vec<u8>>)) {
+        self.run_until(self.now + RECOVERY, network);
+        assert!(
+            self.client.connected && self.server.connected,
+            "the handshake must recover: client {}, server {}",
+            self.client.connected,
+            self.server.connected
+        );
+        self.exchange_without_timers("connected");
+        self.run_until(self.now + LONG_AFTER, network);
+        self.exchange_without_timers("much later");
+    }
+
     /// Send one message each way and check that it is the next one to arrive.
     fn exchange(&mut self, message: &str) {
+        self.exchange_with(message, |pair| {
+            pair.round(&[]);
+            pair.round(&[]);
+        });
+    }
+
+    /// Like `exchange`, but does not run any timer.
+    fn exchange_without_timers(&mut self, message: &str) {
+        self.exchange_with(message, |pair| {
+            pair.settle(&mut |_, _| {});
+        });
+    }
+
+    fn exchange_with(&mut self, message: &str, deliver: impl FnOnce(&mut Self)) {
         let (at_client, at_server) = (self.client.app_data.len(), self.server.app_data.len());
         for endpoint in [&mut self.client, &mut self.server] {
             endpoint
@@ -208,8 +327,7 @@ impl Pair {
                 .send_application_data(message.as_bytes())
                 .expect("send application data");
         }
-        self.round(&[]);
-        self.round(&[]);
+        deliver(self);
         assert_eq!(self.client.app_data[at_client..], [message.as_bytes()]);
         assert_eq!(self.server.app_data[at_server..], [message.as_bytes()]);
     }
@@ -267,6 +385,33 @@ fn split_records(mut datagram: &[u8]) -> Vec<Vec<u8>> {
         datagram = rest;
     }
     records
+}
+
+/// Where a datagram that starts with a hello has the length of its session id.
+/// Before it are the record and handshake headers, the version and the random.
+const HELLO_SESSION_ID: usize = 13 + 12 + 34;
+
+/// Where a datagram that starts with a hello has the payload of an extension.
+fn extension_payload(datagram: &[u8], wanted: u16) -> Option<usize> {
+    let u16_at = |at: usize| u16::from_be_bytes([datagram[at], datagram[at + 1]]);
+    let mut at = HELLO_SESSION_ID;
+    at += 1 + usize::from(datagram[at]);
+    if datagram[13] == CLIENT_HELLO {
+        at += 1 + usize::from(datagram[at]); // cookie
+        at += 2 + usize::from(u16_at(at)); // cipher suites
+        at += 1 + usize::from(datagram[at]); // compression methods
+    } else {
+        at += 2 + 1; // cipher suite and compression method
+    }
+    let end = at + 2 + usize::from(u16_at(at));
+    at += 2;
+    while at < end {
+        if u16_at(at) == wanted {
+            return Some(at + 4);
+        }
+        at += 4 + usize::from(u16_at(at + 2));
+    }
+    None
 }
 
 fn is_plaintext_handshake(record: &[u8]) -> bool {
@@ -902,8 +1047,8 @@ fn a_long_certificate_chain_is_sent_in_as_many_records_as_it_needs() {
     }
 }
 
-#[test]
-fn a_server_resends_its_lost_final_flight() {
+/// A DTLS 1.2 pair in which only the server has completed the handshake.
+fn pair_without_the_final_flight() -> Pair {
     let mut pair = Pair::new(Version::Dtls12);
     for _ in 0..40 {
         if pair.server.connected {
@@ -924,6 +1069,12 @@ fn a_server_resends_its_lost_final_flight() {
         pair.now += Duration::from_millis(10);
     }
     assert!(pair.server.connected && !pair.client.connected);
+    pair
+}
+
+#[test]
+fn a_server_resends_its_lost_final_flight() {
+    let mut pair = pair_without_the_final_flight();
 
     // The client repeats its own flight, starting with a plaintext message.
     pair.now += Duration::from_secs(5);
@@ -956,4 +1107,679 @@ fn a_repeated_handshake_message_is_not_answered_after_the_handshake() {
         );
         pair.exchange("after");
     }
+}
+
+#[test]
+fn a_server_keeps_answering_a_client_that_misses_its_final_flight() {
+    let mut pair = pair_without_the_final_flight();
+    let mut answer = Vec::new();
+    for attempt in 1..=3 {
+        pair.now += Duration::from_secs(8);
+        pair.client.tick(pair.now);
+        pair.server.tick(pair.now);
+        for datagram in pair.client.poll() {
+            pair.server.deliver(&datagram);
+        }
+        answer = pair.server.poll();
+        assert!(!answer.is_empty(), "attempt {attempt} must be answered");
+        pair.server.tick(pair.now);
+    }
+
+    // Only the last answer arrives.
+    for datagram in &answer {
+        pair.client.deliver(datagram);
+    }
+    pair.connect(|_| Vec::new());
+    pair.exchange("connected");
+}
+
+#[test]
+fn a_repeated_client_hello_is_answered_once_until_a_timer_runs_out() {
+    for version in VERSIONS {
+        let mut pair = Pair::new(version);
+        pair.client.tick(pair.now);
+        pair.server.tick(pair.now);
+        let hello = pair.client.poll();
+        for datagram in &hello {
+            pair.server.deliver(datagram);
+        }
+        assert!(!pair.server.poll().is_empty());
+        pair.server.tick(pair.now);
+
+        let mut answers = 0;
+        for _ in 0..20 {
+            for datagram in &hello {
+                pair.server.deliver(datagram);
+            }
+            answers += usize::from(!pair.server.poll().is_empty());
+            pair.server.tick(pair.now);
+        }
+        assert_eq!(answers, 1, "{version:?}");
+
+        // The server still repeats its flight when its own timer runs out.
+        pair.server.tick(pair.now + Duration::from_secs(5));
+        assert!(!pair.server.poll().is_empty(), "{version:?}");
+    }
+}
+
+#[test]
+fn a_gap_in_a_flight_does_not_spin_the_timers() {
+    const LOST: usize = 1;
+
+    let config = config_builder().mtu(220);
+    let mut pair = Pair::with_config(Version::Dtls13, Version::Dtls13, config);
+    let mut sent_by_server = 0;
+    // `run_until` checks that time passes between the timer calls.
+    pair.connect_over(&mut |side, flight: &mut Vec<Vec<u8>>| {
+        if side == Side::Server {
+            if sent_by_server == 0 {
+                assert!(
+                    flight.len() > LOST + 1,
+                    "the flight continues after the gap"
+                );
+                flight.remove(LOST);
+            }
+            sent_by_server += 1;
+        }
+    });
+}
+
+#[test]
+fn messages_far_ahead_of_the_handshake_do_not_block_it() {
+    // More than the receive queue holds, and further ahead than any flight.
+    let far_ahead: Vec<Vec<u8>> = (0..40)
+        .map(|index: u16| handshake_record(CERTIFICATE, index.into(), 100 + index, &[0; 10]))
+        .collect();
+
+    for (client_version, server_version) in [
+        (Version::Dtls12, Version::Dtls12),
+        (Version::Dtls13, Version::Dtls13),
+        (Version::Dtls12, Version::Auto),
+        (Version::Dtls13, Version::Auto),
+    ] {
+        let mut pair = Pair::new(client_version);
+        pair.server = Endpoint::server(server_version, pair.now);
+        pair.connect(|round| {
+            if round == 0 {
+                far_ahead.clone()
+            } else {
+                Vec::new()
+            }
+        });
+        pair.exchange("connected");
+    }
+}
+
+#[test]
+fn a_full_receive_queue_makes_room_for_the_client_hello() {
+    // Pieces of the message after the ClientHello.
+    let next_message: Vec<Vec<u8>> = (0..40)
+        .map(|index: u16| {
+            let mut fragment = vec![CERTIFICATE, 0, 0x10, 0, 0, 1, 0];
+            fragment.extend_from_slice(&(index * 10).to_be_bytes());
+            fragment.extend_from_slice(&[0, 0, 10]);
+            fragment.extend_from_slice(&[0; 10]);
+            record(HANDSHAKE, 0, index.into(), &fragment)
+        })
+        .collect();
+    let change_cipher_spec: Vec<Vec<u8>> = (0..40)
+        .map(|index| record(CHANGE_CIPHER_SPEC, 0, index, &[1]))
+        .collect();
+
+    for (server_version, early) in [
+        (Version::Dtls12, &next_message),
+        (Version::Dtls12, &change_cipher_spec),
+        (Version::Auto, &change_cipher_spec),
+    ] {
+        let mut pair = Pair::new(Version::Dtls12);
+        // This server asks for a cookie, and then starts with an empty queue.
+        let config = Arc::new(Config::builder().build().expect("build config"));
+        pair.server = Endpoint::new(
+            server_version,
+            false,
+            config,
+            certificate_chain(1),
+            pair.now,
+        );
+        pair.server.tick(pair.now);
+        for datagram in early {
+            pair.server.deliver(datagram);
+        }
+        assert!(pair.server.poll().is_empty());
+
+        pair.connect(|_| Vec::new());
+        pair.exchange("connected");
+    }
+}
+
+/// Send one message and return the datagram that carries it.
+fn seal(endpoint: &mut Endpoint, message: &[u8]) -> Vec<u8> {
+    endpoint
+        .dtls
+        .send_application_data(message)
+        .expect("send application data");
+    let datagrams = endpoint.poll();
+    assert_eq!(datagrams.len(), 1, "one datagram per message");
+    datagrams.concat()
+}
+
+#[test]
+fn a_datagram_is_not_read_past_its_fourth_forged_record() {
+    for version in VERSIONS {
+        let mut pair = Pair::connected(version);
+        pair.exchange("before");
+
+        for (forged, reads_the_last_record) in [(3, true), (4, false)] {
+            let mut datagram = seal(&mut pair.client, b"first");
+            for _ in 0..forged {
+                let mut record = seal(&mut pair.client, b"forged");
+                *record.last_mut().expect("authentication tag") ^= 1;
+                datagram.extend_from_slice(&record);
+            }
+            datagram.extend_from_slice(&seal(&mut pair.client, b"last"));
+
+            let earlier = pair.server.app_data.len();
+            pair.server
+                .dtls
+                .handle_packet(&datagram)
+                .unwrap_or_else(|error| panic!("{version:?}, {forged} forged: {error}"));
+            pair.server.poll();
+            let mut expected = vec![&b"first"[..]];
+            if reads_the_last_record {
+                expected.push(b"last");
+            }
+            assert_eq!(
+                pair.server.app_data[earlier..],
+                expected,
+                "{version:?}, {forged} forged"
+            );
+        }
+
+        pair.exchange("after");
+    }
+}
+
+#[test]
+fn a_damaged_client_hello_gives_way_to_its_retransmission() {
+    use Version::{Auto, Dtls12, Dtls13};
+
+    let chain = certificate_chain(1);
+    for (client_version, server_version) in [
+        (Dtls12, Dtls12),
+        (Dtls13, Dtls13),
+        (Dtls12, Auto),
+        (Dtls13, Auto),
+        (Auto, Dtls12),
+        (Auto, Dtls13),
+        (Auto, Auto),
+    ] {
+        for use_cookie in [false, true] {
+            // Damage the length of the session id, or of the list in an extension.
+            for damaged in [
+                None,
+                Some(EXT_SUPPORTED_GROUPS),
+                Some(EXT_SIGNATURE_ALGORITHMS),
+                Some(EXT_USE_SRTP),
+                Some(EXT_SUPPORTED_VERSIONS),
+                Some(EXT_COOKIE),
+                Some(EXT_KEY_SHARE),
+            ] {
+                let name = format!(
+                    "{client_version:?} to {server_version:?}, cookie {use_cookie}, {damaged:?}"
+                );
+                let is_dtls12 = client_version == Dtls12 || server_version == Dtls12;
+                if is_dtls12
+                    && matches!(
+                        damaged,
+                        Some(EXT_SUPPORTED_VERSIONS | EXT_COOKIE | EXT_KEY_SHARE)
+                    )
+                {
+                    // Not in the hello, or not read by a DTLS 1.2 server.
+                    continue;
+                }
+                if damaged.is_none() && server_version == Auto && !is_dtls12 && !use_cookie {
+                    // A first hello that DTLS 1.3 cannot parse selects DTLS 1.2.
+                    continue;
+                }
+
+                let now = Instant::now();
+                let builder = Config::builder().use_server_cookie(use_cookie);
+                let config = Arc::new(builder.build().expect("build config"));
+                let endpoint = |version, is_client| {
+                    Endpoint::new(version, is_client, config.clone(), chain.clone(), now)
+                };
+                let mut pair = Pair {
+                    client: endpoint(client_version, true),
+                    server: endpoint(server_version, false),
+                    now,
+                    sent_by_client: Vec::new(),
+                };
+                pair.client.tick(now);
+                pair.server.tick(now);
+                pair.server.poll();
+                let mut hello = pair.client.poll();
+                if use_cookie {
+                    for datagram in &hello {
+                        pair.server.deliver(datagram);
+                    }
+                    for datagram in pair.server.poll() {
+                        pair.client.deliver(&datagram);
+                    }
+                    hello = pair.client.poll();
+                }
+                assert_eq!(hello.len(), 1, "{name}: one datagram holds the hello");
+                let hello = hello.concat();
+                assert_eq!(hello[13], CLIENT_HELLO, "{name}");
+
+                let at = match damaged {
+                    None => HELLO_SESSION_ID,
+                    Some(extension) => match extension_payload(&hello, extension) {
+                        Some(at) => at,
+                        None => {
+                            assert!(extension == EXT_COOKIE && !use_cookie, "{name}: missing");
+                            continue;
+                        }
+                    },
+                };
+                let mut copy = hello.clone();
+                copy[at] = 0xFF;
+                pair.server.deliver(&copy);
+                assert!(pair.server.poll().is_empty(), "{name}: no answer");
+
+                pair.server.deliver(&hello);
+                pair.connect(|_| Vec::new());
+                pair.exchange(&name);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_damaged_server_hello_gives_way_to_its_retransmission() {
+    // Damage the length of the session id, or a length in an extension. A
+    // DTLS 1.3 server that asks for a cookie does so in a HelloRetryRequest.
+    for (version, use_cookie, damaged) in [
+        (Version::Dtls12, false, None),
+        (Version::Dtls12, false, Some((EXT_USE_SRTP, 0))),
+        (Version::Dtls13, false, None),
+        (Version::Dtls13, false, Some((EXT_KEY_SHARE, 2))),
+        (Version::Dtls13, true, None),
+        (Version::Dtls13, true, Some((EXT_COOKIE, 0))),
+    ] {
+        let name = format!("{version:?}, cookie {use_cookie}, {damaged:?}");
+        let mut pair = Pair::new(version);
+        let builder = Config::builder().use_server_cookie(use_cookie);
+        let config = Arc::new(builder.build().expect("build config"));
+        pair.server = Endpoint::new(version, false, config, certificate_chain(1), pair.now);
+        pair.client.tick(pair.now);
+        pair.server.tick(pair.now);
+        for datagram in pair.client.poll() {
+            pair.server.deliver(&datagram);
+        }
+
+        let flight = pair.server.poll();
+        assert_eq!(flight[0][13], SERVER_HELLO, "{name}");
+        let at = match damaged {
+            None => HELLO_SESSION_ID,
+            Some((extension, length_at)) => {
+                extension_payload(&flight[0], extension).expect("find the extension") + length_at
+            }
+        };
+        let mut copy = flight.clone();
+        copy[0][at] = 0xFF;
+        for datagram in &copy {
+            pair.client.deliver(datagram);
+        }
+        assert!(pair.client.poll().is_empty(), "{name}: no answer");
+
+        for datagram in &flight {
+            pair.client.deliver(datagram);
+        }
+        pair.connect(|_| Vec::new());
+        pair.exchange(&name);
+    }
+}
+
+#[test]
+fn a_client_refuses_a_key_exchange_group_it_did_not_offer() {
+    let now = Instant::now();
+    let endpoint = |is_client, group| {
+        let builder = config_builder().kx_groups(&[group]);
+        let config = Arc::new(builder.build().expect("build config"));
+        let chain = certificate_chain(1);
+        Endpoint::new(Version::Dtls12, is_client, config, chain, now)
+    };
+    let mut client = endpoint(true, NamedGroup::Secp256r1);
+    let mut server = endpoint(false, NamedGroup::Secp384r1);
+    client.tick(now);
+    server.tick(now);
+
+    // The server only answers an offer of the group it supports.
+    let mut hello = client.poll().concat();
+    let groups = extension_payload(&hello, EXT_SUPPORTED_GROUPS).expect("find the groups");
+    assert_eq!(hello[groups..groups + 4], [0, 2, 0, 0x17]);
+    hello[groups + 3] = 0x18;
+    server.deliver(&hello);
+
+    let mut errors = Vec::new();
+    for datagram in server.poll() {
+        if let Err(error) = client.dtls.handle_packet(&datagram) {
+            errors.push(error.to_string());
+        }
+    }
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("group not offered"), "{errors:?}");
+
+    let _ = client.dtls.handle_timeout(now + Duration::from_millis(10));
+    for datagram in client.poll() {
+        for record in split_records(&datagram) {
+            assert_ne!(record[13], CLIENT_KEY_EXCHANGE, "no key exchange follows");
+        }
+    }
+}
+
+/// A network that loses one flight and counts them all.
+fn lose_flight(lost: usize, flights: &Cell<usize>) -> impl FnMut(Side, &mut Vec<Vec<u8>>) {
+    move |_, flight| {
+        if flights.get() == lost {
+            flight.clear();
+        }
+        flights.set(flights.get() + 1);
+    }
+}
+
+/// A network that loses one datagram and counts them all.
+fn lose_datagram(lost: usize, datagrams: &Cell<usize>) -> impl FnMut(Side, &mut Vec<Vec<u8>>) {
+    move |_, flight| {
+        let first = datagrams.get();
+        datagrams.set(first + flight.len());
+        if (first..datagrams.get()).contains(&lost) {
+            flight.remove(lost - first);
+        }
+    }
+}
+
+#[test]
+fn a_session_outlives_the_handshake_deadline() {
+    for (client, server) in ENDPOINTS {
+        println!("{client:?} to {server:?}");
+        let mut pair = Pair::with_config(client, server, config_builder());
+        pair.connect_over(&mut |_, _| {});
+
+        let (client_deadline, server_deadline) = pair.settle(&mut |_, _| {});
+        assert!(
+            client_deadline.min(server_deadline) > pair.now + LONG_AFTER,
+            "no timer is left"
+        );
+    }
+}
+
+#[test]
+fn a_handshake_recovers_from_the_loss_of_any_one_flight() {
+    for (client, server) in ENDPOINTS {
+        for (cookie, client_auth) in [(false, true), (true, false)] {
+            for lost in 0.. {
+                println!("{client:?} to {server:?}, cookie {cookie}: flight {lost} is lost");
+                let config = config_builder()
+                    .use_server_cookie(cookie)
+                    .require_client_certificate(client_auth);
+                let mut pair = Pair::with_config(client, server, config);
+                let flights = Cell::new(0);
+                pair.connect_over(&mut lose_flight(lost, &flights));
+                if flights.get() <= lost {
+                    assert!(lost >= 4, "a handshake has at least four flights");
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_handshake_recovers_from_the_loss_of_any_one_datagram() {
+    for version in VERSIONS {
+        for lost in 0.. {
+            println!("{version:?}: datagram {lost} is lost");
+            let mut pair = Pair::with_config(version, version, config_builder().mtu(220));
+            let datagrams = Cell::new(0);
+            pair.connect_over(&mut lose_datagram(lost, &datagrams));
+            if datagrams.get() <= lost {
+                assert!(lost > 6, "the flights must be split at this MTU");
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_lost_flight_is_sent_again_by_its_sender() {
+    for version in VERSIONS {
+        // The ClientHello, the server's flight and the client's second flight.
+        for lost in 0..3 {
+            let mut pair = Pair::new(version);
+            let mut senders = Vec::new();
+            pair.run_until(
+                pair.now + Duration::from_secs(2),
+                &mut |side, flight: &mut Vec<Vec<u8>>| {
+                    // From here on neither side hears from the other.
+                    if senders.len() >= lost {
+                        flight.clear();
+                    }
+                    senders.push(side);
+                },
+            );
+            assert!(
+                senders[lost + 1..].contains(&senders[lost]),
+                "{version:?}, flight {lost}: {senders:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_server_sends_a_cookie_only_in_answer_to_a_client_hello() {
+    for version in VERSIONS {
+        let config = config_builder().use_server_cookie(true);
+        let mut pair = Pair::with_config(version, version, config);
+        let mut senders = Vec::new();
+        pair.run_until(
+            pair.now + Duration::from_secs(20),
+            &mut |side, flight: &mut Vec<Vec<u8>>| {
+                // Only the first ClientHello arrives.
+                if !senders.is_empty() {
+                    flight.clear();
+                }
+                senders.push(side);
+            },
+        );
+        let sent_by = |side: Side| senders.iter().filter(|sender| **sender == side).count();
+        assert_eq!(sent_by(Side::Server), 1, "{version:?}");
+        assert!(sent_by(Side::Client) > 2, "{version:?}");
+    }
+}
+
+#[test]
+fn a_pending_handshake_ack_does_not_outlast_the_handshake() {
+    let mut pending_acks = 0;
+    for received in 1.. {
+        let config = config_builder().mtu(220);
+        let mut pair = Pair::with_config(Version::Dtls13, Version::Dtls13, config);
+
+        // The rest of the server's flight is late, so the client plans an ACK.
+        let mut late = Vec::new();
+        pair.run_until(pair.now, &mut |side, flight: &mut Vec<Vec<u8>>| {
+            if side == Side::Server {
+                late.extend(flight.drain(flight.len().min(received)..));
+            }
+        });
+        if late.is_empty() {
+            break;
+        }
+        let (client_deadline, _) = pair.settle(&mut |_, _| {});
+        // Sooner than any retransmission.
+        pending_acks += usize::from(client_deadline < pair.now + Duration::from_millis(400));
+
+        // The rest arrives before that ACK is due. The deadline must not stay behind.
+        for datagram in &late {
+            pair.client.deliver(datagram);
+        }
+        pair.connect_over(&mut |_, _| {});
+    }
+    assert!(pending_acks > 0, "some message must have been incomplete");
+}
+
+#[test]
+fn an_ack_of_an_earlier_transmission_ends_the_flight() {
+    let mut pair = Pair::new(Version::Dtls13);
+    let mut client_flights = 0;
+    let mut acks = Vec::new();
+    pair.run_until(
+        pair.now + Duration::from_secs(2),
+        &mut |side, flight: &mut Vec<Vec<u8>>| match side {
+            Side::Client => client_flights += 1,
+            // What the server sends after the client's second flight is its ACK.
+            Side::Server if client_flights > 1 => acks.append(flight),
+            Side::Server => {}
+        },
+    );
+    assert!(client_flights > 2, "the client has repeated its flight");
+
+    // Only the first ACK arrives, after the repetition.
+    pair.client.deliver(&acks[0]);
+    pair.run_until(
+        pair.now + LONG_AFTER,
+        &mut |side, flight: &mut Vec<Vec<u8>>| {
+            if side == Side::Server {
+                flight.clear();
+            }
+        },
+    );
+    pair.exchange_without_timers("connected");
+}
+
+#[test]
+fn a_client_gives_up_when_its_last_flight_is_never_acknowledged() {
+    let mut pair = Pair::new(Version::Dtls13);
+    let start = pair.now;
+    let mut client_flights = 0;
+    pair.run_until(start, &mut |side, flight: &mut Vec<Vec<u8>>| match side {
+        Side::Client => client_flights += 1,
+        Side::Server if client_flights > 1 => flight.clear(),
+        Side::Server => {}
+    });
+    assert!(pair.client.connected);
+
+    for _ in 0..20 {
+        let (_, deadline) = pair.client.poll_cycle(OUTPUT_BUFFER);
+        assert!(deadline < start + Duration::from_secs(40), "a timer runs");
+        if let Err(error) = pair.client.dtls.handle_timeout(deadline) {
+            assert!(matches!(error, dimpl::Error::Timeout(_)), "{error}");
+            return;
+        }
+    }
+    panic!("the client must give up after its retries");
+}
+
+/// After how many records an endpoint of `pair_with_key_updates` updates its keys, at
+/// the latest.
+const KEY_UPDATE_LIMIT: usize = 8;
+
+/// A connected DTLS 1.3 pair in which the chosen sides update their keys regularly.
+/// The other side answers each update with one of its own.
+fn pair_with_key_updates(client_updates: bool, server_updates: bool) -> Pair {
+    let now = Instant::now();
+    let endpoint = |is_client, updates| {
+        let mut config = config_builder();
+        if updates {
+            config = config.aead_encryption_limit(KEY_UPDATE_LIMIT as u64);
+        }
+        let config = Arc::new(config.build().expect("build config"));
+        let chain = certificate_chain(1);
+        Endpoint::new(Version::Dtls13, is_client, config, chain, now)
+    };
+    let mut pair = Pair {
+        client: endpoint(true, client_updates),
+        server: endpoint(false, server_updates),
+        now,
+        sent_by_client: Vec::new(),
+    };
+    pair.run_until(now + RECOVERY, &mut |_, _| {});
+    assert!(pair.client.connected && pair.server.connected);
+    pair
+}
+
+/// The low bits of the epoch a DTLS 1.3 record is protected in. They are 3 until the
+/// first key update.
+fn epoch_bits(datagram: &[u8]) -> usize {
+    usize::from(datagram[0] & 3)
+}
+
+#[test]
+fn a_key_update_recovers_from_the_loss_of_any_one_flight() {
+    for (client_updates, server_updates) in [(true, false), (false, true), (true, true)] {
+        for lost in 0.. {
+            println!("client {client_updates}, server {server_updates}: flight {lost} is lost");
+            let mut pair = pair_with_key_updates(client_updates, server_updates);
+
+            // Both sides reach the limit before either hears from the other.
+            let from_client: Vec<_> = (0..KEY_UPDATE_LIMIT)
+                .map(|_| seal(&mut pair.client, b"data"))
+                .collect();
+            let from_server: Vec<_> = (0..KEY_UPDATE_LIMIT)
+                .map(|_| seal(&mut pair.server, b"data"))
+                .collect();
+            for datagram in &from_client {
+                pair.server.deliver(datagram);
+            }
+            for datagram in &from_server {
+                pair.client.deliver(datagram);
+            }
+
+            let flights = Cell::new(0);
+            let mut network = lose_flight(lost, &flights);
+            pair.run_until(pair.now + RECOVERY, &mut network);
+            let from_client = seal(&mut pair.client, b"with new keys");
+            let from_server = seal(&mut pair.server, b"with new keys");
+            assert!(!client_updates || epoch_bits(&from_client) != 3);
+            assert!(!server_updates || epoch_bits(&from_server) != 3);
+            pair.server.deliver(&from_client);
+            pair.client.deliver(&from_server);
+            // Collects what has arrived, and carries the answer to the key update.
+            pair.settle(&mut network);
+            for (side, endpoint) in [(Side::Client, &pair.client), (Side::Server, &pair.server)] {
+                let arrived = endpoint.app_data.last().map(Vec::as_slice);
+                assert_eq!(arrived, Some(&b"with new keys"[..]), "at the {side:?}");
+            }
+
+            pair.run_until(pair.now + LONG_AFTER, &mut network);
+            pair.exchange_without_timers("much later");
+            if flights.get() <= lost {
+                assert!(lost >= 2, "a key update and its ACK");
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn keys_can_be_updated_through_every_value_of_the_epoch_bits() {
+    const MESSAGES: usize = 100;
+
+    let mut pair = pair_with_key_updates(true, false);
+    let mut epoch_bits_seen = [[false; 4]; 2];
+    for _ in 0..MESSAGES {
+        let from_client = seal(&mut pair.client, b"from the client");
+        let from_server = seal(&mut pair.server, b"from the server");
+        epoch_bits_seen[0][epoch_bits(&from_client)] = true;
+        epoch_bits_seen[1][epoch_bits(&from_server)] = true;
+        pair.server.deliver(&from_client);
+        pair.client.deliver(&from_server);
+        pair.settle(&mut |_, _| {});
+    }
+    assert_eq!(epoch_bits_seen, [[true; 4]; 2]);
+    assert_eq!(pair.server.app_data, vec![b"from the client"; MESSAGES]);
+    assert_eq!(pair.client.app_data, vec![b"from the server"; MESSAGES]);
+
+    pair.run_until(pair.now + LONG_AFTER, &mut |_, _| {});
+    pair.exchange_without_timers("much later");
 }

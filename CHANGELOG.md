@@ -145,6 +145,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **DTLS handshakes recover better from lost, repeated and damaged messages.** The
+  vendored `dimpl` copy takes over later upstream fixes. A DTLS 1.3 session to a
+  backend was closed 40 seconds after it started, because the handshake deadline
+  kept running; it now ends with the handshake. A lost handshake message or key
+  update is sent again after about one second; before, often nothing was sent again
+  until the handshake timed out. A damaged handshake message is replaced by its
+  retransmission instead of failing the handshake. Messages far ahead of the
+  handshake no longer fill the receive queue, and a gap in a DTLS 1.3 flight no
+  longer makes the session timer fire without a pause. Repeated messages trigger a
+  resend at most once per retransmission timeout, the rest of a datagram is dropped
+  after four records that do not decrypt, and a DTLS 1.2 client refuses a key
+  exchange group it did not offer. The changes are part of patch 003 of the vendored
+  copy.
 - **An upstream change that keeps its `updated_at` now takes effect when it
   arrives through incremental polling or a control-plane delta (#8224).** The
   poll finds a changed row by its change record, but the apply step then compared

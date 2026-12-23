@@ -9,6 +9,10 @@ use crate::buffer::{Buf, TmpBuf};
 use crate::crypto::{Aad, Nonce};
 use crate::dtls12::message::{ContentType, DTLSRecord, Dtls12CipherSuite, Handshake, Sequence};
 
+/// Records in one datagram that may fail decryption before the rest of the
+/// datagram is discarded unread. Bounds the work a forged datagram can cause.
+const MAX_DECRYPT_FAILURES: usize = 4;
+
 /// Holds both the UDP packet and the parsed result of that packet.
 pub struct Incoming {
     // Box is here to reduce the size of the Incoming struct
@@ -45,8 +49,18 @@ impl Incoming {
         decrypt: &mut dyn RecordHandler,
         cs: Option<Dtls12CipherSuite>,
     ) -> Result<Option<Self>, Error> {
+        Self::parse_with_failures(packet, decrypt, cs, &mut 0)
+    }
+
+    /// Buffered records from one datagram share the count across parse calls.
+    pub fn parse_with_failures(
+        packet: &[u8],
+        decrypt: &mut dyn RecordHandler,
+        cs: Option<Dtls12CipherSuite>,
+        decrypt_failures: &mut usize,
+    ) -> Result<Option<Self>, Error> {
         // Parse records directly from packet, copying each record ONCE into its own buffer
-        let records = Records::parse(packet, decrypt, cs)?;
+        let records = Records::parse(packet, decrypt, cs, decrypt_failures)?;
 
         // We need at least one Record to be valid. For replayed frames, we discard
         // the records, hence this might be None
@@ -71,11 +85,17 @@ impl Records {
         mut packet: &[u8],
         decrypt: &mut dyn RecordHandler,
         cs: Option<Dtls12CipherSuite>,
+        decrypt_failures: &mut usize,
     ) -> Result<Records, Error> {
         let mut parsed_records: ArrayVec<Record, 8> = ArrayVec::new();
 
         // Find record boundaries and copy each record ONCE from the packet
         while !packet.is_empty() {
+            if *decrypt_failures >= MAX_DECRYPT_FAILURES {
+                trace!("Discarding rest of datagram: {decrypt_failures} records failed decryption");
+                break;
+            }
+
             if packet.len() < DTLSRecord::HEADER_LEN {
                 return Err(Error::ParseIncomplete);
             }
@@ -90,7 +110,7 @@ impl Records {
 
             // This is the ONLY copy: packet -> record buffer
             let record_slice = &packet[..record_end];
-            match Record::parse(record_slice, decrypt, cs) {
+            match Record::parse(record_slice, decrypt, cs, decrypt_failures) {
                 Ok(record) => {
                     if let Some(record) = record {
                         if parsed_records.try_push(record).is_err() {
@@ -143,6 +163,7 @@ impl Record {
         record_slice: &[u8],
         decrypt: &mut dyn RecordHandler,
         cs: Option<Dtls12CipherSuite>,
+        decrypt_failures: &mut usize,
     ) -> Result<Option<Record>, Error> {
         // ONLY COPY: UDP packet slice -> pooled buffer
         let mut buffer = decrypt.pop_buffer();
@@ -220,6 +241,8 @@ impl Record {
 
             // This decrypts in place.
             if let Err(e) = decrypt.decrypt_data(&mut buffer, aad, nonce) {
+                *decrypt_failures += 1;
+
                 if !decrypt.can_discard_bad_protected_record() {
                     return Err(e);
                 }
@@ -526,5 +549,123 @@ mod tests {
             ContentType::ApplicationData
         );
         assert_eq!(incoming.first().record().sequence.epoch, 1);
+    }
+
+    /// First ciphertext byte that `ForgedRecordHandler` decrypts successfully.
+    const AUTHENTIC: u8 = 0xAA;
+    /// Sequence numbers from here up fail `ForgedRecordHandler`'s replay check.
+    const REPLAYED: u64 = 1000;
+
+    /// Peer encryption is on and every protected record whose first ciphertext
+    /// byte is not `AUTHENTIC` fails decryption.
+    #[derive(Default)]
+    struct ForgedRecordHandler {
+        decrypt_calls: usize,
+    }
+
+    impl RecordHandler for ForgedRecordHandler {
+        fn pop_buffer(&mut self) -> Buf {
+            Buf::new()
+        }
+
+        fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
+            Ok(Some(record))
+        }
+
+        fn is_peer_encryption_enabled(&self) -> bool {
+            true
+        }
+
+        fn replay_check(&self, seq: Sequence) -> bool {
+            seq.sequence_number < REPLAYED
+        }
+
+        fn replay_update(&mut self, _seq: Sequence) {}
+
+        fn decryption_aad_and_nonce(&self, _dtls: &DTLSRecord, _buf: &[u8]) -> (Aad, Nonce) {
+            (Aad(ArrayVec::new()), Nonce([0; 12]))
+        }
+
+        fn explicit_nonce_len(&self) -> usize {
+            8
+        }
+
+        fn min_protected_fragment_len(&self) -> usize {
+            24
+        }
+
+        fn can_discard_bad_protected_record(&self) -> bool {
+            true
+        }
+
+        fn decrypt_data(
+            &mut self,
+            ciphertext: &mut TmpBuf,
+            _aad: Aad,
+            _nonce: Nonce,
+        ) -> Result<(), Error> {
+            self.decrypt_calls += 1;
+            if ciphertext.as_ref()[0] != AUTHENTIC {
+                return Err(Error::CryptoError("forged record".to_string()));
+            }
+            let len = ciphertext.len() - 16;
+            ciphertext.truncate(len);
+            Ok(())
+        }
+    }
+
+    /// A minimum-size AES-GCM record: 8-byte explicit nonce, 16-byte tag.
+    fn build_protected_record(seq: u64, first_ciphertext_byte: u8) -> Vec<u8> {
+        let mut fragment = [0; 24];
+        fragment[8] = first_ciphertext_byte;
+        build_record(ContentType::ApplicationData, 1, seq, &fragment)
+    }
+
+    #[test]
+    fn forged_records_stop_decrypting_after_the_failure_cap() {
+        // 32 such records fill a 1200-byte datagram.
+        let mut packet = Vec::new();
+        for sequence in 0..32 {
+            packet.extend_from_slice(&build_protected_record(sequence, 0));
+        }
+
+        let mut handler = ForgedRecordHandler::default();
+        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+            .expect("forged records are discarded silently");
+        assert!(incoming.is_none());
+        assert_eq!(handler.decrypt_calls, MAX_DECRYPT_FAILURES);
+    }
+
+    #[test]
+    fn authenticated_records_before_the_failure_cap_are_kept() {
+        // Replays are not decryption failures, successes do not reset the
+        // count, and nothing after the fourth failure is read.
+        let mut packet = Vec::new();
+        for sequence in REPLAYED..REPLAYED + 4 {
+            packet.extend_from_slice(&build_protected_record(sequence, AUTHENTIC));
+        }
+        for (sequence, first_byte) in [
+            (0, AUTHENTIC),
+            (1, 0),
+            (2, AUTHENTIC),
+            (3, 0),
+            (4, 0),
+            (5, 0),
+            (6, AUTHENTIC),
+        ] {
+            packet.extend_from_slice(&build_protected_record(sequence, first_byte));
+        }
+
+        let mut handler = ForgedRecordHandler::default();
+        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
+            .expect("forged records are discarded silently")
+            .expect("the authenticated records remain");
+        let kept: Vec<u64> = incoming
+            .records()
+            .iter()
+            .map(|record| record.record().sequence.sequence_number)
+            .collect();
+        assert_eq!(kept, [0, 2]);
+        assert_eq!(handler.decrypt_calls, 2 + MAX_DECRYPT_FAILURES);
     }
 }

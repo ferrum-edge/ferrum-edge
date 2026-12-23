@@ -1115,8 +1115,9 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates
-        if client.pending_key_update_response {
+        // Send pending KeyUpdate response before processing new KeyUpdates. It waits
+        // for the ACK of our own KeyUpdate, which would not be resent after it.
+        if client.pending_key_update_response && !client.engine.is_key_update_in_flight() {
             client
                 .engine
                 .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;

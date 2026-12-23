@@ -1844,13 +1844,17 @@ impl DtlsConnection {
                         "DTLS backend server certificate verification required but no verified server certificate was presented"
                     ));
                 }
-                return Ok(Self::spawn_driver(dtls, socket));
+                return Ok(Self::spawn_driver(dtls, socket, next_timeout));
             }
         }
     }
 
     /// Spawn the background driver task and return the connection handle.
-    fn spawn_driver(dtls: Dtls, socket: Arc<UdpSocket>) -> Self {
+    ///
+    /// `next_timeout` is the deadline the engine asked for last. The DTLS 1.3 client
+    /// repeats its last flight until the server acknowledges it, also when no other
+    /// event wakes the driver.
+    fn spawn_driver(dtls: Dtls, socket: Arc<UdpSocket>, next_timeout: Option<Instant>) -> Self {
         // Channels: app data in/out, shutdown signal
         let (app_tx, mut driver_app_rx) = mpsc::channel::<PendingAppSend>(256);
         let (driver_app_tx, app_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -1858,9 +1862,9 @@ impl DtlsConnection {
 
         tokio::spawn(async move {
             let mut dtls = dtls;
+            let mut next_timeout = next_timeout;
             let mut out_buf = vec![0u8; dtls_buf_config().output_buf_size];
             let mut recv_buf = vec![0u8; 65536];
-            let mut next_timeout: Option<Instant> = None;
             let mut armed_timeout: Option<Instant> = None;
             let retransmit_sleep: Option<tokio::time::Sleep> = None;
             tokio::pin!(retransmit_sleep);
