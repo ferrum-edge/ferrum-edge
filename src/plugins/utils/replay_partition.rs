@@ -730,8 +730,9 @@ fn append_destination_partition_with(
 
 /// Append how the matched proxy builds and routes the backend request: path
 /// assembly (`backend_path`, `strip_listen_path`), the outbound `Host` policy
-/// (`preserve_host_header`), and the narrowed destination (`upstream_subset`,
-/// `dns_override`).
+/// (`preserve_host_header`), the narrowed destination (`upstream_subset`,
+/// `dns_override`), and how the backend is reached (`backend_scheme`, resolved
+/// backend TLS). A changed client certificate makes the gateway another caller.
 ///
 /// [`append_destination_partition`] does not cover these. A proxy-only reload
 /// can change any of them without changing the proxy id, listen path, upstream
@@ -756,6 +757,9 @@ pub fn append_route_construction_partition(hasher: &mut PartitionHasher, ctx: &R
             hasher.bool_value("rc.preserve_host_header", proxy.preserve_host_header);
             hasher.optional_text("rc.upstream_subset", proxy.upstream_subset.as_deref());
             hasher.optional_text("rc.dns_override", proxy.dns_override.as_deref());
+            let scheme = proxy.backend_scheme.map(|scheme| scheme.to_scheme_str());
+            hasher.optional_text("rc.backend_scheme", scheme);
+            append_backend_tls_partition(hasher, Some(&proxy.resolved_tls));
         }
         None => hasher.bool_value("rc.proxy_construction", false),
     }
@@ -830,7 +834,7 @@ fn append_route_override_partition(
         hasher.text("dst.response_transform_scope", "execution_identity");
     }
 
-    append_route_override_backend_tls_partition(hasher, ctx.route_override_resolved_tls.as_deref());
+    append_backend_tls_partition(hasher, ctx.route_override_resolved_tls.as_deref());
 
     // DNS intent selects which address a same-host direct override dials
     // (`ClearInherited` drops the proxy's `dns_override` pin), so two rules
@@ -869,10 +873,7 @@ fn append_route_override_partition(
 ///
 /// There is no min-version or ALPN field on `BackendTlsConfig`; those follow
 /// the gateway-global TLS policy, which is identical for every rule.
-fn append_route_override_backend_tls_partition(
-    hasher: &mut PartitionHasher,
-    tls: Option<&BackendTlsConfig>,
-) {
+fn append_backend_tls_partition(hasher: &mut PartitionHasher, tls: Option<&BackendTlsConfig>) {
     let Some(tls) = tls else {
         hasher.bool_value("dst.override_tls_present", false);
         return;

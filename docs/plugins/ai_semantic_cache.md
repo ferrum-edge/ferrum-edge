@@ -82,13 +82,13 @@ header dimensions remain bound. JSON whitespace and differently sized similar
 prompts therefore do not create length-based cache partitions.
 
 The destination includes the matched proxy's `backend_path`,
-`strip_listen_path`, `preserve_host_header`, `upstream_subset` and
-`dns_override`. An answer stored before an edit of one of these fields is not
-served after it, even by a global or proxy-group instance that the edit does not
-rebuild. An edit of the upstream itself, such as a target's host or `path`, does
-not change the key: stored answers stay in use until `ttl_seconds` ends. To drop
-them at once, change `redis_key_prefix`, or restart the gateway if the cache is
-in memory only.
+`strip_listen_path`, `preserve_host_header`, `upstream_subset`, `dns_override`,
+`backend_scheme` and backend TLS settings. An answer stored before an edit of one
+of these is not served after it, even by a global or proxy-group instance that
+the edit does not rebuild. An edit of the upstream's targets, such as a host or a
+`path`, does not change the key: stored answers stay in use until `ttl_seconds`
+ends. To drop them at once, change `redis_key_prefix`, or restart the gateway if
+the cache is in memory only.
 
 Response admission stores decoded JSON in both local and Redis caches. It
 supports gzip (including x-gzip), Brotli, and identity content codings. The

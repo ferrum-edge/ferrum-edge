@@ -7575,6 +7575,7 @@ async fn exact_key_binds_how_the_route_builds_the_backend_request() {
 
     let mut blue = create_test_proxy();
     blue.backend_path = Some("/blue".to_string());
+    blue.upstream_id = Some("llm".to_string());
     partition_store(&plugin, &mut ctx_for(&blue)).await;
     assert!(
         partition_is_hit(&plugin, &mut ctx_for(&blue)).await,
@@ -7606,6 +7607,14 @@ async fn exact_key_binds_how_the_route_builds_the_backend_request() {
         (
             "dns_override",
             edit(|p| p.dns_override = Some("192.0.2.7".to_string())),
+        ),
+        (
+            "backend_scheme",
+            edit(|p| p.backend_scheme = Some(ferrum_edge::config::types::BackendScheme::Http)),
+        ),
+        (
+            "backend_tls_client_cert_path",
+            edit(|p| p.resolved_tls.client_cert_path = Some("/etc/other.pem".to_string())),
         ),
     ] {
         assert!(
