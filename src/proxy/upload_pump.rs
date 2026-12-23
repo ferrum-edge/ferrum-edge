@@ -2216,9 +2216,8 @@ pub(crate) fn publish_frontend_h2_stream_window(bytes: u32) {
 }
 
 /// The DATA frame size the reset probe budgets polls for: a quarter of RFC
-/// 9113's 16 KiB floor for `SETTINGS_MAX_FRAME_SIZE` (the frontend default), so
-/// a client that fills its window with full-size frames, or with frames down
-/// to 4 KiB, is covered.
+/// 9113's 16 KiB floor for `SETTINGS_MAX_FRAME_SIZE`, so a client that fills
+/// its window with full-size frames, or with frames down to 4 KiB, is covered.
 const SOURCE_RESET_PROBE_FRAME_BYTES: u32 = 4_096;
 
 /// Most frame polls the probe budgets for, whatever the window: one window of

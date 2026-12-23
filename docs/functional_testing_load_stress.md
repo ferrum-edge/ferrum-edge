@@ -276,7 +276,7 @@ The test configures the gateway with tuned connection pool and flow-control sett
 |---------|-------|---------|
 | `FERRUM_FRONTEND_H2_INITIAL_STREAM_WINDOW_SIZE` | 8388608 (8 MiB) | Frontend per-stream receive window (default 256 KiB; raised for load testing) |
 | `FERRUM_FRONTEND_H2_INITIAL_CONNECTION_WINDOW_SIZE` | 33554432 (32 MiB) | Frontend per-connection receive window (default 2 MiB; raised for load testing) |
-| `FERRUM_FRONTEND_H2_MAX_FRAME_SIZE` | 1048576 (1 MiB) | Frontend max frame size (default 16 KiB; raised for load testing) |
+| `FERRUM_FRONTEND_H2_MAX_FRAME_SIZE` | 1048576 (1 MiB) | Frontend max frame size (default 128 KiB; raised for load testing) |
 
 ### Backend HTTP/2 Pool Flow Control (gateway → upstream)
 

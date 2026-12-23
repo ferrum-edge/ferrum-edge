@@ -2556,13 +2556,43 @@ fn test_env_config_http3_defaults() {
             // Frontend H2 defaults (conservative for untrusted clients)
             assert_eq!(config.frontend_h2_initial_stream_window_size, 262_144);
             assert_eq!(config.frontend_h2_initial_connection_window_size, 2_097_152);
-            assert_eq!(config.frontend_h2_max_frame_size, 16_384);
+            assert_eq!(config.frontend_h2_max_frame_size, 131_072);
             assert_eq!(config.server_http2_max_pending_accept_reset_streams, 64);
             assert_eq!(config.server_http2_max_local_error_reset_streams, 256);
             assert_eq!(config.websocket_max_connections, 20_000);
             assert_eq!(config.websocket_max_connections_per_ip, 0);
         },
     );
+}
+
+/// A header limit above 64 KiB keeps 16 KiB frames unless the frame size is set:
+/// h2 accepts fewer CONTINUATION frames the larger the frame size is.
+#[test]
+fn test_frontend_h2_max_frame_size_default_follows_the_header_limit() {
+    for (header_limit, frame_size, expected) in [
+        ("65536", None, 131_072),
+        ("65537", None, 16_384),
+        ("768000", None, 16_384),
+        ("768000", Some("131072"), 131_072),
+        ("32768", Some("16384"), 16_384),
+    ] {
+        let mut vars = vec![
+            ("FERRUM_MODE", "file"),
+            ("FERRUM_FILE_CONFIG_PATH", "/path/config.yaml"),
+            ("FERRUM_MAX_HEADER_SIZE_BYTES", header_limit),
+        ];
+        vars.extend(frame_size.map(|size| ("FERRUM_FRONTEND_H2_MAX_FRAME_SIZE", size)));
+        with_env_vars(&vars, || {
+            if frame_size.is_none() {
+                remove_var("FERRUM_FRONTEND_H2_MAX_FRAME_SIZE");
+            }
+            let config = EnvConfig::from_env().unwrap();
+            assert_eq!(
+                config.frontend_h2_max_frame_size, expected,
+                "header limit {header_limit}, frame size {frame_size:?}"
+            );
+        });
+    }
 }
 
 #[test]

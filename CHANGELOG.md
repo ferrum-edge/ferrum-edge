@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **HTTP/2 clients may send frames of up to 128 KiB.**
+  `FERRUM_FRONTEND_H2_MAX_FRAME_SIZE` now defaults to `131072` instead of
+  `16384`. Uploads above 16 KiB from clients that use the larger frames take
+  less gateway CPU per request; downloads, small requests and clients that keep
+  to 16 KiB frames are unaffected. A connection can hold one partly received
+  frame in memory, now up to 128 KiB. The default stays `16384` when
+  `FERRUM_MAX_HEADER_SIZE_BYTES` is above `65536`. Set the variable to `16384`
+  to restore the previous behavior.
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It

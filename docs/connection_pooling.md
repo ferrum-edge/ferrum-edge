@@ -69,7 +69,7 @@ Ferrum has no per-connection request cap (close-after-N-requests): the shared re
 | `FERRUM_POOL_HTTP2_CONNECTIONS_PER_HOST` | CPU cores (2-8) | HTTP/2 connections (shards) per backend host for the direct H2 and gRPC pools; also the ceiling for the mesh HBONE / mesh-mTLS pools. When set, must be ≥ 1 |
 | `FERRUM_POOL_CLEANUP_INTERVAL_SECONDS` | `30` | Cleanup sweep interval for all connection pools |
 
-> **Frontend vs backend HTTP/2 windows**: the `FERRUM_POOL_HTTP2_*` settings above control the **backend** (gateway-to-upstream) connection pool. The **frontend** (client-to-gateway) HTTP/2 listener uses separate, conservative defaults: `FERRUM_FRONTEND_H2_INITIAL_STREAM_WINDOW_SIZE` (256 KiB), `FERRUM_FRONTEND_H2_INITIAL_CONNECTION_WINDOW_SIZE` (2 MiB), `FERRUM_FRONTEND_H2_MAX_FRAME_SIZE` (16 KiB). Raise the frontend values for benchmarking or trusted-network deployments. See [configuration.md](configuration.md) for the full reference.
+> **Frontend vs backend HTTP/2 windows**: the `FERRUM_POOL_HTTP2_*` settings above control the **backend** (gateway-to-upstream) connection pool. The **frontend** (client-to-gateway) HTTP/2 listener uses separate, conservative defaults: `FERRUM_FRONTEND_H2_INITIAL_STREAM_WINDOW_SIZE` (256 KiB), `FERRUM_FRONTEND_H2_INITIAL_CONNECTION_WINDOW_SIZE` (2 MiB), `FERRUM_FRONTEND_H2_MAX_FRAME_SIZE` (128 KiB). Raise the frontend values for benchmarking or trusted-network deployments. See [configuration.md](configuration.md) for the full reference.
 
 ## Sizing `FERRUM_POOL_MAX_IDLE_PER_HOST`
 

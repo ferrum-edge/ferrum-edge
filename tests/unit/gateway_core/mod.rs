@@ -82,6 +82,7 @@ mod forwarded_client_consistency_tests;
 mod forwarded_ownership_parity_tests;
 mod frontend_affinity_tests;
 mod frontend_h2_admission_tests;
+mod frontend_h2_frame_size_tests;
 mod frontend_h2_response_coalescing_tests;
 mod frontend_h2_response_write_stall_tests;
 mod frontend_h3_write_stall_tests;
