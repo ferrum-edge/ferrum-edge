@@ -6,8 +6,12 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: hyper main cannot end a parked upload at a deadline after the response headers; the open issue hyperium/hyper#3121 and the open third-party proposal hyperium/hyper#4265 cover it.
+
+Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Upstream threads:
+[hyperium/hyper#3121](https://github.com/hyperium/hyper/issues/3121),
+[hyperium/hyper#4265](https://github.com/hyperium/hyper/pull/4265).
 Owner: Ferrum Edge maintainers. Part of Ferrum PR
 [#6870](https://github.com/ferrum-edge/ferrum-edge/pull/6870) (`grpc_deadline`
 streaming RPC deadline enforcement).

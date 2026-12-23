@@ -1465,7 +1465,7 @@ Unit tests in `tests/unit/gateway_core/http3_websocket_tests.rs` cover:
   pseudo-header decoder accepts `:protocol=websocket`. The vendored h3 patch
   (`docs/upstream-h3-patches/002-extended-connect-websocket-protocol/`) also
   parses registered `:protocol` tokens ASCII-case-insensitively (RFC 9110
-  §7.8), so `:protocol=WebSocket` is not reset as malformed.
+  §16.7), so `:protocol=WebSocket` is not reset as malformed.
 - Env-config parsing of `FERRUM_HTTP3_WEBSOCKET_ENABLED` (defaults to
   true, parses `true` / `false` correctly).
 

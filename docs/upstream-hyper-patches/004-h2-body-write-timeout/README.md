@@ -6,8 +6,12 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: hyper main has no timer and does not poll the body while it waits for send window; the open issue hyperium/hyper#3121 and the open third-party proposal hyperium/hyper#4265 cover it.
+
+Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Upstream threads:
+[hyperium/hyper#3121](https://github.com/hyperium/hyper/issues/3121),
+[hyperium/hyper#4265](https://github.com/hyperium/hyper/pull/4265).
 Owner: Ferrum Edge maintainers. Part of Ferrum issue
 [#5588](https://github.com/ferrum-edge/ferrum-edge/issues/5588).
 
@@ -232,6 +236,4 @@ byte, empty end-of-stream handling and write-stall bounds. No compatible
 replacement release has been selected or tested.
 
 Hyper #4212 closed unmerged; it is not an adoption path for this extension.
-Until a replacement is adopted, the extension is Ferrum-only API. The owner
-must file a current upstream proposal or record a dated reaffirmation in this
-README and the lifecycle inventory before the deliberate-fork checkpoint.
+Until a replacement is adopted, the extension is Ferrum-only API.

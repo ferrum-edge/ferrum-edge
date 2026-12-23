@@ -11,10 +11,12 @@
 | Patch ID | `003-record-handling` |
 | Target crate | `dimpl` |
 | Target version | 0.6.1, applied after [patch 001](../001-certificate-chain-and-key-zeroization/README.md) and [patch 002](../002-optional-use-srtp-offer/README.md) |
-| Latest upstream audited | 0.9.0 (2026-12-21): has its own version of most of these changes, see [Relation to upstream](#relation-to-upstream) |
+| Latest upstream audited | 0.9.0 (2026-12-21) and the 0.10.0 tag (2026-12-23): they have their own version of most of these changes, see [Relation to upstream](#relation-to-upstream) |
 | State | Applied through `vendor/dimpl-0.6.1-ferrum-patched` and `[patch.crates-io]` |
-| Upstream issue / PR | Deliberate fork — unfiled; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla). `issue.md` and `pr-description.md` are ready-to-file drafts |
+| Upstream issue / PR | Issue [algesten/dimpl#236](https://github.com/algesten/dimpl/issues/236) (handshake random). The flight-size half is fixed by [algesten/dimpl#224](https://github.com/algesten/dimpl/pull/224) (tag 0.10.0). No PR yet; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla) |
 | Owner | `@jeremyjpj0916` |
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: dimpl 0.9.0 and the 0.10.0 tag still create the handshake random only in `handle_timeout` (filed as algesten/dimpl#236); upstream has its own version of most of the other changes, but patch 001 keeps Ferrum on 0.6.1.
 
 ## Why the patch is required
 
@@ -117,6 +119,7 @@ are written against this tree:
 | #150 | packets larger than the output buffer | 0.7.0 |
 | #151 | fragments of different messages | 0.7.0 |
 | #167 | receive buffers come from the pool | 0.7.5 |
+| #224 | a DTLS 1.3 flight can have more than 12 records | 0.10.0 (tag only) |
 | [#144](https://github.com/algesten/dimpl/pull/144), [#174](https://github.com/algesten/dimpl/pull/174) | parse a handshake message before it enters the transcript | 0.7.0, 0.8.0 |
 | [#169](https://github.com/algesten/dimpl/pull/169) | back off resends that a repeated message triggers | 0.7.5 |
 | [#207](https://github.com/algesten/dimpl/pull/207) | curve type and group in the DTLS 1.2 ServerKeyExchange | 0.10.0 |
@@ -168,7 +171,8 @@ directory, once the two Ferrum suites above pass against the adopted release.
 
 ## Upstream hand-off
 
-`issue.md` and `pr-description.md` are drafts for two parts that upstream 0.9.0
-handles differently: the size of the saved DTLS 1.3 flight and when the handshake
-random is generated. When they are filed, record the links here, in
-`docs/dependency-policy.md`, and in `docs/vendored-patch-lifecycle.json`.
+`issue.md` and `pr-description.md` were drafted for two parts that upstream 0.9.0
+handles differently. The size of the saved DTLS 1.3 flight is fixed by
+[algesten/dimpl#224](https://github.com/algesten/dimpl/pull/224). When the handshake
+random is generated is filed as
+[algesten/dimpl#236](https://github.com/algesten/dimpl/issues/236).

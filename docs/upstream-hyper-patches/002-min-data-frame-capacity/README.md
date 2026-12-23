@@ -18,11 +18,10 @@ The current pending-body implementation is a **deliberate fork**, governed by
 the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
 It is required by [Hyper patch 004](../004-h2-body-write-timeout/README.md).
 Owner: Ferrum Edge maintainers; dependency-governance owner:
-`@jeremyjpj0916`. No dated owner reaffirmation is recorded. Before the first
-stable release checkpoint, the owner must file a current equivalent upstream
-proposal or record a dated deliberate-fork reaffirmation in this README and
-the lifecycle inventory. The closed proposal is historical context, not
-upstream acceptance of the current fork.
+`@jeremyjpj0916`. The closed proposal is historical context, not upstream
+acceptance of the current fork.
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: hyper already sends at every positive window, so there is nothing to file (hyperium/hyper#4211 and hyperium/hyper#4212 are closed); this patch stays as the pending-chunk base of patches 004, 005 and 008.
 
 [`issue.md`](issue.md) and [`pr-description.md`](pr-description.md) archive the
 upstream issue and final PR description. This work originated in Ferrum issue

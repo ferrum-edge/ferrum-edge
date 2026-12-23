@@ -300,7 +300,7 @@ sections:
   `test-vendor-patches` job) plus
   `tests/functional/functional_h3_malformed_request_test.rs`. A repeated
   pseudo-header must never replace the earlier value and be forwarded.
-- h3 case-insensitive `:protocol` tokens (h3 patch 002, RFC 9110 §7.8): the
+- h3 case-insensitive `:protocol` tokens (h3 patch 002, RFC 9110 §16.7): the
   vendored `--lib ext::tests`, plus
   `tests/unit/gateway_core/http3_websocket_tests.rs` (mixed-case `websocket`
   and `connect-udp`). Stock 0.0.9 resets `:protocol = WebSocket` with

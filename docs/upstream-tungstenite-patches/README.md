@@ -22,15 +22,19 @@ correct close reason when frame and reassembled-message ceilings are equal.
 | Crate | Upstream PR | Applied commits | Local version |
 |---|---|---|---|
 | `tungstenite` | <https://github.com/snapview/tungstenite-rs/pull/556> | `117597cbfccf2af44e97561cb2efa713d8454ed2`, `78db146fb240776a3082621ce054927488423e86` | 0.29.0 |
-| `tungstenite` frame-limit origin | **Deliberate fork — not yet filed upstream** | Ferrum local | 0.29.0 |
-| `tungstenite` optional auto-pong | **Deliberate fork — not yet filed upstream** ([003](003-optional-auto-pong/)) | Ferrum local | 0.29.0 |
-| `tungstenite` / `tokio-tungstenite` fragment accounting | **Deliberate fork — not yet filed upstream** ([004](004-fragment-accounting/)) | Ferrum local | 0.29.0 |
-| `tungstenite` stray-continuation ordering | **Deliberate fork — not yet filed upstream** | Ferrum local | 0.29.0 |
-| `tungstenite` client subprotocol verification | **Deliberate fork — not yet filed upstream** | Ferrum local | 0.29.0 |
+| `tungstenite` frame-limit origin | No PR; our issue [snapview/tungstenite-rs#591](https://github.com/snapview/tungstenite-rs/issues/591) | Ferrum local | 0.29.0 |
+| `tungstenite` optional auto-pong | No PR; issue [snapview/tungstenite-rs#448](https://github.com/snapview/tungstenite-rs/issues/448) (not ours) ([003](003-optional-auto-pong/)) | Ferrum local | 0.29.0 |
+| `tungstenite` / `tokio-tungstenite` fragment accounting | Deliberate fork, no issue; nearest: PR [snapview/tungstenite-rs#371](https://github.com/snapview/tungstenite-rs/pull/371) (not ours) ([004](004-fragment-accounting/)) | Ferrum local | 0.29.0 |
+| `tungstenite` stray-continuation ordering | No PR; our issue [snapview/tungstenite-rs#591](https://github.com/snapview/tungstenite-rs/issues/591) | Ferrum local | 0.29.0 |
+| `tungstenite` client subprotocol verification | Our issue [snapview/tungstenite-rs#592](https://github.com/snapview/tungstenite-rs/issues/592); PR [snapview/tungstenite-rs#583](https://github.com/snapview/tungstenite-rs/pull/583) (open, not ours) covers the multi-line offer | Ferrum local | 0.29.0 |
 | `tokio-tungstenite` | <https://github.com/snapview/tokio-tungstenite/pull/380> | `ba1d8f8897a09e4cdf1088456667e8c24ee15832` | 0.29.0 |
 
-Both PRs were open when vendored. The local API names and return types match the
-upstream proposals:
+For the frame-limit origin, stray-continuation and subprotocol patches:
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: tungstenite 0.30.0 and main still return `MessageTooLong` for both the frame limit and the message limit and check the frame size before they reject an unexpected continuation (snapview/tungstenite-rs#591), and still fail a `101` without a selected subprotocol and read only the first offer line (snapview/tungstenite-rs#592); both issues are ours and open.
+
+Both takeover PRs were open when vendored. The local API names and return types
+match the upstream proposals:
 
 - `tungstenite::WebSocket::into_inner_with_read_buffer(self) -> (Stream, Bytes)`
 - `tungstenite::WebSocketContext::into_read_buffer(self) -> Bytes`
@@ -53,8 +57,7 @@ upstream proposals:
   Close frames bypass it, while the protocol's 125-byte control-frame maximum
   remains an independent pre-allocation bound.
 - Added `CapacityError::FrameTooLong` at that pre-reservation boundary. This is
-  a deliberate Ferrum extension, owned by `@jeremyjpj0916`, and must be filed
-  upstream or explicitly re-affirmed before the first stable release under the
+  a deliberate Ferrum extension, owned by `@jeremyjpj0916` under the
   dependency-policy SLA. It preserves frame-vs-reassembly attribution without
   weakening either parser ceiling.
 - Ordered the stray-continuation opcode/state check ahead of the frame-size

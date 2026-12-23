@@ -8,9 +8,11 @@
 | Target crate | `h3-quinn` |
 | Target version | 0.0.12 (first written against 0.0.10) |
 | State | **Applied via vendored crate at `vendor/h3-quinn-0.0.12-ferrum-patched`** |
-| Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
-| Upstream PR | _Deliberate fork — unfiled_ |
+| Upstream issue | [hyperium/h3#361](https://github.com/hyperium/h3/issues/361) (open, not ours). Deliberate fork ([policy](../../dependency-policy.md#deliberate-fork-policy-and-sla)) |
+| Upstream PR | None |
 | Tracks | Ferrum Edge full-duplex native-H3 gRPC streaming (#3283) |
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: h3-quinn 0.0.12 and main (059daa9) still hold the `stop_sending` code back until the outstanding read completes; the open issue hyperium/h3#361 describes exactly this.
 
 ## Why this directory exists
 
@@ -128,21 +130,17 @@ is identical to the published crate's.
 
 | File | Purpose |
 |---|---|
-| `issue.md` | Bug report draft for hyperium/h3. |
-| `pr-description.md` | PR description draft for the fix. |
+| `issue.md` | Historical report of the panic that 0.0.12 fixed. |
+| `pr-description.md` | Historical PR text for the same panic. |
 | `h3-quinn-stop-sending-in-flight-read.patch` | Unified diff against stock `h3-quinn` 0.0.12 (apply before patch 002). |
 
-## Hand-off - how to file upstream
+## Upstream hand-off
 
-1. Open an upstream issue in `hyperium/h3` using `issue.md`.
-2. Replace the `Fixes #NNN` placeholder in `pr-description.md`.
-3. Apply `h3-quinn-stop-sending-in-flight-read.patch` to an h3 checkout and run
-   `cargo test -p h3-quinn` plus the h3 integration suite.
-4. Push a fork branch, for example `fix/stop-sending-during-in-flight-read`.
-5. Open the PR with `pr-description.md` and update this README, the inventory row
-   in [`docs/dependency-policy.md`](../../dependency-policy.md), and
-   [`docs/vendored-patch-lifecycle.json`](../../vendored-patch-lifecycle.json)
-   with the issue and PR numbers.
+Do not file `issue.md`: it describes a panic that [hyperium/h3#331](https://github.com/hyperium/h3/pull/331)
+fixed in 0.0.12. The open thread for the deferred code is
+[hyperium/h3#361](https://github.com/hyperium/h3/issues/361). hyperium accepts only
+[human-written](../../dependency-policy.md#deliberate-fork-policy-and-sla)
+issue and pull request text.
 
 ## Regression coverage (must survive retirement)
 

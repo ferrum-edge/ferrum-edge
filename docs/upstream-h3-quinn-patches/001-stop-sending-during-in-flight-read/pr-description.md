@@ -1,3 +1,8 @@
+> Historical, must not be submitted. The panic described here was fixed in h3-quinn
+> 0.0.12 by [hyperium/h3#331](https://github.com/hyperium/h3/pull/331). What is left
+> is the deferred stop code, tracked by
+> [hyperium/h3#361](https://github.com/hyperium/h3/issues/361). See [the README](README.md).
+
 # h3-quinn: make `stop_sending` work while a read is in flight
 
 Fixes #NNN
