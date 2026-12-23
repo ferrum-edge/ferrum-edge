@@ -470,13 +470,14 @@ impl Http2PoolManager {
                 );
 
                 let tls_started = crate::plugins::otel_tracing::backend_attempt_clock();
-                let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+                let mut tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
                     Http2PoolError::BackendUnavailable {
                         message: format!("TLS handshake failed: {}", e),
                         source: Some(BackendUnavailableSource::Tls(e)),
                     }
                 })?;
                 crate::plugins::otel_tracing::note_backend_tls_handshake_since(tls_started);
+                crate::tls::raise_http_write_buffer_limit(tls_stream.get_mut().1);
 
                 // A TCP-successful candidate is not usable by this pool until
                 // it negotiates ALPN h2 and completes the HTTP/2 handshake.
@@ -2193,7 +2194,7 @@ impl Http2PoolManager {
                 let sender = match tls_parts {
                     Some((connector, server_name)) => {
                         let tls_started = crate::plugins::otel_tracing::backend_attempt_clock();
-                        let tls_stream =
+                        let mut tls_stream =
                             connector.connect(server_name, tcp).await.map_err(|e| {
                                 Http2PoolError::BackendUnavailable {
                                     message: format!("TLS handshake failed: {}", e),
@@ -2201,6 +2202,7 @@ impl Http2PoolManager {
                                 }
                             })?;
                         crate::plugins::otel_tracing::note_backend_tls_handshake_since(tls_started);
+                        crate::tls::raise_http_write_buffer_limit(tls_stream.get_mut().1);
                         http1_handshake(tls_stream, conn_slot).await?
                     }
                     None => http1_handshake(tcp, conn_slot).await?,

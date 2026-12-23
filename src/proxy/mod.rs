@@ -28408,7 +28408,7 @@ async fn handle_tls_connection(
     let stream =
         crate::h1_profile::io::ObservedIo::new(stream, crate::h1_profile::io::Layer::TlsWireMixed);
     let acceptor = TlsAcceptor::from(tls_config);
-    let tls_stream = crate::tls::accept_with_optional_timeout(
+    let mut tls_stream = crate::tls::accept_with_optional_timeout(
         &acceptor,
         stream,
         state.env_config.frontend_tls_handshake_timeout_seconds,
@@ -28416,6 +28416,7 @@ async fn handle_tls_connection(
         tls_connection_metadata.record_mesh_mtls_metric,
     )
     .await?;
+    crate::tls::raise_http_write_buffer_limit(tls_stream.get_mut().1);
     debug!("TLS connection established from {}", remote_addr.ip());
 
     // Extract peer certificate and chain before wrapping the stream.
