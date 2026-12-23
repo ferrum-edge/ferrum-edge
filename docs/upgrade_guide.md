@@ -89,10 +89,10 @@ is now `1.2.0+configsync.r12`. The matching `contracts-edge-1.2.0` release is cu
 from the verified `v1.2.0` release commit after the Edge release is published;
 move downstream contract pins when each consumer adopts 1.2.0.
 
-**This release refuses some configurations that 1.1 accepted.** The
-[support policy](support_policy.md#semantic-versioning) reserves that for a major
-release. 1.2.0 makes an exception because the earlier reading of these values was
-unsafe or wrong. The table [At a glance](#at-a-glance) and the sections below name
+**This release refuses some configurations that 1.1 accepted.** When 1.2.0 was
+released, the support policy reserved that for a major release. 1.2.0 made an
+exception because the earlier reading of these values was unsafe or wrong; the
+policy now [has a rule for this case](support_policy.md#tighter-validation). The table [At a glance](#at-a-glance) and the sections below name
 every such value, how to find it and how to fix it.
 
 - **Upgrading from 1.1.1 (or 1.1.0):** In-place binary/image replacement on the
