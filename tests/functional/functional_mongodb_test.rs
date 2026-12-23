@@ -5188,3 +5188,129 @@ async fn test_mongodb_concurrent_creates_with_one_api_key_yield_one_conflict() {
         assert_concurrent_creates_share_no_api_key(&harness).await;
     }
 }
+
+async fn assert_port_scoped_routes_use_partial_index(url: &str, replica_set: Option<&str>) {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::Proxy;
+
+    const PROXIES: usize = 2_000;
+    const PORTS: usize = 100;
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    let proxy = |id: &str, host: &str, port: u16| -> Proxy {
+        let mut value = expected_ids_proxy(id, &[]);
+        value.as_object_mut().expect("object").remove("listen_path");
+        value["hosts"] = json!([host]);
+        value["listen_port"] = json!(port);
+        serde_json::from_value(value).expect("proxy fixture")
+    };
+    store
+        .create_proxy(&proxy("template", "template.example", 30_000))
+        .await
+        .expect("create template");
+    let proxies = observer.collection::<Document>("proxies");
+    let template = proxies
+        .find_one(doc! { "id": "template" })
+        .await
+        .expect("read template")
+        .expect("template document");
+    // Host-only routes and routes with a path, spread over the same ports.
+    let documents = (0..2 * PROXIES).map(|n| {
+        let mut document = template.clone();
+        document.insert("_id", format!("ferrum:r{n}"));
+        document.insert("id", format!("r{n}"));
+        document.insert("name", format!("name-{n}"));
+        document.insert("listen_port", 20_000 + (n % PORTS) as i32);
+        if n < PROXIES {
+            document.insert("hosts", vec![format!("h{n}.example")]);
+        } else {
+            document.insert("listen_path", format!("/r{n}"));
+        }
+        document
+    });
+    proxies
+        .insert_many(documents)
+        .await
+        .expect("seed proxy documents");
+
+    start_profiling(&observer).await;
+    // The host-only checks run first, so a plan cached for them could leak
+    // into the checks for routes with a path.
+    for (port, path, host, expected) in [
+        (Some(20_007), None, "free.example", true),
+        (Some(20_007), None, "h7.example", false),
+        // Another port is another bucket; a wildcard overlaps an exact host.
+        (Some(20_008), None, "h7.example", true),
+        (Some(20_007), None, "*.example", false),
+        (None, None, "h7.example", true),
+        (Some(20_007), Some("/free"), "h7.example", true),
+        (Some(20_007), Some("/r2007"), "template.example", false),
+        (Some(20_008), Some("/r2007"), "template.example", true),
+    ] {
+        let unique = store
+            .check_listen_path_unique("ferrum", port, path, &[host.to_string()], None)
+            .await
+            .expect("route check");
+        assert_eq!(unique, expected, "{port:?} {path:?} {host}");
+    }
+    // The write repeats the check: in its transaction on a replica set, and as
+    // a reconciliation after the insert on a standalone server.
+    store
+        .create_proxy(&proxy("written", "written.example", 20_007))
+        .await
+        .expect("create a host-only proxy");
+
+    let mut host_only = 0;
+    let mut with_path = 0;
+    for entry in stop_profiling(&observer, "proxies").await {
+        let Ok(filter) = entry
+            .get_document("command")
+            .and_then(|command| command.get_document("filter"))
+        else {
+            continue;
+        };
+        let (Some(port), Some(path)) = (filter.get("listen_port"), filter.get("listen_path"))
+        else {
+            continue;
+        };
+        let plan = entry.get_str("planSummary").expect("planSummary");
+        let examined = profiled_count(&entry, "docsExamined");
+        if *path != Bson::Null {
+            with_path += 1;
+            assert!(
+                plan.contains("listen_path") && examined <= 1,
+                "a route with a path must stay on the listen_path index: {plan}, {examined} documents"
+            );
+        } else if *port != Bson::Null {
+            host_only += 1;
+            assert!(
+                plan.contains("listen_port"),
+                "a port-scoped host-only route must use the listen_port index, got {plan}"
+            );
+            // Both kinds of route on one port, plus the proxy just written.
+            let on_port = (2 * PROXIES / PORTS) as i64 + 1;
+            assert!(examined <= on_port, "examined {examined} documents");
+        }
+    }
+    assert_eq!((host_only, with_path), (5, 3), "every route check profiled");
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// A host-only route on one port reads the proxies on that port, not every
+/// host-only proxy in the namespace, at all three route checks. A route with a
+/// path keeps its own index even after the host-only plans are cached.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_port_scoped_route_checks_use_partial_index() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        assert_port_scoped_routes_use_partial_index(&url, None).await;
+    }
+    if let Some((url, replica_set)) = available_replica_set().await {
+        assert_port_scoped_routes_use_partial_index(&url, Some(&replica_set)).await;
+    }
+}

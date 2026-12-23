@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     checks did not use their indexes and read every document of that kind in
     the namespace, so each write became slower as the namespace grew. They now
     read at most one document. No index changes, and no migration is needed.
+  - The same applied to creating or updating a proxy that has a `listen_port`
+    and `hosts` but no `listen_path`: the route check read every proxy without a
+    `listen_path` in the namespace, and now reads only the proxies on that port.
   - On a replica set, an incremental poll read changed resources one at a time.
     It now reads up to 500 per query, in the same snapshot.
 

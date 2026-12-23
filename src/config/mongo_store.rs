@@ -6250,22 +6250,7 @@ mod inner {
             if listen_path.is_none() && hosts.is_empty() {
                 return Ok(false);
             }
-            let mut filter = match listen_path {
-                Some(path) => doc! { "namespace": namespace, "listen_path": path },
-                None => doc! { "namespace": namespace, "listen_path": null },
-            };
-            match listen_port {
-                Some(port) => {
-                    filter.insert("listen_port", i32::from(port));
-                }
-                None => {
-                    filter.insert("listen_port", mongodb::bson::Bson::Null);
-                }
-            }
-            filter.insert(
-                "backend_scheme",
-                doc! { "$nin": ["tcp", "tcps", "udp", "dtls"] },
-            );
+            let mut filter = route_bucket_filter(namespace, listen_port, listen_path);
             if let Some(id) = exclude_proxy_id {
                 filter.insert("_id", doc! { "$ne": namespaced_doc_id(namespace, id) });
             }
@@ -6516,22 +6501,7 @@ mod inner {
             listen_port: Option<u16>,
             listen_path: Option<&str>,
         ) -> Result<Vec<RouteBucketCandidate>, anyhow::Error> {
-            let mut filter = match listen_path {
-                Some(path) => doc! { "namespace": namespace, "listen_path": path },
-                None => doc! { "namespace": namespace, "listen_path": null },
-            };
-            match listen_port {
-                Some(port) => {
-                    filter.insert("listen_port", i32::from(port));
-                }
-                None => {
-                    filter.insert("listen_port", mongodb::bson::Bson::Null);
-                }
-            }
-            filter.insert(
-                "backend_scheme",
-                doc! { "$nin": ["tcp", "tcps", "udp", "dtls"] },
-            );
+            let filter = route_bucket_filter(namespace, listen_port, listen_path);
             let proxies = self.proxies();
             let mut cursor = proxies
                 .find(filter)
@@ -10457,6 +10427,34 @@ mod inner {
     /// the namespace.
     fn partial_index_string_eq(value: &str) -> Document {
         doc! { "$eq": value, "$type": "string" }
+    }
+
+    /// Filter for the HTTP-family proxies in one `(listen_port, listen_path)`
+    /// route bucket. A missing port or path is its own bucket.
+    ///
+    /// The partial `{ namespace, listen_port }` index needs the port to repeat
+    /// its `$type` filter. Only a host-only route asks for it: those all share
+    /// the null `listen_path`, so the port is what narrows them. A route with a
+    /// path is already narrow on `{ namespace, listen_path }`. Giving it the
+    /// same query shape would let MongoDB reuse the port plan cached for a
+    /// host-only route and read every proxy on the port.
+    fn route_bucket_filter(
+        namespace: &str,
+        listen_port: Option<u16>,
+        listen_path: Option<&str>,
+    ) -> Document {
+        let listen_port = match listen_port.map(i32::from) {
+            Some(port) if listen_path.is_none() => {
+                Bson::Document(doc! { "$eq": port, "$type": "number" })
+            }
+            port => Bson::from(port),
+        };
+        doc! {
+            "namespace": namespace,
+            "listen_path": listen_path,
+            "listen_port": listen_port,
+            "backend_scheme": { "$nin": ["tcp", "tcps", "udp", "dtls"] },
+        }
     }
 
     /// Whether any document matches, stopping at the first one.
@@ -15845,22 +15843,7 @@ mod inner {
             // falsely rejected whenever any stream proxy exists in the
             // namespace. Stream proxies use listener-group validation instead.
             // Matches the sqlx impl.
-            let mut filter = match listen_path {
-                Some(path) => doc! { "namespace": namespace, "listen_path": path },
-                None => doc! { "namespace": namespace, "listen_path": null },
-            };
-            match listen_port {
-                Some(port) => {
-                    filter.insert("listen_port", i32::from(port));
-                }
-                None => {
-                    filter.insert("listen_port", mongodb::bson::Bson::Null);
-                }
-            }
-            filter.insert(
-                "backend_scheme",
-                doc! { "$nin": ["tcp", "tcps", "udp", "dtls"] },
-            );
+            let mut filter = route_bucket_filter(namespace, listen_port, listen_path);
             if let Some(id) = exclude_proxy_id {
                 filter.insert("_id", doc! { "$ne": namespaced_doc_id(namespace, id) });
             }
