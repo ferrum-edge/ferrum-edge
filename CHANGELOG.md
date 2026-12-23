@@ -14,9 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one on the same connection was unacknowledged could wait for that
   acknowledgement. Every connection a Redis-backed plugin opens now turns it
   off. With a rate limit in Redis 1 ms away and 8 requests in flight, median
-  latency fell from about 2.1 ms to 1.2 to 1.5 ms. With 64 in flight and the
-  gateway at its CPU limit, the same test lost 4 to 8% of its throughput, most
-  likely because the commands leave in more, smaller packets.
+  latency fell from about 2.1 ms to 1.2 to 1.5 ms. The cost is gateway CPU when
+  the connections are busy: 8 to 11% more per request with 32 in flight, and 4
+  to 9% with 64. A gateway already at its CPU limit lost 4 to 8% of its
+  throughput in the same test.
 
 ## [1.2.1] - 2026-12-23
 

@@ -1397,8 +1397,9 @@ fn normalized_url_hostname(url: &Url) -> Option<String> {
 /// both the main client and the background health-check reconnect.
 ///
 /// It also sets `TCP_NODELAY`, which redis-rs leaves off. Requests share a few
-/// multiplexed sockets, and with Nagle on, a small command written while an
-/// earlier one is unacknowledged can wait for that acknowledgement.
+/// multiplexed sockets, and with Nagle on, a command, or the last part of one,
+/// written while an earlier one is unacknowledged can wait for that
+/// acknowledgement.
 fn open_screened_redis_client(
     url: &str,
     tls_no_verify: bool,
