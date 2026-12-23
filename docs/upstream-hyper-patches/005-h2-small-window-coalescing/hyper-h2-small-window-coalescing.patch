@@ -1,7 +1,8 @@
 diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
+index aa9c396122..1ef42121dd 100644
 --- a/src/proto/h2/client.rs
 +++ b/src/proto/h2/client.rs
-@@ -538,7 +538,10 @@ where
+@@ -541,7 +541,10 @@ where
  
          let send_stream = if !f.is_connect {
              if !f.eos {
@@ -14,6 +15,7 @@ diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
                      pipe = pipe.with_write_timeout(super::WriteTimeout::new(
                          signal,
 diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
+index 78a3863f74..67d6d9b28f 100644
 --- a/src/proto/h2/mod.rs
 +++ b/src/proto/h2/mod.rs
 @@ -3,8 +3,9 @@ use std::future::Future;
@@ -26,7 +28,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
 +use bytes::{Buf, Bytes};
  use futures_core::ready;
  use h2::SendStream;
- use http::header::{HeaderName, CONNECTION, TE, TRANSFER_ENCODING, UPGRADE};
+ use http::header::{HeaderName, CONNECTION, TRANSFER_ENCODING, UPGRADE};
 @@ -12,6 +13,7 @@ use http::HeaderMap;
  use pin_project_lite::pin_project;
  
@@ -35,7 +37,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
  
  pub(crate) mod ping;
  pub(crate) mod upgrade;
-@@ -93,11 +95,125 @@ pin_project! {
+@@ -108,11 +110,125 @@ pin_project! {
          pending_data: Option<(S::Data, bool)>,
          // FERRUM PATCH 004: bound a ready chunk waiting for send capacity.
          write_timeout: Option<WriteTimeout>,
@@ -161,7 +163,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
  /// FERRUM PATCH 004: the running state of an `Http2BodyWriteTimeout`.
  ///
  /// A window-limited upload stalls many times per request (each wait for a
-@@ -177,10 +293,25 @@ where
+@@ -192,10 +308,25 @@ where
              data_done: false,
              pending_data: None,
              write_timeout: None,
@@ -187,7 +189,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
      /// FERRUM PATCH 004: bound how long a polled chunk may wait to be written.
      #[cfg(feature = "client")]
      pub(crate) fn with_write_timeout(mut self, write_timeout: WriteTimeout) -> Self {
-@@ -220,26 +351,56 @@ where
+@@ -235,26 +366,56 @@ where
              // legal peer window. Waiting for a fixed minimum can deadlock when
              // the peer advertises a smaller stream window or only one byte of
              // connection capacity remains.
@@ -255,7 +257,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
                          Poll::Ready(Some(Err(e))) => {
                              return Poll::Ready(Err(crate::Error::new_body_write(e)))
                          }
-@@ -250,6 +411,23 @@ where
+@@ -265,6 +426,23 @@ where
                          }
                      }
                  }
@@ -279,7 +281,7 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
                  me.body_tx
                      .send_data(SendBuf::Buf(chunk), is_eos)
                      .map_err(crate::Error::new_body_write)?;
-@@ -334,6 +512,9 @@ enum SendBuf<B> {
+@@ -352,6 +530,9 @@ enum SendBuf<B> {
      Buf(B),
      Cursor(upgrade::TrackedCursor),
      None,
@@ -289,39 +291,39 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
  }
  
  impl<B: Buf> Buf for SendBuf<B> {
-@@ -343,6 +524,7 @@ impl<B: Buf> Buf for SendBuf<B> {
-             Self::Buf(ref b) => b.remaining(),
-             Self::Cursor(ref c) => Buf::remaining(c),
+@@ -361,6 +542,7 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Buf(b) => b.remaining(),
+             Self::Cursor(c) => Buf::remaining(c),
              Self::None => 0,
-+            Self::Bytes(ref b) => b.remaining(),
++            Self::Bytes(b) => b.remaining(),
          }
      }
  
-@@ -352,6 +534,7 @@ impl<B: Buf> Buf for SendBuf<B> {
-             Self::Buf(ref b) => b.chunk(),
-             Self::Cursor(ref c) => c.chunk(),
+@@ -370,6 +552,7 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Buf(b) => b.chunk(),
+             Self::Cursor(c) => c.chunk(),
              Self::None => &[],
-+            Self::Bytes(ref b) => b.chunk(),
++            Self::Bytes(b) => b.chunk(),
          }
      }
  
-@@ -361,6 +544,7 @@ impl<B: Buf> Buf for SendBuf<B> {
-             Self::Buf(ref mut b) => b.advance(cnt),
-             Self::Cursor(ref mut c) => c.advance(cnt),
+@@ -379,6 +562,7 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Buf(b) => b.advance(cnt),
+             Self::Cursor(c) => c.advance(cnt),
              Self::None => {}
-+            Self::Bytes(ref mut b) => b.advance(cnt),
++            Self::Bytes(b) => b.advance(cnt),
          }
      }
  
-@@ -369,6 +553,7 @@ impl<B: Buf> Buf for SendBuf<B> {
-             Self::Buf(ref b) => b.chunks_vectored(dst),
-             Self::Cursor(ref c) => c.chunks_vectored(dst),
+@@ -387,6 +571,7 @@ impl<B: Buf> Buf for SendBuf<B> {
+             Self::Buf(b) => b.chunks_vectored(dst),
+             Self::Cursor(c) => c.chunks_vectored(dst),
              Self::None => 0,
-+            Self::Bytes(ref b) => b.chunks_vectored(dst),
++            Self::Bytes(b) => b.chunks_vectored(dst),
          }
      }
  }
-@@ -787,3 +972,406 @@ mod ferrum_body_write_timeout_tests {
+@@ -826,3 +1011,406 @@ mod ferrum_body_write_timeout_tests {
          futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))
      }
  }
@@ -729,9 +731,10 @@ diff --git a/src/proto/h2/mod.rs b/src/proto/h2/mod.rs
 +    }
 +}
 diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
+index 68f487ca19..4db20f8fd2 100644
 --- a/src/proto/h2/server.rs
 +++ b/src/proto/h2/server.rs
-@@ -113,6 +113,8 @@ where
+@@ -115,6 +115,8 @@ where
      conn: Connection<Compat<T>, SendBuf<B::Data>>,
      closing: Option<crate::Error>,
      date_header: bool,
@@ -740,15 +743,15 @@ diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
  }
  
  impl<T, S, B, E> Server<T, S, B, E>
-@@ -225,6 +227,7 @@ where
+@@ -227,6 +229,7 @@ where
                          conn,
                          closing: None,
                          date_header: me.date_header,
 +                        timer: me.timer.clone(),
                      })
                  }
-                 State::Serving(ref mut srv) => {
-@@ -312,6 +315,7 @@ where
+                 State::Serving(srv) => {
+@@ -313,6 +316,7 @@ where
                              connect_parts,
                              respond,
                              self.date_header,
@@ -756,7 +759,7 @@ diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
                              exec.clone(),
                          );
  
-@@ -370,6 +374,8 @@ pin_project! {
+@@ -371,6 +375,8 @@ pin_project! {
          #[pin]
          state: H2StreamState<F, B>,
          date_header: bool,
@@ -765,7 +768,7 @@ diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
          exec: E,
      }
  }
-@@ -407,12 +413,14 @@ where
+@@ -408,12 +414,14 @@ where
          connect_parts: Option<ConnectParts>,
          respond: SendResponse<SendBuf<B::Data>>,
          date_header: bool,
@@ -780,7 +783,7 @@ diff --git a/src/proto/h2/server.rs b/src/proto/h2/server.rs
              exec,
          }
      }
-@@ -517,8 +525,11 @@ where
+@@ -521,8 +529,11 @@ where
                          }
  
                          let body_tx = reply!(me, res, false);
