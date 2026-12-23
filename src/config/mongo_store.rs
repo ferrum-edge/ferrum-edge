@@ -15851,8 +15851,7 @@ mod inner {
             // `Some(path) + empty hosts` is a catch-all for the path — any
             // existing proxy in this bucket conflicts regardless of hosts.
             if listen_path.is_some() && hosts.is_empty() {
-                let count = self.proxies().count_documents(filter).await?;
-                return Ok(count == 0);
+                return Ok(!document_exists(&self.proxies(), filter).await?);
             }
 
             // Otherwise iterate candidates and check host overlap in Rust so

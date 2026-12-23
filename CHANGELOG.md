@@ -9,8 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Performance
 
-- **Writes and configuration polls against a large MongoDB config store are
-  faster.**
+- **Batch writes and configuration polls against a large MongoDB config store
+  are faster.** A request that writes one proxy gains little (up to 7% with
+  26,000 proxies): most of its time goes to a check that still loads every proxy
+  and plugin configuration of the namespace.
   - Creating or updating a consumer with an API key or an mTLS identity, or a
     proxy or upstream with a name, checks that the value is unique. Those
     checks did not use their indexes and read every document of that kind in
