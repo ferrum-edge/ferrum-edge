@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::{Dtls, Error, Output};
+use dimpl::{Dtls, Output};
 
 use crate::common::*;
 
@@ -561,11 +561,11 @@ fn auto_client_poll_output_undersized_buffer() {
     );
 }
 
-/// Auto-sense client returns an error when the server response cannot be
-/// identified as any known DTLS version.
+/// Auto-sense client keeps waiting when a datagram does not tell the DTLS version
+/// of the server.
 #[test]
 #[cfg(feature = "rcgen")]
-fn auto_client_rejects_unknown_version_response() {
+fn auto_client_ignores_unknown_version_response() {
     use dimpl::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
@@ -584,19 +584,8 @@ fn auto_client_rejects_unknown_version_response() {
     // Feed a garbage "server response" that won't parse as any known version.
     // server_hello_version returns Unknown for non-handshake content types.
     let garbage = vec![0xFF, 0x00, 0x01, 0x02];
-    let result = client.handle_packet(&garbage);
-
-    assert!(
-        result.is_err(),
-        "Unknown version response should be an error"
-    );
-    match result.unwrap_err() {
-        Error::UnexpectedMessage(msg) => assert!(
-            msg.contains("Unrecognized"),
-            "error should mention unrecognized: {msg}"
-        ),
-        other => panic!("expected UnexpectedMessage, got: {other:?}"),
-    }
+    client.handle_packet(&garbage).expect("ignore the datagram");
+    assert_eq!(client.protocol_version(), None);
 }
 
 #[test]

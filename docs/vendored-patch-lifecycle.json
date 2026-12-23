@@ -930,7 +930,7 @@
       },
       "regression_tests": [
         "tests/unit/gateway_core/dtls_engine_record_tests.rs",
-        "tests/integration/dtls_integration_tests.rs (test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer, test_backend_dtls13_client_repeats_its_unacknowledged_last_flight)"
+        "tests/integration/dtls_integration_tests.rs (test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer, test_backend_dtls13_client_repeats_its_unacknowledged_last_flight, test_backend_dtls_client_waits_for_the_answer_that_tells_the_version)"
       ]
     },
     {

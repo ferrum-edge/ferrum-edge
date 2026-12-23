@@ -954,9 +954,18 @@ impl Dtls {
         // Check version before taking inner — returning an error
         // while inner is None would leave us unable to poll/timeout.
         if matches!(version, auto::DetectedVersion::Unknown) {
-            return Err(Error::UnexpectedMessage(
-                "Unrecognized response from server".to_string(),
-            ));
+            // The server refuses the ClientHello.
+            if let Some(description) = auto::fatal_alert(packet) {
+                return Err(Error::SecurityError(format!(
+                    "Received fatal alert: level=2, description={}",
+                    description
+                )));
+            }
+            // Datagrams can overtake each other, so this may be a later part of the
+            // server's answer. Nothing is kept of it: the server sends it again, and
+            // until then the timers for the ClientHello go on as before.
+            debug!("Ignoring a datagram that does not tell the server's version");
+            return Ok(());
         }
 
         // unwrap: guarded by the matches! check above
@@ -1256,9 +1265,9 @@ mod test {
 
     #[test]
     fn test_auto_client_unknown_version_no_panic() {
-        // Regression: handle_packet returning UnexpectedMessage for an
-        // unrecognized server response must not leave inner as None,
-        // which would panic on the next poll_output/handle_timeout.
+        // Regression: a datagram that does not tell the server's version must not
+        // leave inner as None, which would panic on the next
+        // poll_output/handle_timeout.
         let mut dtls = new_instance_auto();
         dtls.set_active(true);
         let now = Instant::now();
@@ -1274,8 +1283,12 @@ mod test {
 
         // Feed a garbage packet that won't be recognized as DTLS 1.2 or 1.3
         let garbage = [0xFF; 64];
-        let err = dtls.handle_packet(&garbage).unwrap_err();
-        assert!(matches!(err, Error::UnexpectedMessage(_)));
+        dtls.handle_packet(&garbage).unwrap();
+
+        // handshake_failure, which is fatal
+        let alert = [21, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 40];
+        let err = dtls.handle_packet(&alert).unwrap_err();
+        assert!(matches!(err, Error::SecurityError(_)));
 
         // These must NOT panic — inner should still be intact
         dtls.handle_timeout(now).unwrap();

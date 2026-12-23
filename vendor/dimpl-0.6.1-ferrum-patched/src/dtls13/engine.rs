@@ -315,9 +315,20 @@ impl Engine {
     /// Sets the transcript, advances the handshake sequence number to 1,
     /// and bumps the epoch-0 record sequence so subsequent records don't
     /// collide.  Does **not** enqueue the record for output — the hybrid
-    /// CH was already transmitted.
-    pub fn inject_hybrid_client_hello(&mut self, transcript_bytes: &[u8]) {
+    /// CH was already transmitted. It is kept as the current flight: a server
+    /// repeats a HelloRetryRequest only in answer to another ClientHello.
+    pub fn inject_hybrid_client_hello(&mut self, transcript_bytes: &[u8], fragment: &[u8]) {
         self.transcript.extend_from_slice(transcript_bytes);
+        let mut saved_fragment = self.buffers_free.pop();
+        saved_fragment.extend_from_slice(fragment);
+        self.flight_saved_records.push(Entry {
+            content_type: ContentType::Handshake,
+            epoch: 0,
+            send_seq: 0,
+            earlier_send_seqs: ArrayVec::new(),
+            fragment: saved_fragment,
+            acked: false,
+        });
         self.next_handshake_seq_no = 1;
         // Advance past the record sequence used by the hybrid CH.
         // Defense-in-depth: guard against epoch-0 sequence overflow.
@@ -442,17 +453,22 @@ impl Engine {
             return Ok(());
         }
 
+        let is_session_ticket = self.is_client
+            && handshake.header.msg_type == MessageType::NewSessionTicket
+            && first_record.record().sequence.epoch >= 3;
+
         // Reject new handshakes after initial handshake is complete,
-        // but allow KeyUpdate (a post-handshake message).
+        // but allow KeyUpdate and server-issued session tickets.
         if self.release_app_data
             && handshake.header.message_seq >= self.peer_handshake_seq_no
             && handshake.header.msg_type != MessageType::KeyUpdate
+            && !is_session_ticket
         {
             return Err(Error::RenegotiationAttempt);
         }
 
-        // Only initial handshake flights have this bound. A post-handshake
-        // KeyUpdate may arrive further out of order.
+        // Only initial handshake flights have this bound. Post-handshake
+        // tickets and KeyUpdates may arrive further out of order.
         let seq_ahead = handshake
             .header
             .message_seq
@@ -2485,7 +2501,7 @@ impl RecordHandler for Engine {
         Engine::pop_buffer(self)
     }
 
-    fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
+    fn classify_record(&mut self, mut record: Record) -> Result<Option<Record>, Error> {
         if self.peer_encryption_enabled && !record.is_decrypted() {
             // The peer protects everything it sends in this phase, so a plaintext
             // record is stale at best, whatever its type. A repeated ClientHello
@@ -2545,8 +2561,8 @@ impl RecordHandler for Engine {
                 let epoch = record.record().sequence.epoch;
                 let keep = match (content_type, self.peer_encryption_enabled) {
                     (ContentType::Handshake, false) => record.first_handshake().is_some(),
-                    // Repeats of consumed messages are dropped one record at a time, so
-                    // that they do not take the rest of their datagram with them.
+                    // Repeats of consumed messages are dropped one at a time, so that
+                    // they do not take the rest of their datagram with them.
                     (ContentType::Handshake, true) => {
                         let wanted = record
                             .handshakes()
@@ -2561,6 +2577,12 @@ impl RecordHandler for Engine {
                                 .received_record_numbers
                                 .try_push((epoch as u64, seq))
                                 .is_ok();
+                        }
+                        if wanted {
+                            // The ACK for this record follows once these are queued.
+                            record.retain_handshakes(|h| {
+                                h.header.message_seq >= self.peer_handshake_seq_no
+                            });
                         }
                         wanted
                     }

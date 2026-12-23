@@ -158,6 +158,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after four records that do not decrypt, and a DTLS 1.2 client refuses a key
   exchange group it did not offer. The changes are part of patch 003 of the vendored
   copy.
+- **A DTLS connection to a backend no longer fails when the backend's first
+  datagrams arrive out of order.** The gateway ended the attempt when the first
+  datagram it received did not tell which DTLS version the backend speaks, for
+  example when a later part of the answer overtook its start. It now ignores such a
+  datagram and waits for the rest within the connect timeout. A steady stream of
+  datagrams no longer holds back the repetition of a lost ClientHello. A DTLS 1.3
+  session ticket from a backend is acknowledged, so that the backend need not send
+  it again, and then ignored. The answer to a DTLS 1.3 key update goes out at once
+  instead of with the next datagram. The changes to `dimpl` are part of patch 003.
 - **An upstream change that keeps its `updated_at` now takes effect when it
   arrives through incremental polling or a control-plane delta (#8224).** The
   poll finds a changed row by its change record, but the apply step then compared

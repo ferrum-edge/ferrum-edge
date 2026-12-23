@@ -256,6 +256,7 @@ impl Handshake {
 pub enum MessageType {
     ClientHello,
     ServerHello,
+    NewSessionTicket,
     EncryptedExtensions,
     Certificate,
     CertificateRequest,
@@ -276,6 +277,7 @@ impl MessageType {
         match value {
             1 => MessageType::ClientHello,
             2 => MessageType::ServerHello,
+            4 => MessageType::NewSessionTicket,
             8 => MessageType::EncryptedExtensions,
             11 => MessageType::Certificate,
             13 => MessageType::CertificateRequest,
@@ -290,6 +292,7 @@ impl MessageType {
         match self {
             MessageType::ClientHello => 1,
             MessageType::ServerHello => 2,
+            MessageType::NewSessionTicket => 4,
             MessageType::EncryptedExtensions => 8,
             MessageType::Certificate => 11,
             MessageType::CertificateRequest => 13,
@@ -301,7 +304,11 @@ impl MessageType {
     }
 
     fn rejects_trailing_body_bytes(&self) -> bool {
-        !matches!(self, MessageType::Unknown(_))
+        // Tickets are opaque because session resumption is not supported.
+        !matches!(
+            self,
+            MessageType::NewSessionTicket | MessageType::Unknown(_)
+        )
     }
 
     pub fn parse(input: &[u8]) -> IResult<&[u8], MessageType> {
@@ -403,7 +410,9 @@ impl Body {
                     .ok_or_else(|| Err::Failure(Error::new(input, ErrorKind::Fail)))?;
                 Ok((input, Body::KeyUpdate(request)))
             }
-            MessageType::Unknown(value) => Ok((input, Body::Unknown(value))),
+            MessageType::NewSessionTicket | MessageType::Unknown(_) => {
+                Ok((input, Body::Unknown(m.as_u8())))
+            }
         }
     }
 
