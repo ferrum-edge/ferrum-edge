@@ -24,11 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the entry itself, and used its local copy only when Redis supplied none. It now
   reads Redis only when there is no fresh local entry. This helps repeats served
   by the gateway that stored the response; an entry stored by another gateway is
-  still read from Redis on every hit by default. `ttl_seconds`, keys and the
-  Redis format are unchanged. If you replace a key in Redis, the gateway that
-  stored the entry keeps serving its own answer until `ttl_seconds` ends, the
-  entry is evicted, a configuration change rebuilds the plugin or the gateway
-  restarts.
+  still read from Redis on every hit by default. `ttl_seconds` and the Redis
+  format are unchanged; the keys change for another reason, see #8232 below. If
+  you replace a key in Redis, the gateway that stored the entry keeps serving
+  its own answer until `ttl_seconds` ends, the entry is evicted, a configuration
+  change rebuilds the plugin or the gateway restarts.
   Likewise, two gateways that store the same key at about the same time each
   serve their own answer; before, both served the one written to Redis last.
 - **HTTP over TLS sends large bodies in fewer write calls.** rustls takes at
@@ -63,9 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to 10% with 64. A gateway already at its CPU limit lost 5 to 9% of its
   throughput in the same test.
 - **Batch writes and configuration polls against a large MongoDB config store
-  are faster.** A request that writes one proxy gains little (up to 7% with
-  26,000 proxies): most of its time goes to a check that still loads every proxy
-  and plugin configuration of the namespace.
+  are faster.** A request that writes one proxy gains little from this
+  change; see the entry about single Admin API writes below.
   - Creating or updating a consumer with an API key or an mTLS identity, or a
     proxy or upstream with a name, checks that the value is unique. Those
     checks did not use their indexes and read every document of that kind in

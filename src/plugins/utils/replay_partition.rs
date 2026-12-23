@@ -871,6 +871,8 @@ fn append_route_override_partition(
 /// * `suppress_global_client_identity` — whether the gateway-global client
 ///   pair may be presented when the per-route pair is unset (bound only when
 ///   set).
+/// * `tls_refused` — whether this node refused the destination's TLS settings,
+///   so that new requests to it fail (bound only when set).
 ///
 /// There is no min-version or ALPN field on `BackendTlsConfig`; those follow
 /// the gateway-global TLS policy, which is identical for every rule.

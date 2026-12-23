@@ -673,8 +673,8 @@ async fn h3_empty_data_frames_do_not_end_a_native_h3_body() {
             "h3-empty-data-native",
             vec![
                 H3Step::AcceptStream,
-                H3Step::ReadRequestData,
-                H3Step::ReadRequestData,
+                // The gateway may join the two chunks into one DATA frame.
+                H3Step::DrainRequestBody,
                 H3Step::RespondHeaders(response_headers),
                 H3Step::RespondData(Bytes::from_static(b"wo")),
                 H3Step::RespondData(Bytes::new()),
