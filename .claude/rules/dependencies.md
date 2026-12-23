@@ -24,7 +24,7 @@ Full policy: `docs/dependency-policy.md`. These are the load-bearing rules.
 
 - Ferrum carries vendored upstream crates under `vendor/**`, wired via
   `[patch.crates-io]` in `Cargo.toml`: `sqlx-core 0.9.1` (patches 001 and 003), `reqwest 0.13.4`,
-  `h3 0.0.9` (patches 002–005), `h3-quinn 0.0.12`, `tungstenite 0.29.0`,
+  `h3 0.0.9` (patches 002–005, 007), `h3-quinn 0.0.12`, `tungstenite 0.29.0`,
   `tokio-tungstenite 0.29.0`, `dimpl 0.6.1` (patches 001–003), `hyper-util 0.1.21`
   (patches 001–002), `hyper 1.10.0` (patches 001–013), and `h2 0.4.20` (coalescing,
   assigned-send-capacity, and reset-origin patches).
@@ -310,6 +310,12 @@ sections:
   `h3_*frame*` contracts in `tests/unit/gateway_core/http3_server_dispatch_tests.rs`.
   The ceiling only narrows h3 0.0.9's fixed 1 MiB / 64 KiB limits; `DATA` and
   unknown frames (skipped by streaming upstream) are never bounded by it.
+- h3 empty DATA frames do not end a body (h3 patch 007, RFC 9114 §7.2.1): the
+  vendored `--lib frame` `ferrum_*empty_data_frame*` tests plus
+  `h3_empty_data_frames_*` in
+  `tests/functional/functional_h3_malformed_request_test.rs`. `Ok(None)` from
+  `recv_data` is read as the end of the body everywhere, so an empty frame must
+  never produce it; skipping stays bounded to 64 frames per poll.
 - dimpl ClientHello offer (issue #7646): the vendored `--test auto client_retry`
   (backported upstream #184: a HelloVerifyRequest/HelloRetryRequest retry keeps
   the first hello's offer) and `--test auto srtp_offer` (patch 002:

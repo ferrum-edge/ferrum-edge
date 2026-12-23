@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An empty DATA frame no longer ends an HTTP/3 body.** RFC 9114 allows a DATA
+  frame of length 0 anywhere in a request or response body. Ferrum read it as
+  the end of the body:
+  - An upload with such a frame in the middle was refused as malformed when it
+    had a `content-length`. Without one, the backend received only the part
+    before the frame, or the gateway closed the client's connection with
+    `H3_FRAME_UNEXPECTED`, which also failed the other requests on it.
+  - A response from an HTTP/3 backend was cut short or failed in the same way.
+  - A WebSocket or CONNECT-UDP tunnel over HTTP/3 ended.
+
+  Ferrum now skips these frames and reads on. An empty DATA frame directly
+  before the end of the body or before trailers already worked and still does.
+  The fix is in the vendored h3 (patch 007).
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It

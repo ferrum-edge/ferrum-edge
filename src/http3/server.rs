@@ -12933,8 +12933,9 @@ pub(crate) const H3_PREFLIGHT_END_OF_STREAM_WAIT_MS: u64 = 2_000;
 /// Whether the H3 request stream ENDS with no DATA frame: the transport proof
 /// that an exempted CORS preflight carries no body (issue #6110). HTTP/3 allows
 /// DATA without `Content-Length`, so the declared framing alone is not enough.
-/// `recv_data` is the stream's next-DATA future: `Ok(None)` is the FIN. A DATA
-/// frame (even an empty one), a stream error, or no FIN within
+/// `recv_data` is the stream's next-DATA future: `Ok(None)` is the FIN. It reads
+/// past empty DATA frames, which carry no body (vendored h3 patch 007). A
+/// yielded payload, a stream error, or no FIN within
 /// `min(backend_read_timeout_ms, H3_PREFLIGHT_END_OF_STREAM_WAIT_MS)` (the
 /// fixed cap alone when the route's timeout is `0`) is not proof, and the
 /// preflight is then refused like the rest of the view.

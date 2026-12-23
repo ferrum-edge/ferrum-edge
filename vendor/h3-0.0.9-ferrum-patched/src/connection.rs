@@ -867,7 +867,16 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<impl Buf>, StreamError>> {
-        if !self.stream.has_data() {
+        // FERRUM PATCH 007: an empty DATA frame leaves nothing for `poll_data`
+        // to return, but it does not end the body. Read on to the next frame,
+        // and yield after 64 even when the transport has more of them ready.
+        let mut frames = 64;
+        while !self.stream.has_data() {
+            if frames == 0 {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            frames -= 1;
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
                     return Poll::Ready(Err(

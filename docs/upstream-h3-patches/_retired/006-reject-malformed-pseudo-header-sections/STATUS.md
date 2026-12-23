@@ -1,7 +1,7 @@
 # Retired: h3 006 — refuse repeated pseudo-headers, late pseudo-headers, and repeated `host`
 
 - **Retired with:** the move from vendored h3 0.0.8 to h3 0.0.9 (vendored at
-  `vendor/h3-0.0.9-ferrum-patched/`, which carries patches 002–005 only).
+  `vendor/h3-0.0.9-ferrum-patched/`, which then carried patches 002–005 only).
 - **Why it could retire:** the patch was a backport of
   [hyperium/h3#395](https://github.com/hyperium/h3/pull/395) (merge commit
   `84856726b074ce7711b8c2c610bfdecf22a22e55`) plus the pseudo-header ordering

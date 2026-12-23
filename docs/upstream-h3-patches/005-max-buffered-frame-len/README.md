@@ -137,7 +137,7 @@ release that only bounds the decoded field-section size.
 Once such a release exists:
 
 1. Bump the workspace `h3` dependency to that release.
-2. Keep the vendored h3 crate until patches 002, 003, and 004 are also
+2. Keep the vendored h3 crate until patches 002, 003, 004, and 007 are also
    retired (co-retirement group `h3-all`).
 3. When all active h3 patches are available upstream, remove the h3
    `[patch.crates-io]` entry (root, `fuzz/Cargo.toml` and

@@ -1,7 +1,7 @@
 # Retired: h3 001 — drain buffered frames before propagating QUIC `CONNECTION_CLOSE`
 
 - **Retired with:** the move from vendored h3 0.0.8 to h3 0.0.9 (vendored at
-  `vendor/h3-0.0.9-ferrum-patched/`, which carries patches 002–005 only).
+  `vendor/h3-0.0.9-ferrum-patched/`, which then carried patches 002–005 only).
 - **Why it could retire:** h3 0.0.9 changed `FrameStream::poll_next` to decode
   frames already buffered in the stream before it polls the transport, and to
   hand buffered `DATA` payload out before polling for more

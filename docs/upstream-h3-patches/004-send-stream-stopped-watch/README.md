@@ -52,7 +52,7 @@ MSRV-aware resolver), which Ferrum does not test.
 |---|---|
 | `issue.md` | API-gap report for hyperium/h3. |
 | `pr-description.md` | PR description for the API addition. |
-| `h3-send-stream-stopped-watch.patch` | Unified diff against stock `h3` 0.0.9, stacked on the lower-numbered active patches (apply 002–005 in order). |
+| `h3-send-stream-stopped-watch.patch` | Unified diff against stock `h3` 0.0.9, stacked on the lower-numbered active patches (apply 002–005, then 007, in order). |
 
 ## Hand-off - how to file upstream
 
@@ -67,7 +67,7 @@ MSRV-aware resolver), which Ferrum does not test.
 Once `hyperium/h3` releases a version with equivalent API:
 
 1. Bump the workspace `h3` dependency to that release.
-2. Keep the vendored h3 crate until patches 002, 003, and 005 are also retired (co-retirement group `h3-all`).
+2. Keep the vendored h3 crate until patches 002, 003, 005, and 007 are also retired (co-retirement group `h3-all`).
 3. When all active h3 patches are available upstream, remove the h3 `[patch.crates-io]` entry (root, `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`), regenerate the three lockfiles, and then delete `vendor/h3-0.0.9-ferrum-patched` ([retirement procedure](../../dependency-policy.md#retiring-a-vendored-patch)).
 4. Move this directory under `docs/upstream-h3-patches/_retired/004-send-stream-stopped-watch/` with a `STATUS.md` noting the upstream merge and release.
 5. Keep Ferrum's destination-permit cancellation tests; they should continue to pass against the registry crate.

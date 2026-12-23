@@ -2711,7 +2711,9 @@ async fn spawn_grpc_web_chunked_bulk_backend() -> (u16, JoinHandle<()>) {
 
 /// A backend that stalls the first `hold_first` requests forever and answers
 /// every later one by echoing its request body.
-async fn spawn_echo_backend(hold_first: usize) -> (u16, Arc<AtomicUsize>, JoinHandle<()>) {
+pub(super) async fn spawn_echo_backend(
+    hold_first: usize,
+) -> (u16, Arc<AtomicUsize>, JoinHandle<()>) {
     let listener = TcpListener::bind_test("127.0.0.1:0")
         .await
         .expect("bind echo backend");

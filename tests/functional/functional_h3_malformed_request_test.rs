@@ -20,6 +20,10 @@
 //! Every gateway also answers a well-formed request with a matching
 //! `content-length`, so the checks cannot pass by refusing everything.
 //!
+//! An empty DATA frame is well-formed anywhere in a body. A body that contains
+//! some arrives whole, with and without a `content-length`, in both directions
+//! (vendored h3 patch 007).
+//!
 //! Run with:
 //!
 //! ```bash
@@ -41,6 +45,7 @@ use super::functional_h3_drain_refusal_hooks_test::{
     open_upload_stream_with_headers, proxy_url, spawn_grpc_backend, spawn_h3_gateway,
     spawn_native_h3_backend, spawn_streamed_upload_backend, wait_for_h3_supported, with_retry,
 };
+use super::functional_h3_local_policy_test::spawn_echo_backend;
 use crate::scaffolding::backends::H3Step;
 use crate::scaffolding::harness::GatewayHarness;
 
@@ -605,4 +610,108 @@ async fn h3_content_length_mismatch_is_refused_on_the_grpc_bridge() {
         harness.captured_combined().unwrap_or_default()
     );
     assert_eq!(backend.received_stream_count(), 1, "gRPC control");
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Empty DATA frames
+// ────────────────────────────────────────────────────────────────────────────
+
+/// POST `hello` with empty DATA frames in the middle of it and right before
+/// FIN, and return the response body and trailers.
+async fn upload_with_empty_data_frames(
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<(StatusCode, Bytes, http::HeaderMap), Box<dyn std::error::Error + Send + Sync>> {
+    let mut stream =
+        open_upload_stream_with_headers(url, "application/octet-stream", headers).await;
+    for data in ["he", "", "", "llo", ""] {
+        stream.send_raw_data(data).await?;
+    }
+    stream.finish().await?;
+    let (status, _) = stream.recv_response().await?;
+    let (body, trailers) = stream.recv_body_and_trailers().await?;
+    Ok((status, body, trailers))
+}
+
+/// The H3 to HTTP/1.1 paths, streamed and buffered: the backend echoes the
+/// body it received, so the answer proves that the whole upload reached it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_empty_data_frames_do_not_end_an_upload() {
+    let declared: &[(&str, &str)] = &[("content-length", "5")];
+    for (mode, buffered) in [("streamed", false), ("buffered", true)] {
+        let (backend_port, _hits, backend) = spawn_echo_backend(0).await;
+        let proxy = base_proxy("http", backend_port);
+        let proxy = if buffered { with_retry(proxy) } else { proxy };
+        let (harness, https_port) = spawn_h3_gateway(gateway_yaml(proxy, Vec::new()), &[]).await;
+        let url = proxy_url(https_port, UPLOAD_PATH);
+
+        for headers in [declared, &[]] {
+            let answer = upload_with_empty_data_frames(&url, headers).await;
+            assert!(
+                matches!(&answer, Ok((StatusCode::OK, body, _)) if &body[..] == b"hello"),
+                "{mode} {headers:?}: the backend must receive the whole upload, got {answer:?}; \
+                 logs:\n{}",
+                harness.captured_combined().unwrap_or_default()
+            );
+        }
+        backend.abort();
+    }
+}
+
+/// The native-H3 backend path, in both directions: the backend receives the
+/// whole upload, and its own body with empty DATA frames reaches the client
+/// whole, followed by its trailers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn h3_empty_data_frames_do_not_end_a_native_h3_body() {
+    for response_length in [Some("5"), None] {
+        let mut response_headers = vec![(":status", "200".to_string())];
+        response_headers.extend(response_length.map(|len| ("content-length", len.to_string())));
+        let (backend_port, h3_backend) = spawn_native_h3_backend(
+            "h3-empty-data-native",
+            vec![
+                H3Step::AcceptStream,
+                H3Step::ReadRequestData,
+                H3Step::ReadRequestData,
+                H3Step::RespondHeaders(response_headers),
+                H3Step::RespondData(Bytes::from_static(b"wo")),
+                H3Step::RespondData(Bytes::new()),
+                H3Step::RespondData(Bytes::from_static(b"rld")),
+                H3Step::RespondData(Bytes::new()),
+                H3Step::RespondTrailers(vec![("x-finished", "true".to_string())]),
+                // Keep the connection open until the gateway has read the end.
+                H3Step::StallFor(Duration::from_secs(5)),
+            ],
+        )
+        .await;
+        let (harness, https_port) = spawn_h3_gateway(
+            gateway_yaml(base_proxy("https", backend_port), Vec::new()),
+            &[],
+        )
+        .await;
+        wait_for_h3_supported(&harness).await;
+
+        let answer = upload_with_empty_data_frames(&proxy_url(https_port, UPLOAD_PATH), &[]).await;
+        let requests = h3_backend.received_requests().await;
+        let logs = harness.captured_combined().unwrap_or_default();
+        assert!(
+            matches!(&answer, Ok((StatusCode::OK, body, _)) if &body[..] == b"world"),
+            "content-length {response_length:?}: the client must receive the whole response, \
+             got {answer:?}; backend requests: {requests:?}; logs:\n{logs}"
+        );
+        let trailers = answer.map(|(_, _, trailers)| trailers).unwrap_or_default();
+        assert_eq!(
+            trailers.get("x-finished").map(|value| value.as_bytes()),
+            Some(&b"true"[..]),
+            "content-length {response_length:?}: trailers; logs:\n{logs}"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path == UPLOAD_PATH && request.body == b"hello"),
+            "content-length {response_length:?}: the backend must receive the whole upload, got \
+             {requests:?}; logs:\n{logs}"
+        );
+    }
 }

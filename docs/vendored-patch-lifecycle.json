@@ -12,12 +12,13 @@
   "co_retirement_groups": [
     {
       "id": "h3-all",
-      "description": "All four logical h3 patches (002-005) share vendor/h3-0.0.9-ferrum-patched and must retire together.",
+      "description": "All five logical h3 patches (002-005 and 007) share vendor/h3-0.0.9-ferrum-patched and must retire together.",
       "patch_ids": [
         "h3-002-extended-connect-websocket-protocol",
         "h3-003-peek-buffered-trailers-before-fin",
         "h3-004-send-stream-stopped-watch",
-        "h3-005-max-buffered-frame-len"
+        "h3-005-max-buffered-frame-len",
+        "h3-007-skip-empty-data-frames"
       ]
     },
     {
@@ -289,7 +290,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Upstream h3 parses :protocol tokens ASCII-case-insensitively and patches 003/004/005 are also retired.",
+        "trigger": "Upstream h3 parses :protocol tokens ASCII-case-insensitively and patches 003/004/005/007 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -321,7 +322,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Upstream files and merges the API and patches 002/004/005 are also retired.",
+        "trigger": "Upstream files and merges the API and patches 002/004/005/007 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -352,7 +353,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Upstream files and merges the API and patches 002/003/005 are also retired.",
+        "trigger": "Upstream files and merges the API and patches 002/003/005/007 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -390,7 +391,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Upstream ships a builder-configurable receive-side declared-length bound for buffered HEADERS/PUSH_PROMISE/SETTINGS frames that refuses the frame before buffering its payload (a decoded field-section limit alone does not qualify), and patches 002/003/004 are also retired.",
+        "trigger": "Upstream ships a builder-configurable receive-side declared-length bound for buffered HEADERS/PUSH_PROMISE/SETTINGS frames that refuses the frame before buffering its payload (a decoded field-section limit alone does not qualify), and patches 002/003/004/007 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -408,6 +409,38 @@
         "tests/unit/gateway_core/http3_server_dispatch_tests.rs::h3_field_section_limits_refuse_an_unrepresentable_header_policy",
         "tests/unit/gateway_core/http3_server_dispatch_tests.rs::env_config_validation_screens_h3_field_section_limits",
         "vendor/h3-0.0.9-ferrum-patched (--lib frame: ferrum_* frame-ceiling tests)"
+      ]
+    },
+    {
+      "id": "h3-007-skip-empty-data-frames",
+      "label": "h3 empty DATA frames do not end a body",
+      "crate": "h3",
+      "vendored_version": "0.0.9",
+      "vendor_path": "vendor/h3-0.0.9-ferrum-patched",
+      "docs_path": "docs/upstream-h3-patches/007-skip-empty-data-frames/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "RFC 9114 section 7.2.1 allows a zero-length DATA frame anywhere in a body, but h3 0.0.9's poll_recv_data returns Ok(None) for one, which every caller reads as the end of the body: a request or response with an empty DATA frame in the middle was cut short or refused as malformed, and the trailer read then met the next DATA frame and closed the connection with H3_FRAME_UNEXPECTED. The patch reads on to the next frame, at most 64 frames per poll.",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "hyperium/h3",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "Upstream recv_data no longer ends a body on an empty DATA frame and skips a run of them within a per-poll bound, and patches 002/003/004/005 are also retired.",
+        "co_retirement_group": "h3-all",
+        "compatible_release_test": {
+          "status": "not_started",
+          "notes": null
+        }
+      },
+      "regression_tests": [
+        "tests/functional/functional_h3_malformed_request_test.rs::h3_empty_data_frames_do_not_end_an_upload",
+        "tests/functional/functional_h3_malformed_request_test.rs::h3_empty_data_frames_do_not_end_a_native_h3_body",
+        "vendor/h3-0.0.9-ferrum-patched (--lib frame: ferrum_* empty-DATA-frame tests)"
       ]
     },
     {
