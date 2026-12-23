@@ -556,8 +556,11 @@ pub enum AdminWriteApply {
     Live(Arc<RuntimeConfigApply>),
     /// Control plane: the mutation wakes the poll loop and never waits for it.
     /// The response is the one a control plane gives without a wake.
+    ///
+    /// The scope is shared: `AdminState` is cloned for every connection and
+    /// request, and an explicit namespace list can be long.
     Wake {
-        scope: CpScope,
+        scope: Arc<CpScope>,
         signal: Arc<ConfigChangeWakeSignal>,
     },
 }

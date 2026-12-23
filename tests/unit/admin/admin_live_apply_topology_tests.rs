@@ -183,7 +183,7 @@ async fn control_plane_mutation_only_wakes_the_poll_loop() {
         let signal = Arc::new(ConfigChangeWakeSignal::new());
         let state = AdminState {
             runtime_config_apply: Some(AdminWriteApply::Wake {
-                scope: scope.clone(),
+                scope: Arc::new(scope.clone()),
                 signal: signal.clone(),
             }),
             ..live_apply_state(db.clone(), None)

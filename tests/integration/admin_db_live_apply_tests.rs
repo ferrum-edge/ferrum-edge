@@ -987,7 +987,7 @@ fn control_plane_state(
     );
     state.mode = "cp".to_string();
     state.runtime_config_apply = Some(AdminWriteApply::Wake {
-        scope: CpScope::Single(default_namespace()),
+        scope: Arc::new(CpScope::Single(default_namespace())),
         signal: wake.clone(),
     });
     state

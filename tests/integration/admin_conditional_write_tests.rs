@@ -4665,7 +4665,7 @@ async fn control_plane_deployment_mutation_wakes_the_poll_loop_once() {
     let mut state = admin_state(make_store(&dir).await, JWT_SECRET);
     state.mode = "cp".to_string();
     state.runtime_config_apply = Some(AdminWriteApply::Wake {
-        scope: CpScope::Single(namespace.to_string()),
+        scope: Arc::new(CpScope::Single(namespace.to_string())),
         signal: wake.clone(),
     });
     let (base, _shutdown) = start_admin(state).await;

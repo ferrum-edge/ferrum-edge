@@ -16,8 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   control plane's poll loop. Responses are unchanged and do not wait for the
   poll. Bursts share polls, and a long poll is followed by a longer pause, so a
   bulk load does not turn into back-to-back reloads. Writes taken by another
-  control plane, direct database writes, and writes sent with `?apply=async`
-  still wait for the tick. Each request can now reach the data planes on its
+  control plane, direct database writes, writes sent with `?apply=async`, and
+  all writes on a standalone MongoDB still wait for the tick. Each request can now reach the data planes on its
   own: a route created in one request and secured in the next is served without
   its plugin for a couple of seconds. Send resources that belong together in one
   `POST /batch` or API spec, or use `?apply=async` on all but the last request.

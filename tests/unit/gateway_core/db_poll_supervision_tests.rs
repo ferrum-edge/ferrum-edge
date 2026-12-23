@@ -557,7 +557,7 @@ fn control_plane_poll_tick_records_on_every_normal_exit_without_async_wrapper() 
 
     let tick = poll_attempt_body(
         source,
-        "_ = poll_pacer.next_poll(&mut interval, &admin_write_wake) => {",
+        "_ = poll_pacer.next_poll(&mut interval, poll_wake) => {",
         "_ = cp_poll_shutdown.changed() => {",
     );
     assert!(
@@ -608,7 +608,7 @@ fn gateway_trust_drift_escalates_into_the_same_tick_full_reload() {
         (
             "control_plane",
             include_str!("../../../src/modes/control_plane.rs"),
-            "_ = poll_pacer.next_poll(&mut interval, &admin_write_wake) => {",
+            "_ = poll_pacer.next_poll(&mut interval, poll_wake) => {",
             "_ = cp_poll_shutdown.changed() => {",
         ),
     ] {
@@ -692,7 +692,7 @@ fn poll_loop_availability_writes_go_through_the_counting_helper() {
         (
             "control_plane",
             include_str!("../../../src/modes/control_plane.rs"),
-            "_ = poll_pacer.next_poll(&mut interval, &admin_write_wake) => {",
+            "_ = poll_pacer.next_poll(&mut interval, poll_wake) => {",
             "_ = cp_poll_shutdown.changed() => {",
             1usize,
         ),

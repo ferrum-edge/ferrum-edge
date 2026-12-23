@@ -276,7 +276,7 @@ async fn polls_during_continuous_writes(
     let mut pacer = AdminWritePollPacer::default();
     let deadline = tokio::time::Instant::now() + window;
     let mut polls = 0;
-    while tokio::time::timeout_at(deadline, pacer.next_poll(&mut interval, &signal))
+    while tokio::time::timeout_at(deadline, pacer.next_poll(&mut interval, Some(&signal)))
         .await
         .is_ok()
     {
@@ -312,7 +312,7 @@ async fn admin_write_during_a_running_poll_gets_a_poll_of_its_own() {
     // The first write after an idle period waits only for the debounce.
     signal.signal();
     let started = tokio::time::Instant::now();
-    let wake = pacer.next_poll(&mut interval, &signal).await;
+    let wake = pacer.next_poll(&mut interval, Some(&signal)).await;
     assert_eq!(wake, ConfigPollWake::ChangeStream);
     assert_eq!(started.elapsed(), ADMIN_WRITE_POLL_DEBOUNCE);
 
@@ -322,7 +322,7 @@ async fn admin_write_during_a_running_poll_gets_a_poll_of_its_own() {
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let poll_ended = tokio::time::Instant::now();
-    let wake = pacer.next_poll(&mut interval, &signal).await;
+    let wake = pacer.next_poll(&mut interval, Some(&signal)).await;
     assert_eq!(wake, ConfigPollWake::ChangeStream);
     assert_eq!(
         poll_ended.elapsed(),
@@ -331,7 +331,7 @@ async fn admin_write_during_a_running_poll_gets_a_poll_of_its_own() {
 
     // Both writes are covered: the next poll is the periodic one.
     let idle_from = tokio::time::Instant::now();
-    let wake = pacer.next_poll(&mut interval, &signal).await;
+    let wake = pacer.next_poll(&mut interval, Some(&signal)).await;
     assert_eq!(wake, ConfigPollWake::Interval);
     assert_eq!(idle_from.elapsed(), Duration::from_secs(3600));
 }
@@ -347,17 +347,60 @@ async fn a_paced_admin_wake_never_runs_later_than_the_tick_it_replaces() {
         let mut interval = armed_interval(period);
         interval.tick().await;
         let mut pacer = AdminWritePollPacer::default();
-        pacer.next_poll(&mut interval, &signal).await;
+        pacer.next_poll(&mut interval, Some(&signal)).await;
         let poll_started = tokio::time::Instant::now();
 
         signal.signal();
         tokio::time::sleep(poll_cost).await;
-        pacer.next_poll(&mut interval, &signal).await;
+        pacer.next_poll(&mut interval, Some(&signal)).await;
         assert!(
             poll_started.elapsed() <= period,
             "period {period:?}, poll {poll_cost:?}: next poll after {:?}",
             poll_started.elapsed()
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_admin_write_just_before_the_tick_does_not_postpone_it() {
+    let period = Duration::from_secs(1);
+    let signal = Arc::new(ConfigChangeWakeSignal::new());
+    let mut interval = armed_interval(period);
+    interval.tick().await;
+    let mut pacer = AdminWritePollPacer::default();
+    pacer.next_poll(&mut interval, Some(&signal)).await;
+    let poll_started = tokio::time::Instant::now();
+
+    tokio::spawn({
+        let signal = signal.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(990)).await;
+            signal.signal();
+        }
+    });
+    let wake = pacer.next_poll(&mut interval, Some(&signal)).await;
+    assert_eq!(wake, ConfigPollWake::Interval);
+    assert_eq!(poll_started.elapsed(), period);
+
+    // That poll covered the write, so the next one is a full period later.
+    let idle_from = tokio::time::Instant::now();
+    pacer.next_poll(&mut interval, Some(&signal)).await;
+    assert_eq!(idle_from.elapsed(), period);
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_a_wake_the_pacer_keeps_to_the_periodic_tick() {
+    let period = Duration::from_secs(30);
+    let signal = Arc::new(ConfigChangeWakeSignal::new());
+    let mut interval = armed_interval(period);
+    interval.tick().await;
+    let mut pacer = AdminWritePollPacer::default();
+    for _ in 0..3 {
+        signal.signal();
+        let idle_from = tokio::time::Instant::now();
+        let wake = pacer.next_poll(&mut interval, None).await;
+        assert_eq!(wake, ConfigPollWake::Interval);
+        assert_eq!(idle_from.elapsed(), period);
     }
 }
 

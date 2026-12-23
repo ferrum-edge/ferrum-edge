@@ -3216,7 +3216,7 @@ pub async fn run(
             },
         ),
         runtime_config_apply: Some(AdminWriteApply::Wake {
-            scope: cp_scope.clone(),
+            scope: Arc::new(cp_scope.clone()),
             signal: admin_write_wake.clone(),
         }),
     };
@@ -3842,10 +3842,18 @@ pub async fn run(
             // initial load): if it left the source available, that is the CP's
             // last successful source sync (issue #7639).
             config_source_freshness.observe();
+            // A standalone MongoDB reads its collections one after another. A
+            // poll that a write starts could overlap the next write and publish
+            // a mix of old and new rows, so it keeps to the periodic tick, as
+            // the change-stream watcher does. Asked before every wait, because
+            // a reconnect or failover can change the topology.
+            let poll_wake = db_poll
+                .config_reads_are_snapshots()
+                .then_some(&admin_write_wake);
             tokio::select! {
                 // Periodic tick, or the coalesced wake of a local admin write.
                 // Both run the identical authoritative poll below.
-                _ = poll_pacer.next_poll(&mut interval, &admin_write_wake) => {
+                _ = poll_pacer.next_poll(&mut interval, poll_wake) => {
                     // Check if the database FQDN now resolves to different IPs
                     if let Some(ref hostname) = db_hostname
                         && let Ok(ips) = dns_cache_for_poll.resolve_all(hostname, None, None).await
