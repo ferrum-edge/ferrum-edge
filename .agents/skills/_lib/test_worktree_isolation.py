@@ -49,7 +49,7 @@ LAUNCHERS = {
         "CLAUDE_BIN",
         ["--effort", "high"],
         ["--setting-sources", "", "--strict-mcp-config"],
-        ["--model", "claude-opus-5-5[1m]", "--effort", "high",
+        ["--model", "claude-opus-5-6[1m]", "--effort", "high",
          "--settings", '{"fastMode":false}', "--permission-mode", "bypassPermissions"],
     ),
     "qwen-agents": (

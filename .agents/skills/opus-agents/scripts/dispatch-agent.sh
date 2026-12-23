@@ -8,7 +8,7 @@ usage() {
     '                         --effort low|medium|high|xhigh|max' \
     '                         [--fast]' \
     '                         [--allow-agent-config-changes]' \
-    "                         [--model 'claude-opus-5-5[1m]'|'opus[1m]']" >&2
+    "                         [--model 'claude-opus-5-6[1m]'|'opus[1m]']" >&2
 }
 
 worktree=''
@@ -16,7 +16,7 @@ allow_config_changes='false'
 prompt_file=''
 effort=''
 fast='false'
-model='claude-opus-5-5[1m]'
+model='claude-opus-5-6[1m]'
 
 while (($#)); do
   case "$1" in
@@ -86,7 +86,7 @@ case "$effort" in
 esac
 
 case "$model" in
-  'claude-opus-5-5[1m]'|'opus[1m]') ;;
+  'claude-opus-5-6[1m]'|'opus[1m]') ;;
   *)
     printf 'Invalid model: %s\n' "$model" >&2
     usage
