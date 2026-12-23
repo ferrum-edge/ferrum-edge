@@ -1,16 +1,16 @@
 //! Issue #6022 (the #6042 review, N1): a BUFFERED request collect must not
-//! accept an HTTP/2 client's masked reset as a complete body.
+//! accept an HTTP/2 client's `RST_STREAM(NO_ERROR)` as a complete body.
 //!
-//! hyper reports an inbound `RST_STREAM(NO_ERROR)` as a clean end of the
-//! request body. hyper's server drops the service future when it sees the
-//! reset, but only while that future is still pending, so a collect that reads
-//! the last DATA and the reset in one poll used to finish with the truncated
-//! body. These tests run the PRODUCTION collectors (the early `before_proxy`
+//! hyper up to 1.13.0 masked that reset as a clean end of the request body and
+//! reports it as a body error since. hyper's server drops the service future
+//! when it sees the reset, but only while that future is still pending, so a
+//! collect that reads the last DATA and the reset in one poll has to refuse the
+//! truncated body itself. These tests run the PRODUCTION collectors (the early `before_proxy`
 //! prebuffer, which also serves HBONE / mesh-mTLS body preparation, and the
 //! native-gRPC buffered collect, both with and without a size limit) over real
 //! hyper connections:
 //!
-//! * a masked reset, like a client `CANCEL`, ends the collect as a client
+//! * a `NO_ERROR` reset, like a client `CANCEL`, ends the collect as a client
 //!   disconnect, which the native-gRPC collect reports as such rather than as
 //!   a failed read the dispatcher would answer `INTERNAL`;
 //! * an HTTP/2 END_STREAM and an HTTP/1.1 chunked EOF still complete the body.
@@ -249,7 +249,7 @@ async fn verdict(report: Report, case: &str) -> Verdict {
 }
 
 #[tokio::test]
-async fn masked_h2_reset_is_never_a_complete_buffered_body() {
+async fn h2_no_error_reset_is_never_a_complete_buffered_body() {
     for collector in COLLECTORS {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let report = serve_h2_detached(server_io, collector);

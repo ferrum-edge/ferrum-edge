@@ -2172,16 +2172,16 @@ struct UploadPumpTask<B> {
     socket: BackendSocketSlot,
 }
 
-/// Inspect only the typed cancellation reason; never retain or forward the
-/// original source error, which may contain client-controlled details. Keep
-/// conversion and traversal synchronous so no boxed error crosses an await.
-fn is_h2_source_cancel(error: BoxError) -> bool {
-    let mut source: &(dyn std::error::Error + 'static) = error.as_ref();
+/// The outermost typed `h2::Error` in `error`'s source chain.
+pub(crate) fn h2_error_in_chain<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a h2::Error> {
+    let mut source = error;
     // Hyper's incoming-body chain is shallow. Bound traversal so a cyclic or
     // unexpectedly deep wrapper fails closed with the generic source error.
     for _ in 0..16 {
         if let Some(error) = source.downcast_ref::<h2::Error>() {
-            return error.reason() == Some(h2::Reason::CANCEL);
+            return Some(error);
         }
         // io::Error::source() skips its immediate payload. Inspect that
         // payload first so a wrapped typed reason is not lost.
@@ -2192,10 +2192,38 @@ fn is_h2_source_cancel(error: BoxError) -> bool {
         };
         match next {
             Some(error) => source = error,
-            None => return false,
+            None => return None,
         }
     }
-    false
+    None
+}
+
+/// Inspect only the typed cancellation reason; never retain or forward the
+/// original source error, which may contain client-controlled details. Keep
+/// conversion and traversal synchronous so no boxed error crosses an await.
+fn is_h2_source_cancel(error: BoxError) -> bool {
+    h2_error_in_chain(error.as_ref())
+        .is_some_and(|error| error.reason() == Some(h2::Reason::CANCEL))
+}
+
+/// Whether a failed read of an HTTP/2 client's upload is that client's own
+/// `RST_STREAM(NO_ERROR)`.
+///
+/// Up to 1.13.0 hyper masked this reset as a clean end of body, and every
+/// upload reader refuses that end because no END_STREAM backs it (issue #6022).
+/// hyper 1.13.1 reports the reset as a body error (hyperium/hyper#4296). A
+/// reader that requires END_STREAM asks this first and takes its
+/// ended-without-END_STREAM path, so the backend sees the same reset and the
+/// upload keeps the same recorded fault on either report. `NO_ERROR` says the
+/// client is done with the stream, not that it went away, so it never counts as
+/// a disconnect the way another client reset does.
+///
+/// Out of line: only a failed client upload reaches it.
+#[cold]
+#[inline(never)]
+pub(crate) fn is_h2_client_no_error_reset(error: &(dyn std::error::Error + 'static)) -> bool {
+    h2_error_in_chain(error)
+        .is_some_and(|error| error.is_remote() && error.reason() == Some(h2::Reason::NO_ERROR))
 }
 
 /// The frontend HTTP/2 initial stream window, published once from the accepted
@@ -2252,8 +2280,9 @@ fn source_reset_probe_polls(window: u32) -> usize {
 /// Polls the source without registering a waker, so it finds only a reset
 /// that has already been received; the pump drops the body right after.
 /// DATA that is still buffered ahead of the reset is discarded, because the
-/// upload is being torn down either way. A masked reset (EOF without
-/// END_STREAM) counts as a reset, as it does in the relay itself.
+/// upload is being torn down either way. A `NO_ERROR` reset
+/// ([`is_h2_client_no_error_reset`]) and an EOF without END_STREAM count as a
+/// reset, as they do in the relay itself.
 ///
 /// The look-ahead is sized from the frontend stream window. Flow control means
 /// a client can have at most `window` bytes of DATA buffered ahead of its
@@ -2283,7 +2312,10 @@ where
                     None => return false,
                 }
             }
-            Poll::Ready(Some(Err(error))) => return is_h2_source_cancel(error.into()),
+            Poll::Ready(Some(Err(error))) => {
+                let error: BoxError = error.into();
+                return is_h2_client_no_error_reset(error.as_ref()) || is_h2_source_cancel(error);
+            }
             Poll::Ready(None) => return !http_body::Body::is_end_stream(&*body),
             Poll::Pending => return false,
         }
@@ -2527,13 +2559,17 @@ where
             }
             Some(Err(error)) => {
                 let error: BoxError = error.into();
+                // A `NO_ERROR` reset ends like the EOF arm above.
+                if require_end_stream && is_h2_client_no_error_reset(error.as_ref()) {
+                    source_reset = true;
+                    break UploadPumpOutcome::SourceError;
+                }
                 // Whether typed proof shows the client left (issue #6776): a
                 // verdict kept in the redacted terminal, never the error.
                 source_disconnected =
                     client_upload_error_fault(error.as_ref()) == ClientUploadFault::Disconnected;
-                // Hyper 1.10 exposes CANCEL as an error instead of masking it
-                // as EOF. Preserve only that typed wire fact through the
-                // redacted terminal, just as the masked EOF arm above does.
+                // Preserve only the typed CANCEL through the redacted
+                // terminal, just as the EOF arm above does.
                 if require_end_stream {
                     source_reset = is_h2_source_cancel(error);
                 }

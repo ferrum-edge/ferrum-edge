@@ -58540,10 +58540,10 @@ async fn proxy_to_backend(
                 // summary builders read — no separate handle-capture needed.
                 //
                 // An HTTP/2 client's upload EOF must be its own END_STREAM
-                // (issue #6022): hyper reports an inbound RST_STREAM(NO_ERROR)
-                // as a clean end of body, which must abort the backend upload,
-                // never complete it. Never for HTTP/1.1, whose valid chunked
-                // EOF need not update `is_end_stream()`.
+                // (issue #6022): any other end, a client RST_STREAM(NO_ERROR)
+                // included, must abort the backend upload, never complete it.
+                // Never for HTTP/1.1, whose valid chunked EOF need not update
+                // `is_end_stream()`.
                 let require_end_stream = original_req.version() == hyper::Version::HTTP_2;
                 let incoming = (*original_req).into_body();
                 // Hyper would encode an unknown-length GET/HEAD body as
@@ -71738,10 +71738,10 @@ async fn proxy_to_backend_http2(
 
     // Build hyper request
     let (mut parts, body) = original_req.into_parts();
-    // An HTTP/2 client's upload EOF must be its own END_STREAM: hyper reports
-    // an inbound RST_STREAM(NO_ERROR) as a clean end of body, which must reach
-    // the backend as a reset, never as a complete request (issue #6022). Never
-    // for HTTP/1.1, whose valid chunked EOF need not update `is_end_stream()`.
+    // An HTTP/2 client's upload EOF must be its own END_STREAM: any other end,
+    // a client RST_STREAM(NO_ERROR) included, must reach the backend as a
+    // reset, never as a complete request (issue #6022). Never for HTTP/1.1,
+    // whose valid chunked EOF need not update `is_end_stream()`.
     let require_end_stream = parts.version == hyper::Version::HTTP_2;
     let effective_max_request_body_size_bytes =
         effective_request_body_limit(state.max_request_body_size_bytes, route_request_body_limit);

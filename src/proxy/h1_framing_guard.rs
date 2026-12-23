@@ -1,9 +1,10 @@
 //! Wire-level HTTP/1 framing observations that must survive Hyper parsing.
 //!
 //! Hyper applies `Transfer-Encoding` precedence while it builds the request
-//! `HeaderMap`. In Hyper 1.9, a `Content-Length` field received after
-//! `Transfer-Encoding` is deliberately omitted, so an application-level CL+TE
-//! guard cannot distinguish that wire shape from a TE-only request.
+//! `HeaderMap`: a `Content-Length` field received with `Transfer-Encoding` is
+//! deliberately omitted (up to Hyper 1.10, only one received after it), so an
+//! application-level CL+TE guard cannot distinguish that wire shape from a
+//! TE-only request.
 //!
 //! [`H1FramingGuardIo`] observes bytes in place before Hyper sees them and
 //! publishes one bit per complete HTTP/1 request head. It does not retain a
@@ -114,17 +115,18 @@ const _: () = assert!(
     OBSERVED_READ_CAP / MIN_DISPATCHABLE_HEAD_BYTES + 1 < SIGNAL_CAPACITY as usize,
     "OBSERVED_READ_CAP can overflow the signal ring with dispatchable heads"
 );
-// Mirrored from hyper 1.9.0 `src/proto/h1/decode.rs`:
+// Mirrored from the vendored hyper 1.13.1 `src/proto/h1/decode.rs`:
 // `CHUNKED_EXTENSIONS_LIMIT` (line 20) and `TRAILER_LIMIT` (line 25).
 // The safety invariant is one-directional: hyper must error at or before the
-// guard disables observation. Hyper's server connection currently leaves
-// `h1_max_header_size` unset, so `TRAILER_LIMIT` is independent of the head
-// limit (`decode.rs:181` falls back to `TRAILER_LIMIT`). If a hyper 1.x bump
-// populates that from `max_buf_size` (the TODO at `decode.rs:24`), hyper's
-// trailer budget becomes 32 KiB while this guard would still disable at 16 KiB
-// and fail-close the *next* keep-alive request. Re-check both constants on
-// every hyper bump. Do not pin hyper solely to freeze these private limits —
-// 1.x security updates must keep flowing.
+// guard disables observation. Hyper applies its own trailer limit only while
+// `h1_max_header_size` is unset, and this gateway never calls the builder's
+// `max_header_size()`, so `TRAILER_LIMIT` is independent of the head limit
+// (`decode.rs:186` falls back to `TRAILER_LIMIT`). If a hyper 1.x bump
+// populates that from `max_buf_size` (the TODO at `decode.rs:24`), or the
+// gateway starts to set it, hyper's trailer budget becomes 32 KiB while this
+// guard would still disable at 16 KiB and fail-close the *next* keep-alive
+// request. Re-check both constants on every hyper bump. Do not pin hyper solely
+// to freeze these private limits — 1.x security updates must keep flowing.
 const CHUNK_EXTENSION_LIMIT: usize = 16 * 1024;
 const HYPER_TRAILER_LIMIT: usize = 16 * 1024;
 

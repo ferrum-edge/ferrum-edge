@@ -740,10 +740,10 @@ fn spawn_early_answer_upload_backend(
     ends_rx
 }
 
-/// Issue #6022: hyper reports an HTTP/2 client's `RST_STREAM(NO_ERROR)` as a
-/// clean end of the request body. An upload relayed to an HTTP/1.1 backend must
-/// still end as an aborted body, never with the terminal chunk that makes a
-/// truncated upload look complete. An explicit client CANCEL ends the same way.
+/// Issue #6022: an HTTP/2 client's upload that it resets with
+/// `RST_STREAM(NO_ERROR)`, relayed to an HTTP/1.1 backend, must end as an
+/// aborted body, never with the terminal chunk that makes a truncated upload
+/// look complete. An explicit client CANCEL ends the same way.
 ///
 /// The backend answers before the upload ends and the client reads that whole
 /// response before it resets, so only the relayed upload can carry the reset to

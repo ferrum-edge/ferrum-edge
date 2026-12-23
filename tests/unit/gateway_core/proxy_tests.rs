@@ -4266,9 +4266,9 @@ fn test_direct_h2_dispatch_uses_passthrough_body_when_unlimited() {
 
 #[test]
 fn test_direct_h2_dispatch_requires_h2_end_stream_on_every_upload_arm() {
-    // Issue #6022: hyper reports an HTTP/2 client's RST_STREAM(NO_ERROR) as a
-    // clean end of body. Whichever arm relays the upload, that EOF must be
-    // proven by the client's own END_STREAM before the backend sees one.
+    // Issue #6022: whichever arm relays the upload, its end must be proven by
+    // the client's own END_STREAM before the backend sees one, and a client's
+    // RST_STREAM(NO_ERROR) is no such proof.
     // Behavioural proof: `direct_h2_*_client_reset_reaches_backend_as_reset`
     // in `tests/functional/scripted_backend_h2_tests.rs`.
     let source = include_str!("../../../src/proxy/mod.rs");
@@ -4322,8 +4322,9 @@ fn test_remaining_h2_upload_dispatchers_require_h2_end_stream() {
     // Issue #6022: the direct-H2 pool is not the only dispatcher that relays an
     // HTTP/2 client's `Incoming`. The reqwest streaming path, the direct
     // HTTP/1.1 pool, HBONE, Unix sockets, and the sidecar mesh-mTLS pool must
-    // also turn a masked client RST_STREAM(NO_ERROR) into an error, so the
-    // backend sees a reset or an aborted body, never a complete one.
+    // also refuse an end without END_STREAM, a client RST_STREAM(NO_ERROR)
+    // included, so the backend sees a reset or an aborted body, never a
+    // complete one.
     // Behavioural proof for the reqwest and direct HTTP/1.1 arms:
     // `h2_client_reset_reaches_*` in
     // `tests/functional/functional_http1_direct_pool_test.rs`.
@@ -4442,8 +4443,8 @@ fn test_remaining_h2_upload_dispatchers_require_h2_end_stream() {
 #[test]
 fn test_buffered_h2_request_collectors_require_h2_end_stream() {
     // Issue #6022 (#6042 review N1): a BUFFERED collect of an HTTP/2 client's
-    // `Incoming` must not accept a masked RST_STREAM(NO_ERROR) as a complete
-    // body. hyper only drops the service future on the reset while it is
+    // `Incoming` must not accept an end without END_STREAM as a complete
+    // body. hyper only drops the service future on a reset while it is
     // pending, so a collect that reads the last DATA and the reset in one poll
     // would otherwise dispatch the truncated body. Behavioural proof for the
     // early prebuffer and the native-gRPC collect:
@@ -4527,19 +4528,24 @@ fn test_buffered_h2_request_collectors_require_h2_end_stream() {
         "the gate must check the client's receive state at EOF"
     );
     assert!(
-        gate.contains("Poll::Ready(Some(Err(h2_upload_reset_error())))"),
-        "a buffered collect's masked HTTP/2 reset must surface as the reset error"
+        gate.contains("this.require_end_stream && is_h2_client_no_error_reset(error.as_ref())"),
+        "the gate must recognise the client's RST_STREAM(NO_ERROR)"
+    );
+    assert_eq!(
+        gate.matches("Poll::Ready(Some(Err(h2_upload_reset_error())))")
+            .count(),
+        2,
+        "both ends without END_STREAM must surface as the reset error"
     );
 }
 
 #[test]
 fn test_native_h3_streaming_upload_requires_h2_end_stream() {
     // Issue #6022: an HTTP/1.1 or HTTP/2 route whose target is native HTTP/3
-    // streams the client's `Incoming` straight into the backend QUIC stream.
-    // hyper reports an HTTP/2 client's RST_STREAM(NO_ERROR) as a clean end of
-    // body, so the native-H3 forwarder must check the client's END_STREAM
-    // before it FINs the backend stream. Otherwise the backend receives a
-    // truncated upload that looks complete.
+    // streams the client's `Incoming` straight into the backend QUIC stream, so
+    // the native-H3 forwarder must check the client's END_STREAM before it FINs
+    // the backend stream. Otherwise the backend receives a truncated upload
+    // that looks complete.
     let source = include_str!("../../../src/proxy/mod.rs");
     let dispatch = source
         .split("async fn proxy_to_backend_http3(")
@@ -4586,15 +4592,24 @@ fn test_native_h3_streaming_upload_requires_h2_end_stream() {
         gate < finish,
         "the END_STREAM check must run before the backend stream is finished"
     );
+    // hyper reports a client's RST_STREAM(NO_ERROR) as a body error: it ends
+    // the read loop and falls through to the END_STREAM check.
+    let no_error = forward
+        .find("&& crate::proxy::upload_pump::is_h2_client_no_error_reset(&e)")
+        .expect("the client's RST_STREAM(NO_ERROR) ends the upload loop");
+    assert!(
+        no_error < gate && forward[no_error..gate].contains("break;"),
+        "a NO_ERROR reset must reach the END_STREAM check"
+    );
     // A post-wire error leaves the reset guard incomplete, so it cancels the
-    // backend stream. A reset hyper reported as a clean end carries no proof
-    // the client left, so it is the typed incomplete-upload fault (`400`),
-    // never the `499` client-abort terminal (issue #7187).
+    // backend stream. An end without END_STREAM carries no proof the client
+    // left, so it is the typed incomplete-upload fault (`400`), never the `499`
+    // client-abort terminal (issue #7187).
     let refusal = &forward[gate..finish];
     assert!(
         refusal.contains("H3PoolError::client_request(")
             && refusal.contains("H3ClientRequestFault::MalformedBody"),
-        "a masked client reset must be a typed post-wire incomplete upload"
+        "an end without END_STREAM must be a typed post-wire incomplete upload"
     );
 }
 
@@ -4665,15 +4680,15 @@ async fn buffered_h2_upload_outcome(reset_after_data: bool) -> (bool, bool) {
 }
 
 #[tokio::test]
-async fn masked_h2_client_reset_collects_without_end_stream() {
-    // hyper ends a client's RST_STREAM(NO_ERROR) as a clean end of body, so
-    // the collect alone cannot tell it from a complete upload. Only the
-    // stream's receive state can, and only once the collect has ended.
+async fn h2_client_no_error_reset_fails_a_collect_without_end_stream() {
+    // hyper reports a client's RST_STREAM(NO_ERROR) as a body error since
+    // 1.13.1 (it masked the reset as a clean end of body before). The stream's
+    // receive state says the same thing: no END_STREAM.
     let (collected, ended) = buffered_h2_upload_outcome(true).await;
-    assert!(collected, "hyper ends a NO_ERROR reset cleanly");
+    assert!(!collected, "hyper reports a NO_ERROR reset as a body error");
     assert!(
         !ended,
-        "a masked reset must leave the client body without END_STREAM"
+        "a NO_ERROR reset must leave the client body without END_STREAM"
     );
 
     let (collected, ended) = buffered_h2_upload_outcome(false).await;

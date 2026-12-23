@@ -1229,16 +1229,27 @@ fn test_classify_body_error_walks_source_chain_to_io_error() {
 mod h2_body_reset_classification {
     use super::*;
     use bytes::Bytes;
-    use http_body_util::{BodyExt, Empty};
+    use ferrum_edge::_test_support::proxy_body_streaming_for_test;
+    use ferrum_edge::proxy::body::ProxyBodyError;
+    use http_body_util::{BodyExt, Empty, StreamBody};
     use hyper::client::conn::http2 as h2_client;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use tokio::sync::oneshot;
 
+    const RESET_WAIT: Duration = Duration::from_secs(5);
+
+    /// An upload that never ends.
+    type OpenUpload = StreamBody<
+        futures_util::stream::Pending<Result<http_body::Frame<Bytes>, std::convert::Infallible>>,
+    >;
+
     /// Serve one H2 response that sends `partial` and then resets with
-    /// `reason`, and return what the client body yields after that DATA frame.
-    async fn body_result_after_remote_reset(
+    /// `reason`, and return the client body once it has yielded that DATA
+    /// frame. The reset is all that is left in it. The sender keeps the
+    /// connection open.
+    async fn body_before_remote_reset(
         reason: h2::Reason,
-    ) -> Option<Result<http_body::Frame<Bytes>, hyper::Error>> {
+    ) -> (h2_client::SendRequest<Empty<Bytes>>, hyper::body::Incoming) {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (data_seen_tx, data_seen_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
@@ -1287,16 +1298,22 @@ mod h2_body_reset_classification {
             Some(&b"partial"[..])
         );
         let _ = data_seen_tx.send(());
-        body.frame().await
+        (sender, body)
     }
 
     #[tokio::test]
     async fn remote_reset_mid_body_is_a_backend_protocol_error() {
-        for reason in [h2::Reason::CANCEL, h2::Reason::INTERNAL_ERROR] {
-            let result = tokio::time::timeout(
-                Duration::from_secs(5),
-                body_result_after_remote_reset(reason),
-            )
+        // `NO_ERROR` included: hyper masked it as a clean end of body up to
+        // 1.13.0, so a response the backend cut short passed for a complete one.
+        for reason in [
+            h2::Reason::NO_ERROR,
+            h2::Reason::CANCEL,
+            h2::Reason::INTERNAL_ERROR,
+        ] {
+            let result = tokio::time::timeout(RESET_WAIT, async {
+                let (_sender, mut body) = body_before_remote_reset(reason).await;
+                body.frame().await
+            })
             .await
             .expect("remote reset must reach the client body");
             let err = match result {
@@ -1322,16 +1339,78 @@ mod h2_body_reset_classification {
     }
 
     #[tokio::test]
-    async fn remote_no_error_reset_ends_the_body_cleanly() {
-        // hyper ends a NO_ERROR reset as an early response (RFC 9113 §8.1), so
-        // it never reaches the classifier as a body error.
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            body_result_after_remote_reset(h2::Reason::NO_ERROR),
-        )
+    async fn a_complete_early_response_is_not_failed_by_its_no_error_reset() {
+        // RFC 9113 §8.1: a server that answered in full may stop the client's
+        // upload with RST_STREAM(NO_ERROR). h2 sends that reset when the server
+        // drops the stream of an unread upload after its END_STREAM.
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io)
+                .await
+                .expect("h2 server handshake");
+            let Some(Ok((request, mut respond))) = conn.accept().await else {
+                return;
+            };
+            let mut stream = respond
+                .send_response(http::Response::new(()), false)
+                .expect("response headers");
+            stream
+                .send_data(Bytes::from_static(b"complete"), true)
+                .expect("final DATA");
+            drop((request, respond, stream));
+            while conn.accept().await.is_some() {}
+        });
+
+        let io = TokioIo::new(client_io);
+        let handshake = h2_client::handshake::<_, _, OpenUpload>(TokioExecutor::new(), io);
+        let (mut sender, connection) = handshake.await.expect("h2 client handshake");
+        tokio::spawn(connection);
+        let request = hyper::Request::builder()
+            .method("POST")
+            .uri("http://backend.test/upload")
+            .body(StreamBody::new(futures_util::stream::pending()))
+            .expect("request");
+        let collected = tokio::time::timeout(RESET_WAIT, async {
+            let response = sender.send_request(request).await.expect("response head");
+            response.into_body().collect().await
+        })
         .await
-        .expect("NO_ERROR reset must reach the client body");
-        assert!(result.is_none(), "NO_ERROR must end the body: {result:?}");
+        .expect("the complete response must end")
+        .expect("a reset after END_STREAM is not a body error");
+        assert_eq!(collected.to_bytes(), Bytes::from_static(b"complete"));
+    }
+
+    #[tokio::test]
+    async fn a_cut_response_never_relays_no_error_to_the_client() {
+        // hyper resets the client's HTTP/2 stream with the h2 reason in the
+        // response body's error. `NO_ERROR` there would tell the client that
+        // the truncated response was complete.
+        for (reason, relayed) in [
+            (h2::Reason::NO_ERROR, h2::Reason::INTERNAL_ERROR),
+            (h2::Reason::CANCEL, h2::Reason::CANCEL),
+        ] {
+            let (_sender, backend_body) =
+                tokio::time::timeout(RESET_WAIT, body_before_remote_reset(reason))
+                    .await
+                    .expect("response body");
+            let backend_body = backend_body.map_err(|error| Box::new(error) as ProxyBodyError);
+            let mut body = proxy_body_streaming_for_test(Box::pin(backend_body));
+            let error = tokio::time::timeout(RESET_WAIT, body.frame())
+                .await
+                .expect("the reset must reach the client-visible body")
+                .expect("not a clean end")
+                .expect_err("not a frame");
+            let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&*error);
+            let mut found = None;
+            while let Some(node) = source {
+                if let Some(h2_err) = node.downcast_ref::<h2::Error>() {
+                    found = h2_err.reason();
+                    break;
+                }
+                source = node.source();
+            }
+            assert_eq!(found, Some(relayed), "{reason:?}: {error:?}");
+        }
     }
 
     #[test]
@@ -1648,7 +1727,11 @@ mod h2_reset_origin_classification {
 
     #[tokio::test]
     async fn backend_reset_during_a_buffered_body_read_is_a_protocol_error() {
-        for reason in [h2::Reason::CANCEL, h2::Reason::INTERNAL_ERROR] {
+        for reason in [
+            h2::Reason::NO_ERROR,
+            h2::Reason::CANCEL,
+            h2::Reason::INTERNAL_ERROR,
+        ] {
             let (reset_now_tx, reset_now_rx) = oneshot::channel();
             let port = spawn_resetting_backend(reason, Some(reset_now_rx)).await;
             let response = tokio::time::timeout(
