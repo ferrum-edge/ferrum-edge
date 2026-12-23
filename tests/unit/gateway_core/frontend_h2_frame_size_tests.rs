@@ -135,7 +135,9 @@ async fn open_h2<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> Option<u3
     stream.write_all(&ack).await.expect("acknowledge settings");
     settings
         .expect("the gateway's SETTINGS")
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .find(|entry| u16::from_be_bytes([entry[0], entry[1]]) == SETTINGS_MAX_FRAME_SIZE)
         .map(|entry| u32_at(entry, 2))
 }
