@@ -103,19 +103,12 @@ pin_project! {
     {
         body_tx: SendStream<SendBuf<S::Data>>,
         data_done: bool,
-        // A data chunk that has been polled from the body but is still waiting
-        // for stream-level capacity before it can be shipped. Stored here so
-        // it survives across `Poll::Pending` returns from `poll_capacity`; if
-        // we left the chunk in a local, it would be dropped on every repoll.
-        buffered_data: Option<Peeked<S::Data>>,
+        // FERRUM PATCH 002: a polled DATA chunk (and its end-of-stream flag)
+        // waiting for any positive assigned capacity (empty DATA needs none).
+        pending_data: Option<(S::Data, bool)>,
         #[pin]
         stream: S,
     }
-}
-
-struct Peeked<D> {
-    data: D,
-    is_eos: bool,
 }
 
 impl<S> PipeToSendStream<S>
@@ -126,7 +119,7 @@ where
         PipeToSendStream {
             body_tx: tx,
             data_done: false,
-            buffered_data: None,
+            pending_data: None,
             stream,
         }
     }
@@ -159,87 +152,58 @@ where
                 return Poll::Ready(Err(crate::Error::new_body_write(::h2::Error::from(reason))));
             }
 
-            // If a previously-polled chunk is still waiting for stream-level
-            // send capacity, drive that to completion before touching the
-            // body again.
-            if me.buffered_data.is_some() {
-                while me.body_tx.capacity() == 0 {
-                    match ready!(me.body_tx.poll_capacity(cx)) {
-                        Some(Ok(0)) => {}
-                        Some(Ok(_)) => break,
-                        Some(Err(e)) => return Poll::Ready(Err(crate::Error::new_body_write(e))),
-                        None => {
-                            // None means the stream is no longer in a
-                            // streaming state, we either finished it
-                            // somehow, or the remote reset us.
+            // FERRUM PATCH 002: a ready chunk must make progress with every
+            // legal peer window. Waiting for a fixed minimum can deadlock when
+            // the peer advertises a smaller stream window or only one byte of
+            // connection capacity remains.
+            if let Some((chunk, is_eos)) = me.pending_data.take() {
+                while chunk.has_remaining() && me.body_tx.capacity() == 0 {
+                    match me.body_tx.poll_capacity(cx) {
+                        Poll::Pending => {
+                            *me.pending_data = Some((chunk, is_eos));
+                            return Poll::Pending;
+                        }
+                        Poll::Ready(Some(Ok(_))) => {}
+                        Poll::Ready(Some(Err(e))) => {
+                            return Poll::Ready(Err(crate::Error::new_body_write(e)))
+                        }
+                        Poll::Ready(None) => {
                             return Poll::Ready(Err(crate::Error::new_body_write(
                                 "send stream capacity unexpectedly closed",
                             )));
                         }
                     }
                 }
-
-                let peeked = me.buffered_data.take().expect("checked is_some above");
-                let buf = SendBuf::Buf(peeked.data);
                 me.body_tx
-                    .send_data(buf, peeked.is_eos)
+                    .send_data(SendBuf::Buf(chunk), is_eos)
                     .map_err(crate::Error::new_body_write)?;
-
-                if peeked.is_eos {
+                if is_eos {
                     return Poll::Ready(Ok(()));
                 }
                 continue;
             }
 
-            // Poll for the next body frame *before* reserving any connection
-            // flow-control capacity. Reserving capacity speculatively (even a
-            // single byte) pins that capacity on the connection-level window,
-            // which can deadlock a second stream when talking to peers that
-            // only emit WINDOW_UPDATE once their receive window is fully
-            // exhausted. See #4003.
+            // Poll the body before reserving capacity. An idle body must not
+            // pin connection window needed by another stream.
             match ready!(me.stream.as_mut().poll_frame(cx)) {
                 Some(Ok(frame)) => {
                     if frame.is_data() {
                         let chunk = frame.into_data().unwrap_or_else(|_| unreachable!());
                         let is_eos = me.stream.is_end_stream();
-                        let len = chunk.remaining();
-                        trace!("send body chunk: {} bytes, eos={}", len, is_eos);
-
-                        if len == 0 {
-                            // Zero-length data frames need no capacity; send
-                            // them straight through so trailing empty frames
-                            // (e.g. an explicit end-of-stream marker) are
-                            // delivered.
-                            let buf = SendBuf::Buf(chunk);
-                            me.body_tx
-                                .send_data(buf, is_eos)
-                                .map_err(crate::Error::new_body_write)?;
-
-                            if is_eos {
-                                return Poll::Ready(Ok(()));
-                            }
-                            continue;
-                        }
-
-                        // Reserve a minimal claim on the connection-level
-                        // flow-control window rather than the whole chunk. The
-                        // chunk is already in hand, so this still cannot pin
-                        // capacity against a body that never produces data
-                        // (#4003), and h2 raises the request to the buffered
-                        // length inside `send_data`, so the demand eventually
-                        // signalled to the peer is unchanged. Claiming the full
-                        // length up front instead makes every in-flight stream a
-                        // heavyweight claimant while it waits, which is costly
-                        // once the streams on a connection collectively demand
-                        // more than the window the peer advertises. Stash the
-                        // chunk in `self` so it survives the upcoming
-                        // `poll_capacity` wait even if it returns
-                        // `Poll::Pending`.
-                        me.body_tx.reserve_capacity(1);
-                        *me.buffered_data = Some(Peeked {
-                            data: chunk,
+                        trace!(
+                            "send body chunk: {} bytes, eos={}",
+                            chunk.remaining(),
                             is_eos,
-                        });
+                        );
+
+                        // Reserve only real DATA, so an idle body pins no
+                        // window, and reserve all of it: h2 assigns no more
+                        // than what is asked for, and patch 005 decides on
+                        // the assigned amount. Stock hyper reserves one byte
+                        // here, which would read as a one-byte window.
+                        me.body_tx.reserve_capacity(chunk.remaining());
+                        *me.pending_data = Some((chunk, is_eos));
+                        continue;
                     } else if frame.is_trailers() {
                         // no more DATA, so give any capacity back
                         me.body_tx.reserve_capacity(0);
@@ -351,5 +315,144 @@ mod tests {
 
         assert_eq!(headers.len(), 1);
         assert!(headers.contains_key("x-d"));
+    }
+}
+
+#[cfg(test)]
+mod ferrum_h2_flow_control_progress_tests {
+    //! FERRUM PATCH 002 regressions (hyperium/hyper#4212): every positive
+    //! amount of assigned send capacity must allow a ready body to progress.
+    use bytes::Bytes;
+    use http_body_util::Full;
+
+    use super::{PipeToSendStream, SendBuf};
+
+    #[tokio::test]
+    async fn body_progresses_with_a_peer_window_below_one_kibibyte() {
+        const PEER_STREAM_WINDOW: u32 = 512;
+        const BODY_LEN: usize = 2048;
+
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let (received_tx, received_rx) = tokio::sync::oneshot::channel::<usize>();
+
+        tokio::spawn(async move {
+            let mut builder = h2::server::Builder::new();
+            builder.initial_window_size(PEER_STREAM_WINDOW);
+            let mut conn = builder
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .expect("server handshake");
+            let (request, response) = conn.accept().await.unwrap().unwrap();
+            tokio::spawn(async move { while conn.accept().await.is_some() {} });
+
+            let _response = response;
+            let mut body = request.into_body();
+            let mut received = 0;
+            while let Some(frame) = body.data().await {
+                let data = frame.expect("request DATA");
+                received += data.len();
+                body.flow_control()
+                    .release_capacity(data.len())
+                    .expect("release receive capacity");
+            }
+            let _ = received_tx.send(received);
+        });
+
+        let (mut client, conn) = h2::client::Builder::new()
+            .handshake::<_, SendBuf<Bytes>>(client_io)
+            .await
+            .expect("client handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let (_response, send) = client
+            .send_request(http::Request::post("http://t/body").body(()).unwrap(), false)
+            .unwrap();
+        let pipe = PipeToSendStream::new(Full::new(Bytes::from(vec![b'B'; BODY_LEN])), send);
+        tokio::spawn(pipe);
+
+        let received = tokio::time::timeout(std::time::Duration::from_secs(5), received_rx)
+            .await
+            .expect("body must make progress with a 512-byte peer stream window")
+            .expect("received_rx");
+        assert_eq!(received, BODY_LEN);
+    }
+
+    #[tokio::test]
+    async fn body_uses_the_last_byte_of_connection_capacity() {
+        // Leave exactly one byte of the 65535-byte initial connection window.
+        const STREAM_A_LEN: usize = 65534;
+        const STREAM_B_LEN: usize = 10_000;
+
+        let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
+        let (stream_a_full_tx, stream_a_full_rx) = tokio::sync::oneshot::channel::<()>();
+        let (first_b_tx, first_b_rx) = tokio::sync::oneshot::channel::<usize>();
+
+        tokio::spawn(async move {
+            let mut conn = h2::server::handshake(server_io).await.expect("server handshake");
+            let (req_a, respond_a) = conn.accept().await.unwrap().unwrap();
+            tokio::spawn(async move {
+                let _respond_a = respond_a;
+                let mut body_a = req_a.into_body();
+                let mut received = 0usize;
+                while received < STREAM_A_LEN {
+                    match body_a.data().await {
+                        Some(Ok(f)) => received += f.len(),
+                        _ => return,
+                    }
+                }
+                let _ = stream_a_full_tx.send(());
+                std::future::pending::<()>().await;
+            });
+            let (req_b, _respond_b) = conn.accept().await.unwrap().unwrap();
+            // Keep the connection driven for the rest of the test.
+            tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            let mut body_b = req_b.into_body();
+            if let Some(Ok(first)) = body_b.data().await {
+                let _ = first_b_tx.send(first.len());
+            }
+            std::future::pending::<()>().await;
+        });
+
+        let (mut client, conn) = h2::client::Builder::new()
+            .handshake::<_, SendBuf<Bytes>>(client_io)
+            .await
+            .expect("client handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // Stream A spends the connection window down to one byte.
+        let (_resp_a, mut send_a) = client
+            .send_request(http::Request::post("http://t/a").body(()).unwrap(), false)
+            .unwrap();
+        send_a.reserve_capacity(STREAM_A_LEN);
+        let mut sent = 0;
+        while sent < STREAM_A_LEN {
+            let take = (STREAM_A_LEN - sent).min(16_384);
+            send_a
+                .send_data(SendBuf::Buf(Bytes::from(vec![b'A'; take])), false)
+                .unwrap();
+            sent += take;
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), stream_a_full_rx)
+            .await
+            .expect("stream A must consume all but one byte of connection capacity")
+            .expect("stream_a_full_rx");
+
+        // Stream B pipes a 10 KB body against that one byte.
+        let mut client = client.ready().await.expect("client ready");
+        let (_resp_b, send_b) = client
+            .send_request(http::Request::post("http://t/b").body(()).unwrap(), false)
+            .unwrap();
+        let pipe = PipeToSendStream::new(Full::new(Bytes::from(vec![b'B'; STREAM_B_LEN])), send_b);
+        tokio::spawn(pipe);
+
+        let first_b = tokio::time::timeout(std::time::Duration::from_secs(5), first_b_rx)
+            .await
+            .expect("stream B must use the remaining connection capacity")
+            .expect("first_b_rx");
+        assert_eq!(first_b, 1);
     }
 }
