@@ -750,32 +750,47 @@ where
     E: Http2ClientConnExec<B, T> + Clone + Unpin,
     T: Read + Write + Unpin,
 {
+    /// FERRUM PATCH 014: the error of a request parked in `fut_ctx` when its
+    /// connection ends.
+    ///
+    /// The request was already handed to h2, which writes its HEADERS as soon
+    /// as a stream slot frees up, possibly before this task is polled again.
+    /// So it must not be reported as canceled: a caller reads that as proof
+    /// that the peer never saw the request and may send it again. The stream's
+    /// own outcome says what is known, including the one real proof, a
+    /// `GOAWAY` whose last stream ID excludes this stream.
+    fn parked_request_error(&self, mut fut: ResponseFuture, cx: &mut Context<'_>) -> crate::Error {
+        if let Err(timed_out) = self.ping.ensure_not_timed_out() {
+            return timed_out;
+        }
+        match Pin::new(&mut fut).poll(cx) {
+            Poll::Ready(Err(err)) => crate::Error::new_h2(err),
+            // The peer stopped taking new streams without refusing this one.
+            // Dropping its handles cancels it, whether or not it was opened.
+            Poll::Ready(Ok(_)) | Poll::Pending => {
+                crate::Error::new_h2(::h2::Error::from(::h2::Reason::CANCEL))
+            }
+        }
+    }
+
     fn poll_dispatch(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<Dispatched>> {
         loop {
             match ready!(self.h2_tx.poll_ready(cx)) {
                 Ok(()) => (),
                 Err(err) => {
-                    self.ping.ensure_not_timed_out()?;
-                    let graceful = err.reason() == Some(::h2::Reason::NO_ERROR);
                     // A request may be parked in fut_ctx waiting for its
-                    // stream to open. Fail it here with the connection
-                    // error instead of letting it fall through to
-                    // Callback::drop, which reports a misleading
+                    // stream to open. Fail it here instead of letting it fall
+                    // through to Callback::drop, which reports a misleading
                     // DispatchGone user error.
                     if let Some(f) = self.fut_ctx.take() {
-                        let cb_err = if graceful {
-                            crate::Error::new_canceled().with("connection closed")
-                        } else {
-                            match err.reason() {
-                                Some(reason) => crate::Error::new_h2(reason.into()),
-                                None => crate::Error::new_canceled().with("connection closed"),
-                            }
-                        };
+                        let error = self.parked_request_error(f.fut, cx);
                         f.cb.send(Err(TrySendError {
-                            error: cb_err,
+                            error,
                             message: None,
                         }));
                     }
+                    self.ping.ensure_not_timed_out()?;
+                    let graceful = err.reason() == Some(::h2::Reason::NO_ERROR);
                     return if graceful {
                         trace!("connection gracefully shutdown");
                         Poll::Ready(Ok(Dispatched::Shutdown))
@@ -982,5 +997,155 @@ mod ferrum_client_conn_task_box_tests {
             spawned <= per_request + 2 * size_of::<usize>(),
             "spawned future {spawned} bytes, per-request tasks {per_request} bytes"
         );
+    }
+}
+
+#[cfg(test)]
+mod ferrum_parked_request_tests {
+    //! FERRUM PATCH 014: a request waiting for a stream slot when its
+    //! connection ends fails with its own stream's outcome. It was already
+    //! handed to h2, so it is never reported as canceled.
+    use std::error::Error as _;
+    use std::future::{poll_fn, Future};
+    use std::pin::pin;
+    use std::task::Poll;
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use http_body_util::Empty;
+
+    use crate::common::io::Compat;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[derive(Clone)]
+    struct TokioExecutor;
+
+    impl<F> crate::rt::Executor<F> for TokioExecutor
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        fn execute(&self, fut: F) {
+            tokio::spawn(fut);
+        }
+    }
+
+    enum End {
+        /// The transport closes with no `GOAWAY`.
+        Transport,
+        /// `GOAWAY(NO_ERROR)` whose last stream ID is the first request's.
+        Refused,
+        /// The first `GOAWAY(NO_ERROR)` of a graceful shutdown, which does
+        /// not exclude any stream, and then the first response, which frees
+        /// the slot the second request waits for.
+        Graceful,
+    }
+
+    /// Fills the peer's only stream slot, parks a second request, ends the
+    /// connection as `end` says, and returns the second request's error.
+    async fn parked_request_error(end: End) -> crate::Error {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .max_concurrent_streams(1)
+                .handshake::<_, Bytes>(server_io)
+                .await
+                .expect("server handshake");
+            let (_first, mut respond) = conn.accept().await.expect("a request").expect("accepted");
+            let _ = accepted_tx.send(());
+            // Keep answering SETTINGS until the second request is parked.
+            {
+                let mut parked = pin!(parked_rx);
+                poll_fn(|cx| {
+                    if parked.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(());
+                    }
+                    let _ = conn.poll_closed(cx);
+                    Poll::Pending
+                })
+                .await;
+            }
+            match end {
+                End::Transport => return,
+                End::Refused => conn.abrupt_shutdown(h2::Reason::NO_ERROR),
+                End::Graceful => {
+                    conn.graceful_shutdown();
+                    respond
+                        .send_response(http::Response::new(()), true)
+                        .expect("answer the first request");
+                }
+            }
+            let _ = poll_fn(|cx| conn.poll_closed(cx)).await;
+        });
+
+        let (mut sender, conn) = crate::client::conn::http2::Builder::new(TokioExecutor)
+            // Learn the peer's limit before the second request is sent.
+            .initial_max_send_streams(1)
+            .handshake::<_, Empty<Bytes>>(Compat::new(client_io))
+            .await
+            .expect("client handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let request = || {
+            http::Request::get("http://t/")
+                .body(Empty::<Bytes>::new())
+                .expect("request")
+        };
+        let _first = tokio::spawn(sender.send_request(request()));
+        tokio::time::timeout(WAIT, accepted_rx)
+            .await
+            .expect("the first request arrives")
+            .expect("server task");
+
+        let mut second = pin!(sender.send_request(request()));
+        // Give the connection time to take the second request and park it.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), second.as_mut())
+                .await
+                .is_err(),
+            "the second request waits for the only stream slot"
+        );
+        parked_tx.send(()).expect("server task");
+        tokio::time::timeout(WAIT, second)
+            .await
+            .expect("the parked request fails when its connection ends")
+            .expect_err("the connection ended")
+    }
+
+    fn h2_source(err: &crate::Error) -> &h2::Error {
+        assert!(
+            !err.is_canceled(),
+            "canceled claims it was never sent: {err:?}"
+        );
+        assert!(!err.is_user(), "the caller did nothing wrong: {err:?}");
+        err.source()
+            .and_then(|source| source.downcast_ref::<h2::Error>())
+            .expect("the stream's own h2 error")
+    }
+
+    #[tokio::test]
+    async fn a_lost_transport_is_reported_as_one() {
+        let err = parked_request_error(End::Transport).await;
+        assert!(h2_source(&err).is_io(), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_goaway_that_excludes_the_stream_is_reported_as_a_refusal() {
+        let err = parked_request_error(End::Refused).await;
+        let source = h2_source(&err);
+        assert!(source.is_go_away() && source.is_remote(), "{err:?}");
+        assert_eq!(source.reason(), Some(h2::Reason::NO_ERROR));
+    }
+
+    #[tokio::test]
+    async fn a_goaway_that_does_not_exclude_the_stream_proves_nothing() {
+        let err = parked_request_error(End::Graceful).await;
+        let source = h2_source(&err);
+        assert!(!source.is_go_away() && !source.is_remote(), "{err:?}");
+        assert_eq!(source.reason(), Some(h2::Reason::CANCEL));
     }
 }
