@@ -831,7 +831,7 @@
       "docs_path": "docs/upstream-dimpl-patches/003-record-handling/",
       "owner": "@jeremyjpj0916",
       "owner_github": "jeremyjpj0916",
-      "reason": "Published 0.6.1 does not discard every record that is malformed, out of phase or repeated, which RFC 6347 and RFC 9147 ask an endpoint to do while it keeps the session. Newer releases do most of it, but patches 001 and 002 keep Ferrum on 0.6.1.",
+      "reason": "Published 0.6.1 does not discard every record that is malformed, out of phase or repeated, which RFC 6347 and RFC 9147 ask an endpoint to do while it keeps the session, and it lacks later upstream fixes for lost, repeated and damaged handshake messages. Newer releases do most of it, but patches 001 and 002 keep Ferrum on 0.6.1.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "algesten/dimpl",

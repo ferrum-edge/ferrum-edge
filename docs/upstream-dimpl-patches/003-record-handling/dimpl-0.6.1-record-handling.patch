@@ -14,10 +14,41 @@ index 15ba08591..ebd412063 100644
                      return Some(DetectedVersion::Dtls13);
                  }
              }
+diff --git a/src/config.rs b/src/config.rs
+index 07c63c74d..2eea914f1 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -110,7 +110,7 @@ impl Config {
+         self.mtu
+     }
+ 
+-    /// Max amount of incoming packets to buffer before rejecting more input.
++    /// Max amount of incoming packets to buffer before dropping more input.
+     #[inline(always)]
+     pub fn max_queue_rx(&self) -> usize {
+         self.max_queue_rx
+@@ -329,7 +329,7 @@ impl ConfigBuilder {
+         self
+     }
+ 
+-    /// Set the max amount of incoming packets to buffer before rejecting more input.
++    /// Set the max amount of incoming packets to buffer before dropping more input.
+     ///
+     /// Defaults to 30.
+     pub fn max_queue_rx(mut self, max_queue_rx: usize) -> Self {
 diff --git a/src/dtls12/client.rs b/src/dtls12/client.rs
-index 95821dfeb..8dd5ca682 100644
+index 95821dfeb..61de9d479 100644
 --- a/src/dtls12/client.rs
 +++ b/src/dtls12/client.rs
+@@ -26,7 +26,7 @@ use crate::dtls12::context::AuthMode;
+ use crate::dtls12::engine::Engine;
+ use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
+ use crate::dtls12::message::{ClientPskKeys, ServerKeyExchangeParams};
+-use crate::dtls12::message::{CompressionMethod, ContentType, Cookie};
++use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
+ use crate::dtls12::message::{DigitallySigned, Dtls12CipherSuite};
+ use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
+ use crate::dtls12::message::{Random, SessionId, SignatureAndHashAlgorithm, UseSrtpExtension};
 @@ -132,7 +132,7 @@ impl Client {
          config: std::sync::Arc<Config>,
          certificate: DtlsCertificateChain,
@@ -92,7 +123,38 @@ index 95821dfeb..8dd5ca682 100644
                  }
              }
  
-@@ -992,7 +996,7 @@ impl State {
+@@ -669,6 +673,13 @@ impl State {
+             )
+         };
+ 
++        // Only named curves are currently supported
++        if curve_type != CurveType::NamedCurve {
++            return Err(Error::CryptoError(
++                "Unsupported curve type in ServerKeyExchange".to_string(),
++            ));
++        }
++
+         // unwrap: is ok because we verify the order of the flight
+         let client_random = client.random.unwrap();
+         let server_random = client.server_random.unwrap();
+@@ -676,6 +687,16 @@ impl State {
+         // Drop maybe to release the buffer borrow
+         drop(maybe);
+ 
++        // Ensure the server picked a group from the client's supported_groups
++        let config = client.engine.config();
++        let group_offered = config.kx_groups().any(|g| g.name() == named_group);
++        if !group_offered {
++            return Err(Error::CryptoError(format!(
++                "Key exchange group not offered by client: {:?}",
++                named_group
++            )));
++        }
++
+         // Now we can access the buffer to get the actual bytes
+         let signature_bytes = &client.defragment_buffer[signature_range];
+         let public_key_vec = &client.defragment_buffer[public_key_range];
+@@ -992,7 +1013,7 @@ impl State {
          let mut server_random_buf_b = Buf::new();
  
          // Serialize the random values to raw bytes
@@ -101,7 +163,7 @@ index 95821dfeb..8dd5ca682 100644
          client.random.unwrap().serialize(&mut client_random_buf_b);
          server_random.serialize(&mut server_random_buf_b);
          let client_random_buf = client_random_buf_b;
-@@ -1060,6 +1064,12 @@ impl State {
+@@ -1060,6 +1081,12 @@ impl State {
      }
  
      fn await_change_cipher_spec(self, client: &mut Client) -> Result<Self, Error> {
@@ -115,10 +177,33 @@ index 95821dfeb..8dd5ca682 100644
  
          let Some(_) = maybe else {
 diff --git a/src/dtls12/engine.rs b/src/dtls12/engine.rs
-index 42f5db2d9..b4fe8e2f6 100644
+index 42f5db2d9..8d5832e69 100644
 --- a/src/dtls12/engine.rs
 +++ b/src/dtls12/engine.rs
-@@ -89,6 +89,27 @@ pub struct Engine {
+@@ -16,6 +16,11 @@ use crate::{Config, Error, Output, SeededRng};
+ 
+ const MAX_DEFRAGMENT_PACKETS: usize = 50;
+ 
++/// How far past the awaited handshake message a queued fragment may be. The
++/// longest flight has five messages, which puts a peer at most four ahead. The
++/// rest is margin.
++const MAX_HANDSHAKE_SEQ_AHEAD: u16 = 8;
++
+ // Using debug_ignore_primary since CryptoContext doesn't implement Debug
+ pub struct Engine {
+     config: Arc<Config>,
+@@ -83,12 +88,38 @@ pub struct Engine {
+     /// Timeout for the current flight
+     flight_timeout: Timeout,
+ 
++    /// Cooldown for duplicate-triggered resends of the current flight.
++    /// Disabled allows a resend; Unarmed and Armed suppress it. Expiry only
++    /// allows another duplicate response, including after periodic retries stop.
++    flight_dupe_timeout: Timeout,
++
+     /// Global timeout for the entire connect operation.
+     connect_timeout: Timeout,
+ 
      /// Whether we are ready to release application data from poll_output.
      release_app_data: bool,
  
@@ -146,8 +231,11 @@ index 42f5db2d9..b4fe8e2f6 100644
      /// Whether a close_notify alert has been received from the peer.
      close_notify_received: bool,
  
-@@ -142,6 +163,9 @@ impl Engine {
+@@ -140,8 +171,12 @@ impl Engine {
+             flight_saved_records: Vec::new(),
+             flight_backoff,
              flight_timeout: Timeout::Unarmed,
++            flight_dupe_timeout: Timeout::Disabled,
              connect_timeout: Timeout::Unarmed,
              release_app_data: false,
 +            peer_record_authenticated: false,
@@ -156,13 +244,16 @@ index 42f5db2d9..b4fe8e2f6 100644
              close_notify_received: false,
              close_notify_reported: false,
          }
-@@ -200,7 +224,17 @@ impl Engine {
+@@ -200,7 +235,20 @@ impl Engine {
  
      pub fn parse_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
          let cs = self.cipher_suite;
 -        let incoming = Incoming::parse_packet(packet, self, cs)?;
 +        let parsed = Incoming::parse_packet(packet, self, cs);
++        self.insert_parsed(parsed)
++    }
 +
++    fn insert_parsed(&mut self, parsed: Result<Option<Incoming>, Error>) -> Result<(), Error> {
 +        // Taken before looking at the result, so that a datagram that fails to
 +        // parse cannot leave a request behind for the next one.
 +        let resend_requested = mem::take(&mut self.resend_requested);
@@ -175,16 +266,24 @@ index 42f5db2d9..b4fe8e2f6 100644
          if let Some(incoming) = incoming {
              self.insert_incoming(incoming)?;
          }
-@@ -212,7 +246,7 @@ impl Engine {
+@@ -210,16 +258,6 @@ impl Engine {
+ 
+     /// Insert a parsed datagram into the receive queue.
      fn insert_incoming(&mut self, incoming: Incoming) -> Result<(), Error> {
-         // Capacity guard before iterating records.
-         if self.queue_rx.len() >= self.config.max_queue_rx() {
+-        // Capacity guard before iterating records.
+-        if self.queue_rx.len() >= self.config.max_queue_rx() {
 -            warn!(
-+            debug!(
-                 "Receive queue full (max {}): {:?}",
-                 self.config.max_queue_rx(),
-                 self.queue_rx
-@@ -250,7 +284,7 @@ impl Engine {
+-                "Receive queue full (max {}): {:?}",
+-                self.config.max_queue_rx(),
+-                self.queue_rx
+-            );
+-            return Err(Error::ReceiveQueueFull);
+-        }
+-
+         // Dispatch to specialized handlers
+         if incoming.first().first_handshake().is_some() {
+             self.insert_incoming_handshake(incoming)
+@@ -250,7 +288,7 @@ impl Engine {
          // an immediate resend of the entire flight.
          if let Some(dupe_seq) = maybe_dupe_seq {
              if dupe_seq < self.peer_handshake_seq_no {
@@ -193,9 +292,93 @@ index 42f5db2d9..b4fe8e2f6 100644
              }
          }
  
-@@ -298,10 +332,10 @@ impl Engine {
+@@ -264,6 +302,17 @@ impl Engine {
+             return Err(Error::RenegotiationAttempt);
+         }
+ 
++        // No flight reaches this far past the message we wait for. Queued, the
++        // fragment would hold its slot for the rest of the handshake.
++        let seq_ahead = handshake
++            .header
++            .message_seq
++            .saturating_sub(self.peer_handshake_seq_no);
++        if seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD {
++            self.recycle_incoming(incoming);
++            return Ok(());
++        }
++
+         let search_result = self.queue_rx.binary_search_by(|item| {
+             let key_other = item
+                 .first()
+@@ -276,9 +325,20 @@ impl Engine {
+ 
          match search_result {
-             Err(index) => self.queue_rx.insert(index, incoming),
+             Err(index) => {
++                let sorts_before_last = index < self.queue_rx.len();
++                if !self.make_room(sorts_before_last) {
++                    self.recycle_incoming(incoming);
++                    return Ok(());
++                }
+                 // Insert in order of handshake key
+                 self.queue_rx.insert(index, incoming);
+             }
++            // The queued fragment belongs to a message that was consumed but
++            // could not be parsed. Take the retransmission in its place.
++            Ok(index) if self.queue_rx[index].first().is_handled() => {
++                let consumed = mem::replace(&mut self.queue_rx[index], incoming);
++                self.recycle_incoming(consumed);
++            }
+             Ok(_) => {
+                 // Exact duplicate handshake fragment
+             }
+@@ -287,6 +347,39 @@ impl Engine {
+         Ok(())
+     }
+ 
++    /// Whether the queue has room for another entry.
++    ///
++    /// Until the peer's keys are installed nothing queued is authenticated, so
++    /// a full queue may give up its last entry for a fragment the handshake
++    /// reaches sooner. Otherwise the caller drops the datagram, like one lost
++    /// in transit.
++    fn make_room(&mut self, may_evict_last: bool) -> bool {
++        if self.queue_rx.len() < self.config.max_queue_rx() {
++            return true;
++        }
++
++        if self.peer_encryption_enabled || !may_evict_last {
++            debug!(
++                "Receive queue full (max {}): {:?}",
++                self.config.max_queue_rx(),
++                self.queue_rx
++            );
++            return false;
++        }
++
++        if let Some(last) = self.queue_rx.pop_back() {
++            self.recycle_incoming(last);
++        }
++
++        true
++    }
++
++    fn recycle_incoming(&mut self, incoming: Incoming) {
++        for record in incoming.into_records() {
++            self.buffers_free.push(record.into_buffer());
++        }
++    }
++
+     fn insert_incoming_non_handshake(&mut self, incoming: Incoming) -> Result<(), Error> {
+         let first = incoming.first();
+         let seq_current = first.record().sequence;
+@@ -296,12 +389,14 @@ impl Engine {
+             .binary_search_by_key(&seq_current, |item| item.first().record().sequence);
+ 
+         match search_result {
+-            Err(index) => self.queue_rx.insert(index, incoming),
++            // Record order alone cannot justify evicting a queued entry.
++            Err(index) if self.make_room(false) => self.queue_rx.insert(index, incoming),
++            Err(_) => self.recycle_incoming(incoming),
              Ok(_) => {
 -                // For epoch 0, we can get duplicates due to resends.
 -                // For epoch 1, we have the replay window and there should
@@ -208,7 +391,31 @@ index 42f5db2d9..b4fe8e2f6 100644
              }
          }
  
-@@ -385,32 +419,36 @@ impl Engine {
+@@ -325,6 +420,15 @@ impl Engine {
+             let timeout = now + self.flight_backoff.rto();
+             self.flight_timeout = Timeout::Armed(timeout);
+         }
++        match self.flight_dupe_timeout {
++            Timeout::Unarmed => {
++                self.flight_dupe_timeout = Timeout::Armed(now + self.flight_backoff.rto());
++            }
++            Timeout::Armed(deadline) if now >= deadline => {
++                self.flight_dupe_timeout = Timeout::Disabled;
++            }
++            _ => {}
++        }
+ 
+         // The connect timeout is the overall timeout for establishing the connection
+         if let Timeout::Armed(connect_timeout) = self.connect_timeout {
+@@ -348,6 +452,7 @@ impl Engine {
+                 let timeout = now + self.flight_backoff.rto();
+                 self.flight_timeout = Timeout::Armed(timeout);
+                 self.flight_resend("flight timeout")?;
++                self.flight_dupe_timeout = Timeout::Armed(timeout);
+             } else {
+                 return Err(Error::Timeout("handshake"));
+             }
+@@ -385,32 +490,36 @@ impl Engine {
              return Err(buf);
          }
  
@@ -262,7 +469,7 @@ index 42f5db2d9..b4fe8e2f6 100644
      }
  
      fn purge_handled_queue_rx(&mut self) {
-@@ -429,21 +467,23 @@ impl Engine {
+@@ -429,24 +538,37 @@ impl Engine {
      }
  
      fn poll_packet_tx<'a>(&mut self, buf: &'a mut [u8]) -> Result<&'a [u8], &'a mut [u8]> {
@@ -298,7 +505,28 @@ index 42f5db2d9..b4fe8e2f6 100644
      }
  
      fn poll_timeout(&self, now: Instant) -> Instant {
-@@ -480,6 +520,13 @@ impl Engine {
++        match self.flight_dupe_timeout {
++            Timeout::Disabled => self.poll_handshake_timeout(now),
++            // Request an immediate handle_timeout(now) to arm the cooldown, and the
++            // flight timer restarted with it, with fresh caller time. An armed
++            // connection deadline must not hide them.
++            Timeout::Unarmed => now,
++            Timeout::Armed(deadline) => self.poll_handshake_timeout(now).min(deadline),
++        }
++    }
++
++    fn poll_handshake_timeout(&self, now: Instant) -> Instant {
+         // No timeouts, return a distant future
+         if self.connect_timeout == Timeout::Disabled && self.flight_timeout == Timeout::Disabled {
+             const DISTANT_FUTURE: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+@@ -474,12 +596,21 @@ impl Engine {
+         self.flight_backoff.reset(&mut self.rng);
+         self.flight_clear_resends();
+         self.flight_timeout = Timeout::Unarmed;
++        self.flight_dupe_timeout = Timeout::Disabled;
+     }
+ 
+     pub fn flight_stop_resend_timers(&mut self) {
          debug!("Stop connect and flight timeouts");
          self.flight_timeout = Timeout::Disabled;
          self.connect_timeout = Timeout::Disabled;
@@ -308,11 +536,12 @@ index 42f5db2d9..b4fe8e2f6 100644
 +        // here that the peer has completed.
 +        if self.is_client {
 +            self.peer_handshake_confirmed = true;
++            self.flight_dupe_timeout = Timeout::Disabled;
 +        }
      }
  
      fn flight_clear_resends(&mut self) {
-@@ -493,16 +540,33 @@ impl Engine {
+@@ -493,15 +624,42 @@ impl Engine {
          // For lifetime issues, we take the entries out of self
          let records = mem::take(&mut self.flight_saved_records);
  
@@ -330,13 +559,12 @@ index 42f5db2d9..b4fe8e2f6 100644
 +        // so that a later resend still has the whole flight.
          self.flight_saved_records = records;
  
--        Ok(())
 +        result
 +    }
 +
 +    /// Resend the current flight because the peer repeated an earlier one.
 +    fn flight_resend_on_dupe(&mut self) -> Result<(), Error> {
-+        if self.peer_handshake_confirmed {
++        if self.peer_handshake_confirmed || self.flight_dupe_timeout != Timeout::Disabled {
 +            return Ok(());
 +        }
 +
@@ -344,14 +572,23 @@ index 42f5db2d9..b4fe8e2f6 100644
 +            Err(Error::TransmitQueueFull) => {
 +                // The peer repeats its flight again if it still needs ours.
 +                debug!("Not resending flight: transmit queue full");
-+                Ok(())
 +            }
-+            result => result,
++            result => result?,
 +        }
++
++        self.flight_backoff.attempt(&mut self.rng);
++        self.flight_dupe_timeout = Timeout::Unarmed;
++        // Restart the regular flight timer too, so its old deadline cannot
++        // produce another resend immediately after this one. Keep final-flight
++        // periodic retries disabled; only the duplicate cooldown remains active.
++        if self.flight_timeout != Timeout::Disabled {
++            self.flight_timeout = Timeout::Unarmed;
++        }
++
+         Ok(())
      }
  
-     pub fn has_complete_handshake(&mut self, wanted: MessageType) -> bool {
-@@ -510,6 +574,12 @@ impl Engine {
+@@ -510,6 +668,12 @@ impl Engine {
      }
  
      fn has_complete_handshake_with_seq(&mut self, wanted: MessageType, expected_seq: u16) -> bool {
@@ -364,7 +601,7 @@ index 42f5db2d9..b4fe8e2f6 100644
          let mut skip_handled = self
              .queue_rx
              .iter()
-@@ -587,7 +657,8 @@ impl Engine {
+@@ -587,7 +751,8 @@ impl Engine {
              Some(&mut self.transcript),
          )?;
  
@@ -374,7 +611,7 @@ index 42f5db2d9..b4fe8e2f6 100644
          self.peer_handshake_seq_no = handshake.header.message_seq + 1;
  
          Ok(Some(handshake))
-@@ -678,7 +749,7 @@ impl Engine {
+@@ -678,7 +843,7 @@ impl Engine {
  
          // If we cannot append, ensure we have space for a new datagram
          if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
@@ -383,7 +620,7 @@ index 42f5db2d9..b4fe8e2f6 100644
                  "Transmit queue full (max {}): {:?}",
                  self.config.max_queue_tx(),
                  self.queue_tx
-@@ -812,7 +883,10 @@ impl Engine {
+@@ -812,7 +977,10 @@ impl Engine {
          self.buffers_free.push(buffer_full);
  
          // Increment the sequence number for the next handshake message
@@ -395,7 +632,15 @@ index 42f5db2d9..b4fe8e2f6 100644
  
          // We want to pack as much as possible into the outgoing datagram and
          // remain within the MTU. Fragment the handshake across records as needed.
-@@ -1029,33 +1103,51 @@ impl Engine {
+@@ -922,6 +1090,7 @@ impl Engine {
+         self.queue_tx.clear();
+         self.flight_saved_records.clear();
+         self.flight_timeout = Timeout::Disabled;
++        self.flight_dupe_timeout = Timeout::Disabled;
+         self.connect_timeout = Timeout::Disabled;
+     }
+ 
+@@ -1029,33 +1198,56 @@ impl Engine {
          self.cipher_suite = Some(cipher_suite);
      }
  
@@ -416,17 +661,19 @@ index 42f5db2d9..b4fe8e2f6 100644
 -            .queue_rx
 -            .iter()
 -            .position(|i| i.records().iter().any(|r| r.record().sequence.epoch == 1));
--
--        let Some(index_epoch1) = maybe_index_epoch1 else {
--            return Ok(());
--        };
 +        // Plaintext records still in the queue belong to the epoch that just ended.
 +        let queued = mem::take(&mut *self.queue_rx);
 +        let mut first_error = None;
  
+-        let Some(index_epoch1) = maybe_index_epoch1 else {
+-            return Ok(());
+-        };
++        for incoming in queued {
++            let mut decrypt_failures = 0;
++            let cs = self.cipher_suite;
+ 
 -        // Now decrypt all entries remaining.
 -        let all = self.queue_rx.split_off(index_epoch1);
-+        for incoming in queued {
 +            for record in incoming.into_records() {
 +                let is_pending = !record.is_handled() && record.record().sequence.epoch == 1;
 +                let buf = record.into_buffer();
@@ -434,7 +681,9 @@ index 42f5db2d9..b4fe8e2f6 100644
 -        for incoming in all {
 -            let unhandled = incoming.into_records().filter(|r| !r.is_handled());
 +                if is_pending {
-+                    match self.parse_packet(&buf) {
++                    let parsed =
++                        Incoming::parse_with_failures(&buf, self, cs, &mut decrypt_failures);
++                    match self.insert_parsed(parsed) {
 +                        Ok(()) => {}
 +                        // A fatal alert that was authenticated.
 +                        Err(e @ Error::SecurityError(_)) => return Err(e),
@@ -463,7 +712,7 @@ index 42f5db2d9..b4fe8e2f6 100644
      }
  
      fn peer_iv(&self) -> Iv {
-@@ -1125,38 +1217,53 @@ impl Engine {
+@@ -1125,38 +1317,53 @@ impl Engine {
  }
  
  impl RecordHandler for Engine {
@@ -542,7 +791,7 @@ index 42f5db2d9..b4fe8e2f6 100644
              let alert = {
                  let fragment = record.record().fragment(record.buffer());
                  (fragment.len() >= 2).then(|| (fragment[0], fragment[1]))
-@@ -1180,9 +1287,34 @@ impl RecordHandler for Engine {
+@@ -1180,9 +1387,34 @@ impl RecordHandler for Engine {
              return Ok(None);
          }
  
@@ -580,7 +829,7 @@ index 42f5db2d9..b4fe8e2f6 100644
              self.push_buffer(record.into_buffer());
              return Ok(None);
          }
-@@ -1204,6 +1336,15 @@ impl RecordHandler for Engine {
+@@ -1204,6 +1436,16 @@ impl RecordHandler for Engine {
          self.replay.update(seq.sequence_number);
      }
  
@@ -590,13 +839,14 @@ index 42f5db2d9..b4fe8e2f6 100644
 +        // The server releases application data once it has sent its final flight.
 +        if content_type == ContentType::ApplicationData && self.release_app_data {
 +            self.peer_handshake_confirmed = true;
++            self.flight_dupe_timeout = Timeout::Disabled;
 +        }
 +    }
 +
      fn decryption_aad_and_nonce(&self, dtls: &DTLSRecord, buf: &[u8]) -> (Aad, Nonce) {
          Engine::decryption_aad_and_nonce(self, dtls, buf)
      }
-@@ -1212,6 +1353,14 @@ impl RecordHandler for Engine {
+@@ -1212,6 +1454,14 @@ impl RecordHandler for Engine {
          self.explicit_nonce_len
      }
  
@@ -611,11 +861,292 @@ index 42f5db2d9..b4fe8e2f6 100644
      fn decrypt_data(
          &mut self,
          ciphertext: &mut TmpBuf,
+@@ -1221,3 +1471,221 @@ impl RecordHandler for Engine {
+         Engine::decrypt_data(self, ciphertext, aad, nonce)
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn poll_packets(engine: &mut Engine, now: Instant) -> (usize, Instant) {
++        let mut packets = 0;
++        let mut output = [0; 2048];
++        loop {
++            match engine.poll_output(&mut output, now) {
++                Output::Packet(_) => packets += 1,
++                Output::Timeout(deadline) => return (packets, deadline),
++                _ => panic!("unexpected engine output"),
++            }
++        }
++    }
++
++    /// An empty plaintext ServerHelloDone.
++    fn duplicate_handshake(seq: u16) -> Vec<u8> {
++        let mut packet = vec![22, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 14, 0, 0, 0];
++        packet.extend_from_slice(&seq.to_be_bytes());
++        packet.extend_from_slice(&[0; 6]);
++        packet
++    }
++
++    fn queued_messages(engine: &Engine) -> Vec<u16> {
++        engine
++            .queue_rx
++            .iter()
++            .filter_map(|incoming| incoming.first().first_handshake())
++            .map(|handshake| handshake.header.message_seq)
++            .collect()
++    }
++
++    fn engine_with_queue(max_queue_rx: usize) -> Engine {
++        let config = Config::builder()
++            .max_queue_rx(max_queue_rx)
++            .build()
++            .expect("valid config");
++        Engine::new(Arc::new(config), AuthMode::Psk)
++    }
++
++    fn resend_engine(now: Instant) -> Engine {
++        let config = Config::builder()
++            .dangerously_set_rng_seed(42)
++            .build()
++            .expect("valid config");
++        let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
++        engine.peer_handshake_seq_no = 3;
++        engine.flight_begin(4);
++        engine
++            .create_record(ContentType::ChangeCipherSpec, 0, true, |buf| buf.push(1))
++            .expect("save a flight");
++        assert_eq!(poll_packets(&mut engine, now).0, 1);
++        engine.handle_timeout(now).expect("arm flight timer");
++        assert_eq!(poll_packets(&mut engine, now).0, 0);
++        engine
++    }
++
++    #[test]
++    fn duplicate_resend_restarts_backoff_and_suppresses_other_old_messages() {
++        let now = Instant::now();
++        let mut engine = resend_engine(now);
++        let initial_deadline = poll_packets(&mut engine, now).1;
++        let resend_at = initial_deadline - Duration::from_millis(1);
++        engine.handle_timeout(resend_at).expect("advance time");
++        assert_eq!(poll_packets(&mut engine, resend_at).0, 0);
++
++        engine
++            .parse_packet(&duplicate_handshake(1))
++            .expect("first duplicate");
++        assert_eq!(poll_packets(&mut engine, resend_at), (1, resend_at));
++        engine
++            .handle_timeout(resend_at)
++            .expect("arm resend backoff");
++        let (packets, deadline) = poll_packets(&mut engine, resend_at);
++        assert_eq!(packets, 0);
++        assert!(deadline > initial_deadline + Duration::from_secs(1));
++
++        for seq in [1, 2, 1, 2] {
++            engine
++                .parse_packet(&duplicate_handshake(seq))
++                .expect("further duplicate");
++            assert_eq!(poll_packets(&mut engine, resend_at), (0, deadline));
++        }
++        engine
++            .handle_timeout(initial_deadline)
++            .expect("old deadline is cancelled");
++        assert_eq!(poll_packets(&mut engine, initial_deadline), (0, deadline));
++        engine
++            .handle_timeout(deadline)
++            .expect("retry at new deadline");
++        let (packets, next_deadline) = poll_packets(&mut engine, deadline);
++        assert_eq!(packets, 1);
++        assert!(next_deadline - deadline > deadline - resend_at);
++        engine
++            .parse_packet(&duplicate_handshake(2))
++            .expect("duplicate after timer resend");
++        assert_eq!(poll_packets(&mut engine, deadline), (0, next_deadline));
++
++        engine.flight_begin(6);
++        engine
++            .create_record(ContentType::ChangeCipherSpec, 0, true, |buf| buf.push(1))
++            .expect("save new flight");
++        assert_eq!(poll_packets(&mut engine, deadline).0, 1);
++        engine
++            .parse_packet(&duplicate_handshake(2))
++            .expect("new flight duplicate");
++        assert_eq!(poll_packets(&mut engine, deadline).0, 1);
++    }
++
++    #[test]
++    fn final_flight_duplicates_back_off_without_periodic_retransmissions() {
++        let now = Instant::now();
++        let mut engine = resend_engine(now);
++        engine.flight_stop_resend_timers();
++        poll_packets(&mut engine, now);
++
++        engine
++            .parse_packet(&duplicate_handshake(1))
++            .expect("first final-flight duplicate");
++        assert_eq!(poll_packets(&mut engine, now), (1, now));
++        engine
++            .handle_timeout(now)
++            .expect("arm final-flight cooldown");
++        let (packets, deadline) = poll_packets(&mut engine, now);
++        assert_eq!(packets, 0);
++        assert!(deadline < now + Duration::from_secs(10));
++        engine
++            .parse_packet(&duplicate_handshake(2))
++            .expect("further final-flight duplicate");
++        assert_eq!(poll_packets(&mut engine, now), (0, deadline));
++
++        engine.handle_timeout(deadline).expect("expire cooldown");
++        assert_eq!(poll_packets(&mut engine, deadline).0, 0);
++        engine
++            .parse_packet(&duplicate_handshake(2))
++            .expect("retry after cooldown");
++        assert_eq!(poll_packets(&mut engine, deadline), (1, deadline));
++        engine
++            .handle_timeout(deadline)
++            .expect("arm longer cooldown");
++        let (packets, next_deadline) = poll_packets(&mut engine, deadline);
++        assert_eq!(packets, 0);
++        assert!(next_deadline - deadline > deadline - now);
++    }
++
++    #[test]
++    fn fragment_too_far_ahead_is_not_queued() {
++        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
++        engine.peer_handshake_seq_no = 2;
++        let furthest = 2 + MAX_HANDSHAKE_SEQ_AHEAD;
++
++        engine
++            .parse_packet(&duplicate_handshake(furthest + 1))
++            .expect("discard fragment no flight reaches");
++        assert!(engine.queue_rx.is_empty());
++
++        engine
++            .parse_packet(&duplicate_handshake(furthest))
++            .expect("queue last fragment a flight reaches");
++        assert_eq!(engine.queue_rx.len(), 1);
++    }
++
++    #[test]
++    fn full_queue_keeps_fragments_needed_first() {
++        let mut engine = engine_with_queue(2);
++        engine.peer_handshake_seq_no = 2;
++        for seq in [4, 5] {
++            engine
++                .parse_packet(&duplicate_handshake(seq))
++                .expect("fill the queue");
++        }
++
++        // Later than everything queued, so there is nothing to give up for it.
++        engine
++            .parse_packet(&duplicate_handshake(6))
++            .expect("drop fragment that does not fit");
++        // Needed before the last entry, which makes way.
++        engine
++            .parse_packet(&duplicate_handshake(3))
++            .expect("queue fragment needed sooner");
++
++        assert_eq!(queued_messages(&engine), [3, 4]);
++    }
++
++    #[test]
++    fn full_queue_keeps_fragment_when_other_record_arrives() {
++        let mut engine = engine_with_queue(2);
++        let mut fragment = duplicate_handshake(1);
++        fragment[10] = 5; // record sequence
++        engine.parse_packet(&fragment).expect("queue fragment");
++
++        // Both sort before the fragment by record sequence. The second one
++        // finds the queue full.
++        for record_seq in [0, 1] {
++            let change_cipher_spec = [20, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, record_seq, 0, 1, 1];
++            engine
++                .parse_packet(&change_cipher_spec)
++                .expect("queue or drop record");
++        }
++
++        assert_eq!(queued_messages(&engine), [1]);
++        assert_eq!(engine.queue_rx.len(), 2);
++    }
++
++    #[test]
++    fn full_queue_keeps_its_entries_once_peer_keys_are_installed() {
++        let mut engine = engine_with_queue(1);
++        engine
++            .parse_packet(&duplicate_handshake(1))
++            .expect("fill the queue");
++        engine.peer_encryption_enabled = true;
++
++        assert!(!engine.make_room(true));
++        assert_eq!(engine.queue_rx.len(), 1);
++    }
++}
 diff --git a/src/dtls12/incoming.rs b/src/dtls12/incoming.rs
-index 3c8e8707b..b6d87742c 100644
+index 3c8e8707b..36254d745 100644
 --- a/src/dtls12/incoming.rs
 +++ b/src/dtls12/incoming.rs
-@@ -132,6 +132,8 @@ pub struct Record {
+@@ -9,6 +9,10 @@ use crate::buffer::{Buf, TmpBuf};
+ use crate::crypto::{Aad, Nonce};
+ use crate::dtls12::message::{ContentType, DTLSRecord, Dtls12CipherSuite, Handshake, Sequence};
+ 
++/// Records in one datagram that may fail decryption before the rest of the
++/// datagram is discarded unread. Bounds the work a forged datagram can cause.
++const MAX_DECRYPT_FAILURES: usize = 4;
++
+ /// Holds both the UDP packet and the parsed result of that packet.
+ pub struct Incoming {
+     // Box is here to reduce the size of the Incoming struct
+@@ -44,9 +48,19 @@ impl Incoming {
+         packet: &[u8],
+         decrypt: &mut dyn RecordHandler,
+         cs: Option<Dtls12CipherSuite>,
++    ) -> Result<Option<Self>, Error> {
++        Self::parse_with_failures(packet, decrypt, cs, &mut 0)
++    }
++
++    /// Buffered records from one datagram share the count across parse calls.
++    pub fn parse_with_failures(
++        packet: &[u8],
++        decrypt: &mut dyn RecordHandler,
++        cs: Option<Dtls12CipherSuite>,
++        decrypt_failures: &mut usize,
+     ) -> Result<Option<Self>, Error> {
+         // Parse records directly from packet, copying each record ONCE into its own buffer
+-        let records = Records::parse(packet, decrypt, cs)?;
++        let records = Records::parse(packet, decrypt, cs, decrypt_failures)?;
+ 
+         // We need at least one Record to be valid. For replayed frames, we discard
+         // the records, hence this might be None
+@@ -71,11 +85,17 @@ impl Records {
+         mut packet: &[u8],
+         decrypt: &mut dyn RecordHandler,
+         cs: Option<Dtls12CipherSuite>,
++        decrypt_failures: &mut usize,
+     ) -> Result<Records, Error> {
+         let mut parsed_records: ArrayVec<Record, 8> = ArrayVec::new();
+ 
+         // Find record boundaries and copy each record ONCE from the packet
+         while !packet.is_empty() {
++            if *decrypt_failures >= MAX_DECRYPT_FAILURES {
++                trace!("Discarding rest of datagram: {decrypt_failures} records failed decryption");
++                break;
++            }
++
+             if packet.len() < DTLSRecord::HEADER_LEN {
+                 return Err(Error::ParseIncomplete);
+             }
+@@ -90,7 +110,7 @@ impl Records {
+ 
+             // This is the ONLY copy: packet -> record buffer
+             let record_slice = &packet[..record_end];
+-            match Record::parse(record_slice, decrypt, cs) {
++            match Record::parse(record_slice, decrypt, cs, decrypt_failures) {
+                 Ok(record) => {
+                     if let Some(record) = record {
+                         if parsed_records.try_push(record).is_err() {
+@@ -132,6 +152,8 @@ pub struct Record {
      // Box is here to reduce the size of the Record struct
      // to be passed in register instead of using memmove.
      parsed: Box<ParsedRecord>,
@@ -624,8 +1155,11 @@ index 3c8e8707b..b6d87742c 100644
  }
  
  impl Record {
-@@ -143,7 +145,7 @@ impl Record {
+@@ -141,9 +163,10 @@ impl Record {
+         record_slice: &[u8],
+         decrypt: &mut dyn RecordHandler,
          cs: Option<Dtls12CipherSuite>,
++        decrypt_failures: &mut usize,
      ) -> Result<Option<Record>, Error> {
          // ONLY COPY: UDP packet slice -> pooled buffer
 -        let mut buffer = Buf::new();
@@ -633,7 +1167,7 @@ index 3c8e8707b..b6d87742c 100644
          buffer.extend_from_slice(record_slice);
          let parsed = match ParsedRecord::parse(&buffer, cs, 0) {
              Ok(p) => p,
-@@ -154,31 +156,55 @@ impl Record {
+@@ -154,31 +177,55 @@ impl Record {
                  return Ok(None);
              }
          };
@@ -699,12 +1233,14 @@ index 3c8e8707b..b6d87742c 100644
          let explicit_nonce_len = decrypt.explicit_nonce_len();
  
          // Local shorthand for where the encrypted ciphertext starts
-@@ -193,7 +219,14 @@ impl Record {
+@@ -193,7 +240,16 @@ impl Record {
              let mut buffer = TmpBuf::new(ciphertext);
  
              // This decrypts in place.
 -            decrypt.decrypt_data(&mut buffer, aad, nonce)?;
 +            if let Err(e) = decrypt.decrypt_data(&mut buffer, aad, nonce) {
++                *decrypt_failures += 1;
++
 +                if !decrypt.can_discard_bad_protected_record() {
 +                    return Err(e);
 +                }
@@ -715,7 +1251,7 @@ index 3c8e8707b..b6d87742c 100644
  
              buffer.len()
          };
-@@ -203,14 +236,27 @@ impl Record {
+@@ -203,14 +259,27 @@ impl Record {
          // MAC verification succeeds."
          decrypt.replay_update(sequence);
  
@@ -746,7 +1282,7 @@ index 3c8e8707b..b6d87742c 100644
      }
  
      pub fn record(&self) -> &DTLSRecord {
-@@ -225,6 +271,11 @@ impl Record {
+@@ -225,6 +294,11 @@ impl Record {
          self.parsed.handshakes.first()
      }
  
@@ -758,7 +1294,7 @@ index 3c8e8707b..b6d87742c 100644
      pub fn is_handled(&self) -> bool {
          if self.parsed.handshakes.is_empty() {
              self.parsed.handled.load(Ordering::Relaxed)
-@@ -286,18 +337,30 @@ impl ParsedRecord {
+@@ -286,18 +360,30 @@ impl ParsedRecord {
  /// to decrypt records, classify control records, and queue only the records that
  /// should survive into `Incoming`.
  pub trait RecordHandler {
@@ -789,7 +1325,7 @@ index 3c8e8707b..b6d87742c 100644
  }
  
  fn parse_handshakes(
-@@ -381,6 +444,10 @@ mod tests {
+@@ -381,6 +467,10 @@ mod tests {
      }
  
      impl RecordHandler for TestHandler {
@@ -800,7 +1336,7 @@ index 3c8e8707b..b6d87742c 100644
          fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
              self.classify_calls += 1;
              if record.record().content_type == ContentType::Alert {
-@@ -410,6 +477,10 @@ mod tests {
+@@ -410,6 +500,10 @@ mod tests {
              panic!("explicit_nonce_len should not be called for plaintext tests");
          }
  
@@ -811,6 +1347,129 @@ index 3c8e8707b..b6d87742c 100644
          fn decrypt_data(
              &mut self,
              _ciphertext: &mut TmpBuf,
+@@ -456,4 +550,122 @@ mod tests {
+         );
+         assert_eq!(incoming.first().record().sequence.epoch, 1);
+     }
++
++    /// First ciphertext byte that `ForgedRecordHandler` decrypts successfully.
++    const AUTHENTIC: u8 = 0xAA;
++    /// Sequence numbers from here up fail `ForgedRecordHandler`'s replay check.
++    const REPLAYED: u64 = 1000;
++
++    /// Peer encryption is on and every protected record whose first ciphertext
++    /// byte is not `AUTHENTIC` fails decryption.
++    #[derive(Default)]
++    struct ForgedRecordHandler {
++        decrypt_calls: usize,
++    }
++
++    impl RecordHandler for ForgedRecordHandler {
++        fn pop_buffer(&mut self) -> Buf {
++            Buf::new()
++        }
++
++        fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
++            Ok(Some(record))
++        }
++
++        fn is_peer_encryption_enabled(&self) -> bool {
++            true
++        }
++
++        fn replay_check(&self, seq: Sequence) -> bool {
++            seq.sequence_number < REPLAYED
++        }
++
++        fn replay_update(&mut self, _seq: Sequence) {}
++
++        fn decryption_aad_and_nonce(&self, _dtls: &DTLSRecord, _buf: &[u8]) -> (Aad, Nonce) {
++            (Aad(ArrayVec::new()), Nonce([0; 12]))
++        }
++
++        fn explicit_nonce_len(&self) -> usize {
++            8
++        }
++
++        fn min_protected_fragment_len(&self) -> usize {
++            24
++        }
++
++        fn can_discard_bad_protected_record(&self) -> bool {
++            true
++        }
++
++        fn decrypt_data(
++            &mut self,
++            ciphertext: &mut TmpBuf,
++            _aad: Aad,
++            _nonce: Nonce,
++        ) -> Result<(), Error> {
++            self.decrypt_calls += 1;
++            if ciphertext.as_ref()[0] != AUTHENTIC {
++                return Err(Error::CryptoError("forged record".to_string()));
++            }
++            let len = ciphertext.len() - 16;
++            ciphertext.truncate(len);
++            Ok(())
++        }
++    }
++
++    /// A minimum-size AES-GCM record: 8-byte explicit nonce, 16-byte tag.
++    fn build_protected_record(seq: u64, first_ciphertext_byte: u8) -> Vec<u8> {
++        let mut fragment = [0; 24];
++        fragment[8] = first_ciphertext_byte;
++        build_record(ContentType::ApplicationData, 1, seq, &fragment)
++    }
++
++    #[test]
++    fn forged_records_stop_decrypting_after_the_failure_cap() {
++        // 32 such records fill a 1200-byte datagram.
++        let mut packet = Vec::new();
++        for sequence in 0..32 {
++            packet.extend_from_slice(&build_protected_record(sequence, 0));
++        }
++
++        let mut handler = ForgedRecordHandler::default();
++        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
++            .expect("forged records are discarded silently");
++        assert!(incoming.is_none());
++        assert_eq!(handler.decrypt_calls, MAX_DECRYPT_FAILURES);
++    }
++
++    #[test]
++    fn authenticated_records_before_the_failure_cap_are_kept() {
++        // Replays are not decryption failures, successes do not reset the
++        // count, and nothing after the fourth failure is read.
++        let mut packet = Vec::new();
++        for sequence in REPLAYED..REPLAYED + 4 {
++            packet.extend_from_slice(&build_protected_record(sequence, AUTHENTIC));
++        }
++        for (sequence, first_byte) in [
++            (0, AUTHENTIC),
++            (1, 0),
++            (2, AUTHENTIC),
++            (3, 0),
++            (4, 0),
++            (5, 0),
++            (6, AUTHENTIC),
++        ] {
++            packet.extend_from_slice(&build_protected_record(sequence, first_byte));
++        }
++
++        let mut handler = ForgedRecordHandler::default();
++        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
++            .expect("forged records are discarded silently")
++            .expect("the authenticated records remain");
++        let kept: Vec<u64> = incoming
++            .records()
++            .iter()
++            .map(|record| record.record().sequence.sequence_number)
++            .collect();
++        assert_eq!(kept, [0, 2]);
++        assert_eq!(handler.decrypt_calls, 2 + MAX_DECRYPT_FAILURES);
++    }
+ }
 diff --git a/src/dtls12/message/certificate_request.rs b/src/dtls12/message/certificate_request.rs
 index 7c8f9d25b..120fbdfda 100644
 --- a/src/dtls12/message/certificate_request.rs
@@ -858,10 +1517,10 @@ index 7c8f9d25b..120fbdfda 100644
 +    }
  }
 diff --git a/src/dtls12/message/client_hello.rs b/src/dtls12/message/client_hello.rs
-index 0319eb229..d4cc26fd7 100644
+index 0319eb229..67baa5e88 100644
 --- a/src/dtls12/message/client_hello.rs
 +++ b/src/dtls12/message/client_hello.rs
-@@ -201,7 +201,18 @@ impl ClientHello {
+@@ -201,7 +201,38 @@ impl ClientHello {
  
              // Only keep supported extension types
              if extension.extension_type.is_supported() {
@@ -875,13 +1534,33 @@ index 0319eb229..d4cc26fd7 100644
 +                        ErrorKind::LengthValue,
 +                    )));
 +                }
++                // A malformed payload fails the message here, before it reaches the
++                // transcript. Ranges are absolute, while this input starts at
++                // base_offset.
++                let range = &extension.extension_data_range;
++                let data = &original_input[range.start - base_offset..range.end - base_offset];
++                match extension.extension_type {
++                    ExtensionType::SupportedGroups => {
++                        SupportedGroupsExtension::parse(data)?;
++                    }
++                    ExtensionType::SignatureAlgorithms => {
++                        SignatureAlgorithmsExtension::parse(data)?;
++                    }
++                    ExtensionType::UseSrtp => {
++                        UseSrtpExtension::parse(data)?;
++                    }
++                    ExtensionType::EcPointFormats => {
++                        ECPointFormatsExtension::parse(data)?;
++                    }
++                    _ => {}
++                }
 +                extensions.try_push(extension).map_err(|_| {
 +                    Err::Failure(Error::new(extensions_rest, ErrorKind::LengthValue))
 +                })?;
              }
              extensions_rest = rest;
          }
-@@ -317,4 +328,27 @@ mod tests {
+@@ -317,4 +348,27 @@ mod tests {
          let result = ClientHello::parse(&message, 0);
          assert!(result.is_err());
      }
@@ -910,7 +1589,7 @@ index 0319eb229..d4cc26fd7 100644
 +    }
  }
 diff --git a/src/dtls12/message/extensions/ec_point_formats.rs b/src/dtls12/message/extensions/ec_point_formats.rs
-index 10e6812de..f6cb9d1c6 100644
+index 10e6812de..c128fdfe8 100644
 --- a/src/dtls12/message/extensions/ec_point_formats.rs
 +++ b/src/dtls12/message/extensions/ec_point_formats.rs
 @@ -1,6 +1,8 @@
@@ -923,13 +1602,16 @@ index 10e6812de..f6cb9d1c6 100644
  
  /// EC Point Format as defined in RFC 4492 Section 5.1.2
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-@@ -54,15 +56,31 @@ impl ECPointFormatsExtension {
+@@ -54,15 +56,34 @@ impl ECPointFormatsExtension {
      #[allow(unused)]
      pub fn parse(input: &[u8]) -> IResult<&[u8], ECPointFormatsExtension> {
          let (input, list_len) = be_u8(input)?;
 -        let mut formats = ArrayVec::new();
 -        let mut remaining = list_len as usize;
 -        let mut current_input = input;
++        if list_len == 0 {
++            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
++        }
 +        let (input, formats_data) = take(list_len)(input)?;
 +        if !input.is_empty() {
 +            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
@@ -962,7 +1644,7 @@ index 10e6812de..f6cb9d1c6 100644
          }
  
          Ok((current_input, ECPointFormatsExtension { formats }))
-@@ -107,4 +125,62 @@ mod tests {
+@@ -107,4 +128,62 @@ mod tests {
  
          assert_eq!(parsed.formats.as_slice(), ext.formats.as_slice());
      }
@@ -1163,7 +1845,7 @@ index 0f638b29e..7fe2d67ce 100644
 +    }
  }
 diff --git a/src/dtls12/message/extensions/supported_groups.rs b/src/dtls12/message/extensions/supported_groups.rs
-index 4746758b2..12b9fb448 100644
+index 4746758b2..6840785a2 100644
 --- a/src/dtls12/message/extensions/supported_groups.rs
 +++ b/src/dtls12/message/extensions/supported_groups.rs
 @@ -1,6 +1,9 @@
@@ -1182,7 +1864,7 @@ index 4746758b2..12b9fb448 100644
      pub fn parse(input: &[u8]) -> IResult<&[u8], SupportedGroupsExtension> {
 -        let (mut input, list_len) = nom::number::complete::be_u16(input)?;
 +        let (input, list_len) = nom::number::complete::be_u16(input)?;
-+        if list_len % 2 != 0 {
++        if list_len == 0 || list_len % 2 != 0 {
 +            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
 +        }
 +
@@ -1273,7 +1955,7 @@ index 4746758b2..12b9fb448 100644
 +    }
  }
 diff --git a/src/dtls12/message/extensions/use_srtp.rs b/src/dtls12/message/extensions/use_srtp.rs
-index a43d9a461..e0abfd1c9 100644
+index a43d9a461..d2a52ff52 100644
 --- a/src/dtls12/message/extensions/use_srtp.rs
 +++ b/src/dtls12/message/extensions/use_srtp.rs
 @@ -1,9 +1,10 @@
@@ -1288,7 +1970,17 @@ index a43d9a461..e0abfd1c9 100644
  
  pub type SrtpProfileVec = ArrayVec<SrtpProfileId, { SrtpProfileId::supported().len() }>;
  
-@@ -110,21 +111,37 @@ impl UseSrtpExtension {
+@@ -103,6 +104,9 @@ impl UseSrtpExtension {
+ 
+     pub fn parse(input: &[u8]) -> IResult<&[u8], UseSrtpExtension> {
+         let (input, profiles_length) = be_u16(input)?;
++        if profiles_length == 0 {
++            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
++        }
+         let (input, profiles_data) = take(profiles_length)(input)?;
+ 
+         // Parse the profiles (ignore unknown profile IDs instead of failing)
+@@ -110,21 +114,37 @@ impl UseSrtpExtension {
          let mut profiles_rest = profiles_data;
  
          while profiles_rest.len() >= 2 {
@@ -1330,7 +2022,7 @@ index a43d9a461..e0abfd1c9 100644
  
          Ok((
              input,
-@@ -211,4 +228,66 @@ mod tests {
+@@ -211,4 +231,66 @@ mod tests {
          );
          assert_eq!(parsed.mki, ArrayVec::<u8, 255>::new());
      }
@@ -1398,7 +2090,7 @@ index a43d9a461..e0abfd1c9 100644
 +    }
  }
 diff --git a/src/dtls12/message/handshake.rs b/src/dtls12/message/handshake.rs
-index 6ccb45f72..afad5e9f8 100644
+index 6ccb45f72..f1508fd74 100644
 --- a/src/dtls12/message/handshake.rs
 +++ b/src/dtls12/message/handshake.rs
 @@ -157,6 +157,12 @@ impl Handshake {
@@ -1414,11 +2106,103 @@ index 6ccb45f72..afad5e9f8 100644
              if handshake.header.msg_type != first_handshake.header.msg_type {
                  break;
              }
+@@ -175,7 +181,21 @@ impl Handshake {
+             return Err(crate::Error::ParseIncomplete);
+         }
+ 
+-        // If transcript is provided, write the handshake header + body before parsing
++        // The fragments stay handled when parsing fails, so that a retransmission
++        // can take their place. Nothing of the message is in the transcript then.
++        let (rest, body) = Body::parse(buffer, 0, first_handshake.header.msg_type, cipher_suite)?;
++
++        if !rest.is_empty()
++            && first_handshake
++                .header
++                .msg_type
++                .rejects_trailing_body_bytes()
++        {
++            debug!("Defragmentation failed. Body::parse() did not consume the entire buffer");
++            return Err(crate::Error::ParseIncomplete);
++        }
++
++        // If transcript is provided, write the handshake header + body after parsing succeeds.
+         if let Some(transcript) = transcript {
+             transcript.push(first_handshake.header.msg_type.as_u8());
+             transcript.extend_from_slice(&first_handshake.header.length.to_be_bytes()[1..]);
+@@ -186,13 +206,6 @@ impl Handshake {
+             transcript.extend_from_slice(&buffer[..first_handshake.header.length as usize]);
+         }
+ 
+-        let (rest, body) = Body::parse(buffer, 0, first_handshake.header.msg_type, cipher_suite)?;
+-
+-        if !rest.is_empty() && first_handshake.header.msg_type == MessageType::Finished {
+-            debug!("Defragmentation failed. Body::parse() did not consume the entire buffer");
+-            return Err(crate::Error::ParseIncomplete);
+-        }
+-
+         let handshake = Handshake {
+             header: Header {
+                 msg_type: first_handshake.header.msg_type,
+@@ -346,6 +359,10 @@ impl MessageType {
+         }
+     }
+ 
++    fn rejects_trailing_body_bytes(&self) -> bool {
++        !matches!(self, MessageType::Unknown(_))
++    }
++
+     pub fn parse(input: &[u8]) -> IResult<&[u8], MessageType> {
+         let (input, byte) = be_u8(input)?;
+         Ok((input, Self::from_u8(byte)))
+@@ -659,4 +676,43 @@ mod tests {
+ 
+         assert!(rest.is_empty());
+     }
++
++    #[test]
++    fn failed_defragment_parse_discards_candidate_without_writing_transcript() {
++        // Cut the last cipher suite in half.
++        let mut body = MESSAGE[12..].to_vec();
++        body[38] = 0;
++        body[39] = 3;
++
++        assert_discarded(MessageType::ClientHello, &body);
++    }
++
++    #[test]
++    fn known_body_rejects_trailing_bytes() {
++        assert_discarded(MessageType::HelloRequest, &[0]);
++    }
++
++    fn assert_discarded(msg_type: MessageType, body: &[u8]) {
++        let handshake = Handshake::new(
++            msg_type,
++            body.len() as u32,
++            0,
++            0,
++            body.len() as u32,
++            Body::Fragment(0..body.len()),
++        );
++
++        let mut defragmented_buffer = Buf::new();
++        let mut transcript = Buf::new();
++        let result = Handshake::defragment(
++            std::iter::once((&handshake, body)),
++            &mut defragmented_buffer,
++            None,
++            Some(&mut transcript),
++        );
++
++        assert!(result.is_err());
++        assert!(handshake.is_handled());
++        assert!(transcript.is_empty());
++    }
+ }
 diff --git a/src/dtls12/message/server_hello.rs b/src/dtls12/message/server_hello.rs
-index f11360b45..5ae0c6cfd 100644
+index f11360b45..3321f6cf2 100644
 --- a/src/dtls12/message/server_hello.rs
 +++ b/src/dtls12/message/server_hello.rs
-@@ -123,7 +123,18 @@ impl ServerHello {
+@@ -123,7 +123,27 @@ impl ServerHello {
                      current_offset += parsed_len;
                      // Only keep supported extension types
                      if ext.extension_type.is_supported() {
@@ -1432,13 +2216,22 @@ index f11360b45..5ae0c6cfd 100644
 +                                ErrorKind::LengthValue,
 +                            )));
 +                        }
++                        // A malformed payload fails the message here, before it reaches
++                        // the transcript. Ranges are absolute, while this input starts
++                        // at base_offset.
++                        if ext.extension_type == ExtensionType::UseSrtp {
++                            let range = &ext.extension_data_range;
++                            let data =
++                                &original_input[range.start - base_offset..range.end - base_offset];
++                            UseSrtpExtension::parse(data)?;
++                        }
 +                        extensions_vec.try_push(ext).map_err(|_| {
 +                            Err::Failure(Error::new(current_input, ErrorKind::LengthValue))
 +                        })?;
                      }
                      current_input = new_rest;
                  }
-@@ -219,4 +230,27 @@ mod test {
+@@ -219,4 +239,27 @@ mod test {
          let result = ServerHello::parse(&message, 0);
          assert!(result.is_err());
      }
@@ -1634,10 +2427,22 @@ index 4d7b530e9..0d3fc6b2c 100644
  
          // Determine flight number: 1 for initial CH, 3 for HRR retry
 diff --git a/src/dtls13/engine.rs b/src/dtls13/engine.rs
-index f8d56d621..8d8a02276 100644
+index f8d56d621..dff5ea43d 100644
 --- a/src/dtls13/engine.rs
 +++ b/src/dtls13/engine.rs
-@@ -128,8 +128,9 @@ pub struct Engine {
+@@ -32,6 +32,11 @@ use crate::{Config, DtlsCertificateChain, Error, Output, SeededRng};
+ 
+ const MAX_DEFRAGMENT_PACKETS: usize = 50;
+ 
++/// How far past the awaited handshake message a queued fragment may be. The
++/// longest flight has six messages, which puts a peer at most five ahead. The
++/// rest is margin.
++const MAX_HANDSHAKE_SEQ_AHEAD: u16 = 8;
++
+ /// Maximum DTLS sequence number (2^48 - 1). Per RFC 9147 §4.2,
+ /// implementations MUST NOT allow the sequence number to wrap.
+ const MAX_SEQUENCE_NUMBER: u64 = (1u64 << 48) - 1;
+@@ -128,8 +133,9 @@ pub struct Engine {
      /// appending to the current last buffer in queue_tx.
      datagram_sealed: bool,
  
@@ -1649,7 +2454,18 @@ index f8d56d621..8d8a02276 100644
  
      /// Flight backoff
      flight_backoff: ExponentialBackoff,
-@@ -143,6 +144,10 @@ pub struct Engine {
+@@ -137,12 +143,21 @@ pub struct Engine {
+     /// Timeout for the current flight
+     flight_timeout: Timeout,
+ 
++    /// Cooldown for duplicate-triggered resends of the current flight.
++    /// Disabled allows a resend; Unarmed and Armed suppress it. Expiry only
++    /// allows another duplicate response.
++    flight_dupe_timeout: Timeout,
++
+     /// Global timeout for the entire connect operation.
+     connect_timeout: Timeout,
+ 
      /// Whether we are ready to release application data from poll_output.
      release_app_data: bool,
  
@@ -1660,7 +2476,7 @@ index f8d56d621..8d8a02276 100644
      /// Exporter master secret for TLS 1.3 exporters (RFC 8446 Section 7.5).
      exporter_master_secret: Option<Buf>,
  
-@@ -243,11 +248,12 @@ impl Engine {
+@@ -243,11 +258,13 @@ impl Engine {
              received_record_numbers: ArrayVec::new(),
              handshake_ack_deadline: None,
              datagram_sealed: false,
@@ -1668,19 +2484,23 @@ index f8d56d621..8d8a02276 100644
 +            flight_saved_records: Vec::new(),
              flight_backoff,
              flight_timeout: Timeout::Unarmed,
++            flight_dupe_timeout: Timeout::Disabled,
              connect_timeout: Timeout::Unarmed,
              release_app_data: false,
 +            resend_requested: false,
              exporter_master_secret: None,
              app_send_record_count: 0,
              aead_encryption_threshold,
-@@ -331,7 +337,17 @@ impl Engine {
+@@ -331,7 +348,20 @@ impl Engine {
  
      pub fn parse_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
          let cs = self.cipher_suite;
 -        let incoming = Incoming::parse_packet(packet, self, cs)?;
 +        let parsed = Incoming::parse_packet(packet, self, cs);
++        self.insert_parsed(parsed)
++    }
 +
++    fn insert_parsed(&mut self, parsed: Result<Option<Incoming>, Error>) -> Result<(), Error> {
 +        // Taken before looking at the result, so that a datagram that fails to
 +        // parse cannot leave a request behind for the next one.
 +        let resend_requested = mem::take(&mut self.resend_requested);
@@ -1693,16 +2513,23 @@ index f8d56d621..8d8a02276 100644
          if let Some(incoming) = incoming {
              self.insert_incoming(incoming)?;
          }
-@@ -341,7 +357,7 @@ impl Engine {
+@@ -340,15 +370,6 @@ impl Engine {
+     }
  
      fn insert_incoming(&mut self, incoming: Incoming) -> Result<(), Error> {
-         if self.queue_rx.len() >= self.config.max_queue_rx() {
+-        if self.queue_rx.len() >= self.config.max_queue_rx() {
 -            warn!(
-+            debug!(
-                 "Receive queue full (max {}): {:?}",
-                 self.config.max_queue_rx(),
-                 self.queue_rx
-@@ -376,7 +392,7 @@ impl Engine {
+-                "Receive queue full (max {}): {:?}",
+-                self.config.max_queue_rx(),
+-                self.queue_rx
+-            );
+-            return Err(Error::ReceiveQueueFull);
+-        }
+-
+         if incoming.first().first_handshake().is_some() {
+             self.insert_incoming_handshake(incoming)
+         } else {
+@@ -376,7 +397,7 @@ impl Engine {
  
          if let Some(dupe_seq) = maybe_dupe_seq {
              if dupe_seq < self.peer_handshake_seq_no {
@@ -1711,7 +2538,38 @@ index f8d56d621..8d8a02276 100644
              }
          }
  
-@@ -442,8 +458,9 @@ impl Engine {
+@@ -394,6 +415,17 @@ impl Engine {
+             return Err(Error::RenegotiationAttempt);
+         }
+ 
++        // Only initial handshake flights have this bound. A post-handshake
++        // KeyUpdate may arrive further out of order.
++        let seq_ahead = handshake
++            .header
++            .message_seq
++            .saturating_sub(self.peer_handshake_seq_no);
++        if !self.release_app_data && seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD {
++            self.recycle_incoming(incoming);
++            return Ok(());
++        }
++
+         let search_result = self.queue_rx.binary_search_by(|item| {
+             let key_other = item
+                 .first()
+@@ -406,6 +438,12 @@ impl Engine {
+ 
+         match search_result {
+             Err(index) => {
++                let sorts_before_last = index < self.queue_rx.len();
++                if !self.make_room(sorts_before_last) {
++                    self.recycle_incoming(incoming);
++                    return Ok(());
++                }
++
+                 // Track received record numbers for ACK generation
+                 for record in incoming.records().iter() {
+                     let seq = record.record().sequence;
+@@ -442,8 +480,9 @@ impl Engine {
                      for record in incoming.records().iter() {
                          let seq = record.record().sequence;
                          if seq.epoch >= 2 {
@@ -1723,7 +2581,82 @@ index f8d56d621..8d8a02276 100644
                          }
                      }
                      self.queue_rx[index] = incoming;
-@@ -553,32 +570,36 @@ impl Engine {
+@@ -454,6 +493,39 @@ impl Engine {
+         Ok(())
+     }
+ 
++    /// Whether the queue has room for another entry.
++    ///
++    /// Until the peer's keys are installed nothing queued is authenticated, so
++    /// a full queue may give up its last entry for a fragment the handshake
++    /// reaches sooner. Otherwise the caller drops the datagram, like one lost
++    /// in transit.
++    fn make_room(&mut self, may_evict_last: bool) -> bool {
++        if self.queue_rx.len() < self.config.max_queue_rx() {
++            return true;
++        }
++
++        if self.peer_encryption_enabled || !may_evict_last {
++            debug!(
++                "Receive queue full (max {}): {:?}",
++                self.config.max_queue_rx(),
++                self.queue_rx
++            );
++            return false;
++        }
++
++        if let Some(last) = self.queue_rx.pop_back() {
++            self.recycle_incoming(last);
++        }
++
++        true
++    }
++
++    fn recycle_incoming(&mut self, incoming: Incoming) {
++        for record in incoming.into_records() {
++            self.buffers_free.push(record.into_buffer());
++        }
++    }
++
+     fn insert_incoming_non_handshake(&mut self, incoming: Incoming) -> Result<(), Error> {
+         let first = incoming.first();
+         let seq_current = first.record().sequence;
+@@ -463,7 +535,9 @@ impl Engine {
+             .binary_search_by_key(&seq_current, |item| item.first().record().sequence);
+ 
+         match search_result {
+-            Err(index) => self.queue_rx.insert(index, incoming),
++            // Record order alone cannot justify evicting a queued entry.
++            Err(index) if self.make_room(false) => self.queue_rx.insert(index, incoming),
++            Err(_) => self.recycle_incoming(incoming),
+             Ok(_) => {
+                 // Duplicate - silently drop. For encrypted records (epoch >= 2) the replay
+                 // window filters most duplicates, but undecrypted ciphertext records can
+@@ -491,6 +565,15 @@ impl Engine {
+             let timeout = now + self.flight_backoff.rto();
+             self.flight_timeout = Timeout::Armed(timeout);
+         }
++        match self.flight_dupe_timeout {
++            Timeout::Unarmed => {
++                self.flight_dupe_timeout = Timeout::Armed(now + self.flight_backoff.rto());
++            }
++            Timeout::Armed(deadline) if now >= deadline => {
++                self.flight_dupe_timeout = Timeout::Disabled;
++            }
++            _ => {}
++        }
+ 
+         if let Timeout::Armed(connect_timeout) = self.connect_timeout {
+             if now >= connect_timeout {
+@@ -512,6 +595,7 @@ impl Engine {
+                 let timeout = now + self.flight_backoff.rto();
+                 self.flight_timeout = Timeout::Armed(timeout);
+                 self.flight_resend("flight timeout")?;
++                self.flight_dupe_timeout = Timeout::Armed(timeout);
+             } else {
+                 return Err(Error::Timeout("handshake"));
+             }
+@@ -553,32 +637,36 @@ impl Engine {
              return Err(buf);
          }
  
@@ -1777,7 +2710,7 @@ index f8d56d621..8d8a02276 100644
      }
  
      fn purge_handled_queue_rx(&mut self) {
-@@ -597,21 +618,23 @@ impl Engine {
+@@ -597,21 +685,23 @@ impl Engine {
      }
  
      fn poll_packet_tx<'a>(&mut self, buf: &'a mut [u8]) -> Result<&'a [u8], &'a mut [u8]> {
@@ -1813,7 +2746,43 @@ index f8d56d621..8d8a02276 100644
      }
  
      /// Prevent subsequent records from being appended to the current last
-@@ -680,52 +703,72 @@ impl Engine {
+@@ -621,8 +711,16 @@ impl Engine {
+     }
+ 
+     fn poll_timeout(&self, now: Instant) -> Instant {
++        // Request an immediate handle_timeout(now) to arm the cooldown, and the
++        // flight timer restarted with it, with fresh caller time. An armed
++        // connection deadline must not hide them.
++        if self.flight_dupe_timeout == Timeout::Unarmed {
++            return now;
++        }
++
+         if self.connect_timeout == Timeout::Disabled
+             && self.flight_timeout == Timeout::Disabled
++            && self.flight_dupe_timeout == Timeout::Disabled
+             && self.handshake_ack_deadline.is_none()
+         {
+             const DISTANT_FUTURE: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+@@ -642,6 +740,10 @@ impl Engine {
+             _ => now + Duration::from_secs(10 * 365 * 24 * 60 * 60),
+         };
+ 
++        if let Timeout::Armed(deadline) = self.flight_dupe_timeout {
++            timeout = timeout.min(deadline);
++        }
++
+         if let Some(deadline) = self.handshake_ack_deadline {
+             if deadline < timeout {
+                 timeout = deadline;
+@@ -656,6 +758,7 @@ impl Engine {
+         self.flight_backoff.reset(&mut self.rng);
+         self.flight_clear_resends();
+         self.flight_timeout = Timeout::Unarmed;
++        self.flight_dupe_timeout = Timeout::Disabled;
+     }
+ 
+     pub fn flight_stop_resend_timers(&mut self) {
+@@ -680,43 +783,70 @@ impl Engine {
          // which causes duplicate handshake fragments at the receiver.
          self.seal_current_datagram();
  
@@ -1854,7 +2823,6 @@ index f8d56d621..8d8a02276 100644
 -                    },
 -                )?;
 -                entry.send_seq = new_seq;
--            }
 +        // Also put back when a record could not be created, so that a later resend
 +        // still has the whole flight.
 +        self.flight_saved_records = records;
@@ -1879,14 +2847,13 @@ index f8d56d621..8d8a02276 100644
 +            self.create_plaintext_record(entry.content_type, false, fill)?;
 +        } else {
 +            self.create_ciphertext_record(entry.content_type, entry.epoch, false, fill)?;
-         }
- 
--        self.flight_saved_records = records;
++        }
++
 +        entry.send_seq = new_seq;
- 
-         Ok(())
-     }
- 
++
++        Ok(())
++    }
++
 +    /// Resend the current flight because the peer repeated an earlier one.
 +    fn flight_resend_on_dupe(&mut self) -> Result<(), Error> {
 +        // Once application data is released the peer has completed the handshake,
@@ -1895,18 +2862,30 @@ index f8d56d621..8d8a02276 100644
 +            return Ok(());
 +        }
 +
++        if self.flight_dupe_timeout != Timeout::Disabled {
++            return Ok(());
++        }
++
 +        match self.flight_resend("dupe triggers resend") {
 +            Err(Error::TransmitQueueFull) => {
 +                // The peer repeats its flight again if it still needs ours.
 +                debug!("Not resending flight: transmit queue full");
-+                Ok(())
-+            }
-+            result => result,
+             }
++            result => result?,
+         }
+ 
+-        self.flight_saved_records = records;
++        self.flight_backoff.attempt(&mut self.rng);
++        self.flight_dupe_timeout = Timeout::Unarmed;
++        // Restart the regular flight timer too, so its old deadline cannot
++        // produce another resend immediately after this one.
++        if self.flight_timeout != Timeout::Disabled {
++            self.flight_timeout = Timeout::Unarmed;
 +        }
-+    }
-+
-     pub fn has_complete_handshake(&mut self, wanted: MessageType) -> bool {
-         self.has_complete_handshake_with_seq(wanted, self.peer_handshake_seq_no)
+ 
+         Ok(())
+     }
+@@ -726,6 +856,12 @@ impl Engine {
      }
  
      fn has_complete_handshake_with_seq(&mut self, wanted: MessageType, expected_seq: u16) -> bool {
@@ -1919,7 +2898,7 @@ index f8d56d621..8d8a02276 100644
          let mut skip_handled = self
              .queue_rx
              .iter()
-@@ -838,9 +881,19 @@ impl Engine {
+@@ -838,9 +974,19 @@ impl Engine {
      /// AFTER all validation of the handshake body succeeds. This prevents stale
      /// retransmissions from advancing the counter before validation can reject them.
      pub fn advance_peer_handshake_seq(&mut self) {
@@ -1939,7 +2918,7 @@ index f8d56d621..8d8a02276 100644
      /// Create a DTLSPlaintext record (epoch 0, unencrypted).
      pub fn create_plaintext_record<F>(
          &mut self,
-@@ -878,7 +931,7 @@ impl Engine {
+@@ -878,7 +1024,7 @@ impl Engine {
                  .unwrap_or(false);
  
          if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
@@ -1948,7 +2927,7 @@ index f8d56d621..8d8a02276 100644
                  "Transmit queue full (max {}): {:?}",
                  self.config.max_queue_tx(),
                  self.queue_tx
-@@ -1031,7 +1084,7 @@ impl Engine {
+@@ -1031,7 +1177,7 @@ impl Engine {
                  .unwrap_or(false);
  
          if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
@@ -1957,7 +2936,7 @@ index f8d56d621..8d8a02276 100644
                  "Transmit queue full (max {}): {:?}",
                  self.config.max_queue_tx(),
                  self.queue_tx
-@@ -1118,7 +1171,7 @@ impl Engine {
+@@ -1118,7 +1264,7 @@ impl Engine {
          let handshake_header = Header {
              msg_type,
              length: body_buffer.len() as u32,
@@ -1966,7 +2945,7 @@ index f8d56d621..8d8a02276 100644
              fragment_offset: 0,
              fragment_length: body_buffer.len() as u32,
          };
-@@ -1130,8 +1183,6 @@ impl Engine {
+@@ -1130,8 +1276,6 @@ impl Engine {
          self.transcript
              .extend_from_slice(&body_buffer[..handshake_header.length as usize]);
  
@@ -1975,7 +2954,45 @@ index f8d56d621..8d8a02276 100644
          let epoch = epoch_for_message(msg_type);
          let total_len = body_buffer.len();
          let mut offset: usize = 0;
-@@ -1792,6 +1843,7 @@ impl Engine {
+@@ -1232,6 +1376,7 @@ impl Engine {
+     pub fn cancel_flights(&mut self) {
+         self.flight_saved_records.clear();
+         self.flight_timeout = Timeout::Disabled;
++        self.flight_dupe_timeout = Timeout::Disabled;
+         self.connect_timeout = Timeout::Disabled;
+         self.handshake_ack_deadline = None;
+     }
+@@ -1242,6 +1387,7 @@ impl Engine {
+         self.queue_tx.clear();
+         self.flight_saved_records.clear();
+         self.flight_timeout = Timeout::Disabled;
++        self.flight_dupe_timeout = Timeout::Disabled;
+         self.connect_timeout = Timeout::Disabled;
+         self.handshake_ack_deadline = None;
+     }
+@@ -1498,11 +1644,18 @@ impl Engine {
+ 
+         self.handshake_ack_deadline = None;
+ 
+-        if record_numbers.is_empty() {
+-            return Ok(());
++        if !record_numbers.is_empty() {
++            self.send_handshake_ack_epoch2(&record_numbers)?;
+         }
+ 
+-        self.send_handshake_ack_epoch2(&record_numbers)
++        // A gap keeps `maybe_schedule_handshake_ack` wanting a zero-delay ACK.
++        // After this one, wait RTO/4 before arming another, so that a caller that
++        // follows the advertised deadlines cannot loop without time passing.
++        if self.has_gap_in_incoming_handshake() {
++            self.handshake_ack_deadline = Some(now + self.flight_backoff.rto() / 4);
++        }
++
++        Ok(())
+     }
+ 
+     /// Send a handshake ACK on epoch 2 listing received epoch-2 record numbers.
+@@ -1792,6 +1945,7 @@ impl Engine {
  
      /// Rotate send keys: move current app send keys → prev, derive new ones.
      fn update_send_keys(&mut self) -> Result<(), Error> {
@@ -1983,7 +3000,7 @@ index f8d56d621..8d8a02276 100644
          let current_keys = self.app_send_keys.take().ok_or_else(|| {
              Error::CryptoError("No current app send keys for KeyUpdate".to_string())
          })?;
-@@ -1806,7 +1858,7 @@ impl Engine {
+@@ -1806,7 +1960,7 @@ impl Engine {
  
          // Install new keys
          self.app_send_keys = Some(new_keys);
@@ -1992,7 +3009,7 @@ index f8d56d621..8d8a02276 100644
          self.app_send_seq = 0;
          self.app_send_record_count = 0;
          self.aead_encryption_threshold =
-@@ -1828,7 +1880,7 @@ impl Engine {
+@@ -1828,7 +1982,7 @@ impl Engine {
          })?;
  
          let next_secret = self.derive_next_traffic_secret(&latest.keys.traffic_secret)?;
@@ -2001,7 +3018,7 @@ index f8d56d621..8d8a02276 100644
          let new_keys = self.derive_epoch_keys(&next_secret)?;
  
          // Evict oldest if full
-@@ -1854,14 +1906,13 @@ impl Engine {
+@@ -1854,14 +2008,13 @@ impl Engine {
      /// the current app epoch, then send keys are rotated (old keys saved
      /// in `prev_app_send_*` for retransmission).
      pub fn create_key_update(&mut self, request: KeyUpdateRequest) -> Result<(), Error> {
@@ -2018,7 +3035,7 @@ index f8d56d621..8d8a02276 100644
          let epoch = self.app_send_epoch;
  
          // Build the handshake message manually (12-byte DTLS header + 1-byte body)
-@@ -2074,28 +2125,31 @@ impl Engine {
+@@ -2074,28 +2227,36 @@ impl Engine {
      // Peer Encryption Management
      // =========================================================================
  
@@ -2034,15 +3051,17 @@ index f8d56d621..8d8a02276 100644
 -            .queue_rx
 -            .iter()
 -            .position(|i| i.records().iter().any(|r| r.record().sequence.epoch >= 2));
--
--        let Some(index) = maybe_index else {
--            return Ok(());
--        };
 +        // Plaintext records still in the queue belong to the epoch that just ended.
 +        let queued = mem::take(&mut *self.queue_rx);
  
--        let all = self.queue_rx.split_off(index);
+-        let Some(index) = maybe_index else {
+-            return Ok(());
+-        };
 +        for incoming in queued {
++            let mut decrypt_failures = 0;
++            let cs = self.cipher_suite;
+ 
+-        let all = self.queue_rx.split_off(index);
 +            for record in incoming.into_records() {
 +                let is_pending = !record.is_handled() && record.record().sequence.epoch >= 2;
 +                let buf = record.into_buffer();
@@ -2050,7 +3069,9 @@ index f8d56d621..8d8a02276 100644
 -        for incoming in all {
 -            let unhandled = incoming.into_records().filter(|r| !r.is_handled());
 +                if is_pending {
-+                    match self.parse_packet(&buf) {
++                    let parsed =
++                        Incoming::parse_with_failures(&buf, self, cs, &mut decrypt_failures);
++                    match self.insert_parsed(parsed) {
 +                        Ok(()) => {}
 +                        // A fatal alert that was authenticated.
 +                        Err(e @ Error::SecurityError(_)) => return Err(e),
@@ -2065,7 +3086,7 @@ index f8d56d621..8d8a02276 100644
                  self.buffers_free.push(buf);
              }
          }
-@@ -2216,6 +2270,14 @@ fn jittered_aead_threshold(limit: u64, rng: &mut SeededRng) -> u64 {
+@@ -2216,6 +2377,14 @@ fn jittered_aead_threshold(limit: u64, rng: &mut SeededRng) -> u64 {
      limit - quarter + offset
  }
  
@@ -2080,7 +3101,7 @@ index f8d56d621..8d8a02276 100644
  /// Determine the epoch for a handshake message type.
  ///
  /// In DTLS 1.3, ClientHello and ServerHello are sent as plaintext (epoch 0).
-@@ -2257,7 +2319,27 @@ fn reconstruct_sequence(partial: u64, expected: u64, bits: u32) -> u64 {
+@@ -2257,7 +2426,27 @@ fn reconstruct_sequence(partial: u64, expected: u64, bits: u32) -> u64 {
  // =========================================================================
  
  impl RecordHandler for Engine {
@@ -2108,7 +3129,7 @@ index f8d56d621..8d8a02276 100644
          if let Some(cn_seq) = self.close_notify_sequence {
              if record.record().sequence > cn_seq {
                  self.push_buffer(record.into_buffer());
-@@ -2296,12 +2378,34 @@ impl RecordHandler for Engine {
+@@ -2296,12 +2485,34 @@ impl RecordHandler for Engine {
                      None => Ok(None),
                  }
              }
@@ -2148,11 +3169,281 @@ index f8d56d621..8d8a02276 100644
          }
      }
  
+@@ -2565,4 +2776,210 @@ mod tests {
+             "derive_early_secret must use the buffer pool, returning a buffer with pooled capacity"
+         );
+     }
++
++    /// An engine whose handshake keys are the same in both directions, so that it
++    /// can read the epoch 2 records it writes.
++    #[cfg(feature = "rcgen")]
++    fn protected_engine() -> Engine {
++        let mut engine = test_engine();
++        engine.set_cipher_suite(Dtls13CipherSuite::AES_128_GCM_SHA256);
++        let mut secret = Buf::new();
++        secret.extend_from_slice(&[0x42; 32]);
++        engine
++            .install_handshake_keys(&secret, &secret)
++            .expect("install handshake keys");
++        engine
++    }
++
++    #[cfg(feature = "rcgen")]
++    fn engine_with_queue(max_queue_rx: usize) -> Engine {
++        let cert = generate_self_signed_certificate().expect("gen cert");
++        let config = Config::builder()
++            .max_queue_rx(max_queue_rx)
++            .build()
++            .expect("valid config");
++        Engine::new(Arc::new(config), cert.into())
++    }
++
++    #[cfg(feature = "rcgen")]
++    fn poll_packets(engine: &mut Engine, now: Instant) -> (Vec<Vec<u8>>, Instant) {
++        let mut packets = Vec::new();
++        let mut output = [0; 2048];
++        loop {
++            match engine.poll_output(&mut output, now) {
++                Output::Packet(packet) => packets.push(packet.to_vec()),
++                Output::Timeout(deadline) => return (packets, deadline),
++                _ => panic!("unexpected engine output"),
++            }
++        }
++    }
++
++    /// An empty plaintext handshake message at epoch 0.
++    #[cfg(feature = "rcgen")]
++    fn plaintext_handshake(msg_type: MessageType, seq: u16) -> Vec<u8> {
++        let mut packet = vec![22, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12];
++        packet.extend_from_slice(&[msg_type.as_u8(), 0, 0, 0]);
++        packet.extend_from_slice(&seq.to_be_bytes());
++        packet.extend_from_slice(&[0; 6]);
++        packet
++    }
++
++    #[test]
++    #[cfg(feature = "rcgen")]
++    fn handshake_ack_with_pending_gap_schedules_next_ack_in_the_future() {
++        let now = Instant::now();
++        let mut engine = protected_engine();
++        engine
++            .create_ciphertext_record(ContentType::Handshake, 2, false, |body| {
++                // An empty EncryptedExtensions as message 2.
++                body.extend_from_slice(&[8, 0, 0, 2, 0, 2, 0, 0, 0, 0, 0, 2, 0, 0]);
++            })
++            .expect("write message 2");
++        let packet = poll_packets(&mut engine, now).0.concat();
++        engine.enable_peer_encryption().expect("peer encryption");
++        engine.peer_handshake_seq_no = 1;
++        engine.parse_packet(&packet).expect("receive message 2");
++        assert!(engine.has_gap_in_incoming_handshake());
++
++        engine.handshake_ack_deadline = Some(now);
++        engine
++            .maybe_flush_handshake_ack(now)
++            .expect("flush handshake ACK");
++
++        let next_ack = now + engine.flight_backoff.rto() / 4;
++        assert!(next_ack > now);
++        assert_eq!(engine.handshake_ack_deadline, Some(next_ack));
++        assert_eq!(poll_packets(&mut engine, now).0.len(), 1, "one ACK");
++    }
++
++    #[test]
++    #[cfg(feature = "rcgen")]
++    fn buffered_datagram_keeps_one_decryption_failure_budget() {
++        let mut engine = protected_engine();
++        engine
++            .send_handshake_ack_epoch2(&[])
++            .expect("write an empty ACK");
++        let valid = poll_packets(&mut engine, Instant::now()).0.concat();
++        let mut invalid = valid.clone();
++        *invalid.last_mut().expect("authentication tag") ^= 1;
++        let mut packet = invalid.repeat(4);
++        packet.extend_from_slice(&valid);
++
++        // The protected records left in one datagram after consuming ServerHello.
++        let incoming = Incoming::parse_packet(&packet, &mut engine, None)
++            .expect("opaque records")
++            .expect("buffered records");
++        assert_eq!(incoming.records().len(), 5);
++        engine.queue_rx.push_back(incoming);
++        engine.enable_peer_encryption().expect("peer encryption");
++        assert_eq!(engine.hs_expected_recv_seq, 0, "skip fifth record");
++
++        engine.parse_packet(&valid).expect("fresh datagram");
++        assert_eq!(engine.hs_expected_recv_seq, 1, "fresh datagram accepts ACK");
++    }
++
++    #[test]
++    #[cfg(feature = "rcgen")]
++    fn duplicate_hello_resends_the_flight_once_per_cooldown() {
++        let now = Instant::now();
++        let hello = plaintext_handshake(MessageType::ClientHello, 0);
++        let mut engine = test_engine();
++        engine.peer_handshake_seq_no = 1;
++        engine.flight_begin(4);
++        engine
++            .create_plaintext_record(ContentType::Handshake, true, |buf| buf.push(1))
++            .expect("save a flight");
++        assert_eq!(poll_packets(&mut engine, now).0.len(), 1);
++        engine.handle_timeout(now).expect("arm flight timer");
++        assert!(poll_packets(&mut engine, now).0.is_empty());
++
++        engine.parse_packet(&hello).expect("first duplicate");
++        let (packets, deadline) = poll_packets(&mut engine, now);
++        assert_eq!((packets.len(), deadline), (1, now));
++        engine.handle_timeout(now).expect("arm resend cooldown");
++        let (packets, deadline) = poll_packets(&mut engine, now);
++        assert!(packets.is_empty());
++        assert!(deadline > now);
++        for _ in 0..3 {
++            engine.parse_packet(&hello).expect("further duplicate");
++            assert_eq!(poll_packets(&mut engine, now), (Vec::new(), deadline));
++        }
++
++        engine.handle_timeout(deadline).expect("timed resend");
++        let (packets, next_deadline) = poll_packets(&mut engine, deadline);
++        assert_eq!(packets.len(), 1);
++        assert!(next_deadline - deadline > deadline - now);
++        engine
++            .parse_packet(&hello)
++            .expect("duplicate after timer resend");
++        assert!(poll_packets(&mut engine, deadline).0.is_empty());
++
++        engine.flight_begin(6);
++        engine
++            .create_plaintext_record(ContentType::Handshake, true, |buf| buf.push(1))
++            .expect("save new flight");
++        assert_eq!(poll_packets(&mut engine, deadline).0.len(), 1);
++        engine.parse_packet(&hello).expect("new flight duplicate");
++        assert_eq!(poll_packets(&mut engine, deadline).0.len(), 1);
++    }
++
++    #[test]
++    #[cfg(feature = "rcgen")]
++    fn fragment_too_far_ahead_is_not_queued() {
++        let mut engine = test_engine();
++        engine.peer_handshake_seq_no = 2;
++        let furthest = 2 + MAX_HANDSHAKE_SEQ_AHEAD;
++
++        engine
++            .parse_packet(&plaintext_handshake(MessageType::Certificate, furthest + 1))
++            .expect("discard fragment no flight reaches");
++        assert!(engine.queue_rx.is_empty());
++
++        engine
++            .parse_packet(&plaintext_handshake(MessageType::Certificate, furthest))
++            .expect("queue last fragment a flight reaches");
++        assert_eq!(engine.queue_rx.len(), 1);
++    }
++
++    #[test]
++    #[cfg(feature = "rcgen")]
++    fn full_queue_keeps_fragments_needed_first() {
++        let mut engine = engine_with_queue(2);
++        engine.peer_handshake_seq_no = 2;
++        for seq in [4, 5] {
++            engine
++                .parse_packet(&plaintext_handshake(MessageType::Certificate, seq))
++                .expect("fill the queue");
++        }
++
++        // Later than everything queued, so there is nothing to give up for it.
++        engine
++            .parse_packet(&plaintext_handshake(MessageType::Certificate, 6))
++            .expect("drop fragment that does not fit");
++        // Needed before the last entry, which makes way.
++        engine
++            .parse_packet(&plaintext_handshake(MessageType::Certificate, 3))
++            .expect("queue fragment needed sooner");
++
++        let queued: Vec<u16> = engine
++            .queue_rx
++            .iter()
++            .filter_map(|incoming| incoming.first().first_handshake())
++            .map(|handshake| handshake.header.message_seq)
++            .collect();
++        assert_eq!(queued, [3, 4]);
++    }
++
++    #[test]
++    #[cfg(feature = "rcgen")]
++    fn full_queue_keeps_its_entries_once_peer_keys_are_installed() {
++        let mut engine = engine_with_queue(1);
++        engine
++            .parse_packet(&plaintext_handshake(MessageType::Certificate, 1))
++            .expect("fill the queue");
++        engine.peer_encryption_enabled = true;
++
++        assert!(!engine.make_room(true));
++        assert_eq!(engine.queue_rx.len(), 1);
++    }
+ }
 diff --git a/src/dtls13/incoming.rs b/src/dtls13/incoming.rs
-index 79330ee93..aa45adc5c 100644
+index 79330ee93..cfd0f08d2 100644
 --- a/src/dtls13/incoming.rs
 +++ b/src/dtls13/incoming.rs
-@@ -171,6 +171,8 @@ pub struct Record {
+@@ -8,6 +8,10 @@ use crate::Error;
+ use crate::buffer::{Buf, TmpBuf};
+ use crate::dtls13::message::{ContentType, Dtls13CipherSuite, Dtls13Record, Handshake, Sequence};
+ 
++/// Records in one datagram that may fail decryption before the rest of the
++/// datagram is discarded unread. Bounds the work a forged datagram can cause.
++const MAX_DECRYPT_FAILURES: usize = 4;
++
+ /// Holds both the UDP packet and the parsed result of that packet.
+ pub struct Incoming {
+     // Box is here to reduce the size of the Incoming struct
+@@ -43,9 +47,19 @@ impl Incoming {
+         packet: &[u8],
+         decrypt: &mut dyn RecordHandler,
+         cs: Option<Dtls13CipherSuite>,
++    ) -> Result<Option<Self>, Error> {
++        Self::parse_with_failures(packet, decrypt, cs, &mut 0)
++    }
++
++    /// Buffered records from one datagram share the count across parse calls.
++    pub fn parse_with_failures(
++        packet: &[u8],
++        decrypt: &mut dyn RecordHandler,
++        cs: Option<Dtls13CipherSuite>,
++        decrypt_failures: &mut usize,
+     ) -> Result<Option<Self>, Error> {
+         // Parse records directly from packet, copying each record ONCE into its own buffer
+-        let records = Records::parse(packet, decrypt, cs)?;
++        let records = Records::parse(packet, decrypt, cs, decrypt_failures)?;
+ 
+         // We need at least one Record to be valid. For replayed frames, we discard
+         // the records, hence this might be None
+@@ -70,11 +84,17 @@ impl Records {
+         mut packet: &[u8],
+         decrypt: &mut dyn RecordHandler,
+         cs: Option<Dtls13CipherSuite>,
++        decrypt_failures: &mut usize,
+     ) -> Result<Records, Error> {
+         let mut parsed_records: ArrayVec<Record, 16> = ArrayVec::new();
+ 
+         // Find record boundaries and copy each record ONCE from the packet
+         while !packet.is_empty() {
++            if *decrypt_failures >= MAX_DECRYPT_FAILURES {
++                trace!("Discarding rest of datagram: {decrypt_failures} records failed decryption");
++                break;
++            }
++
+             let record_end = if Dtls13Record::is_ciphertext_header(packet[0]) {
+                 // CID bit set means we can't determine record boundaries (unsupported).
+                 // Discard the rest of the datagram.
+@@ -129,7 +149,7 @@ impl Records {
+ 
+             // This is the ONLY copy: packet -> record buffer
+             let record_slice = &packet[..record_end];
+-            match Record::parse(record_slice, decrypt, cs) {
++            match Record::parse(record_slice, decrypt, cs, decrypt_failures) {
+                 Ok(record) => {
+                     if let Some(record) = record {
+                         if parsed_records.try_push(record).is_err() {
+@@ -171,6 +191,8 @@ pub struct Record {
      // Box is here to reduce the size of the Record struct
      // to be passed in register instead of using memmove.
      parsed: Box<ParsedRecord>,
@@ -2161,8 +3452,11 @@ index 79330ee93..aa45adc5c 100644
  }
  
  impl Record {
-@@ -182,7 +184,7 @@ impl Record {
+@@ -180,9 +202,10 @@ impl Record {
+         record_slice: &[u8],
+         decrypt: &mut dyn RecordHandler,
          cs: Option<Dtls13CipherSuite>,
++        decrypt_failures: &mut usize,
      ) -> Result<Option<Record>, Error> {
          // ONLY COPY: UDP packet slice -> pooled buffer
 -        let mut buffer = Buf::new();
@@ -2170,7 +3464,7 @@ index 79330ee93..aa45adc5c 100644
          buffer.extend_from_slice(record_slice);
  
          let is_ciphertext = Dtls13Record::is_ciphertext_header(buffer[0]);
-@@ -222,7 +224,11 @@ impl Record {
+@@ -222,7 +245,11 @@ impl Record {
              }
          };
          let parsed = Box::new(parsed);
@@ -2183,7 +3477,15 @@ index 79330ee93..aa45adc5c 100644
  
          // Plaintext records (epoch 0) are not encrypted
          if !is_ciphertext || !decrypt.is_peer_encryption_enabled() {
-@@ -303,7 +309,11 @@ impl Record {
+@@ -269,6 +296,7 @@ impl Record {
+                 Ok(()) => {}
+                 Err(e) => {
+                     trace!("Discarding ciphertext record: decryption failed: {}", e);
++                    *decrypt_failures += 1;
+                     return Ok(None);
+                 }
+             }
+@@ -303,7 +331,11 @@ impl Record {
          );
          let parsed = Box::new(parsed);
  
@@ -2196,7 +3498,7 @@ index 79330ee93..aa45adc5c 100644
      }
  
      pub fn record(&self) -> &Dtls13Record {
-@@ -318,6 +328,11 @@ impl Record {
+@@ -318,6 +350,11 @@ impl Record {
          self.parsed.handshakes.first()
      }
  
@@ -2208,7 +3510,7 @@ index 79330ee93..aa45adc5c 100644
      pub fn is_handled(&self) -> bool {
          if self.parsed.handshakes.is_empty() {
              self.parsed.handled.load(Ordering::Relaxed)
-@@ -396,6 +411,8 @@ impl ParsedRecord {
+@@ -396,6 +433,8 @@ impl ParsedRecord {
  /// to decrypt records, classify control records, and queue only the records that
  /// should survive into `Incoming`.
  pub trait RecordHandler {
@@ -2217,7 +3519,7 @@ index 79330ee93..aa45adc5c 100644
      fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error>;
      fn is_peer_encryption_enabled(&self) -> bool;
      fn resolve_epoch(&self, epoch_bits: u8) -> u16;
-@@ -525,6 +542,10 @@ mod tests {
+@@ -525,6 +564,10 @@ mod tests {
      }
  
      impl RecordHandler for TestHandler {
@@ -2228,11 +3530,144 @@ index 79330ee93..aa45adc5c 100644
          fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
              self.classify_calls += 1;
              if record.record().content_type == ContentType::Ack {
+@@ -614,4 +657,123 @@ mod tests {
+         );
+         assert_eq!(incoming.first().record().sequence.epoch, 2);
+     }
++
++    /// First ciphertext byte that `ForgedRecordHandler` decrypts successfully.
++    const AUTHENTIC: u8 = 0xAA;
++    /// Sequence numbers from here up fail `ForgedRecordHandler`'s replay check.
++    const REPLAYED: u16 = 1000;
++
++    /// Peer encryption is on and every protected record whose first ciphertext
++    /// byte is not `AUTHENTIC` fails decryption.
++    #[derive(Default)]
++    struct ForgedRecordHandler {
++        decrypt_calls: usize,
++    }
++
++    impl RecordHandler for ForgedRecordHandler {
++        fn pop_buffer(&mut self) -> Buf {
++            Buf::new()
++        }
++
++        fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
++            Ok(Some(record))
++        }
++
++        fn is_peer_encryption_enabled(&self) -> bool {
++            true
++        }
++
++        fn resolve_epoch(&self, _epoch_bits: u8) -> u16 {
++            3
++        }
++
++        fn resolve_sequence(&self, _epoch: u16, seq_bits: u64, _s_flag: bool) -> u64 {
++            seq_bits
++        }
++
++        fn replay_check(&self, seq: Sequence) -> bool {
++            seq.sequence_number < u64::from(REPLAYED)
++        }
++
++        fn replay_update(&mut self, _seq: Sequence) {}
++
++        fn decrypt_record(
++            &mut self,
++            _header: &[u8],
++            _seq: Sequence,
++            ciphertext: &mut TmpBuf,
++        ) -> Result<(), Error> {
++            self.decrypt_calls += 1;
++            if ciphertext.as_ref()[0] != AUTHENTIC {
++                return Err(Error::CryptoError("forged record".to_string()));
++            }
++            // DTLSInnerPlaintext with empty content: only the content type.
++            ciphertext.as_mut()[0] = ContentType::ApplicationData.as_u8();
++            ciphertext.truncate(1);
++            Ok(())
++        }
++
++        fn decrypt_sequence_number(
++            &self,
++            _epoch: u16,
++            _seq_bytes: &mut [u8],
++            _ciphertext_sample: &[u8; 16],
++        ) {
++        }
++    }
++
++    /// A small protected record: one content-type byte and a 16-byte tag.
++    fn build_protected_record(seq: u16, first_ciphertext_byte: u8) -> Vec<u8> {
++        let mut fragment = [0; 17];
++        fragment[0] = first_ciphertext_byte;
++        build_ciphertext_record(3, seq, &fragment)
++    }
++
++    #[test]
++    fn forged_records_stop_decrypting_after_the_failure_cap() {
++        // 54 such records fill a 1200-byte datagram.
++        let mut packet = Vec::new();
++        for sequence in 0..54 {
++            packet.extend_from_slice(&build_protected_record(sequence, 0));
++        }
++
++        let mut handler = ForgedRecordHandler::default();
++        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
++            .expect("forged records are discarded silently");
++        assert!(incoming.is_none());
++        assert_eq!(handler.decrypt_calls, MAX_DECRYPT_FAILURES);
++    }
++
++    #[test]
++    fn authenticated_records_before_the_failure_cap_are_kept() {
++        // Replays are not decryption failures, successes do not reset the
++        // count, and nothing after the fourth failure is read.
++        let mut packet = Vec::new();
++        for sequence in REPLAYED..REPLAYED + 4 {
++            packet.extend_from_slice(&build_protected_record(sequence, AUTHENTIC));
++        }
++        for (sequence, first_byte) in [
++            (0, AUTHENTIC),
++            (1, 0),
++            (2, AUTHENTIC),
++            (3, 0),
++            (4, 0),
++            (5, 0),
++            (6, AUTHENTIC),
++        ] {
++            packet.extend_from_slice(&build_protected_record(sequence, first_byte));
++        }
++
++        let mut handler = ForgedRecordHandler::default();
++        let incoming = Incoming::parse_packet(&packet, &mut handler, None)
++            .expect("forged records are discarded silently")
++            .expect("the authenticated records remain");
++        let kept: Vec<u64> = incoming
++            .records()
++            .iter()
++            .map(|record| record.record().sequence.sequence_number)
++            .collect();
++        assert_eq!(kept, [0, 2]);
++        assert_eq!(handler.decrypt_calls, 2 + MAX_DECRYPT_FAILURES);
++    }
+ }
 diff --git a/src/dtls13/message/client_hello.rs b/src/dtls13/message/client_hello.rs
-index 8b817f13c..e705cb828 100644
+index 8b817f13c..c6adf3720 100644
 --- a/src/dtls13/message/client_hello.rs
 +++ b/src/dtls13/message/client_hello.rs
-@@ -111,7 +111,18 @@ impl ClientHello {
+@@ -1,5 +1,8 @@
++use super::extensions::cookie::parse_cookie_extension;
+ use super::{CompressionMethod, Dtls13CipherSuite, ProtocolVersion};
+ use super::{Cookie, Extension, Random, SessionId};
++use super::{ExtensionType, KeyShareClientHello, SignatureAlgorithmsExtension};
++use super::{SupportedGroupsExtension, SupportedVersionsClientHello, UseSrtpExtension};
+ use arrayvec::ArrayVec;
+ use nom::bytes::complete::take;
+ use nom::error::{Error, ErrorKind};
+@@ -111,7 +114,18 @@ impl ClientHello {
              current_offset += parsed_len;
  
              if extension.extension_type.is_supported() {
@@ -2252,7 +3687,45 @@ index 8b817f13c..e705cb828 100644
              }
              extensions_rest = rest;
          }
-@@ -258,4 +269,26 @@ mod tests {
+@@ -119,6 +133,29 @@ impl ClientHello {
+         Ok((remaining, extensions))
+     }
+ 
++    /// Whether every extension payload the server reads is well formed.
++    ///
++    /// Not part of `parse`: an auto-sense server falls back to DTLS 1.2 when
++    /// `parse` fails, but a hello that parses offers a DTLS 1.3 cipher suite.
++    pub fn has_valid_extension_payloads(&self, source_buf: &[u8]) -> bool {
++        self.extensions.iter().all(|ext| {
++            let data = ext.extension_data(source_buf);
++            match ext.extension_type {
++                ExtensionType::SupportedGroups => SupportedGroupsExtension::parse(data).is_ok(),
++                ExtensionType::SignatureAlgorithms => {
++                    SignatureAlgorithmsExtension::parse(data).is_ok()
++                }
++                ExtensionType::UseSrtp => UseSrtpExtension::parse(data).is_ok(),
++                ExtensionType::SupportedVersions => {
++                    SupportedVersionsClientHello::parse(data).is_ok()
++                }
++                ExtensionType::KeyShare => KeyShareClientHello::parse(data, 0).is_ok(),
++                ExtensionType::Cookie => parse_cookie_extension(data).is_ok(),
++                _ => true,
++            }
++        })
++    }
++
+     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
+         output.extend_from_slice(&self.legacy_version.as_u16().to_be_bytes());
+         self.random.serialize(output);
+@@ -155,7 +192,6 @@ impl ClientHello {
+ mod tests {
+     use super::*;
+     use crate::buffer::Buf;
+-    use crate::dtls13::message::ExtensionType;
+ 
+     const MESSAGE: &[u8] = &[
+         0xFE, 0xFD, // ProtocolVersion::DTLS1_2 (legacy)
+@@ -258,4 +294,26 @@ mod tests {
              "extensions ArrayVec capacity must fit all supported ExtensionTypes"
          );
      }
@@ -2365,8 +3838,68 @@ index 71b73a3a0..176f16b8c 100644
 +        );
 +    }
  }
+diff --git a/src/dtls13/message/extensions/cookie.rs b/src/dtls13/message/extensions/cookie.rs
+new file mode 100644
+index 000000000..500edcb9e
+--- /dev/null
++++ b/src/dtls13/message/extensions/cookie.rs
+@@ -0,0 +1,54 @@
++use nom::Err;
++use nom::IResult;
++use nom::error::{Error, ErrorKind};
++use nom::number::complete::be_u16;
++
++/// Parse the DTLS 1.3 Cookie extension body.
++///
++/// RFC 8446 defines the extension payload as `cookie<1..2^16-1>`,
++/// so the extension body is a u16 length followed by exactly that many bytes.
++pub fn parse_cookie_extension(input: &[u8]) -> IResult<&[u8], &[u8]> {
++    if input.len() < 2 {
++        return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
++    }
++
++    let (rest, cookie_len) = be_u16(input)?;
++    if cookie_len == 0 || rest.len() != cookie_len as usize {
++        return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
++    }
++
++    Ok((&[], rest))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn malformed_cookie_vectors_are_rejected() {
++        for input in [
++            &[][..],
++            &[0x00],
++            &[0x00, 0x00],
++            &[0x00, 0x02, 0xAA],
++            &[0x00, 0x01, 0xAA, 0xBB],
++        ] {
++            let result = parse_cookie_extension(input);
++            assert!(
++                matches!(
++                    result,
++                    Err(nom::Err::Failure(error))
++                        if error.code == nom::error::ErrorKind::LengthValue
++                ),
++                "malformed cookie vector should fail with LengthValue: {input:02x?}"
++            );
++        }
++    }
++
++    #[test]
++    fn valid_cookie_vector_is_accepted() {
++        let (rest, cookie) = parse_cookie_extension(&[0x00, 0x02, 0xAA, 0xBB]).unwrap();
++        assert!(rest.is_empty());
++        assert_eq!(cookie, &[0xAA, 0xBB]);
++    }
++}
 diff --git a/src/dtls13/message/extensions/key_share.rs b/src/dtls13/message/extensions/key_share.rs
-index bad8a4131..04256dce9 100644
+index bad8a4131..fd1f826a2 100644
 --- a/src/dtls13/message/extensions/key_share.rs
 +++ b/src/dtls13/message/extensions/key_share.rs
 @@ -1,8 +1,10 @@
@@ -2380,7 +3913,17 @@ index bad8a4131..04256dce9 100644
  use nom::number::complete::be_u16;
  use std::ops::Range;
  
-@@ -48,7 +50,7 @@ impl KeyShareEntry {
+@@ -22,6 +24,9 @@ impl KeyShareEntry {
+         let original_input = input;
+         let (input, group) = NamedGroup::parse(input)?;
+         let (input, ke_len) = be_u16(input)?;
++        if ke_len == 0 {
++            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
++        }
+         let (input, ke_slice) = take(ke_len)(input)?;
+ 
+         let relative_offset = ke_slice.as_ptr() as usize - original_input.as_ptr() as usize;
+@@ -48,7 +53,7 @@ impl KeyShareEntry {
  /// KeyShare extension in ClientHello (RFC 8446 Section 4.2.8).
  #[derive(Debug, Clone, PartialEq, Eq)]
  pub struct KeyShareClientHello {
@@ -2389,7 +3932,7 @@ index bad8a4131..04256dce9 100644
  }
  
  impl KeyShareClientHello {
-@@ -56,6 +58,9 @@ impl KeyShareClientHello {
+@@ -56,6 +61,9 @@ impl KeyShareClientHello {
          let original_input = input;
          let (input, list_len) = be_u16(input)?;
          let (input, entries_data) = take(list_len)(input)?;
@@ -2399,7 +3942,7 @@ index bad8a4131..04256dce9 100644
  
          let entries_base_offset =
              base_offset + (entries_data.as_ptr() as usize - original_input.as_ptr() as usize);
-@@ -67,7 +72,9 @@ impl KeyShareClientHello {
+@@ -67,7 +75,9 @@ impl KeyShareClientHello {
                  entries_base_offset + (rest.as_ptr() as usize - entries_data.as_ptr() as usize);
              let (r, entry) = KeyShareEntry::parse(rest, entry_offset)?;
              if entry.group.is_supported() {
@@ -2410,7 +3953,7 @@ index bad8a4131..04256dce9 100644
              }
              rest = r;
          }
-@@ -99,6 +106,10 @@ pub struct KeyShareServerHello {
+@@ -99,6 +109,10 @@ pub struct KeyShareServerHello {
  impl KeyShareServerHello {
      pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], KeyShareServerHello> {
          let (input, entry) = KeyShareEntry::parse(input, base_offset)?;
@@ -2421,7 +3964,7 @@ index bad8a4131..04256dce9 100644
          Ok((input, KeyShareServerHello { entry }))
      }
  
-@@ -116,6 +127,10 @@ pub struct KeyShareHelloRetryRequest {
+@@ -116,6 +130,10 @@ pub struct KeyShareHelloRetryRequest {
  impl KeyShareHelloRetryRequest {
      pub fn parse(input: &[u8]) -> IResult<&[u8], KeyShareHelloRetryRequest> {
          let (input, selected_group) = NamedGroup::parse(input)?;
@@ -2432,7 +3975,7 @@ index bad8a4131..04256dce9 100644
          Ok((input, KeyShareHelloRetryRequest { selected_group }))
      }
  
-@@ -175,4 +190,107 @@ mod tests {
+@@ -175,4 +193,107 @@ mod tests {
          parsed.serialize(&mut serialized);
          assert_eq!(&*serialized, message);
      }
@@ -2540,6 +4083,15 @@ index bad8a4131..04256dce9 100644
 +        );
 +    }
  }
+diff --git a/src/dtls13/message/extensions/mod.rs b/src/dtls13/message/extensions/mod.rs
+index 7aa8ff2dc..2ba3d737f 100644
+--- a/src/dtls13/message/extensions/mod.rs
++++ b/src/dtls13/message/extensions/mod.rs
+@@ -1,3 +1,4 @@
++pub mod cookie;
+ pub mod key_share;
+ pub mod signature_algorithms;
+ pub mod supported_groups;
 diff --git a/src/dtls13/message/extensions/signature_algorithms.rs b/src/dtls13/message/extensions/signature_algorithms.rs
 index 34cc55b34..8c1ca4039 100644
 --- a/src/dtls13/message/extensions/signature_algorithms.rs
@@ -2678,7 +4230,7 @@ index 34cc55b34..8c1ca4039 100644
 +    }
  }
 diff --git a/src/dtls13/message/extensions/supported_groups.rs b/src/dtls13/message/extensions/supported_groups.rs
-index 90ad53cdd..2bcdff1c0 100644
+index 90ad53cdd..cd1d38b5d 100644
 --- a/src/dtls13/message/extensions/supported_groups.rs
 +++ b/src/dtls13/message/extensions/supported_groups.rs
 @@ -1,7 +1,10 @@
@@ -2698,7 +4250,7 @@ index 90ad53cdd..2bcdff1c0 100644
      pub fn parse(input: &[u8]) -> IResult<&[u8], SupportedGroupsExtension> {
 -        let (mut input, list_len) = nom::number::complete::be_u16(input)?;
 +        let (input, list_len) = nom::number::complete::be_u16(input)?;
-+        if list_len % 2 != 0 {
++        if list_len == 0 || list_len % 2 != 0 {
 +            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
 +        }
 +
@@ -2941,7 +4493,7 @@ index 892b57e21..13e43c839 100644
 +    }
  }
 diff --git a/src/dtls13/message/extensions/use_srtp.rs b/src/dtls13/message/extensions/use_srtp.rs
-index b4d1a6fab..912039b54 100644
+index b4d1a6fab..4babc879f 100644
 --- a/src/dtls13/message/extensions/use_srtp.rs
 +++ b/src/dtls13/message/extensions/use_srtp.rs
 @@ -1,9 +1,10 @@
@@ -2956,7 +4508,17 @@ index b4d1a6fab..912039b54 100644
  
  /// DTLS-SRTP protection profile identifiers
  /// From RFC 5764 Section 4.1.2
-@@ -108,21 +109,37 @@ impl UseSrtpExtension {
+@@ -101,6 +102,9 @@ impl UseSrtpExtension {
+ 
+     pub fn parse(input: &[u8]) -> IResult<&[u8], UseSrtpExtension> {
+         let (input, profiles_length) = be_u16(input)?;
++        if profiles_length == 0 {
++            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
++        }
+         let (input, profiles_data) = take(profiles_length)(input)?;
+ 
+         // Parse the profiles (ignore unknown profile IDs instead of failing)
+@@ -108,21 +112,37 @@ impl UseSrtpExtension {
          let mut profiles_rest = profiles_data;
  
          while profiles_rest.len() >= 2 {
@@ -2998,7 +4560,7 @@ index b4d1a6fab..912039b54 100644
  
          Ok((
              input,
-@@ -213,4 +230,66 @@ mod tests {
+@@ -213,4 +233,66 @@ mod tests {
              "UseSrtpExtension capacity must match supported profile IDs"
          );
      }
@@ -3066,7 +4628,7 @@ index b4d1a6fab..912039b54 100644
 +    }
  }
 diff --git a/src/dtls13/message/handshake.rs b/src/dtls13/message/handshake.rs
-index 55c6e4274..20f47caa5 100644
+index 55c6e4274..e203432f2 100644
 --- a/src/dtls13/message/handshake.rs
 +++ b/src/dtls13/message/handshake.rs
 @@ -152,6 +152,12 @@ impl Handshake {
@@ -3082,7 +4644,56 @@ index 55c6e4274..20f47caa5 100644
              if handshake.header.msg_type != first_handshake.header.msg_type {
                  break;
              }
-@@ -378,6 +384,9 @@ impl Body {
+@@ -180,7 +186,22 @@ impl Handshake {
+             return Err(crate::Error::ParseIncomplete);
+         }
+ 
+-        // If transcript is provided, write the TLS 1.3-style header + body.
++        // The fragments stay handled when parsing fails, so that a retransmission
++        // can take their place. Nothing of the message is in the transcript then.
++        let (rest, body) = Body::parse(buffer, 0, first_handshake.header.msg_type, cipher_suite)?;
++
++        if !rest.is_empty()
++            && first_handshake
++                .header
++                .msg_type
++                .rejects_trailing_body_bytes()
++        {
++            debug!("Defragmentation failed. Body::parse() did not consume the entire buffer");
++            return Err(crate::Error::ParseIncomplete);
++        }
++
++        // If transcript is provided, write the TLS 1.3-style header + body after
++        // parsing succeeds.
+         // Per RFC 9147 Section 5.2, the transcript uses msg_type(1) + length(3)
+         // WITHOUT the DTLS-specific message_seq, fragment_offset, fragment_length.
+         if let Some(transcript) = transcript {
+@@ -189,13 +210,6 @@ impl Handshake {
+             transcript.extend_from_slice(&buffer[..first_handshake.header.length as usize]);
+         }
+ 
+-        let (rest, body) = Body::parse(buffer, 0, first_handshake.header.msg_type, cipher_suite)?;
+-
+-        if !rest.is_empty() && first_handshake.header.msg_type == MessageType::Finished {
+-            debug!("Defragmentation failed. Body::parse() did not consume the entire buffer");
+-            return Err(crate::Error::ParseIncomplete);
+-        }
+-
+         let handshake = Handshake {
+             header: Header {
+                 msg_type: first_handshake.header.msg_type,
+@@ -286,6 +300,10 @@ impl MessageType {
+         }
+     }
+ 
++    fn rejects_trailing_body_bytes(&self) -> bool {
++        !matches!(self, MessageType::Unknown(_))
++    }
++
+     pub fn parse(input: &[u8]) -> IResult<&[u8], MessageType> {
+         let (input, byte) = be_u8(input)?;
+         Ok((input, Self::from_u8(byte)))
+@@ -378,6 +396,9 @@ impl Body {
              }
              MessageType::KeyUpdate => {
                  let (input, byte) = be_u8(input)?;
@@ -3092,11 +4703,64 @@ index 55c6e4274..20f47caa5 100644
                  let request = KeyUpdateRequest::from_u8(byte)
                      .ok_or_else(|| Err::Failure(Error::new(input, ErrorKind::Fail)))?;
                  Ok((input, Body::KeyUpdate(request)))
+@@ -515,4 +536,43 @@ mod tests {
+ 
+         assert!(rest.is_empty());
+     }
++
++    #[test]
++    fn failed_defragment_parse_discards_candidate_without_writing_transcript() {
++        // Cut the last cipher suite in half.
++        let mut body = MESSAGE[12..].to_vec();
++        body[38] = 0;
++        body[39] = 3;
++
++        assert_discarded(MessageType::ClientHello, &body);
++    }
++
++    #[test]
++    fn known_body_rejects_trailing_bytes() {
++        assert_discarded(MessageType::EncryptedExtensions, &[0, 0, 0]);
++    }
++
++    fn assert_discarded(msg_type: MessageType, body: &[u8]) {
++        let handshake = Handshake::new(
++            msg_type,
++            body.len() as u32,
++            0,
++            0,
++            body.len() as u32,
++            Body::Fragment(0..body.len()),
++        );
++
++        let mut defragmented_buffer = Buf::new();
++        let mut transcript = Buf::new();
++        let result = Handshake::defragment(
++            std::iter::once((&handshake, body)),
++            &mut defragmented_buffer,
++            None,
++            Some(&mut transcript),
++        );
++
++        assert!(result.is_err());
++        assert!(handshake.is_handled());
++        assert!(transcript.is_empty());
++    }
+ }
 diff --git a/src/dtls13/message/server_hello.rs b/src/dtls13/message/server_hello.rs
-index b7a06016e..de705117f 100644
+index b7a06016e..a8b05ab05 100644
 --- a/src/dtls13/message/server_hello.rs
 +++ b/src/dtls13/message/server_hello.rs
-@@ -82,7 +82,18 @@ impl ServerHello {
+@@ -1,5 +1,7 @@
++use super::extensions::cookie::parse_cookie_extension;
+ use super::{CompressionMethod, Dtls13CipherSuite, Extension};
+-use super::{ProtocolVersion, Random, SessionId};
++use super::{ExtensionType, KeyShareHelloRetryRequest, KeyShareServerHello};
++use super::{ProtocolVersion, Random, SessionId, SupportedVersionsServerHello};
+ use crate::buffer::Buf;
+ use arrayvec::ArrayVec;
+ use nom::Err;
+@@ -82,7 +84,39 @@ impl ServerHello {
                      let parsed_len = before_len - new_rest.len();
                      current_offset += parsed_len;
                      if ext.extension_type.is_supported() {
@@ -3110,21 +4774,34 @@ index b7a06016e..de705117f 100644
 +                                ErrorKind::LengthValue,
 +                            )));
 +                        }
++                        // A malformed payload fails the message here, before it reaches
++                        // the transcript. Ranges are absolute, while this input starts
++                        // at base_offset.
++                        let range = &ext.extension_data_range;
++                        let data =
++                            &original_input[range.start - base_offset..range.end - base_offset];
++                        match ext.extension_type {
++                            ExtensionType::SupportedVersions => {
++                                SupportedVersionsServerHello::parse(data)?;
++                            }
++                            ExtensionType::KeyShare if random.bytes == HRR_RANDOM => {
++                                KeyShareHelloRetryRequest::parse(data)?;
++                            }
++                            ExtensionType::KeyShare => {
++                                KeyShareServerHello::parse(data, range.start)?;
++                            }
++                            ExtensionType::Cookie if random.bytes == HRR_RANDOM => {
++                                parse_cookie_extension(data)?;
++                            }
++                            _ => {}
++                        }
 +                        extensions_vec.try_push(ext).map_err(|_| {
 +                            Err::Failure(Error::new(current_input, ErrorKind::LengthValue))
 +                        })?;
                      }
                      current_input = new_rest;
                  }
-@@ -132,6 +143,7 @@ impl ServerHello {
- 
- #[cfg(test)]
- mod test {
-+    use super::super::ExtensionType;
-     use super::*;
-     use crate::buffer::Buf;
- 
-@@ -194,4 +206,45 @@ mod test {
+@@ -194,4 +228,57 @@ mod test {
          let (_, parsed) = ServerHello::parse(MESSAGE, 0).unwrap();
          assert!(!parsed.is_hello_retry_request());
      }
@@ -3152,12 +4829,24 @@ index b7a06016e..de705117f 100644
 +
 +    #[test]
 +    fn too_many_distinct_supported_extensions_are_rejected() {
-+        let mut message = MESSAGE[..39].to_vec();
-+        message.extend_from_slice(&(ExtensionType::supported().len() as u16 * 4).to_be_bytes());
++        let mut extensions = Vec::new();
 +        for extension_type in ExtensionType::supported() {
-+            message.extend_from_slice(&extension_type.as_u16().to_be_bytes());
-+            message.extend_from_slice(&0u16.to_be_bytes());
++            let data: &[u8] = match *extension_type {
++                ExtensionType::SupportedVersions => &[0xfe, 0xfc],
++                ExtensionType::KeyShare => &[0, 23, 0, 1, 7],
++                ExtensionType::SupportedGroups => &[0, 2, 0, 23],
++                ExtensionType::SignatureAlgorithms => &[0, 2, 4, 3],
++                ExtensionType::UseSrtp => &[0, 2, 0, 1, 0],
++                ExtensionType::Cookie => &[0, 1, 7],
++                _ => unreachable!(),
++            };
++            extensions.extend_from_slice(&extension_type.as_u16().to_be_bytes());
++            extensions.extend_from_slice(&(data.len() as u16).to_be_bytes());
++            extensions.extend_from_slice(data);
 +        }
++        let mut message = MESSAGE[..39].to_vec();
++        message.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
++        message.extend_from_slice(&extensions);
 +
 +        let result = ServerHello::parse(&message, 0);
 +        assert!(
@@ -3171,7 +4860,7 @@ index b7a06016e..de705117f 100644
 +    }
  }
 diff --git a/src/dtls13/server.rs b/src/dtls13/server.rs
-index 6f419bc59..1c9c7f40e 100644
+index 6f419bc59..cbc04ad29 100644
 --- a/src/dtls13/server.rs
 +++ b/src/dtls13/server.rs
 @@ -246,7 +246,16 @@ impl Server {
@@ -3191,7 +4880,20 @@ index 6f419bc59..1c9c7f40e 100644
          // In auto-sense mode, buffer raw packets while still waiting for
          // the ClientHello so they can be replayed to Server12 on fallback.
          if self.auto_mode && self.state == State::AwaitClientHello {
-@@ -279,9 +288,7 @@ impl Server {
+@@ -260,8 +269,10 @@ impl Server {
+         self.engine.parse_packet(packet)?;
+         self.make_progress()?;
+ 
+-        // Once past AwaitClientHello, DTLS 1.3 is committed — free the buffer.
+-        if self.auto_mode && self.state != State::AwaitClientHello {
++        // Once past AwaitClientHello, or after a HelloRetryRequest, DTLS 1.3 is
++        // committed — free the buffer. A damaged second ClientHello is then lost
++        // like any other datagram instead of causing a fallback.
++        if self.auto_mode && (self.state != State::AwaitClientHello || self.hello_retry) {
+             self.retained_hello.clear();
+             self.auto_mode = false;
+         }
+@@ -279,9 +290,7 @@ impl Server {
      /// Handle a timeout event.
      pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
          self.last_now = now;
@@ -3202,7 +4904,23 @@ index 6f419bc59..1c9c7f40e 100644
          self.engine.handle_timeout(now)?;
          self.make_progress()?;
          Ok(())
-@@ -426,7 +433,9 @@ impl State {
+@@ -407,6 +416,15 @@ impl State {
+             unreachable!()
+         };
+ 
++        if !client_hello.has_valid_extension_payloads(&server.defragment_buffer) {
++            // Discard the whole hello, so that a retransmission can take its
++            // place. There is nothing to replay to a DTLS 1.2 server.
++            debug!("Discarding ClientHello with a malformed extension");
++            server.engine.transcript.resize(transcript_len_before, 0);
++            server.retained_hello.clear();
++            return Ok(self);
++        }
++
+         // Validate legacy_version
+         if client_hello.legacy_version != ProtocolVersion::DTLS1_2 {
+             return Err(Error::SecurityError(
+@@ -426,7 +444,9 @@ impl State {
  
          // Parse extensions
          let mut supported_versions_ok = false;
@@ -3213,7 +4931,7 @@ index 6f419bc59..1c9c7f40e 100644
          let mut client_supported_groups: Option<ArrayVec<NamedGroup, 4>> = None;
          let mut client_srtp_profiles: Option<ArrayVec<crate::dtls13::message::SrtpProfileId, 3>> =
              None;
-@@ -448,11 +457,13 @@ impl State {
+@@ -448,11 +468,13 @@ impl State {
                      let ext_data = ext.extension_data(&server.defragment_buffer);
                      let ext_data_start = ext.extension_data_range.start;
                      if let Ok((_, ks)) = KeyShareClientHello::parse(ext_data, ext_data_start) {
@@ -3232,7 +4950,7 @@ index 6f419bc59..1c9c7f40e 100644
                      }
                  }
                  ExtensionType::SupportedGroups => {
-@@ -746,7 +757,7 @@ impl State {
+@@ -746,7 +768,7 @@ impl State {
      }
  
      fn send_server_hello(self, server: &mut Server) -> Result<Self, Error> {
@@ -3304,3 +5022,70 @@ index 9ebb8a967..a7cc4cb2e 100644
  
          for p in &buffered {
              self.handle_packet(p)?;
+diff --git a/tests/dtls13/data.rs b/tests/dtls13/data.rs
+index 002ef6429..56a46ae96 100644
+--- a/tests/dtls13/data.rs
++++ b/tests/dtls13/data.rs
+@@ -910,8 +910,8 @@ fn dtls13_queue_overflow_tx() {
+ /// Test that the receive queue drops packets gracefully when full.
+ ///
+ /// After handshake, delivers more packets than `max_queue_rx` allows without
+-/// reading application data. Verifies `handle_packet` returns `ReceiveQueueFull`
+-/// (no panic).
++/// reading application data. Verifies `handle_packet` drops the packets that
++/// do not fit and that the connection keeps working.
+ #[test]
+ #[cfg(feature = "rcgen")]
+ fn dtls13_queue_overflow_rx() {
+@@ -970,28 +970,30 @@ fn dtls13_queue_overflow_rx() {
+         all_packets.extend(client_out.packets);
+     }
+ 
+-    // Deliver all packets to server WITHOUT draining its outputs.
+-    // The server's RX queue (max 5) should eventually reject packets.
+-    let mut overflow_error = false;
++    assert_eq!(all_packets.len(), 20, "one packet per message");
+ 
+-    for (i, packet) in all_packets.iter().enumerate() {
+-        match server.handle_packet(packet) {
+-            Ok(()) => {}
+-            Err(e) => {
+-                eprintln!("RX queue overflow at packet {}: {}", i, e);
+-                assert!(
+-                    matches!(e, dimpl::Error::ReceiveQueueFull),
+-                    "Expected ReceiveQueueFull, got: {}",
+-                    e
+-                );
+-                overflow_error = true;
+-                break;
+-            }
+-        }
++    // Start from an empty RX queue.
++    drain_outputs(&mut server);
++
++    // Deliver packets to server WITHOUT draining its outputs. The server's RX
++    // queue (max 5) keeps messages 1 to 5 and drops the rest. Message 0 arrives
++    // last and sorts first, but must not displace authenticated data.
++    for packet in all_packets[1..10].iter().chain(&all_packets[..1]) {
++        server
++            .handle_packet(packet)
++            .expect("drop packet that does not fit");
+     }
+ 
+-    assert!(
+-        overflow_error,
+-        "Should have received ReceiveQueueFull error"
+-    );
++    let server_out = drain_outputs(&mut server);
++    let kept: Vec<Vec<u8>> = (1..=5)
++        .map(|i| format!("Overflow msg {}", i).into_bytes())
++        .collect();
++    assert_eq!(server_out.app_data, kept, "queued messages are delivered");
++
++    // The queue has room again once it has been read.
++    server
++        .handle_packet(&all_packets[10])
++        .expect("receive after overflow");
++    let server_out = drain_outputs(&mut server);
++    assert_eq!(server_out.app_data, [b"Overflow msg 10".to_vec()]);
+ }

@@ -42,9 +42,10 @@ Records:
   ChangeCipherSpec stays opaque until it can be decrypted, and a second copy of it
   is dropped.
 - Once peer encryption is active, every plaintext record is dropped, whatever its
-  type. A repeated handshake message of an earlier flight still triggers one
-  resend of the current flight per datagram, until the peer is known to have
-  completed the handshake.
+  type. A repeated handshake message of an earlier flight still triggers a
+  resend of the current flight, until the peer is known to have completed the
+  handshake. After a resend, further repeats are ignored for one retransmission
+  timeout, which grows with every resend.
 - Before that, only the types something consumes are queued. In DTLS 1.3 a
   protected record is queued only when its epoch bits name the handshake or the
   first application epoch.
@@ -55,6 +56,12 @@ Records:
   sides derived different keys (a PSK mismatch, for example).
 - One record that cannot be used no longer takes the rest of its datagram, or the
   rest of the receive queue, with it.
+- The rest of a datagram is not read once four of its records have failed to
+  decrypt. The next datagram starts a new count.
+- During the handshake, a fragment more than eight messages ahead is dropped. A
+  datagram that does not fit the receive queue is dropped without an error; until
+  the peer's keys are active, a fragment that is needed sooner takes the place of
+  the last queued entry.
 - `poll_output` drops a packet or application data that does not fit the caller's
   buffer.
 
@@ -70,6 +77,12 @@ Messages:
 - Fragments of different handshake messages can be interleaved in one datagram.
 - Handshake message numbers and DTLS 1.3 epochs report an error at the end of
   their range.
+- A handshake message is added to the transcript only after it has been parsed, and
+  its retransmission takes its place when parsing fails. A ClientHello or
+  ServerHello with a malformed extension that dimpl reads counts as not parsed,
+  and so does a known message with trailing bytes.
+- The DTLS 1.2 client accepts only a named curve from its configured groups in a
+  ServerKeyExchange.
 
 State:
 
@@ -79,8 +92,10 @@ State:
   DTLS 1.3 flight can have any number of records (it had 12).
 - Received records are copied into buffers from the pool that consumed records are
   returned to.
-- Full queues are logged at `debug`, because the returned error already tells the
-  caller.
+- While fragments of a DTLS 1.3 flight are missing, the next ACK is scheduled a
+  quarter of the retransmission timeout after the last one.
+- An auto-sense server stays with DTLS 1.3 once it has sent a HelloRetryRequest.
+- Full queues are logged at `debug`.
 
 Behavior that a peer can notice: a DTLS 1.2 `NewSessionTicket` that arrives in
 plaintext before the ChangeCipherSpec is ignored once the ChangeCipherSpec is
@@ -102,6 +117,25 @@ are written against this tree:
 | #150 | packets larger than the output buffer | 0.7.0 |
 | #151 | fragments of different messages | 0.7.0 |
 | #167 | receive buffers come from the pool | 0.7.5 |
+| [#144](https://github.com/algesten/dimpl/pull/144), [#174](https://github.com/algesten/dimpl/pull/174) | parse a handshake message before it enters the transcript | 0.7.0, 0.8.0 |
+| [#169](https://github.com/algesten/dimpl/pull/169) | back off resends that a repeated message triggers | 0.7.5 |
+| [#207](https://github.com/algesten/dimpl/pull/207) | curve type and group in the DTLS 1.2 ServerKeyExchange | 0.10.0 |
+| [#228](https://github.com/algesten/dimpl/pull/228) | pace DTLS 1.3 handshake ACKs while a flight has a gap | 0.10.0 |
+| [#230](https://github.com/algesten/dimpl/pull/230) | stop reading a datagram after four failed decryptions | 0.10.0 |
+| [#233](https://github.com/algesten/dimpl/pull/233) | keep the receive queue free for the next message | 0.10.0 |
+
+The last six rows are taken in this scope:
+
+- #144, #174: the order of parsing and transcript, and the extension checks for
+  ClientHello and ServerHello. A DTLS 1.3 server discards a ClientHello with a
+  malformed extension instead of failing to parse it, because a parse error makes
+  this version's auto-sense server fall back to DTLS 1.2.
+- #169: the back-off, here for DTLS 1.3 as well.
+- #207: the two ServerKeyExchange checks.
+- #228: as upstream.
+- #230: the limit.
+- #233: the queue changes. `Error::ReceiveQueueFull` stays in the public enum, but
+  nothing returns it.
 
 Two alternatives were considered:
 
@@ -119,9 +153,9 @@ Two alternatives were considered:
 - `tests/integration/dtls_integration_tests.rs`
   `test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer` sends
   such records to Ferrum's real DTLS listener in the middle of a session.
-- The parser unit tests in the vendored `src/` modules came with the upstream
-  hunks. The `Vendored Patch Regressions` CI job compiles them; its filters do not
-  select them.
+- The unit tests in the vendored `src/` modules mostly came with the upstream
+  hunks. The `Vendored Patch Regressions` CI job compiles them; its filters
+  do not select them.
 
 The Ferrum tests must keep passing after retirement.
 

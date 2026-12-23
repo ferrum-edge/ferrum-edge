@@ -1,5 +1,7 @@
+use super::extensions::cookie::parse_cookie_extension;
 use super::{CompressionMethod, Dtls13CipherSuite, Extension};
-use super::{ProtocolVersion, Random, SessionId};
+use super::{ExtensionType, KeyShareHelloRetryRequest, KeyShareServerHello};
+use super::{ProtocolVersion, Random, SessionId, SupportedVersionsServerHello};
 use crate::buffer::Buf;
 use arrayvec::ArrayVec;
 use nom::Err;
@@ -91,6 +93,27 @@ impl ServerHello {
                                 ErrorKind::LengthValue,
                             )));
                         }
+                        // A malformed payload fails the message here, before it reaches
+                        // the transcript. Ranges are absolute, while this input starts
+                        // at base_offset.
+                        let range = &ext.extension_data_range;
+                        let data =
+                            &original_input[range.start - base_offset..range.end - base_offset];
+                        match ext.extension_type {
+                            ExtensionType::SupportedVersions => {
+                                SupportedVersionsServerHello::parse(data)?;
+                            }
+                            ExtensionType::KeyShare if random.bytes == HRR_RANDOM => {
+                                KeyShareHelloRetryRequest::parse(data)?;
+                            }
+                            ExtensionType::KeyShare => {
+                                KeyShareServerHello::parse(data, range.start)?;
+                            }
+                            ExtensionType::Cookie if random.bytes == HRR_RANDOM => {
+                                parse_cookie_extension(data)?;
+                            }
+                            _ => {}
+                        }
                         extensions_vec.try_push(ext).map_err(|_| {
                             Err::Failure(Error::new(current_input, ErrorKind::LengthValue))
                         })?;
@@ -143,7 +166,6 @@ impl ServerHello {
 
 #[cfg(test)]
 mod test {
-    use super::super::ExtensionType;
     use super::*;
     use crate::buffer::Buf;
 
@@ -230,12 +252,24 @@ mod test {
 
     #[test]
     fn too_many_distinct_supported_extensions_are_rejected() {
-        let mut message = MESSAGE[..39].to_vec();
-        message.extend_from_slice(&(ExtensionType::supported().len() as u16 * 4).to_be_bytes());
+        let mut extensions = Vec::new();
         for extension_type in ExtensionType::supported() {
-            message.extend_from_slice(&extension_type.as_u16().to_be_bytes());
-            message.extend_from_slice(&0u16.to_be_bytes());
+            let data: &[u8] = match *extension_type {
+                ExtensionType::SupportedVersions => &[0xfe, 0xfc],
+                ExtensionType::KeyShare => &[0, 23, 0, 1, 7],
+                ExtensionType::SupportedGroups => &[0, 2, 0, 23],
+                ExtensionType::SignatureAlgorithms => &[0, 2, 4, 3],
+                ExtensionType::UseSrtp => &[0, 2, 0, 1, 0],
+                ExtensionType::Cookie => &[0, 1, 7],
+                _ => unreachable!(),
+            };
+            extensions.extend_from_slice(&extension_type.as_u16().to_be_bytes());
+            extensions.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            extensions.extend_from_slice(data);
         }
+        let mut message = MESSAGE[..39].to_vec();
+        message.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        message.extend_from_slice(&extensions);
 
         let result = ServerHello::parse(&message, 0);
         assert!(
