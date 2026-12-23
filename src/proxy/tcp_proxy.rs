@@ -4239,6 +4239,18 @@ async fn handle_tcp_connection_inner(
         .proxy_by_namespaced_id(proxy_namespace, proxy_id)
         .ok_or_else(|| anyhow::anyhow!("Proxy {proxy_namespace}/{proxy_id} not found in config"))?;
 
+    // An edit can turn this proxy into an HTTP or UDP proxy. The listener runs
+    // until the reconcile closes it; do not relay raw TCP to the backend of the
+    // new proxy in the meantime, past its HTTP plugins.
+    if !matches!(
+        proxy.effective_scheme(),
+        BackendScheme::Tcp | BackendScheme::Tcps
+    ) {
+        return Err(anyhow::anyhow!(
+            "Proxy {proxy_namespace}/{proxy_id} is no longer a TCP proxy"
+        ));
+    }
+
     // Fail closed if the running listener's TLS posture disagrees with the
     // newly published proxy's required transport (e.g. during the window
     // between config publication and asynchronous StreamListenerManager

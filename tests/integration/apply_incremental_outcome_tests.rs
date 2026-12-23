@@ -2808,16 +2808,15 @@ async fn try_relay_round_trip(proxy_port: u16) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Start a TCP+TLS stream proxy, re-reserving a **fresh** frontend port and
-/// rebuilding `Proxy` / `GatewayConfig` / `ProxyState` on every attempt.
+/// Start the stream proxy of `config_for_port`, re-reserving a **fresh**
+/// frontend port and rebuilding `GatewayConfig` / `ProxyState` on every attempt.
 ///
 /// `drop_and_take_port` cannot stay held: `initial_reconcile_stream_listeners`
 /// binds its own socket. Reusing a stolen number loses the same race. Returns
 /// the port that actually bound so later `relay_round_trip` dials it.
-async fn start_tls_stream_proxy_with_retry(
-    backend_port: u16,
-    ca_a_path: &std::path::Path,
-) -> (ProxyState, Upstream, u16) {
+async fn start_stream_proxy_with_retry(
+    config_for_port: impl Fn(u16) -> GatewayConfig,
+) -> (ProxyState, u16) {
     let mut last_port = 0u16;
     let mut last_error = String::from("no stream listener error recorded");
     for attempt in 1..=BIND_DROP_SPAWN_ATTEMPTS {
@@ -2825,24 +2824,7 @@ async fn start_tls_stream_proxy_with_retry(
         let proxy_port = frontend.drop_and_take_port();
         last_port = proxy_port;
 
-        let mut upstream = test_upstream("u-tls", "127.0.0.1", backend_port);
-        upstream.backend_tls_verify_server_cert = true;
-        upstream.backend_tls_server_ca_cert_path =
-            Some(ca_a_path.to_str().expect("utf-8 temp path").to_string());
-
-        let mut proxy = test_proxy("p-tcp-tls", "/unused");
-        proxy.listen_path = None;
-        proxy.listen_port = Some(proxy_port);
-        proxy.backend_scheme = Some(BackendScheme::Tcps);
-        proxy.dispatch_kind = DispatchKind::from(BackendScheme::Tcps);
-        proxy.upstream_id = Some("u-tls".to_string());
-
-        let mut config = GatewayConfig {
-            proxies: vec![proxy],
-            upstreams: vec![upstream.clone()],
-            loaded_at: UtcTimestamp::now(),
-            ..GatewayConfig::default()
-        };
+        let mut config = config_for_port(proxy_port);
         config.normalize_fields();
         let state = proxy_state_with_config(config);
 
@@ -2861,7 +2843,7 @@ async fn start_tls_stream_proxy_with_retry(
                     state.stream_listener_manager.shutdown_all().await;
                     continue;
                 }
-                return (state, upstream, proxy_port);
+                return (state, proxy_port);
             }
             Err(error) => {
                 last_error = format!(
@@ -2876,6 +2858,104 @@ async fn start_tls_stream_proxy_with_retry(
         "initial stream listener reconcile failed after {BIND_DROP_SPAWN_ATTEMPTS} \
          fresh-port attempts; last port {last_port}: {last_error}"
     );
+}
+
+/// [`start_stream_proxy_with_retry`] for a TCP+TLS proxy whose upstream trusts
+/// `ca_a_path`.
+async fn start_tls_stream_proxy_with_retry(
+    backend_port: u16,
+    ca_a_path: &std::path::Path,
+) -> (ProxyState, Upstream, u16) {
+    let mut upstream = test_upstream("u-tls", "127.0.0.1", backend_port);
+    upstream.backend_tls_verify_server_cert = true;
+    upstream.backend_tls_server_ca_cert_path =
+        Some(ca_a_path.to_str().expect("utf-8 temp path").to_string());
+
+    let (state, proxy_port) = start_stream_proxy_with_retry(|proxy_port| {
+        let mut proxy = test_proxy("p-tcp-tls", "/unused");
+        proxy.listen_path = None;
+        proxy.listen_port = Some(proxy_port);
+        proxy.backend_scheme = Some(BackendScheme::Tcps);
+        proxy.dispatch_kind = DispatchKind::from(BackendScheme::Tcps);
+        proxy.upstream_id = Some("u-tls".to_string());
+        GatewayConfig {
+            proxies: vec![proxy],
+            upstreams: vec![upstream.clone()],
+            loaded_at: UtcTimestamp::now(),
+            ..GatewayConfig::default()
+        }
+    })
+    .await;
+    (state, upstream, proxy_port)
+}
+
+/// An edit that turns a TCP proxy into an HTTP proxy must close its listener.
+/// Otherwise the port, which no configuration declares anymore, keeps relaying
+/// raw TCP to the backend of the new HTTP proxy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_proxy_that_becomes_http_closes_its_listener() {
+    for incremental in [false, true] {
+        let (state, _) = start_stream_proxy_with_retry(|proxy_port| {
+            let mut proxy = test_proxy("p-family", "/unused");
+            proxy.listen_path = None;
+            proxy.listen_port = Some(proxy_port);
+            proxy.backend_scheme = Some(BackendScheme::Tcp);
+            proxy.dispatch_kind = DispatchKind::from(BackendScheme::Tcp);
+            GatewayConfig {
+                proxies: vec![proxy],
+                loaded_at: UtcTimestamp::now(),
+                ..GatewayConfig::default()
+            }
+        })
+        .await;
+        assert_eq!(state.stream_listener_manager.active_binds().await.len(), 1);
+
+        let mut http = test_proxy("p-family", "/family");
+        http.updated_at = UtcTimestamp::now()
+            .checked_add(::time::SignedDuration::seconds(1))
+            .unwrap();
+        let outcome = if incremental {
+            state
+                .apply_incremental(IncrementalResult {
+                    added_or_modified_proxies: vec![http],
+                    removed_proxy_ids: vec![],
+                    added_or_modified_consumers: vec![],
+                    removed_consumer_ids: vec![],
+                    added_or_modified_plugin_configs: vec![],
+                    removed_plugin_config_ids: vec![],
+                    added_or_modified_upstreams: vec![],
+                    removed_upstream_ids: vec![],
+                    sequence_cursor: 0,
+                    poll_timestamp: UtcTimestamp::now(),
+                })
+                .await
+        } else {
+            let mut config = GatewayConfig {
+                proxies: vec![http],
+                loaded_at: UtcTimestamp::now(),
+                ..GatewayConfig::default()
+            };
+            config.normalize_fields();
+            state.update_config(config)
+        };
+        assert_eq!(outcome, ConfigApplyOutcome::Applied);
+
+        // A full reload reconciles the listeners in a spawned task.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !state
+            .stream_listener_manager
+            .active_binds()
+            .await
+            .is_empty()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the TCP listener outlived its proxy (incremental: {incremental})"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        state.stream_listener_manager.shutdown_all().await;
+    }
 }
 
 /// Regression test: an UPSTREAM-only TLS change must trigger stream listener

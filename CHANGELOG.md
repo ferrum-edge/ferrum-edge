@@ -171,6 +171,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not used again** and expire by their TTL, so expect more provider calls until
   the cache is warm. Gateways on the old and the new version do not use each
   other's entries.
+- **A TCP or UDP proxy that is edited into an HTTP proxy closes its old port
+  (#8234).** The reload looked only at the new version of the proxy and left the
+  listener running, on a port the configuration no longer declares, until
+  something else made the gateway reconcile its stream listeners, such as an
+  edit of another stream proxy. A TCP listener could relay new connections to the
+  backend of the new HTTP proxy, past its HTTP plugins. A listener now also
+  refuses new connections and sessions in the short time before it closes.
 
 ## [1.2.1] - 2026-12-23
 
