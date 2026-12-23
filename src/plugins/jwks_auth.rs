@@ -312,7 +312,7 @@ struct JwksProvider {
     /// compiled once at construction so the request path never rebuilds the
     /// audience/issuer sets per verification.
     validation: CompiledJwtValidation,
-    /// Tokens this provider already verified and admitted. Never shared with
+    /// Tokens this provider repeatedly verified and admitted. Never shared with
     /// another provider: an entry stands for this provider's whole policy.
     verified_tokens: VerifiedJwtCache,
     /// Claim values to forward as backend request headers for this provider.
@@ -2806,7 +2806,7 @@ where
 /// next candidate and, failing every one, to the generic 401.
 ///
 /// `cache_key` names the token in [`JwksProvider::verified_tokens`]. Only a
-/// token that passed all of the above is recorded there. Everything it passed
+/// token that passed all of the above can be retained there. Everything it passed
 /// is a function of the token, the key set, the provider's immutable policy,
 /// and the clock, so a hit re-reads the trusted key set (none once it is past
 /// its maximum stale age or withdrawn), requires that same set, and re-checks

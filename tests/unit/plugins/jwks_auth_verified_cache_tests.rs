@@ -104,6 +104,14 @@ async fn authenticate(plugin: &JwksAuth, bearer: &str) -> PluginResult {
     authenticate_ctx(plugin, &mut request(bearer)).await
 }
 
+/// A token is retained from its second verification on: present it twice.
+async fn authenticate_until_cached(plugin: &JwksAuth, bearer: &str) {
+    for cached in [false, true] {
+        assert_continue(authenticate(plugin, bearer).await);
+        assert_eq!(plugin.verified_token_cached_for_test(bearer), [cached]);
+    }
+}
+
 /// A JWKS endpoint whose document a test can replace.
 struct JwksEndpoint {
     server: wiremock::MockServer,
@@ -258,6 +266,7 @@ async fn a_hit_and_a_miss_produce_the_same_outcome() {
             status,
             "{name}: {miss:?}"
         );
+        assert_eq!(miss, outcome(&plugin, &token).await.0, "{name}");
         assert_eq!(
             plugin.verified_token_cached_for_test(&token),
             [true],
@@ -294,7 +303,7 @@ async fn a_changed_signature_is_refused_beside_a_cached_token() {
     let key = signing_key("k1");
     let plugin = inline_plugin(&key);
     let genuine = token(&key, json!({"sub": "alice"}));
-    assert_continue(authenticate(&plugin, &genuine).await);
+    authenticate_until_cached(&plugin, &genuine).await;
 
     let signature_start = genuine.rfind('.').expect("compact JWS") + 1;
     for offset in [0, 20, 50] {
@@ -306,7 +315,7 @@ async fn a_changed_signature_is_refused_beside_a_cached_token() {
         };
         let mut forged = genuine.clone();
         forged.replace_range(at..=at, replacement);
-        for _ in 0..2 {
+        for _ in 0..3 {
             assert_reject(authenticate(&plugin, &forged).await, Some(401));
             assert_eq!(plugin.verified_token_cached_for_test(&forged), [false]);
         }
@@ -328,7 +337,7 @@ async fn tokens_without_exp_and_refused_token_types_are_not_cached() {
 
     let unbounded = sign_exact(&key, &json!({"iss": ISSUER, "sub": "alice"}));
     let id_token = token(&key, json!({"sub": "alice", "at_hash": "abc"}));
-    for _ in 0..2 {
+    for _ in 0..3 {
         assert_continue(authenticate(&plugin, &unbounded).await);
         assert_eq!(plugin.verified_token_cached_for_test(&unbounded), [false]);
         assert_reject(authenticate(&plugin, &id_token).await, Some(401));
@@ -347,10 +356,10 @@ async fn a_replaced_or_removed_key_invalidates_a_cached_token() {
     let endpoint = JwksEndpoint::start(jwks_document(&[&key])).await;
     let (plugin, store) = remote_plugin(&endpoint).await;
     let token = token(&key, json!({"sub": "alice"}));
-    assert_continue(authenticate(&plugin, &token).await);
-    assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
+    authenticate_until_cached(&plugin, &token).await;
 
-    // The same document again.
+    // The same document again. One verification under the new key set restores
+    // the entry.
     store.fetch_keys().await.expect("refresh");
     assert_eq!(plugin.verified_token_cached_for_test(&token), [false]);
     assert_continue(authenticate(&plugin, &token).await);
@@ -385,7 +394,7 @@ async fn an_expired_key_set_refuses_a_cached_token() {
     let endpoint = JwksEndpoint::start(jwks_document(&[&key])).await;
     let (plugin, store) = remote_plugin(&endpoint).await;
     let token = token(&key, json!({"sub": "alice"}));
-    assert_continue(authenticate(&plugin, &token).await);
+    authenticate_until_cached(&plugin, &token).await;
 
     endpoint.publish(json!({"keys": []})).await;
     store.fetch_keys().await.expect_err("empty key set");
@@ -451,6 +460,7 @@ async fn a_cached_token_is_refused_once_it_expires() {
     let (token, expires_at) = loop {
         let expires_at = now() + 2;
         let token = token(&key, json!({"sub": "alice", "exp": expires_at}));
+        authenticate(&plugin, &token).await;
         let result = authenticate(&plugin, &token).await;
         if plugin.verified_token_cached_for_test(&token) == [true] {
             assert_continue(result);
@@ -471,6 +481,19 @@ fn key_set(key: &SigningKey) -> Arc<HashMap<String, CachedJwk>> {
         .expect("inline JWKS")
         .trusted_keys()
         .expect("inline keys are trusted")
+}
+
+/// Record a verified token as its second verification would.
+fn retain(
+    cache: &VerifiedJwtCache,
+    key: &TokenKey,
+    claims: &Arc<Value>,
+    keys: &Arc<HashMap<String, CachedJwk>>,
+    now: u64,
+) {
+    for _ in 0..2 {
+        cache.insert(key, claims, keys, now);
+    }
 }
 
 /// The boundary instants of `jsonwebtoken`: accepted while
@@ -504,7 +527,7 @@ fn a_hit_requires_the_time_window_with_the_verifier_leeway() {
         ),
     ] {
         let cache = VerifiedJwtCache::new(4, leeway);
-        cache.insert(&key, &Arc::new(claims.clone()), &keys, 1_500);
+        retain(&cache, &key, &Arc::new(claims.clone()), &keys, 1_500);
         for now in live {
             assert!(
                 cache.get(&key, &keys, now).is_some(),
@@ -532,7 +555,7 @@ fn a_hit_requires_the_same_key_set_instance() {
     let claims = Arc::new(json!({"exp": 2_000}));
     let cache = VerifiedJwtCache::new(4, 0);
 
-    cache.insert(&key, &claims, &first, 1_000);
+    retain(&cache, &key, &claims, &first, 1_000);
     assert!(cache.get(&key, &first, 1_000).is_some());
     assert!(cache.get(&key, &second, 1_000).is_none());
 
@@ -555,7 +578,7 @@ fn unusable_numeric_dates_are_not_cached() {
         json!({"exp": 2_000, "nbf": "1000"}),
     ] {
         let cache = VerifiedJwtCache::new(4, 0);
-        cache.insert(&key, &Arc::new(claims.clone()), &keys, 1_000);
+        retain(&cache, &key, &Arc::new(claims.clone()), &keys, 1_000);
         assert_eq!(cache.entries_for_test(), 0, "{claims}");
     }
 }
@@ -650,8 +673,10 @@ async fn a_cached_certificate_bound_token_still_needs_its_certificate() {
         ctx
     };
 
-    assert_continue(authenticate_ctx(&plugin, &mut present(Some(&certificate))).await);
-    assert_eq!(plugin.verified_token_cached_for_test(&token), [true]);
+    for cached in [false, true] {
+        assert_continue(authenticate_ctx(&plugin, &mut present(Some(&certificate))).await);
+        assert_eq!(plugin.verified_token_cached_for_test(&token), [cached]);
+    }
     assert_reject(
         authenticate_ctx(&plugin, &mut present(None)).await,
         Some(401),
@@ -685,7 +710,7 @@ fn retention_stays_inside_every_bound() {
     let cache = VerifiedJwtCache::new(4, 0);
     let small = claims_of(8);
     for serial in 0..MAX_ENTRIES + 500 {
-        cache.insert(&numbered_key(serial), &small, &keys, now);
+        retain(&cache, &numbered_key(serial), &small, &keys, now);
     }
     assert_eq!(cache.entries_for_test(), MAX_ENTRIES);
     assert!(cache.retained_bytes_for_test() <= MAX_RETAINED_BYTES);
@@ -703,20 +728,33 @@ fn retention_stays_inside_every_bound() {
             cache.get(&numbered_key(hot), &keys, now).is_some(),
             "evicted after {serial} one-time tokens"
         );
-        cache.insert(&numbered_key(1_000_000 + serial), &small, &keys, now);
+        retain(
+            &cache,
+            &numbered_key(1_000_000 + serial),
+            &small,
+            &keys,
+            now,
+        );
     }
 
     // Tokens of a replaced key set free their room at once.
     let rotated = key_set(&signing_key("k2"));
     let before = cache.entries_for_test();
-    cache.insert(&TokenKey::from_token("rotated"), &small, &rotated, now);
+    retain(
+        &cache,
+        &TokenKey::from_token("rotated"),
+        &small,
+        &rotated,
+        now,
+    );
     assert!(cache.entries_for_test() < before);
     drop(cache);
 
     // Large entries stop at the byte bound, and an oversized one is refused.
     let large = claims_of(MAX_ENTRY_BYTES - 2 * 1024);
     let cache = VerifiedJwtCache::new(4, 0);
-    cache.insert(
+    retain(
+        &cache,
         &TokenKey::from_token("oversized"),
         &claims_of(MAX_ENTRY_BYTES),
         &keys,
@@ -724,7 +762,7 @@ fn retention_stays_inside_every_bound() {
     );
     assert_eq!(cache.entries_for_test(), 0);
     for serial in 0..2 * MAX_RETAINED_BYTES / MAX_ENTRY_BYTES {
-        cache.insert(&numbered_key(serial), &large, &keys, now);
+        retain(&cache, &numbered_key(serial), &large, &keys, now);
     }
     assert!(cache.retained_bytes_for_test() <= MAX_RETAINED_BYTES);
     assert!(cache.retained_bytes_for_test() > MAX_RETAINED_BYTES - MAX_ENTRY_BYTES);
@@ -735,7 +773,7 @@ fn retention_stays_inside_every_bound() {
         .collect();
     let fill = |cache: &VerifiedJwtCache| {
         for serial in 0..MAX_RETAINED_BYTES / MAX_ENTRY_BYTES + 8 {
-            cache.insert(&numbered_key(serial), &large, &keys, now);
+            retain(cache, &numbered_key(serial), &large, &keys, now);
         }
     };
     caches.iter().for_each(fill);
@@ -758,6 +796,25 @@ fn retention_stays_inside_every_bound() {
     assert!(last.retained_bytes_for_test() > MAX_RETAINED_BYTES / 2);
 }
 
+/// Tokens that are used once leave nothing behind and displace nothing.
+#[test]
+fn a_token_is_retained_from_its_second_verification() {
+    let keys = key_set(&signing_key("k1"));
+    let cache = VerifiedJwtCache::new(4, 0);
+    let claims = claims_of(8);
+    let reused = TokenKey::from_token("reused");
+    cache.insert(&reused, &claims, &keys, 1_000);
+    assert!(cache.get(&reused, &keys, 1_000).is_none());
+    cache.insert(&reused, &claims, &keys, 1_000);
+    assert!(cache.get(&reused, &keys, 1_000).is_some());
+
+    for serial in 0..2 * MAX_ENTRIES {
+        cache.insert(&numbered_key(serial), &claims, &keys, 1_000);
+    }
+    assert_eq!(cache.entries_for_test(), 1);
+    assert!(cache.get(&reused, &keys, 1_000).is_some());
+}
+
 #[test]
 fn concurrent_inserts_and_lookups_keep_the_accounting_consistent() {
     let keys = key_set(&signing_key("k1"));
@@ -770,7 +827,7 @@ fn concurrent_inserts_and_lookups_keep_the_accounting_consistent() {
                 for serial in 0..2_000 {
                     let key = numbered_key(serial * (worker % 3 + 1));
                     if cache.get(&key, keys, 1_000).is_none() {
-                        cache.insert(&key, claims, keys, 1_000);
+                        retain(cache, &key, claims, keys, 1_000);
                     }
                 }
             });
@@ -789,7 +846,7 @@ async fn an_oversized_token_is_verified_but_not_cached() {
         &key,
         json!({"sub": "alice", "pad": "p".repeat(MAX_TOKEN_BYTES)}),
     );
-    for _ in 0..2 {
+    for _ in 0..3 {
         assert_continue(authenticate(&plugin, &token).await);
         assert_eq!(plugin.verified_token_cached_for_test(&token), [false]);
     }

@@ -4028,28 +4028,32 @@ async fn dpop_exact_proof_replay_is_rejected() {
 /// proof is per request: the same cached token needs a fresh one every time.
 #[tokio::test]
 async fn dpop_cached_token_still_needs_a_fresh_proof() {
-    // Two proofs for one access token; its `exp` has one-second resolution.
-    let (first, second, jwks) = loop {
+    // Three proofs for one access token; its `exp` has one-second resolution.
+    let (first, second, third, jwks) = loop {
         let (first, jwks) = build_dpop_fixture("dpop-cached-1");
         let (second, _) = build_dpop_fixture("dpop-cached-2");
-        if first.access_token == second.access_token {
-            break (first, second, jwks);
+        let (third, _) = build_dpop_fixture("dpop-cached-3");
+        if first.access_token == third.access_token {
+            break (first, second, third, jwks);
         }
     };
     let plugin = dpop_plugin(&jwks, "dpop-cached-token");
     let consumer_index = ConsumerIndex::new(&[]);
 
-    let mut accepted = dpop_ctx(&first);
-    assert_continue(plugin.authenticate(&mut accepted, &consumer_index).await);
-    assert_eq!(
-        plugin.verified_token_cached_for_test(&first.access_token),
-        [true]
-    );
+    // The second verification of a token is the one that retains it.
+    for (fixture, cached) in [(&first, false), (&second, true)] {
+        let mut accepted = dpop_ctx(fixture);
+        assert_continue(plugin.authenticate(&mut accepted, &consumer_index).await);
+        assert_eq!(
+            plugin.verified_token_cached_for_test(&fixture.access_token),
+            [cached]
+        );
+    }
 
     let mut without_proof = dpop_ctx(&first);
     without_proof.headers.remove("dpop");
     let mut replayed = dpop_ctx(&first);
-    let mut other_target = dpop_ctx(&second);
+    let mut other_target = dpop_ctx(&third);
     other_target
         .headers
         .insert("host".to_string(), "other.example.com".to_string());
@@ -4060,7 +4064,7 @@ async fn dpop_cached_token_still_needs_a_fresh_proof() {
         );
     }
 
-    let mut fresh = dpop_ctx(&second);
+    let mut fresh = dpop_ctx(&third);
     assert_continue(plugin.authenticate(&mut fresh, &consumer_index).await);
 }
 

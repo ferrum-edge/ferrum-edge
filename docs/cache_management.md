@@ -267,9 +267,9 @@ at construction without disclosing credentials.
 
 ### JWKS Verified-Token Cache
 
-**What it stores:** For each `jwks_auth` provider, the verified claims of tokens whose signature that provider already checked, keyed by the SHA-256 of the whole token. It skips only the repeated signature check; [plugins.md](plugins.md#jwks_auth) (**Repeated tokens**) lists what every request still evaluates. Rejected tokens are never stored, so a caller without a validly signed token cannot fill it.
+**What it stores:** For each `jwks_auth` provider, the verified claims of tokens whose signature that provider checked at least twice, keyed by the SHA-256 of the whole token. A token that is used once is not stored; a fixed 32 KiB table of token fingerprints recognizes the second use. It skips only the repeated signature check; [plugins.md](plugins.md#jwks_auth) (**Repeated tokens**) lists what every request still evaluates. Rejected tokens are never stored, so a caller without a validly signed token cannot fill it.
 
-**Default limits:** 4,096 entries and 8 MiB per provider, 32 KiB per entry, and tokens up to 8 KiB. All providers in the process share a further 64 MiB budget; a provider may always retain its first 128 KiB, so the process total stays below 64 MiB plus 128 KiB per provider. A provider that has verified no token allocates nothing.
+**Default limits:** 4,096 entries and 8 MiB per provider, 32 KiB per entry, and tokens up to 8 KiB. All providers in the process share a further 64 MiB budget; a provider may always retain its first 128 KiB, so with its fingerprint table the process total stays below 64 MiB plus 160 KiB per provider. A provider that has verified no token allocates nothing.
 
 **Config fields:** None. The limits are fixed.
 

@@ -13,7 +13,9 @@
 //!
 //! Anything else is a miss, the caller runs the full verification, and that
 //! answer is final. A rejected token is never recorded, so a caller without a
-//! validly signed token can neither fill the cache nor evict from it.
+//! validly signed token can neither fill the cache nor evict from it. A token
+//! is retained from its second verification on: one that is used once would
+//! only cost the memory, and the eviction work, of an entry nobody reads.
 //!
 //! An instance belongs to one provider of one plugin generation. Its issuer,
 //! audience, leeway, and token-type policy are immutable for that lifetime,
@@ -22,7 +24,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use dashmap::DashMap;
@@ -47,6 +49,9 @@ pub const MAX_PROCESS_RETAINED_BYTES: usize = 64 * 1024 * 1024;
 /// Bytes a provider may retain even when other providers hold the whole
 /// process budget, so an idle route cannot disable the cache for a busy one.
 pub const GUARANTEED_BYTES: usize = 128 * 1024;
+
+/// Slots of the table that recognizes a token's second verification (32 KiB).
+const FINGERPRINT_SLOTS: usize = 8192;
 
 /// Entries one insert may examine while it makes room.
 const EVICTION_WORK_LIMIT: usize = 16;
@@ -129,6 +134,10 @@ pub struct VerifiedJwtCache {
     entries: OnceLock<DashMap<TokenKey, Entry>>,
     shard_amount: usize,
     leeway: i64,
+    /// Fingerprints of recently verified tokens, one per slot. Built like
+    /// `entries`. Lossy by design: it decides only whether to retain a token,
+    /// so a collision costs one more verification or one more entry.
+    fingerprints: OnceLock<Box<[AtomicU32]>>,
     /// Held by every map mutation and only ever through `try_lock`: a
     /// contended insert is skipped, and a lookup never touches it.
     evictor: Mutex<Evictor>,
@@ -144,6 +153,7 @@ impl VerifiedJwtCache {
             // Unrepresentable is unreachable for an admitted configuration; no
             // leeway is the strict reading.
             leeway: i64::try_from(leeway_secs).unwrap_or(0),
+            fingerprints: OnceLock::new(),
             evictor: Mutex::new(Evictor::default()),
         }
     }
@@ -174,11 +184,25 @@ impl VerifiedJwtCache {
         Some(Arc::clone(&entry.claims))
     }
 
+    /// Whether the token behind `key` was verified here recently. It was from
+    /// now on.
+    fn verified_before(&self, key: &TokenKey) -> bool {
+        let fingerprints = self
+            .fingerprints
+            .get_or_init(|| (0..FINGERPRINT_SLOTS).map(|_| AtomicU32::new(0)).collect());
+        let [a, b, c, d, e, f, g, h, ..] = *key.digest();
+        let slot = u32::from_le_bytes([a, b, c, d]) as usize % FINGERPRINT_SLOTS;
+        let fingerprint = u32::from_le_bytes([e, f, g, h]);
+        fingerprints
+            .get(slot)
+            .is_some_and(|slot| slot.swap(fingerprint, Ordering::Relaxed) == fingerprint)
+    }
+
     /// Record that `verified_by` verified the token behind `key`.
     ///
-    /// Best effort. A token without a usable `exp`, an oversized entry, a
-    /// concurrent insert, and a full cache whose next entries are all in use
-    /// each leave the token uncached.
+    /// Best effort. The first verification of a token, one without a usable
+    /// `exp`, an oversized entry, a concurrent insert, and a full cache whose
+    /// next entries are all in use each leave the token uncached.
     pub fn insert(
         &self,
         key: &TokenKey,
@@ -186,6 +210,9 @@ impl VerifiedJwtCache {
         verified_by: &Arc<KeySet>,
         now_unix: u64,
     ) {
+        if !self.verified_before(key) {
+            return;
+        }
         let Ok(now) = i64::try_from(now_unix) else {
             return;
         };

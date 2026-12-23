@@ -9,10 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **`jwks_auth` no longer repeats the signature check for a token it already
-  verified.** Each provider keeps a bounded record of verified tokens (4,096
-  entries and 8 MiB per provider, 64 MiB for the process beyond a small floor
-  per provider), so a client that reuses its token costs less CPU per request.
+- **`jwks_auth` no longer repeats the signature check for a token that keeps
+  coming back.** Each provider keeps a bounded record of the tokens it verified
+  at least twice (4,096 entries and 8 MiB per provider, 64 MiB for the process
+  beyond a small floor per provider), so a client that reuses its token costs
+  less CPU per request.
   What is accepted does not change: a JWKS refresh, rotation, or withdrawal, a
   key set past `jwks_max_stale_seconds`, `exp`, `nbf`, scopes, roles, the
   certificate binding, and the DPoP proof all still apply to every request.
