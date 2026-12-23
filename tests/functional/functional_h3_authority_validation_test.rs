@@ -293,7 +293,7 @@ pub(super) fn h3_data_payload(raw: &[u8]) -> Vec<u8> {
     body
 }
 
-fn decode_h3_varint(raw: &[u8], offset: &mut usize) -> Option<u64> {
+pub(super) fn decode_h3_varint(raw: &[u8], offset: &mut usize) -> Option<u64> {
     let first = *raw.get(*offset)?;
     let width = 1usize << (first >> 6);
     if raw.len().saturating_sub(*offset) < width {

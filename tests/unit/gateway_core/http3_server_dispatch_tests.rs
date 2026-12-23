@@ -6620,7 +6620,7 @@ fn h3_stream_credit_bound_never_cancels_an_opened_request_stream() {
 
     let poll_open = compact_code(source_region(
         client,
-        "impl h3::quic::OpenStreams<bytes::Bytes> for H3BackendOpenStreams {",
+        "impl h3::quic::OpenStreams<H3BackendData> for H3BackendOpenStreams {",
         "\n}\n",
     ));
     assert!(

@@ -1618,7 +1618,8 @@ whose upload is still open; authenticated streams are also bounded by
 per-direction *idle* bound on writing the request body to the backend. HTTP-family
 uploads arm it in the gateway-owned upload pump (H1/H2/reqwest and native gRPC;
 three HTTP/2 uploads are bounded inside hyper instead, see below)
-or on each native-H3 `send_data`/`finish` — streaming uploads through their body
+or on each native-H3 `send_data`/`finish`, where it starts again for every client
+chunk of a [merged batch](http3.md#upload-batching) — streaming uploads through their body
 adapter, and buffered uploads (retries, body-processing policy, retry replays)
 by handing the collected buffer to the same pump in bounded slices. `0` disables
 the write bound. Because the bound is idle rather than total, a buffered body is

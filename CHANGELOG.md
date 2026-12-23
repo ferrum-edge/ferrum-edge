@@ -91,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resources that belong together in one `POST /batch` or API spec, or use
   `?apply=async` on all but the last request. See
   [How soon an admin write reaches the data planes](docs/cp_dp_mode.md#how-soon-an-admin-write-reaches-the-data-planes).
+- **Streamed uploads to an HTTP/3 backend use fewer, larger DATA frames.** The
+  gateway merges small request chunks that an HTTP/3 or HTTP/2 client has already
+  delivered, up to 16 KiB, instead of relaying each QUIC packet or body frame on
+  its own. It never waits for more data, so a small interactive message is still
+  relayed at once. See [Upload batching](docs/http3.md#upload-batching).
 
 ## [1.2.1] - 2026-12-23
 
