@@ -474,6 +474,11 @@ fn signal_owned_group(child: &mut Child) -> Result<(), io::Error> {
     // exited. This does not dereference memory.
     if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
         let error = io::Error::last_os_error();
+        if may_be_zombie_only_group(&error) {
+            // Nothing is left to signal. `wait_until_owned_group_gone` still
+            // has to see the group disappear before cleanup counts as proven.
+            return Ok(());
+        }
         if error.raw_os_error() != Some(libc::ESRCH) {
             return Err(error);
         }
@@ -490,6 +495,17 @@ fn signal_owned_group(child: &mut Child) -> Result<(), io::Error> {
     Ok(())
 }
 
+/// Whether a failed `kill(-pgid, _)` can mean that every member left in the
+/// group is a zombie waiting for its parent (often init) to reap it.
+///
+/// macOS skips zombies when it looks for members to signal, and reports EPERM
+/// when it finds no other. Linux counts them and succeeds, so EPERM there is
+/// always a real refusal.
+#[cfg(unix)]
+fn may_be_zombie_only_group(error: &io::Error) -> bool {
+    cfg!(target_vendor = "apple") && error.raw_os_error() == Some(libc::EPERM)
+}
+
 /// Poll until `kill(-pgid, 0)` is ESRCH, proving the group has no remaining
 /// members (live or zombie). Signal 0 never kills a reused PID; a reuse that
 /// collides with this pgid fails closed as a timeout rather than signalling
@@ -504,7 +520,9 @@ fn wait_until_owned_group_gone(pgid: i32, deadline: Instant) -> Result<(), io::E
             if error.raw_os_error() == Some(libc::ESRCH) {
                 return Ok(());
             }
-            return Err(error);
+            if !may_be_zombie_only_group(&error) {
+                return Err(error);
+            }
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -551,5 +569,66 @@ fn reap_direct_child_until(child: &mut Child, deadline: Instant) -> Result<(), i
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => return Ok(()),
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    /// A killed process group in which `leader` and `member` are both zombies.
+    /// This process is their parent, so they stay zombies until it reaps them.
+    fn killed_group() -> (Child, Child) {
+        let spawn = |pgid| {
+            Command::new("sleep")
+                .arg("30")
+                .process_group(pgid)
+                .spawn()
+                .expect("spawn sleep")
+        };
+        let leader = spawn(0);
+        let pgid = leader.id() as i32;
+        let member = spawn(pgid);
+        // Safety: the group holds only the two children spawned above.
+        assert_eq!(unsafe { libc::kill(-pgid, libc::SIGKILL) }, 0);
+        for child in [&leader, &member] {
+            let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+            // Safety: `info` is a valid out pointer. WNOWAIT waits for the
+            // child to die and leaves it unreaped.
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id() as libc::id_t,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            assert_eq!(waited, 0, "{}", io::Error::last_os_error());
+        }
+        (leader, member)
+    }
+
+    #[test]
+    fn cleanup_waits_for_a_zombie_descendant_to_be_reaped() {
+        let (mut leader, mut member) = killed_group();
+        let reaper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            member.wait().expect("reap member");
+        });
+        let cleanup = terminate_owned_tree(&mut leader);
+        reaper.join().expect("reaper");
+        cleanup.expect("a zombie is not a failed cleanup");
+    }
+
+    #[test]
+    fn a_zombie_that_is_never_reaped_leaves_cleanup_unproven() {
+        let (mut leader, mut member) = killed_group();
+        leader.wait().expect("reap leader");
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let error = wait_until_owned_group_gone(leader.id() as i32, deadline)
+            .expect_err("the group still has a member");
+        member.wait().expect("reap member");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     }
 }
