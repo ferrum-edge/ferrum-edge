@@ -27,7 +27,7 @@ crate `README.md` so the repository diff check passes).
 
 | ID | Title | Retired with | Record |
 |---|---|---|---|
-| 001 | frame: drain buffered bytes before propagating QUIC connection error | h3 0.0.9 (decode-before-poll, hyperium/h3#344) | [`_retired/001-recv-frame-drain-on-quic-close/STATUS.md`](_retired/001-recv-frame-drain-on-quic-close/STATUS.md) |
+| 001 | frame: drain buffered bytes before propagating QUIC connection error | h3 0.0.9 (decode-before-poll, hyperium/h3#344 and #400) | [`_retired/001-recv-frame-drain-on-quic-close/STATUS.md`](_retired/001-recv-frame-drain-on-quic-close/STATUS.md) |
 | 006 | headers: refuse repeated pseudo-headers, late pseudo-headers, and repeated `host` | h3 0.0.9 (hyperium/h3#395, #359) | [`_retired/006-reject-malformed-pseudo-header-sections/STATUS.md`](_retired/006-reject-malformed-pseudo-header-sections/STATUS.md) |
 
 ## Conventions

@@ -136,6 +136,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process (default 64 MiB); `0` turns this off for every instance, including
   the one mesh mode generates. See **Repeated tokens** in
   [`jwks_auth`](docs/plugins.md#jwks_auth).
+- **The support policy says when a minor release may refuse a configuration.** It
+  reserved every tighter check for a major release. A minor release may now refuse
+  a value that earlier releases ignored, misread or handled unsafely, or that
+  exceeds a new protective limit. A value that worked as documented still keeps
+  working until a major release. See
+  [Tighter validation](docs/support_policy.md#tighter-validation).
 
 ### Fixed
 

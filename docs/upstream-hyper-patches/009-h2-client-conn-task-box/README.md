@@ -6,11 +6,11 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: hyper 1.13.1 and main still store `ConnTask` inline in `H2ClientFuture`, so every per-request future is at least as large as the connection task, and no upstream thread covers it; hyperium accepts only human-written reports, so it stays unfiled until a maintainer writes one.
+
+Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
 Owner: Ferrum Edge maintainers. The change has no Ferrum-specific surface and
-is suitable for upstream as it stands; an issue draft is at the end of this
-file.
+is suitable for upstream as it stands.
 
 ## The problem
 
@@ -118,20 +118,8 @@ Drop the patch's hunks from the vendored copy, the inventory row, the lifecycle
 entry and this directory, remove it from `series` and from the reconstruction
 verifier, then regenerate `vendor/VENDOR_INTEGRITY.sha256`.
 
-## Upstream issue draft
+## Upstream report
 
-**Title:** HTTP/2 client: per-request `H2ClientFuture` is sized by the connection task
-
-`H2ClientFuture` has three variants: `Pipe` and `Send` are spawned per request,
-`Task` once per connection. `Task` holds `ConnTask<T, B>` inline, which owns
-the h2 `Connection`, so every `Pipe` and `Send` future an executor receives is
-at least that large. One measured case: a tokio-rustls transport, a small
-streaming body and hyper-util's `TokioExecutor`, where the enum is 2,528 bytes
-and its largest per-request variant 368. With tokio that is a 2.5 KiB task
-allocation and copy per spawned future, for a few hundred bytes of state.
-
-Boxing the connection task (`Task { task: Pin<Box<ConnTask<T, B>>> }`) costs
-one allocation per connection and makes the enum as large as its largest
-per-request variant wherever the connection task was the largest. It needs no API change: the type lives in a private
-module and reaches executors only through the sealed `Http2ClientConnExec`
-bound, so its layout is not part of the public API.
+hyperium accepts only
+[human-written](../../dependency-policy.md#deliberate-fork-policy-and-sla)
+issue text, so this directory has no draft.

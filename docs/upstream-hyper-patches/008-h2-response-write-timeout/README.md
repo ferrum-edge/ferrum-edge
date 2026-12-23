@@ -6,8 +6,12 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: hyper main has no bound for a response that waits for client window; the open issues hyperium/hyper#4228 and hyperium/hyper#3121 cover it.
+
+Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Upstream threads:
+[hyperium/hyper#4228](https://github.com/hyperium/hyper/issues/4228),
+[hyperium/hyper#3121](https://github.com/hyperium/hyper/issues/3121).
 Owner: Ferrum Edge maintainers. It follows up the slow-read bound of Ferrum PR
 [#6998](https://github.com/ferrum-edge/ferrum-edge/pull/6998), which left
 HTTP/2 flow-control stalls out of scope and named this patch series as the

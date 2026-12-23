@@ -11,8 +11,8 @@ with `H3_MESSAGE_ERROR` before the application sees the request.
 ## Why this is a bug
 
 `:protocol` values come from the HTTP Upgrade Token Registry (RFC 8441 §4,
-reused by RFC 9220 §3 and RFC 9298 §3). RFC 9110 §7.8 says: "A protocol-name
-token is case-insensitive" and recipients SHOULD use case-insensitive
+reused by RFC 9220 §3 and RFC 9298 §3). RFC 9110 §16.7 says that a protocol-name
+token is case-insensitive, and §7.8 that recipients SHOULD use case-insensitive
 comparison when matching protocol names. The `h2` crate's Extended CONNECT
 path hands the token to the application unmodified, so HTTP/2 servers built on
 `hyper` accept the mixed-case token while HTTP/3 servers built on `h3` reset

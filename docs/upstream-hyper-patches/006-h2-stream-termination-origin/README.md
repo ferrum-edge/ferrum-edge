@@ -6,8 +6,11 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: hyper 1.13.1 and h2 0.4.21 drop a pending HTTP/2 service future without saying who ended the stream; the open issue hyperium/hyper#4311 covers it.
+
+Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Upstream threads:
+[hyperium/hyper#4311](https://github.com/hyperium/hyper/issues/4311).
 Owner: Ferrum Edge maintainers. Part of Ferrum issue
 [#6768](https://github.com/ferrum-edge/ferrum-edge/issues/6768). It needs
 [h2 patch 004](../../upstream-h2-patches/004-reset-origin/README.md) and

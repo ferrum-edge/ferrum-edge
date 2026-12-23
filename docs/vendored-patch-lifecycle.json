@@ -79,22 +79,22 @@
       "reason": "PostgreSQL and MySQL verify-ca waive the hostname check, so a configured root CA must be the only trust anchor (upstream adds it to the bundled public roots), and the verify-ca WebPKI verifier must be built with the selected crypto provider (the provider-less builder panics when both ring and aws-lc-rs are compiled in without a process default).",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
-        "github_repo": "launchbadge/sqlx",
+        "github_repo": "transact-rs/sqlx",
         "pr_number": null,
         "issue_number": null,
         "fork_ref": null
       },
       "reaffirmation": {
-        "date": "2026-11-20",
-        "owner": "Ferrum Edge maintainers",
-        "reason": "Re-checked against SQLx 0.9.1, which still adds a configured root CA to the bundled public roots and still builds the verify-ca verifier without the selected crypto provider; verify-ca's issuer check depends on the exclusive root CA, so the fork stays until a compatible SQLx release carries both."
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "SQLx 0.9.1 is still the newest release and still adds a configured root CA to the bundled public roots; transact-rs/sqlx#4553 (merged 2026-12-17, not released) makes a configured root CA exclusive, so the fork stays until the next SQLx release."
       },
       "retirement": {
-        "trigger": "A compatible SQLx release treats a configured root CA as exclusive and builds the verify-ca WebPKI verifier with the selected crypto provider while retaining certificate chain, validity, and handshake signature verification.",
+        "trigger": "The next SQLx release (the first with transact-rs/sqlx#4553) treats a configured root CA as exclusive and builds the verify-ca WebPKI verifier with the selected crypto provider while retaining certificate chain, validity, and handshake signature verification.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",
-          "notes": null
+          "notes": "transact-rs/sqlx#4553 merged 2026-12-17; no SQLx release contained it as of 2026-12-23 (newest: 0.9.1)."
         }
       },
       "regression_tests": [
@@ -116,18 +116,22 @@
       "reason": "Upstream sqlx-core constructs rustls::crypto::{ring,aws_lc_rs}::default_provider() directly and ignores CryptoProvider::get_default(), bypassing Ferrum's pinned key-exchange group order (X25519 first on ordinary builds, secp256r1 first on fips builds) and CPU-selected record-layer suites on PostgreSQL and MySQL TLS handshakes (#8098).",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
-        "github_repo": "launchbadge/sqlx",
+        "github_repo": "transact-rs/sqlx",
         "pr_number": null,
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "SQLx 0.9.1 is still the newest release and still builds its own rustls provider; transact-rs/sqlx#4553 (merged 2026-12-17, not released) adds `AnyConnectOptions::rustls_config`, which can replace this patch, so the fork stays until the next SQLx release."
+      },
       "retirement": {
-        "trigger": "A compatible SQLx release ships transact-rs/sqlx#4553, whose AnyConnectOptions::rustls_config lets Ferrum pass a ClientConfig built from its own provider to PostgreSQL and MySQL connections. SQLx deliberately does not read CryptoProvider::get_default(), which rustls 0.24 deletes, so this patch must also be gone before Ferrum moves to rustls 0.24.",
+        "trigger": "The next SQLx release ships transact-rs/sqlx#4553, whose AnyConnectOptions::rustls_config lets Ferrum pass a ClientConfig built from its own provider to PostgreSQL and MySQL connections. SQLx deliberately does not read CryptoProvider::get_default(), which rustls 0.24 deletes, so this patch must also be gone before Ferrum moves to rustls 0.24.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",
-          "notes": "transact-rs/sqlx#4553 merged 2026-12-17; no SQLx release contained it as of 2026-12-21 (newest: 0.9.1)."
+          "notes": "transact-rs/sqlx#4553 merged 2026-12-17; no SQLx release contained it as of 2026-12-23 (newest: 0.9.1)."
         }
       },
       "regression_tests": [
@@ -185,10 +189,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "seanmonstar/reqwest",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 2423,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "reqwest 0.13.5 and main fall back only to AWS-LC; the open issue seanmonstar/reqwest#2423 and the open third-party pull request seanmonstar/reqwest#3068 ask for other ways to choose the provider."
+      },
       "retirement": {
         "trigger": "Reqwest ships a provider-neutral selectable fallback, or Ferrum retires the vendored crate.",
         "co_retirement_group": null,
@@ -218,10 +226,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "seanmonstar/reqwest",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 2955,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "reqwest 0.13.5 and main hide the destination from connector layers and seal `Conn`; the open issue seanmonstar/reqwest#2955 and the open third-party pull request seanmonstar/reqwest#3156 cover it."
+      },
       "retirement": {
         "trigger": "Reqwest exposes a connection-lifecycle/admission hook, or un-seals the connector connection type so a connector_layer can own a drop guard for the connection's lifetime.",
         "co_retirement_group": "reqwest-connection-admission",
@@ -254,7 +266,11 @@
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "The reqwest owner declined to expose the file descriptor in seanmonstar/reqwest#1330 (closed as out of scope), so this patch stays with patch 003; the open issue seanmonstar/reqwest#2403 asks for a write timeout in reqwest itself."
+      },
       "retirement": {
         "trigger": "Reqwest exposes a connection-lifecycle hook that carries the connection socket, or un-seals the connector connection type so a connector_layer can read it. Retires together with reqwest-003-connection-admission-hook, whose trait this extends.",
         "co_retirement_group": "reqwest-connection-admission",
@@ -280,7 +296,7 @@
       "docs_path": "docs/upstream-h3-patches/002-extended-connect-websocket-protocol/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "h3 0.0.9 ships Protocol::WEBSOCKET (RFC 9220) but matches :protocol tokens byte-exactly, so a mixed-case websocket or connect-udp token is reset with H3_MESSAGE_ERROR; RFC 9110 section 7.8 makes protocol-name tokens case-insensitive. The patch keeps ASCII-case-insensitive Protocol::from_str for every registered token.",
+      "reason": "h3 0.0.9 ships Protocol::WEBSOCKET (RFC 9220) but matches :protocol tokens byte-exactly, so a mixed-case websocket or connect-udp token is reset with H3_MESSAGE_ERROR; a protocol-name token is case-insensitive (RFC 9110 section 16.7) and recipients should compare it that way (section 7.8). The patch keeps ASCII-case-insensitive Protocol::from_str for every registered token.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h3",
@@ -288,7 +304,11 @@
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "h3 0.0.9 and main (059daa9) still compare `:protocol` tokens byte for byte, and no upstream thread covers it; hyperium accepts only human-written reports, so it stays unfiled until a maintainer writes one."
+      },
       "retirement": {
         "trigger": "Upstream h3 parses :protocol tokens ASCII-case-insensitively and patches 003/004/005/007 are also retired.",
         "co_retirement_group": "h3-all",
@@ -317,12 +337,16 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h3",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 386,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "h3 0.0.9 and main (059daa9) have no way to read trailers that are buffered before the stream ends, and no upstream thread covers that; the open issue hyperium/h3#386 covers only the assertion that this patch turns into an error. Hyperium accepts only human-written reports, so it stays unfiled until a maintainer writes one."
+      },
       "retirement": {
-        "trigger": "Upstream files and merges the API and patches 002/004/005/007 are also retired.",
+        "trigger": "An h3 release has an equivalent API and patches 002/004/005/007 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -348,12 +372,16 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h3",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 350,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "h3 0.0.9 and main (059daa9) have no `STOP_SENDING` watch that works without exclusive access to the send stream; the open issue hyperium/h3#350 covers it, but the `&mut self` method of the open third-party pull request hyperium/h3#404 would not replace this patch."
+      },
       "retirement": {
-        "trigger": "Upstream files and merges the API and patches 002/003/005/007 are also retired.",
+        "trigger": "An h3 release has an equivalent `&self` + `'static` watch (hyperium/h3#404 as proposed does not qualify: its method takes `&mut self`) and patches 002/003/005/007 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -458,10 +486,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h3",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 361,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "h3-quinn 0.0.12 and main (059daa9) still hold the `stop_sending` code back until the outstanding read completes; the open issue hyperium/h3#361 describes exactly this."
+      },
       "retirement": {
         "trigger": "h3-quinn ships a release whose stop_sending applies the requested code immediately (or on drop) while a read is in flight, and patch 002 is also retired.",
         "co_retirement_group": "h3-quinn-all",
@@ -490,10 +522,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h3",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 350,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "h3-quinn 0.0.12 and main (059daa9) have no `STOP_SENDING` watch that works without exclusive access to the send stream; the open issue hyperium/h3#350 covers it, but the `&mut self` method of the open third-party pull request hyperium/h3#404 would not replace this patch."
+      },
       "retirement": {
         "trigger": "h3-quinn ships a release with an equivalent watch and patch 001 is also retired.",
         "co_retirement_group": "h3-quinn-all",
@@ -553,10 +589,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "snapview/tungstenite-rs",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 591,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "tungstenite 0.30.0 and main still return `MessageTooLong` for both the frame limit and the message limit and check the frame size before they reject an unexpected continuation (snapview/tungstenite-rs#591), and still fail a `101` without a selected subprotocol and read only the first offer line (snapview/tungstenite-rs#592); both issues are ours and open."
+      },
       "retirement": {
         "trigger": "Upstream ships equivalent frame-vs-message capacity attribution, or the gateway no longer needs distinct policy reasons.",
         "co_retirement_group": null,
@@ -583,10 +623,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "snapview/tungstenite-rs",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 448,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "tungstenite 0.30.0 and main always queue a Pong for a received Ping, with no opt-out; the open issue snapview/tungstenite-rs#448 asks for one."
+      },
       "retirement": {
         "trigger": "Upstream ships equivalent default-true auto-Pong opt-out, or the gateway no longer needs transparent Ping/Pong.",
         "co_retirement_group": null,
@@ -618,7 +662,11 @@
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "tungstenite 0.30.0 and main hide non-final fragments from the caller and have no count or time limit for an incomplete message; the open third-party pull request snapview/tungstenite-rs#371 proposes frame passthrough."
+      },
       "retirement": {
         "trigger": "Upstream ships an equivalent pre-reassembly fragment hook and independent incomplete-message count/duration bounds.",
         "co_retirement_group": "tungstenite-fragment-accounting",
@@ -646,10 +694,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "snapview/tungstenite-rs",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 591,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "tungstenite 0.30.0 and main still return `MessageTooLong` for both the frame limit and the message limit and check the frame size before they reject an unexpected continuation (snapview/tungstenite-rs#591), and still fail a `101` without a selected subprotocol and read only the first offer line (snapview/tungstenite-rs#592); both issues are ours and open."
+      },
       "retirement": {
         "trigger": "Upstream rejects unexpected continuation state before caller frame-size policy, or the gateway no longer needs distinct protocol-vs-capacity attribution.",
         "co_retirement_group": null,
@@ -677,10 +729,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "snapview/tungstenite-rs",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 592,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "tungstenite 0.30.0 and main still return `MessageTooLong` for both the frame limit and the message limit and check the frame size before they reject an unexpected continuation (snapview/tungstenite-rs#591), and still fail a `101` without a selected subprotocol and read only the first offer line (snapview/tungstenite-rs#592); both issues are ours and open."
+      },
       "retirement": {
         "trigger": "Upstream accepts a 101 without a selected subprotocol and reads the offer from every Sec-WebSocket-Protocol field line.",
         "co_retirement_group": null,
@@ -743,7 +799,11 @@
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "tungstenite 0.30.0 and main hide non-final fragments from the caller and have no count or time limit for an incomplete message; the open third-party pull request snapview/tungstenite-rs#371 proposes frame passthrough."
+      },
       "retirement": {
         "trigger": "Upstream ships the equivalent delegator alongside the tungstenite hook.",
         "co_retirement_group": "tungstenite-fragment-accounting",
@@ -771,16 +831,20 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "algesten/dimpl",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 235,
         "fork_ref": "37bb0fa83f4167420729de5ea71c61852f82e9ed"
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "dimpl 0.9.0 and the 0.10.0 tag still take one local certificate and keep its private key in a plain `Vec<u8>`; the certificate chain is filed as algesten/dimpl#235, and key clearing follows after it."
+      },
       "retirement": {
         "trigger": "Upstream ships compatible full-chain DTLS 1.2/1.3 transport, peer-chain output, and drop-time key zeroization on all ownership paths.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "failed",
-          "notes": "Reviewed 2026-11-10: registry dimpl 0.8.0 (already resolved as the strict_dimpl dev-dependency) and 0.9.0 (newest upstream tag) still take one DER certificate in DtlsCertificate, serialize a one-entry certificate_list in DTLS 1.2 and 1.3, and keep the private key in a cloneable plain Vec<u8> with no zeroization. The retirement trigger is not met; see the patch README's Upstream re-audit section."
+          "notes": "Reviewed 2026-11-10: registry dimpl 0.8.0 (already resolved as the strict_dimpl dev-dependency) and 0.9.0 (newest upstream tag) still take one DER certificate in DtlsCertificate, serialize a one-entry certificate_list in DTLS 1.2 and 1.3, and keep the private key in a cloneable plain Vec<u8> with no zeroization. Reviewed 2026-12-23: the 0.10.0 tag (not on crates.io) depends on zeroize and clears exported keying material and generated signing keys, but DtlsCertificate is unchanged. The retirement trigger is not met; see the patch README's Upstream re-audit section."
         }
       },
       "regression_tests": [
@@ -801,19 +865,31 @@
       "owner_github": "jeremyjpj0916",
       "reason": "Every dimpl client ClientHello offers RFC 5764 use_srtp with no way to omit it; DTLS servers without SRTP profiles (pion/dtls, wolfSSL 5.7.2 defaults) reject it, so backend_scheme: dtls cannot reach them (#7646).",
       "upstream": {
-        "filing": "deliberate_fork_unfiled",
+        "filing": "filed",
         "github_repo": "algesten/dimpl",
-        "pr_number": null,
-        "issue_number": null,
+        "pr_number": 232,
+        "issue_number": 229,
         "fork_ref": "37bb0fa83f4167420729de5ea71c61852f82e9ed"
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "A dimpl release Ferrum can adopt lets a client omit use_srtp (for example an accepted empty srtp_profiles list or an explicit switch).",
+        "trigger": "Ferrum adopts a dimpl release that contains algesten/dimpl#232 (0.10.0 or later), where an empty srtp_profiles list omits use_srtp.",
         "co_retirement_group": null,
         "compatible_release_test": {
-          "status": "failed",
-          "notes": "Reviewed 2026-12-14: registry dimpl 0.9.0 and upstream main still add use_srtp to every client ClientHello; algesten/dimpl#215 (unreleased) makes the profile list configurable but rejects an empty list with ConfigError::InvalidSrtpProfiles."
+          "status": "blocked",
+          "notes": "Reviewed 2026-12-23: algesten/dimpl#232 lets an empty srtp_profiles list omit use_srtp and is in the 0.10.0 tag, but crates.io still has 0.9.0, which always offers it."
+        },
+        "merged_release_hold": {
+          "reviewed_on": "2026-12-23",
+          "expires_on": "2027-01-22",
+          "owner": "@jeremyjpj0916",
+          "latest_release": "0.9.0",
+          "merge_commit": "a4615ba3cb47e11c3807ffe52b58adb614dc1241",
+          "reason": "algesten/dimpl#232 is merged and tagged in 0.10.0, but crates.io still has 0.9.0 as the newest release, and the certificate chain patch (dimpl 001) keeps Ferrum on a vendored copy anyway.",
+          "evidence": [
+            "https://github.com/algesten/dimpl/pull/232",
+            "https://github.com/algesten/dimpl/tree/0.10.0"
+          ]
         }
       },
       "regression_tests": [
@@ -836,16 +912,20 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "algesten/dimpl",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 236,
         "fork_ref": "37bb0fa83f4167420729de5ea71c61852f82e9ed"
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "dimpl 0.9.0 and the 0.10.0 tag still create the handshake random only in `handle_timeout` (filed as algesten/dimpl#236); upstream has its own version of most of the other changes, but patch 001 keeps Ferrum on 0.6.1."
+      },
       "retirement": {
         "trigger": "Ferrum adopts a dimpl release that meets patch 001's trigger, and the Ferrum record-handling tests pass against it.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "failed",
-          "notes": "Reviewed 2026-12-21: dimpl 0.9.0 has its own version of most of these changes, but it does not meet the triggers of patches 001 and 002, so it cannot replace the vendored copy yet."
+          "notes": "Reviewed 2026-12-23: dimpl 0.9.0 and the 0.10.0 tag have their own version of most of these changes, and algesten/dimpl#224 (0.10.0) lifts the 12-record limit of a DTLS 1.3 flight. Neither meets the trigger of patch 001, so they cannot replace the vendored copy yet."
         }
       },
       "regression_tests": [
@@ -865,12 +945,16 @@
       "reason": "Ferrum's HTTP frontends serve through hyper_util::server::conn::auto::Builder, which owns its hyper HTTP/2 builder privately and cannot reach hyper patch 008's response_write_timeout; Http2Builder::response_write_timeout forwards it, behind the ferrum-h2-response-write-timeout feature so the standalone crate still builds against stock hyper.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
-        "github_repo": "hyperium/hyper-util",
+        "github_repo": "hyperium/hyper",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 4228,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "This patch only forwards the setting of hyper patch 008, which upstream hyper does not have; the open issue hyperium/hyper#4228 covers that bound."
+      },
       "retirement": {
         "trigger": "Retire with hyper patch 008, or earlier when a hyper-util release forwards an equivalent HTTP/2 server setting.",
         "co_retirement_group": "hyper-h2-body-progress-and-timeout",
@@ -931,7 +1015,11 @@
         "issue_number": 4211,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "hyper already sends at every positive window, so there is nothing to file (hyperium/hyper#4211 and hyperium/hyper#4212 are closed); this patch stays as the pending-chunk base of patches 004, 005 and 008."
+      },
       "retirement": {
         "trigger": "Retire Hyper patches 002 and 004 together when Ferrum adopts an equivalent upstream per-request HTTP/2 body write-stall bound preserving progress at every positive assigned capacity, or its HTTP/2 client moves off Hyper; hosted small-window, final-connection-byte, empty-EOS and write-stall regressions must pass against the replacement.",
         "co_retirement_group": "hyper-h2-body-progress-and-timeout",
@@ -962,9 +1050,13 @@
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "tokio-rustls 0.26.5 and later return more than one record per read (rustls/tokio-rustls#198) and Ferrum locks 0.26.6, so this patch is superseded one layer down; it stays until hosted runs confirm its removal."
+      },
       "retirement": {
-        "trigger": "hyper (or tokio-rustls, by filling the caller's buffer from every record already readable) stops handing HTTP/1 bodies over one TLS record per read, or the vendored hyper is retired.",
+        "trigger": "Hosted functional and benchmark runs pass without this patch on tokio-rustls 0.26.5 or later, which fills the caller's buffer from every record already readable (rustls/tokio-rustls#198), or the vendored hyper is retired.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",
@@ -989,10 +1081,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/hyper",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 3121,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "hyper main has no timer and does not poll the body while it waits for send window; the open issue hyperium/hyper#3121 and the open third-party proposal hyperium/hyper#4265 cover it."
+      },
       "retirement": {
         "trigger": "Retire Hyper patches 002 and 004 together when Ferrum adopts an equivalent upstream per-request HTTP/2 body write-stall bound preserving progress at every positive assigned capacity, or its HTTP/2 client moves off Hyper; hosted small-window, final-connection-byte, empty-EOS and write-stall regressions must pass against the replacement.",
         "co_retirement_group": "hyper-h2-body-progress-and-timeout",
@@ -1023,7 +1119,11 @@
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "This is Ferrum's own tuning for small send windows and for peers without the DATA frame budget change of h2 0.4.20 (hyperium/h2#965), the receiver-side answer to hyperium/hyper#4211; it is not proposed upstream."
+      },
       "retirement": {
         "trigger": "Retire with Hyper patches 002 and 004, or earlier when a hyper or h2 release coalesces small window increments on the send side while keeping every positive window live; hosted trickling-window and lockstep-window regressions must pass against the replacement.",
         "co_retirement_group": "hyper-h2-body-progress-and-timeout",
@@ -1052,10 +1152,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/hyper",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 4311,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "hyper 1.13.1 and h2 0.4.21 drop a pending HTTP/2 service future without saying who ended the stream; the open issue hyperium/hyper#4311 covers it."
+      },
       "retirement": {
         "trigger": "Retire with h2 patch 004 when hyper exposes why a server stream ended to the service, or when Ferrum stops serving HTTP/2 through hyper. Without it every HTTP/2 drop is recorded as unattributed (444), never as a client cancellation.",
         "co_retirement_group": null,
@@ -1082,10 +1186,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/hyper",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 3121,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "hyper main cannot end a parked upload at a deadline after the response headers; the open issue hyperium/hyper#3121 and the open third-party proposal hyperium/hyper#4265 cover it."
+      },
       "retirement": {
         "trigger": "hyper exposes a way to reset an HTTP/2 client stream, or to bound its request body by an absolute instant, from outside the body pipe; or Ferrum's HTTP/2 client moves off hyper.",
         "co_retirement_group": null,
@@ -1112,10 +1220,14 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/hyper",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 4228,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "hyper main has no bound for a response that waits for client window; the open issues hyperium/hyper#4228 and hyperium/hyper#3121 cover it."
+      },
       "retirement": {
         "trigger": "Retire with Hyper patches 002, 004 and 005, on which it builds, when hyper bounds an HTTP/2 server response body waiting on client flow-control window, or Ferrum stops serving HTTP/2 through hyper; hosted closed-window, slowly-opening-window, idle-body and full-send-buffer regressions must pass against the replacement. Retire hyper-util patch 002 in the same change.",
         "co_retirement_group": "hyper-h2-body-progress-and-timeout",
@@ -1147,7 +1259,11 @@
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "hyper 1.13.1 and main still store `ConnTask` inline in `H2ClientFuture`, so every per-request future is at least as large as the connection task, and no upstream thread covers it; hyperium accepts only human-written reports, so it stays unfiled until a maintainer writes one."
+      },
       "retirement": {
         "trigger": "hyper stops sizing its per-request HTTP/2 client futures by the connection task (for example by boxing ConnTask or spawning it through a separate executor bound), or the vendored hyper is retired.",
         "co_retirement_group": null,
@@ -1239,7 +1355,11 @@
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "h2 main still has only the buffer-capped `capacity()`, and no upstream thread covers the assigned window (the nearest is hyperium/hyper#4228); hyperium accepts only human-written reports, so it stays unfiled until a maintainer writes one."
+      },
       "retirement": {
         "trigger": "Co-retire with Hyper patches 005 and 008 (group hyper-h2-body-progress-and-timeout), or earlier when an h2 release exposes equivalent assigned-window, flow-controlled queue state, and lock-atomic stall-reset semantics (or Hyper adopts equivalent timeout and coalescing behavior). Hyper patch 008 relies on these APIs for timeout correctness, not only throughput.",
         "co_retirement_group": "hyper-h2-body-progress-and-timeout",
@@ -1266,12 +1386,16 @@
       "reason": "SendResponse::poll_reset reports library-generated resets (a PROTOCOL_ERROR for a content-length overrun, for example) through the same call as a peer RST_STREAM, so a server cannot tell a cancelling client from one that broke the protocol. The read-only reset_is_local() accessor exposes the initiator h2 already records, for Hyper patch 006.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
-        "github_repo": "hyperium/h2",
+        "github_repo": "hyperium/hyper",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 4311,
         "fork_ref": null
       },
-      "reaffirmation": null,
+      "reaffirmation": {
+        "date": "2026-12-23",
+        "owner": "@jeremyjpj0916",
+        "reason": "hyper 1.13.1 and h2 0.4.21 drop a pending HTTP/2 service future without saying who ended the stream; the open issue hyperium/hyper#4311 covers it."
+      },
       "retirement": {
         "trigger": "Retire with Hyper patch 006, or earlier when an h2 release exposes the reset initiator on SendResponse.",
         "co_retirement_group": null,

@@ -773,8 +773,11 @@ gateway-document gate for `backend_scheme: dtls` proxies and `udp_logging`
 sinks, so `validate`, startup, reload, and CP/DP publication all agree.
 
 Retiring the refusal means routing `dimpl`'s protocol randomness through its own
-`secure_random` provider hook; that is an upstream change, tracked with the rest
-of the vendored `dimpl` patch lifecycle in `docs/dependency-policy.md`.
+`secure_random` provider hook. Upstream does that since
+[algesten/dimpl#219](https://github.com/algesten/dimpl/pull/219) (in tag 0.10.0, not
+on crates.io as of 2026-12-23), but the vendored 0.6.1 does not have it, so the
+refusal stays. Moving off 0.6.1 is tracked with the vendored `dimpl` patches in
+`docs/dependency-policy.md`.
 
 ### External secret providers: why they are refused
 

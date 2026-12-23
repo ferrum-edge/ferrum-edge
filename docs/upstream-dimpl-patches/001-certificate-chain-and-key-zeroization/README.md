@@ -10,10 +10,12 @@
 | Registry checksum | `ef7eed0cf766b110880acdd89a860061dee42ed5f64df0fa43c80203e4f60916` |
 | Upstream source commit | [`37bb0fa83f4167420729de5ea71c61852f82e9ed`](https://github.com/algesten/dimpl/commit/37bb0fa83f4167420729de5ea71c61852f82e9ed) |
 | License | MIT OR Apache-2.0 (both license files are retained in the vendor directory) |
-| Latest upstream audited | 0.9.0 (`b2c7b707106416bb46237cf25b702975015079fc5fa8791232b639bc4619c2de`), re-audited 2026-11-10 with 0.8.0 (`df69b372e2de9011f8c22a58d1b5f5afa1752041bc5c0ae6b8a126aadaea5ed2`); see [Upstream re-audit](#upstream-re-audit) |
+| Latest upstream audited | 0.9.0 (`b2c7b707106416bb46237cf25b702975015079fc5fa8791232b639bc4619c2de`), re-audited 2026-11-10 with 0.8.0 (`df69b372e2de9011f8c22a58d1b5f5afa1752041bc5c0ae6b8a126aadaea5ed2`), and the 0.10.0 tag (not on crates.io) on 2026-12-23; see [Upstream re-audit](#upstream-re-audit) |
 | State | Applied through `vendor/dimpl-0.6.1-ferrum-patched` and `[patch.crates-io]` |
-| Upstream issue / PR | Deliberate fork — unfiled; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla) |
+| Upstream issue / PR | Issue [algesten/dimpl#235](https://github.com/algesten/dimpl/issues/235) (certificate chain); key clearing follows after it. No PR yet; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla) |
 | Owner | `@jeremyjpj0916` |
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: dimpl 0.9.0 and the 0.10.0 tag still take one local certificate and keep its private key in a plain `Vec<u8>`; the certificate chain is filed as algesten/dimpl#235, and key clearing follows after it.
 
 ## Why the patch is required
 
@@ -165,6 +167,11 @@ Neither meets it, so the fork stays:
   `certificate_list`, but the local-chain and key-clearing gaps above already
   fail the trigger.
 
+Checked again on 2026-12-23 against the 0.10.0 tag, which is not on crates.io.
+0.10.0 does depend on `zeroize`: it clears exported `KeyingMaterial` and generated
+signing keys on drop. `DtlsCertificate` still holds one certificate and a plain
+`Vec<u8>` private key, so the trigger is not met.
+
 Re-audit when a release changes `DtlsCertificate` or the Certificate
 serializers.
 
@@ -295,6 +302,8 @@ against the upstream release.
 
 ## Upstream hand-off
 
-`issue.md` and `pr-description.md` are ready-to-file drafts. When upstream work
-is filed, record its links here, in `docs/dependency-policy.md`, and in
-`docs/vendored-patch-lifecycle.json`.
+The certificate chain is filed as
+[algesten/dimpl#235](https://github.com/algesten/dimpl/issues/235). Key clearing
+is proposed after it; `issue.md` and `pr-description.md` are the drafts for both
+halves. When more upstream work is filed, record its links here, in
+`docs/dependency-policy.md`, and in `docs/vendored-patch-lifecycle.json`.
