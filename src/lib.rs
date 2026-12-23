@@ -7384,6 +7384,30 @@ pub mod _test_support {
         plugin.expire_all_entries_for_tests();
     }
 
+    /// `(servable copies, their charged bytes, entries not yet reclaimed)`.
+    pub fn ai_semantic_cache_peer_copies_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+    ) -> Option<(u64, u64, u64)> {
+        plugin.peer_copies_for_tests()
+    }
+
+    pub fn ai_semantic_cache_shift_peer_copy_seals_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        seconds: i64,
+    ) {
+        plugin.shift_peer_copy_seals_for_tests(seconds);
+    }
+
+    pub fn ai_semantic_cache_redis_value_sealed_ago_for_test(
+        plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
+        redis_key: &str,
+        headers: &std::collections::HashMap<String, String>,
+        body: &[u8],
+        sealed_seconds_ago: u64,
+    ) -> Option<Vec<u8>> {
+        plugin.redis_value_sealed_ago_for_tests(redis_key, headers, body, sealed_seconds_ago)
+    }
+
     pub fn ai_semantic_cache_force_cleanup_for_test(
         plugin: &crate::plugins::ai_semantic_cache::AiSemanticCache,
     ) {

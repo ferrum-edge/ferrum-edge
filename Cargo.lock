@@ -2278,6 +2278,7 @@ dependencies = [
  "libc",
  "maxminddb",
  "memchr",
+ "moka",
  "mongodb",
  "opentelemetry_sdk 0.32.1",
  "paste",

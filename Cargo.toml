@@ -257,6 +257,10 @@ xxhash-rust = { version = "0.8.16", default-features = false }
 arc-swap = "1"
 # HNSW vector index used by the optional ai_semantic_cache semantic-similarity path.
 instant-distance = "0.6.1"
+# Byte-weighted cache for the optional in-memory copies of ai_semantic_cache
+# (`redis_local_copy_max_bytes`). Already transitive via hickory-resolver with
+# the same feature; it starts no threads.
+moka = { version = "0.12.15", default-features = false, features = ["sync"] }
 # CachePadded for hot-path atomics in OverloadState. Already transitive via
 # tokio/dashmap; the explicit pin makes the surface intentional.
 crossbeam-utils = "0.8"

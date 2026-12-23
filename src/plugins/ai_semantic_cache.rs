@@ -149,6 +149,7 @@ pub const AI_SEMANTIC_CACHE_ROOT_POLICY_KEYS: &[&str] = &[
     "max_entries",
     "max_entry_size_bytes",
     "max_total_size_bytes",
+    "redis_local_copy_max_bytes",
     "include_model_in_key",
     "include_params_in_key",
     "scope_by_consumer",
@@ -189,6 +190,7 @@ pub const AI_SEMANTIC_CACHE_CONFIG_KEYS: &[&str] = &[
     "max_entries",
     "max_entry_size_bytes",
     "max_total_size_bytes",
+    "redis_local_copy_max_bytes",
     "include_model_in_key",
     "include_params_in_key",
     "scope_by_consumer",
@@ -278,6 +280,12 @@ const MAX_ENTRY_SIZE_BYTES_HARD_CAP: usize = 16 * 1024 * 1024; // 16 MiB
 /// HNSW generations). Rejects configs that would make Redis/index accounting
 /// saturate platform integers.
 const MAX_TOTAL_SIZE_BYTES_HARD_CAP: usize = 1024 * 1024 * 1024; // 1 GiB
+/// Hard maximum for `redis_local_copy_max_bytes`.
+const MAX_REDIS_LOCAL_COPY_BYTES_HARD_CAP: u64 = 1024 * 1024 * 1024; // 1 GiB
+/// Charged per in-memory copy, and per header of one, for the containers that
+/// hold them (map entry, eviction records, header table).
+const PEER_COPY_OVERHEAD_BYTES: usize = 1024;
+const PEER_COPY_HEADER_OVERHEAD_BYTES: usize = 128;
 /// Hard ceiling on a Redis envelope transfer. JSON expansion of the body plus
 /// headers/MAC framing stays under this regardless of saturating arithmetic on
 /// the configured entry size.
@@ -455,10 +463,47 @@ struct CacheEntry {
     _budget_lease: Arc<ByteLease>,
 }
 
+#[derive(Clone)]
 struct CachedResponse {
     status_code: u16,
     headers: HashMap<String, String>,
     body: Bytes,
+}
+
+/// Exact-only copies of Redis entries other gateways stored, in a byte budget
+/// of their own (`redis_local_copy_max_bytes`). The cache is not told when a
+/// copy expires: it would reclaim all that expired together on one request.
+type PeerCopies = moka::sync::Cache<String, Arc<PeerCopy>>;
+
+#[derive(Clone)]
+struct PeerCopy {
+    response: CachedResponse,
+    /// The writer's authenticated seal time, judged on every hit as a Redis
+    /// read judges it.
+    sealed_at_epoch_seconds: u64,
+    /// End of what was left of `ttl_seconds` when Redis was read, on the clock
+    /// that cannot step back. `None` is past the end of that clock.
+    expires_at: Option<Instant>,
+}
+
+impl PeerCopy {
+    fn is_fresh(&self, ttl: Duration) -> bool {
+        redis_seal_is_fresh(self.sealed_at_epoch_seconds, ttl)
+            && self.expires_at.is_none_or(|at| Instant::now() < at)
+    }
+
+    fn weight(key: &str, copy: &Self) -> u32 {
+        let headers = copy
+            .response
+            .headers
+            .iter()
+            .map(|(name, value)| name.len() + value.len() + PEER_COPY_HEADER_OVERHEAD_BYTES);
+        let bytes = PEER_COPY_OVERHEAD_BYTES
+            + key.len()
+            + copy.response.body.len()
+            + headers.sum::<usize>();
+        u32::try_from(bytes).unwrap_or(u32::MAX)
+    }
 }
 
 /// An admitted response waiting to be retained: the decoded body, sanitized
@@ -1151,6 +1196,8 @@ pub struct AiSemanticCache {
     http_client: PluginHttpClient,
     /// Local in-memory cache.
     cache: Arc<DashMap<String, CacheEntry>>,
+    /// In-memory copies of Redis hits. `None` unless enabled in Redis mode.
+    peer_copies: Option<PeerCopies>,
     /// Assigns each retained value a distinct version for conditional eviction.
     next_entry_generation: AtomicU64,
     /// Immutable HNSW snapshot for semantic lookup.
@@ -1299,6 +1346,18 @@ impl AiSemanticCache {
             );
         }
 
+        let redis_local_copy_max_bytes = match config.get("redis_local_copy_max_bytes") {
+            None => 0,
+            Some(value) => value
+                .as_u64()
+                .filter(|bytes| *bytes <= MAX_REDIS_LOCAL_COPY_BYTES_HARD_CAP)
+                .ok_or_else(|| {
+                    format!(
+                        "ai_semantic_cache: `redis_local_copy_max_bytes` must be an integer from 0 to {MAX_REDIS_LOCAL_COPY_BYTES_HARD_CAP}"
+                    )
+                })?,
+        };
+
         let include_model_in_key = optional_bool(config, "include_model_in_key")?.unwrap_or(true);
         // SECURITY: Default `true` so two requests that differ only in
         // sampling parameters (temperature, top_p, max_tokens) cannot collapse
@@ -1363,6 +1422,13 @@ impl AiSemanticCache {
             );
         }
 
+        let peer_copies = (redis_client.is_some() && redis_local_copy_max_bytes > 0).then(|| {
+            PeerCopies::builder()
+                .max_capacity(redis_local_copy_max_bytes)
+                .weigher(|key: &String, copy: &Arc<PeerCopy>| PeerCopy::weight(key, copy))
+                .build()
+        });
+
         let sync_mode = if redis_client.is_some() {
             "redis"
         } else {
@@ -1376,6 +1442,7 @@ impl AiSemanticCache {
             max_entries = %sanitize_startup_scalar(max_entries),
             max_entry_size_bytes = %sanitize_startup_scalar(max_entry_size_bytes),
             max_total_size_bytes = %sanitize_startup_scalar(max_total_size_bytes),
+            redis_local_copy_max_bytes = %sanitize_startup_scalar(redis_local_copy_max_bytes),
             include_model_in_key = %sanitize_startup_scalar(include_model_in_key),
             include_params_in_key = %sanitize_startup_scalar(include_params_in_key),
             scope_by_consumer = %sanitize_startup_scalar(scope_by_consumer),
@@ -1412,6 +1479,7 @@ impl AiSemanticCache {
             embedding_flights: Arc::new(DashMap::with_shard_amount(shard_amount)),
             http_client,
             cache: Arc::new(DashMap::with_shard_amount(shard_amount)),
+            peer_copies,
             next_entry_generation: AtomicU64::new(1),
             vector_index: Arc::new(ArcSwapOption::empty()),
             embedding_dimension: Arc::new(OnceLock::new()),
@@ -1945,6 +2013,48 @@ impl AiSemanticCache {
         None
     }
 
+    /// Fresh exact entry this process holds: its own first, then a copy.
+    fn lookup_in_memory_exact(&self, cache_key: &str) -> Option<CachedResponse> {
+        if let Some(cached) = self.lookup_local_exact(cache_key) {
+            return Some(cached);
+        }
+        let copies = self.peer_copies.as_ref()?;
+        let copy = copies.get(cache_key)?;
+        if copy.is_fresh(self.ttl) {
+            return Some(copy.response.clone());
+        }
+        // Dropped, so that a clock stepping back cannot revive it.
+        copies.invalidate(cache_key);
+        None
+    }
+
+    /// Keep a copy of an admitted Redis hit, if copies are enabled.
+    fn keep_peer_copy(&self, cache_key: &str, response: &CachedResponse, sealed_at: u64) {
+        let Some(copies) = self.peer_copies.as_ref() else {
+            return;
+        };
+        let age = Duration::from_secs(current_epoch_seconds().saturating_sub(sealed_at));
+        let copy = Arc::new(PeerCopy {
+            response: CachedResponse {
+                // The decoded body can own up to twice its length.
+                body: Bytes::copy_from_slice(&response.body),
+                ..response.clone()
+            },
+            sealed_at_epoch_seconds: sealed_at,
+            expires_at: Instant::now().checked_add(self.ttl.saturating_sub(age)),
+        });
+        self.run_store_post_admit_hook();
+        // The first fresh copy stays: this one may come from an older read.
+        copies.entry_by_ref(cache_key).or_insert_with(|| copy);
+        // A local store fills the local map and then removes the copy, so either
+        // it removes this one or its entry is visible here.
+        if self.cache.contains_key(cache_key) {
+            copies.invalidate(cache_key);
+        }
+        // Evict now. Left alone, up to 64 inserts wait before the limit applies.
+        copies.run_pending_tasks();
+    }
+
     /// Answer an exact hit, local or Redis.
     fn replay_exact_hit(&self, ctx: &mut RequestContext, cached: CachedResponse) -> PluginResult {
         let mut headers = cached.headers;
@@ -2054,14 +2164,7 @@ impl AiSemanticCache {
         }
         // Freshness. The MAC proves a writer holding the integrity key, so a
         // small future seal is clock skew, not forgery: admit it as age zero.
-        let now = current_epoch_seconds();
-        if entry.sealed_at_epoch_seconds
-            > now.saturating_add(REDIS_SEAL_CLOCK_SKEW_ALLOWANCE_SECONDS)
-        {
-            return RedisHitVerdict::NotFresh;
-        }
-        let age_seconds = now.saturating_sub(entry.sealed_at_epoch_seconds);
-        if age_seconds >= self.ttl.as_secs() {
+        if !redis_seal_is_fresh(entry.sealed_at_epoch_seconds, self.ttl) {
             return RedisHitVerdict::NotFresh;
         }
         // Status: same 2xx contract as the store path (exclude 204/205, which
@@ -2475,6 +2578,46 @@ impl AiSemanticCache {
         }
     }
 
+    /// Servable in-memory copies, their charged bytes, and the entry count
+    /// including expired ones not yet reclaimed. `None` when disabled.
+    pub(crate) fn peer_copies_for_tests(&self) -> Option<(u64, u64, u64)> {
+        let copies = self.peer_copies.as_ref()?;
+        let (mut servable, mut bytes) = (0, 0);
+        for (key, copy) in copies {
+            servable += 1;
+            bytes += u64::from(PeerCopy::weight(&key, &copy));
+        }
+        Some((servable, bytes, copies.entry_count()))
+    }
+
+    /// Move the seal time of every copy, as a wall-clock step of the opposite
+    /// sign would. The monotonic bound stays.
+    pub(crate) fn shift_peer_copy_seals_for_tests(&self, seconds: i64) {
+        let Some(copies) = self.peer_copies.as_ref() else {
+            return;
+        };
+        for (key, copy) in copies.iter() {
+            let mut copy = (*copy).clone();
+            copy.sealed_at_epoch_seconds =
+                copy.sealed_at_epoch_seconds.saturating_add_signed(seconds);
+            copies.insert((*key).clone(), Arc::new(copy));
+        }
+    }
+
+    /// The Redis value a writer holding this instance's integrity key would
+    /// have stored `sealed_seconds_ago`.
+    pub(crate) fn redis_value_sealed_ago_for_tests(
+        &self,
+        redis_key: &str,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+        sealed_seconds_ago: u64,
+    ) -> Option<Vec<u8>> {
+        let sealed_at = current_epoch_seconds().checked_sub(sealed_seconds_ago)?;
+        let entry = self.seal_redis_entry_at(redis_key, 200, headers, body, sealed_at)?;
+        serde_json::to_vec(&entry).ok()
+    }
+
     /// Bypass the cleanup throttle and run one cleanup sweep synchronously,
     /// so the sweep has completed by the time this returns (the production
     /// hot path schedules it through [`Self::signal_cleanup_if_due`]).
@@ -2681,6 +2824,9 @@ impl AiSemanticCache {
         let mut replaced_semantic_entry = false;
         if let Some(old) = self.cache.insert(cache_key.clone(), entry) {
             replaced_semantic_entry = old.embedding.is_some();
+        }
+        if let Some(copies) = &self.peer_copies {
+            copies.invalidate(&cache_key);
         }
         if replaced_semantic_entry || embedding.is_some() {
             self.mark_vector_index_dirty();
@@ -4251,6 +4397,14 @@ fn vector_rebuild_throttled(last: u64, now_secs: u64) -> bool {
     last != u64::MAX && now_secs.saturating_sub(last) < VECTOR_REBUILD_INTERVAL_SECONDS
 }
 
+/// Whether an authenticated seal time is within `ttl`, and no further in the
+/// future than the clock-skew allowance.
+fn redis_seal_is_fresh(sealed_at_epoch_seconds: u64, ttl: Duration) -> bool {
+    let now = current_epoch_seconds();
+    sealed_at_epoch_seconds <= now.saturating_add(REDIS_SEAL_CLOCK_SKEW_ALLOWANCE_SECONDS)
+        && now.saturating_sub(sealed_at_epoch_seconds) < ttl.as_secs()
+}
+
 fn current_epoch_seconds() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -5166,6 +5320,7 @@ impl Plugin for AiSemanticCache {
             let committed = Arc::clone(&self.maintenance_committed);
             let signal = Arc::clone(&self.cleanup_signal);
             let plugin_cache = Arc::clone(&self.cache);
+            let peer_copies = self.peer_copies.clone();
             let cleanup_running = Arc::clone(&self.cleanup_running);
             let dirty = Arc::clone(&self.vector_index_dirty);
             let rebuild_signal = Arc::clone(&self.rebuild_signal);
@@ -5204,7 +5359,16 @@ impl Plugin for AiSemanticCache {
                         running: Arc::clone(&cleanup_running),
                     };
                     let cleanup_cache = Arc::clone(&plugin_cache);
+                    let cleanup_copies = peer_copies.clone();
                     let removed_semantic = match tokio::task::spawn_blocking(move || {
+                        if let Some(copies) = cleanup_copies {
+                            for (key, copy) in &copies {
+                                if !copy.is_fresh(ttl) {
+                                    copies.invalidate(key.as_str());
+                                }
+                            }
+                            copies.run_pending_tasks();
+                        }
                         AiSemanticCache::run_cleanup(&cleanup_cache, ttl, max_entries)
                     })
                     .await
@@ -5532,8 +5696,9 @@ impl Plugin for AiSemanticCache {
 
         // The local map comes first: its entries passed store admission in this
         // process, under a key that binds everything the Redis key binds, so a
-        // fresh one needs no Redis round trip.
-        if let Some(cached) = self.lookup_local_exact(&cache_key) {
+        // fresh one needs no Redis round trip. Neither does a fresh copy of an
+        // entry this process already admitted from Redis.
+        if let Some(cached) = self.lookup_in_memory_exact(&cache_key) {
             debug!("ai_semantic_cache: cache HIT, returning cached response");
             return self.replay_exact_hit(ctx, cached);
         }
@@ -5567,9 +5732,13 @@ impl Plugin for AiSemanticCache {
                         // poison quarantine/races after the value is known
                         // inadmissible. A concurrent valid replacement clears
                         // any stale marker without hashing.
+                        let mut sealed_at = 0;
                         let verdict = match serde_json::from_slice::<SerializableCacheEntry>(&data)
                         {
-                            Ok(entry) => self.classify_redis_hit(entry, &redis_key),
+                            Ok(entry) => {
+                                sealed_at = entry.sealed_at_epoch_seconds;
+                                self.classify_redis_hit(entry, &redis_key)
+                            }
                             Err(_) => RedisHitVerdict::Invalid,
                         };
                         match verdict {
@@ -5578,6 +5747,7 @@ impl Plugin for AiSemanticCache {
                                     "ai_semantic_cache: Redis cache HIT, returning cached response"
                                 );
                                 self.redis_quarantine.clear(&cache_key);
+                                self.keep_peer_copy(&cache_key, &cached, sealed_at);
                                 return self.replay_exact_hit(ctx, cached);
                             }
                             RedisHitVerdict::NotFresh => {
@@ -5668,9 +5838,9 @@ impl Plugin for AiSemanticCache {
                     }
                     Err(()) => {}
                 }
-                // A concurrent request may have stored this key locally while
+                // A concurrent request may have stored or copied this key while
                 // this one waited for Redis.
-                if let Some(cached) = self.lookup_local_exact(&cache_key) {
+                if let Some(cached) = self.lookup_in_memory_exact(&cache_key) {
                     debug!("ai_semantic_cache: cache HIT, returning cached response");
                     return self.replay_exact_hit(ctx, cached);
                 }
@@ -6088,7 +6258,8 @@ impl Plugin for AiSemanticCache {
     }
 
     fn tracked_keys_count(&self) -> Option<usize> {
-        Some(self.cache.len())
+        let copies = self.peer_copies.as_ref().map_or(0, PeerCopies::entry_count);
+        Some(self.cache.len() + copies as usize)
     }
 }
 
