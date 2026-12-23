@@ -422,7 +422,8 @@ pub(crate) enum DetectedVersion {
 /// - HelloVerifyRequest (msg_type 3) → `Dtls12`
 /// - ServerHello with `supported_versions` containing DTLS 1.3 → `Dtls13`
 /// - ServerHello without `supported_versions` → `Dtls12`
-/// - Anything else → `Unknown`
+/// - First fragment of a ServerHello that is split → by its cipher suite
+/// - Anything else, also a later fragment or a protected record → `Unknown`
 pub(crate) fn server_hello_version(packet: &[u8]) -> DetectedVersion {
     server_hello_version_inner(packet).unwrap_or(DetectedVersion::Unknown)
 }
@@ -433,8 +434,9 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
         return None;
     }
 
-    // content_type must be 0x16 (Handshake)
-    if packet[0] != 0x16 {
+    // content_type must be 0x16 (Handshake), and epoch 0: a protected record has no
+    // readable handshake header
+    if packet[0] != 0x16 || packet[3..5] != [0, 0] {
         return None;
     }
 
@@ -449,6 +451,11 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
 
     let msg_type = record_body[0];
 
+    // Only the first fragment of a message tells the version.
+    if record_body[6..9] != [0, 0, 0] {
+        return None;
+    }
+
     // HelloVerifyRequest → DTLS 1.2
     if msg_type == 3 {
         return Some(DetectedVersion::Dtls12);
@@ -459,6 +466,9 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
         return None;
     }
 
+    let message_len = ((record_body[1] as usize) << 16)
+        | ((record_body[2] as usize) << 8)
+        | (record_body[3] as usize);
     let fragment_len = ((record_body[9] as usize) << 16)
         | ((record_body[10] as usize) << 8)
         | (record_body[11] as usize);
@@ -466,14 +476,20 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
 
     // ServerHello body:
     //   server_version(2) + random(32) + session_id_len(1) + session_id + ...
-    if body.len() < 35 {
-        return Some(DetectedVersion::Dtls12);
-    }
     let mut pos = 34; // past version(2) + random(32)
 
     // session_id: 1-byte length + data
-    let sid_len = *body.get(pos)? as usize;
+    let sid_len = body.get(pos).copied().unwrap_or(0) as usize;
     pos += 1 + sid_len;
+
+    // A split ServerHello can end before its extensions do. The suites that start
+    // with 0x13 are those of DTLS 1.3, and a HelloRetryRequest names one as well.
+    if fragment_len < message_len {
+        return Some(match body.get(pos..pos + 2) {
+            Some([0x13, _]) => DetectedVersion::Dtls13,
+            _ => DetectedVersion::Dtls12,
+        });
+    }
 
     // cipher_suite: 2 bytes
     pos += 2;
@@ -482,15 +498,16 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
     pos += 1;
 
     // extensions: 2-byte total length (optional)
-    if pos + 2 > body.len() {
+    if body.get(pos..)?.is_empty() {
         // No extensions → DTLS 1.2
         return Some(DetectedVersion::Dtls12);
     }
-    let ext_total_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+    let ext_total_len = body.get(pos..pos + 2)?;
+    let ext_total_len = u16::from_be_bytes([ext_total_len[0], ext_total_len[1]]) as usize;
     pos += 2;
     let ext_end = pos + ext_total_len;
     if ext_end > body.len() {
-        return Some(DetectedVersion::Dtls12);
+        return None;
     }
 
     // Walk extensions looking for supported_versions (0x002B)
@@ -516,6 +533,19 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
 
     // No supported_versions → DTLS 1.2
     Some(DetectedVersion::Dtls12)
+}
+
+/// The description of a fatal alert, if the datagram starts with one in plaintext.
+pub(crate) fn fatal_alert(packet: &[u8]) -> Option<u8> {
+    // Record header as above, then level(1) + description(1).
+    let (header, alert) = packet.split_at_checked(13)?;
+    let is_plaintext_alert = header[0] == 0x15 && header[3..5] == [0, 0];
+    match alert {
+        [2, description, ..] if is_plaintext_alert && header[11..13] == [0, 2] => {
+            Some(*description)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

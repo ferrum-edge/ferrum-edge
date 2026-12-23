@@ -42,7 +42,7 @@ use mongodb::options::ClientOptions;
 use mongodb::{Client as MongoClient, Database as MongoDatabase};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -183,9 +183,7 @@ impl MongoTestHarness {
                 "FERRUM_TLS_MANAGED_STORE_PATH",
                 self.managed_tls_store.path(),
             )
-            .env("FERRUM_LOG_LEVEL", "info")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .env("FERRUM_LOG_LEVEL", "info");
         if let Some(replica_set) = replica_set {
             command.env("FERRUM_MONGO_REPLICA_SET", replica_set);
         }
@@ -194,18 +192,7 @@ impl MongoTestHarness {
         }
         configure_coverage_gateway_command(&mut command);
         identity.apply_to_command(&mut command);
-        let child = GatewayChildGuard::new(command.spawn()?);
-
-        self.gateway_process = Some(child);
-        match self.wait_for_health().await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if let Some(mut child) = self.gateway_process.take() {
-                    child.shutdown();
-                }
-                Err(e)
-            }
-        }
+        self.spawn_and_wait_for_health(&mut command).await
     }
 
     /// Start the gateway against a MongoDB replica set.
@@ -371,23 +358,7 @@ impl MongoTestHarness {
 
         configure_coverage_gateway_command(&mut command);
         identity.apply_to_command(&mut command);
-        let child = GatewayChildGuard::new(
-            command
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()?,
-        );
-
-        self.gateway_process = Some(child);
-        match self.wait_for_health().await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if let Some(mut child) = self.gateway_process.take() {
-                    child.shutdown();
-                }
-                Err(e)
-            }
-        }
+        self.spawn_and_wait_for_health(&mut command).await
     }
 
     /// Start the gateway with mTLS MongoDB connection (client certificate auth).
@@ -452,23 +423,27 @@ impl MongoTestHarness {
             .env("FERRUM_DB_TLS_MODE", "verify-full")
             .env("FERRUM_DB_TLS_CA_CERT_PATH", &ca_cert_path)
             .env("FERRUM_DB_TLS_CLIENT_CERT_PATH", &client_cert_path)
-            .env("FERRUM_DB_TLS_CLIENT_KEY_PATH", &client_key_path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .env("FERRUM_DB_TLS_CLIENT_KEY_PATH", &client_key_path);
         configure_coverage_gateway_command(&mut command);
         identity.apply_to_command(&mut command);
-        let child = GatewayChildGuard::new(command.spawn()?);
+        self.spawn_and_wait_for_health(&mut command).await
+    }
 
-        self.gateway_process = Some(child);
-        match self.wait_for_health().await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                if let Some(mut child) = self.gateway_process.take() {
-                    child.shutdown();
-                }
-                Err(e)
-            }
-        }
+    /// Spawn the gateway and wait until it is ready. The error of a failed start
+    /// includes the gateway's own output.
+    async fn spawn_and_wait_for_health(
+        &mut self,
+        command: &mut Command,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.gateway_process = Some(GatewayChildGuard::spawn(command)?);
+        let Err(error) = self.wait_for_health().await else {
+            return Ok(());
+        };
+        let Some(mut child) = self.gateway_process.take() else {
+            return Err(error);
+        };
+        child.shutdown();
+        Err(format!("{error}\n{}", child.startup_diagnostics()).into())
     }
 
     /// Lease fresh handoff ports after a failed startup attempt.
@@ -3487,7 +3462,7 @@ async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
             });
         }
     }
-    let mut db_guard = IsolatedMongoDbGuard {
+    let db_guard = IsolatedMongoDbGuard {
         mongo_url: mongo_url.clone(),
         database: mongo_database.clone(),
         disarmed: false,
@@ -3887,6 +3862,19 @@ async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
     const FALLBACK_POLL_INTERVAL_SECS: u32 = 2;
     const FALLBACK_MAX_BACKOFF_SECS: u32 = 30;
 
+    // Use a second database. The first gateway was killed just after the
+    // reconnect woke its config poll, which reads `config_changes` in a
+    // transaction. If the kill lands inside that transaction, MongoDB keeps it
+    // open for 60 to 90s. Phase 2 also dropped `config_changes`, so a gateway
+    // started on the same database has to rebuild its index and would wait for
+    // the transaction.
+    let fallback_database = format!("{mongo_database}_fallback");
+    let fallback_db_guard = IsolatedMongoDbGuard {
+        mongo_url: mongo_url.clone(),
+        database: fallback_database.clone(),
+        disarmed: false,
+    };
+
     let mut harness = MongoTestHarness::new()
         .await
         .expect("Create fallback harness");
@@ -3895,7 +3883,7 @@ async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
             &mongo_url,
             &replica_set,
             FALLBACK_POLL_INTERVAL_SECS,
-            &mongo_database,
+            &fallback_database,
             FALLBACK_MAX_BACKOFF_SECS,
         )
         .await
@@ -3916,7 +3904,7 @@ async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
 
     let _failpoint_count_before = enable_change_stream_open_failpoint(
         &mongo_client,
-        &mongo_database,
+        &fallback_database,
         &harness.mongo_app_name,
         "phase3 arm failpoint",
     )
@@ -3930,7 +3918,7 @@ async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
         "phase3 hold",
         "drop isolated config_changes for failpoint reopen",
         mongo_client
-            .database(&mongo_database)
+            .database(&fallback_database)
             .collection::<Document>("config_changes")
             .drop(),
     )
@@ -4030,19 +4018,22 @@ async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
     // Drop now: if the explicit clear failed, the still-armed guard retries
     // with a fresh client and a bounded join before later tests can start.
     drop(failpoint_guard);
-    if mongo_op_timeout(
-        "teardown",
-        "drop isolated change-stream database",
-        mongo_client.database(&mongo_database).drop(),
-    )
-    .await
-    .is_ok()
-    {
-        db_guard.disarm();
+    for mut guard in [db_guard, fallback_db_guard] {
+        if mongo_op_timeout(
+            "teardown",
+            "drop isolated change-stream database",
+            mongo_client.database(&guard.database).drop(),
+        )
+        .await
+        .is_ok()
+        {
+            guard.disarm();
+        }
+        // Likewise, a guard that is still armed here retries a failed explicit
+        // database drop through the bounded fresh-client fallback. A transaction
+        // left by either killed gateway can make both attempts on its database
+        // time out. That only slows the test down.
     }
-    // Likewise, retry a failed explicit database drop through the bounded
-    // fresh-client fallback before this test reports completion.
-    drop(db_guard);
 
     println!(
         "  OK: phase3 periodic/authoritative poll applied committed config while \

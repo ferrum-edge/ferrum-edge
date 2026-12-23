@@ -186,7 +186,7 @@ impl Client {
 
         // Inject transcript + sequence state from the hybrid CH that was
         // already sent on the wire by ClientPending.
-        engine.inject_hybrid_client_hello(&hybrid.transcript_bytes);
+        engine.inject_hybrid_client_hello(&hybrid.transcript_bytes, &hybrid.handshake_fragment);
 
         let active_key_exchange = hybrid.active_key_exchange.take();
 
@@ -242,7 +242,20 @@ impl Client {
         if let Some(event) = self.local_events.pop_front() {
             return event.into_output(buf, &self.server_certificates);
         }
-        self.engine.poll_output(buf, self.last_now)
+        let answer_due = self.key_update_response_due();
+        match self.engine.poll_output(buf, self.last_now) {
+            // The next timer call sends the answer. No other event may come soon.
+            Output::Timeout(_) if answer_due => Output::Timeout(self.last_now),
+            output => output,
+        }
+    }
+
+    /// Whether the peer waits for our answer to its KeyUpdate. The answer waits for
+    /// the ACK of our own KeyUpdate, which would not be resent after it.
+    fn key_update_response_due(&self) -> bool {
+        self.state == State::AwaitApplicationData
+            && self.pending_key_update_response
+            && !self.engine.is_key_update_in_flight()
     }
 
     /// Explicitly start the handshake process by sending a ClientHello
@@ -357,6 +370,21 @@ impl State {
     }
 
     fn make_progress(self, client: &mut Client) -> Result<Self, Error> {
+        if matches!(self, Self::AwaitApplicationData | Self::HalfClosedLocal) {
+            // Session resumption is unsupported; consume tickets without changing the transcript.
+            while client
+                .engine
+                .next_handshake_no_transcript(
+                    MessageType::NewSessionTicket,
+                    &mut client.defragment_buffer,
+                )?
+                .is_some()
+            {
+                client.engine.advance_peer_handshake_seq();
+                client.engine.send_ack()?;
+            }
+        }
+
         match self {
             State::SendClientHello => self.send_client_hello(client),
             State::AwaitServerHello => self.await_server_hello(client),
@@ -1115,9 +1143,8 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates. It waits
-        // for the ACK of our own KeyUpdate, which would not be resent after it.
-        if client.pending_key_update_response && !client.engine.is_key_update_in_flight() {
+        // Send pending KeyUpdate response before processing new KeyUpdates
+        if client.key_update_response_due() {
             client
                 .engine
                 .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;

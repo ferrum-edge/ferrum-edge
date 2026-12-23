@@ -1,8 +1,98 @@
 diff --git a/src/auto.rs b/src/auto.rs
-index 15ba08591..ebd412063 100644
+index 15ba08591..87e6579eb 100644
 --- a/src/auto.rs
 +++ b/src/auto.rs
-@@ -502,8 +502,9 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
+@@ -422,7 +422,8 @@ pub(crate) enum DetectedVersion {
+ /// - HelloVerifyRequest (msg_type 3) → `Dtls12`
+ /// - ServerHello with `supported_versions` containing DTLS 1.3 → `Dtls13`
+ /// - ServerHello without `supported_versions` → `Dtls12`
+-/// - Anything else → `Unknown`
++/// - First fragment of a ServerHello that is split → by its cipher suite
++/// - Anything else, also a later fragment or a protected record → `Unknown`
+ pub(crate) fn server_hello_version(packet: &[u8]) -> DetectedVersion {
+     server_hello_version_inner(packet).unwrap_or(DetectedVersion::Unknown)
+ }
+@@ -433,8 +434,9 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
+         return None;
+     }
+ 
+-    // content_type must be 0x16 (Handshake)
+-    if packet[0] != 0x16 {
++    // content_type must be 0x16 (Handshake), and epoch 0: a protected record has no
++    // readable handshake header
++    if packet[0] != 0x16 || packet[3..5] != [0, 0] {
+         return None;
+     }
+ 
+@@ -449,6 +451,11 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
+ 
+     let msg_type = record_body[0];
+ 
++    // Only the first fragment of a message tells the version.
++    if record_body[6..9] != [0, 0, 0] {
++        return None;
++    }
++
+     // HelloVerifyRequest → DTLS 1.2
+     if msg_type == 3 {
+         return Some(DetectedVersion::Dtls12);
+@@ -459,6 +466,9 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
+         return None;
+     }
+ 
++    let message_len = ((record_body[1] as usize) << 16)
++        | ((record_body[2] as usize) << 8)
++        | (record_body[3] as usize);
+     let fragment_len = ((record_body[9] as usize) << 16)
+         | ((record_body[10] as usize) << 8)
+         | (record_body[11] as usize);
+@@ -466,15 +476,21 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
+ 
+     // ServerHello body:
+     //   server_version(2) + random(32) + session_id_len(1) + session_id + ...
+-    if body.len() < 35 {
+-        return Some(DetectedVersion::Dtls12);
+-    }
+     let mut pos = 34; // past version(2) + random(32)
+ 
+     // session_id: 1-byte length + data
+-    let sid_len = *body.get(pos)? as usize;
++    let sid_len = body.get(pos).copied().unwrap_or(0) as usize;
+     pos += 1 + sid_len;
+ 
++    // A split ServerHello can end before its extensions do. The suites that start
++    // with 0x13 are those of DTLS 1.3, and a HelloRetryRequest names one as well.
++    if fragment_len < message_len {
++        return Some(match body.get(pos..pos + 2) {
++            Some([0x13, _]) => DetectedVersion::Dtls13,
++            _ => DetectedVersion::Dtls12,
++        });
++    }
++
+     // cipher_suite: 2 bytes
+     pos += 2;
+ 
+@@ -482,15 +498,16 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
+     pos += 1;
+ 
+     // extensions: 2-byte total length (optional)
+-    if pos + 2 > body.len() {
++    if body.get(pos..)?.is_empty() {
+         // No extensions → DTLS 1.2
+         return Some(DetectedVersion::Dtls12);
+     }
+-    let ext_total_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
++    let ext_total_len = body.get(pos..pos + 2)?;
++    let ext_total_len = u16::from_be_bytes([ext_total_len[0], ext_total_len[1]]) as usize;
+     pos += 2;
+     let ext_end = pos + ext_total_len;
+     if ext_end > body.len() {
+-        return Some(DetectedVersion::Dtls12);
++        return None;
+     }
+ 
+     // Walk extensions looking for supported_versions (0x002B)
+@@ -502,8 +519,9 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
          if ext_type == 0x002B {
              // ServerHello supported_versions: just 2 bytes (selected_version)
              if ext_len >= 2 {
@@ -14,6 +104,26 @@ index 15ba08591..ebd412063 100644
                      return Some(DetectedVersion::Dtls13);
                  }
              }
+@@ -517,6 +535,19 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
+     Some(DetectedVersion::Dtls12)
+ }
+ 
++/// The description of a fatal alert, if the datagram starts with one in plaintext.
++pub(crate) fn fatal_alert(packet: &[u8]) -> Option<u8> {
++    // Record header as above, then level(1) + description(1).
++    let (header, alert) = packet.split_at_checked(13)?;
++    let is_plaintext_alert = header[0] == 0x15 && header[3..5] == [0, 0];
++    match alert {
++        [2, description, ..] if is_plaintext_alert && header[11..13] == [0, 2] => {
++            Some(*description)
++        }
++        _ => None,
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
 diff --git a/src/config.rs b/src/config.rs
 index 07c63c74d..2eea914f1 100644
 --- a/src/config.rs
@@ -2409,10 +2519,10 @@ index 341045080..fe121a6cb 100644
  
          let Some(_) = maybe else {
 diff --git a/src/dtls13/client.rs b/src/dtls13/client.rs
-index 4d7b530e9..e2f72a271 100644
+index 4d7b530e9..0b4ef1ea7 100644
 --- a/src/dtls13/client.rs
 +++ b/src/dtls13/client.rs
-@@ -180,7 +180,7 @@ impl Client {
+@@ -180,17 +180,17 @@ impl Client {
          config: std::sync::Arc<crate::Config>,
          certificate: crate::DtlsCertificateChain,
          now: Instant,
@@ -2421,7 +2531,10 @@ index 4d7b530e9..e2f72a271 100644
          let mut engine = Engine::new(config, certificate);
          engine.set_client(true);
  
-@@ -190,7 +190,7 @@ impl Client {
+         // Inject transcript + sequence state from the hybrid CH that was
+         // already sent on the wire by ClientPending.
+-        engine.inject_hybrid_client_hello(&hybrid.transcript_bytes);
++        engine.inject_hybrid_client_hello(&hybrid.transcript_bytes, &hybrid.handshake_fragment);
  
          let active_key_exchange = hybrid.active_key_exchange.take();
  
@@ -2457,7 +2570,27 @@ index 4d7b530e9..e2f72a271 100644
          self.engine.parse_packet(packet)?;
          self.make_progress()?;
          Ok(())
-@@ -242,9 +248,7 @@ impl Client {
+@@ -236,15 +242,26 @@ impl Client {
+         if let Some(event) = self.local_events.pop_front() {
+             return event.into_output(buf, &self.server_certificates);
+         }
+-        self.engine.poll_output(buf, self.last_now)
++        let answer_due = self.key_update_response_due();
++        match self.engine.poll_output(buf, self.last_now) {
++            // The next timer call sends the answer. No other event may come soon.
++            Output::Timeout(_) if answer_due => Output::Timeout(self.last_now),
++            output => output,
++        }
++    }
++
++    /// Whether the peer waits for our answer to its KeyUpdate. The answer waits for
++    /// the ACK of our own KeyUpdate, which would not be resent after it.
++    fn key_update_response_due(&self) -> bool {
++        self.state == State::AwaitApplicationData
++            && self.pending_key_update_response
++            && !self.engine.is_key_update_in_flight()
+     }
+ 
      /// Explicitly start the handshake process by sending a ClientHello
      pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
          self.last_now = now;
@@ -2468,7 +2601,29 @@ index 4d7b530e9..e2f72a271 100644
          self.engine.handle_timeout(now)?;
          self.make_progress()?;
          Ok(())
-@@ -371,7 +375,7 @@ impl State {
+@@ -353,6 +370,21 @@ impl State {
+     }
+ 
+     fn make_progress(self, client: &mut Client) -> Result<Self, Error> {
++        if matches!(self, Self::AwaitApplicationData | Self::HalfClosedLocal) {
++            // Session resumption is unsupported; consume tickets without changing the transcript.
++            while client
++                .engine
++                .next_handshake_no_transcript(
++                    MessageType::NewSessionTicket,
++                    &mut client.defragment_buffer,
++                )?
++                .is_some()
++            {
++                client.engine.advance_peer_handshake_seq();
++                client.engine.send_ack()?;
++            }
++        }
++
+         match self {
+             State::SendClientHello => self.send_client_hello(client),
+             State::AwaitServerHello => self.await_server_hello(client),
+@@ -371,7 +403,7 @@ impl State {
      }
  
      fn send_client_hello(self, client: &mut Client) -> Result<Self, Error> {
@@ -2477,20 +2632,17 @@ index 4d7b530e9..e2f72a271 100644
          let random = client.random.unwrap();
  
          // Determine flight number: 1 for initial CH, 3 for HRR retry
-@@ -1111,8 +1115,9 @@ impl State {
-             }
+@@ -1112,7 +1144,7 @@ impl State {
          }
  
--        // Send pending KeyUpdate response before processing new KeyUpdates
+         // Send pending KeyUpdate response before processing new KeyUpdates
 -        if client.pending_key_update_response {
-+        // Send pending KeyUpdate response before processing new KeyUpdates. It waits
-+        // for the ACK of our own KeyUpdate, which would not be resent after it.
-+        if client.pending_key_update_response && !client.engine.is_key_update_in_flight() {
++        if client.key_update_response_due() {
              client
                  .engine
                  .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
 diff --git a/src/dtls13/engine.rs b/src/dtls13/engine.rs
-index f8d56d621..66d785a5a 100644
+index f8d56d621..cba064206 100644
 --- a/src/dtls13/engine.rs
 +++ b/src/dtls13/engine.rs
 @@ -32,6 +32,14 @@ use crate::{Config, DtlsCertificateChain, Error, Output, SeededRng};
@@ -2590,7 +2742,30 @@ index f8d56d621..66d785a5a 100644
              exporter_master_secret: None,
              app_send_record_count: 0,
              aead_encryption_threshold,
-@@ -331,7 +373,31 @@ impl Engine {
+@@ -273,9 +315,20 @@ impl Engine {
+     /// Sets the transcript, advances the handshake sequence number to 1,
+     /// and bumps the epoch-0 record sequence so subsequent records don't
+     /// collide.  Does **not** enqueue the record for output — the hybrid
+-    /// CH was already transmitted.
+-    pub fn inject_hybrid_client_hello(&mut self, transcript_bytes: &[u8]) {
++    /// CH was already transmitted. It is kept as the current flight: a server
++    /// repeats a HelloRetryRequest only in answer to another ClientHello.
++    pub fn inject_hybrid_client_hello(&mut self, transcript_bytes: &[u8], fragment: &[u8]) {
+         self.transcript.extend_from_slice(transcript_bytes);
++        let mut saved_fragment = self.buffers_free.pop();
++        saved_fragment.extend_from_slice(fragment);
++        self.flight_saved_records.push(Entry {
++            content_type: ContentType::Handshake,
++            epoch: 0,
++            send_seq: 0,
++            earlier_send_seqs: ArrayVec::new(),
++            fragment: saved_fragment,
++            acked: false,
++        });
+         self.next_handshake_seq_no = 1;
+         // Advance past the record sequence used by the hybrid CH.
+         // Defense-in-depth: guard against epoch-0 sequence overflow.
+@@ -331,7 +384,31 @@ impl Engine {
  
      pub fn parse_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
          let cs = self.cipher_suite;
@@ -2623,7 +2798,7 @@ index f8d56d621..66d785a5a 100644
          if let Some(incoming) = incoming {
              self.insert_incoming(incoming)?;
          }
-@@ -340,15 +406,6 @@ impl Engine {
+@@ -340,15 +417,6 @@ impl Engine {
      }
  
      fn insert_incoming(&mut self, incoming: Incoming) -> Result<(), Error> {
@@ -2639,7 +2814,7 @@ index f8d56d621..66d785a5a 100644
          if incoming.first().first_handshake().is_some() {
              self.insert_incoming_handshake(incoming)
          } else {
-@@ -376,7 +433,7 @@ impl Engine {
+@@ -376,7 +444,7 @@ impl Engine {
  
          if let Some(dupe_seq) = maybe_dupe_seq {
              if dupe_seq < self.peer_handshake_seq_no {
@@ -2648,12 +2823,27 @@ index f8d56d621..66d785a5a 100644
              }
          }
  
-@@ -394,6 +451,17 @@ impl Engine {
+@@ -385,15 +453,31 @@ impl Engine {
+             return Ok(());
+         }
+ 
++        let is_session_ticket = self.is_client
++            && handshake.header.msg_type == MessageType::NewSessionTicket
++            && first_record.record().sequence.epoch >= 3;
++
+         // Reject new handshakes after initial handshake is complete,
+-        // but allow KeyUpdate (a post-handshake message).
++        // but allow KeyUpdate and server-issued session tickets.
+         if self.release_app_data
+             && handshake.header.message_seq >= self.peer_handshake_seq_no
+             && handshake.header.msg_type != MessageType::KeyUpdate
++            && !is_session_ticket
+         {
              return Err(Error::RenegotiationAttempt);
          }
  
-+        // Only initial handshake flights have this bound. A post-handshake
-+        // KeyUpdate may arrive further out of order.
++        // Only initial handshake flights have this bound. Post-handshake
++        // tickets and KeyUpdates may arrive further out of order.
 +        let seq_ahead = handshake
 +            .header
 +            .message_seq
@@ -2666,7 +2856,7 @@ index f8d56d621..66d785a5a 100644
          let search_result = self.queue_rx.binary_search_by(|item| {
              let key_other = item
                  .first()
-@@ -406,6 +474,12 @@ impl Engine {
+@@ -406,6 +490,12 @@ impl Engine {
  
          match search_result {
              Err(index) => {
@@ -2679,7 +2869,7 @@ index f8d56d621..66d785a5a 100644
                  // Track received record numbers for ACK generation
                  for record in incoming.records().iter() {
                      let seq = record.record().sequence;
-@@ -442,8 +516,9 @@ impl Engine {
+@@ -442,8 +532,9 @@ impl Engine {
                      for record in incoming.records().iter() {
                          let seq = record.record().sequence;
                          if seq.epoch >= 2 {
@@ -2691,7 +2881,7 @@ index f8d56d621..66d785a5a 100644
                          }
                      }
                      self.queue_rx[index] = incoming;
-@@ -454,6 +529,39 @@ impl Engine {
+@@ -454,6 +545,39 @@ impl Engine {
          Ok(())
      }
  
@@ -2731,7 +2921,7 @@ index f8d56d621..66d785a5a 100644
      fn insert_incoming_non_handshake(&mut self, incoming: Incoming) -> Result<(), Error> {
          let first = incoming.first();
          let seq_current = first.record().sequence;
-@@ -463,7 +571,9 @@ impl Engine {
+@@ -463,7 +587,9 @@ impl Engine {
              .binary_search_by_key(&seq_current, |item| item.first().record().sequence);
  
          match search_result {
@@ -2742,7 +2932,7 @@ index f8d56d621..66d785a5a 100644
              Ok(_) => {
                  // Duplicate - silently drop. For encrypted records (epoch >= 2) the replay
                  // window filters most duplicates, but undecrypted ciphertext records can
-@@ -491,6 +601,15 @@ impl Engine {
+@@ -491,6 +617,15 @@ impl Engine {
              let timeout = now + self.flight_backoff.rto();
              self.flight_timeout = Timeout::Armed(timeout);
          }
@@ -2758,7 +2948,7 @@ index f8d56d621..66d785a5a 100644
  
          if let Timeout::Armed(connect_timeout) = self.connect_timeout {
              if now >= connect_timeout {
-@@ -498,22 +617,21 @@ impl Engine {
+@@ -498,22 +633,21 @@ impl Engine {
              }
          }
  
@@ -2796,7 +2986,7 @@ index f8d56d621..66d785a5a 100644
              }
          }
  
-@@ -553,32 +671,36 @@ impl Engine {
+@@ -553,32 +687,36 @@ impl Engine {
              return Err(buf);
          }
  
@@ -2850,7 +3040,7 @@ index f8d56d621..66d785a5a 100644
      }
  
      fn purge_handled_queue_rx(&mut self) {
-@@ -597,21 +719,23 @@ impl Engine {
+@@ -597,21 +735,23 @@ impl Engine {
      }
  
      fn poll_packet_tx<'a>(&mut self, buf: &'a mut [u8]) -> Result<&'a [u8], &'a mut [u8]> {
@@ -2886,7 +3076,7 @@ index f8d56d621..66d785a5a 100644
      }
  
      /// Prevent subsequent records from being appended to the current last
-@@ -621,8 +745,19 @@ impl Engine {
+@@ -621,8 +761,19 @@ impl Engine {
      }
  
      fn poll_timeout(&self, now: Instant) -> Instant {
@@ -2906,7 +3096,7 @@ index f8d56d621..66d785a5a 100644
              && self.handshake_ack_deadline.is_none()
          {
              const DISTANT_FUTURE: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
-@@ -642,6 +777,10 @@ impl Engine {
+@@ -642,6 +793,10 @@ impl Engine {
              _ => now + Duration::from_secs(10 * 365 * 24 * 60 * 60),
          };
  
@@ -2917,7 +3107,7 @@ index f8d56d621..66d785a5a 100644
          if let Some(deadline) = self.handshake_ack_deadline {
              if deadline < timeout {
                  timeout = deadline;
-@@ -656,6 +795,15 @@ impl Engine {
+@@ -656,6 +811,15 @@ impl Engine {
          self.flight_backoff.reset(&mut self.rng);
          self.flight_clear_resends();
          self.flight_timeout = Timeout::Unarmed;
@@ -2933,7 +3123,7 @@ index f8d56d621..66d785a5a 100644
      }
  
      pub fn flight_stop_resend_timers(&mut self) {
-@@ -680,43 +828,70 @@ impl Engine {
+@@ -680,43 +844,70 @@ impl Engine {
          // which causes duplicate handshake fragments at the receiver.
          self.seal_current_datagram();
  
@@ -3036,7 +3226,7 @@ index f8d56d621..66d785a5a 100644
  
          Ok(())
      }
-@@ -726,6 +901,12 @@ impl Engine {
+@@ -726,6 +917,12 @@ impl Engine {
      }
  
      fn has_complete_handshake_with_seq(&mut self, wanted: MessageType, expected_seq: u16) -> bool {
@@ -3049,7 +3239,7 @@ index f8d56d621..66d785a5a 100644
          let mut skip_handled = self
              .queue_rx
              .iter()
-@@ -838,9 +1019,19 @@ impl Engine {
+@@ -838,9 +1035,19 @@ impl Engine {
      /// AFTER all validation of the handshake body succeeds. This prevents stale
      /// retransmissions from advancing the counter before validation can reject them.
      pub fn advance_peer_handshake_seq(&mut self) {
@@ -3069,7 +3259,7 @@ index f8d56d621..66d785a5a 100644
      /// Create a DTLSPlaintext record (epoch 0, unencrypted).
      pub fn create_plaintext_record<F>(
          &mut self,
-@@ -863,6 +1054,7 @@ impl Engine {
+@@ -863,6 +1070,7 @@ impl Engine {
                  content_type,
                  epoch: 0,
                  send_seq: current_seq,
@@ -3077,7 +3267,7 @@ index f8d56d621..66d785a5a 100644
                  fragment: clone,
                  acked: false,
              });
-@@ -878,7 +1070,7 @@ impl Engine {
+@@ -878,7 +1086,7 @@ impl Engine {
                  .unwrap_or(false);
  
          if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
@@ -3086,7 +3276,7 @@ index f8d56d621..66d785a5a 100644
                  "Transmit queue full (max {}): {:?}",
                  self.config.max_queue_tx(),
                  self.queue_tx
-@@ -951,6 +1143,7 @@ impl Engine {
+@@ -951,6 +1159,7 @@ impl Engine {
                  content_type,
                  epoch,
                  send_seq: seq,
@@ -3094,7 +3284,7 @@ index f8d56d621..66d785a5a 100644
                  fragment: clone,
                  acked: false,
              });
-@@ -1031,7 +1224,7 @@ impl Engine {
+@@ -1031,7 +1240,7 @@ impl Engine {
                  .unwrap_or(false);
  
          if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
@@ -3103,7 +3293,7 @@ index f8d56d621..66d785a5a 100644
                  "Transmit queue full (max {}): {:?}",
                  self.config.max_queue_tx(),
                  self.queue_tx
-@@ -1118,7 +1311,7 @@ impl Engine {
+@@ -1118,7 +1327,7 @@ impl Engine {
          let handshake_header = Header {
              msg_type,
              length: body_buffer.len() as u32,
@@ -3112,7 +3302,7 @@ index f8d56d621..66d785a5a 100644
              fragment_offset: 0,
              fragment_length: body_buffer.len() as u32,
          };
-@@ -1130,8 +1323,6 @@ impl Engine {
+@@ -1130,8 +1339,6 @@ impl Engine {
          self.transcript
              .extend_from_slice(&body_buffer[..handshake_header.length as usize]);
  
@@ -3121,7 +3311,7 @@ index f8d56d621..66d785a5a 100644
          let epoch = epoch_for_message(msg_type);
          let total_len = body_buffer.len();
          let mut offset: usize = 0;
-@@ -1210,17 +1401,25 @@ impl Engine {
+@@ -1210,17 +1417,25 @@ impl Engine {
          Ok(())
      }
  
@@ -3153,7 +3343,7 @@ index f8d56d621..66d785a5a 100644
      /// Whether a close_notify alert has been received from the peer.
      pub fn close_notify_received(&self) -> bool {
          self.close_notify_sequence.is_some()
-@@ -1232,6 +1431,7 @@ impl Engine {
+@@ -1232,6 +1447,7 @@ impl Engine {
      pub fn cancel_flights(&mut self) {
          self.flight_saved_records.clear();
          self.flight_timeout = Timeout::Disabled;
@@ -3161,7 +3351,7 @@ index f8d56d621..66d785a5a 100644
          self.connect_timeout = Timeout::Disabled;
          self.handshake_ack_deadline = None;
      }
-@@ -1242,6 +1442,7 @@ impl Engine {
+@@ -1242,6 +1458,7 @@ impl Engine {
          self.queue_tx.clear();
          self.flight_saved_records.clear();
          self.flight_timeout = Timeout::Disabled;
@@ -3169,7 +3359,7 @@ index f8d56d621..66d785a5a 100644
          self.connect_timeout = Timeout::Disabled;
          self.handshake_ack_deadline = None;
      }
-@@ -1304,7 +1505,7 @@ impl Engine {
+@@ -1304,7 +1521,7 @@ impl Engine {
  
              // Mark matching flight entries as acknowledged
              for entry in &mut self.flight_saved_records {
@@ -3178,7 +3368,7 @@ index f8d56d621..66d785a5a 100644
                      entry.acked = true;
                  }
              }
-@@ -1498,11 +1699,18 @@ impl Engine {
+@@ -1498,11 +1715,18 @@ impl Engine {
  
          self.handshake_ack_deadline = None;
  
@@ -3200,7 +3390,7 @@ index f8d56d621..66d785a5a 100644
      }
  
      /// Send a handshake ACK on epoch 2 listing received epoch-2 record numbers.
-@@ -1792,6 +2000,7 @@ impl Engine {
+@@ -1792,6 +2016,7 @@ impl Engine {
  
      /// Rotate send keys: move current app send keys → prev, derive new ones.
      fn update_send_keys(&mut self) -> Result<(), Error> {
@@ -3208,7 +3398,7 @@ index f8d56d621..66d785a5a 100644
          let current_keys = self.app_send_keys.take().ok_or_else(|| {
              Error::CryptoError("No current app send keys for KeyUpdate".to_string())
          })?;
-@@ -1806,7 +2015,7 @@ impl Engine {
+@@ -1806,7 +2031,7 @@ impl Engine {
  
          // Install new keys
          self.app_send_keys = Some(new_keys);
@@ -3217,7 +3407,7 @@ index f8d56d621..66d785a5a 100644
          self.app_send_seq = 0;
          self.app_send_record_count = 0;
          self.aead_encryption_threshold =
-@@ -1828,7 +2037,7 @@ impl Engine {
+@@ -1828,7 +2053,7 @@ impl Engine {
          })?;
  
          let next_secret = self.derive_next_traffic_secret(&latest.keys.traffic_secret)?;
@@ -3226,7 +3416,7 @@ index f8d56d621..66d785a5a 100644
          let new_keys = self.derive_epoch_keys(&next_secret)?;
  
          // Evict oldest if full
-@@ -1854,14 +2063,13 @@ impl Engine {
+@@ -1854,14 +2079,13 @@ impl Engine {
      /// the current app epoch, then send keys are rotated (old keys saved
      /// in `prev_app_send_*` for retransmission).
      pub fn create_key_update(&mut self, request: KeyUpdateRequest) -> Result<(), Error> {
@@ -3243,7 +3433,7 @@ index f8d56d621..66d785a5a 100644
          let epoch = self.app_send_epoch;
  
          // Build the handshake message manually (12-byte DTLS header + 1-byte body)
-@@ -2074,28 +2282,36 @@ impl Engine {
+@@ -2074,28 +2298,36 @@ impl Engine {
      // Peer Encryption Management
      // =========================================================================
  
@@ -3294,7 +3484,7 @@ index f8d56d621..66d785a5a 100644
                  self.buffers_free.push(buf);
              }
          }
-@@ -2216,6 +2432,14 @@ fn jittered_aead_threshold(limit: u64, rng: &mut SeededRng) -> u64 {
+@@ -2216,6 +2448,14 @@ fn jittered_aead_threshold(limit: u64, rng: &mut SeededRng) -> u64 {
      limit - quarter + offset
  }
  
@@ -3309,15 +3499,16 @@ index f8d56d621..66d785a5a 100644
  /// Determine the epoch for a handshake message type.
  ///
  /// In DTLS 1.3, ClientHello and ServerHello are sent as plaintext (epoch 0).
-@@ -2257,7 +2481,27 @@ fn reconstruct_sequence(partial: u64, expected: u64, bits: u32) -> u64 {
+@@ -2257,7 +2497,27 @@ fn reconstruct_sequence(partial: u64, expected: u64, bits: u32) -> u64 {
  // =========================================================================
  
  impl RecordHandler for Engine {
+-    fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
 +    fn pop_buffer(&mut self) -> Buf {
 +        Engine::pop_buffer(self)
 +    }
 +
-     fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
++    fn classify_record(&mut self, mut record: Record) -> Result<Option<Record>, Error> {
 +        if self.peer_encryption_enabled && !record.is_decrypted() {
 +            // The peer protects everything it sends in this phase, so a plaintext
 +            // record is stale at best, whatever its type. A repeated ClientHello
@@ -3337,7 +3528,7 @@ index f8d56d621..66d785a5a 100644
          if let Some(cn_seq) = self.close_notify_sequence {
              if record.record().sequence > cn_seq {
                  self.push_buffer(record.into_buffer());
-@@ -2296,12 +2540,47 @@ impl RecordHandler for Engine {
+@@ -2296,12 +2556,53 @@ impl RecordHandler for Engine {
                      None => Ok(None),
                  }
              }
@@ -3350,8 +3541,8 @@ index f8d56d621..66d785a5a 100644
 +                let epoch = record.record().sequence.epoch;
 +                let keep = match (content_type, self.peer_encryption_enabled) {
 +                    (ContentType::Handshake, false) => record.first_handshake().is_some(),
-+                    // Repeats of consumed messages are dropped one record at a time, so
-+                    // that they do not take the rest of their datagram with them.
++                    // Repeats of consumed messages are dropped one at a time, so that
++                    // they do not take the rest of their datagram with them.
 +                    (ContentType::Handshake, true) => {
 +                        let wanted = record
 +                            .handshakes()
@@ -3366,6 +3557,12 @@ index f8d56d621..66d785a5a 100644
 +                                .received_record_numbers
 +                                .try_push((epoch as u64, seq))
 +                                .is_ok();
++                        }
++                        if wanted {
++                            // The ACK for this record follows once these are queued.
++                            record.retain_handshakes(|h| {
++                                h.header.message_seq >= self.peer_handshake_seq_no
++                            });
 +                        }
 +                        wanted
 +                    }
@@ -3390,7 +3587,7 @@ index f8d56d621..66d785a5a 100644
          }
      }
  
-@@ -2315,13 +2594,10 @@ impl RecordHandler for Engine {
+@@ -2315,13 +2616,10 @@ impl RecordHandler for Engine {
          // After KeyUpdate, epoch_bits cycles: 3→0→1→2→3→...
          let epoch_bits = epoch_bits as u16;
  
@@ -3406,7 +3603,7 @@ index f8d56d621..66d785a5a 100644
          let mut best = None;
          for entry in &self.app_recv_keys {
              if (entry.epoch & 0x03) == epoch_bits {
-@@ -2332,7 +2608,7 @@ impl RecordHandler for Engine {
+@@ -2332,7 +2630,7 @@ impl RecordHandler for Engine {
              return epoch;
          }
  
@@ -3415,7 +3612,7 @@ index f8d56d621..66d785a5a 100644
          epoch_bits
      }
  
-@@ -2565,4 +2841,210 @@ mod tests {
+@@ -2565,4 +2863,210 @@ mod tests {
              "derive_early_secret must use the buffer pool, returning a buffer with pooled capacity"
          );
      }
@@ -3627,7 +3824,7 @@ index f8d56d621..66d785a5a 100644
 +    }
  }
 diff --git a/src/dtls13/incoming.rs b/src/dtls13/incoming.rs
-index 79330ee93..cfd0f08d2 100644
+index 79330ee93..1bcb72bc8 100644
 --- a/src/dtls13/incoming.rs
 +++ b/src/dtls13/incoming.rs
 @@ -8,6 +8,10 @@ use crate::Error;
@@ -3744,7 +3941,15 @@ index 79330ee93..cfd0f08d2 100644
      }
  
      pub fn record(&self) -> &Dtls13Record {
-@@ -318,6 +350,11 @@ impl Record {
+@@ -314,10 +346,19 @@ impl Record {
+         &self.parsed.handshakes
+     }
+ 
++    pub fn retain_handshakes(&mut self, mut keep: impl FnMut(&Handshake) -> bool) {
++        self.parsed.handshakes.retain(|handshake| keep(handshake));
++    }
++
+     pub fn first_handshake(&self) -> Option<&Handshake> {
          self.parsed.handshakes.first()
      }
  
@@ -3756,7 +3961,7 @@ index 79330ee93..cfd0f08d2 100644
      pub fn is_handled(&self) -> bool {
          if self.parsed.handshakes.is_empty() {
              self.parsed.handled.load(Ordering::Relaxed)
-@@ -396,6 +433,8 @@ impl ParsedRecord {
+@@ -396,6 +437,8 @@ impl ParsedRecord {
  /// to decrypt records, classify control records, and queue only the records that
  /// should survive into `Incoming`.
  pub trait RecordHandler {
@@ -3765,7 +3970,7 @@ index 79330ee93..cfd0f08d2 100644
      fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error>;
      fn is_peer_encryption_enabled(&self) -> bool;
      fn resolve_epoch(&self, epoch_bits: u8) -> u16;
-@@ -525,6 +564,10 @@ mod tests {
+@@ -525,6 +568,10 @@ mod tests {
      }
  
      impl RecordHandler for TestHandler {
@@ -3776,7 +3981,7 @@ index 79330ee93..cfd0f08d2 100644
          fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
              self.classify_calls += 1;
              if record.record().content_type == ContentType::Ack {
-@@ -614,4 +657,123 @@ mod tests {
+@@ -614,4 +661,123 @@ mod tests {
          );
          assert_eq!(incoming.first().record().sequence.epoch, 2);
      }
@@ -4874,7 +5079,7 @@ index b4d1a6fab..4babc879f 100644
 +    }
  }
 diff --git a/src/dtls13/message/handshake.rs b/src/dtls13/message/handshake.rs
-index 55c6e4274..e203432f2 100644
+index 55c6e4274..effdc523a 100644
 --- a/src/dtls13/message/handshake.rs
 +++ b/src/dtls13/message/handshake.rs
 @@ -152,6 +152,12 @@ impl Handshake {
@@ -4928,18 +5133,46 @@ index 55c6e4274..e203432f2 100644
          let handshake = Handshake {
              header: Header {
                  msg_type: first_handshake.header.msg_type,
-@@ -286,6 +300,10 @@ impl MessageType {
+@@ -242,6 +256,7 @@ impl Handshake {
+ pub enum MessageType {
+     ClientHello,
+     ServerHello,
++    NewSessionTicket,
+     EncryptedExtensions,
+     Certificate,
+     CertificateRequest,
+@@ -262,6 +277,7 @@ impl MessageType {
+         match value {
+             1 => MessageType::ClientHello,
+             2 => MessageType::ServerHello,
++            4 => MessageType::NewSessionTicket,
+             8 => MessageType::EncryptedExtensions,
+             11 => MessageType::Certificate,
+             13 => MessageType::CertificateRequest,
+@@ -276,6 +292,7 @@ impl MessageType {
+         match self {
+             MessageType::ClientHello => 1,
+             MessageType::ServerHello => 2,
++            MessageType::NewSessionTicket => 4,
+             MessageType::EncryptedExtensions => 8,
+             MessageType::Certificate => 11,
+             MessageType::CertificateRequest => 13,
+@@ -286,6 +303,14 @@ impl MessageType {
          }
      }
  
 +    fn rejects_trailing_body_bytes(&self) -> bool {
-+        !matches!(self, MessageType::Unknown(_))
++        // Tickets are opaque because session resumption is not supported.
++        !matches!(
++            self,
++            MessageType::NewSessionTicket | MessageType::Unknown(_)
++        )
 +    }
 +
      pub fn parse(input: &[u8]) -> IResult<&[u8], MessageType> {
          let (input, byte) = be_u8(input)?;
          Ok((input, Self::from_u8(byte)))
-@@ -378,6 +396,9 @@ impl Body {
+@@ -378,11 +403,16 @@ impl Body {
              }
              MessageType::KeyUpdate => {
                  let (input, byte) = be_u8(input)?;
@@ -4949,7 +5182,15 @@ index 55c6e4274..e203432f2 100644
                  let request = KeyUpdateRequest::from_u8(byte)
                      .ok_or_else(|| Err::Failure(Error::new(input, ErrorKind::Fail)))?;
                  Ok((input, Body::KeyUpdate(request)))
-@@ -515,4 +536,43 @@ mod tests {
+             }
+-            MessageType::Unknown(value) => Ok((input, Body::Unknown(value))),
++            MessageType::NewSessionTicket | MessageType::Unknown(_) => {
++                Ok((input, Body::Unknown(m.as_u8())))
++            }
+         }
+     }
+ 
+@@ -515,4 +545,43 @@ mod tests {
  
          assert!(rest.is_empty());
      }
@@ -5106,7 +5347,7 @@ index b7a06016e..a8b05ab05 100644
 +    }
  }
 diff --git a/src/dtls13/server.rs b/src/dtls13/server.rs
-index 6f419bc59..19720e3d7 100644
+index 6f419bc59..a97036608 100644
 --- a/src/dtls13/server.rs
 +++ b/src/dtls13/server.rs
 @@ -246,7 +246,16 @@ impl Server {
@@ -5139,7 +5380,27 @@ index 6f419bc59..19720e3d7 100644
              self.retained_hello.clear();
              self.auto_mode = false;
          }
-@@ -279,9 +290,7 @@ impl Server {
+@@ -273,15 +284,26 @@ impl Server {
+         if let Some(event) = self.local_events.pop_front() {
+             return event.into_output(buf, &self.client_certificates);
+         }
+-        self.engine.poll_output(buf, self.last_now)
++        let answer_due = self.key_update_response_due();
++        match self.engine.poll_output(buf, self.last_now) {
++            // The next timer call sends the answer. No other event may come soon.
++            Output::Timeout(_) if answer_due => Output::Timeout(self.last_now),
++            output => output,
++        }
++    }
++
++    /// Whether the peer waits for our answer to its KeyUpdate. The answer waits for
++    /// the ACK of our own KeyUpdate, which would not be resent after it.
++    fn key_update_response_due(&self) -> bool {
++        self.state == State::AwaitApplicationData
++            && self.pending_key_update_response
++            && !self.engine.is_key_update_in_flight()
+     }
+ 
      /// Handle a timeout event.
      pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
          self.last_now = now;
@@ -5150,7 +5411,7 @@ index 6f419bc59..19720e3d7 100644
          self.engine.handle_timeout(now)?;
          self.make_progress()?;
          Ok(())
-@@ -407,6 +416,15 @@ impl State {
+@@ -407,6 +429,15 @@ impl State {
              unreachable!()
          };
  
@@ -5166,7 +5427,7 @@ index 6f419bc59..19720e3d7 100644
          // Validate legacy_version
          if client_hello.legacy_version != ProtocolVersion::DTLS1_2 {
              return Err(Error::SecurityError(
-@@ -426,7 +444,9 @@ impl State {
+@@ -426,7 +457,9 @@ impl State {
  
          // Parse extensions
          let mut supported_versions_ok = false;
@@ -5177,7 +5438,7 @@ index 6f419bc59..19720e3d7 100644
          let mut client_supported_groups: Option<ArrayVec<NamedGroup, 4>> = None;
          let mut client_srtp_profiles: Option<ArrayVec<crate::dtls13::message::SrtpProfileId, 3>> =
              None;
-@@ -448,11 +468,13 @@ impl State {
+@@ -448,11 +481,13 @@ impl State {
                      let ext_data = ext.extension_data(&server.defragment_buffer);
                      let ext_data_start = ext.extension_data_range.start;
                      if let Ok((_, ks)) = KeyShareClientHello::parse(ext_data, ext_data_start) {
@@ -5196,7 +5457,7 @@ index 6f419bc59..19720e3d7 100644
                      }
                  }
                  ExtensionType::SupportedGroups => {
-@@ -746,7 +768,7 @@ impl State {
+@@ -746,7 +781,7 @@ impl State {
      }
  
      fn send_server_hello(self, server: &mut Server) -> Result<Self, Error> {
@@ -5205,7 +5466,7 @@ index 6f419bc59..19720e3d7 100644
          let random = server.random.unwrap();
  
          // Extract stored data from extension_data
-@@ -1122,7 +1144,10 @@ impl State {
+@@ -1122,7 +1157,10 @@ impl State {
              }
          }
  
@@ -5217,19 +5478,16 @@ index 6f419bc59..19720e3d7 100644
  
          debug!("Handshake complete; ready for application data");
  
-@@ -1154,8 +1179,9 @@ impl State {
-             }
+@@ -1155,7 +1193,7 @@ impl State {
          }
  
--        // Send pending KeyUpdate response before processing new KeyUpdates
+         // Send pending KeyUpdate response before processing new KeyUpdates
 -        if server.pending_key_update_response {
-+        // Send pending KeyUpdate response before processing new KeyUpdates. It waits
-+        // for the ACK of our own KeyUpdate, which would not be resent after it.
-+        if server.pending_key_update_response && !server.engine.is_key_update_in_flight() {
++        if server.key_update_response_due() {
              server
                  .engine
                  .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
-@@ -1246,7 +1272,7 @@ fn send_hello_retry_request(
+@@ -1246,7 +1284,7 @@ fn send_hello_retry_request(
      let hrr_random = Random { bytes: HRR_RANDOM };
      let client_session_id = server.client_session_id.unwrap_or_else(SessionId::empty);
  
@@ -5239,10 +5497,32 @@ index 6f419bc59..19720e3d7 100644
      // Build extension data into a local buffer
      let mut ext_buf = Buf::new();
 diff --git a/src/lib.rs b/src/lib.rs
-index 9ebb8a967..a7cc4cb2e 100644
+index 9ebb8a967..476c1907c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -965,29 +965,21 @@ impl Dtls {
+@@ -954,9 +954,18 @@ impl Dtls {
+         // Check version before taking inner — returning an error
+         // while inner is None would leave us unable to poll/timeout.
+         if matches!(version, auto::DetectedVersion::Unknown) {
+-            return Err(Error::UnexpectedMessage(
+-                "Unrecognized response from server".to_string(),
+-            ));
++            // The server refuses the ClientHello.
++            if let Some(description) = auto::fatal_alert(packet) {
++                return Err(Error::SecurityError(format!(
++                    "Received fatal alert: level=2, description={}",
++                    description
++                )));
++            }
++            // Datagrams can overtake each other, so this may be a later part of the
++            // server's answer. Nothing is kept of it: the server sends it again, and
++            // until then the timers for the ClientHello go on as before.
++            debug!("Ignoring a datagram that does not tell the server's version");
++            return Ok(());
+         }
+ 
+         // unwrap: guarded by the matches! check above
+@@ -965,29 +974,21 @@ impl Dtls {
              unreachable!()
          };
          let (hybrid, config, certificate, now) = cp.into_parts();
@@ -5282,7 +5562,7 @@ index 9ebb8a967..a7cc4cb2e 100644
      }
  
      /// Fall back from DTLS 1.3 auto-sense to a DTLS 1.2 server, replaying
-@@ -1010,14 +1002,16 @@ impl Dtls {
+@@ -1010,14 +1011,16 @@ impl Dtls {
          let use_psk =
              config.psk().is_some() && buffered.iter().any(|p| client_hello_wants_psk(p, &config));
  
@@ -5301,6 +5581,84 @@ index 9ebb8a967..a7cc4cb2e 100644
  
          for p in &buffered {
              self.handle_packet(p)?;
+@@ -1262,9 +1265,9 @@ mod test {
+ 
+     #[test]
+     fn test_auto_client_unknown_version_no_panic() {
+-        // Regression: handle_packet returning UnexpectedMessage for an
+-        // unrecognized server response must not leave inner as None,
+-        // which would panic on the next poll_output/handle_timeout.
++        // Regression: a datagram that does not tell the server's version must not
++        // leave inner as None, which would panic on the next
++        // poll_output/handle_timeout.
+         let mut dtls = new_instance_auto();
+         dtls.set_active(true);
+         let now = Instant::now();
+@@ -1280,8 +1283,12 @@ mod test {
+ 
+         // Feed a garbage packet that won't be recognized as DTLS 1.2 or 1.3
+         let garbage = [0xFF; 64];
+-        let err = dtls.handle_packet(&garbage).unwrap_err();
+-        assert!(matches!(err, Error::UnexpectedMessage(_)));
++        dtls.handle_packet(&garbage).unwrap();
++
++        // handshake_failure, which is fatal
++        let alert = [21, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 40];
++        let err = dtls.handle_packet(&alert).unwrap_err();
++        assert!(matches!(err, Error::SecurityError(_)));
+ 
+         // These must NOT panic — inner should still be intact
+         dtls.handle_timeout(now).unwrap();
+diff --git a/tests/auto/handshake.rs b/tests/auto/handshake.rs
+index 4f32c26fa..c550ce946 100644
+--- a/tests/auto/handshake.rs
++++ b/tests/auto/handshake.rs
+@@ -6,7 +6,7 @@
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+-use dimpl::{Dtls, Error, Output};
++use dimpl::{Dtls, Output};
+ 
+ use crate::common::*;
+ 
+@@ -561,11 +561,11 @@ fn auto_client_poll_output_undersized_buffer() {
+     );
+ }
+ 
+-/// Auto-sense client returns an error when the server response cannot be
+-/// identified as any known DTLS version.
++/// Auto-sense client keeps waiting when a datagram does not tell the DTLS version
++/// of the server.
+ #[test]
+ #[cfg(feature = "rcgen")]
+-fn auto_client_rejects_unknown_version_response() {
++fn auto_client_ignores_unknown_version_response() {
+     use dimpl::certificate::generate_self_signed_certificate;
+ 
+     let _ = env_logger::try_init();
+@@ -584,19 +584,8 @@ fn auto_client_rejects_unknown_version_response() {
+     // Feed a garbage "server response" that won't parse as any known version.
+     // server_hello_version returns Unknown for non-handshake content types.
+     let garbage = vec![0xFF, 0x00, 0x01, 0x02];
+-    let result = client.handle_packet(&garbage);
+-
+-    assert!(
+-        result.is_err(),
+-        "Unknown version response should be an error"
+-    );
+-    match result.unwrap_err() {
+-        Error::UnexpectedMessage(msg) => assert!(
+-            msg.contains("Unrecognized"),
+-            "error should mention unrecognized: {msg}"
+-        ),
+-        other => panic!("expected UnexpectedMessage, got: {other:?}"),
+-    }
++    client.handle_packet(&garbage).expect("ignore the datagram");
++    assert_eq!(client.protocol_version(), None);
+ }
+ 
+ #[test]
 diff --git a/tests/dtls12/retransmit.rs b/tests/dtls12/retransmit.rs
 index f10fdb84c..eb56a9b40 100644
 --- a/tests/dtls12/retransmit.rs

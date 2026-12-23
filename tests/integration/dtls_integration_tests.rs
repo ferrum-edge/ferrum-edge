@@ -2249,6 +2249,137 @@ async fn test_backend_dtls13_client_repeats_its_unacknowledged_last_flight() {
     connection.close().await;
 }
 
+/// A backend connection does not fail because of a datagram that does not tell which
+/// DTLS version the backend speaks. The ClientHello is still repeated while such
+/// datagrams keep coming, and the backend's answer may arrive out of order.
+#[tokio::test]
+async fn test_backend_dtls_client_waits_for_the_answer_that_tells_the_version() {
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+
+    let certificate =
+        || dimpl::certificate::generate_self_signed_certificate().expect("generate certificate");
+    let strays: [Vec<u8>; 4] = [
+        // No DTLS record
+        vec![0xFF; 64],
+        // A protected DTLS 1.3 record
+        [&[0x2E_u8, 0, 0, 0, 40][..], &[0x5A; 40]].concat(),
+        // A protected DTLS 1.2 record
+        [
+            &[23_u8, 0xFE, 0xFD, 0, 1, 0, 0, 0, 0, 0, 1, 0, 40][..],
+            &[0x5A; 40],
+        ]
+        .concat(),
+        // The second fragment of a Certificate message
+        [
+            &[22_u8, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 1, 0, 52][..],
+            &[11, 0, 0, 80, 0, 1, 0, 0, 40, 0, 0, 40],
+            &[0; 40],
+        ]
+        .concat(),
+    ];
+
+    for is_dtls13 in [false, true] {
+        let server_socket = UdpSocket::bind_test("127.0.0.1:0").await.unwrap();
+        let client_socket = UdpSocket::bind_test("127.0.0.1:0").await.unwrap();
+        client_socket
+            .connect(server_socket.local_addr().unwrap())
+            .await
+            .unwrap();
+        let params = ferrum_edge::dtls::BackendDtlsParams {
+            config: Arc::new(dimpl::Config::builder().build().expect("client config")),
+            certificate: certificate().into(),
+            server_name: None,
+            server_cert_verifier: None,
+            connect_timeout_ms: 20_000,
+        };
+        let connect = tokio::spawn(ferrum_edge::dtls::DtlsConnection::connect(
+            client_socket,
+            params,
+        ));
+
+        // The backend misses the first ClientHello.
+        let mut buf = vec![0u8; 4096];
+        let (_, client_addr) =
+            tokio::time::timeout(Duration::from_secs(5), server_socket.recv_from(&mut buf))
+                .await
+                .expect("ClientHello within 5s")
+                .unwrap();
+        let repeated = async {
+            let mut interval = tokio::time::interval(Duration::from_millis(1));
+            loop {
+                tokio::select! {
+                    received = server_socket.recv_from(&mut buf) => return received.unwrap().0,
+                    _ = interval.tick() => {
+                        for stray in &strays {
+                            server_socket.send_to(stray, client_addr).await.unwrap();
+                        }
+                    }
+                }
+            }
+        };
+        let len = tokio::time::timeout(Duration::from_secs(10), repeated)
+            .await
+            .expect("the ClientHello is repeated within 10s");
+
+        // The answer takes several datagrams, and the first one arrives last.
+        let config = dimpl::Config::builder().use_server_cookie(false).mtu(400);
+        let config = Arc::new(config.build().expect("server config"));
+        let mut server = if is_dtls13 {
+            dimpl::Dtls::new_13(config, certificate(), Instant::now())
+        } else {
+            dimpl::Dtls::new_12(config, certificate(), Instant::now())
+        };
+        server.handle_timeout(Instant::now()).expect("start server");
+        server.handle_packet(&buf[..len]).expect("ClientHello");
+
+        let handshake = async {
+            let mut out_buf = vec![0u8; 4096];
+            let mut is_first_flight = true;
+            let mut connected = false;
+            loop {
+                let mut flight = Vec::new();
+                let deadline = loop {
+                    match server.poll_output(&mut out_buf) {
+                        dimpl::Output::Packet(data) => flight.push(data.to_vec()),
+                        dimpl::Output::Connected => connected = true,
+                        dimpl::Output::Timeout(deadline) => break deadline,
+                        _ => {}
+                    }
+                };
+                if is_first_flight && !flight.is_empty() {
+                    assert!(flight.len() > 1, "the answer is split");
+                    flight.rotate_left(1);
+                    is_first_flight = false;
+                }
+                for datagram in &flight {
+                    server_socket.send_to(datagram, client_addr).await.unwrap();
+                }
+                if connected {
+                    return;
+                }
+                tokio::select! {
+                    received = server_socket.recv_from(&mut buf) => {
+                        let (len, _) = received.unwrap();
+                        server.handle_packet(&buf[..len]).expect("client flight");
+                    }
+                    _ = tokio::time::sleep_until(deadline.into()) => {
+                        server.handle_timeout(Instant::now()).expect("server timers");
+                    }
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), handshake)
+            .await
+            .expect("the backend completes the handshake within 10s");
+        let connection = tokio::time::timeout(Duration::from_secs(5), connect)
+            .await
+            .expect("the client connects within 5s")
+            .expect("connect task")
+            .expect("client handshake");
+        connection.close().await;
+    }
+}
+
 #[derive(Clone, Default)]
 struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
 
