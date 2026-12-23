@@ -96,6 +96,7 @@ mod unit {
         #[allow(dead_code, unused_imports)] // consumed by the k–z half
         mod jwks_auth_support;
         mod jwks_auth_tests;
+        mod jwks_auth_verified_cache_tests;
         mod jwks_cache_tests;
         mod jwks_store_tests;
         mod jwt_auth_plugin_tests;
