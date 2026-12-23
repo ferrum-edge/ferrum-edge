@@ -283,6 +283,28 @@ Because the permit pools are per listener, some listeners have none, and the pro
 
 **`FERRUM_WEBSOCKET_MAX_CONNECTIONS_PER_IP`** — Caps those same upgraded sessions per resolved client IP so one source cannot consume the entire global budget, including over multiplexed H2/H3 Extended CONNECT. Default `0` disables the per-IP cap. Source IP follows the trusted-proxy walk: forwarding headers are ignored from untrusted peers.
 
+### HTTP/2 Request Frame Size
+
+`FERRUM_FRONTEND_H2_MAX_FRAME_SIZE` is the largest HTTP/2 frame a client may send. The default is 16 KiB. A larger value saves gateway CPU when clients upload large bodies over HTTP/2 or gRPC, but only for clients that use it:
+
+- **Use larger frames when allowed:** Go `net/http`, grpc-java, and Rust clients built on hyper, including tonic.
+- **Stay at 16 KiB whatever the value:** Chrome, Firefox, curl, and grpc-go.
+
+Measured on hosted CI runners with a Rust client and a backend that echoes the body, for bodies of 70 KiB and more, compared with 16 KiB:
+
+| Value | HTTP/2 CPU per request | HTTP/2 requests/s | gRPC CPU per request | gRPC requests/s |
+|-------|------------------------|-------------------|----------------------|-----------------|
+| `65536` | -8% | +7% | -6% | +6% |
+| `131072` | -14% | +12% | -8% | +8% |
+
+A larger value has three costs:
+
+- **Slow links.** A small request that shares a connection with uploads can wait for one frame of each upload. With four uploads on one 100 Mbit/s connection, its median latency was 24 ms at 16 KiB, 40 ms at 64 KiB and 63 ms at 128 KiB for a client that keeps little unsent data in its socket. For a client with default socket settings it was 71, 85, and 85 to 96 ms. With one upload there was no difference, and on a fast link larger frames were quicker.
+- **Memory.** A connection can hold one partly received frame. An unfinished header block can hold about seven frames: a client that did this on purpose used 126 KB per connection at 16 KiB and 1.1 MB at 128 KiB.
+- **Large headers.** With `FERRUM_MAX_HEADER_SIZE_BYTES` at 80 KiB or more, a larger frame size also lowers the number of header frames a client may send. A client that keeps to 16 KiB frames can then be disconnected for headers of about 112 KiB that the header limit allows.
+
+Leave the default unless uploads from such clients use a large share of the CPU. Then try `65536` first.
+
 ### Runtime Threading
 
 | Variable | Default | Description |
