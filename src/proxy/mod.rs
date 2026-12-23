@@ -15182,13 +15182,11 @@ impl ProxyState {
             return false;
         }
 
-        if !Self::route_dispatch_overrides_eq(
-            &a.dispatch_port_overrides,
-            &b.dispatch_port_overrides,
-        ) || !Self::route_dispatch_override_options_eq(
-            a.dispatch_port_override_fallback.as_ref(),
-            b.dispatch_port_override_fallback.as_ref(),
-        ) {
+        // Whole-value equality on purpose: a hand-written field list missed
+        // `http2_max_requests` when it was added.
+        if a.dispatch_port_overrides != b.dispatch_port_overrides
+            || a.dispatch_port_override_fallback != b.dispatch_port_override_fallback
+        {
             return false;
         }
 
@@ -15214,9 +15212,8 @@ impl ProxyState {
         old_config: &GatewayConfig,
         new_config: &GatewayConfig,
     ) -> bool {
-        let old_projection = Self::mesh_stream_relay_dispatch_overrides(old_config);
-        let new_projection = Self::mesh_stream_relay_dispatch_overrides(new_config);
-        !Self::mesh_stream_relay_dispatch_overrides_eq(&old_projection, &new_projection)
+        Self::mesh_stream_relay_dispatch_overrides(old_config)
+            != Self::mesh_stream_relay_dispatch_overrides(new_config)
     }
 
     fn mesh_stream_relay_dispatch_overrides(
@@ -15306,73 +15303,6 @@ impl ProxyState {
             })
             .collect::<HashMap<_, _>>();
         (!resolved.is_empty()).then_some(resolved)
-    }
-
-    fn mesh_stream_relay_dispatch_overrides_eq(
-        a: &HashMap<
-            NamespacedResourceId,
-            Option<HashMap<u16, crate::config::types::ResolvedPortOverride>>,
-        >,
-        b: &HashMap<
-            NamespacedResourceId,
-            Option<HashMap<u16, crate::config::types::ResolvedPortOverride>>,
-        >,
-    ) -> bool {
-        a.len() == b.len()
-            && a.iter().all(|(upstream_key, a_overrides)| {
-                b.get(upstream_key).is_some_and(|b_overrides| {
-                    Self::route_dispatch_overrides_eq(a_overrides, b_overrides)
-                })
-            })
-    }
-
-    fn route_dispatch_overrides_eq(
-        a: &Option<HashMap<u16, crate::config::types::ResolvedPortOverride>>,
-        b: &Option<HashMap<u16, crate::config::types::ResolvedPortOverride>>,
-    ) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.len() == b.len()
-                    && a.iter().all(|(port, a_override)| {
-                        b.get(port).is_some_and(|b_override| {
-                            Self::route_dispatch_override_eq(a_override, b_override)
-                        })
-                    })
-            }
-            (None, Some(_)) | (Some(_), None) => false,
-        }
-    }
-
-    fn route_dispatch_override_options_eq(
-        a: Option<&crate::config::types::ResolvedPortOverride>,
-        b: Option<&crate::config::types::ResolvedPortOverride>,
-    ) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Self::route_dispatch_override_eq(a, b),
-            (None, Some(_)) | (Some(_), None) => false,
-        }
-    }
-
-    fn route_dispatch_override_eq(
-        a: &crate::config::types::ResolvedPortOverride,
-        b: &crate::config::types::ResolvedPortOverride,
-    ) -> bool {
-        a.connect_timeout_ms == b.connect_timeout_ms
-            && a.algorithm == b.algorithm
-            && a.hash_on == b.hash_on
-            && a.passive_health_check == b.passive_health_check
-            && a.locality_lb_setting == b.locality_lb_setting
-            && a.max_connections == b.max_connections
-            && a.tcp_keepalive == b.tcp_keepalive
-            && a.tcp_idle_timeout_seconds == b.tcp_idle_timeout_seconds
-            && a.http_idle_timeout_ms == b.http_idle_timeout_ms
-            && a.h2_max_concurrent_streams == b.h2_max_concurrent_streams
-            && a.tls == b.tls
-            && a.h2_upgrade_policy == b.h2_upgrade_policy
-            && a.max_retries == b.max_retries
-            && a.http1_max_pending_requests == b.http1_max_pending_requests
     }
 
     /// Whether the `config.mesh` block changed in a way that requires a route
@@ -80934,6 +80864,44 @@ mod tests {
             http_idle_timeout_ms: Some(idle_ms),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn proxy_content_eq_sees_a_changed_http2_request_cap() {
+        let capped = |max: u32| {
+            let resolved = crate::config::types::ResolvedPortOverride {
+                http2_max_requests: Some(max),
+                ..Default::default()
+            };
+            let mut proxy = http_route_proxy_with_upstream();
+            proxy.created_at = crate::time_compat::UtcTimestamp::UNIX_EPOCH;
+            proxy.updated_at = crate::time_compat::UtcTimestamp::UNIX_EPOCH;
+            (proxy, resolved)
+        };
+
+        let (mut old_proxy, old_cap) = capped(100);
+        let (mut new_proxy, new_cap) = capped(5);
+        old_proxy.dispatch_port_override_fallback = Some(old_cap.clone());
+        new_proxy.dispatch_port_override_fallback = Some(new_cap.clone());
+        assert!(
+            !ProxyState::proxy_content_eq(&old_proxy, &new_proxy),
+            "a changed top-level http2MaxRequests must rebuild the route table"
+        );
+
+        old_proxy.dispatch_port_override_fallback = None;
+        new_proxy.dispatch_port_override_fallback = None;
+        old_proxy.dispatch_port_overrides = Some(HashMap::from([(8080, old_cap.clone())]));
+        new_proxy.dispatch_port_overrides = Some(HashMap::from([(8080, new_cap)]));
+        assert!(
+            !ProxyState::proxy_content_eq(&old_proxy, &new_proxy),
+            "a changed per-port http2MaxRequests must rebuild the route table"
+        );
+
+        new_proxy.dispatch_port_overrides = Some(HashMap::from([(8080, old_cap)]));
+        assert!(
+            ProxyState::proxy_content_eq(&old_proxy, &new_proxy),
+            "equal caps must keep the route table"
+        );
     }
 
     #[test]
