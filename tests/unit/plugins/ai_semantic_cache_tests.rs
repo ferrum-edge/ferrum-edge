@@ -7616,6 +7616,10 @@ async fn exact_key_binds_how_the_route_builds_the_backend_request() {
             "backend_tls_client_cert_path",
             edit(|p| p.resolved_tls.client_cert_path = Some("/etc/other.pem".to_string())),
         ),
+        (
+            "backend_tls_refused",
+            edit(|p| p.resolved_tls.tls_refused = true),
+        ),
     ] {
         assert!(
             !partition_is_hit(&plugin, &mut ctx_for(&edited)).await,

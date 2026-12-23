@@ -846,7 +846,8 @@ fn append_route_override_partition(
     hasher.text("dst.override_dns_policy", dns_policy);
 }
 
-/// Bind the route-override backend TLS identity.
+/// Bind a backend TLS identity: the route override's, or the matched proxy's
+/// ([`append_route_construction_partition`]).
 ///
 /// Two dispatch rules can send the same request target to the same host and
 /// port under different backend TLS: a per-tenant client certificate selected
@@ -907,6 +908,12 @@ fn append_backend_tls_partition(hasher: &mut PartitionHasher, tls: Option<&Backe
     // when set, so every existing partition digest is unchanged.
     if tls.suppress_global_client_identity {
         hasher.bool_value("dst.override_tls_suppress_global_client_identity", true);
+    }
+    // This node refused the destination's TLS settings, so new requests to it
+    // fail. An answer stored before that must not hide it. Bound only when set,
+    // as above.
+    if tls.tls_refused {
+        hasher.bool_value("dst.override_tls_refused", true);
     }
 }
 
