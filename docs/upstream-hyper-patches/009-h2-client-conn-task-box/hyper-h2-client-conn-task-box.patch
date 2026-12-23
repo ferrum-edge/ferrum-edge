@@ -1,5 +1,5 @@
 diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
-index 4e0a232e2..37072f347 100644
+index 02c0e01133..0417d4c1c2 100644
 --- a/src/proto/h2/client.rs
 +++ b/src/proto/h2/client.rs
 @@ -190,7 +190,7 @@ where
@@ -11,7 +11,7 @@ index 4e0a232e2..37072f347 100644
      });
  
      Ok(ClientTask {
-@@ -383,8 +383,11 @@ pin_project! {
+@@ -384,8 +384,11 @@ pin_project! {
              send_when: SendWhen<B, E>,
          },
          Task {
@@ -25,7 +25,7 @@ index 4e0a232e2..37072f347 100644
          },
      }
  }
-@@ -404,7 +407,7 @@ where
+@@ -405,7 +408,7 @@ where
          match this {
              H2ClientFutureProject::Pipe { pipe } => pipe.poll(cx),
              H2ClientFutureProject::Send { send_when } => send_when.poll(cx),
@@ -34,7 +34,7 @@ index 4e0a232e2..37072f347 100644
          }
      }
  }
-@@ -864,3 +867,71 @@ where
+@@ -913,3 +916,71 @@ where
          }
      }
  }
