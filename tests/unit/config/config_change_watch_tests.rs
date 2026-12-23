@@ -295,11 +295,11 @@ async fn continuous_admin_writes_produce_a_bounded_number_of_polls() {
     let window = Duration::from_secs(120);
     // 6000 writes. A cheap poll is held to one per minimum gap plus debounce.
     let cheap = polls_during_continuous_writes(period, Duration::from_millis(10), window).await;
-    assert!((90..=96).contains(&cheap), "cheap polls: {cheap}");
-    // A 2 s poll idles for 8 s, so polling takes at most a fifth of the time.
+    assert!((50..=53).contains(&cheap), "cheap polls: {cheap}");
+    // A 2 s poll idles for 18 s, so polling takes at most a tenth of the time.
     let slow = polls_during_continuous_writes(period, Duration::from_secs(2), window).await;
-    assert!((11..=12).contains(&slow), "2 s polls: {slow}");
-    // A 20 s poll would idle for 80 s; the periodic tick still caps the wait.
+    assert!((5..=6).contains(&slow), "2 s polls: {slow}");
+    // A 20 s poll would idle for 180 s; the periodic tick still caps the wait.
     let slowest = polls_during_continuous_writes(period, Duration::from_secs(20), window).await;
     assert!((4..=5).contains(&slowest), "20 s polls: {slowest}");
 }

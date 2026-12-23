@@ -316,11 +316,11 @@ because native ConfigSync and MeshSubscribe still occupy the slots. Under
 
 A successful config write through a CP's admin API wakes that CP's own poll loop, so the change is normally broadcast within a second instead of at the next tick. The wake only makes the same poll run sooner: the response does not wait for it, and the change log, validation, and partitioning are those of a periodic poll.
 
-- **Bursts share polls.** After a wake the CP waits 250 ms for more writes and then runs one poll for all of them. It then stays idle for at least one second, or for four times as long as that poll took if that is longer, before the next woken poll. A large config under steady writes therefore converges more slowly, but never later than the periodic poll would have run.
+- **Bursts share polls.** After a wake the CP waits 250 ms for more writes and then runs one poll for all of them. It then stays idle for at least two seconds, or for nine times as long as that poll took if that is longer, before the next woken poll. A large config under steady writes therefore converges more slowly, but never later than the periodic poll would have run.
 - **These writes wait for the next tick** of `FERRUM_DB_POLL_INTERVAL`:
   - writes taken by another CP replica, or made directly in the database;
   - writes to a namespace outside this CP's scope, which a CP that serves the namespace must pick up;
-  - writes sent with [`?apply=async`](admin_api.md#deferred-apply-for-bulk-provisioning-applyasync), which never wake the poll. In a bulk load, send the last write without it to publish the whole load at once.
+  - writes sent with [`?apply=async`](admin_api.md#deferred-apply-for-bulk-provisioning-applyasync), which never wake the poll. Use it for a bulk load, where the extra polls and broadcasts cost CPU on the CP and on every DP, and send the last write without it to publish the whole load at once.
 - MongoDB [change-stream wake-ups](mongodb.md#change-stream-triggered-reloads) are a database-mode feature. In CP mode the admin-write wake and the periodic tick are the only triggers.
 
 #### Admission parity with the data plane

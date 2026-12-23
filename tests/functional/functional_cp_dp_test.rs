@@ -866,8 +866,8 @@ async fn test_cp_admin_write_reaches_the_dp_without_a_poll_tick() {
     for index in 0..BULK_WRITES {
         wait_until_served(&format!("/bulk-{index}")).await;
     }
-    // Woken polls start more than a second apart.
-    let bound = started.elapsed().as_secs() as usize + 2;
+    // Woken polls start more than two seconds apart.
+    let bound = started.elapsed().as_secs() as usize / 2 + 2;
     let polls = published_polls() - polls_before;
     assert!(
         polls <= bound,

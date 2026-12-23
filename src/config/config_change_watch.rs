@@ -539,19 +539,22 @@ async fn wait_until_deadline_or_immediate(
 /// as the change-stream default.
 pub const ADMIN_WRITE_POLL_DEBOUNCE: Duration = Duration::from_millis(250);
 
-/// Shortest idle time between a control-plane poll and the next woken one.
-pub const ADMIN_WRITE_POLL_MIN_GAP: Duration = Duration::from_secs(1);
+/// Shortest idle time between a control-plane poll and the next woken one. It
+/// also bounds how often every data plane rebuilds its caches for a delta,
+/// which the poll's own duration does not show.
+pub const ADMIN_WRITE_POLL_MIN_GAP: Duration = Duration::from_secs(2);
 
 /// Idle time after a poll, as a multiple of how long that poll took: woken
-/// polls may use at most a fifth of the time.
-const ADMIN_WRITE_POLL_GAP_FACTOR: u32 = 4;
+/// polls may use at most a tenth of the time.
+const ADMIN_WRITE_POLL_GAP_FACTOR: u32 = 9;
 
 /// Paces a control plane's poll loop between periodic ticks and admin-write
 /// wake-ups.
 ///
-/// A fixed gap is not enough. A poll that carries Consumer changes is a full
-/// reload, whose cost grows with the whole config, and on a large PostgreSQL
-/// store a short fixed poll interval kept the poller in continuous reloads that
+/// A fixed gap is not enough. Most polls load a small delta, but some changes,
+/// such as a consumer with an `hmac_auth` or `jwt` credential, make the poll a
+/// full reload whose cost grows with the whole config. Continuous full reloads
+/// slow down the writes that cause them, and on a large PostgreSQL store they
 /// starved the namespace admission-lease renewer (issue #4139). The gap
 /// therefore grows with the cost of the last poll, up to the periodic tick: a
 /// pending wake-up never runs later than the tick it replaces, apart from the
