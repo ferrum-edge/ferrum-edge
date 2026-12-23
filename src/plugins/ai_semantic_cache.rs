@@ -483,8 +483,9 @@ struct PeerCopies {
     entries: moka::sync::Cache<String, Arc<PeerCopy>>,
     /// `redis_local_copy_max_bytes`.
     limit: usize,
-    /// Charged for each copy until its memory is freed, which is some time after
-    /// `entries` evicted it and stopped counting it.
+    /// Charged for each copy until it is freed, which is some time after `entries`
+    /// evicted it and stopped counting it. A body still being sent to a client by
+    /// then is not counted, so a slow client cannot keep new copies out.
     allocated: ByteBudget,
     /// Held to insert and to sweep. One admission at a time, which starts only
     /// with `allocated` within the limit, bounds the excess to one entry.
