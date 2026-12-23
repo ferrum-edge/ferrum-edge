@@ -5226,8 +5226,10 @@ async fn test_mongodb_incremental_load_decodes_nested_documents_in_place() {
     {
         let growth = own_memory_bytes("VmHWM").saturating_sub(before) / (1024 * 1024);
         println!("peak memory growth: {growth} MiB");
+        // Only nextest, which CI uses, gives each test its own process. In a
+        // shared one, the growth can come from another test.
         assert!(
-            growth < 128,
+            growth < 128 || std::env::var_os("NEXTEST").is_none(),
             "loading one 8 MiB document needed {growth} MiB more memory"
         );
     }
