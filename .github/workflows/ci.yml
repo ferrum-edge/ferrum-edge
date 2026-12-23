@@ -1832,7 +1832,8 @@ jobs:
             echo "::error::expected exactly one vendor/hyper-*-ferrum-patched, found ${#vendored[@]}: ${vendored[*]}"
             exit 1
           fi
-          crate="$(basename "${vendored[0]}" -ferrum-patched)"
+          crate="${vendored[0]#vendor/}"
+          crate="${crate%-ferrum-patched}"
           evidence="$RUNNER_TEMP/hyper-patch-stack"
           mkdir -p "$evidence"
           python3 .github/scripts/verify_hyper_patch_stack.py --self-test
