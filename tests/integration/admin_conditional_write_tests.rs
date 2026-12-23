@@ -16,14 +16,16 @@ use crate::scaffolding::port_registry::TestSocket;
 
 use arc_swap::ArcSwap;
 use ferrum_edge::admin::{
-    AdminState,
+    AdminState, AdminWriteApply,
     jwt_auth::{JwtConfig, JwtManager},
     serve_admin_on_listener,
 };
+use ferrum_edge::config::config_change_watch::ConfigChangeWakeSignal;
 use ferrum_edge::config::db_backend::{
     BatchConfigWriteMode, DatabaseBackend, NamespaceConfigAdmissionLeaseBackend,
 };
 use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
+use ferrum_edge::grpc::cp_server::CpScope;
 use ferrum_edge::time_compat::UtcTimestamp;
 use jsonwebtoken::{EncodingKey, Header, encode};
 use reqwest::Method;
@@ -4653,6 +4655,56 @@ fn deployment_bundle(
     }
 }
 
+/// A deployment mutation does not go through the shared mutation completion, so
+/// it has to raise a control plane's poll wake on its own path.
+#[tokio::test]
+async fn control_plane_deployment_mutation_wakes_the_poll_loop_once() {
+    let namespace = "deployment-wake";
+    let dir = TempDir::new().unwrap();
+    let wake = Arc::new(ConfigChangeWakeSignal::new());
+    let mut state = admin_state(make_store(&dir).await, JWT_SECRET);
+    state.mode = "cp".to_string();
+    state.runtime_config_apply = Some(AdminWriteApply::Wake {
+        scope: Arc::new(CpScope::Single(namespace.to_string())),
+        signal: wake.clone(),
+    });
+    let (base, _shutdown) = start_admin(state).await;
+    let created = send_ns(
+        Method::POST,
+        &base,
+        "/proxies",
+        &admin_token(),
+        None,
+        Some(&proxy("backend.example.com", 30_000)),
+        namespace,
+    )
+    .await;
+    assert_eq!(created.status, 201, "{}", created.body);
+    let snapshot = get_ns(&base, "/deployment-snapshot", namespace).await;
+
+    let stale = "\"deployment-v1-00000000000000000000000000000000\"";
+    for (if_match, expected_status, expected_wakes) in
+        [(Some(stale), 412, 0), (snapshot.etag.as_deref(), 200, 1)]
+    {
+        let before = wake.signals_total();
+        let removed = send_ns(
+            Method::DELETE,
+            &base,
+            "/proxies/shared-proxy?conditional=true&cleanup_orphaned_upstream=false",
+            &admin_token(),
+            if_match,
+            None,
+            namespace,
+        )
+        .await;
+        assert_eq!(removed.status, expected_status, "{}", removed.body);
+        assert_eq!(wake.signals_total() - before, expected_wakes);
+        if expected_status == 200 {
+            assert_eq!(removed.body["live"], "not_applicable", "{}", removed.body);
+        }
+    }
+}
+
 async fn assert_deployment_cancellation_and_live_ack(db: Arc<dyn DatabaseBackend>) {
     use ferrum_edge::config::batch_atomicity::{
         ConditionalRestoreTestPause, set_conditional_restore_pause,
@@ -4680,7 +4732,7 @@ async fn assert_deployment_cancellation_and_live_ack(db: Arc<dyn DatabaseBackend
             timeout,
         ));
         let mut state = admin_state(db.clone(), JWT_SECRET);
-        state.runtime_config_apply = Some(apply.clone());
+        state.runtime_config_apply = Some(apply.clone().into());
         let (base, _shutdown) = start_admin(state).await;
         let snapshot = get_ns(&base, "/deployment-snapshot", &namespace).await;
         let path = "/proxies/live?conditional=true&cleanup_orphaned_upstream=false";
@@ -5517,7 +5569,7 @@ async fn assert_mongo_deployment_raw_preservation(
     );
     let mut state = admin_state(db.clone(), JWT_SECRET);
     state.admin_audit_fallback_dir = Some(fallback.path().to_path_buf());
-    state.runtime_config_apply = Some(apply.clone());
+    state.runtime_config_apply = Some(apply.clone().into());
     let (final_base, _final_shutdown) = start_admin(state).await;
     let request = tokio::spawn({
         let namespace = namespace.clone();

@@ -137,6 +137,7 @@ paths:
 - Poll failure or an expired retained sequence auto-falls back to full reload.
 - CP broadcasts deltas through a tokio broadcast channel sized by `FERRUM_CP_BROADCAST_CHANNEL_CAPACITY`.
 - Lagging DPs automatically receive a full snapshot.
+- A CP admin write wakes that CP's own poll loop through the shared mutation completion (`AdminWriteApply::Wake`); the response never waits for the poll, and `?apply=async` raises no wake. `AdminWritePollPacer` (`src/config/config_change_watch.rs`) spaces woken polls by the cost of the last one, sending to DPs excluded, and never past the periodic tick. A store whose config reads are not one snapshot (`DatabaseBackend::config_reads_are_snapshots`, standalone MongoDB) gets no woken polls.
 - If config source is unavailable, keep serving the last cached config.
 
 ## Database TLS

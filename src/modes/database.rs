@@ -2182,7 +2182,7 @@ pub async fn run(
                 dns_cache: None,
             },
         ),
-        runtime_config_apply: Some(runtime_config_apply.clone()),
+        runtime_config_apply: Some(runtime_config_apply.clone().into()),
     };
     // Clone admin_state before the HTTP listener moves it, so we can reuse
     // the same JwtManager instance for the HTTPS listener (instead of calling

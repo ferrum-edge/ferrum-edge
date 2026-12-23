@@ -481,7 +481,7 @@ With a shared database cluster, config changes propagate as:
 
 1. Admin API write → database (immediate, latency depends on DB write path)
 2. Database replication → other regions (milliseconds for same-region, 50-200ms cross-region typical)
-3. CP poll → picks up change (`FERRUM_DB_POLL_INTERVAL`, default 30s) **for namespaces in CP scope**
+3. CP poll → picks up change **for namespaces in CP scope**: soon after the commit on the CP that took the write, at the next `FERRUM_DB_POLL_INTERVAL` tick (default 30s) on every other CP
 4. CP broadcast → DPs receive update (immediate via gRPC streaming)
 
-**Total worst-case latency**: DB replication time + poll interval. To reduce this, lower `FERRUM_DB_POLL_INTERVAL` (e.g., to 5-10s for latency-sensitive deployments).
+**Total worst-case latency**: DB replication time + poll interval, for the DPs of any CP that did not take the write. To reduce this, lower `FERRUM_DB_POLL_INTERVAL` (e.g., to 5-10s for latency-sensitive deployments).

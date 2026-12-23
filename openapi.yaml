@@ -9983,8 +9983,12 @@ components:
         accepted; any other value or a duplicate returns `400`, because this
         flag decides whether 2xx still means live. In CP/file/DP modes, and
         for writes to a namespace this process does not serve, the parameter
-        is accepted and has no effect (those writes never wait). Namespace
-        registry mutations (`/namespaces`) do not accept it.
+        is accepted and does not change the response (those writes never
+        wait). On a control plane `async` also leaves the change to the next
+        `FERRUM_DB_POLL_INTERVAL` tick; `sync` makes the control plane poll
+        and broadcast soon after the commit, except on a standalone MongoDB,
+        where it waits for the tick as well. Namespace registry mutations
+        (`/namespaces`) do not accept it.
 
     PaginationOffset:
       name: offset
@@ -10548,8 +10552,9 @@ components:
         as the synchronous success body. Prove convergence with
         `GET /config/apply-status` using the `X-Ferrum-Config-Cursor` header.
         Only returned in database mode when this process serves the written
-        namespace; otherwise `?apply=async` is a no-op and the synchronous
-        success status is returned.
+        namespace; otherwise the synchronous success status is returned. On a
+        control plane `?apply=async` still leaves the change to the next
+        `FERRUM_DB_POLL_INTERVAL` tick instead of waking the poll loop.
       headers:
         X-Ferrum-Config-Cursor:
           $ref: "#/components/headers/X-Ferrum-Config-Cursor"

@@ -186,7 +186,7 @@ When FERRUM_MODE=cp:
 2. Loads initial gateway configuration
 3. Starts gRPC server on FERRUM_CP_GRPC_LISTEN_ADDR (default: 0.0.0.0:50051)
 4. Starts Admin HTTP listener on port FERRUM_ADMIN_HTTP_PORT (default: 9000)
-5. Polls database for updates at FERRUM_DB_POLL_INTERVAL (default: 30s)
+5. Polls database for updates at FERRUM_DB_POLL_INTERVAL (default: 30s) and soon after an admin write
 6. Broadcasts config updates to connected DPs via gRPC
 
 Plaintext CP/DP gRPC is secure-by-default: without CP gRPC TLS, the CP refuses

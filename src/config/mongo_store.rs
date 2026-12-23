@@ -11643,6 +11643,11 @@ mod inner {
             false
         }
 
+        /// Only a replica set reads the config in one snapshot transaction.
+        fn config_reads_are_snapshots(&self) -> bool {
+            self.replica_set_configured()
+        }
+
         /// Replica-set-gated `config_changes` change-stream watcher (issue
         /// #3330). Returns `None` for standalone topologies, which keeps their
         /// behavior byte-for-byte identical to periodic polling.
@@ -22169,8 +22174,10 @@ mod inner {
                 !store.replica_set_configured(),
                 "fresh test store should default to standalone MongoDB semantics"
             );
+            assert!(!DatabaseBackend::config_reads_are_snapshots(&store));
 
             store.replica_set_configured.store(true, Ordering::Release);
+            assert!(DatabaseBackend::config_reads_are_snapshots(&store));
 
             assert!(
                 store.replica_set_configured(),

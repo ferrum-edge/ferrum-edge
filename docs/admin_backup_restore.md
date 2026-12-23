@@ -142,6 +142,14 @@ are still written after the route itself, so a reload in that gap can serve it
 without them until the next reload. Each node keeps that state until its next successful
 configuration reload after the import has finished (normally its next poll,
 `FERRUM_DB_POLL_INTERVAL`, default 30 s), so how long it lasts varies by node.
+A control plane also polls soon after each admin write it takes, so another
+tenant's write during the restore makes such a load more likely there. It polls
+soon after the restore too, whether the restore succeeded or failed and was
+rolled back (`"rollback": "completed"`), so its data planes normally
+recover within seconds; see
+[How soon an admin write reaches the data planes](cp_dp_mode.md#how-soon-an-admin-write-reaches-the-data-planes).
+A successful restore sent with `?apply=async`, an incomplete rollback, and every
+restore on a standalone MongoDB wait for the periodic poll.
 Use an unconditional restore only on a target that serves no live traffic. On
 a live fleet, use a [conditional restore](#conditional-snapshots-and-restore):
 with `If-Match`, the clear and the whole import commit in one transaction, so

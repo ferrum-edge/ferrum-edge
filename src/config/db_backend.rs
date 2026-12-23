@@ -2576,6 +2576,14 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
         false
     }
 
+    /// Whether a config read sees one consistent snapshot on the topology that
+    /// is active now. When it does not, a read that overlaps a write to several
+    /// resources can combine old and new rows. A control plane then does not
+    /// start a poll because a write happened: more writes may follow at once.
+    fn config_reads_are_snapshots(&self) -> bool {
+        true
+    }
+
     /// Bounded sticky-failover topology snapshot for admin write gating and
     /// operator health signals. Default is "primary active" for backends that
     /// do not participate in `FERRUM_DB_FAILOVER_URLS`.
