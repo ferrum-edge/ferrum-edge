@@ -1911,9 +1911,11 @@ fn a_key_update_recovers_from_the_loss_of_any_one_flight() {
             assert!(!server_updates || epoch_bits(&from_server) != 3);
             pair.server.deliver(&from_client);
             pair.client.deliver(&from_server);
-            for endpoint in [&pair.client, &pair.server] {
-                let arrived = endpoint.app_data.last();
-                assert_eq!(arrived.map(Vec::as_slice), Some(&b"with new keys"[..]));
+            // Collects what has arrived, and carries the answer to the key update.
+            pair.settle(&mut network);
+            for (side, endpoint) in [(Side::Client, &pair.client), (Side::Server, &pair.server)] {
+                let arrived = endpoint.app_data.last().map(Vec::as_slice);
+                assert_eq!(arrived, Some(&b"with new keys"[..]), "at the {side:?}");
             }
 
             pair.run_until(pair.now + LONG_AFTER, &mut network);
