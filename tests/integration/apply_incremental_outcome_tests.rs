@@ -3806,40 +3806,97 @@ async fn incremental_noop_never_stores_a_runtime_only_target_change_the_balancer
     );
 }
 
+/// The target port of `upstream_id` in the stored document, in the request
+/// epoch's document, and as selected by the live load balancer.
+fn stored_epoch_and_served_port(state: &ProxyState, upstream_id: &str) -> (u16, u16, u16) {
+    fn port_in(config: &GatewayConfig, upstream_id: &str) -> u16 {
+        config
+            .upstreams
+            .iter()
+            .find(|upstream| upstream.id == upstream_id)
+            .expect("configured upstream")
+            .targets[0]
+            .port
+    }
+    let served = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
+        &state.load_balancer_cache.load(),
+        &ferrum_edge::config::types::default_namespace(),
+        upstream_id,
+        "key",
+        None,
+    )
+    .expect("live balancer")
+    .target
+    .port;
+    (
+        port_in(&state.config.load(), upstream_id),
+        port_in(state.request_epoch.load().config(), upstream_id),
+        served,
+    )
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn incremental_noop_never_stores_content_the_live_balancer_does_not_serve() {
-    // An upstream row can change a target while keeping its `updated_at`.
-    // ConfigDelta compares timestamps, so the incremental apply treats it as
-    // a no-op and does not rebuild the load balancer. The stored document (the
-    // delta base and the ConfigSync comparison input) must then keep matching
-    // what the request path serves instead of advancing past it.
+async fn incremental_upstream_change_with_a_repeated_timestamp_reaches_the_balancer() {
+    // The poll finds an upstream row by its change record, so the row can
+    // carry a new target under the `updated_at` it already had. ConfigDelta
+    // compares upstream timestamps only. The change must still reach the
+    // request path: the poll cursor moves past the row, so nothing would
+    // deliver it again.
     let upstream = test_upstream("u1", "127.0.0.1", 61420);
     let state = state_with_upstream_route(upstream.clone());
 
     let mut moved = upstream;
     moved.targets[0].port = 61421;
-    let outcome = apply_upstream_upsert(&state, moved).await;
-    assert!(outcome.accepted(), "{outcome:?}");
-
-    let stored_port = state.config.load().upstreams[0].targets[0].port;
-    let epoch_port = state.request_epoch.load().config().upstreams[0].targets[0].port;
-    let served_port = ferrum_edge::load_balancer::LoadBalancerCache::select_target_from(
-        &state.load_balancer_cache.load(),
-        &ferrum_edge::config::types::default_namespace(),
-        "u1",
-        "key",
-        None,
-    )
-    .expect("balancer for u1")
-    .target
-    .port;
+    let outcome = apply_upstream_upsert(&state, moved.clone()).await;
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
     assert_eq!(
-        stored_port, epoch_port,
-        "the stored document must match the request epoch ({outcome:?})"
+        stored_epoch_and_served_port(&state, "u1"),
+        (61421, 61421, 61421)
+    );
+
+    // Delivering the same row again changes nothing.
+    let outcome = apply_upstream_upsert(&state, moved).await;
+    assert_eq!(outcome, ConfigApplyOutcome::Unchanged);
+    assert_eq!(
+        stored_epoch_and_served_port(&state, "u1"),
+        (61421, 61421, 61421)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_repeated_timestamp_route_and_upstream_change_publish_together() {
+    // A proxy and its upstream both change under their old `updated_at`. The
+    // proxy change alone already publishes a new epoch, which carries the new
+    // upstream in its document, so the balancer must move with it.
+    let upstream = test_upstream("u1", "127.0.0.1", 61430);
+    let state = state_with_upstream_route(upstream.clone());
+
+    let mut proxy = state.config.load().proxies[0].clone();
+    proxy.backend_read_timeout_ms = 7_500;
+    let mut moved = upstream;
+    moved.targets[0].port = 61431;
+    let outcome = state
+        .apply_incremental(IncrementalResult {
+            added_or_modified_proxies: vec![proxy],
+            removed_proxy_ids: vec![],
+            added_or_modified_consumers: vec![],
+            removed_consumer_ids: vec![],
+            added_or_modified_plugin_configs: vec![],
+            removed_plugin_config_ids: vec![],
+            added_or_modified_upstreams: vec![moved],
+            removed_upstream_ids: vec![],
+            sequence_cursor: 0,
+            poll_timestamp: UtcTimestamp::now(),
+        })
+        .await;
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
+    assert_eq!(
+        resolved_route(&state, "example.com", "/p1").backend_read_timeout_ms,
+        7_500
     );
     assert_eq!(
-        stored_port, served_port,
-        "the stored document must match the live load balancer ({outcome:?})"
+        stored_epoch_and_served_port(&state, "u1"),
+        (61431, 61431, 61431)
     );
 }
 

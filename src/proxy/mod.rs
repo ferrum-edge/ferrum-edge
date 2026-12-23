@@ -15104,6 +15104,100 @@ impl ProxyState {
         }
     }
 
+    /// Backend hostnames of the HTTP-family proxies whose content changed under
+    /// an unchanged `updated_at`, for DNS warmup after the publication.
+    fn projected_route_hostnames(
+        old_config: &GatewayConfig,
+        new_config: &GatewayConfig,
+    ) -> Vec<(String, Option<String>, Option<u64>)> {
+        let old_route_indexed: HashMap<(&str, &str), &Proxy> = old_config
+            .proxies
+            .iter()
+            .filter(|proxy| !proxy.dispatch_kind.is_stream())
+            .map(|proxy| ((proxy.namespace.as_str(), proxy.id.as_str()), proxy))
+            .collect();
+        new_config
+            .proxies
+            .iter()
+            .filter(|proxy| !proxy.dispatch_kind.is_stream())
+            .filter(|new_proxy| {
+                old_route_indexed
+                    .get(&(new_proxy.namespace.as_str(), new_proxy.id.as_str()))
+                    .is_some_and(|old_proxy| !Self::proxy_content_eq(old_proxy, new_proxy))
+            })
+            .map(|proxy| {
+                (
+                    proxy.backend_host.clone(),
+                    proxy.dns_override.clone(),
+                    proxy.dns_cache_ttl_seconds,
+                )
+            })
+            .collect()
+    }
+
+    /// Reconcile the runtime around an epoch that was published without a
+    /// `ConfigDelta`, because the changed proxies or upstreams kept their
+    /// `updated_at`: target health, DNS warmup, capability refresh, service
+    /// discovery, active health checks and stream listeners (upstream TLS).
+    ///
+    /// Shared by the full-snapshot and the incremental apply, so a change that
+    /// `ConfigDelta` cannot see ends in the same state on both.
+    fn reconcile_projected_publication(
+        &self,
+        new_config: &GatewayConfig,
+        route_hostnames: Vec<(String, Option<String>, Option<u64>)>,
+        changed_upstreams: &[Upstream],
+    ) {
+        self.prune_stale_target_health(new_config);
+        let mut new_hostnames = route_hostnames;
+        for upstream in changed_upstreams {
+            for target in &upstream.targets {
+                if hbone_pool::target_hbone_cross_cluster(target) {
+                    continue;
+                }
+                new_hostnames.push((target.host.clone(), None, None));
+            }
+        }
+        if !new_hostnames.is_empty() {
+            let dns = self.dns_cache.clone();
+            tokio::spawn(async move {
+                dns.warmup(new_hostnames).await;
+            });
+        }
+        warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
+        self.spawn_backend_capability_refresh();
+        let upstreams_changed = !changed_upstreams.is_empty();
+        if upstreams_changed {
+            let new_cfg = self.config.load_full();
+            self.service_discovery_manager.reconcile(&new_cfg, None);
+            self.health_checker
+                .restart_with_shutdown(&new_cfg, self.health_check_shutdown_rx.clone());
+        }
+        let slm = self.stream_listener_manager.clone();
+        if upstreams_changed
+            && new_config
+                .proxies
+                .iter()
+                .any(|p| p.dispatch_kind.is_stream())
+        {
+            tokio::spawn(async move {
+                let failures = slm.reconcile().await;
+                for (proxy_id, port, err) in &failures {
+                    tracing::error!(
+                        proxy_id = %proxy_id,
+                        port = port,
+                        "Stream listener failed to bind on config update: {}",
+                        err
+                    );
+                }
+            });
+        } else {
+            tokio::spawn(async move {
+                slm.sync_node_waypoint_udp_steering().await;
+            });
+        }
+    }
+
     /// Prune target health against one live load-balancer snapshot.
     ///
     /// Direct-backend proxies contribute `namespace|id::backend_host:backend_port`.
@@ -16081,32 +16175,8 @@ impl ProxyState {
                     route_changed.set(rebuild_routes);
                     projected_routes_changed_flag.set(projected_routes_changed);
                     if projected_routes_changed {
-                        let old_route_indexed: HashMap<(&str, &str), &Proxy> = current
-                            .config
-                            .proxies
-                            .iter()
-                            .filter(|proxy| !proxy.dispatch_kind.is_stream())
-                            .map(|proxy| ((proxy.namespace.as_str(), proxy.id.as_str()), proxy))
-                            .collect();
-                        projected_route_hostnames_for_warmup = new_config
-                            .proxies
-                            .iter()
-                            .filter(|proxy| !proxy.dispatch_kind.is_stream())
-                            .filter(|new_proxy| {
-                                old_route_indexed
-                                    .get(&(new_proxy.namespace.as_str(), new_proxy.id.as_str()))
-                                    .is_some_and(|old_proxy| {
-                                        !Self::proxy_content_eq(old_proxy, new_proxy)
-                                    })
-                            })
-                            .map(|proxy| {
-                                (
-                                    proxy.backend_host.clone(),
-                                    proxy.dns_override.clone(),
-                                    proxy.dns_cache_ttl_seconds,
-                                )
-                            })
-                            .collect();
+                        projected_route_hostnames_for_warmup =
+                            Self::projected_route_hostnames(&current.config, new_config);
                     }
                     lb_changed.set(projected_lb_changed);
                     projected_lb_upstreams_for_reconcile = projected_lb_modified.clone();
@@ -16228,54 +16298,11 @@ impl ProxyState {
             let projected_routes = projected_routes_changed_flag.get();
             let projected_lb = lb_changed.get();
             if projected_routes || projected_lb {
-                self.prune_stale_target_health(new_config);
-                let mut new_hostnames = projected_route_hostnames_for_warmup;
-                for upstream in &projected_lb_upstreams_for_reconcile {
-                    for target in &upstream.targets {
-                        if hbone_pool::target_hbone_cross_cluster(target) {
-                            continue;
-                        }
-                        new_hostnames.push((target.host.clone(), None, None));
-                    }
-                }
-                if !new_hostnames.is_empty() {
-                    let dns = self.dns_cache.clone();
-                    tokio::spawn(async move {
-                        dns.warmup(new_hostnames).await;
-                    });
-                }
-                warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
-                self.spawn_backend_capability_refresh();
-                if projected_lb {
-                    let new_cfg = self.config.load_full();
-                    self.service_discovery_manager.reconcile(&new_cfg, None);
-                    self.health_checker
-                        .restart_with_shutdown(&new_cfg, self.health_check_shutdown_rx.clone());
-                }
-                if projected_lb
-                    && new_config
-                        .proxies
-                        .iter()
-                        .any(|p| p.dispatch_kind.is_stream())
-                {
-                    let slm = self.stream_listener_manager.clone();
-                    tokio::spawn(async move {
-                        let failures = slm.reconcile().await;
-                        for (proxy_id, port, err) in &failures {
-                            tracing::error!(
-                                proxy_id = %proxy_id,
-                                port = port,
-                                "Stream listener failed to bind on config update: {}",
-                                err
-                            );
-                        }
-                    });
-                } else {
-                    let slm = self.stream_listener_manager.clone();
-                    tokio::spawn(async move {
-                        slm.sync_node_waypoint_udp_steering().await;
-                    });
-                }
+                self.reconcile_projected_publication(
+                    new_config,
+                    projected_route_hostnames_for_warmup,
+                    &projected_lb_upstreams_for_reconcile,
+                );
                 return ConfigApplyOutcome::Applied;
             }
             debug!("Config update: out-of-band mesh/trust/MMDB generation republished");
@@ -16833,6 +16860,10 @@ impl ProxyState {
         // a plain `let mut bool`.
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
+            Vec::new();
+        let mut projected_lb_upstreams_for_reconcile: Vec<Upstream> = Vec::new();
+        let mut projected_content_changed = false;
         // Publish the candidate itself, not a second full copy of it: a
         // whole-config clone here held three generations of the config at
         // once during every reload (issue #6058).
@@ -16860,10 +16891,21 @@ impl ProxyState {
                     // flip while every resource identity/timestamp remains
                     // unchanged; publish the new table before waking the
                     // listener manager.
-                    let rebuild_routes =
-                        Self::projected_route_proxy_content_changed(&current.config, new_config)
-                            || Self::mesh_route_table_inputs_changed(&current.config, new_config);
-                    if plugin_cache.is_none() && !rebuild_routes {
+                    let projected_routes_changed =
+                        Self::projected_route_proxy_content_changed(&current.config, new_config);
+                    let rebuild_routes = projected_routes_changed
+                        || Self::mesh_route_table_inputs_changed(&current.config, new_config);
+                    // The poll finds a row by its change record, so an
+                    // upstream can arrive with new content and the
+                    // `updated_at` it already had. ConfigDelta does not see
+                    // that change; compare the content, as `update_config`
+                    // does. Otherwise the change is lost, because the poll
+                    // cursor moves past it, or the epoch published for another
+                    // reason claims an upstream its load balancer lacks.
+                    let mut projected_lb_modified =
+                        Self::projected_dr_dispatch_changed_upstreams(&current.config, new_config);
+                    let projected_lb_changed = !projected_lb_modified.is_empty();
+                    if plugin_cache.is_none() && !rebuild_routes && !projected_lb_changed {
                         // Nothing request-visible changed, but the accepted
                         // delta is still the new base, as on the
                         // `update_config` Unchanged path and under the same
@@ -16904,6 +16946,18 @@ impl ProxyState {
                         return Ok(None);
                     }
                     route_changed.set(rebuild_routes);
+                    lb_changed.set(projected_lb_changed);
+                    projected_content_changed = projected_routes_changed || projected_lb_changed;
+                    if projected_routes_changed {
+                        projected_route_hostnames_for_warmup =
+                            Self::projected_route_hostnames(&current.config, new_config);
+                    }
+                    projected_lb_upstreams_for_reconcile = projected_lb_modified.clone();
+                    Self::preserve_live_discovery_targets(
+                        &current.load_balancer,
+                        &current.config,
+                        &mut projected_lb_modified,
+                    );
                     return Ok(Some(StagedRequestEpoch {
                         config: Arc::clone(&staged_config),
                         route_table: if rebuild_routes {
@@ -16914,9 +16968,19 @@ impl ProxyState {
                         plugin_cache: plugin_cache
                             .unwrap_or_else(|| Arc::clone(&current.plugin_cache)),
                         consumer_index: Arc::clone(&current.consumer_index),
-                        load_balancer: Arc::clone(&current.load_balancer),
+                        load_balancer: if projected_lb_changed {
+                            LoadBalancerCache::build_delta_inner(
+                                &current.load_balancer,
+                                new_config,
+                                &[],
+                                &[],
+                                &projected_lb_modified,
+                            )
+                        } else {
+                            Arc::clone(&current.load_balancer)
+                        },
                         route_changed: rebuild_routes,
-                        lb_changed: false,
+                        lb_changed: projected_lb_changed,
                     }));
                 }
                 let staged = self.stage_incremental_request_epoch(
@@ -16977,7 +17041,14 @@ impl ProxyState {
         self.bump_config_revision();
 
         let Some(delta) = applied_delta else {
-            debug!("Incremental config: accepted projected route/MMDB generation republished");
+            debug!("Incremental config: accepted projected route/LB/MMDB generation republished");
+            if projected_content_changed {
+                self.reconcile_projected_publication(
+                    new_config,
+                    projected_route_hostnames_for_warmup,
+                    &projected_lb_upstreams_for_reconcile,
+                );
+            }
             return IncrementalApplyResult::Outcome(ConfigApplyOutcome::Applied);
         };
 

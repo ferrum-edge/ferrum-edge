@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An upstream change that keeps its `updated_at` now takes effect when it
+  arrives through incremental polling or a control-plane delta (#8224).** The
+  poll finds a changed row by its change record, but the apply step then compared
+  only `updated_at` for upstreams. A row saved again with the same timestamp was
+  dropped, and because the poll moved on, the gateway kept the old targets until
+  the next full reload or the next edit of that upstream. If a proxy changed the
+  same way in the same poll, the published configuration listed the new targets
+  while the load balancer still used the old ones. Full reloads were not
+  affected.
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It
