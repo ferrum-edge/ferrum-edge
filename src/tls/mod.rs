@@ -554,7 +554,8 @@ where
     }
 }
 
-/// Outgoing TLS bytes one HTTP session over TCP may hold in rustls.
+/// Outgoing data one HTTP session over TCP may queue in rustls, not counting the
+/// record overhead of the last write it accepts.
 ///
 /// One write hands rustls at most this much plaintext. At its 64 KiB default,
 /// an h2 flush left its last few bytes behind as their own record in their own

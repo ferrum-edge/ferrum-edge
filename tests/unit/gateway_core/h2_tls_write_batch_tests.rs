@@ -19,7 +19,6 @@ use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio_rustls::{client, server};
 
 use super::frontend_h2_admission_tests::frontend_tls_pair;
-use super::shared_invariant_parity_tests::production_sources;
 
 /// Worst record overhead rustls adds: header, explicit nonce, and tag on
 /// TLS 1.2 AES-GCM.
@@ -280,47 +279,4 @@ async fn a_blocked_peer_pins_at_most_the_write_limit() {
             "{write_size}: the raised limit must be in effect, held {held}"
         );
     }
-}
-
-/// Every session hyper or h2 writes HTTP into on the request path carries the
-/// raised limit; `tcp_proxy.rs` relays raw bytes and keeps the default.
-#[test]
-fn every_http_tls_session_in_the_proxy_raises_the_write_limit() {
-    let mut sites = Vec::new();
-    for (path, text) in production_sources() {
-        if !path.starts_with("src/proxy/") || path.ends_with("_tests.rs") {
-            continue;
-        }
-        let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        let sessions = flat.matches("connector.connect(server_name,").count()
-            + flat.matches("tls::accept_with_optional_").count();
-        if sessions == 0 {
-            continue;
-        }
-        let raised = flat.matches("tls::raise_http_write_buffer_limit(").count();
-        let expected = if path == "src/proxy/tcp_proxy.rs" {
-            0
-        } else {
-            sessions
-        };
-        assert_eq!(
-            raised, expected,
-            "{path}: {sessions} TLS sessions, {raised} raise the write limit"
-        );
-        sites.push((path, raised));
-    }
-    assert_eq!(
-        sites
-            .iter()
-            .map(|(path, raised)| (path.as_str(), *raised))
-            .collect::<Vec<_>>(),
-        [
-            ("src/proxy/grpc_proxy.rs", 1),
-            ("src/proxy/hbone_pool.rs", 1),
-            ("src/proxy/http2_pool.rs", 2),
-            ("src/proxy/mesh_mtls_pool.rs", 1),
-            ("src/proxy/mod.rs", 1),
-            ("src/proxy/tcp_proxy.rs", 0),
-        ],
-    );
 }

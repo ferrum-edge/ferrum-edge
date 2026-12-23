@@ -296,7 +296,7 @@ fn source(relative: &str) -> String {
 }
 
 /// Every `.rs` file under `src/`, sorted, as `(repository-relative path, text)`.
-pub(super) fn production_sources() -> Vec<(String, String)> {
+fn production_sources() -> Vec<(String, String)> {
     rust_sources_under(&["src"])
 }
 

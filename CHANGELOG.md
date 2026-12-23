@@ -9,13 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **HTTP/2 and gRPC over TLS use about a third fewer write calls for bodies of
-  70 KB and up.** rustls takes at most 64 KiB from one write, a few bytes less
-  than a full HTTP/2 batch with its frame headers, so the last 9 to 36 bytes left
-  in a `writev` of their own. The limit is now 80 KiB on client-facing HTTPS and
-  on the backend HTTP/2, gRPC, direct HTTP/1.1, mesh mTLS and HBONE pools. A peer
-  that stops reading can hold 16 KiB more encrypted data per connection (80 KiB
-  instead of 64 KiB).
+- **HTTP over TLS sends large bodies in fewer write calls.** rustls takes at
+  most 64 KiB from one write by default. A full HTTP/2 batch with its frame
+  headers is a few bytes larger, so its last bytes left in a write call of their
+  own. The limit is now 80 KiB on client-facing HTTPS and on the backend HTTP/2,
+  gRPC, direct HTTP/1.1, mesh mTLS and HBONE pools. In the gateway benchmark,
+  with HTTP/2 and gRPC bodies of 70 KiB to 5 MiB, that saved about a third of the
+  write calls and 3 to 6% of gateway CPU per request; responses sent in small
+  pieces gain nothing. A peer that stops reading can hold 16 KiB more unsent
+  data per connection.
 
 ## [1.2.1] - 2026-12-23
 
