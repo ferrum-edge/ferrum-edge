@@ -333,14 +333,14 @@ a35d37abcd2fcf5c3c6a0c0241a9a9361922fe0da989f3314ab0b490db6b2b0b  vendor/hyper-1
 57282478c3fe06ccfaaaf2eda9c0aa22a18da195c6f509d39c663a2a556e373f  vendor/hyper-1.13.1-ferrum-patched/src/trace.rs
 111c303aff6e84e0940dade484a595ea1d1dabae0e6245e049e41c032612514b  vendor/hyper-1.13.1-ferrum-patched/src/upgrade.rs
 9f90c6c77ac3a8a32612779fd7bd07e064ec918db13e1b19d6521baf74c68ed1  vendor/hyper-util-0.1.21-ferrum-patched/CHANGELOG.md
-899aa3a7df84a9f42a9c19d319897f3fc9e082e3fddfbd9ffe915102be265826  vendor/hyper-util-0.1.21-ferrum-patched/Cargo.toml
+e15dfdd58544c771090c90d3e269dfcdadf3d1649e7be169ba71453e4ef76e77  vendor/hyper-util-0.1.21-ferrum-patched/Cargo.toml
 9e0a97848ea543aef745c98e84fde696a9a3e0735538f6daefdd3cb1942effc1  vendor/hyper-util-0.1.21-ferrum-patched/LICENSE
 b47cc5fcb41e5d802bd175f0014f5636eefb897419720ab125b446e0b7f6f666  vendor/hyper-util-0.1.21-ferrum-patched/README.md
 819859e84a75857828bfd47d6e653466ddd09e8de1ef36cc9367c2cb3307db12  vendor/hyper-util-0.1.21-ferrum-patched/examples/client.rs
 0c3c23752c34f9013204cb20a4ca62aefe8534cb971bfd28f11abd09837222ed  vendor/hyper-util-0.1.21-ferrum-patched/examples/client_tracing.rs
 040af5e11a3e1defca81160b28088d4ac6da94d53e7b3ef0171ca9f4104a7140  vendor/hyper-util-0.1.21-ferrum-patched/examples/server.rs
 e4d65a46c7d2f44266b5c540596da1e753eeb74c580c9265296352d6e8bde83c  vendor/hyper-util-0.1.21-ferrum-patched/examples/server_graceful.rs
-eeae36cda6c79efe0d35a1a2b5c2fd3dae135c29ac154f15cba27728151856d2  vendor/hyper-util-0.1.21-ferrum-patched/src/client/legacy/client.rs
+bc854508f0bee926f93adf5c00b0ecd4387d3047d8f748b3571a2a72dcbbb8a1  vendor/hyper-util-0.1.21-ferrum-patched/src/client/legacy/client.rs
 e11c194268e124d617d7a174a28cfec35e7cc1573fed87eb5f14974a00e471aa  vendor/hyper-util-0.1.21-ferrum-patched/src/client/legacy/connect/capture.rs
 3a4225a352ecc10c5724793697d967a58a5a6ac1e8f908eb4c0248e8e7d36657  vendor/hyper-util-0.1.21-ferrum-patched/src/client/legacy/connect/dns.rs
 1b255783854e5d55e9490df682b52b1fd89e2ebb5b7f1daa39fd34720cac84ea  vendor/hyper-util-0.1.21-ferrum-patched/src/client/legacy/connect/http.rs

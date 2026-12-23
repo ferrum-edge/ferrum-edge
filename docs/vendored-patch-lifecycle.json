@@ -854,37 +854,6 @@
       ]
     },
     {
-      "id": "hyper-util-001-release-h1-sender-on-dispatch-close",
-      "label": "hyper-util legacy client releases a closed HTTP/1 sender",
-      "crate": "hyper-util",
-      "vendored_version": "0.1.21",
-      "vendor_path": "vendor/hyper-util-0.1.21-ferrum-patched",
-      "docs_path": "docs/upstream-hyper-util-patches/001-release-h1-sender-on-dispatch-close/",
-      "owner": "Ferrum Edge maintainers",
-      "owner_github": null,
-      "reason": "An HTTP/1 request enqueued while its pooled connection closes can miss the dispatcher's drain; hyper-util holds the channel's only sender while waiting, so reqwest's send() hangs until backend_read_timeout_ms (504) instead of failing as an unsent request (#5714).",
-      "upstream": {
-        "filing": "deliberate_fork_unfiled",
-        "github_repo": "hyperium/hyper",
-        "pr_number": null,
-        "issue_number": 4202,
-        "fork_ref": null
-      },
-      "reaffirmation": null,
-      "retirement": {
-        "trigger": "A hyper-util release stops holding the only HTTP/1 sender across the response wait after its dispatcher closes, or a hyper release stops stranding a racing send.",
-        "co_retirement_group": null,
-        "compatible_release_test": {
-          "status": "not_started",
-          "notes": null
-        }
-      },
-      "regression_tests": [
-        "vendor/hyper-util-0.1.21-ferrum-patched (client::legacy::client::ferrum_release_on_close_tests)",
-        "vendor/hyper-util-0.1.21-ferrum-patched/tests/legacy_client.rs"
-      ]
-    },
-    {
       "id": "hyper-util-002-forward-h2-response-write-timeout",
       "label": "hyper-util auto builder forwards the HTTP/2 response write-stall bound",
       "crate": "hyper-util",
@@ -1193,15 +1162,15 @@
       ]
     },
     {
-      "id": "hyper-010-h2-connect-content-length-stream-reset",
-      "label": "hyper HTTP/2 server resets only the stream on CONNECT with nonzero Content-Length",
+      "id": "hyper-014-h2-parked-request-outcome",
+      "label": "hyper HTTP/2 client reports a request waiting for a stream slot by its stream's own outcome",
       "crate": "hyper",
       "vendored_version": "1.13.1",
       "vendor_path": "vendor/hyper-1.13.1-ferrum-patched",
-      "docs_path": "docs/upstream-hyper-patches/010-h2-connect-content-length-stream-reset/",
+      "docs_path": "docs/upstream-hyper-patches/014-h2-parked-request-outcome/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "In hyper 1.10.0 proto::h2::server, an HTTP/2 CONNECT request carrying a nonzero Content-Length header called respond.send_reset(INTERNAL_ERROR) and immediately returned Poll::Ready(Ok(())) from the connection accept loop, tearing down healthy sibling streams on multiplexed connections (including ServiceWaypoint L7 HBONE tunnels) as a clean close. Continuing the accept loop resets only the malformed stream.",
+      "reason": "hyper 1.13.0 (hyperium/hyper#4275) fails a request that waits for a free HTTP/2 stream when its connection ends, and reports a graceful end as canceled. The request was already handed to h2, which writes its HEADERS as soon as a slot frees, possibly before hyper's dispatch task runs again, while Ferrum reads hyper::Error::is_canceled() as proof that nothing reached the backend and may then send the request again whatever its method. ClientTask::parked_request_error polls the stream's response future instead, so the error is the stream's own: a transport failure, a GOAWAY that excludes the stream, or CANCEL when nothing is known.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/hyper",
@@ -1211,7 +1180,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "An upstream hyper release continues the HTTP/2 server accept loop after resetting a CONNECT request with nonzero Content-Length, or the vendored hyper is retired.",
+        "trigger": "A hyper release reports a request waiting for a stream slot, when its connection ends, with an error that is canceled only if the request cannot have been written; or Ferrum's HTTP/2 client moves off hyper.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",
@@ -1219,134 +1188,8 @@
         }
       },
       "regression_tests": [
-        "vendor/hyper-1.13.1-ferrum-patched (proto::h2::server::ferrum_connect_content_length_tests)"
-      ]
-    },
-    {
-      "id": "hyper-011-h1-flush-buffered-write-before-yield",
-      "label": "hyper HTTP/1 dispatcher flushes bytes buffered by the write re-check before yielding",
-      "crate": "hyper",
-      "vendored_version": "1.13.1",
-      "vendor_path": "vendor/hyper-1.13.1-ferrum-patched",
-      "docs_path": "docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/",
-      "owner": "Ferrum Edge maintainers",
-      "owner_github": null,
-      "reason": "In hyper 1.10.0 proto::h1::dispatch::Dispatcher::poll_loop, the wants_write_again write re-check called poll_write a second time and returned Poll::Ready(Ok(())) without calling poll_flush whenever poll_write returned Poll::Pending. When a streaming body (such as Ferrum's UploadPumpSource backed by tokio::sync::mpsc::Receiver) delivered its final frame between the two poll_write calls, poll_write buffered the final bytes, dropped body_rx (clearing rx_waker via Receiver::drop before the producer executed rx_waker.wake()), and returned Poll::Pending, stranding the final bytes in write_buf until backend_read_timeout_ms returned 504 (#7614). Backports upstream hyperium/hyper#4143 (shipped in hyper 1.11.1).",
-      "upstream": {
-        "filing": "filed",
-        "github_repo": "hyperium/hyper",
-        "pr_number": 4143,
-        "issue_number": null,
-        "fork_ref": null
-      },
-      "reaffirmation": null,
-      "retirement": {
-        "trigger": "Retire when the vendored hyper 1.10.0 patch stack (patches 001-010) is rebased onto hyper >= 1.11.1 (which ships hyperium/hyper#4143), or when the vendored hyper crate is retired.",
-        "co_retirement_group": null,
-        "compatible_release_test": {
-          "status": "blocked",
-          "notes": "Reviewed 2026-12-13: upstream hyperium/hyper#4143 merged and shipped in hyper 1.11.1 (latest stable 1.13.1), but adopting hyper >= 1.11.1 requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-010) and re-verifying the pinned crates.io archive manifest."
-        },
-        "merged_release_hold": {
-          "reviewed_on": "2026-12-13",
-          "expires_on": "2027-01-12",
-          "owner": "Ferrum Edge maintainers",
-          "latest_release": "1.13.1",
-          "merge_commit": "f660f5bf6eed3fe793f899507ff5bb9e266d4b0d",
-          "reason": "Upstream PR #4143 merged and shipped in hyper 1.11.1 (latest stable 1.13.1), but adopting hyper >= 1.11.1 requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-010) and re-verifying the pinned crates.io archive manifest.",
-          "evidence": [
-            "https://github.com/hyperium/hyper/pull/4143",
-            "https://github.com/hyperium/hyper/releases/tag/v1.11.1"
-          ]
-        }
-      },
-      "regression_tests": [
-        "tests/unit/gateway_core/h1_write_recheck_flush_tests.rs"
-      ]
-    },
-    {
-      "id": "hyper-012-h1-closing-dispatcher-releases-body",
-      "label": "hyper HTTP/1 dispatcher stops re-polling its write side once it is closing",
-      "crate": "hyper",
-      "vendored_version": "1.13.1",
-      "vendor_path": "vendor/hyper-1.13.1-ferrum-patched",
-      "docs_path": "docs/upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/",
-      "owner": "Ferrum Edge maintainers",
-      "owner_github": null,
-      "reason": "In hyper 1.10.0 proto::h1::dispatch::Dispatcher::can_write_again returned true whenever body_rx was set, even after close() had set is_closing. When an HTTP/1.1 client connection's response future was dropped while its request body was still pending (Ferrum's dispatcher giving up at backend_read_timeout_ms on an unpumped streaming upload), poll_read_head saw the canceled callback and closed the dispatcher, but poll_write returned early on is_closing and poll_loop kept continuing and yielding without ever reaching is_done. The connection task never finished, so it never dropped the request body: the client's HTTP/1.1 connection and the backend connection both stayed open after the gateway's response (#8062). Backports upstream hyperium/hyper#4086 (shipped in hyper 1.10.1).",
-      "upstream": {
-        "filing": "filed",
-        "github_repo": "hyperium/hyper",
-        "pr_number": 4086,
-        "issue_number": 4085,
-        "fork_ref": null
-      },
-      "reaffirmation": null,
-      "retirement": {
-        "trigger": "Retire when the vendored hyper 1.10.0 patch stack (patches 001-011) is rebased onto hyper >= 1.10.1 (which ships hyperium/hyper#4086), or when the vendored hyper crate is retired.",
-        "co_retirement_group": null,
-        "compatible_release_test": {
-          "status": "blocked",
-          "notes": "Reviewed 2026-12-15: upstream hyperium/hyper#4086 merged and shipped in hyper 1.10.1 (latest stable 1.13.1), but adopting a newer hyper requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-011) and re-verifying the pinned crates.io archive manifest."
-        },
-        "merged_release_hold": {
-          "reviewed_on": "2026-12-15",
-          "expires_on": "2027-01-14",
-          "owner": "Ferrum Edge maintainers",
-          "latest_release": "1.13.1",
-          "merge_commit": "c6cb906fdcbc3df64fc3fb613be57430e0387e48",
-          "reason": "Upstream PR #4086 merged and shipped in hyper 1.10.1 (latest stable 1.13.1), but adopting a newer hyper requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-011) and re-verifying the pinned crates.io archive manifest.",
-          "evidence": [
-            "https://github.com/hyperium/hyper/pull/4086",
-            "https://github.com/hyperium/hyper/releases/tag/v1.10.1"
-          ]
-        }
-      },
-      "regression_tests": [
-        "tests/unit/gateway_core/h1_closing_dispatcher_tests.rs",
-        "tests/functional/scripted_backend_tests.rs (h1_unpumped_stalled_upload_closes_the_client_connection_after_the_response)"
-      ]
-    },
-    {
-      "id": "hyper-013-h2-drain-dispatch-on-close",
-      "label": "hyper HTTP/2 client dispatcher cancels queued requests before it ends",
-      "crate": "hyper",
-      "vendored_version": "1.13.1",
-      "vendor_path": "vendor/hyper-1.13.1-ferrum-patched",
-      "docs_path": "docs/upstream-hyper-patches/013-h2-drain-dispatch-on-close/",
-      "owner": "Ferrum Edge maintainers",
-      "owner_github": null,
-      "reason": "In hyper 1.10.0 proto::h2::client::ClientTask returned as soon as its connection ended, dropping the receiver of the request channel. tokio's UnboundedSender::send checks that the channel is open and publishes the message in two steps, so a request sent at that moment could be published after the receiver's drain. Its callback then failed only once every sender was gone, and callers that hold a sender while they wait (tonic's channel worker, Ferrum's HTTP/2, gRPC and mesh pools) never got an answer: a data plane waited for its ConfigSync.Subscribe answer until that wait's bound, and a proxied HTTP/2 or gRPC request until backend_read_timeout_ms. Backports upstream hyperium/hyper#4242 and the Receiver::poll_close helper of hyperium/hyper#4222 (both shipped in hyper 1.13.0). The HTTP/1 half of #4222 is not included; hyper-util patch 001 and src/proxy/h1_send_release.rs cover HTTP/1.",
-      "upstream": {
-        "filing": "filed",
-        "github_repo": "hyperium/hyper",
-        "pr_number": 4242,
-        "issue_number": null,
-        "fork_ref": null
-      },
-      "reaffirmation": null,
-      "retirement": {
-        "trigger": "Retire when the vendored hyper 1.10.0 patch stack (patches 001-012) is rebased onto hyper >= 1.13.0 (which ships hyperium/hyper#4242), or when the vendored hyper crate is retired.",
-        "co_retirement_group": null,
-        "compatible_release_test": {
-          "status": "blocked",
-          "notes": "Reviewed 2026-12-22: upstream hyperium/hyper#4242 merged and shipped in hyper 1.13.0 (latest stable 1.13.1), but adopting a newer hyper requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-012) and re-verifying the pinned crates.io archive manifest."
-        },
-        "merged_release_hold": {
-          "reviewed_on": "2026-12-22",
-          "expires_on": "2027-01-21",
-          "owner": "Ferrum Edge maintainers",
-          "latest_release": "1.13.1",
-          "merge_commit": "5634b91d607ba1b781699765b22f16fd6ec1c8b7",
-          "reason": "Upstream PR #4242 merged and shipped in hyper 1.13.0 (latest stable 1.13.1), but adopting a newer hyper requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-012) and re-verifying the pinned crates.io archive manifest.",
-          "evidence": [
-            "https://github.com/hyperium/hyper/pull/4242",
-            "https://github.com/hyperium/hyper/releases/tag/v1.13.0"
-          ]
-        }
-      },
-      "regression_tests": [
-        "tests/unit/gateway_core/h2_dispatch_close_tests.rs"
+        "vendor/hyper-1.13.1-ferrum-patched (proto::h2::client::ferrum_parked_request_tests)",
+        "tests/unit/gateway_core/h2_dispatch_close_tests.rs (h2_request_waiting_for_a_stream_slot_is_not_reported_as_unsent)"
       ]
     },
     {

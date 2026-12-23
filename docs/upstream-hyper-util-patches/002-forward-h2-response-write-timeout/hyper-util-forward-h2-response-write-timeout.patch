@@ -1,15 +1,14 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index d47f791..59867b1 100644
+index d47f791..c74ef3d 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -79,6 +79,11 @@ client-proxy-system = [
+@@ -79,6 +79,10 @@ client-proxy-system = [
      "dep:windows-registry",
  ]
  default = []
 +# FERRUM PATCH 002: forwards `Http2Builder::response_write_timeout` to the
 +# builder Ferrum's vendored hyper adds (hyper patch 008). Not part of `full`:
-+# stock hyper has no such method, and the standalone regression run resolves
-+# stock hyper.
++# stock hyper has no such method, so on its own this crate would not build.
 +ferrum-h2-response-write-timeout = ["server-auto"]
  full = [
      "client",

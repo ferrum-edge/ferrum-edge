@@ -1,13 +1,13 @@
-//! Deterministic regressions for issue #7614 (Hyper patch 011 /
-//! hyperium/hyper#4143): `proto::h1::dispatch::Dispatcher::poll_loop` must
+//! Deterministic regressions for issue #7614 (hyperium/hyper#4143, formerly
+//! Hyper patch 011): `proto::h1::dispatch::Dispatcher::poll_loop` must
 //! flush bytes buffered during its `wants_write_again` write re-check before
 //! yielding.
 //!
-//! In stock Hyper 1.10.0, `poll_loop` runs `poll_read`, `poll_write`, and
-//! `poll_flush`, then enters a write re-check (`!wants_read_again &&
-//! wants_write_again && !write_ready`) that calls `poll_write` a second time
-//! and returns `Poll::Ready(Ok(()))` straight out of the loop whenever that
-//! second `poll_write` returns `Poll::Pending` — without calling `poll_flush`.
+//! Before Hyper 1.11.1, `poll_loop` ran `poll_read`, `poll_write`, and
+//! `poll_flush`, then entered a write re-check (`!wants_read_again &&
+//! wants_write_again && !write_ready`) that called `poll_write` a second time
+//! and returned `Poll::Ready(Ok(()))` straight out of the loop whenever that
+//! second `poll_write` returned `Poll::Pending` — without calling `poll_flush`.
 //!
 //! When a streaming request body such as Ferrum's `UploadPumpSource` (backed
 //! by `tokio::sync::mpsc::Receiver`) delivers its final chunk between the two
@@ -251,7 +251,7 @@ async fn h1_client_post_flushes_final_content_length_chunk_buffered_by_write_rec
         .expect("reused connection readiness must not time out")
         .expect("reused connection stays open");
 
-    // Without Hyper patch 011, FINAL is stranded in write_buf after the write
+    // Without hyperium/hyper#4143, FINAL is stranded in write_buf after the write
     // re-check and the peer waits forever until WAIT expires.
     let resp2 = timeout(
         WAIT,
