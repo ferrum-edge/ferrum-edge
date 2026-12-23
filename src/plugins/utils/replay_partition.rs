@@ -31,7 +31,9 @@
 //!   does not re-apply, and the route-override backend TLS identity and DNS
 //!   policy. `request_deduplication`'s logical key names an *execution* and
 //!   uses [`append_execution_destination_partition`], which omits the
-//!   response-header policy; its fingerprint binds the full destination.
+//!   response-header policy; its fingerprint binds the full destination. The
+//!   two caches also bind how the matched proxy builds the request
+//!   ([`append_route_construction_partition`]).
 //! * **Request target** — the original client authority, `Host`, method, path,
 //!   and effective outbound query
 //!   ([`append_request_target_partition`]).
@@ -726,19 +728,25 @@ fn append_destination_partition_with(
     append_route_override_partition(hasher, ctx, bind_response_transform);
 }
 
-/// Append how the matched proxy builds the backend request: path assembly
-/// (`backend_path`, `strip_listen_path`) and the outbound `Host` policy
-/// (`preserve_host_header`).
+/// Append how the matched proxy builds and routes the backend request: path
+/// assembly (`backend_path`, `strip_listen_path`), the outbound `Host` policy
+/// (`preserve_host_header`), and the narrowed destination (`upstream_subset`,
+/// `dns_override`).
 ///
 /// [`append_destination_partition`] does not cover these. A proxy-only reload
-/// can change any of them without changing the proxy id, listen path, backend
-/// host/port/scheme, or plugins, and a retained *global* or proxy-group cache
-/// instance survives that rebuild. Without them, an entry stored for
-/// `/blue/items` keeps answering after the route assembles `/green/items`.
+/// can change any of them without changing the proxy id, listen path, upstream
+/// id, backend host/port/scheme, or plugins, and a retained *global* or
+/// proxy-group cache instance survives that rebuild. Without them, an entry
+/// stored for `/blue/items` keeps answering after the route assembles
+/// `/green/items`.
+///
+/// Edits of the *upstream* (its targets and their `path`) are not bound: a
+/// plugin has no upstream snapshot, and scaling an upstream must not empty its
+/// cache. `request_deduplication` does not use this: a retry after such an edit
+/// should replay the first result, not execute the operation again.
 ///
 /// Every field is a borrowed value or a fixed-width scalar, so this adds no
-/// allocation to the lookup path. The labels are part of the stored
-/// `response_caching` key format.
+/// allocation to the lookup path.
 pub fn append_route_construction_partition(hasher: &mut PartitionHasher, ctx: &RequestContext) {
     match ctx.matched_proxy.as_ref() {
         Some(proxy) => {
@@ -746,6 +754,8 @@ pub fn append_route_construction_partition(hasher: &mut PartitionHasher, ctx: &R
             hasher.optional_text("rc.backend_path", proxy.backend_path.as_deref());
             hasher.bool_value("rc.strip_listen_path", proxy.strip_listen_path);
             hasher.bool_value("rc.preserve_host_header", proxy.preserve_host_header);
+            hasher.optional_text("rc.upstream_subset", proxy.upstream_subset.as_deref());
+            hasher.optional_text("rc.dns_override", proxy.dns_override.as_deref());
         }
         None => hasher.bool_value("rc.proxy_construction", false),
     }

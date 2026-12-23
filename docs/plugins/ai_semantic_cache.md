@@ -78,11 +78,17 @@ The schema expresses conditional requirements, positive bounds, accepted aliases
 Semantic-cache exact keys and semantic scopes ignore request `Content-Length`
 and `Content-Encoding` after request normalization; parsed prompt content and
 all model, caller, provider/destination, namespace, policy, query, and other
-header dimensions remain bound. The destination includes the matched proxy's
-`backend_path`, `strip_listen_path` and `preserve_host_header`, so an answer
-stored before an edit of these fields is not served after it, also by a global
-or proxy-group instance that the edit does not rebuild. JSON whitespace and differently sized similar
+header dimensions remain bound. JSON whitespace and differently sized similar
 prompts therefore do not create length-based cache partitions.
+
+The destination includes the matched proxy's `backend_path`,
+`strip_listen_path`, `preserve_host_header`, `upstream_subset` and
+`dns_override`. An answer stored before an edit of one of these fields is not
+served after it, even by a global or proxy-group instance that the edit does not
+rebuild. An edit of the upstream itself, such as a target's host or `path`, does
+not change the key: stored answers stay in use until `ttl_seconds` ends. To drop
+them at once, change `redis_key_prefix`, or restart the gateway if the cache is
+in memory only.
 
 Response admission stores decoded JSON in both local and Redis caches. It
 supports gzip (including x-gzip), Brotli, and identity content codings. The

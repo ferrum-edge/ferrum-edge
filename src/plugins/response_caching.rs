@@ -3290,7 +3290,7 @@ impl ResponseCaching {
 ///   replayed onto HTTPS (an RFC 9111 §2 target-URI dimension, and NGINX's
 ///   default `$scheme` key component). Read from private connection
 ///   provenance, never from a client-supplied forwarding header.
-/// * **Matched-proxy path assembly and outbound `Host` policy**, see
+/// * **Matched-proxy path assembly, `Host` policy and narrowed destination**, see
 ///   [`replay_partition::append_route_construction_partition`].
 ///
 /// Every field is a borrowed value or a fixed-width scalar, so this adds no

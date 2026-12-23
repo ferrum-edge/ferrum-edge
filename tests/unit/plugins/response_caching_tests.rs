@@ -9941,6 +9941,22 @@ async fn replay_partition_binds_matched_proxy_request_construction() {
         !lookup_is_hit(&plugin, &mut preserved_ctx).await,
         "a changed preserve_host_header must not replay the previous outbound Host"
     );
+
+    let mut other_subset = blue.clone();
+    other_subset.upstream_subset = Some("v2".to_string());
+    let mut other_subset_ctx = ctx_for_proxy(other_subset, "/test/items");
+    assert!(
+        !lookup_is_hit(&plugin, &mut other_subset_ctx).await,
+        "a changed upstream_subset must not replay the previous subset's answer"
+    );
+
+    let mut other_address = blue.clone();
+    other_address.dns_override = Some("192.0.2.7".to_string());
+    let mut other_address_ctx = ctx_for_proxy(other_address, "/test/items");
+    assert!(
+        !lookup_is_hit(&plugin, &mut other_address_ctx).await,
+        "a changed dns_override must not replay the previous address's answer"
+    );
 }
 
 // response_caching-SOL-3: an honored request no-cache refresh keeps its

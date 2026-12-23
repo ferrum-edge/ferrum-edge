@@ -7581,26 +7581,38 @@ async fn exact_key_binds_how_the_route_builds_the_backend_request() {
         "an unchanged route must still hit"
     );
 
-    let mut green = blue.clone();
-    green.backend_path = Some("/green".to_string());
-    assert!(
-        !partition_is_hit(&plugin, &mut ctx_for(&green)).await,
-        "a changed backend_path must not replay the old path's answer"
-    );
-
-    let mut unstripped = blue.clone();
-    unstripped.strip_listen_path = !blue.strip_listen_path;
-    assert!(
-        !partition_is_hit(&plugin, &mut ctx_for(&unstripped)).await,
-        "a changed strip_listen_path must not replay the old path's answer"
-    );
-
-    let mut preserved = blue.clone();
-    preserved.preserve_host_header = !blue.preserve_host_header;
-    assert!(
-        !partition_is_hit(&plugin, &mut ctx_for(&preserved)).await,
-        "a changed preserve_host_header must not replay the old Host's answer"
-    );
+    let edit = |change: fn(&mut ferrum_edge::config::types::Proxy)| {
+        let mut proxy = blue.clone();
+        change(&mut proxy);
+        proxy
+    };
+    for (field, edited) in [
+        (
+            "backend_path",
+            edit(|p| p.backend_path = Some("/green".to_string())),
+        ),
+        (
+            "strip_listen_path",
+            edit(|p| p.strip_listen_path = !p.strip_listen_path),
+        ),
+        (
+            "preserve_host_header",
+            edit(|p| p.preserve_host_header = !p.preserve_host_header),
+        ),
+        (
+            "upstream_subset",
+            edit(|p| p.upstream_subset = Some("v2".to_string())),
+        ),
+        (
+            "dns_override",
+            edit(|p| p.dns_override = Some("192.0.2.7".to_string())),
+        ),
+    ] {
+        assert!(
+            !partition_is_hit(&plugin, &mut ctx_for(&edited)).await,
+            "an answer stored before an edit of {field} must not be replayed after it"
+        );
+    }
 }
 
 /// The raw query is backend-visible and was entirely unbound.

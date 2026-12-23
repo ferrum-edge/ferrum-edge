@@ -9,14 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`ai_semantic_cache` no longer serves an answer from a route's old backend
-  path (#8232).** Its keys left out the matched proxy's `backend_path`,
-  `strip_listen_path` and `preserve_host_header`. An edit of one of these fields
-  keeps a global or proxy-group instance and its entries, and Redis entries
-  outlive any reload, so an answer stored before the edit could be served after
-  it. The keys now include the three fields, as those of `response_caching`
-  already did. Entries stored before the upgrade are not used again and expire
-  by their TTL.
+- **The caches no longer serve an answer stored before an edit of its proxy
+  (#8232).** A global or proxy-group instance keeps its entries when a proxy is
+  edited, and Redis entries outlive any reload:
+  - `ai_semantic_cache` keys left out the proxy's `backend_path`,
+    `strip_listen_path`, `preserve_host_header`, `upstream_subset` and
+    `dns_override`.
+  - `response_caching` keys left out `upstream_subset` and `dns_override`.
+
+  The keys now include all five. An edit of the upstream itself still does not
+  change them. **After the upgrade, `ai_semantic_cache` entries in Redis are not
+  used again** and expire by their TTL, so expect more provider calls until the
+  cache is warm. Gateways on the old and the new version do not use each other's
+  entries.
 
 ## [1.2.1] - 2026-12-23
 
