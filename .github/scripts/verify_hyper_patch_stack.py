@@ -20,9 +20,10 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs/upstream-hyper-patches"
-VENDOR_REL = "vendor/hyper-1.10.0-ferrum-patched"
-ARCHIVE_SHA256 = "eb92f162bf56536459fc83c79b974bb12837acfed43d6bc370a7916d0ae15ecc"
-UPSTREAM_REVISION = "79dbab620bf14b96cd5d53a60ca35d7fe2ddbaf1"
+CRATE = "hyper-1.13.1"
+VENDOR_REL = f"vendor/{CRATE}-ferrum-patched"
+ARCHIVE_SHA256 = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
+UPSTREAM_REVISION = "16ac4b5f42b0933d95ae9782c635d5d4c7173afc"
 SERIES = (
     "001-upgraded-h2-connect-error-reset/hyper-upgraded-h2-connect-error-reset.patch",
     "002-min-data-frame-capacity/hyper-min-data-frame-capacity.patch",
@@ -63,7 +64,7 @@ def validate_member(member: tarfile.TarInfo) -> None:
         path.is_absolute()
         or ".." in path.parts
         or not path.parts
-        or path.parts[0] != "hyper-1.10.0"
+        or path.parts[0] != CRATE
         or not (member.isfile() or member.isdir())
     ):
         raise ValueError(f"Unexpected crate archive member: {member.name!r}")
@@ -128,12 +129,12 @@ def verify(archive: Path, evidence: Path) -> None:
             for member in crate.getmembers():
                 validate_member(member)
             crate.extractall(destination, filter="data")
-        reconstructed = destination / "hyper-1.10.0"
+        reconstructed = destination / CRATE
         provenance = json.loads((reconstructed / ".cargo_vcs_info.json").read_text())
         if provenance["git"]["sha1"] != UPSTREAM_REVISION:
             raise ValueError("Hyper crate VCS revision differs from the pinned source")
-        if provenance["git"].get("dirty") is not True:
-            raise ValueError("Hyper 1.10.0's published dirty VCS marker differs from the archive")
+        if "dirty" in provenance["git"]:
+            raise ValueError(f"{CRATE} was published from a clean checkout; the archive says dirty")
         for name in SERIES:
             patch_bytes = (DOCS / name).read_bytes()
             patch_hashes[name] = sha256(patch_bytes)
@@ -154,7 +155,7 @@ def verify(archive: Path, evidence: Path) -> None:
     report = {
         "archive_sha256": ARCHIVE_SHA256,
         "upstream_revision": UPSTREAM_REVISION,
-        "upstream_vcs_dirty": True,
+        "upstream_vcs_dirty": False,
         "patch_sha256": patch_hashes,
         "files_verified": len(expected),
         "comparison": "exact vendor bytes and LF-normalized integrity manifest hashes",
@@ -173,10 +174,10 @@ class VerificationTests(unittest.TestCase):
             validate_series(list(SERIES), set(SERIES) | {"unexpected.patch"})
 
     def test_archive_members_cannot_escape_or_link(self) -> None:
-        for name in ("../src/mod.rs", "/hyper-1.10.0/src/mod.rs", "hyper-1.10.0/../outside"):
+        for name in ("../src/mod.rs", f"/{CRATE}/src/mod.rs", f"{CRATE}/../outside"):
             with self.assertRaises(ValueError):
                 validate_member(tarfile.TarInfo(name))
-        link = tarfile.TarInfo("hyper-1.10.0/src/link")
+        link = tarfile.TarInfo(f"{CRATE}/src/link")
         link.type = tarfile.SYMTYPE
         with self.assertRaises(ValueError):
             validate_member(link)
