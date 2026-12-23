@@ -8,9 +8,22 @@
 | Target crate | `h3` |
 | Target version | 0.0.9 |
 | State | **Applied via vendored crate at `vendor/h3-0.0.9-ferrum-patched`** |
-| Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
-| Upstream PR | _Deliberate fork — unfiled upstream; no published fork ref yet (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
-| Tracks | Ferrum Edge HTTP/3 uploads and backend responses that contain an empty DATA frame |
+| Upstream issue | [hyperium/h3#372](https://github.com/hyperium/h3/issues/372) (third-party, open since 2026-10-16) |
+| Upstream PR | [hyperium/h3#373](https://github.com/hyperium/h3/pull/373) (third-party, open since 2026-10-16) |
+| Tracks | Ferrum Edge HTTP/3 bodies that contain an empty DATA frame ([#8236](https://github.com/ferrum-edge/ferrum-edge/issues/8236)) |
+
+## Upstream
+
+A third party reported the same defect (#372) and proposed the same change
+(#373: `if` to `while` in `poll_recv_data`). Both are open. The weekly lifecycle
+poll watches #373.
+
+#373 has no per-poll bound: one poll reads every empty frame that is ready. This
+patch adds the bound, so **merging #373 alone does not retire it**. When #373
+merges, the weekly check goes red. Record that here, and reduce this patch to
+the bound once Ferrum moves to an h3 release that contains #373.
+
+Do not file a separate upstream issue or PR.
 
 ## Why this directory exists
 
@@ -29,8 +42,9 @@ the body. For `DATA("a"), DATA(""), DATA("b"), FIN` this meant:
   request on the connection failed too.
 
 This applied to client uploads and to responses from an HTTP/3 backend, and it
-ended WebSocket and CONNECT-UDP tunnels over HTTP/3. An empty frame directly
-before FIN or before trailers worked by accident.
+ended WebSocket and CONNECT-UDP tunnels over HTTP/3. A CORS preflight with a body
+behind an empty DATA frame passed the check that it has no body. A single empty
+frame directly before FIN or before trailers worked by accident.
 
 ## What the patch changes
 
@@ -49,8 +63,6 @@ an empty DATA frame but never sends FIN is waited for like any other open body.
 
 | File | Purpose |
 |---|---|
-| `issue.md` | Bug report for hyperium/h3. |
-| `pr-description.md` | PR description for the fix. |
 | `h3-skip-empty-data-frames.patch` | Unified diff against stock `h3` 0.0.9, stacked on the lower-numbered active patches (apply 002–005, then 007, in order). Includes the raw-wire tests in `src/frame.rs`. |
 
 ## Tests
@@ -63,14 +75,8 @@ an empty DATA frame but never sends FIN is waited for like any other open body.
 - `tests/functional/functional_h3_malformed_request_test.rs`
   (`h3_empty_data_frames_*`): uploads through the gateway to an HTTP/1.1 and an
   HTTP/3 backend, and a response from an HTTP/3 backend.
-
-## Hand-off - how to file upstream
-
-1. Open an upstream issue in `hyperium/h3` using `issue.md`.
-2. Replace the `Fixes #NNN` placeholder in `pr-description.md`.
-3. Apply `h3-skip-empty-data-frames.patch` to an h3 checkout and run `cargo test -p h3`.
-4. Push a fork branch, for example `fix/skip-empty-data-frames`.
-5. Open the PR with `pr-description.md` and update this README with the issue and PR numbers.
+- `tests/functional/functional_grpc_plugins_test.rs`
+  (`h3_preflight_with_a_body_behind_an_empty_data_frame_is_refused`).
 
 ## Retirement
 

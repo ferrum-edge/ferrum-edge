@@ -420,17 +420,17 @@
       "docs_path": "docs/upstream-h3-patches/007-skip-empty-data-frames/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "RFC 9114 section 7.2.1 allows a zero-length DATA frame anywhere in a body, but h3 0.0.9's poll_recv_data returns Ok(None) for one, which every caller reads as the end of the body: a request or response with an empty DATA frame in the middle was cut short or refused as malformed, and the trailer read then met the next DATA frame and closed the connection with H3_FRAME_UNEXPECTED. The patch reads on to the next frame, at most 64 frames per poll.",
+      "reason": "RFC 9114 section 7.2.1 allows a zero-length DATA frame anywhere in a body, but h3 0.0.9's poll_recv_data returns Ok(None) for one, which every caller reads as the end of the body. With more data behind it, a message with a declared length was refused as malformed; otherwise the trailer read met the next DATA frame and closed the connection with H3_FRAME_UNEXPECTED. The patch reads on to the next frame, at most 64 frames per poll.",
       "upstream": {
-        "filing": "deliberate_fork_unfiled",
+        "filing": "filed",
         "github_repo": "hyperium/h3",
-        "pr_number": null,
-        "issue_number": null,
+        "pr_number": 373,
+        "issue_number": 372,
         "fork_ref": null
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Upstream recv_data no longer ends a body on an empty DATA frame and skips a run of them within a per-poll bound, and patches 002/003/004/005 are also retired.",
+        "trigger": "An h3 release reads past empty DATA frames in recv_data within a per-poll bound, and patches 002/003/004/005 are also retired. hyperium/h3#373 alone does not qualify: it has no per-poll bound.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -438,6 +438,7 @@
         }
       },
       "regression_tests": [
+        "tests/functional/functional_grpc_plugins_test.rs::h3_preflight_with_a_body_behind_an_empty_data_frame_is_refused",
         "tests/functional/functional_h3_malformed_request_test.rs::h3_empty_data_frames_do_not_end_an_upload",
         "tests/functional/functional_h3_malformed_request_test.rs::h3_empty_data_frames_do_not_end_a_native_h3_body",
         "vendor/h3-0.0.9-ferrum-patched (--lib frame: ferrum_* empty-DATA-frame tests)"
