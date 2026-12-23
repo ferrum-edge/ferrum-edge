@@ -1,3 +1,8 @@
+> Draft from before filing. The flight-size half is fixed upstream by
+> [algesten/dimpl#224](https://github.com/algesten/dimpl/pull/224) (tag 0.10.0); the
+> handshake-random half is filed as
+> [algesten/dimpl#236](https://github.com/algesten/dimpl/issues/236).
+
 ### Summary
 
 Two places in the DTLS state machines depend on something outside of them:

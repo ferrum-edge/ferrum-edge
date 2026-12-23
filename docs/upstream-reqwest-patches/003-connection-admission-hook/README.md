@@ -62,10 +62,16 @@ material, the `rcfg` client-behavior suffix, the forced-H1 ALPN discriminator,
 
 ## Upstream tracking
 
-- Status: **deliberate fork, unfiled.** The shape Ferrum needs (an admission
-  hook whose token is bound to connection lifetime) is more opinionated than
-  anything upstream currently exposes, and upstream has deliberately sealed
-  `Conn` to keep the connector's connection type private.
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: reqwest 0.13.5 and main hide the destination from connector layers and seal `Conn`; the open issue seanmonstar/reqwest#2955 and the open third-party pull request seanmonstar/reqwest#3156 cover it.
+
+- Threads:
+  [seanmonstar/reqwest#2955](https://github.com/seanmonstar/reqwest/issues/2955)
+  and PR
+  [seanmonstar/reqwest#3156](https://github.com/seanmonstar/reqwest/pull/3156),
+  neither ours. The shape Ferrum needs (an admission hook whose token is bound
+  to connection lifetime) is more opinionated than anything upstream currently
+  exposes, and upstream has deliberately sealed `Conn` to keep the connector's
+  connection type private.
 - Retirement trigger: reqwest exposes a connection-lifecycle/admission hook, or
   un-seals the connector connection type so a `connector_layer` can own a drop
   guard for the connection's lifetime.

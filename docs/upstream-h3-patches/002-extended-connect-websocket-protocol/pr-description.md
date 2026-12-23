@@ -4,7 +4,7 @@ Fixes #NNN
 
 ## Motivation
 
-RFC 9110 §7.8 makes protocol-name tokens case-insensitive, and the
+RFC 9110 §16.7 makes protocol-name tokens case-insensitive, and the
 `:protocol` pseudo-header carries HTTP Upgrade Token Registry values
 (RFC 8441 §4, RFC 9220 §3). `Protocol::from_str` currently matches them
 byte-exactly, so a client sending `:protocol = WebSocket` gets an

@@ -8,9 +8,11 @@
 | Target crates | `tungstenite`, `tokio-tungstenite` |
 | Target version | 0.29.0 |
 | State | **Applied via vendored crates at `vendor/tungstenite-0.29.0-ferrum-patched` and `vendor/tokio-tungstenite-0.29.0-ferrum-patched`** |
-| Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
-| Upstream PR | _Deliberate fork — not yet filed_ |
-| Tracks | Ferrum Edge private advisory `GHSA-qq94-2gv2-phh6` — physical WebSocket fragment bypass of `ws_rate_limiting` |
+| Upstream issue | None open; [snapview/tungstenite-rs#303](https://github.com/snapview/tungstenite-rs/issues/303) is closed. Deliberate fork ([policy](../../dependency-policy.md#deliberate-fork-policy-and-sla)) |
+| Upstream PR | [snapview/tungstenite-rs#371](https://github.com/snapview/tungstenite-rs/pull/371) (open, not ours) proposes frame passthrough |
+| Tracks | Fragment accounting for WebSocket rate limits (`ws_rate_limiting`) |
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: tungstenite 0.30.0 and main hide non-final fragments from the caller and have no count or time limit for an incomplete message; the open third-party pull request snapview/tungstenite-rs#371 proposes frame passthrough.
 
 ## Why this exists
 
@@ -35,9 +37,8 @@ bypass is a property of message-count-only charging, not of every possible
 per-message policy.) Zero-length continuations make it worse: they
 accumulate no bytes, so `max_message_size` never fires either, and nothing
 in the stock codec bounds how many frames or how long a message may stay
-incomplete. That historical Ferrum bypass is tracked by #3404 /
-GHSA-qq94-2gv2-phh6; the controls below are the applied local extension,
-described on their own terms rather than as that advisory.
+incomplete. The controls below are the applied local extension that adds
+fragment accounting for WebSocket rate limits.
 
 This patch adds the missing visibility and the missing bounds, without changing
 any default:

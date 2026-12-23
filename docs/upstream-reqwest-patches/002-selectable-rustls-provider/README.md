@@ -28,10 +28,15 @@ preserves the selected backend in both contexts.
 
 ## Upstream tracking and retirement
 
-This is a deliberate, currently unfiled fork. Retire it when reqwest ships a
-public provider-neutral integration that accepts or selects the application's
-rustls provider without hard-wiring AWS-LC, or when Ferrum no longer vendors
-reqwest. Keep the `crypto-ring` / `fips` feature-policy checks and the ordinary
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: reqwest 0.13.5 and main fall back only to AWS-LC; the open issue seanmonstar/reqwest#2423 and the open third-party pull request seanmonstar/reqwest#3068 ask for other ways to choose the provider.
+
+Upstream threads:
+[seanmonstar/reqwest#2423](https://github.com/seanmonstar/reqwest/issues/2423),
+[seanmonstar/reqwest#3068](https://github.com/seanmonstar/reqwest/pull/3068).
+Neither is ours. Retire this patch when reqwest ships a public provider-neutral
+integration that accepts or selects the application's rustls provider without
+hard-wiring AWS-LC, or when Ferrum no longer vendors reqwest. Keep the
+`crypto-ring` / `fips` feature-policy checks and the ordinary
 integration/service test coverage after retirement.
 
 ## Regression evidence

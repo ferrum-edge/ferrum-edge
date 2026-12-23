@@ -8,9 +8,11 @@
 | Target crate | `h3` |
 | Target version | 0.0.9 (re-applied unchanged in substance when Ferrum moved from 0.0.8) |
 | State | **Applied via vendored crate at `vendor/h3-0.0.9-ferrum-patched`** |
-| Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
-| Upstream PR | _Deliberate fork — unfiled upstream; no published fork ref yet (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
+| Upstream issue | [hyperium/h3#386](https://github.com/hyperium/h3/issues/386) (not ours) for the assertion only; none for the trailer API. Deliberate fork ([policy](../../dependency-policy.md#deliberate-fork-policy-and-sla)) |
+| Upstream PR | None |
 | Tracks | Ferrum Edge delayed-FIN backend trailer preservation (#1948) |
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: h3 0.0.9 and main (059daa9) have no way to read trailers that are buffered before the stream ends, and no upstream thread covers that; the open issue hyperium/h3#386 covers only the assertion that this patch turns into an error. Hyperium accepts only human-written reports, so it stays unfiled until a maintainer writes one.
 
 ## Why this directory exists
 
@@ -58,13 +60,14 @@ the assertion message. It runs in the `Vendored Patch Regressions` job
 | `pr-description.md` | PR description for the API addition. |
 | `h3-peek-buffered-trailers.patch` | Unified diff against stock `h3` 0.0.9, stacked on the lower-numbered active patches (apply 002–005, then 007, in order). |
 
-## Hand-off - how to file upstream
+## Upstream hand-off
 
-1. Open an upstream issue in `hyperium/h3` using `issue.md`.
-2. Replace the `Fixes #NNN` placeholder in `pr-description.md`.
-3. Apply `h3-peek-buffered-trailers.patch` to an h3 checkout and run `cargo test -p h3`.
-4. Push a fork branch, for example `feat/peek-buffered-trailers-before-fin`.
-5. Open the PR with `pr-description.md` and update this README with the issue and PR numbers.
+hyperium accepts only
+[human-written](../../dependency-policy.md#deliberate-fork-policy-and-sla)
+issue and pull request text. A maintainer writes the report and the PR by
+hand; `issue.md` and `pr-description.md` are background, not text to paste.
+Then record the numbers here, in `docs/vendored-patch-lifecycle.json`, and in the
+`docs/dependency-policy.md` inventory row.
 
 ## Retirement
 

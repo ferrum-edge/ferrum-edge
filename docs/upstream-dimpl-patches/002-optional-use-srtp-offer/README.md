@@ -11,10 +11,16 @@
 | Patch ID | `002-optional-use-srtp-offer` |
 | Target crate | `dimpl` |
 | Target version | 0.6.1, applied after [patch 001](../001-certificate-chain-and-key-zeroization/README.md) |
-| Latest upstream audited | 0.9.0 and `main` (2026-12-14): every client ClientHello still carries `use_srtp`; [algesten/dimpl#215](https://github.com/algesten/dimpl/pull/215) (unreleased) makes the profile list configurable but rejects an empty list |
+| Latest upstream audited | 0.9.0 (every client ClientHello still carries `use_srtp`) and the 0.10.0 tag (an empty `srtp_profiles` list omits it), 2026-12-23 |
 | State | Applied through `vendor/dimpl-0.6.1-ferrum-patched` and `[patch.crates-io]` |
-| Upstream issue / PR | Deliberate fork — unfiled; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla). `issue.md` and `pr-description.md` are ready-to-file drafts |
+| Upstream issue / PR | Issue [algesten/dimpl#229](https://github.com/algesten/dimpl/issues/229), PR [algesten/dimpl#232](https://github.com/algesten/dimpl/pull/232) (ours, merged 2026-12-22 as `a4615ba3cb47e11c3807ffe52b58adb614dc1241`, in tag 0.10.0; not on crates.io) |
 | Owner | `@jeremyjpj0916` |
+
+Release hold reviewed 2026-12-23 by @jeremyjpj0916; latest stable 0.9.0; expires 2027-01-22.
+
+The fix is merged and tagged in 0.10.0, but crates.io still has 0.9.0, and
+[patch 001](../001-certificate-chain-and-key-zeroization/README.md) keeps Ferrum on
+a vendored copy anyway.
 
 ## Why the patch is required
 
@@ -112,23 +118,20 @@ must keep passing after retirement.
 
 ## Retirement
 
-Retire this patch once a dimpl release that Ferrum can adopt lets a client omit
-`use_srtp` (for example an accepted empty `srtp_profiles(&[])`, or an explicit
-switch). Switch `dtls::dtls_client_config_builder` to that API and keep the
-Ferrum regressions above. The vendor directory itself retires with patch 001,
-which needs a compatible release for its own reasons; until then, this patch is
-removed from the vendored copy by reverting its `.patch` and dropping its
-inventory row and lifecycle entry. Patch 003 applies on top of this one, so
-regenerate its `.patch` at the same time.
+Retire this patch once Ferrum adopts a dimpl release with
+[algesten/dimpl#232](https://github.com/algesten/dimpl/pull/232) (0.10.0 or
+later), where `srtp_profiles(&[])` makes a client omit `use_srtp`. Switch
+`dtls::dtls_client_config_builder` to that API and keep the Ferrum regressions
+above. The vendor directory itself retires with patch 001, which needs a
+compatible release for its own reasons; until then, this patch is removed from
+the vendored copy by reverting its `.patch` and dropping its inventory row and
+lifecycle entry. Patch 003 applies on top of this one, so regenerate its
+`.patch` at the same time.
 
 ## Upstream hand-off
 
-`issue.md` and `pr-description.md` are drafts written against upstream `main`,
-where [algesten/dimpl#215](https://github.com/algesten/dimpl/pull/215) added
-`ConfigBuilder::srtp_profiles(&[SrtpProfile])` but returns
-`ConfigError::InvalidSrtpProfiles` for an empty list. The proposed upstream
-shape is to accept an empty list as "do not offer or accept `use_srtp`"; the
-maintainer already listed "Make SRTP optional via config" as a welcome change in
-[algesten/dimpl#15](https://github.com/algesten/dimpl/issues/15). When it is
-filed, record the links here, in `docs/dependency-policy.md`, and in
-`docs/vendored-patch-lifecycle.json`.
+Done: issue [algesten/dimpl#229](https://github.com/algesten/dimpl/issues/229) and PR
+[algesten/dimpl#232](https://github.com/algesten/dimpl/pull/232). Upstream accepts an
+empty `srtp_profiles` list as "do not offer or accept `use_srtp`" instead of this
+patch's `offer_srtp(bool)`. `issue.md` and `pr-description.md` are the drafts
+written before filing.

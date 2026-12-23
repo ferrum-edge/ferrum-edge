@@ -8,9 +8,11 @@
 | Target crate | `tungstenite` |
 | Target version | 0.29.0 |
 | State | **Applied via vendored crate at `vendor/tungstenite-0.29.0-ferrum-patched`** |
-| Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
-| Upstream PR | _Deliberate fork — not yet filed_ |
+| Upstream issue | [snapview/tungstenite-rs#448](https://github.com/snapview/tungstenite-rs/issues/448) (open, not ours). Deliberate fork ([policy](../../dependency-policy.md#deliberate-fork-policy-and-sla)) |
+| Upstream PR | None |
 | Tracks | Ferrum Edge issue [#2963](https://github.com/ferrum-edge/ferrum-edge/issues/2963) — transparent WebSocket Ping/Pong through the shared H1/H2/H3 relay |
+
+Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: tungstenite 0.30.0 and main always queue a Pong for a received Ping, with no opt-out; the open issue snapview/tungstenite-rs#448 asks for one.
 
 ## Why this exists
 
@@ -34,9 +36,9 @@ keep the upstream default.
 
 ## Hand-off — how to file upstream
 
-1. Open an issue on [snapview/tungstenite-rs](https://github.com/snapview/tungstenite-rs) describing the transparent-proxy use case and proposing `WebSocketConfig::auto_pong` (default `true`).
+1. Use the open issue [snapview/tungstenite-rs#448](https://github.com/snapview/tungstenite-rs/issues/448); describe the transparent-proxy use case there and propose `WebSocketConfig::auto_pong` (default `true`).
 2. Push a fork branch with the patch applied and open a PR.
-3. Record the issue + PR numbers here, in `docs/dependency-policy.md`, and in
+3. Record the PR number here, in `docs/dependency-policy.md`, and in
    `docs/vendored-patch-lifecycle.json`.
 
 ## Retirement

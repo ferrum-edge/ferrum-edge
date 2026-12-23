@@ -6,9 +6,14 @@
 
 ## Status
 
-Deliberate fork with no upstream filing yet, governed by the
-[deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
+Fixed upstream by the third-party PR
+[hyperium/hyper#4235](https://github.com/hyperium/hyper/pull/4235) (merge commit
+`88520c3eaea391f8ba49591a84f8439998b76191`), which shipped in Hyper
+[v1.13.0](https://github.com/hyperium/hyper/releases/tag/v1.13.0). The patch is
+held until the vendored stack moves to Hyper 1.13.x.
 Owner: Ferrum Edge maintainers.
+
+Release hold reviewed 2026-12-23 by Ferrum Edge maintainers; latest stable 1.13.1; expires 2027-01-22.
 
 ## The problem
 
@@ -47,6 +52,5 @@ cargo test --manifest-path vendor/hyper-1.10.0-ferrum-patched/Cargo.toml --featu
 
 ## Retirement
 
-Retire when an upstream Hyper release fixes `proto::h2::server` to continue
-accepting streams after resetting an HTTP/2 `CONNECT` request with nonzero
-`Content-Length`, or when the vendored Hyper crate is retired.
+Retire when the vendored Hyper 1.10.0 patch stack moves to Hyper >= 1.13.0 (which
+ships `hyperium/hyper#4235`), or when the vendored Hyper crate is retired.
