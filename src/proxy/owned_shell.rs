@@ -474,6 +474,12 @@ fn signal_owned_group(child: &mut Child) -> Result<(), io::Error> {
     // exited. This does not dereference memory.
     if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
         let error = io::Error::last_os_error();
+        if may_be_zombie_only_group(&error) {
+            // Either only zombies are left, or the kernel refused. The wait in
+            // `terminate_owned_tree` tells them apart: cleanup counts as proven
+            // only once the group is gone.
+            return Ok(());
+        }
         if error.raw_os_error() != Some(libc::ESRCH) {
             return Err(error);
         }
@@ -490,6 +496,17 @@ fn signal_owned_group(child: &mut Child) -> Result<(), io::Error> {
     Ok(())
 }
 
+/// Whether a failed `kill(-pgid, _)` can mean that every member left in the
+/// group is a zombie waiting for its parent (often init) to reap it.
+///
+/// macOS skips zombies when it looks for members to signal, and reports EPERM
+/// when it finds no other, the same error as for a real refusal. Linux counts
+/// zombies and succeeds, so EPERM there is always a refusal.
+#[cfg(unix)]
+fn may_be_zombie_only_group(error: &io::Error) -> bool {
+    cfg!(target_vendor = "apple") && error.raw_os_error() == Some(libc::EPERM)
+}
+
 /// Poll until `kill(-pgid, 0)` is ESRCH, proving the group has no remaining
 /// members (live or zombie). Signal 0 never kills a reused PID; a reuse that
 /// collides with this pgid fails closed as a timeout rather than signalling
@@ -504,7 +521,9 @@ fn wait_until_owned_group_gone(pgid: i32, deadline: Instant) -> Result<(), io::E
             if error.raw_os_error() == Some(libc::ESRCH) {
                 return Ok(());
             }
-            return Err(error);
+            if !may_be_zombie_only_group(&error) {
+                return Err(error);
+            }
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
