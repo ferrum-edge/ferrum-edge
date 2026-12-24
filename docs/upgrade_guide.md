@@ -2171,7 +2171,9 @@ were programmed. Now, for as long as the namespace is held:
 
 - Gateway API routes, Gateways, listeners and ListenerSets served from it
   report `Programmed=False` with reason `NamespaceHeld`. `Accepted` stays
-  `True`.
+  `True`. While the Service named by
+  `FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAME` has no ready endpoint, a
+  Gateway, listener or ListenerSet reports `DataPlaneNotReady` instead.
 - A VirtualService that serves in it reports `FerrumAccepted=False` with
   reason `NamespaceHeld`.
 

@@ -35,9 +35,9 @@ pub(crate) use gateway_api::{
 pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
 };
-pub use granted_references::K8sGrantedReferences;
 pub(crate) use granted_references::{Containment, withdraw_unpermitted_resources};
 use granted_references::{GrantedReferenceRecorder, ReferenceGrantPermission};
+pub use granted_references::{K8sGrantedReferences, VirtualServicesByNamespace};
 // Issue #7538: the Gateway API status writer reports each GAMMA `Service`
 // parentRef from the outcome translation recorded under the same key.
 pub(crate) use gateway_api::gamma::{
@@ -648,12 +648,6 @@ pub struct K8sTranslation {
     /// marker builder and the Istio status writer both read it, so status
     /// names the reach that is enforced.
     pub refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach>,
-    /// The namespaces besides its own that a VirtualService's L4 routes serve
-    /// in, each the namespace of a gateway they name. Absent for a
-    /// VirtualService that serves only in its own namespace. The Istio status
-    /// writer reads it to report a VirtualService whose routes wait on a
-    /// namespace the publication gate held back.
-    pub virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>>,
     /// The route objects that serve through each generated route proxy, by the
     /// proxy's `(namespace, id)`. The publication gate works on proxies, so
     /// status needs this to report a refused one on its routes.
@@ -2304,8 +2298,6 @@ impl K8sAccumulator {
         if !self.mesh.is_empty_overlay() {
             self.config.mesh = Some(Box::new(self.mesh));
         }
-        let mut virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>> =
-            HashMap::new();
         let mut route_proxy_owners = self.gamma_route_proxy_owners;
         for (proxy, routes) in self.gateway_api_dispatch_proxy_contributions {
             route_proxy_owners.insert(
@@ -2314,12 +2306,6 @@ impl K8sAccumulator {
             );
         }
         for (proxy, owner) in self.istio_virtual_service_proxy_owners {
-            if proxy.namespace != owner.namespace {
-                virtual_service_projected_namespaces
-                    .entry(owner.clone())
-                    .or_default()
-                    .insert(proxy.namespace.clone());
-            }
             route_proxy_owners.insert((proxy.namespace, proxy.id), BTreeSet::from([owner]));
         }
         let mut known_namespaces: Vec<String> = self.known_namespaces.into_iter().collect();
@@ -2348,7 +2334,6 @@ impl K8sAccumulator {
             // Filled by `translate_k8s_objects_with_filter` once the
             // accumulator's inventory is complete.
             refused_authorization_policy_reach: HashMap::new(),
-            virtual_service_projected_namespaces,
             route_proxy_owners,
         }
     }

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,9 +19,9 @@ use crate::config::validation_pipeline::{
 };
 use crate::config_sources::k8s::route_resource_admission::refuse_route_proxy_requests;
 use crate::config_sources::k8s::{
-    Containment, K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
-    NodeWaypointInventory, PodClaimInventory, translate_k8s_objects_collecting_skips,
-    withdraw_unpermitted_resources,
+    Containment, GatewayApiListenerParentKind, K8sObject, K8sTranslateError, K8sTranslation,
+    K8sTranslationOptions, NodeWaypointInventory, PodClaimInventory, VirtualServicesByNamespace,
+    translate_k8s_objects_collecting_skips, withdraw_unpermitted_resources,
 };
 use crate::grpc::cp_server::{CpGrpcServer, CpScope, DpNodeRegistry, NamespaceBroadcasts};
 use crate::grpc::mesh_registry::MeshNodeRegistry;
@@ -768,6 +768,14 @@ pub struct K8sPublication {
     /// the publication was refused there. Each one keeps its last accepted
     /// Kubernetes resources, and status reports its routes as not programmed.
     pub held_namespaces: BTreeSet<String>,
+    /// The VirtualServices the held namespaces still serve, as they were last
+    /// accepted. The current ones may not serve there any more.
+    pub held_virtual_services: VirtualServicesByNamespace,
+    /// `(namespace, name)` of the ListenerSet listener Services whose change was
+    /// not published. A listener's port rides this Service, in the ListenerSet's
+    /// namespace, while its routes serve in that of the parent Gateway. Only a
+    /// publication refused as a whole holds one back.
+    pub held_listener_services: BTreeSet<(String, String)>,
     /// `(namespace, id)` of published route proxies that answer every request
     /// with a 500, because a data plane would refuse a plugin configuration
     /// their routes generated.
@@ -780,13 +788,14 @@ impl K8sPublication {
     fn refused(
         active: &GatewayConfig,
         translation: &GatewayConfig,
+        previous: Option<&GatewayConfig>,
         managed_namespaces: &BTreeSet<String>,
     ) -> Self {
         let candidate = merge_k8s_translation(active, translation, managed_namespaces);
         let mut namespaces = k8s_overlay_namespaces(active, translation, managed_namespaces);
         namespaces.extend(gateway_listener_namespaces(&candidate));
         namespaces.extend(gateway_listener_namespaces(active));
-        let held_namespaces = namespaces
+        let mut held_namespaces: BTreeSet<String> = namespaces
             .into_iter()
             .filter(|namespace| {
                 gateway_config_content_changed(
@@ -795,9 +804,44 @@ impl K8sPublication {
                 )
             })
             .collect();
+        // A namespace's view leaves out what its VirtualServices export only to
+        // other namespaces.
+        let no_mesh = MeshConfig::default();
+        let before = active.mesh.as_deref().unwrap_or(&no_mesh);
+        let after = candidate.mesh.as_deref().unwrap_or(&no_mesh);
+        let routes = changed_resources(
+            &before.virtual_service_http_routes,
+            &after.virtual_service_http_routes,
+            |routes| (routes.namespace.as_str(), routes.name.as_str()),
+        );
+        let cors_policies = changed_resources(
+            &before.virtual_service_cors_policies,
+            &after.virtual_service_cors_policies,
+            |policy| (policy.namespace.as_str(), policy.name.as_str()),
+        );
+        let changed = routes.into_iter().chain(cors_policies);
+        held_namespaces.extend(changed.map(|(namespace, _)| namespace));
+        let listenerset_service = format!(
+            "{}-",
+            GatewayApiListenerParentKind::ListenerSet.mesh_service_kind_prefix()
+        );
+        let mut held_listener_services =
+            changed_resources(&before.services, &after.services, |service| {
+                (service.namespace.as_str(), service.name.as_str())
+            });
+        held_listener_services.retain(|(_, name)| name.starts_with(&listenerset_service));
+        let held_virtual_services = previous
+            .map(|previous| {
+                previous
+                    .k8s_granted_references
+                    .virtual_services_in(&held_namespaces)
+            })
+            .unwrap_or_default();
         Self {
             config: None,
             held_namespaces,
+            held_virtual_services,
+            held_listener_services,
             refused_route_proxies: BTreeSet::new(),
         }
     }
@@ -860,16 +904,18 @@ pub fn publish_k8s_reconcile(
         // Kubernetes resources, so one conflicting tenant never blocks
         // another's publication; see `admit_k8s_overlay_for_data_planes`.
         let active = config_arc.load_full();
+        let accepted = previous
+            .as_ref()
+            .as_ref()
+            .map(|overlay| &overlay.translation);
         let admission = admit_k8s_overlay_for_data_planes(
             active.as_ref(),
             translation,
-            previous
-                .as_ref()
-                .as_ref()
-                .map(|overlay| &overlay.translation),
+            accepted,
             managed_namespaces,
         );
-        let refused = || K8sPublication::refused(active.as_ref(), translation, managed_namespaces);
+        let refused =
+            || K8sPublication::refused(active.as_ref(), translation, accepted, managed_namespaces);
         // An ordinary reconcile publishes the candidate as it arrived, with no
         // clone of the whole configuration.
         let (mut effective_translation, mut precomposed, held_namespaces, refused_route_proxies) =
@@ -950,6 +996,9 @@ pub fn publish_k8s_reconcile(
             }
             precomposed = Some(candidate);
         }
+        let held_virtual_services = effective_translation
+            .k8s_granted_references
+            .virtual_services_in(&held_namespaces);
         // Persist the translation independently of `config_arc` so CP DB full
         // reloads can re-merge it instead of broadcasting a wipe (#2982).
         store_accepted_k8s_overlay(
@@ -968,6 +1017,8 @@ pub fn publish_k8s_reconcile(
             return K8sPublication {
                 config: None,
                 held_namespaces,
+                held_virtual_services,
+                held_listener_services: BTreeSet::new(),
                 refused_route_proxies,
             };
         };
@@ -992,6 +1043,8 @@ pub fn publish_k8s_reconcile(
         K8sPublication {
             config: Some(new_config),
             held_namespaces,
+            held_virtual_services,
+            held_listener_services: BTreeSet::new(),
             refused_route_proxies,
         }
     })
@@ -1365,6 +1418,33 @@ fn k8s_overlay_namespaces(
     );
     namespaces.retain(|namespace| !namespace.trim().is_empty());
     namespaces
+}
+
+/// `(namespace, name)` of the resources that `before` and `after` do not have
+/// alike. Several resources can share a name.
+fn changed_resources<T: PartialEq>(
+    before: &[T],
+    after: &[T],
+    key: fn(&T) -> (&str, &str),
+) -> BTreeSet<(String, String)> {
+    fn by_name<'a, T>(
+        resources: &'a [T],
+        key: fn(&T) -> (&str, &str),
+    ) -> BTreeMap<(&'a str, &'a str), Vec<&'a T>> {
+        let mut by_name: BTreeMap<_, Vec<&T>> = BTreeMap::new();
+        for resource in resources {
+            by_name.entry(key(resource)).or_default().push(resource);
+        }
+        by_name
+    }
+    let before = by_name(before, key);
+    let after = by_name(after, key);
+    before
+        .iter()
+        .filter(|(name, resources)| after.get(*name) != Some(*resources))
+        .chain(after.iter().filter(|(name, _)| !before.contains_key(*name)))
+        .map(|((namespace, name), _)| (namespace.to_string(), name.to_string()))
+        .collect()
 }
 
 /// Namespaces in which `config` describes Gateway listeners: their frontend
@@ -1922,6 +2002,8 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
     );
     let translated = translated
         .with_held_namespaces(publication.held_namespaces)
+        .with_held_virtual_services(publication.held_virtual_services)
+        .with_held_listener_services(publication.held_listener_services)
         .with_refused_route_proxies(&publication.refused_route_proxies);
     let Some(new_config) = publication.config else {
         // Issue #4491: a reconcile that changes nothing used to leave no trace

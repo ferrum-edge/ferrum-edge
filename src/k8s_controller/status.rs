@@ -19,11 +19,11 @@ use crate::config_sources::k8s::{
     GatewayApiMaterializedRouteParent, GatewayApiRouteAttachment, GatewayApiRouteConflict,
     GatewayApiRouteConflictKey, GatewayClassAuthority, INCOMPATIBLE_FILTERS_MARKER, K8sObject,
     K8sResourceKey, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
-    UNSUPPORTED_SHAPE_MARKER, backend_lb_policy_conflict_losers, backend_lb_policy_status,
-    gamma_parent_ref_key, gateway_api_route_conflict_keys_with_acc,
-    gateway_api_section_name_is_valid, gateway_api_status_conflict_context,
-    gateway_frontend_client_validation_error, merge_backend_lb_policy_status,
-    namespace_selector_matches, parent_ref_is_service,
+    UNSUPPORTED_SHAPE_MARKER, VirtualServicesByNamespace, backend_lb_policy_conflict_losers,
+    backend_lb_policy_status, gamma_parent_ref_key, gateway_api_listener_mesh_service_name,
+    gateway_api_route_conflict_keys_with_acc, gateway_api_section_name_is_valid,
+    gateway_api_status_conflict_context, gateway_frontend_client_validation_error,
+    merge_backend_lb_policy_status, namespace_selector_matches, parent_ref_is_service,
     parse_gateway_listener_allowed_route_namespaces, parse_reference_grant_permissions,
     route_has_service_parent_ref, secret_object_is_valid_tls_certificate,
     translate_k8s_objects_collecting_skips, validate_gateway_listener_allowed_routes,
@@ -483,6 +483,12 @@ pub struct StatusTranslationReuse {
     /// Kubernetes configuration there, so status must not report the current
     /// one as programmed.
     pub held_namespaces: BTreeSet<String>,
+    /// The VirtualServices the held namespaces still serve, as they were last
+    /// accepted.
+    pub(crate) held_virtual_services: VirtualServicesByNamespace,
+    /// The listener Services, by `(namespace, name)`, whose change a refused
+    /// publication kept back.
+    held_listener_services: BTreeSet<(String, String)>,
     /// Routes behind the route proxies the publication gate took out of
     /// service, with the namespace of each such proxy.
     refused_routes: HashMap<K8sResourceKey, BTreeSet<String>>,
@@ -500,6 +506,8 @@ impl StatusTranslationReuse {
             translation: Arc::new(translation),
             errors: Arc::new(errors),
             held_namespaces: BTreeSet::new(),
+            held_virtual_services: VirtualServicesByNamespace::new(),
+            held_listener_services: BTreeSet::new(),
             refused_routes: HashMap::new(),
             refused_service_routes: HashSet::new(),
         }
@@ -509,6 +517,45 @@ impl StatusTranslationReuse {
     pub fn with_held_namespaces(mut self, held_namespaces: BTreeSet<String>) -> Self {
         self.held_namespaces = held_namespaces;
         self
+    }
+
+    /// Record the VirtualServices the held namespaces still serve.
+    pub fn with_held_virtual_services(
+        mut self,
+        held_virtual_services: VirtualServicesByNamespace,
+    ) -> Self {
+        self.held_virtual_services = held_virtual_services;
+        self
+    }
+
+    /// Record the listener Services whose change was not published.
+    pub fn with_held_listener_services(
+        mut self,
+        held_listener_services: BTreeSet<(String, String)>,
+    ) -> Self {
+        self.held_listener_services = held_listener_services;
+        self
+    }
+
+    /// Whether data planes do not have the current `listener` of a ListenerSet,
+    /// or for `None` of any, also one that the ListenerSet no longer has.
+    fn holds_listenerset_listener(&self, listenerset: &K8sObject, listener: Option<&str>) -> bool {
+        let namespace = listenerset.metadata.namespace.clone();
+        let service = gateway_api_listener_mesh_service_name(
+            GatewayApiListenerParentKind::ListenerSet,
+            &listenerset.metadata.name,
+            listener.unwrap_or_default(),
+        );
+        let key = (namespace, service);
+        if listener.is_some() {
+            return self.held_listener_services.contains(&key);
+        }
+        // The name starts with the length of the ListenerSet's, so no other
+        // ListenerSet has a Service with this prefix.
+        self.held_listener_services
+            .range::<(String, String), _>(&key..)
+            .next()
+            .is_some_and(|(namespace, name)| *namespace == key.0 && name.starts_with(&key.1))
     }
 
     /// Record the route proxies, by `(namespace, id)`, whose requests the
@@ -615,17 +662,21 @@ impl GatewayServingState {
                 detail: "the serving Ferrum data plane is not ready".to_string(),
             }
         } else if held_namespaces.contains(namespace) {
-            Self {
-                ready: false,
-                reason: NAMESPACE_HELD_REASON,
-                detail: namespace_held_detail(namespace),
-            }
+            Self::held(namespace)
         } else {
             Self {
                 ready: true,
                 reason: "Programmed",
                 detail: String::new(),
             }
+        }
+    }
+
+    fn held(namespace: &str) -> Self {
+        Self {
+            ready: false,
+            reason: NAMESPACE_HELD_REASON,
+            detail: namespace_held_detail(namespace),
         }
     }
 
@@ -1242,7 +1293,7 @@ fn desired_status_for_object(object: &K8sObject, ctx: &DesiredStatusForObject<'_
             ctx.indexes,
             ctx.translation_result,
             ctx.status_context,
-            &ctx.reuse.held_namespaces,
+            ctx.reuse,
         ),
         _ => Value::Object(Default::default()),
     }
@@ -1835,7 +1886,7 @@ fn listenerset_status(
     indexes: &GatewayApiStatusIndexes<'_>,
     result: Result<&crate::config_sources::k8s::K8sTranslation, &K8sTranslateError>,
     status_context: &GatewayApiStatusContext,
-    held_namespaces: &BTreeSet<String>,
+    reuse: &StatusTranslationReuse,
 ) -> Value {
     let outcome = result.ok().and_then(|translation| {
         translation
@@ -1843,16 +1894,24 @@ fn listenerset_status(
             .iter()
             .find(|status| status.resource.matches_object(object))
     });
-    // ListenerSet listeners serve in their parent Gateway's namespace.
-    let serving = GatewayServingState::new(
+    // ListenerSet listeners serve in their parent Gateway's namespace. Only the
+    // Service that carries their port is in their own, and only a publication
+    // refused as a whole holds it back.
+    let parent_serving = GatewayServingState::new(
         status_context.data_plane_ready,
-        held_namespaces,
+        &reuse.held_namespaces,
         outcome
             .and_then(|status| status.parent_gateway.as_ref())
             .map_or(object.metadata.namespace.as_str(), |(namespace, _)| {
                 namespace.as_str()
             }),
     );
+    let own_hold = GatewayServingState::held(&object.metadata.namespace);
+    let serving = if parent_serving.ready && reuse.holds_listenerset_listener(object, None) {
+        &own_hold
+    } else {
+        &parent_serving
+    };
     let not_ready_message = serving.not_ready_message("ListenerSet");
 
     let (
@@ -1919,7 +1978,8 @@ fn listenerset_status(
             object,
             indexes,
             accepted,
-            &serving,
+            &parent_serving,
+            reuse,
             result.ok(),
         )),
     );
@@ -1960,10 +2020,11 @@ fn listenerset_listener_statuses(
     listenerset: &K8sObject,
     indexes: &GatewayApiStatusIndexes<'_>,
     listenerset_accepted: bool,
-    serving: &GatewayServingState,
+    parent_serving: &GatewayServingState,
+    reuse: &StatusTranslationReuse,
     translation: Option<&crate::config_sources::k8s::K8sTranslation>,
 ) -> Vec<Value> {
-    let not_ready_message = serving.not_ready_message("listener");
+    let own_hold = GatewayServingState::held(&listenerset.metadata.namespace);
     listenerset
         .spec
         .get("listeners")
@@ -2040,6 +2101,14 @@ fn listenerset_listener_statuses(
                             .any(|name| name == listener_name)
                     })
             });
+            let serving = if parent_serving.ready
+                && reuse.holds_listenerset_listener(listenerset, Some(listener_name))
+            {
+                &own_hold
+            } else {
+                parent_serving
+            };
+            let not_ready_message = serving.not_ready_message("listener");
             let programmed = resolved_refs && materialized && serving.ready && !conflicted;
             let unresolved_reason = if !route_kinds.route_kinds_valid {
                 "InvalidRouteKinds"
