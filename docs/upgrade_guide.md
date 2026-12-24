@@ -33,6 +33,165 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to 1.3.0
+
+1.3.0 is a minor release on the 1.x line. The frozen `V001` core database schema
+is unchanged and 1.3.0 adds no forward migrations, so a 1.2.1 database is used as
+is. ConfigSync revision `12` is unchanged; the build identity is now
+`1.3.0+configsync.r12`. The matching `contracts-edge-1.3.0` release is cut from
+the verified `v1.3.0` release commit after the Edge release is published; move
+downstream contract pins when each consumer adopts 1.3.0.
+
+**Upgrade if you use DTLS to backends.** Releases 1.0.0 to 1.2.1 closed every
+DTLS 1.3 session to a backend 40 seconds after it started, even when it was in
+use. 1.3.0 fixes this; there is nothing to configure. DTLS 1.2 sessions were not
+affected.
+
+**No setting that 1.2.1 accepts is refused.** The changes marked **Breaking.**
+below refuse requests, responses or handshakes that 1.2.1 accepted. Most of them
+concern malformed messages, which common clients and servers do not send.
+
+- **Upgrading from 1.2.1 (or 1.2.0):** In-place binary/image replacement on the
+  same database. First run the 1.3.0 `ferrum-edge validate` with the production
+  settings. For a database or control-plane deployment, also run
+  `validate --backup` on a `GET /backup` export of every namespace, and keep the
+  exports for a rollback. Upgrade every CP first, then every DP immediately
+  afterwards, in one maintenance window
+  ([support policy](support_policy.md#control-plane--data-plane-version-skew),
+  [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build
+  identity match (`1.3.0+configsync.r12`): an upgraded CP refuses a 1.2.x DP,
+  which keeps serving its last applied configuration while it has no
+  authoritative CP (bounded by `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and
+  `FERRUM_DP_CONFIG_STALE_ACTION`; see
+  [Bounded last-known-good configuration age](cp_dp_mode.md#bounded-last-known-good-configuration-age)),
+  so replace the DPs right after the CPs, behind a load balancer that honours
+  readiness. Native mesh data planes are upgraded in the same order:
+  `MeshSubscribe` refuses a peer on another major.minor version, so a 1.2.x mesh
+  data plane does not accept a 1.3.0 control plane's slices (it keeps serving
+  its last accepted slice) until it is upgraded too.
+- **Upgrading from an earlier release:** Follow
+  [Upgrading to 1.2.0](#upgrading-to-120) with the 1.3.0 artifacts. Read every
+  `1.2.0`, `v1.2.0`, `1.2.0+configsync.r12` and `contracts-edge-1.2.0` in its
+  steps as the 1.3.0 one. Then review the [1.2.1](#upgrading-to-121) notes and
+  the changes below.
+- **Rolling back to 1.2.1:** The database needs no change. First remove
+  `cache_verified_tokens` from every `jwks_auth` config and
+  `redis_local_copy_max_bytes` from every `ai_semantic_cache` config: 1.2.1
+  refuses keys it does not know. `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` can
+  stay; 1.2.1 ignores it. Roll back every CP and DP together.
+
+### At a glance: 1.3.0
+
+Each row names one change that can need an action. Linked rows have a section
+below; the other rows are described in the [changelog](../CHANGELOG.md#130---2026-12-24).
+Apart from the stored `udp_rate_limiting` attachment, `ferrum-edge validate`
+cannot find these cases, because they depend on traffic or on how you use the
+gateway. Test clients and backends that build protocol messages by hand, or use
+an uncommon DTLS library, against 1.3.0 before the upgrade.
+
+| Change | You are affected if | What to do |
+|---|---|---|
+| [A response cut short with `RST_STREAM(NO_ERROR)` fails](#responses-cut-short-with-rst_streamno_error-fail) | an HTTP/2 or gRPC backend sends this reset before it has ended its response | Fix the backend; look for `body_error_class` `protocol_error` after the upgrade |
+| A chunked HTTP/1.1 body with a bare LF in its trailer section is refused **Breaking.** | a client or an HTTP/1.1 backend that builds messages by hand sends trailers and ends their lines with LF only | End every line with CRLF, as RFC 9112 requires |
+| An HTTP/1.1 request head above `FERRUM_MAX_HEADER_SIZE_BYTES` (default 32 KiB, at least 8 KiB) is refused with `431` and no body more often. The limit covers the request line and all headers. 1.2.1 also refused such a head, with `431` or `400`. | a client or a monitor reads the status or the JSON body of that answer | Expect `431`, possibly without a body. Raise the limit if real requests come close to it |
+| An HTTP/1.1 response head above 408 KiB is refused **Breaking.** The same holds for a request head to the Admin API. In 1.2.1 it could pass, depending on how it arrived. The limit has no setting. | a backend sends several hundred KiB of response headers | Send the data in the body, or use fewer and smaller headers |
+| An HTTP/3 CORS preflight with a body behind an empty DATA frame gets `403` on a route with `grpc_method_router` (#8236) **Breaking.** In 1.2.1 the `cors` plugin answered it. | a client that is not a browser sends a body with its preflight over HTTP/3 | Send the preflight without a body |
+| A DTLS 1.2 backend must pick a key exchange group that the gateway offered **Breaking.** | the backend ignores the offered groups and picks another one, for example `secp384r1` with the default `FERRUM_TLS_KEY_EXCHANGE_GROUPS` (`X25519,secp256r1`). The handshake then does not complete | Fix the backend, or add its group to `FERRUM_TLS_KEY_EXCHANGE_GROUPS`, which applies to TLS as well |
+| A malformed DTLS handshake message is dropped **Breaking.** This covers extra bytes at the end of a message and an empty or malformed list in an extension that the gateway reads, such as `supported_groups`, `ec_point_formats` or `use_srtp`. 1.2.1 ignored both. | a DTLS client or backend sends such messages. The handshake then does not complete | Update or fix the DTLS library of the peer |
+| `Content-Length` next to `Transfer-Encoding` is dropped from an HTTP/1.1 backend's response | a client or a response plugin reads the `Content-Length` of a chunked response | Let the backend send only one of the two |
+| [Connections that a backend closes before the request is sent](#connections-closed-before-the-request-is-sent) have the class `connection_pool_error`, and `retry_on_connect_failure` applies | you alert on `connection_closed` or `connection_reset`, or use retries | Add `connection_pool_error` to the alerts |
+| [Control planes broadcast admin writes soon](#control-planes-broadcast-admin-writes-soon) | you create resources that belong together in several requests, or load many resources one by one | Use one `POST /batch` or API spec, or `?apply=async` |
+| `POST /batch` with a `udp_rate_limiting` plugin config answers `409` when the namespace already holds an invalid `udp_rate_limiting` attachment **Breaking.** | the plugin is attached to a TCP or HTTP proxy in the database, for example after a direct edit | `validate --backup` finds the attachment. Attach the plugin to UDP or DTLS proxies only, or remove it |
+| [Verified JWT claims stay in memory](#verified-jwt-claims-stay-in-memory) | you use `jwks_auth`, or mesh `RequestAuthentication`, and claims must not be kept | Set `cache_verified_tokens: false`, or `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES=0` |
+| `ai_semantic_cache` entries in Redis are not used again (#8232) | you use `sync_mode: redis` | Expect more provider calls until the cache is warm. Old entries expire by their TTL. Gateways on 1.2.1 and 1.3.0 do not share entries |
+| `ai_semantic_cache` in Redis mode answers from local memory first | you delete or replace keys in Redis to change answers | Change `redis_key_prefix`, or restart the gateways; otherwise an entry is served until its `ttl_seconds` ends |
+| Redis connections send commands at once (`TCP_NODELAY`) | a gateway with Redis-backed plugins runs near its CPU limit | Plan for up to 10% more gateway CPU per request on busy Redis connections |
+
+### Responses cut short with `RST_STREAM(NO_ERROR)` fail
+
+An HTTP/2 backend can reset a stream with the code `NO_ERROR`. When it does so
+before the end of its response, the response is incomplete. 1.2.1 passed it on as
+complete. 1.3.0 treats it as a failure:
+
+- an HTTP/2 client sees its stream reset with `INTERNAL_ERROR`;
+- an HTTP/1.1 connection is closed without the final chunk;
+- a response that the gateway buffers becomes a `502`;
+- the log has `body_error_class` `protocol_error`, and the failure counts against
+  the backend, like any other reset during the response.
+
+A backend that ends its response first and then sends the reset, because it does
+not need the rest of the upload, is not affected.
+
+### Connections closed before the request is sent
+
+A backend can close a fresh HTTP/1.1 connection before the gateway has sent
+anything on it. On the reqwest path, the gateway logged this as
+`connection_closed` or `connection_reset`. It now logs `connection_pool_error`,
+as the direct HTTP/1.1 pool already did. The reqwest path carries retries,
+requests that body plugins still work on, and all HTTP/1.1 backend requests with
+`FERRUM_POOL_HTTP1_DIRECT=false`.
+
+Because the backend never received the request, `retry_on_connect_failure` applies
+to it whatever the method, `POST` included. See [retry.md](retry.md).
+
+### Control planes broadcast admin writes soon
+
+In 1.2.1 an admin write on a control plane reached the data planes at the next
+`FERRUM_DB_POLL_INTERVAL` tick. In 1.3.0 the write wakes the control plane's poll
+loop, so the change is normally broadcast within a second.
+
+Each request can therefore reach the data planes on its own. A route that you
+create in one request and secure with a plugin in the next one is served without
+that plugin for a couple of seconds. Before you upgrade, check your provisioning
+scripts:
+
+- Send resources that belong together in one
+  [`POST /batch`](admin_batch_api.md) or [API spec](api_specs.md).
+- For a bulk load, add `?apply=async` to every request but the last. This also
+  avoids many polls and broadcasts. It narrows the gap between related requests,
+  but a tick or another write can still fall between them.
+
+A standalone MongoDB (without a configured replica set name) keeps the old timing. See
+[How soon an admin write reaches the data planes](cp_dp_mode.md#how-soon-an-admin-write-reaches-the-data-planes)
+for the other writes that wait for the tick.
+
+### Verified JWT claims stay in memory
+
+`jwks_auth` no longer repeats the signature check for a token that it has already
+verified twice. This is on by default. What is accepted does not change: expiry,
+key rotation and withdrawal, scopes, roles, the certificate binding and the DPoP
+proof still apply to every request.
+
+For this, the gateway keeps the verified claims in process memory. They can
+include personal data, such as an email address. The token itself is not kept,
+only its SHA-256. The claims stay until the token expires (`exp` plus the clock
+skew), and for at most 15 minutes after the last signature check. This includes
+correctly signed tokens whose request was then refused, for example for a missing
+scope.
+
+| Setting | Effect |
+|---|---|
+| `cache_verified_tokens: false` in a `jwks_auth` config | This instance verifies every request in full and keeps no claims |
+| `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES=0` | The same for every instance in the process, also for the one that mesh mode generates from `RequestAuthentication`. It wins over `cache_verified_tokens: true` |
+| `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` from `32768` to `1073741824` | Memory limit for the whole process; the default is `67108864` (64 MiB). Another value stops startup |
+
+A change of the variable needs a restart. For injected sidecars, set it on the
+injector, which copies it into every sidecar it injects from then on. If the
+sidecars have a tight memory limit (`FERRUM_INJECTOR_SIDECAR_MEMORY_LIMIT`), lower
+the cache limit as well.
+
+### New settings
+
+All three are optional. In 1.2.1 the two plugin options are unknown keys and the
+plugin config is refused, so add them only when every gateway and control plane
+that reads the configuration runs 1.3.0.
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `jwks_auth`: `cache_verified_tokens` | `true` | See [above](#verified-jwt-claims-stay-in-memory) |
+| `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` | `67108864` | See [above](#verified-jwt-claims-stay-in-memory) |
+| `ai_semantic_cache`: `redis_local_copy_max_bytes` | `0` (off) | Memory limit, at most 1 GiB per plugin instance, for copies of entries that another gateway stored in Redis. The memory comes on top of `max_total_size_bytes`. See [ai_semantic_cache.md](plugins/ai_semantic_cache.md) |
+
 ## Upgrading to 1.2.1
 
 1.2.1 is a patch release on the 1.2 line. The frozen `V001` core database
