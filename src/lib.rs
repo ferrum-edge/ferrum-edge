@@ -17624,20 +17624,11 @@ pub mod _test_support {
         crate::plugins::udp_logging::duplicate_dtls_materialization_probe_for_test(config)
     }
 
-    pub fn dtls_client_send_output_drain_needs_another_round_for_test(
-        has_pending_completion: bool,
-        wrote_ciphertext_datagram: bool,
-        socket_send_failed: bool,
-        fatal_send_failed: bool,
+    pub fn dtls_output_drain_needs_another_round_for_test(
         drain_round_exhausted: bool,
+        send_failed: bool,
     ) -> bool {
-        crate::dtls::client_send_output_drain_needs_another_round_for_test(
-            has_pending_completion,
-            wrote_ciphertext_datagram,
-            socket_send_failed,
-            fatal_send_failed,
-            drain_round_exhausted,
-        )
+        crate::dtls::output_drain_needs_another_round_for_test(drain_round_exhausted, send_failed)
     }
 
     /// Whether one UDP datagram may open a new frontend DTLS demux session.

@@ -1212,15 +1212,11 @@ async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer()
     server.close().await;
 }
 
-/// When the gateway ends a session, for example because its target is gone, the
-/// client gets a `close_notify`. It would otherwise go on sending into the session
-/// until its own timeout.
-#[tokio::test]
-async fn test_frontend_dtls_client_is_told_when_the_gateway_ends_its_session() {
+/// A frontend listener that asks for no client certificate, and the engine
+/// configuration it shares with its clients.
+async fn start_anonymous_frontend() -> (Arc<ferrum_edge::dtls::DtlsServer>, Arc<dimpl::Config>) {
     let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
-    let self_signed =
-        || dimpl::certificate::generate_self_signed_certificate().expect("generate certificate");
     let config = Arc::new(
         dimpl::Config::builder()
             .use_server_cookie(false)
@@ -1229,7 +1225,7 @@ async fn test_frontend_dtls_client_is_told_when_the_gateway_ends_its_session() {
     );
     let frontend_config = ferrum_edge::dtls::FrontendDtlsConfig {
         dimpl_config: config.clone(),
-        certificate: self_signed().into(),
+        certificate: self_signed_dtls_certificate().into(),
         client_cert_verifier: None,
         client_trust: None,
     };
@@ -1242,67 +1238,217 @@ async fn test_frontend_dtls_client_is_told_when_the_gateway_ends_its_session() {
     tokio::spawn(async move {
         let _ = server_runner.run().await;
     });
+    (server, config)
+}
 
-    for (dtls13, unread) in [(false, false), (false, true), (true, false), (true, true)] {
-        let label = format!(
-            "{}, unread data: {unread}",
-            if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" }
-        );
-        let socket = UdpSocket::bind_test("127.0.0.1:0")
-            .await
-            .expect("bind client");
-        socket
-            .connect(server.local_addr())
-            .await
-            .expect("connect client");
-        let mut client = if dtls13 {
-            dimpl::Dtls::new_13(config.clone(), self_signed(), Instant::now())
-        } else {
-            dimpl::Dtls::new_12(config.clone(), self_signed(), Instant::now())
-        };
-        client.set_active(true);
-        client
-            .handle_timeout(Instant::now())
-            .expect("prime client handshake");
-        pump_dtls_client_until(
-            &mut client,
-            &socket,
-            &mut false,
-            &mut None,
-            Duration::from_secs(10),
-            |connected, _| connected,
-        )
+fn self_signed_dtls_certificate() -> dimpl::DtlsCertificate {
+    dimpl::certificate::generate_self_signed_certificate().expect("generate certificate")
+}
+
+/// A raw client whose handshake with `server` is complete, and its session.
+async fn connect_raw_dtls_client(
+    server: &ferrum_edge::dtls::DtlsServer,
+    config: &Arc<dimpl::Config>,
+    dtls13: bool,
+    label: &str,
+) -> (dimpl::Dtls, UdpSocket, ferrum_edge::dtls::DtlsServerConn) {
+    let socket = UdpSocket::bind_test("127.0.0.1:0")
         .await
-        .unwrap_or_else(|error| panic!("{label} handshake: {error}"));
+        .expect("bind client");
+    socket
+        .connect(server.local_addr())
+        .await
+        .expect("connect client");
+    let certificate = self_signed_dtls_certificate();
+    let mut client = if dtls13 {
+        dimpl::Dtls::new_13(config.clone(), certificate, Instant::now())
+    } else {
+        dimpl::Dtls::new_12(config.clone(), certificate, Instant::now())
+    };
+    client.set_active(true);
+    client
+        .handle_timeout(Instant::now())
+        .expect("prime client handshake");
+    pump_dtls_client_until(
+        &mut client,
+        &socket,
+        &mut false,
+        &mut None,
+        Duration::from_secs(10),
+        |connected, _| connected,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{label} handshake: {error}"));
+    let (session, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
+        .await
+        .unwrap_or_else(|_| panic!("{label}: the session was not accepted"))
+        .expect("accept the session");
+    (client, socket, session)
+}
 
-        let (session, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
-            .await
-            .unwrap_or_else(|_| panic!("{label}: the session was not accepted"))
-            .expect("accept the session");
+/// The datagram in which `engine` sends `payload`.
+fn seal_dtls_datagram(engine: &mut dimpl::Dtls, payload: &[u8]) -> Vec<u8> {
+    engine
+        .send_application_data(payload)
+        .expect("send application data");
+    let mut out_buf = vec![0u8; 16_384 + 64];
+    let mut sealed = Vec::new();
+    loop {
+        match engine.poll_output(&mut out_buf) {
+            dimpl::Output::Packet(packet) => sealed.push(packet.to_vec()),
+            dimpl::Output::Timeout(_) => break,
+            _ => {}
+        }
+    }
+    assert_eq!(sealed.len(), 1, "one datagram");
+    sealed.remove(0)
+}
+
+/// Everything one datagram brings is handled at once, also behind its first
+/// application record. The rest would otherwise wait for the next event of the
+/// session, which can be the peer's retransmission.
+#[tokio::test]
+async fn test_frontend_dtls_handles_every_record_of_a_datagram_at_once() {
+    let (server, config) = start_anonymous_frontend().await;
+    for dtls13 in [false, true] {
+        let label = if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" };
+        let (mut client, socket, session) =
+            connect_raw_dtls_client(&server, &config, dtls13, label).await;
+
+        let mut datagram = Vec::new();
+        for payload in [&b"one"[..], b"two", b"three"] {
+            datagram.extend(seal_dtls_datagram(&mut client, payload));
+        }
+        socket.send(&datagram).await.expect("send");
+        for expected in [&b"one"[..], b"two", b"three"] {
+            let received = tokio::time::timeout(Duration::from_secs(5), session.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{label}: a record stayed in the engine"))
+                .expect("receive");
+            assert_eq!(received, expected, "{label}");
+        }
+        session.close().await;
+    }
+    server.close().await;
+}
+
+/// A backend may speak first, and its greeting can overtake its last handshake
+/// flight. Whoever reads the new connection must get it.
+#[tokio::test]
+async fn test_backend_dtls_greeting_that_overtakes_the_last_flight_is_delivered() {
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+
+    let backend = UdpSocket::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind backend");
+    let backend_addr = backend.local_addr().expect("backend addr");
+    let backend_task = tokio::spawn(async move {
+        let config = dimpl::Config::builder()
+            .use_server_cookie(false)
+            .build()
+            .expect("backend config");
+        let mut engine = dimpl::Dtls::new_12(
+            Arc::new(config),
+            self_signed_dtls_certificate(),
+            Instant::now(),
+        );
         let mut out_buf = vec![0u8; 16_384 + 64];
-        if unread {
-            // More than the session keeps for a reader that is busy, so that
-            // its driver waits for room when the gateway drops the session.
-            for _ in 0..300 {
-                client
-                    .send_application_data(b"unread")
-                    .expect("send application data");
-                loop {
-                    match client.poll_output(&mut out_buf) {
-                        dimpl::Output::Packet(packet) => {
-                            socket.send(packet).await.expect("send");
-                        }
-                        dimpl::Output::Timeout(_) => break,
-                        _ => {}
+        let mut datagram = [0u8; 4096];
+        loop {
+            let (len, peer) = backend.recv_from(&mut datagram).await.expect("receive");
+            engine
+                .handle_packet(&datagram[..len])
+                .expect("handle the client's flight");
+            let mut connected = false;
+            let mut skipped_timeout = false;
+            let mut flight = Vec::new();
+            loop {
+                match engine.poll_output(&mut out_buf) {
+                    dimpl::Output::Packet(packet) => flight.push(packet.to_vec()),
+                    dimpl::Output::Connected => connected = true,
+                    // One can come between `Connected` and the last flight.
+                    dimpl::Output::Timeout(_) if connected && !skipped_timeout => {
+                        skipped_timeout = true;
                     }
+                    dimpl::Output::Timeout(_) => break,
+                    _ => {}
                 }
+            }
+            if connected {
+                flight.insert(0, seal_dtls_datagram(&mut engine, b"greeting"));
+            }
+            for packet in &flight {
+                backend.send_to(packet, peer).await.expect("send");
+            }
+        }
+    });
+
+    let socket = UdpSocket::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind client");
+    socket.connect(backend_addr).await.expect("connect");
+    let params = ferrum_edge::dtls::BackendDtlsParams {
+        config: Arc::new(dimpl::Config::builder().build().expect("client config")),
+        certificate: self_signed_dtls_certificate().into(),
+        server_name: None,
+        server_cert_verifier: None,
+        connect_timeout_ms: 10_000,
+    };
+    let connection = ferrum_edge::dtls::DtlsConnection::connect(socket, params)
+        .await
+        .expect("handshake with the backend");
+    let greeting = tokio::time::timeout(Duration::from_secs(5), connection.recv())
+        .await
+        .expect("the greeting was lost")
+        .expect("receive");
+    assert_eq!(greeting, b"greeting");
+    backend_task.abort();
+}
+
+/// How the gateway ends a session.
+#[derive(Clone, Copy, Debug)]
+enum SessionEnd {
+    Closed,
+    /// With more unread data than the session keeps for a reader that is busy, so
+    /// that its driver waits for room.
+    ClosedWithUnreadData,
+    DroppedWithUnreadData,
+}
+
+/// When the gateway ends a session, for example because its target is gone, the
+/// client gets a `close_notify`. It would otherwise go on sending into the session
+/// until its own timeout.
+#[tokio::test]
+async fn test_frontend_dtls_client_is_told_when_the_gateway_ends_its_session() {
+    let (server, config) = start_anonymous_frontend().await;
+
+    for (dtls13, end) in [false, true].into_iter().flat_map(|dtls13| {
+        [
+            SessionEnd::Closed,
+            SessionEnd::ClosedWithUnreadData,
+            SessionEnd::DroppedWithUnreadData,
+        ]
+        .map(|end| (dtls13, end))
+    }) {
+        let label = format!("{}, {end:?}", if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" });
+        let (mut client, socket, session) =
+            connect_raw_dtls_client(&server, &config, dtls13, &label).await;
+        if !matches!(end, SessionEnd::Closed) {
+            for _ in 0..300 {
+                let datagram = seal_dtls_datagram(&mut client, b"unread");
+                socket.send(&datagram).await.expect("send");
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
+        }
+        let _still_held = if matches!(end, SessionEnd::DroppedWithUnreadData) {
             drop(session);
+            None
         } else {
             session.close().await;
-        }
+            Some(session)
+        };
 
+        let mut out_buf = vec![0u8; 16_384 + 64];
         let mut datagram = [0u8; 2048];
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

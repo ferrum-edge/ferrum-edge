@@ -1642,25 +1642,17 @@ async fn test_udp_logging_plain_udp_in_limit_batch_is_still_one_datagram() {
 }
 
 #[test]
-fn test_dtls_client_send_drain_continues_past_a_full_application_data_round() {
+fn test_dtls_output_drain_continues_past_a_full_round() {
+    use ferrum_edge::_test_support::dtls_output_drain_needs_another_round_for_test as again;
+
     assert!(
-        ferrum_edge::_test_support::dtls_client_send_output_drain_needs_another_round_for_test(
-            true, false, false, false, true,
-        ),
-        "a pending send hidden behind a full inbound-data round must keep draining"
+        again(true, false),
+        "records hidden behind a full inbound-data round must keep draining"
     );
-    for terminal in [
-        (false, false, false, false, true),
-        (true, true, false, false, true),
-        (true, false, true, false, true),
-        (true, false, false, true, true),
-        (true, false, false, false, false),
-    ] {
+    for (exhausted, failed) in [(false, false), (false, true), (true, true)] {
         assert!(
-            !ferrum_edge::_test_support::dtls_client_send_output_drain_needs_another_round_for_test(
-                terminal.0, terminal.1, terminal.2, terminal.3, terminal.4,
-            ),
-            "terminal or completed state must not spin another drain round: {terminal:?}"
+            !again(exhausted, failed),
+            "a drained or failed session must not spin another round"
         );
     }
 }

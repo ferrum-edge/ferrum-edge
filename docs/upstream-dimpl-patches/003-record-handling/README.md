@@ -91,9 +91,10 @@ Messages:
   extension that dimpl reads counts as not parsed, and so does a known message with
   trailing bytes.
 - When a damaged message is replaced, the other messages of its datagram stay queued.
-- In DTLS 1.2, a retransmission that has more of a message than the fragment queued for
-  the same offset takes its place. It was dropped as a duplicate, so a message whose end
-  was lost never became complete. DTLS 1.3 already took a complete one.
+- A retransmission that has more of a message than the fragment queued for the same
+  offset takes its place, also when it is not the whole message. DTLS 1.2 dropped it as
+  a duplicate, and DTLS 1.3 took only a complete one, so a message that was divided in
+  another way when it was sent again never became complete.
 - A message that is complete is used although a later one is queued in front of it.
 - A protected DTLS 1.3 record can have up to 64 handshake messages (it had 8, and the
   rest was lost although the record was acknowledged). One with more is dropped and not
@@ -129,7 +130,9 @@ State:
   which is delivered in any case.
 - Messages that have already been processed are dropped one at a time, so that a new
   message in the same record is used. In DTLS 1.2 this applies to plaintext messages,
-  and before it, a repeated message took its whole datagram with it.
+  and before it, a repeated message took its whole datagram with it. In both versions,
+  what follows such a message, or a fragment that is queued already, is used unless it
+  is queued itself.
 - Full queues are logged at `debug`.
 
 Timers and ACKs:

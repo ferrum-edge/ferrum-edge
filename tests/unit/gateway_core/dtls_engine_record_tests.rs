@@ -1903,6 +1903,98 @@ fn split_first_message(datagram: &[u8], at: usize) -> [Vec<u8>; 2] {
     [part(0, &body[..at]), second]
 }
 
+/// A pair, the server's hello and what the server sends behind it.
+fn pair_and_server_flight(version: Version) -> (Pair, Vec<u8>, Vec<u8>, Vec<Vec<u8>>) {
+    let mut pair = Pair::new(version);
+    pair.client.tick(pair.now);
+    pair.server.tick(pair.now);
+    for datagram in pair.client.poll() {
+        pair.server.deliver(&datagram);
+    }
+    let mut flight = pair.server.poll();
+    let mut hello = flight.remove(0);
+    assert_eq!(hello[13], SERVER_HELLO);
+    let behind = hello.split_off(13 + usize::from(u16::from_be_bytes([hello[11], hello[12]])));
+    assert!(!behind.is_empty(), "other messages share its datagram");
+    (pair, hello, behind, flight)
+}
+
+/// Check that the client has the server's whole flight, without another timer.
+fn assert_client_completes(pair: &mut Pair, name: &str) {
+    for datagram in pair.client.poll() {
+        pair.server.deliver(&datagram);
+    }
+    pair.server.poll();
+    assert!(pair.server.connected, "{name}: the client misses something");
+}
+
+#[test]
+fn a_flight_can_be_divided_in_another_way_when_it_is_sent_again() {
+    for version in VERSIONS {
+        for (name, divide) in [
+            (
+                "one datagram",
+                (|hello| vec![split_first_message(hello, 10).concat()])
+                    as fn(&[u8]) -> Vec<Vec<u8>>,
+            ),
+            ("a longer first part", |hello| {
+                split_first_message(hello, 20).to_vec()
+            }),
+            ("a shorter first part", |hello| {
+                split_first_message(hello, 5).to_vec()
+            }),
+            ("no parts", |hello| vec![hello.to_vec()]),
+        ] {
+            let name = format!("{version:?}, {name}");
+            println!("{name}");
+            let (mut pair, hello, behind, others) = pair_and_server_flight(version);
+
+            // Only the start of the first transmission arrives.
+            pair.client.deliver(&split_first_message(&hello, 10)[0]);
+            assert!(pair.client.poll().is_empty(), "{name}: no answer");
+
+            for datagram in divide(&[hello, behind].concat()).iter().chain(&others) {
+                pair.client.deliver(datagram);
+            }
+            assert_client_completes(&mut pair, &name);
+        }
+    }
+}
+
+#[test]
+fn a_message_that_was_used_does_not_take_the_ones_behind_it_with_it() {
+    for version in VERSIONS {
+        let (mut pair, hello, behind, others) = pair_and_server_flight(version);
+        pair.client.deliver(&hello);
+        pair.client.poll();
+
+        pair.client.deliver(&[hello, behind].concat());
+        for datagram in &others {
+            pair.client.deliver(datagram);
+        }
+        assert_client_completes(&mut pair, &format!("{version:?}"));
+    }
+}
+
+#[test]
+fn repeated_datagrams_do_not_fill_the_receive_queue() {
+    // More than the receive queue holds.
+    const REPETITIONS: usize = 40;
+
+    for version in VERSIONS {
+        let (mut pair, hello, behind, others) = pair_and_server_flight(version);
+        let [start, end] = split_first_message(&hello, 10);
+        for _ in 0..REPETITIONS {
+            pair.client.deliver(&[&start[..], &behind].concat());
+        }
+        for datagram in &others {
+            pair.client.deliver(datagram);
+        }
+        pair.client.deliver(&end);
+        assert_client_completes(&mut pair, &format!("{version:?}"));
+    }
+}
+
 #[test]
 fn an_auto_client_puts_a_split_server_hello_together() {
     for version in VERSIONS {

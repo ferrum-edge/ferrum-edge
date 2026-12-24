@@ -287,7 +287,7 @@ impl Engine {
 
         // Drop old duplicates we've already processed - don't let them block newer messages.
         if handshake.header.message_seq < self.peer_handshake_seq_no {
-            return Ok(());
+            return self.insert_rest(incoming);
         }
 
         // Reject new handshakes after initial handshake is complete (renegotiation not supported).
@@ -337,7 +337,7 @@ impl Engine {
                             && queued.header.fragment_length < handshake.header.fragment_length)
                 }) else {
                     // Nothing new in this handshake fragment
-                    return Ok(());
+                    return self.insert_rest(incoming);
                 };
                 // Take the retransmission in its place.
                 replaced.set_handled();
@@ -351,6 +351,41 @@ impl Engine {
         }
 
         Ok(())
+    }
+
+    /// Queue what a datagram has behind its first handshake message, for which there
+    /// is no use. A peer can pack a flight that it repeats in another way, so the rest
+    /// may be what is missing here.
+    fn insert_rest(&mut self, incoming: Incoming) -> Result<(), Error> {
+        if let Some(handshake) = incoming.first().first_handshake() {
+            handshake.set_handled();
+        }
+        // Repetitions must not fill the queue.
+        let messages = incoming.records().iter().flat_map(|r| r.handshakes());
+        for handshake in messages.filter(|h| self.is_queued(h)) {
+            handshake.set_handled();
+        }
+        match incoming.into_pending() {
+            Some(rest) => self.insert_incoming(rest),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether one queued fragment has all of this one.
+    fn is_queued(&self, wanted: &Handshake) -> bool {
+        let end = |h: &Handshake| h.header.fragment_offset + h.header.fragment_length;
+        self.queue_rx
+            .iter()
+            .flat_map(|i| i.records().iter())
+            .flat_map(|r| r.handshakes().iter())
+            .any(|queued| {
+                !queued.is_handled()
+                    && queued.header.message_seq == wanted.header.message_seq
+                    && queued.header.msg_type == wanted.header.msg_type
+                    && queued.header.length == wanted.header.length
+                    && queued.header.fragment_offset <= wanted.header.fragment_offset
+                    && end(queued) >= end(wanted)
+            })
     }
 
     /// Make room for `incoming`, which belongs at `index`. Returns where it belongs

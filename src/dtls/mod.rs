@@ -1480,18 +1480,31 @@ pub struct DtlsConnection {
     shutdown_tx: mpsc::Sender<()>,
 }
 
-fn client_send_output_drain_needs_another_round(
-    has_pending_completion: bool,
-    wrote_ciphertext_datagram: bool,
-    socket_send_failed: bool,
-    fatal_send_failed: bool,
-    drain_round_exhausted: bool,
+/// Whether a session driver has to poll the engine again before it waits for the
+/// next event. The engine gives out received data before the records it wants to
+/// send, so what a full round leaves behind can be the ciphertext of a pending
+/// send or the ACK that the peer waits for.
+fn output_drain_needs_another_round(drain_round_exhausted: bool, send_failed: bool) -> bool {
+    drain_round_exhausted && !send_failed
+}
+
+/// Hand received plaintext to the reader of a session, waiting for room while the
+/// reader is behind. `false` when the session was closed or dropped meanwhile: a
+/// reader that closes a session it stopped reading makes no room.
+async fn deliver_plaintext(
+    reader: &mpsc::Sender<Vec<u8>>,
+    data: Vec<u8>,
+    shutdown_rx: &mut mpsc::Receiver<()>,
 ) -> bool {
-    has_pending_completion
-        && !wrote_ciphertext_datagram
-        && !socket_send_failed
-        && !fatal_send_failed
-        && drain_round_exhausted
+    match reader.try_send(data) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+        Err(mpsc::error::TrySendError::Full(data)) => tokio::select! {
+            biased;
+            _ = shutdown_rx.recv() => false,
+            sent = reader.send(data) => sent.is_ok(),
+        },
+    }
 }
 
 /// Whether `data` can open a new DTLS demux session.
@@ -1597,20 +1610,11 @@ pub(crate) fn dtls_packet_error_is_droppable_for_test(error: &dimpl::Error) -> b
 
 /// Pin the fairness-boundary decision for external hosted tests without
 /// exposing it as runtime API.
-pub(crate) fn client_send_output_drain_needs_another_round_for_test(
-    has_pending_completion: bool,
-    wrote_ciphertext_datagram: bool,
-    socket_send_failed: bool,
-    fatal_send_failed: bool,
+pub(crate) fn output_drain_needs_another_round_for_test(
     drain_round_exhausted: bool,
+    send_failed: bool,
 ) -> bool {
-    client_send_output_drain_needs_another_round(
-        has_pending_completion,
-        wrote_ciphertext_datagram,
-        socket_send_failed,
-        fatal_send_failed,
-        drain_round_exhausted,
-    )
+    output_drain_needs_another_round(drain_round_exhausted, send_failed)
 }
 
 /// Regression harness for issue #2959: prove both demux removal sites are
@@ -1765,6 +1769,7 @@ impl DtlsConnection {
         let mut recv_buf = vec![0u8; 65536];
         let mut next_timeout: Option<Instant> = None;
         let mut verified_server_cert = false;
+        let mut early_data = Vec::new();
 
         // Kick off the handshake by draining initial outputs (ClientHello + Timeout)
         drain_handshake_outputs(
@@ -1776,6 +1781,7 @@ impl DtlsConnection {
             server_name.as_ref(),
             server_cert_verifier.as_deref(),
             &mut verified_server_cert,
+            &mut early_data,
         )
         .await?;
 
@@ -1835,6 +1841,7 @@ impl DtlsConnection {
                 server_name.as_ref(),
                 server_cert_verifier.as_deref(),
                 &mut verified_server_cert,
+                &mut early_data,
             )
             .await?;
 
@@ -1844,7 +1851,7 @@ impl DtlsConnection {
                         "DTLS backend server certificate verification required but no verified server certificate was presented"
                     ));
                 }
-                return Ok(Self::spawn_driver(dtls, socket, next_timeout));
+                return Ok(Self::spawn_driver(dtls, socket, next_timeout, early_data));
             }
         }
     }
@@ -1854,11 +1861,23 @@ impl DtlsConnection {
     /// `next_timeout` is the deadline the engine asked for last. The DTLS 1.3 client
     /// repeats its last flight until the server acknowledges it, also when no other
     /// event wakes the driver.
-    fn spawn_driver(dtls: Dtls, socket: Arc<UdpSocket>, next_timeout: Option<Instant>) -> Self {
+    ///
+    /// `early_data` is what the server had sent by the time the handshake completed.
+    fn spawn_driver(
+        dtls: Dtls,
+        socket: Arc<UdpSocket>,
+        next_timeout: Option<Instant>,
+        early_data: Vec<Vec<u8>>,
+    ) -> Self {
         // Channels: app data in/out, shutdown signal
         let (app_tx, mut driver_app_rx) = mpsc::channel::<PendingAppSend>(256);
         let (driver_app_tx, app_rx) = mpsc::channel::<Vec<u8>>(256);
         let (shutdown_tx, mut shutdown_rx) = mpsc::channel::<()>(1);
+        // One handshake drain gives out fewer datagrams than the channel holds.
+        const { assert!(MAX_OUTPUTS_PER_DRAIN < 256) };
+        for datagram in early_data {
+            let _ = driver_app_tx.try_send(datagram);
+        }
 
         tokio::spawn(async move {
             let mut dtls = dtls;
@@ -2007,16 +2026,13 @@ impl DtlsConnection {
                                 break;
                             }
                             Output::ApplicationData(data) => {
-                                let send_res = match driver_app_tx.try_send(data.to_vec()) {
-                                    Ok(()) => Ok(()),
-                                    Err(mpsc::error::TrySendError::Full(owned)) => {
-                                        driver_app_tx.send(owned).await
-                                    }
-                                    Err(mpsc::error::TrySendError::Closed(owned)) => {
-                                        Err(mpsc::error::SendError(owned))
-                                    }
-                                };
-                                if send_res.is_err() {
+                                let delivered = deliver_plaintext(
+                                    &driver_app_tx,
+                                    data.to_vec(),
+                                    &mut shutdown_rx,
+                                )
+                                .await;
+                                if !delivered {
                                     if let Some(completion) = pending_completion.take() {
                                         let _ = completion
                                             .send(Err("DTLS connection closed".to_string()));
@@ -2035,12 +2051,9 @@ impl DtlsConnection {
                         }
                     }
 
-                    if client_send_output_drain_needs_another_round(
-                        pending_completion.is_some(),
-                        wrote_ciphertext_datagram,
-                        socket_send_error.is_some(),
-                        fatal_send_error.is_some(),
+                    if output_drain_needs_another_round(
                         drain_round_exhausted,
+                        socket_send_error.is_some() || fatal_send_error.is_some(),
                     ) {
                         tokio::task::yield_now().await;
                         continue;
@@ -4019,10 +4032,7 @@ impl DtlsServer {
                                     )
                                     .await
                                     {
-                                        Ok(_) => {
-                                            drain_round_exhausted = false;
-                                            continue;
-                                        }
+                                        Ok(_) => continue,
                                         Err(_) => {
                                             fail_queued_frontend_app_sends(
                                                 &mut app_in_rx,
@@ -4064,11 +4074,11 @@ impl DtlsServer {
                             }
                             Output::Timeout(t) => {
                                 next_timeout = Some(t);
-                                drain_round_exhausted = false;
                                 if just_connected {
                                     just_connected = false;
                                     continue;
                                 }
+                                drain_round_exhausted = false;
                                 break;
                             }
                             Output::Connected => {
@@ -4245,30 +4255,13 @@ impl DtlsServer {
                                     (chain.len() > 1).then(|| Arc::new(chain[1..].to_vec()));
                             }
                             Output::ApplicationData(data) => {
-                                let trust_session =
-                                    client_trust_guard.as_ref().map(|guard| guard.session());
-                                let delivered = if trust_session.is_none() {
-                                    match app_out_tx.try_send(data.to_vec()) {
-                                        Ok(()) => Ok(Ok(())),
-                                        Err(mpsc::error::TrySendError::Full(owned)) => {
-                                            Ok(app_out_tx.send(owned).await)
-                                        }
-                                        Err(mpsc::error::TrySendError::Closed(owned)) => {
-                                            Ok(Err(mpsc::error::SendError(owned)))
-                                        }
-                                    }
-                                } else {
-                                    frontend_trust_raced_delivery(
-                                        trust_session,
-                                        app_out_tx.send(data.to_vec()),
-                                    )
-                                    .await
-                                };
+                                let delivered = frontend_trust_raced_delivery(
+                                    client_trust_guard.as_ref().map(|guard| guard.session()),
+                                    deliver_plaintext(&app_out_tx, data.to_vec(), &mut shutdown_rx),
+                                )
+                                .await;
                                 match delivered {
-                                    Ok(Ok(())) => {
-                                        drain_round_exhausted = false;
-                                        break;
-                                    }
+                                    Ok(true) => {}
                                     undelivered => {
                                         if let Some(inflight) = in_flight.take() {
                                             let _ = inflight.completion.send(Err(
@@ -4283,9 +4276,9 @@ impl DtlsServer {
                                             // Trust was withdrawn: say nothing.
                                             return;
                                         }
-                                        // The gateway dropped the connection,
-                                        // which the shutdown signal reports as
-                                        // well. Take the same exit.
+                                        // The gateway closed or dropped the
+                                        // connection. Take the same exit as for
+                                        // the shutdown signal.
                                         ended_by_gateway = true;
                                         break 'session;
                                     }
@@ -4302,7 +4295,6 @@ impl DtlsServer {
                                 // certificate-validation arms above before
                                 // reaching this path, so their queued final
                                 // flight remains discarded fail-closed.
-                                drain_round_exhausted = false;
                                 continue;
                             }
                             _ => {
@@ -4312,13 +4304,7 @@ impl DtlsServer {
                         }
                     }
 
-                    if client_send_output_drain_needs_another_round(
-                        in_flight.is_some(),
-                        wrote_ciphertext_datagram,
-                        false,
-                        false,
-                        drain_round_exhausted,
-                    ) {
+                    if output_drain_needs_another_round(drain_round_exhausted, false) {
                         tokio::task::yield_now().await;
                         continue;
                     }
@@ -4821,6 +4807,8 @@ async fn refuse_dtls_handshake(
 /// Drain `poll_output()` during a client-side handshake. Sends packets via
 /// a connected socket, captures the retransmit timeout, validates peer cert.
 /// Returns `true` when `Output::Connected` is observed (handshake complete).
+/// Application data that the engine releases with it goes to `early_data`; the
+/// caller may pass that on only once it accepts the server's certificate.
 ///
 /// **Important dimpl behavior**: `poll_output()` returns `Timeout` repeatedly
 /// once all actionable outputs are drained, so we normally break on the first
@@ -4838,6 +4826,7 @@ async fn drain_handshake_outputs(
     server_name: Option<&rustls::pki_types::ServerName<'static>>,
     server_cert_verifier: Option<&dyn rustls::client::danger::ServerCertVerifier>,
     verified_server_cert: &mut bool,
+    early_data: &mut Vec<Vec<u8>>,
 ) -> Result<bool, anyhow::Error> {
     let mut connected = false;
     let mut saw_timeout_after_connected = false;
@@ -4876,8 +4865,10 @@ async fn drain_handshake_outputs(
                     *verified_server_cert = true;
                 }
             }
-            Output::ApplicationData(_) => {
-                // Unexpected during handshake but not fatal
+            Output::ApplicationData(data) => {
+                // A server may speak first. Its data can overtake its last
+                // handshake flight; the engine keeps it until then.
+                early_data.push(data.to_vec());
             }
             _ => {
                 // KeyingMaterial or future non_exhaustive variants — continue draining
