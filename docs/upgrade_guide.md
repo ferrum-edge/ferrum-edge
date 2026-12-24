@@ -68,7 +68,8 @@ concern malformed messages, which common clients and servers do not send.
   readiness. Native mesh data planes are upgraded in the same order:
   `MeshSubscribe` refuses a peer on another major.minor version, so a 1.2.x mesh
   data plane does not accept a 1.3.0 control plane's slices (it keeps serving
-  its last accepted slice) until it is upgraded too.
+  its last accepted slice) until it is upgraded too. From 1.2.0, review the
+  [1.2.1](#upgrading-to-121) notes as well.
 - **Upgrading from an earlier release:** Follow
   [Upgrading to 1.2.0](#upgrading-to-120) with the 1.3.0 artifacts. Read every
   `1.2.0`, `v1.2.0`, `1.2.0+configsync.r12` and `contracts-edge-1.2.0` in its
