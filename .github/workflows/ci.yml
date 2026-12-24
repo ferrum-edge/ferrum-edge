@@ -7263,6 +7263,10 @@ jobs:
             echo "::warning::could not enlarge runner swap; continuing on image swap with CARGO_BUILD_JOBS=1" >&2
             sudo swapoff "$ferrum_swap" 2>/dev/null || true
             sudo rm -f "$ferrum_swap" || true
+            if grep -qF "$ferrum_swap" /proc/swaps; then
+              echo "::error::the unprepared swap file is still active and can stall the runner" >&2
+              exit 1
+            fi
           fi
           free -h
 

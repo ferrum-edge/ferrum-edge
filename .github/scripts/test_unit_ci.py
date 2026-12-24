@@ -462,9 +462,8 @@ class SnapshotSwapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             base = Path(root)
             swap = base / "swapfile"
-            with swap.open("wb") as stream:
-                stream.write(b"previous contents")
-                stream.truncate(self.SWAP_BYTES)
+            # No zero byte anywhere, so a block that is not written shows.
+            swap.write_bytes(b"previous contents".ljust(self.SWAP_BYTES, b"x"))
             swaps = base / "swaps"
             swaps.write_text(self.HEADER + f"{swap}\t{kind}\t40956\t0\t-1\n")
             tools = base / "tools"
@@ -550,6 +549,9 @@ esac
             "            && bash .github/scripts/prewrite_snapshot_swap.sh; then",
             lint[1],
         )
+        # Clippy must not start on a file that could neither be prepared nor
+        # switched off.
+        self.assertIn('if grep -qF "$ferrum_swap" /proc/swaps; then\n', lint[1])
 
 
 def self_test() -> list[str]:
