@@ -9610,6 +9610,10 @@ async fn handle_h3_request(
         // The attempt ends at the response head (issue #5867).
         ctx.record_backend_attempt(None, true, Some(response_status));
         let mut response_headers = h3_resp.headers;
+        // The backend's own length, before a response hook can change the field:
+        // the relay loop holds the body to it.
+        let declared_content_length =
+            preserved_response_content_length(&response_headers, response_status);
         // Capture transport semantics before response hooks can mutate context.
         let response_omits_body = crate::http3::client::cancel_bodyless_h3_response(
             &mut h3_resp.recv_stream,
@@ -9916,12 +9920,8 @@ async fn handle_h3_request(
         } else {
             None
         };
-        // Capture the backend's declared length BEFORE stripping it for the
-        // client — the graceful-close recovery below still needs it to tell a
-        // complete body from a truncated one (an inspected response strips
-        // Content-Length because the inspector transforms the body).
-        let declared_content_length =
-            preserved_response_content_length(&response_headers, response_status);
+        // An inspected response has no Content-Length, because the inspector
+        // transforms the body.
         if response_inspector.is_some() {
             // Ordinary Streaming framing removes the wire field anyway; this
             // case-insensitive omit additionally covers `HEAD`, where `Head`
@@ -9935,8 +9935,8 @@ async fn handle_h3_request(
         // (RFC 9114 §4.2). Ordinary streaming framing removes Content-Length —
         // nothing here can verify a hook-authored value against the DATA frames
         // still to be written; only HEAD keeps a valid representation length.
-        // The internal completeness check below uses `declared_content_length`,
-        // captured above.
+        // The completeness checks below use `declared_content_length`, captured
+        // before the response hooks.
         sanitize_client_response_headers_for_wire(
             &mut response_headers,
             ClientResponseFraming::for_streaming_response(&method, response_status),
@@ -10289,6 +10289,20 @@ async fn handle_h3_request(
                                 body_error_class = Some(crate::retry::ErrorClass::ResponseBodyTooLarge);
                                 break 'outer;
                             }
+                            if backend_body_exceeds_declared_length(
+                                total_streamed,
+                                declared_content_length,
+                            ) {
+                                warn_backend_body_length_mismatch(
+                                    &proxy.id,
+                                    total_streamed,
+                                    declared_content_length,
+                                );
+                                coalesce_buf.clear();
+                                stream.abort_committed();
+                                body_error_class = Some(crate::retry::ErrorClass::ProtocolError);
+                                break 'outer;
+                            }
                             // Windowed inspection (bypasses coalescing): the
                             // inspector holds raw bytes until a window is cleared,
                             // then releases them verbatim, or cuts the stream.
@@ -10382,7 +10396,28 @@ async fn handle_h3_request(
                                 flush_timer.as_mut().reset(tokio::time::Instant::now() + flush_interval);
                             }
                         }
-                        Ok(None) => { stream_done = true; }
+                        Ok(None) => {
+                            // A clean FIN after a body that is short of the declared
+                            // length. The client gets no Content-Length, so only a
+                            // reset tells it that the response is incomplete.
+                            if !crate::http3::client::is_response_body_complete_after_fin(
+                                total_streamed as u64,
+                                &method,
+                                response_status,
+                                declared_content_length,
+                            ) {
+                                warn_backend_body_length_mismatch(
+                                    &proxy.id,
+                                    total_streamed,
+                                    declared_content_length,
+                                );
+                                coalesce_buf.clear();
+                                stream.abort_committed();
+                                body_error_class = Some(crate::retry::ErrorClass::ConnectionClosed);
+                                break 'outer;
+                            }
+                            stream_done = true;
+                        }
                         Err(e) => {
                             let cl: Option<u64> = declared_content_length;
                             let received = total_streamed as u64;
@@ -12933,15 +12968,15 @@ pub(crate) const H3_PREFLIGHT_END_OF_STREAM_WAIT_MS: u64 = 2_000;
 /// Whether the H3 request stream ENDS with no DATA payload: the transport proof
 /// that an exempted CORS preflight carries no body (issue #6110). HTTP/3 allows
 /// DATA without `Content-Length`, so the declared framing alone is not enough.
-/// `recv_data` is the stream's next-DATA future: `Ok(None)` is the end of the
-/// body. It reads past empty DATA frames (vendored h3 patch 007), so a stream
-/// with only those before its end carries no body, and a payload behind one is
-/// still seen. A payload, a stream error, or no end within
+/// `next_data` is `Ok(None)` at the end of the request stream. The live one
+/// reads past empty DATA frames (vendored h3 patch 007), so a stream with only
+/// those before its end carries no body, and a payload behind one is still
+/// seen. A payload, a stream error, or no end within
 /// `min(backend_read_timeout_ms, H3_PREFLIGHT_END_OF_STREAM_WAIT_MS)` (the
 /// fixed cap alone when the route's timeout is `0`) is not proof, and the
 /// preflight is then refused like the rest of the view.
 pub(crate) async fn h3_request_stream_ends_without_data<F, B, E>(
-    recv_data: F,
+    next_data: F,
     backend_read_timeout_ms: u64,
 ) -> bool
 where
@@ -12952,7 +12987,7 @@ where
         ms => ms.min(H3_PREFLIGHT_END_OF_STREAM_WAIT_MS),
     };
     matches!(
-        tokio::time::timeout(Duration::from_millis(wait_ms), recv_data).await,
+        tokio::time::timeout(Duration::from_millis(wait_ms), next_data).await,
         Ok(Ok(None))
     )
 }
@@ -12966,7 +13001,16 @@ fn boxed_h3_request_stream_ends_without_data(
     backend_read_timeout_ms: u64,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + '_>> {
     Box::pin(async move {
-        h3_request_stream_ends_without_data(stream.recv_data(), backend_read_timeout_ms).await
+        let next_data = async {
+            let has_data = stream.recv_data().await?.is_some();
+            // `recv_data` also ends at a trailer section, which does not end the
+            // stream. `recv_trailers` waits for the FIN.
+            if !has_data {
+                stream.recv_trailers().await?;
+            }
+            Ok::<_, h3::error::StreamError>(has_data.then_some(()))
+        };
+        h3_request_stream_ends_without_data(next_data, backend_read_timeout_ms).await
     })
 }
 
@@ -14667,6 +14711,20 @@ async fn read_refined_h3_trailers(
     }
 }
 
+/// Whether a backend already sent more body bytes than its Content-Length.
+fn backend_body_exceeds_declared_length(received: usize, declared: Option<u64>) -> bool {
+    declared.is_some_and(|declared| received as u64 > declared)
+}
+
+fn warn_backend_body_length_mismatch(proxy_id: &str, received: usize, declared: Option<u64>) {
+    warn!(
+        proxy_id = %proxy_id,
+        received,
+        declared = ?declared,
+        "HTTP/3 backend response body does not match its Content-Length; aborting"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn stream_h3_open_response_to_client(
     state: &ProxyState,
@@ -14688,6 +14746,12 @@ async fn stream_h3_open_response_to_client(
     // request deadline and the committed attempt's budget, or `None`.
     route_body_deadline: Option<tokio::time::Instant>,
 ) -> Result<H3StreamResult, anyhow::Error> {
+    // The backend's own length, before a response hook can change the field: the
+    // relay loop holds the body to it.
+    let declared_content_length = crate::proxy::headers::preserved_response_content_length(
+        &response_headers,
+        response_status,
+    );
     let response_omits_body = crate::http3::client::cancel_bodyless_h3_response(
         &mut recv_stream,
         method,
@@ -14799,13 +14863,8 @@ async fn stream_h3_open_response_to_client(
 
     // Final protocol-aware strip after after_proxy (RFC 9114 §4.2). Ordinary
     // streaming framing removes Content-Length; only HEAD keeps a valid
-    // representation length. Capture the declared length first — the
-    // graceful-close completeness gate in the relay loop below still needs it to
-    // tell a complete body from a truncated one.
-    let declared_content_length = crate::proxy::headers::preserved_response_content_length(
-        &response_headers,
-        response_status,
-    );
+    // representation length. The relay loop below uses the length captured
+    // above.
     sanitize_client_response_headers_for_wire(
         &mut response_headers,
         ClientResponseFraming::for_streaming_response(method, response_status),
@@ -15096,6 +15155,21 @@ async fn stream_h3_open_response_to_client(
                             body_error_class = Some(crate::retry::ErrorClass::ResponseBodyTooLarge);
                             break 'outer;
                         }
+                        if backend_body_exceeds_declared_length(
+                            total_streamed,
+                            declared_content_length,
+                        ) {
+                            warn_backend_body_length_mismatch(
+                                &proxy.id,
+                                total_streamed,
+                                declared_content_length,
+                            );
+                            coalesce_buf.clear();
+                            h3_stream.abort_committed();
+                            terminal_error_class = Some(crate::retry::ErrorClass::ProtocolError);
+                            body_error_class = Some(crate::retry::ErrorClass::ProtocolError);
+                            break 'outer;
+                        }
                         if crate::http3::config::should_direct_send_response_chunk(
                             coalesce_buf.len(),
                             chunk_len,
@@ -15130,9 +15204,30 @@ async fn stream_h3_open_response_to_client(
                             flush_timer.as_mut().reset(tokio::time::Instant::now() + flush_interval);
                         }
                     }
-                    Ok(None) => stream_done = true,
+                    Ok(None) => {
+                        // A clean FIN after a body that is short of the declared
+                        // length: see the native H3 streaming loop.
+                        if !crate::http3::client::is_response_body_complete_after_fin(
+                            total_streamed as u64,
+                            method,
+                            response_status,
+                            declared_content_length,
+                        ) {
+                            warn_backend_body_length_mismatch(
+                                &proxy.id,
+                                total_streamed,
+                                declared_content_length,
+                            );
+                            coalesce_buf.clear();
+                            h3_stream.abort_committed();
+                            terminal_error_class = Some(crate::retry::ErrorClass::ConnectionClosed);
+                            body_error_class = Some(crate::retry::ErrorClass::ConnectionClosed);
+                            break 'outer;
+                        }
+                        stream_done = true;
+                    }
                     Err(error) => {
-                        // Captured before the final wire boundary stripped it.
+                        // Captured before the response hooks and the wire strip.
                         let content_length = declared_content_length;
                         let received = total_streamed as u64;
                         if crate::http3::client::is_h3_graceful_close(&error)
@@ -17574,6 +17669,10 @@ async fn dispatch_grpc_native_h3(
     // reports no HTTP status (issue #5867).
     ctx.record_backend_attempt(None, true, None);
     let mut response_headers = h3_resp.headers;
+    // The backend's own length, before a response hook can change the field: the
+    // relay loop holds the body to it.
+    let declared_content_length =
+        preserved_response_content_length(&response_headers, response_status);
     stamp_h3_original_response_metadata(ctx, response_status, &response_headers);
 
     // Snapshot reserved Trailers-Only metadata from pristine INITIAL headers
@@ -17983,10 +18082,8 @@ async fn dispatch_grpc_native_h3(
     // (`grpc-status: 4`) on a mid-stream deadline, sending fewer DATA bytes than a
     // backend-advertised Content-Length. An H3 client enforcing Content-Length
     // would treat that truncated body as malformed before surfacing the gRPC
-    // status, so strip it from the client-facing headers (captured first for the
-    // internal graceful-close completeness check in the relay loop below).
-    let declared_content_length =
-        preserved_response_content_length(&response_headers, response_status);
+    // status, so strip it from the client-facing headers (captured above for the
+    // completeness checks in the relay loop below).
     // Ordinary Streaming framing removes the wire field; omit case-insensitively
     // here so no later reader of this map treats the backend length as
     // authoritative across an early terminal trailer.
@@ -18683,6 +18780,20 @@ async fn dispatch_grpc_native_h3(
                             body_error_class = Some(crate::retry::ErrorClass::ResponseBodyTooLarge);
                             break 'outer;
                         }
+                        if backend_body_exceeds_declared_length(
+                            total_streamed,
+                            declared_content_length,
+                        ) {
+                            warn_backend_body_length_mismatch(
+                                &proxy.id,
+                                total_streamed,
+                                declared_content_length,
+                            );
+                            coalesce_buf.clear();
+                            crate::http3::stream_util::abort_response_stream(&mut send_half);
+                            body_error_class = Some(crate::retry::ErrorClass::ProtocolError);
+                            break 'outer;
+                        }
                         if crate::http3::config::should_direct_send_response_chunk(
                             coalesce_buf.len(),
                             chunk_len,
@@ -18718,10 +18829,30 @@ async fn dispatch_grpc_native_h3(
                             flush_timer.as_mut().reset(tokio::time::Instant::now() + flush_interval);
                         }
                     }
-                    Ok(None) => stream_done = true,
+                    Ok(None) => {
+                        // A clean FIN after a body that is short of the declared
+                        // length: see the native H3 streaming loop.
+                        if !crate::http3::client::is_response_body_complete_after_fin(
+                            total_streamed as u64,
+                            method,
+                            response_status,
+                            declared_content_length,
+                        ) {
+                            warn_backend_body_length_mismatch(
+                                &proxy.id,
+                                total_streamed,
+                                declared_content_length,
+                            );
+                            coalesce_buf.clear();
+                            crate::http3::stream_util::abort_response_stream(&mut send_half);
+                            body_error_class = Some(crate::retry::ErrorClass::ConnectionClosed);
+                            break 'outer;
+                        }
+                        stream_done = true;
+                    }
                     Err(error) => {
-                        // `declared_content_length` was captured before the
-                        // Content-Length header was stripped from the wire response.
+                        // `declared_content_length` was captured before the response
+                        // hooks and before the header was stripped.
                         if crate::http3::client::is_h3_graceful_close(&error)
                             && crate::http3::client::is_response_body_complete(
                                 total_streamed as u64,

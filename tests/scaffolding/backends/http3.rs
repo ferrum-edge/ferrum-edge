@@ -745,10 +745,15 @@ async fn run_h3_script(
                         let data = data.copy_to_bytes(len);
                         record_request_body(&state, request_index, &data).await?;
                     }
+                    // DATA also ends at a trailer section. This waits for the FIN.
+                    stream
+                        .recv_trailers()
+                        .await
+                        .map_err(|e| format!("DrainRequestBody: recv error: {e}"))?;
                     Ok::<(), String>(())
                 })
                 .await
-                .map_err(|_| "request body did not end within 15 seconds".to_string())??;
+                .map_err(|_| "request did not end within 15 seconds".to_string())??;
             }
             H3Step::ExpectRequestReset => {
                 let stream = response_stream

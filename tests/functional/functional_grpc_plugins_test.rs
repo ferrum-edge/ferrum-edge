@@ -1614,7 +1614,13 @@ async fn h3_preflight_with_a_body_behind_an_empty_data_frame_is_refused() {
     let url = proxy_url(https_port, GRPC_PATH);
     let client = Http3Client::insecure().expect("H3 client");
 
-    for (frames, expected) in [(["", ""], 204), (["", "body"], 403)] {
+    // The last request sends trailers and stays open: they end the body, but not
+    // the stream.
+    for (frames, stays_open, expected) in [
+        (["", ""], false, 204),
+        (["", "body"], false, 403),
+        (["", ""], true, 403),
+    ] {
         // Retried briefly while the QUIC listener comes up.
         let mut attempts = 0;
         let mut connection = loop {
@@ -1639,7 +1645,18 @@ async fn h3_preflight_with_a_body_behind_an_empty_data_frame_is_refused() {
         for data in frames {
             let _ = stream.send_data(data).await;
         }
-        let _ = stream.finish().await;
+        if stays_open {
+            let trailers = http::HeaderMap::from_iter([(
+                http::HeaderName::from_static("x-end"),
+                http::HeaderValue::from_static("1"),
+            )]);
+            stream
+                .send_request_trailers(trailers)
+                .await
+                .expect("send the trailers");
+        } else {
+            let _ = stream.finish().await;
+        }
 
         let (status, _) = stream.recv_response().await.unwrap_or_else(|error| {
             panic!(
