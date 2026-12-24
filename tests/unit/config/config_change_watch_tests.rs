@@ -388,6 +388,33 @@ async fn an_admin_write_just_before_the_tick_does_not_postpone_it() {
     assert_eq!(idle_from.elapsed(), period);
 }
 
+/// The first period after startup has no earlier poll to measure from.
+#[tokio::test(start_paused = true)]
+async fn an_admin_write_just_before_the_first_tick_does_not_postpone_it() {
+    let period = Duration::from_secs(1);
+    let signal = Arc::new(ConfigChangeWakeSignal::new());
+    let mut interval = armed_interval(period);
+    interval.tick().await;
+    let mut pacer = AdminWritePollPacer::new();
+    let started = tokio::time::Instant::now();
+
+    tokio::spawn({
+        let signal = signal.clone();
+        async move {
+            tokio::time::sleep(Duration::from_millis(990)).await;
+            signal.signal();
+        }
+    });
+    let wake = pacer.next_poll(&mut interval, Some(&signal)).await;
+    assert_eq!(wake, ConfigPollWake::Interval);
+    assert_eq!(started.elapsed(), period);
+
+    // That poll covered the write, so the next one is a full period later.
+    let idle_from = tokio::time::Instant::now();
+    pacer.next_poll(&mut interval, Some(&signal)).await;
+    assert_eq!(idle_from.elapsed(), period);
+}
+
 #[tokio::test(start_paused = true)]
 async fn without_a_wake_the_pacer_keeps_to_the_periodic_tick() {
     let period = Duration::from_secs(30);
