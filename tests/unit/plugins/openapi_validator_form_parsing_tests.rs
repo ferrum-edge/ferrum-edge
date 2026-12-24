@@ -910,23 +910,79 @@ async fn an_object_field_inside_a_composed_or_nested_schema_is_validated_as_its_
         ),
     ];
     for (schema, value, accepted) in cases {
-        let plugin = field_plugin(schema.clone());
+        let plain = field_plugin(schema.clone());
+        // Neither does an encoding that names the type the part has anyway.
+        let encoded = plugin(
+            "multipart/form-data",
+            json!({
+                "schema": {"type": "object", "properties": {"field": schema}},
+                "encoding": {"field": {"contentType": "text/plain"}}
+            }),
+        );
         // The schema names a member of the value, so a file name changes
         // nothing.
-        for file_name in ["", "; filename=\"blob\""] {
+        for (plugin, file_name, content_type) in [
+            (&plain, "", None),
+            (&plain, "", Some("text/plain")),
+            (&plain, "; filename=\"blob\"", None),
+            (&plain, "; filename=\"blob\"", Some("text/plain")),
+            (&encoded, "", Some("text/plain")),
+            (&encoded, "; filename=\"blob\"", Some("text/plain")),
+        ] {
             let label = format!("{schema} {value}{file_name}");
-            for content_type in [None, Some("text/plain")] {
-                let text = field_body(file_name, content_type, value);
-                for (result, error) in decide(&plugin, MULTIPART, text.as_bytes()).await {
-                    assert_eq!(error.is_none(), accepted, "{label}: got {error:?}");
-                    if accepted {
-                        assert_continue(result);
-                    } else {
-                        assert_reject(result, Some(400));
-                    }
+            let text = field_body(file_name, content_type, value);
+            for (result, error) in decide(plugin, MULTIPART, text.as_bytes()).await {
+                assert_eq!(error.is_none(), accepted, "{label}: got {error:?}");
+                if accepted {
+                    assert_continue(result);
+                } else {
+                    assert_reject(result, Some(400));
                 }
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn an_exploded_property_of_several_kinds_can_be_one_plain_field() {
+    let media = json!({
+        "schema": {"type": "object", "properties": {"field": {"anyOf": [
+            {"type": "integer"},
+            role_object()
+        ]}}},
+        "encoding": {"field": {"style": "form", "explode": true}}
+    });
+    let form = plugin(FORM, media.clone());
+    let multipart = plugin("multipart/form-data", media);
+    let parts = |fields: &[(&str, &str)]| {
+        let fields: Vec<_> = fields
+            .iter()
+            .map(|(name, value)| field(&format!("name=\"{name}\""), value))
+            .collect();
+        body(&fields)
+    };
+    for fields in [&[("field", "5")][..], &[("role", "user")]] {
+        let text: Vec<_> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let text = text.join("&");
+        assert_accepted(&form, &text, FORM, text.as_bytes()).await;
+        assert_accepted(&multipart, &text, MULTIPART, parts(fields).as_bytes()).await;
+    }
+    for (fields, detail) in [
+        (&[("field", "x")][..], "at /field"),
+        (&[("role", "admin")], "at /field"),
+        (&[("role", "user"), ("field", "5")], TWICE),
+    ] {
+        let text: Vec<_> = fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        let text = text.join("&");
+        assert_refused(&form, &text, FORM, text.as_bytes(), detail).await;
+        assert_refused(
+            &multipart,
+            &text,
+            MULTIPART,
+            parts(fields).as_bytes(),
+            detail,
+        )
+        .await;
     }
 }
 

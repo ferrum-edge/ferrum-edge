@@ -415,7 +415,8 @@ fn multipart_part_names_uninspectable_charset(body: &[u8]) -> bool {
         }
         // A boundary line starts the next part. Inside the part headers a
         // parser may skip such a line as a malformed header. After them it is
-        // the boundary, or part of a value that is not a label alone.
+        // taken as the boundary, whatever the `Content-Type` declares: parsers
+        // disagree on which boundary parameter counts.
         if line.starts_with(b"--")
             && let Some(value) = value_start.take()
         {

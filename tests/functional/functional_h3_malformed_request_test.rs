@@ -765,13 +765,17 @@ async fn h3_native_response_that_contradicts_its_content_length_is_reset() {
         wait_for_h3_supported(&harness).await;
 
         let answer = upload_with_empty_data_frames(&proxy_url(https_port, UPLOAD_PATH), &[]).await;
-        let logs = harness.captured_combined().unwrap_or_default();
+        // The client can see the reset before the gateway has written its log.
+        let reason = "does not match its Content-Length";
+        let logs = harness
+            .wait_for_log_contains(|logs| logs.contains(reason), Duration::from_secs(10))
+            .await;
         assert!(
             answer.is_err(),
             "{case}: the client must not see a complete response, got {answer:?}; logs:\n{logs}"
         );
         assert!(
-            logs.contains("does not match its Content-Length"),
+            logs.contains(reason),
             "{case}: the length check must end the response, got {answer:?}; logs:\n{logs}"
         );
     }

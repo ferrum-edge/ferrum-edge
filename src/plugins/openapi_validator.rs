@@ -4827,8 +4827,14 @@ fn fields_to_schema_object(
                 )?;
                 if object.as_object().is_some_and(|object| !object.is_empty()) {
                     out.insert(property.clone(), object);
+                    continue;
                 }
-                continue;
+                // No member was sent. A field with the property's own name can be a
+                // value of another kind that the schema admits.
+                let admits_other_kinds = conversion.schema_types(property_schema).len() > 1;
+                if !admits_other_kinds || consumed_keys.contains(property) {
+                    continue;
+                }
             }
             if !property_encoding.explode {
                 if let Some(values) = fields.get(property) {
@@ -5262,8 +5268,14 @@ fn multipart_parts_to_schema_object(
                 )?;
                 if object.as_object().is_some_and(|object| !object.is_empty()) {
                     out.insert(property.clone(), object);
+                    continue;
                 }
-                continue;
+                // No member was sent. A part with the property's own name can be a
+                // value of another kind that the schema admits.
+                let admits_other_kinds = conversion.schema_types(property_schema).len() > 1;
+                if !admits_other_kinds || consumed_keys.contains(property) {
+                    continue;
+                }
             }
             if !property_encoding.explode {
                 if let Some(values) = parts.get(property) {

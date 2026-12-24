@@ -397,7 +397,8 @@ declaration counts wherever a backend may take it from:
   `inspect_multipart` on, or for a response with `inspect_binary_body` on;
 - the `_charset_` field of a urlencoded or `text/plain` form, or of such a
   multipart body. The name and the label are read form-decoded, as a server reads
-  them, and the value must be the label alone.
+  them, and the value must be the label alone. In a multipart body, a line that
+  starts with `--` ends the value, also when it is not the declared boundary.
 
 These
 encodings can represent ASCII payloads in bytes that no rule matches — UTF-7

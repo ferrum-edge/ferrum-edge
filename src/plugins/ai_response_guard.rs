@@ -1944,13 +1944,51 @@ impl AiResponseGuard {
     /// rewritten first, as for tool input. The second pass rewrites a match in a
     /// number or a member name: nothing runs a tool result, so it may stop being
     /// valid JSON, and a common value such as a ten-digit timestamp must not turn
-    /// a redactable response into a refusal. Without one there is no second pass:
-    /// a pattern may match its own placeholder.
+    /// a redactable response into a refusal. A pattern may match its own
+    /// placeholder, so that pass leaves the ones of the first pass alone, unless a
+    /// match extends across one.
     fn redact_tool_result_string(&self, value: &mut Value, budget: &RedactionBudget) {
+        let has_match = |value: &Value| {
+            let text = value.as_str().unwrap_or_default();
+            self.text_residual_bounded(text.as_bytes(), usize::MAX) != Some(false)
+        };
         self.redact_arguments_value(value, budget);
-        let text = value.as_str().unwrap_or_default();
-        if self.text_residual_bounded(text.as_bytes(), usize::MAX) != Some(false) {
+        if !has_match(value) {
+            return;
+        }
+        if let Some(text) = value.as_str() {
+            *value = Value::String(self.redact_text_between_placeholders(text, budget));
+        }
+        if has_match(value) {
             self.redact_string_value(value, budget);
+        }
+    }
+
+    /// [`Self::redact_text`] for the parts of `text` between placeholders.
+    fn redact_text_between_placeholders(&self, text: &str, budget: &RedactionBudget) -> String {
+        let patterns = self.pii_patterns.iter().chain(self.blocked_phrases.iter());
+        let mut upcoming: Vec<_> = patterns
+            .map(|pattern| pattern.placeholder.as_str())
+            .filter(|placeholder| !placeholder.is_empty())
+            .map(|placeholder| text.match_indices(placeholder).peekable())
+            .collect();
+        let mut out = String::with_capacity(text.len());
+        let mut cursor = 0;
+        loop {
+            for occurrences in &mut upcoming {
+                while occurrences.next_if(|(at, _)| *at < cursor).is_some() {}
+            }
+            let next = upcoming
+                .iter_mut()
+                .filter_map(|occurrences| occurrences.peek().copied())
+                .min_by_key(|(at, placeholder)| (*at, std::cmp::Reverse(placeholder.len())));
+            let end = next.map_or(text.len(), |(at, _)| at);
+            out.push_str(&self.redact_text(&text[cursor..end], budget));
+            let Some((at, placeholder)) = next else {
+                return out;
+            };
+            out.push_str(placeholder);
+            cursor = at + placeholder.len();
         }
     }
 

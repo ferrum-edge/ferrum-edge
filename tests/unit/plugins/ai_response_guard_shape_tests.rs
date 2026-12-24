@@ -806,7 +806,12 @@ async fn a_placeholder_is_not_redacted_again() {
         "blocked_patterns": [{"name": "draft", "regex": "draft"}],
         "action": "redact"
     });
-    for text in ["a draft", "{\"note\":\"a draft\"}"] {
+    for text in [
+        "a draft",
+        "{\"note\":\"a draft\"}",
+        // A member name is rewritten after the values are.
+        "{\"draft\":\"a draft\",\"other\":\"draft draft\"}",
+    ] {
         let body = json!({"object": "response", "output": [
             {"type": "image_generation_call", "id": "i", "result": "aGk=", "revised_prompt": text},
             {"type": "mcp_call", "id": "m", "name": "find", "arguments": "{}", "output": text}

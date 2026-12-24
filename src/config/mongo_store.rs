@@ -3286,10 +3286,22 @@ mod inner {
                 "namespace": namespace,
                 "plugin_name": { "$in": guarded_admission_policy_plugin_names() },
             };
-            let stored = self
-                .find_plugin_configs_opt_session(filter, None, true)
-                .await?;
-            Ok(stored.iter().any(matters))
+            // One config at a time: the namespace can hold thousands of them.
+            let mut stored = self.plugin_configs().find(filter).await?;
+            while stored.advance().await? {
+                let doc = stored.deserialize_current().map_err(|error| {
+                    map_snapshot_document_error(true, "plugin_config", None, error)
+                })?;
+                if matters(&decode_loaded_document(
+                    doc,
+                    true,
+                    "plugin_config",
+                    doc_to_plugin_config,
+                )?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
 
         async fn load_mtls_dns_policy_candidate(
