@@ -80,9 +80,11 @@ Messages:
 - Handshake message numbers and DTLS 1.3 epochs report an error at the end of
   their range.
 - A handshake message is added to the transcript only after it has been parsed, and
-  its retransmission takes its place when parsing fails. A ClientHello or
-  ServerHello with a malformed extension that dimpl reads counts as not parsed,
-  and so does a known message with trailing bytes.
+  its retransmission takes its place when parsing fails, wherever the two are in
+  their datagrams and records. A ClientHello or ServerHello with a malformed
+  extension that dimpl reads counts as not parsed, and so does a known message with
+  trailing bytes.
+- A message that is complete is used although a later one is queued in front of it.
 - The DTLS 1.2 client accepts only a named curve from its configured groups in a
   ServerKeyExchange.
 
@@ -93,7 +95,8 @@ State:
 - An auto-sense client ignores a datagram that does not tell which version the server
   speaks, such as a later fragment or a protected record that overtook the ServerHello.
   It keeps nothing of it, and its timers go on. The first fragment of a split
-  ServerHello tells the version by its cipher suite. A plaintext fatal alert still
+  ServerHello tells the version by its cipher suite, and one that ends before it does
+  not tell the version. A plaintext fatal alert still
   ends the attempt, as it does for the clients of one version.
 - A flight that could not be resent completely is kept for the next attempt, and a
   DTLS 1.3 flight can have any number of records (it had 12).
@@ -105,8 +108,11 @@ State:
 - The DTLS 1.3 client acknowledges a session ticket (`NewSessionTicket`) and ignores
   its content, because dimpl does not resume sessions. Any other handshake message
   after the handshake, except a KeyUpdate, is still `Error::RenegotiationAttempt`.
-- In DTLS 1.3, messages that have already been processed are dropped one at a time,
-  so that a new message in the same record is used.
+  All of this also holds for a message that shares its datagram with application data,
+  which is delivered in any case.
+- Messages that have already been processed are dropped one at a time, so that a new
+  message in the same record is used. In DTLS 1.2 this applies to plaintext messages,
+  and before it, a repeated message took its whole datagram with it.
 - Full queues are logged at `debug`.
 
 Timers and ACKs:
@@ -188,6 +194,10 @@ The rows with links are taken in this scope:
 - #233: the queue changes. `Error::ReceiveQueueFull` stays in the public enum, but
   nothing returns it.
 - #234: the messages within one record.
+
+The rules for a message that shares its datagram with others (a damaged one, one that
+is queued behind a later one, a ticket or KeyUpdate behind application data) and for a
+first fragment that ends before the cipher suite were written for this tree.
 
 Two alternatives were considered:
 

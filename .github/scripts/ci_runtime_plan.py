@@ -79,6 +79,7 @@ SUITE_PATTERNS: dict[str, tuple[str, ...]] = {
         r"^\.github/scripts/verify_ci_runtime_cache\.py$",
         r"^\.github/actions/setup-sccache/",
         r"^\.github/actions/setup-fast-linker/",
+        r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
         r"^\.github/actions/setup-rust-ci/",
     ),
     # Kind/eBPF NodeWaypoint live datapath. `^src/proxy/node_waypoint_` is a
@@ -104,6 +105,7 @@ SUITE_PATTERNS: dict[str, tuple[str, ...]] = {
         r"^\.github/actions/setup-rust-ci/",
         r"^\.github/actions/setup-sccache/",
         r"^\.github/actions/setup-fast-linker/",
+        r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
         r"^\.github/actions/setup-bpf-linker/",
         r"^Dockerfile$",
         r"^Dockerfile\.iproute2-layer$",
@@ -537,6 +539,7 @@ def self_test() -> int:
         ("fips-build", [".github/workflows/fips-build.yml"], True),
         ("fips-build", [".github/scripts/check_fips_feature_policy.py"], True),
         ("fips-build", [".github/actions/setup-sccache/action.yml"], True),
+        ("fips-build", [".github/scripts/prewrite_snapshot_swap.sh"], True),
         # Every other compiled Rust input is compile-tier and still relevant
         # (issue #5828). `src/http3/cross_protocol.rs` is the PR #5825 diff
         # whose FIPS test-target break skipped every FIPS lane.
@@ -617,6 +620,11 @@ def self_test() -> int:
         ("node-waypoint-ebpf-live", [".github/actions/setup-rust-ci/action.yml"], True),
         ("node-waypoint-ebpf-live", [".github/actions/setup-sccache/action.yml"], True),
         ("node-waypoint-ebpf-live", [".github/actions/setup-fast-linker/action.yml"], True),
+        (
+            "node-waypoint-ebpf-live",
+            [".github/scripts/prewrite_snapshot_swap.sh"],
+            True,
+        ),
         ("node-waypoint-ebpf-live", [".github/actions/setup-bpf-linker/action.yml"], True),
         ("node-waypoint-ebpf-live", ["tests/k8s/node_waypoint_ebpf_live/run.sh"], True),
         # A broad mesh change that also touches a NodeWaypoint-owned path runs.

@@ -50,12 +50,13 @@ use super::utils::ai_response_shapes::{
     CONTENT_PART_TEXT_MEMBERS, MessageField, OutputItemField, RecordTextAssembler,
     ResponsesEventField, carries_unread_text, cohere_v1_event_type, embedded_response_document,
     embedded_response_document_mut, is_json_records_media_type, parse_json_records,
-    part_annotations, response_error_message, response_error_message_mut, stream_frame_array,
-    visit_annotation_texts, visit_annotation_texts_mut, visit_assistant_messages,
-    visit_assistant_messages_mut, visit_message_fields, visit_message_fields_mut,
-    visit_output_item_fields, visit_output_item_fields_mut, visit_responses_event_fields,
-    visit_responses_event_fields_mut, visit_tool_descriptions, visit_tool_descriptions_mut,
-    visit_tool_result_strings, visit_tool_result_strings_mut,
+    part_annotations, response_error_message, response_error_message_mut, stream_error_message,
+    stream_error_message_mut, stream_frame_array, visit_annotation_texts,
+    visit_annotation_texts_mut, visit_assistant_messages, visit_assistant_messages_mut,
+    visit_message_fields, visit_message_fields_mut, visit_output_item_fields,
+    visit_output_item_fields_mut, visit_responses_event_fields, visit_responses_event_fields_mut,
+    visit_tool_descriptions, visit_tool_descriptions_mut, visit_tool_result_strings,
+    visit_tool_result_strings_mut,
 };
 use super::utils::body_transform::is_json_content_type;
 use super::utils::grpc_method::resolve_grpc_method_path;
@@ -2500,6 +2501,7 @@ impl AiResponseGuard {
             records.push_frame(frame);
             collect_finished_frame_texts(frame, &mut finished);
             collect_side_texts(frame, &mut side_texts);
+            collect_string_value(stream_error_message(frame), &mut side_texts);
         }
 
         let mut texts: Vec<String> = Vec::new();
@@ -2585,6 +2587,9 @@ impl AiResponseGuard {
         }
         if let Some(response) = embedded_response_document_mut(frame) {
             self.redact_document_json(response, budget);
+        }
+        if let Some(message) = stream_error_message_mut(frame) {
+            self.redact_string_value(message, budget);
         }
 
         let (is_responses_text, is_responses_tool_input) = frame

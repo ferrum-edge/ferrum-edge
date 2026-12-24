@@ -629,6 +629,7 @@ HELM_PATTERNS = [
 LIVE_SUITE_SHARED_PATTERNS = (
     r"^\.github/workflows/ci\.yml$",
     r"^\.github/actions/(?:setup-rust-ci|setup-sccache|setup-fast-linker)/",
+    r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
 )
 
 # Build-graph inputs (Cargo manifests, the lockfile, vendored crates, the
@@ -734,6 +735,7 @@ TWO_CLUSTER_LIVE_PATTERNS = compile_path_patterns(
 SHARED_FEATURE_JOB_PATTERNS = (
     r"^\.github/workflows/ci\.yml$",
     r"^\.github/actions/(?:setup-rust-ci|setup-sccache|setup-fast-linker)/",
+    r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
     r"^Cargo\.(?:toml|lock)$",
     r"^\.cargo/",
     r"^rust-toolchain\.toml$",
@@ -808,6 +810,7 @@ PKCS11_PATTERNS = [
 RUST_BUILD_GRAPH_PATTERNS = (
     r"^\.github/workflows/ci\.yml$",
     r"^\.github/actions/(?:setup-rust-ci|setup-sccache|setup-fast-linker)/",
+    r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
     r"^\.github/scripts/(?:run_unit_ci|test_unit_ci)\.py$",
     r"^Cargo\.(?:toml|lock)$",
     r"^\.cargo/",
@@ -1083,6 +1086,7 @@ VENDOR_PATCH_PATTERNS = [
     for pattern in (
         r"^\.github/workflows/ci\.yml$",
         r"^\.github/actions/(?:setup-rust-ci|setup-sccache|setup-fast-linker)/",
+        r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
         r"^vendor/",
         r"^Cargo\.(?:toml|lock)$",
         r"^rust-toolchain\.toml$",
@@ -1131,6 +1135,7 @@ STANDALONE_CARGO_PATTERNS = [
     for pattern in (
         r"^\.github/workflows/ci\.yml$",
         r"^\.github/actions/(?:setup-rust-ci|setup-sccache|setup-fast-linker)/",
+        r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
         r"^\.github/scripts/standalone_cargo_manifests\.py$",
         r"(?:^|/)Cargo\.(?:toml|lock)$",
         r"(?:^|/)rust-toolchain(?:\.toml)?$",
@@ -2262,6 +2267,24 @@ def self_test() -> int:
             "pull_request",
             ["clippy.toml"],
             all_false | {"run_lint": True},
+        ),
+        # `setup-fast-linker` and the `lint` job run this script before a build.
+        (
+            "pull_request",
+            [".github/scripts/prewrite_snapshot_swap.sh"],
+            {
+                "run_rust": True,
+                "run_lint": True,
+                "run_integration": True,
+                "run_functional": True,
+                "run_secrets_backends": True,
+                "run_pkcs11": True,
+                "run_vendor_patches": True,
+                "run_standalone_cargo": True,
+                "run_ebpf_kernel_live": True,
+                "run_netns_capture_live": True,
+                "run_two_cluster_live": True,
+            },
         ),
         # A root file merely named like the build tree stays out of the lane.
         (

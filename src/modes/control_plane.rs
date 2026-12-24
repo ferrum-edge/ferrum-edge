@@ -3822,7 +3822,7 @@ pub async fn run(
         // Match database mode: never burst catch-up full polls after a slow cycle.
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await; // skip first immediate tick
-        let mut poll_pacer = AdminWritePollPacer::default();
+        let mut poll_pacer = AdminWritePollPacer::new();
 
         // Track the last known set of resolved IPs for the DB hostname.
         let mut last_db_ips: Option<Vec<IpAddr>> = None;

@@ -1158,6 +1158,12 @@ fn responses_streams_with_finished_output() -> Vec<(String, String)> {
             vec![json!({"type": "response.failed", "response": failed_response()})],
         ),
         (
+            "error event".to_string(),
+            vec![
+                json!({"type": "error", "code": "server_error", "message": MARKER, "param": null}),
+            ],
+        ),
+        (
             "response.output_text.done".to_string(),
             vec![json!({
                 "type": "response.output_text.done",

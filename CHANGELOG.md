@@ -7,8 +7,60 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A client of a DTLS-terminating listener learns when the gateway ends its
+  session.** The gateway now sends a `close_notify` alert, for example after the
+  idle timeout or when the target of the session is gone. Before, it sent nothing,
+  and the client kept sending into a session that no longer existed until its own
+  timeout. As before, nothing is sent once the client's certificate is no longer
+  trusted or its authorization has expired.
+- **Restore checks the attachment that a proxy-scoped plugin implies.** Restore
+  attaches such a plugin to the proxy its `proxy_id` names, also when that
+  proxy's `plugins` does not list it, but its first check did not see the
+  attachment. A conditional restore then stored an attachment that `POST /batch`
+  refuses, for example `tcp_connection_throttle` on a UDP proxy, on MongoDB, and
+  answered 503 on SQL. Both kinds of restore and `ferrum-edge validate --backup`
+  now refuse such a payload with the other validation errors. **Breaking** for a
+  payload that MongoDB accepted: remove the plugin, or attach it to a proxy that
+  supports it.
+- **AI response plugins read the `error` event of a Responses API stream.**
+  `ai_semantic_firewall` and `ai_response_guard` already read the error message of
+  a failed response, but not the `message` of the `error` event with which a
+  stream can break off. The firewall reads it through `$.output_text`, and
+  `max_completion_length` does not count it.
+
 ### Fixed
 
+- **DTLS handshakes recover in three more cases.** A damaged handshake message
+  that shares a datagram with other messages is now replaced by its
+  retransmission, and a retransmitted message is no longer hidden behind another
+  one in its datagram. A first datagram that ends before the cipher suite of the
+  ServerHello no longer fixes the version to DTLS 1.2. A session ticket or key
+  update that arrives behind application data is acknowledged at once. The changes
+  are part of patch 003 of the vendored `dimpl`.
+- **Passthrough proxies on a shared UDP port keep getting the sessions for their
+  hosts while one of them is edited into an HTTP proxy.** Until the listener was
+  reconciled, the gateway could stop reading the host name of new sessions on that
+  port and send them to the proxy without `hosts`.
+- **A control plane broadcasts a restore soon also when it answers an error for the
+  namespace registry row alone.** The configuration is committed then, but the
+  poll loop was not woken and the data planes waited for the next poll tick.
+  Admin writes shortly before the first poll after a start no longer push that
+  poll back.
+- **`waf` finds a multipart `_charset_` field in more forms.** A line that starts
+  with `--` inside the headers of a part, or a field name in the extended
+  `name*=` form, hid the field from `FE-ENCODING-001`. A field whose name only
+  ends in `_charset_`, an encoded file name, and a second `=` in a form pair no
+  longer match the rule by mistake.
+- **A Gateway without routes no longer reports `Programmed=True` for a refused
+  configuration.** When the control plane refuses a whole Kubernetes translation,
+  it marks the namespaces that keep their last accepted configuration. It left out
+  a namespace in which only a Gateway changed.
+- **Mesh telemetry names no destination for a request that never reached one.** A
+  request that a deadline ended while the gateway was still connecting (HTTP/3),
+  or between two attempts (gRPC), was recorded with the workload identity of its
+  target and with mutual TLS. It is now recorded with an `unknown` destination.
 - **A peer that closes a ServiceWaypoint HTTP tunnel right after its last response
   no longer counts as a protocol error (#8250).** Such a tunnel sometimes ended as
   `inner_protocol_error` instead of `clean_close` in

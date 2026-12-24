@@ -142,7 +142,7 @@ use crate::proxy::headers::{
     reconcile_streaming_backend_trailers, sanitize_backend_request_trailers,
     sanitize_client_response_headers_for_wire, strip_response_hop_by_hop_trailers,
 };
-use crate::proxy::mesh_egress_observability::{MeshAttemptPeer, annotate_mesh_attempt};
+use crate::proxy::mesh_egress_observability::annotate_mesh_attempt;
 use crate::proxy::{
     BufferedUploadReplay, absolute_response_header_read_bound, await_upload_write_watermark_first,
     install_buffered_upload_write_watermark, optional_sleep_elapsed,
@@ -4310,7 +4310,7 @@ where
                         let attempt_span =
                             ctx.begin_backend_attempt_span(&current_url, proxy_headers);
                         // This attempt's own, so a retry starts without one.
-                        let mut mesh_peer_principal = None;
+                        let mut mesh_peer = None;
                         // Boxed out of line — see `boxed_proxy_h3_plain_http_mesh_buffered`.
                         let mesh_attempt = crate::proxy::await_backend_attempt_route_deadline(
                             route.total(),
@@ -4332,7 +4332,7 @@ where
                                 client_ip,
                                 xff_append_ip,
                                 ctx.request_is_secure,
-                                &mut mesh_peer_principal,
+                                &mut mesh_peer,
                             ),
                         )
                         .await;
@@ -4546,16 +4546,13 @@ where
                             }
                         }
 
-                        let mesh_peer = MeshAttemptPeer::sent(
-                            current_target.as_deref(),
-                            attempt_result.request_on_wire,
-                            mesh_peer_principal.as_ref(),
-                        );
                         annotate_mesh_attempt(
                             ctx,
                             current_target.as_deref(),
                             attempt_result.error_class,
-                            mesh_peer.as_ref(),
+                            mesh_peer
+                                .as_ref()
+                                .filter(|_| attempt_result.request_on_wire),
                         );
                         // Terminal mesh attempt. `proxy_h3_plain_http_mesh_buffered`
                         // is a buffered-mode dispatch, so a streaming body variant
@@ -9866,6 +9863,8 @@ where
                     result = Err(grpc_proxy::GrpcProxyError::ClientDeadlineExceeded(
                         grpc_proxy::GrpcDeadlinePhase::RetryBackoff,
                     ));
+                    // No attempt was served, so the sample names no peer.
+                    mesh_peer = None;
                     break;
                 }
             } else {
@@ -10076,7 +10075,7 @@ where
         ctx,
         current_target.as_deref(),
         dispatch_error,
-        mesh_peer.as_ref(),
+        mesh_peer.as_ref().filter(|_| dispatch_on_wire),
     );
 
     let final_backend_resolved_ip =
@@ -11952,7 +11951,10 @@ pub(crate) async fn dispatch_grpc_streaming(
         ctx,
         current_target.as_deref(),
         dispatch_error,
-        grpc_transport.attempt_peer().as_ref(),
+        grpc_transport
+            .attempt_peer()
+            .as_ref()
+            .filter(|_| dispatch_on_wire),
     );
 
     let final_backend_resolved_ip =

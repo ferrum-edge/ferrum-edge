@@ -2261,24 +2261,34 @@ fn overlay_plugin_graph_write(
         .plugin_configs
         .extend(foreign.into_iter().cloned());
 
-    let proxy_index: std::collections::HashMap<String, usize> = candidate
-        .proxies
+    attach_proxy_scoped_plugins(&mut candidate.proxies, namespace, plugins);
+    candidate
+}
+
+/// Attach each proxy-scoped config of `namespace` in `plugins` to the proxy its
+/// `proxy_id` names, as persistence does. A `proxy_id` that names no proxy is
+/// left to reference validation.
+pub(crate) fn attach_proxy_scoped_plugins(
+    proxies: &mut [Proxy],
+    namespace: &str,
+    plugins: &[PluginConfig],
+) {
+    let proxy_index: std::collections::HashMap<String, usize> = proxies
         .iter()
         .enumerate()
         .map(|(index, proxy)| (proxy.id.clone(), index))
         .collect();
     for plugin in plugins {
-        if plugin.namespace != namespace || plugin.scope != PluginScope::Proxy {
+        if plugin.namespace != namespace {
             continue;
         }
         let Some(&index) = plugin
-            .proxy_id
-            .as_deref()
+            .implied_proxy_association()
             .and_then(|proxy_id| proxy_index.get(proxy_id))
         else {
             continue;
         };
-        let proxy = &mut candidate.proxies[index];
+        let proxy = &mut proxies[index];
         if !proxy
             .plugins
             .iter()
@@ -2289,7 +2299,6 @@ fn overlay_plugin_graph_write(
             });
         }
     }
-    candidate
 }
 
 /// Replace each same-id resource in `existing` with its `incoming` version, or

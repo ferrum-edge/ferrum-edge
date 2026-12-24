@@ -417,6 +417,22 @@ impl Engine {
     }
 
     fn insert_incoming(&mut self, incoming: Incoming) -> Result<(), Error> {
+        // After the handshake, a ticket or KeyUpdate can share a datagram with
+        // application data. Queued apart from it, the message is put in order,
+        // checked and acknowledged, and the data does not share its fate.
+        if self.release_app_data {
+            let handshake_records = incoming
+                .records()
+                .iter()
+                .filter(|r| r.first_handshake().is_some())
+                .count();
+            if handshake_records != 0 && handshake_records != incoming.records().len() {
+                let (handshakes, others) = incoming.split_handshakes();
+                self.insert_incoming_non_handshake(others)?;
+                return self.insert_incoming_handshake(handshakes);
+            }
+        }
+
         if incoming.first().first_handshake().is_some() {
             self.insert_incoming_handshake(incoming)
         } else {
@@ -453,16 +469,23 @@ impl Engine {
             return Ok(());
         }
 
-        let is_session_ticket = self.is_client
-            && handshake.header.msg_type == MessageType::NewSessionTicket
-            && first_record.record().sequence.epoch >= 3;
-
         // Reject new handshakes after initial handshake is complete,
         // but allow KeyUpdate and server-issued session tickets.
+        let is_allowed_after_handshake = |record: &Record, handshake: &Handshake| {
+            let is_session_ticket = self.is_client
+                && handshake.header.msg_type == MessageType::NewSessionTicket
+                && record.record().sequence.epoch >= 3;
+            handshake.header.message_seq < self.peer_handshake_seq_no
+                || handshake.header.msg_type == MessageType::KeyUpdate
+                || is_session_ticket
+        };
         if self.release_app_data
-            && handshake.header.message_seq >= self.peer_handshake_seq_no
-            && handshake.header.msg_type != MessageType::KeyUpdate
-            && !is_session_ticket
+            && !incoming.records().iter().all(|record| {
+                record
+                    .handshakes()
+                    .iter()
+                    .all(|handshake| is_allowed_after_handshake(record, handshake))
+            })
         {
             return Err(Error::RenegotiationAttempt);
         }
@@ -515,7 +538,11 @@ impl Engine {
                 //     differs from `fragment_length` while the new entry's match,
                 //     indicating the retransmission corrected a bit-flip.
                 let existing = &self.queue_rx[index];
-                let should_replace = existing.first().is_handled() || {
+                let existing_consumed = existing
+                    .first()
+                    .first_handshake()
+                    .is_some_and(|h| h.is_handled());
+                let should_replace = existing_consumed || {
                     let existing_corrupt = existing
                         .first()
                         .first_handshake()
@@ -923,39 +950,30 @@ impl Engine {
             return false;
         }
 
-        let mut skip_handled = self
+        let mut fragments = self
             .queue_rx
             .iter()
             .flat_map(|i| i.records().iter())
             .skip_while(|r| r.is_handled())
             .take(MAX_DEFRAGMENT_PACKETS)
             .flat_map(|r| r.handshakes().iter())
-            .skip_while(|h| h.is_handled())
+            // A later message of an earlier entry can come before this one, for
+            // example when this one is a retransmission.
+            .filter(|h| !h.is_handled() && h.header.message_seq == expected_seq)
             .peekable();
 
-        let maybe_first_handshake = skip_handled.peek();
-
-        let Some(first) = maybe_first_handshake else {
+        let Some(first) = fragments.peek() else {
             return false;
         };
-
-        if first.header.message_seq != expected_seq {
-            return false;
-        }
 
         if first.header.msg_type != wanted {
             return false;
         }
 
-        let wanted_seq = first.header.message_seq;
         let wanted_length = first.header.length;
         let mut last_fragment_end = 0;
 
-        for h in skip_handled {
-            if wanted_seq != h.header.message_seq {
-                continue;
-            }
-
+        for h in fragments {
             // Overlap-tolerant: only reject if there's an actual gap
             if h.header.fragment_offset > last_fragment_end {
                 return false;
@@ -982,13 +1000,13 @@ impl Engine {
             return Ok(None);
         }
 
+        let expected_seq = self.peer_handshake_seq_no;
         let iter = self
             .queue_rx
             .iter()
             .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
             .flat_map(|r| r.handshakes().iter().map(move |h| (h, r.buffer())))
-            .skip_while(|(h, _)| h.is_handled());
+            .filter(|(h, _)| !h.is_handled() && h.header.message_seq == expected_seq);
 
         let handshake = Handshake::defragment(
             iter,
@@ -1011,13 +1029,13 @@ impl Engine {
             return Ok(None);
         }
 
+        let expected_seq = self.peer_handshake_seq_no;
         let iter = self
             .queue_rx
             .iter()
             .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
             .flat_map(|r| r.handshakes().iter().map(move |h| (h, r.buffer())))
-            .skip_while(|(h, _)| h.is_handled());
+            .filter(|(h, _)| !h.is_handled() && h.header.message_seq == expected_seq);
 
         let handshake = Handshake::defragment(
             iter,

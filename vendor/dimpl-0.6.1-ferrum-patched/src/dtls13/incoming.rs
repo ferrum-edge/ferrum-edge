@@ -33,6 +33,25 @@ impl Incoming {
     pub fn into_records(self) -> impl Iterator<Item = Record> {
         self.records.records.into_iter()
     }
+
+    /// Separate the records with handshake messages from the others. The caller
+    /// ensures that there are records of both kinds.
+    pub fn split_handshakes(self) -> (Incoming, Incoming) {
+        let mut handshakes = ArrayVec::new();
+        let mut others = ArrayVec::new();
+        for record in self.into_records() {
+            if record.first_handshake().is_some() {
+                handshakes.push(record);
+            } else {
+                others.push(record);
+            }
+        }
+
+        let incoming = |records| Incoming {
+            records: Box::new(Records { records }),
+        };
+        (incoming(handshakes), incoming(others))
+    }
 }
 
 impl Incoming {

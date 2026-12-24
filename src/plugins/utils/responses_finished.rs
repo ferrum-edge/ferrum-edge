@@ -19,8 +19,8 @@ use std::fmt;
 
 use super::ai_response_shapes::{
     CONTENT_PART_TEXT_MEMBERS, OutputItemField, ResponsesEventField, embedded_response_document,
-    is_responses_event, part_annotations, response_error_message, visit_annotation_texts,
-    visit_output_item_fields, visit_responses_event_fields,
+    is_responses_event, part_annotations, response_error_message, stream_error_message,
+    visit_annotation_texts, visit_output_item_fields, visit_responses_event_fields,
 };
 use super::sse::{MAX_OPENAI_STREAM_ACCUMULATORS, SseTextKind};
 use crate::fips::approved::Sha256;
@@ -86,6 +86,12 @@ impl FinishedText<'_> {
 /// Visit every text a Responses API event hands over finished. An event that
 /// carries a fragment, and a frame of another dialect, has none.
 pub fn visit_finished_texts<'a>(frame: &'a Value, visit: &mut impl FnMut(FinishedText<'a>)) {
+    push_text(
+        borrowed(stream_error_message(frame)),
+        SseTextKind::ResponsesText,
+        Place::ErrorMessage,
+        visit,
+    );
     if !is_responses_event(frame) {
         return;
     }

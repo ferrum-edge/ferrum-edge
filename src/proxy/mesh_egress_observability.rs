@@ -25,8 +25,10 @@ use super::mesh_udp_capture::{CapturedUdpOutcome, CapturedUdpOutcomeSignal};
 /// destination labels (issue #8114).
 ///
 /// It exists only once that connection's handshake verified the peer, so an
-/// attempt whose dial failed has none and labels nothing. Each attempt starts
-/// without one, so a retry never keeps an earlier attempt's peer.
+/// attempt whose dial failed, or was cancelled by a deadline, has none and
+/// labels nothing. Each attempt starts without one, so a retry never keeps an
+/// earlier attempt's peer. An attempt that ends before its request is handed to
+/// the connection labels nothing either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MeshAttemptPeer {
     transport: &'static str,
@@ -54,18 +56,10 @@ impl MeshAttemptPeer {
         })
     }
 
-    /// The attempt to `target` whose request reached a mesh connection, as a
-    /// dispatch that reports only its provenance sees it: an attempt ended
-    /// before the handoff verified nothing it could name.
-    pub(crate) fn sent(
-        target: Option<&crate::config::types::UpstreamTarget>,
-        request_on_wire: bool,
-        verified_peer: Option<&Arc<str>>,
-    ) -> Option<Self> {
-        if !request_on_wire {
-            return None;
-        }
-        Self::verified(target?, verified_peer)
+    /// The destination principal the connection proved, for a target that
+    /// declares none.
+    pub(crate) fn undeclared_principal(&self) -> Option<&Arc<str>> {
+        self.undeclared_principal.as_ref()
     }
 }
 

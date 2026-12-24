@@ -64,7 +64,7 @@ paths:
   `MONGO_INDEX_PLAN_VERSION`; old indexes are dropped only via
   `RETIRED_MONGO_INDEXES`.
 - Add unit tests under `tests/unit/config/` and update `openapi.yaml` when admin-exposed.
-- From 1.0.0 onward, env vars, config shapes, and stored DB values are compatibility surfaces: a required-field or other incompatible change needs a forward migration (for storage) and a documented deprecation path, plus release notes. No startup schema repairs/backfills outside a declared migration. Releases before 1.0.0 changed the schema in place and recreated databases.
+- From 1.0.0 onward, env vars, config shapes, and stored DB values are compatibility surfaces: a required-field or other incompatible change needs a forward migration (for storage) and a documented deprecation path, plus release notes ("Tighter validation" in `docs/support_policy.md` names the values that need no deprecation path). No startup schema repairs/backfills outside a declared migration. Releases before 1.0.0 changed the schema in place and recreated databases.
 - Check parent structs for `#[serde(deny_unknown_fields)]` before adding fields.
 - Deliberate exception to the no-legacy-shims policy (issue #7218): the
   security read paths keep tolerating pre-contract stored Consumer credential
