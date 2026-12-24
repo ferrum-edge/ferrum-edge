@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-24
+
+1.3.0 is a minor release of Ferrum Edge on the 1.x line. It fixes several
+connection problems, lowers the CPU cost of repeated tokens, large bodies and
+large configurations, and adds three settings. Read these points before you
+upgrade:
+
+- **DTLS 1.3 to backends.** Releases 1.0.0 to 1.2.1 closed every DTLS 1.3
+  session to a backend 40 seconds after it started. 1.3.0 fixes this.
+- A response that an HTTP/2 backend cuts short with `RST_STREAM(NO_ERROR)` now
+  fails instead of being passed on as complete.
+- Some messages that 1.2.1 accepted are refused: a bare LF in HTTP/1.1 trailers,
+  HTTP/1.1 response heads above 408 KiB, malformed DTLS handshake messages, a
+  DTLS 1.2 key exchange group that was not offered, and, on routes with
+  `grpc_method_router`, an HTTP/3 CORS preflight with a body behind an empty DATA
+  frame. These changes are marked **Breaking**.
+- `POST /batch` can answer `409` until an invalid `udp_rate_limiting` attachment
+  that is already stored is repaired (**Breaking**).
+- A control plane broadcasts an admin write soon after the commit. Send
+  resources that belong together in one request.
+- `jwks_auth` keeps the verified claims of repeated tokens in memory. You can
+  turn this off.
+- `ai_semantic_cache` entries in Redis are not used again after the upgrade.
+
+The new settings are `redis_local_copy_max_bytes` for `ai_semantic_cache`,
+`cache_verified_tokens` for `jwks_auth`, and the environment variable
+`FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES`.
+
+The frozen `V001` core database schema is unchanged and 1.3.0 adds no
+migrations. ConfigSync revision `12` is unchanged; the build identity becomes
+`1.3.0+configsync.r12`, so mixed `1.2.x`/`1.3.0` CP/DP peers refuse to sync and
+must be upgraded together. Consumers pair Edge `v1.3.0` with
+`contracts-edge-1.3.0`. See
+[Upgrading to 1.3.0](docs/upgrade_guide.md#upgrading-to-130) for who is affected
+and what to do.
+
 ### Added
 
 - **`ai_semantic_cache` can keep in-memory copies of entries read from Redis.**
@@ -154,13 +190,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     pool already worked this way. The reqwest client carries retries, requests
     that body plugins still work on, and all HTTP/1.1 backend requests with
     `FERRUM_POOL_HTTP1_DIRECT=false`.
-  - **Strict line ends in HTTP/1.1 trailers.** A chunked body whose trailer
-    section contains a bare LF is refused. Before, hyper read past it.
+  - **Breaking: strict line ends in HTTP/1.1 trailers.** A chunked body whose
+    trailer section contains a bare LF is refused. Before, hyper read past it.
+    End every trailer line with CRLF.
+  - **Repeated HTTP/1.1 trailer fields.** A trailer field that a message contains
+    more than once keeps all its values. Before, only the last one was kept.
   - **Oversized HTTP/1.1 request heads.** The size of the whole head, request
     line included, is checked more strictly against
     `FERRUM_MAX_HEADER_SIZE_BYTES` (at least 8 KiB). A head above it was already
     refused, with `431` or `400` depending on how it arrived. It is now more
-    often the `431` without a body.
+    often the `431` without a body. Responses from HTTP/1.1 backends and requests
+    to the Admin API have hyper's own limit of 408 KiB instead. A larger head
+    could pass there before, depending on how it arrived, and is now refused.
+    **Breaking** if you use such heads.
   - **`Content-Length` next to `Transfer-Encoding`.** When an HTTP/1.1 backend
     sends both, the response is read as chunked and `Content-Length` is no longer
     passed on.
@@ -189,8 +231,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer makes the session timer fire without a pause. Repeated messages trigger a
   resend at most once per retransmission timeout, the rest of a datagram is dropped
   after four records that do not decrypt, and a DTLS 1.2 client refuses a key
-  exchange group it did not offer. The changes are part of patch 003 of the vendored
-  copy.
+  exchange group it did not offer. **Breaking** for two kinds of peers:
+  - A DTLS 1.2 backend that picks a group outside `FERRUM_TLS_KEY_EXCHANGE_GROUPS`,
+    for example `secp384r1` with the default `X25519,secp256r1`.
+  - A DTLS client or backend that sends malformed handshake messages: extra bytes
+    at the end of a message, or an empty or malformed list in an extension that
+    the gateway reads. Both were ignored before. Such a message is now dropped, so
+    the handshake does not complete.
+
+  The changes are part of patch 003 of the vendored copy.
 - **A DTLS connection to a backend no longer fails when the backend's first
   datagrams arrive out of order.** The gateway ended the attempt when the first
   datagram it received did not tell which DTLS version the backend speaks, for
@@ -216,7 +265,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first check already refused an attachment to a TCP or HTTP proxy, so this
   closes a gap in the second check, not in the first. If the namespace already
   holds an invalid attachment, for example from a direct database edit, such a
-  batch is now refused with 409 until that is repaired.
+  batch is now refused with 409 until that is repaired. **Breaking** for such a
+  namespace; `ferrum-edge validate --backup` finds the attachment.
 - **The caches no longer serve an answer stored before an edit of how its proxy
   reaches the backend (#8232).** A global or proxy-group instance keeps its
   entries when a proxy is edited, and Redis entries outlive any reload:
@@ -253,7 +303,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - A CORS preflight with a body behind the empty frame passed as one without a
     body. On a route with `grpc_method_router`, the `cors` plugin then answered
     it instead of the `403` that a preflight with a body gets. It was not
-    forwarded to the backend.
+    forwarded to the backend. **Breaking** for a client that sends such a
+    preflight.
 
   Ferrum now skips these frames and reads on. A single empty DATA frame directly
   before the end of the body or before trailers already worked and still does.
