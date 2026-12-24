@@ -68,6 +68,7 @@ use crate::proxy::headers::{
     sanitize_backend_request_trailers, sanitize_client_response_headers_for_wire,
     strip_client_response_hop_by_hop_headers, strip_response_hop_by_hop_trailers,
 };
+use crate::proxy::mesh_egress_observability::{MeshAttempt, annotate_mesh_attempt};
 use crate::proxy::response_buffer_budget::{
     BudgetRef, ChargedRequestCollector, RequestBufferPermit, RetainRejection,
     buffered_request_body_ceiling,
@@ -11506,9 +11507,10 @@ async fn handle_h3_request(
         // deadline, a refused rotated target) records no attempt that was
         // never sent.
         let mut last_attempt_recorded = false;
-        // The mesh connection the served attempt rode (issue #8114). Only a
-        // retry can rotate onto a mesh target here, and every retry replaces it.
-        let mut final_mesh_peer = None;
+        // The served attempt, for the caller's destination labels (issue #8114).
+        // Only a retry can rotate onto a mesh target here, and every retry
+        // replaces it.
+        let mut final_mesh_attempt = MeshAttempt::default();
         let dispatch_auth = crate::proxy::request_upload_auth_deadline(
             Some(&ctx),
             state.env_config.authenticated_stream_max_lifetime_seconds,
@@ -11786,6 +11788,7 @@ async fn handle_h3_request(
                     Some(result.status),
                 );
                 last_attempt_recorded = true;
+                ctx.end_mesh_attempt();
                 // Backoff spends the route's total budget too; its expiry here
                 // is the health-neutral route timeout (#5646).
                 let delay = crate::retry::retry_delay(retry_config, attempt);
@@ -11795,6 +11798,8 @@ async fn handle_h3_request(
                         .is_err()
                     {
                         result = h3_route_backoff_timeout_result(&mut ctx);
+                        // No attempt was served, so the sample names no peer.
+                        final_mesh_attempt = MeshAttempt::default();
                         break;
                     }
                 } else {
@@ -11979,11 +11984,11 @@ async fn handle_h3_request(
                     route.attempt_timeout(),
                     &mut route_attempt_deadline,
                 );
+                final_mesh_attempt = ctx.begin_mesh_attempt(current_target.as_ref());
                 // This retry's own `otel_tracing` CLIENT span and `traceparent`
                 // (issue #5864).
                 let attempt_span = ctx.begin_backend_attempt_span(&current_url, &proxy_headers);
                 let attempt_headers = attempt_span.headers(&proxy_headers);
-                let mut mesh_peer = None;
                 let attempt_result = if let Some(target) = current_target
                     .as_deref()
                     .filter(|target| crate::proxy::target_requires_http_mesh_egress(target))
@@ -12004,7 +12009,7 @@ async fn handle_h3_request(
                         &ctx.client_ip,
                         socket_ip,
                         ctx.request_is_secure,
-                        &mut mesh_peer,
+                        &final_mesh_attempt,
                     );
                     crate::proxy::await_backend_attempt_route_deadline(
                         route.total(),
@@ -12075,7 +12080,6 @@ async fn handle_h3_request(
                     Ok(result) => result,
                     Err(expiry) => h3_route_deadline_buffered_result(&mut ctx, expiry),
                 };
-                final_mesh_peer = mesh_peer.filter(|_| result.handoff.request_on_wire());
                 last_attempt_recorded = false;
             }
 
@@ -12178,12 +12182,10 @@ async fn handle_h3_request(
         if !last_attempt_recorded {
             ctx.record_backend_attempt(h3_error_class, h3_request_on_wire, Some(response_status));
         }
-        crate::proxy::mesh_egress_observability::annotate_mesh_attempt(
-            &mut ctx,
-            final_target.as_deref(),
-            h3_error_class,
-            final_mesh_peer.as_ref(),
-        );
+        ctx.end_mesh_attempt();
+        if h3_request_on_wire {
+            annotate_mesh_attempt(&mut ctx, &final_mesh_attempt);
+        }
         // Record outcome against the final target (may differ from initial after retries).
         // `connection_error` shares the same typed body-on-wire signal as the
         // retry decision and CB above so passive-health / least-latency LB

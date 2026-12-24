@@ -244,27 +244,27 @@ impl Caller {
         self.grpc_within(None).await
     }
 
-    /// Like [`Self::grpc`], with a `grpc-timeout`.
-    async fn grpc_within(&self, timeout: Option<&str>) -> HeaderMap {
+    async fn h2c(&self) -> hyper::client::conn::http2::SendRequest<Full<Bytes>> {
         let stream = TcpStream::connect(self.http).await.expect("connect");
-        let (mut sender, connection) =
+        let (sender, connection) =
             hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
                 .await
                 .expect("h2c handshake");
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        let mut request = Request::builder()
-            .method(Method::POST)
-            .uri("http://localhost/reviews.Reviews/Get")
-            .header("content-type", "application/grpc")
-            .header("te", "trailers");
+        sender
+    }
+
+    /// Like [`Self::grpc`], with a `grpc-timeout`.
+    async fn grpc_within(&self, timeout: Option<&str>) -> HeaderMap {
+        let mut sender = self.h2c().await;
+        let mut request = grpc_request();
         if let Some(timeout) = timeout {
-            request = request.header("grpc-timeout", timeout);
+            request
+                .headers_mut()
+                .insert("grpc-timeout", timeout.parse().expect("grpc-timeout value"));
         }
-        let request = request
-            .body(Full::new(Bytes::from_static(EMPTY_MESSAGE)))
-            .expect("gRPC request");
         let response = tokio::time::timeout(DEADLINE, sender.send_request(request))
             .await
             .expect("gRPC response in time")
@@ -278,6 +278,47 @@ impl Caller {
             fields.extend(trailers.clone());
         }
         fields
+    }
+
+    /// One native gRPC call over HTTP/2 that the client cancels, unanswered, once
+    /// `moment` has come.
+    async fn cancel_grpc_after(&self, moment: impl Future<Output = ()>) {
+        let mut sender = self.h2c().await;
+        tokio::select! {
+            answer = sender.send_request(grpc_request()) => panic!("unexpected answer: {answer:?}"),
+            in_time = tokio::time::timeout(DEADLINE, moment) => in_time.expect("cancel in time"),
+        }
+    }
+
+    /// One WebSocket upgrade over HTTP/1.1 whose client disconnects, unanswered,
+    /// once `moment` has come.
+    async fn leave_websocket_after(&self, moment: impl Future<Output = ()>) {
+        let mut stream = TcpStream::connect(self.http).await.expect("connect");
+        stream
+            .write_all(
+                b"GET /chat HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+                  Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .expect("send the upgrade");
+        tokio::time::timeout(DEADLINE, moment)
+            .await
+            .expect("disconnect in time");
+    }
+
+    /// One plain GET over HTTP/2.
+    async fn get(&self) -> StatusCode {
+        let mut sender = self.h2c().await;
+        let request = Request::builder()
+            .uri("http://localhost/reviews")
+            .body(Full::new(Bytes::new()))
+            .expect("GET request");
+        tokio::time::timeout(DEADLINE, sender.send_request(request))
+            .await
+            .expect("response in time")
+            .expect("response")
+            .status()
     }
 
     /// One native gRPC call over HTTP/3.
@@ -364,6 +405,16 @@ impl Caller {
         .await
         .unwrap_or_else(|_| panic!("{requests} requests are counted: {:?}", self.series()))
     }
+}
+
+fn grpc_request() -> Request<Full<Bytes>> {
+    Request::builder()
+        .method(Method::POST)
+        .uri("http://localhost/reviews.Reviews/Get")
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(Full::new(Bytes::from_static(EMPTY_MESSAGE)))
+        .expect("gRPC request")
 }
 
 fn http3_server_tls() -> Arc<rustls::ServerConfig> {
@@ -456,26 +507,75 @@ async fn refuse_every_stream(io: impl tokio::io::AsyncRead + tokio::io::AsyncWri
     }
 }
 
-/// A verified Sidecar peer that refuses every stream.
-async fn start_refusing_sidecar_peer(server_slot: SharedSvidBundle) -> SocketAddr {
+/// What a verified Sidecar peer does with every stream it gets.
+#[derive(Clone, Copy)]
+enum StreamFate {
+    /// Leave it unanswered.
+    Hold,
+    /// Refuse it before processing it, so that the gateway may retry the call.
+    Refuse,
+    /// End it with `INTERNAL_ERROR` instead of an answer.
+    Break,
+    /// End it with `INTERNAL_ERROR` in the middle of a `200` answer.
+    BreakMidBody,
+}
+
+/// A verified Sidecar peer that treats every stream as `fate` says, and a
+/// receiver that yields once for each of them.
+async fn start_scripted_sidecar_peer(
+    server_slot: SharedSvidBundle,
+    fate: StreamFate,
+) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<()>) {
     let listener = TcpListener::bind_test("127.0.0.1:0")
         .await
-        .expect("bind refusing Sidecar peer");
+        .expect("bind scripted Sidecar peer");
     let addr = listener.local_addr().expect("listener addr");
+    let (seen, streams) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
         let inbound = build_spiffe_inbound_config(server_slot, true, Arc::new(Vec::new()))
             .expect("server config");
         let acceptor = TlsAcceptor::from(inbound);
         while let Ok((tcp, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
+            let seen = seen.clone();
             tokio::spawn(async move {
-                if let Ok(tls) = acceptor.accept(tcp).await {
-                    refuse_every_stream(tls).await;
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut builder = h2::server::Builder::new();
+                builder.enable_connect_protocol();
+                let Ok(mut h2) = builder.handshake::<_, Bytes>(tls).await else {
+                    return;
+                };
+                let mut held = Vec::new();
+                while let Some(Ok((request, mut respond))) = h2.accept().await {
+                    match fate {
+                        StreamFate::Hold => held.push((request, respond)),
+                        StreamFate::Refuse => respond.send_reset(h2::Reason::REFUSED_STREAM),
+                        StreamFate::Break => respond.send_reset(h2::Reason::INTERNAL_ERROR),
+                        StreamFate::BreakMidBody => {
+                            tokio::spawn(async move {
+                                let answer = Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-length", "64")
+                                    .body(())
+                                    .expect("partial answer");
+                                let Ok(mut body) = respond.send_response(answer, false) else {
+                                    return;
+                                };
+                                let _ = body.send_data(Bytes::from_static(b"partial"), false);
+                                // Let the head and the first bytes go out first.
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                body.send_reset(h2::Reason::INTERNAL_ERROR);
+                            });
+                        }
+                    }
+                    let _ = seen.send(());
                 }
             });
         }
     });
-    addr
+    (addr, streams)
 }
 
 /// The application behind an HBONE relay: refuses every stream.
@@ -833,7 +933,11 @@ async fn a_grpc_deadline_in_retry_backoff_names_nobody_inner() {
         "backoff": { "fixed": { "delay_ms": 60_000 } }
     });
 
-    let peer = start_refusing_sidecar_peer(Arc::clone(&files.identities.server_slot)).await;
+    let (peer, _streams) = start_scripted_sidecar_peer(
+        Arc::clone(&files.identities.server_slot),
+        StreamFate::Refuse,
+    )
+    .await;
     let http3 = Caller::start(
         "caller-backoff-h3-grpc",
         &files,
@@ -859,4 +963,155 @@ async fn a_grpc_deadline_in_retry_backoff_names_nobody_inner() {
     let fields = hbone.grpc_within(Some("2S")).await;
     assert_eq!(fields.get("grpc-status").expect("grpc-status"), "4");
     assert_none_named(&hbone.series_for(1).await);
+}
+
+/// The peer had the request and then broke the stream off. The call failed, but
+/// at a destination the connection had verified, so every frontend names it.
+#[test]
+fn a_peer_that_breaks_the_call_off_is_named_by_every_frontend() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        a_peer_that_breaks_the_call_off_is_named_by_every_frontend_inner,
+    );
+}
+
+async fn a_peer_that_breaks_the_call_off_is_named_by_every_frontend_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+    let (peer, _streams) =
+        start_scripted_sidecar_peer(Arc::clone(&files.identities.server_slot), StreamFate::Break)
+            .await;
+    let caller = Caller::start(
+        "caller-broken-off",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+        None,
+    )
+    .await;
+
+    assert!(caller.get().await.is_server_error());
+    assert!(caller.get_http3("0").await.is_server_error());
+    for fields in [caller.grpc().await, caller.grpc_http3().await] {
+        assert_ne!(fields.get("grpc-status").expect("grpc-status"), "0");
+    }
+    assert!(!caller.websocket().await);
+    assert_ne!(caller.websocket_http3().await, StatusCode::OK);
+    assert_all_name(&caller.series_for(6).await, peer_id);
+
+    // The HTTP/3 frontend collects this answer before it sends its own.
+    let (peer, _streams) = start_scripted_sidecar_peer(
+        Arc::clone(&files.identities.server_slot),
+        StreamFate::BreakMidBody,
+    )
+    .await;
+    let caller = Caller::start(
+        "caller-broken-off-mid-body",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+        None,
+    )
+    .await;
+    assert!(caller.get_http3("0").await.is_server_error());
+    assert_all_name(&caller.series_for(1).await, peer_id);
+}
+
+/// A client that gives up on a call the peer already has: its one sample names
+/// the peer, whether the handler sees the client leave (HTTP/3) or is dropped
+/// with the client's stream or connection (HTTP/2, HTTP/1.1).
+#[test]
+fn an_abandoned_call_names_the_peer_that_has_it() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        an_abandoned_call_names_the_peer_that_has_it_inner,
+    );
+}
+
+async fn an_abandoned_call_names_the_peer_that_has_it_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+    let (peer, mut streams) =
+        start_scripted_sidecar_peer(Arc::clone(&files.identities.server_slot), StreamFate::Hold)
+            .await;
+    let caller = Caller::start(
+        "caller-abandoned",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+        None,
+    )
+    .await;
+    let mut peer_has_it = async || streams.recv().await.expect("the peer is up");
+
+    caller.cancel_grpc_after(peer_has_it()).await;
+    assert_all_name(&caller.series_for(1).await, peer_id);
+
+    caller.leave_websocket_after(peer_has_it()).await;
+    assert_all_name(&caller.series_for(2).await, peer_id);
+
+    let client = Http3Client::insecure().expect("HTTP/3 client");
+    let mut call = client
+        .open_grpc_stream(&caller.http3_url())
+        .await
+        .expect("open gRPC stream");
+    call.send_message(b"").await.expect("send the message");
+    call.finish().await.expect("end the upload");
+    tokio::time::timeout(DEADLINE, peer_has_it())
+        .await
+        .expect("the peer gets the HTTP/3 call");
+    call.cancel_response_download();
+    assert_all_name(&caller.series_for(3).await, peer_id);
+}
+
+/// A client that gives up before a peer has its call, while the gateway still
+/// dials or while it waits to try again, leaves a sample that names nobody.
+#[test]
+fn an_abandoned_call_that_no_peer_has_names_nobody() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        an_abandoned_call_that_no_peer_has_names_nobody_inner,
+    );
+}
+
+async fn an_abandoned_call_that_no_peer_has_names_nobody_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+
+    let silent = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind silent peer");
+    let peer = silent.local_addr().expect("listener addr");
+    let dialling = Caller::start(
+        "caller-abandoned-dial",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+        None,
+    )
+    .await;
+    let mut dials = Vec::new();
+    dialling
+        .cancel_grpc_after(async {
+            dials.push(silent.accept().await.expect("the gateway dials the peer"));
+        })
+        .await;
+    assert_none_named(&dialling.series_for(1).await);
+
+    let (peer, mut streams) = start_scripted_sidecar_peer(
+        Arc::clone(&files.identities.server_slot),
+        StreamFate::Refuse,
+    )
+    .await;
+    let waiting = Caller::start(
+        "caller-abandoned-backoff",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+        Some(json!({
+            "max_retries": 1,
+            "backoff": { "fixed": { "delay_ms": 60_000 } }
+        })),
+    )
+    .await;
+    waiting
+        .cancel_grpc_after(async {
+            streams.recv().await.expect("the peer is up");
+            // Ample time for the refusal to put the call into its backoff.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
+        .await;
+    assert_none_named(&waiting.series_for(1).await);
 }

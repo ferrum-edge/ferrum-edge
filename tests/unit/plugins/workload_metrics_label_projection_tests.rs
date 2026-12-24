@@ -889,11 +889,13 @@ async fn the_verified_peer_never_replaces_a_declared_or_relayed_destination() {
     }
 }
 
-/// The dispatcher clears the captured peer before every retry and on every
-/// refused rotation, so a final result never names an earlier attempt's peer.
+/// The dispatcher starts a new attempt for every retry and drops the previous
+/// one on every refused rotation, so a final result never names an earlier
+/// attempt's peer.
 #[test]
 fn a_retry_never_inherits_the_previous_attempts_verified_peer() {
-    const CLEAR: &str = "final_mesh_peer_principal = None;";
+    const CLEAR: &str = "final_mesh_attempt = MeshAttempt::default();";
+    const BEGIN: &str = "final_mesh_attempt = ctx.begin_mesh_attempt(current_target.as_ref());";
     let proxy = include_str!("../../../src/proxy/mod.rs");
     let retry_loop = proxy
         .split("while retry::should_retry(retry_config, &method, &result, attempt) {")
@@ -924,5 +926,8 @@ fn a_retry_never_inherits_the_previous_attempts_verified_peer() {
     let (before_attempt, _) = retry_loop
         .split_once("let attempt_result =")
         .expect("retry dispatch");
-    assert!(before_attempt.trim_end().ends_with(CLEAR));
+    let (_, after_begin) = before_attempt
+        .rsplit_once(BEGIN)
+        .expect("every retry starts an attempt of its own");
+    assert!(!after_begin.contains("final_mesh_attempt"));
 }

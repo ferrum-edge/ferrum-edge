@@ -2706,11 +2706,10 @@ pub mod _test_support {
             &target,
             verified_peer_spiffe_id.as_ref(),
         );
-        crate::proxy::annotate_gateway_mesh_metadata(
+        crate::proxy::stamp_gateway_mesh_metadata(
             ctx,
             Some(&target),
-            Some("mtls"),
-            None,
+            "mtls",
             undeclared_principal.as_ref(),
         );
     }

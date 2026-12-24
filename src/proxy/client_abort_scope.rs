@@ -75,6 +75,7 @@ use crate::plugins::{
 use crate::proxy::ProxyState;
 use crate::proxy::client_abort::CLIENT_CLOSED_REQUEST_STATUS;
 use crate::proxy::grpc_proxy::grpc_status;
+use crate::proxy::mesh_egress_observability::annotate_mesh_attempt;
 use crate::retry::ErrorClass;
 use crate::runtime_metrics::TerminalOutcome;
 
@@ -320,7 +321,7 @@ impl ClientAbortRecord {
     fn record_terminal(
         &mut self,
         state: &ProxyState,
-        ctx: RequestContext,
+        mut ctx: RequestContext,
         cause: TerminationCause,
         counted: bool,
     ) {
@@ -340,6 +341,10 @@ impl ClientAbortRecord {
             });
             return;
         };
+        // A backend that already had the request is its destination, although the
+        // handler was dropped before it could say so.
+        let attempt = std::mem::take(&mut ctx.mesh_attempt);
+        annotate_mesh_attempt(&mut ctx, &attempt);
         let mut summary = self.terminal_summary(
             &ctx,
             cause.status(),
