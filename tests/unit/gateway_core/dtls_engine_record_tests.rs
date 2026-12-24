@@ -2522,8 +2522,10 @@ impl Cipher for PostHandshakeCipher {
                     let bytes = bytes.try_into().expect("8 bytes");
                     u64::from_be_bytes(bytes)
                 };
-                let numbers = numbers.chunks_exact(16);
-                let ack = numbers.map(|pair| (number(&pair[..8]), number(&pair[8..])));
+                let (numbers, _) = numbers.as_chunks::<16>();
+                let ack = numbers
+                    .iter()
+                    .map(|pair| (number(&pair[..8]), number(&pair[8..])));
                 SENT_ACKS.with_borrow_mut(|acks| acks.push(ack.collect()));
             }
             _ => {}
