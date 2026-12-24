@@ -198,11 +198,14 @@ struct UdpListenerWarnings {
 pub(crate) struct UdpWarningLog {
     limiter: crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter,
     pub(crate) events: AtomicU64,
+    /// Events covered by the records emitted so far.
+    reported: AtomicU64,
 }
 
 /// The accounting an emitted record carries.
 pub(crate) struct UdpWarningDue {
-    /// Events of this kind on the listener so far, including this one.
+    /// Events of this kind on the listener that this record and the earlier ones
+    /// cover: the previous record's total, plus `suppressed`, plus this event.
     pub(crate) total: u64,
     /// Events since the previous record that were counted but not logged.
     pub(crate) suppressed: u64,
@@ -210,14 +213,22 @@ pub(crate) struct UdpWarningDue {
 
 impl UdpWarningLog {
     /// Count one event. `Some` when the caller should log it.
+    ///
+    /// Reads the precise clock: only a proxy listener keeps the coarse one running,
+    /// and a DTLS server can also run without a proxy.
     pub(crate) fn on_event(&self) -> Option<UdpWarningDue> {
+        self.events.fetch_add(1, Ordering::Relaxed);
+        let suppressed = self
+            .limiter
+            .on_event(crate::socket_opts::monotonic_now_ms())?;
+        // Both numbers come from the one count that the limiter took, so events
+        // that other sessions report at the same moment cannot separate them.
+        let covered = suppressed.saturating_add(1);
         let total = self
-            .events
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        self.limiter
-            .on_event(coarse_epoch_millis())
-            .map(|suppressed| UdpWarningDue { total, suppressed })
+            .reported
+            .fetch_add(covered, Ordering::Relaxed)
+            .saturating_add(covered);
+        Some(UdpWarningDue { total, suppressed })
     }
 }
 

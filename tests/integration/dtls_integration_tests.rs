@@ -2654,6 +2654,21 @@ async fn test_frontend_dtls_oversized_datagrams_share_a_warning() {
         client.close().await;
     }
 
+    // One more in a later window, which must report everything withheld until then.
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let client = crate::scaffolding::clients::dtls::DtlsClient::connect(server_addr)
+        .await
+        .expect("DTLS handshake");
+    let (session, _) = tokio::time::timeout(Duration::from_secs(10), server.accept())
+        .await
+        .expect("accept timeout")
+        .expect("accept DTLS session");
+    session
+        .send(&oversized)
+        .await
+        .expect_err("a datagram over the limit must be refused");
+    client.close().await;
+
     let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
     let warnings: Vec<&str> = captured
         .lines()
@@ -2669,6 +2684,22 @@ async fn test_frontend_dtls_oversized_datagrams_share_a_warning() {
     ] {
         assert!(first.contains(&field), "{field}: {first}");
     }
+    let number = |line: &str, field: &str| -> usize {
+        line.split_once(field)
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("{field} is missing: {line}"))
+    };
+    let mut covered = 0;
+    for line in &warnings {
+        covered += number(line, "suppressed=") + 1;
+        assert_eq!(number(line, "drops="), covered, "{captured}");
+    }
+    assert_eq!(
+        covered,
+        SESSIONS * DATAGRAMS_PER_SESSION + 1,
+        "the record of a later window covers every drop:\n{captured}"
+    );
     // One for each second that began, and one for the partial second before it.
     let limit = since.elapsed().as_secs() as usize + 2;
     assert!(

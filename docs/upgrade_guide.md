@@ -284,7 +284,10 @@ every such value, how to find it and how to fix it.
 - **Rolling back to 1.1.1:** The database needs no change. First remove
   configuration that 1.1.1 does not know, for example the `jwks_auth` provider keys
   `allow_id_tokens`, `required_token_types` and `required_claims`. Roll back every
-  CP and DP together. On nodes with eBPF capture, follow
+  CP and DP together. A 1.1.1 data plane does not start without
+  `FERRUM_ADMIN_JWT_SECRET`: if you removed it, first give every data plane a random
+  value of at least 32 characters that no control plane uses. On nodes with eBPF
+  capture, follow
   [Downgrading below this release](#ebpf-node-agent-per-pod-capture-and-guard-survive-the-node-agent).
 
 ### At a glance
@@ -314,7 +317,7 @@ other rows are described in the [changelog](../CHANGELOG.md#120---2026-12-22).
 |---|---|---|
 | `jwks_auth` refuses OpenID Connect ID tokens **Breaking.** | clients send ID tokens as API credentials | Send access tokens, or set `providers[].allow_id_tokens: true`. Data planes on 1.1.1 refuse the new keys, so add them after the upgrade |
 | Data planes need no admin secret | your data planes hold the control plane's `FERRUM_ADMIN_JWT_SECRET` | Remove it from every data plane, then rotate it on every control plane replica |
-| `redis_key_prefix` must stay inside the namespace | namespace-bounded operators configure Redis-backed plugins | Use a prefix that starts with the namespace; review the stored prefixes after the upgrade |
+| `redis_key_prefix` must stay inside the namespace | namespace-bounded operators configure Redis-backed plugins | Omit the key, or set it to the namespace or to a value that starts with `<namespace>:`; review the stored prefixes after the upgrade |
 | [mTLS listeners do not resume sessions](#mtls-listeners-do-a-full-handshake-on-every-connection) | clients present certificates and open many short connections | Keep connections open; renew client certificates before they expire |
 | [Backend sessions end with the certificate](#backend-tls-sessions-end-with-the-server-certificate) | a backend serves an expired certificate | Renew it before the upgrade |
 | Gateway `spec.tls.frontend` validation is refused **Breaking.** | a Gateway sets `spec.tls.frontend` with a `validation` block | Remove the block (the listener then checks no client certificate), or use the gateway-wide client CA options in [frontend_tls.md](frontend_tls.md) |
@@ -350,7 +353,7 @@ other rows are described in the [changelog](../CHANGELOG.md#120---2026-12-22).
 | gRPC-Web framing from a backend ends in `INTERNAL` | a backend behind `grpc_web` answers native gRPC with gRPC-Web frames | Let the backend answer in native gRPC |
 | Oversized headers to HTTP/3 backends answer `431` | you alert on `error_class` | Add `request_header_too_large` |
 | Chargeback `received_at` is a string (#7643) | you read the sink's rows or spool files yourself | Accept a decimal string of seconds; drain old spool files as the plugin documentation describes |
-| Chargeback `spool.dir` is checked (#7660) | `spool.dir` starts with `.` or contains `..` | Use an absolute path or a plain relative path |
+| Chargeback `spool.dir` is checked (#7660) | `spool.dir` starts with `./`, or has a `..` component, also in an absolute path | Remove the leading `./` and write the path without `..` |
 | Query string in `clickhouse.url` is deprecated (#7660) | your `clickhouse.url` has `?` or `#` | Move the settings to `clickhouse.insert_query_params` |
 | Custom plugins | you build custom plugins | Rebuild against 1.2.0. A new warning at startup names each request-phase plugin that gRPC or WebSocket requests skip; see [CUSTOM_PLUGINS.md](../CUSTOM_PLUGINS.md) |
 
@@ -395,7 +398,7 @@ other rows are described in the [changelog](../CHANGELOG.md#120---2026-12-22).
 
 | Change | You are affected if | What to do |
 |---|---|---|
-| [Conflicting routes are refused](#conflicting-kubernetes-routes-are-refused-instead-of-published-8052) **Breaking.** | two routes claim one host and path, or one port | After the upgrade look for `Accepted=False` and `FerrumAccepted=False`; separate the routes |
+| [Conflicting routes are refused](#conflicting-kubernetes-routes-are-refused-instead-of-published-8052) **Breaking.** | two routes claim one host and path, or one port | After the upgrade look for `Accepted=False` and `FerrumAccepted=False`, and for `Conflicted=True` on TCPRoutes and UDPRoutes; separate the routes |
 | [Oversized routes are refused one by one](#per-route-admission-for-oversized-kubernetes-route-expansions-and-dispatch-configs) | a route has more than 1000 targets, a path above 500 bytes, or very many rules | Split the route |
 | [Routes with invalid values are refused one by one](#kubernetes-routes-with-values-the-data-plane-refuses-are-refused-one-by-one) | a redirect, rewrite, CORS or header filter has an unusual value | Correct the value the condition names |
 | [Status `NamespaceHeld`](#kubernetes-status-reports-a-namespace-the-controller-did-not-publish-8102) | automation waits for `Programmed` or `FerrumAccepted` | Fix the resource named in the control plane's log |
@@ -425,7 +428,7 @@ other rows are described in the [changelog](../CHANGELOG.md#120---2026-12-22).
 | [ServiceWaypoint bindings need a class](#servicewaypoint-bindings-without-a-class-refuse-enforcing-gatewayclass-policies) | an enforcing policy targets a `GatewayClass` | Record the class on each binding before you upgrade the control plane |
 | [TCP and TLS routes stay in their namespace](#tcp-and-tls-virtualservice-routes-apply-in-their-own-namespace) **Breaking.** | a VirtualService with `tcp[]` or `tls[]` serves clients in other namespaces | Add a VirtualService in each client namespace |
 | [The Istio Gateway decides about TCP and TLS routes](#an-istio-gateway-decides-which-tcp-and-tls-routes-its-data-planes-serve) **Breaking.** | `tcp[]` or `tls[]` routes name a gateway | Declare the port and hosts in the Gateway; extend self-managed RBAC first |
-| [The oldest ServiceEntry owns a host](#the-oldest-serviceentry-supplies-a-contested-external-host) | namespaces declare the same external host | Keep one entry per host, or restrict `exportTo` |
+| [One ServiceEntry owns a host](#the-oldest-serviceentry-supplies-a-contested-external-host): the gateway's namespace first, then the root namespace, then the oldest | namespaces declare the same external host | Keep one entry per host, or restrict `exportTo` |
 | [Trust-domain aliases form one set](#trust-domain-aliases-apply-only-between-equivalent-trust-domains) | you set `FERRUM_MESH_TRUST_DOMAIN_ALIASES` | List every trust domain of your own mesh |
 | [Mesh DNS keeps names in their namespace](#mesh-dns-answers-a-services-name-only-from-its-own-namespace) | a ServiceEntry declares a cluster name of another namespace | Declare it in that namespace or in the mesh root namespace |
 | [Invalid mesh objects are refused one by one](#invalid-mesh-objects-are-refused-one-by-one) | you use Istio resources | After the upgrade look for `FerrumAccepted=False` |
@@ -2050,7 +2053,9 @@ reports the refusal in its status, and the namespace's data planes apply
 changes again.
 
 **How to check.** Look for VirtualServices and routes that report
-`FerrumAccepted=False` or `Accepted=False` after the upgrade, and for CP
+`FerrumAccepted=False` or `Accepted=False` after the upgrade, for TCPRoutes and
+UDPRoutes that report `Conflicted=True` (they can stay `Accepted=True`; one that
+lost all its listeners also has `Programmed=False` / `Conflicted`), and for CP
 errors containing `Kubernetes configuration rejected for namespace`.
 
 **How to fix.** Give the newer resource a distinct host, path or port, merge

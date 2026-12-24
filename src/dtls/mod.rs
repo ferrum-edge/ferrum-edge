@@ -3800,7 +3800,7 @@ impl DtlsServer {
                         &handshake_timeout_warn,
                         &handshake_timeouts,
                         peer_addr,
-                        crate::proxy::udp_proxy::coarse_epoch_millis(),
+                        crate::socket_opts::monotonic_now_ms(),
                     );
                     break;
                 }
@@ -3985,7 +3985,7 @@ impl DtlsServer {
                             &handshake_timeout_warn,
                             &handshake_timeouts,
                             peer_addr,
-                            crate::proxy::udp_proxy::coarse_epoch_millis(),
+                            crate::socket_opts::monotonic_now_ms(),
                         );
                         break;
                     }
