@@ -1295,7 +1295,7 @@
       "docs_path": "docs/upstream-hyper-patches/014-h2-parked-request-outcome/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "hyper 1.13.0 (hyperium/hyper#4275) fails a request that waits for a free HTTP/2 stream when its connection ends, and reports a graceful end as canceled. The request was already handed to h2, which writes its HEADERS as soon as a slot frees, possibly before hyper's dispatch task runs again, while Ferrum reads hyper::Error::is_canceled() as proof that nothing reached the backend and may then send the request again whatever its method. ClientTask::parked_request_error polls the stream's response future instead, so the error is the stream's own: a transport failure, a GOAWAY that excludes the stream, or CANCEL when nothing is known.",
+      "reason": "hyper 1.13.0 (hyperium/hyper#4275) fails a request that waits for a free HTTP/2 stream when its connection ends, and reports a graceful end as canceled. The request was already handed to h2, which writes its HEADERS as soon as a slot frees, possibly before hyper's dispatch task runs again, while Ferrum reads hyper::Error::is_canceled() as proof that nothing reached the backend and may then send the request again whatever its method. hyper also reports the connection's GOAWAY for a request it has just handed over, which reqwest reads as the same proof. ClientTask::settle_handed_off polls the stream's response future instead, so the outcome is the stream's own: its response, a transport failure, a GOAWAY that excludes the stream, or CANCEL when nothing is known.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/hyper",

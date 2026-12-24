@@ -792,6 +792,18 @@ pub fn classify_grpc_proxy_error(e: &crate::proxy::grpc_proxy::GrpcProxyError) -
                 // variant is excluded from `retry_on_connect_failure` regardless
                 // of the class.
                 GrpcBackendUnavailableKind::BackendRequest => ErrorClass::ConnectionReset,
+                // The same class as [`classify_body_error`] gives this reset
+                // when the response is streamed.
+                GrpcBackendUnavailableKind::ResponseBody => {
+                    let source = source
+                        .as_deref()
+                        .map(|source| source as &(dyn StdError + 'static));
+                    if backend_h2_reset_in_chain(source, true) {
+                        ErrorClass::ProtocolError
+                    } else {
+                        ErrorClass::ConnectionReset
+                    }
+                }
                 // A buffered/replayable request was never dispatched (hyper
                 // `is_canceled`) or explicitly rejected without application
                 // processing (typed RFC 9113 NACK). Both are pre-wire pool

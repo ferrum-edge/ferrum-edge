@@ -38,29 +38,38 @@ Ferrum maps `is_canceled()` on a pooled HTTP/2 connection to
 whatever the request's method (`retry_on_connect_failure`), so a wrong claim can
 send one non-idempotent request twice.
 
+hyper asks h2 a second question right after the handoff, in the same poll: whether
+the connection takes more requests. If the connection has ended in between, hyper
+fails the request with the connection's error. A graceful `GOAWAY` is then reported
+for a request that it does not exclude and that the peer may have processed. reqwest
+sends such a request again on its own, whatever Ferrum's retry settings are.
+
 ## Patch
 
 [`hyper-h2-parked-request-outcome.patch`](hyper-h2-parked-request-outcome.patch)
 applies after patches 001–009. It changes only `src/proto/h2/client.rs`.
 
-`ClientTask::parked_request_error` decides the error of the parked request:
+`ClientTask::settle_handed_off` settles a request that h2 already holds when the
+connection stops taking requests: a parked one, and one that was handed over in the
+same poll. It polls the stream's `ResponseFuture` once:
 
-1. A keep-alive ping timeout stays the timeout error, as upstream has it.
-2. Otherwise it polls the stream's `ResponseFuture` once. If the stream has
-   failed, that `h2::Error` is the answer. A lost transport stays an I/O error,
-   and a `GOAWAY` whose last stream ID excludes the stream stays a remote
-   `GOAWAY`, which is real proof that the peer did not process it. Ferrum reads
-   exactly that proof in `retry::error_chain_is_protocol_nack`.
-3. If the stream has no outcome, the request is reported as
+1. If the response is there, the request goes on as usual and the caller gets it.
+2. After a keep-alive ping timeout, the error is that timeout, as upstream has it.
+3. If the stream has failed, that `h2::Error` is the answer. A lost transport stays
+   an I/O error, and a `GOAWAY` whose last stream ID excludes the stream stays a
+   remote `GOAWAY`, which is real proof that the peer did not process it. Ferrum
+   reads exactly that proof in `retry::error_chain_is_protocol_nack`.
+4. If the stream has no outcome, the request is reported as
    `h2::Error` with reason `CANCEL`: dropping its handles cancels the stream,
    whether or not it was opened.
 
-None of these is `is_canceled()`. A request that is still in the dispatch channel
+None of these is `is_canceled()`, and none is the connection's `GOAWAY` unless it
+excludes the stream. A request that is still in the dispatch channel
 when the connection ends never reached h2 and still fails as canceled, with the
 request handed back ([hyperium/hyper#4242](https://github.com/hyperium/hyper/pull/4242)).
 
-No cost on the request path: the method runs only when a connection ends with a
-request parked.
+The method runs only when a connection ends. On the request path, the patch adds one
+empty `Option<Box<…>>` to the response future.
 
 ## Regression coverage
 
@@ -69,6 +78,11 @@ request parked.
   - `a_lost_transport_is_reported_as_one`
   - `a_goaway_that_excludes_the_stream_is_reported_as_a_refusal`
   - `a_goaway_that_does_not_exclude_the_stream_proves_nothing`
+
+  Two more tests stop the dispatch task right after the handoff, until the client has
+  read a `GOAWAY` that includes the stream:
+  - `a_goaway_right_after_the_handoff_proves_nothing`
+  - `a_response_that_arrived_before_the_goaway_is_delivered`
 - `h2_request_waiting_for_a_stream_slot_is_not_reported_as_unsent` in
   `tests/unit/gateway_core/h2_dispatch_close_tests.rs` checks that Ferrum
   classifies such a request as one that may have reached the backend.

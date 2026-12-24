@@ -1,32 +1,88 @@
 diff --git a/src/proto/h2/client.rs b/src/proto/h2/client.rs
-index 0417d4c1c2..908f3baed8 100644
+index 0417d4c1c2..cd33882e3b 100644
 --- a/src/proto/h2/client.rs
 +++ b/src/proto/h2/client.rs
-@@ -750,32 +750,47 @@ where
+@@ -13,7 +13,7 @@ use futures_channel::mpsc::{Receiver, Sender};
+ use futures_channel::{mpsc, oneshot};
+ use futures_core::{ready, FusedFuture, FusedStream, Stream};
+ use h2::client::{Builder, Connection, SendRequest};
+-use h2::SendStream;
++use h2::{RecvStream, SendStream};
+ use http::{Method, StatusCode};
+ use pin_project_lite::pin_project;
+ 
+@@ -421,6 +421,8 @@ where
+     is_head: bool,
+     eos: bool,
+     fut: ResponseFuture,
++    // FERRUM PATCH 014: the response, if `fut` has already returned it.
++    response: Option<Box<Response<RecvStream>>>,
+     body_tx: SendStream<SendBuf<B::Data>>,
+     body: B,
+     cb: Callback<Request<B>, Response<IncomingBody>>,
+@@ -617,6 +619,7 @@ where
+             send_when: SendWhen {
+                 when: ResponseFutMap {
+                     fut: f.fut,
++                    response: f.response,
+                     is_head: f.is_head,
+                     ping: Some(ping),
+                     send_stream: Some(send_stream),
+@@ -637,6 +640,8 @@ pin_project! {
+     {
+         #[pin]
+         fut: ResponseFuture,
++        // FERRUM PATCH 014: the response, if `fut` has already returned it.
++        response: Option<Box<Response<RecvStream>>>,
+         is_head: bool,
+         ping: Option<Recorder>,
+         #[pin]
+@@ -665,7 +670,10 @@ where
+     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+         let mut this = self.as_mut().project();
+ 
+-        let result = ready!(this.fut.poll(cx));
++        let result = match this.response.take() {
++            Some(response) => Ok(*response),
++            None => ready!(this.fut.poll(cx)),
++        };
+ 
+         let ping = this.ping.take().expect("Future polled twice");
+         let send_stream = this.send_stream.take().expect("Future polled twice");
+@@ -750,32 +758,52 @@ where
      E: Http2ClientConnExec<B, T> + Clone + Unpin,
      T: Read + Write + Unpin,
  {
-+    /// FERRUM PATCH 014: the error of a request parked in `fut_ctx` when its
-+    /// connection ends.
++    /// FERRUM PATCH 014: settles a request that h2 already holds when its
++    /// connection stops taking requests.
 +    ///
-+    /// The request was already handed to h2, which writes its HEADERS as soon
-+    /// as a stream slot frees up, possibly before this task is polled again.
-+    /// So it must not be reported as canceled: a caller reads that as proof
-+    /// that the peer never saw the request and may send it again. The stream's
-+    /// own outcome says what is known, including the one real proof, a
++    /// h2 writes the request's HEADERS as soon as a stream slot frees up,
++    /// possibly before this task runs again. So neither a canceled error nor
++    /// the connection's own error may be reported for it: a caller reads the
++    /// first, and a graceful `GOAWAY`, as proof that the peer did not process
++    /// the request, and may send it again. The stream's own outcome says what
++    /// is known: the response, or an error that includes the one real proof, a
 +    /// `GOAWAY` whose last stream ID excludes this stream.
-+    fn parked_request_error(&self, mut fut: ResponseFuture, cx: &mut Context<'_>) -> crate::Error {
-+        if let Err(timed_out) = self.ping.ensure_not_timed_out() {
-+            return timed_out;
-+        }
-+        match Pin::new(&mut fut).poll(cx) {
++    fn settle_handed_off(&mut self, mut f: FutCtx<B>, cx: &mut Context<'_>) {
++        let outcome = match Pin::new(&mut f.fut).poll(cx) {
++            Poll::Ready(Ok(response)) => {
++                f.response = Some(Box::new(response));
++                self.poll_pipe(f, cx);
++                return;
++            }
 +            Poll::Ready(Err(err)) => crate::Error::new_h2(err),
 +            // The peer stopped taking new streams without refusing this one.
 +            // Dropping its handles cancels it, whether or not it was opened.
-+            Poll::Ready(Ok(_)) | Poll::Pending => {
-+                crate::Error::new_h2(::h2::Error::from(::h2::Reason::CANCEL))
-+            }
-+        }
++            Poll::Pending => crate::Error::new_h2(::h2::Error::from(::h2::Reason::CANCEL)),
++        };
++        let error = match self.ping.ensure_not_timed_out() {
++            Ok(()) => outcome,
++            Err(timed_out) => timed_out,
++        };
++        f.cb.send(Err(TrySendError {
++            error,
++            message: None,
++        }));
 +    }
 +
      fn poll_dispatch(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<Dispatched>> {
@@ -40,9 +96,10 @@ index 0417d4c1c2..908f3baed8 100644
 -                    // stream to open. Fail it here with the connection
 -                    // error instead of letting it fall through to
 -                    // Callback::drop, which reports a misleading
-+                    // stream to open. Fail it here instead of letting it fall
-+                    // through to Callback::drop, which reports a misleading
-                     // DispatchGone user error.
+-                    // DispatchGone user error.
++                    // stream to open. Settle it here instead of letting it
++                    // fall through to Callback::drop, which reports a
++                    // misleading DispatchGone user error.
                      if let Some(f) = self.fut_ctx.take() {
 -                        let cb_err = if graceful {
 -                            crate::Error::new_canceled().with("connection closed")
@@ -52,31 +109,77 @@ index 0417d4c1c2..908f3baed8 100644
 -                                None => crate::Error::new_canceled().with("connection closed"),
 -                            }
 -                        };
-+                        let error = self.parked_request_error(f.fut, cx);
-                         f.cb.send(Err(TrySendError {
+-                        f.cb.send(Err(TrySendError {
 -                            error: cb_err,
-+                            error,
-                             message: None,
-                         }));
+-                            message: None,
+-                        }));
++                        self.settle_handed_off(f, cx);
                      }
 +                    self.ping.ensure_not_timed_out()?;
 +                    let graceful = err.reason() == Some(::h2::Reason::NO_ERROR);
                      return if graceful {
                          trace!("connection gracefully shutdown");
                          Poll::Ready(Ok(Dispatched::Shutdown))
-@@ -984,3 +999,154 @@ mod ferrum_client_conn_task_box_tests {
+@@ -852,6 +880,11 @@ where
+                         .remove::<crate::ext::Http2BodyDeadline>()
+                         .filter(|_| !matches!(self.timer, Time::Empty));
+ 
++                    #[cfg(test)]
++                    let pause = req
++                        .extensions_mut()
++                        .remove::<ferrum_parked_request_tests::HandOffPause>();
++
+                     let (fut, body_tx) = match self.h2_tx.send_request(req, !is_connect && eos) {
+                         Ok(ok) => ok,
+                         Err(err) => {
+@@ -864,11 +897,17 @@ where
+                         }
+                     };
+ 
++                    #[cfg(test)]
++                    if let Some(pause) = pause {
++                        pause.wait();
++                    }
++
+                     let f = FutCtx {
+                         is_connect,
+                         is_head,
+                         eos,
+                         fut,
++                        response: None,
+                         body_tx,
+                         body,
+                         cb,
+@@ -886,11 +925,10 @@ where
+                             return Poll::Pending;
+                         }
+                         Poll::Ready(Ok(())) => (),
+-                        Poll::Ready(Err(err)) => {
+-                            f.cb.send(Err(TrySendError {
+-                                error: crate::Error::new_h2(err),
+-                                message: None,
+-                            }));
++                        Poll::Ready(Err(_)) => {
++                            // FERRUM PATCH 014: the connection's error says
++                            // nothing about a request that h2 already holds.
++                            self.settle_handed_off(f, cx);
+                             continue;
+                         }
+                     }
+@@ -984,3 +1022,253 @@ mod ferrum_client_conn_task_box_tests {
          );
      }
  }
 +
 +#[cfg(test)]
 +mod ferrum_parked_request_tests {
-+    //! FERRUM PATCH 014: a request waiting for a stream slot when its
-+    //! connection ends fails with its own stream's outcome. It was already
-+    //! handed to h2, so it is never reported as canceled.
++    //! FERRUM PATCH 014: a request that h2 already holds when its connection
++    //! stops taking requests gets its own stream's outcome. It is never
++    //! reported as canceled or with the connection's error.
 +    use std::error::Error as _;
 +    use std::future::{poll_fn, Future};
 +    use std::pin::pin;
++    use std::sync::{mpsc, Arc, Mutex};
 +    use std::task::Poll;
 +    use std::time::Duration;
 +
@@ -217,5 +320,103 @@ index 0417d4c1c2..908f3baed8 100644
 +        let source = source::<h2::Error>(&err);
 +        assert!(!source.is_go_away() && !source.is_remote(), "{err:?}");
 +        assert_eq!(source.reason(), Some(h2::Reason::CANCEL));
++    }
++
++    /// A request extension that stops the dispatch task right after it handed
++    /// the request to h2, until the test lets it go on.
++    #[derive(Clone)]
++    pub(super) struct HandOffPause(Arc<Mutex<mpsc::Receiver<()>>>);
++
++    impl HandOffPause {
++        pub(super) fn wait(self) {
++            tokio::task::block_in_place(|| {
++                self.0
++                    .lock()
++                    .expect("only the dispatch task waits")
++                    .recv_timeout(WAIT)
++                    .expect("the peer lets the dispatch task go on");
++            });
++        }
++    }
++
++    /// Sends a ping and drives `conn` until the client has answered it, which
++    /// it does after it has read everything `conn` wrote before the ping.
++    async fn round_trip(
++        conn: &mut h2::server::Connection<tokio::io::DuplexStream, Bytes>,
++        ping: &mut h2::PingPong,
++    ) {
++        ping.send_ping(h2::Ping::opaque())
++            .expect("one ping at a time");
++        poll_fn(|cx| {
++            let _ = conn.poll_closed(cx);
++            ping.poll_pong(cx)
++        })
++        .await
++        .expect("the client answers the ping");
++    }
++
++    /// The outcome of a request whose dispatch task was stopped right after
++    /// the handoff to h2. Meanwhile the peer got the request, answered it if
++    /// `answer` is set, and sent `GOAWAY(NO_ERROR)` frames that include it.
++    async fn outcome_after_a_goaway(
++        answer: bool,
++    ) -> crate::Result<http::Response<crate::body::Incoming>> {
++        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
++        let (go_on, paused) = mpsc::channel();
++        tokio::spawn(async move {
++            let mut conn = h2::server::handshake(server_io)
++                .await
++                .expect("server handshake");
++            let mut ping = conn.ping_pong().expect("the first call");
++            let (_request, mut respond) =
++                conn.accept().await.expect("a request").expect("accepted");
++            // The stream stays open, or h2 would close the idle connection
++            // before the client has answered the second ping.
++            let _body = answer.then(|| {
++                let response = http::Response::builder()
++                    .status(http::StatusCode::ACCEPTED)
++                    .body(())
++                    .expect("response");
++                respond.send_response(response, false).expect("answer")
++            });
++            round_trip(&mut conn, &mut ping).await;
++            conn.graceful_shutdown();
++            round_trip(&mut conn, &mut ping).await;
++            go_on.send(()).expect("the dispatch task waits");
++            let _ = poll_fn(|cx| conn.poll_closed(cx)).await;
++        });
++
++        let (mut sender, conn) = crate::client::conn::http2::Builder::new(TokioExecutor)
++            .handshake::<_, Empty<Bytes>>(Compat::new(client_io))
++            .await
++            .expect("client handshake");
++        tokio::spawn(async move {
++            let _ = conn.await;
++        });
++        let request = http::Request::post("http://t/")
++            .extension(HandOffPause(Arc::new(Mutex::new(paused))))
++            .body(Empty::<Bytes>::new())
++            .expect("request");
++        tokio::time::timeout(2 * WAIT, sender.send_request(request))
++            .await
++            .expect("the request has an outcome")
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_goaway_right_after_the_handoff_proves_nothing() {
++        let err = outcome_after_a_goaway(false)
++            .await
++            .expect_err("the connection takes no more requests");
++        let source = source::<h2::Error>(&err);
++        assert!(!source.is_go_away() && !source.is_remote(), "{err:?}");
++        assert_eq!(source.reason(), Some(h2::Reason::CANCEL));
++    }
++
++    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++    async fn a_response_that_arrived_before_the_goaway_is_delivered() {
++        let response = outcome_after_a_goaway(true)
++            .await
++            .expect("the peer answered before it closed");
++        assert_eq!(response.status(), http::StatusCode::ACCEPTED);
 +    }
 +}

@@ -717,10 +717,12 @@ fn test_grpc_kind_is_connect_class_partitions_correctly() {
     }
     // Post-wire: retry loops must EXCLUDE this from the connect-failure
     // matcher so retry_on_methods governs replay decisions.
-    assert!(
-        !K::BackendRequest.is_connect_class(),
-        "BackendRequest is post-handshake — must not be a connect-class kind"
-    );
+    for kind in [K::BackendRequest, K::ResponseBody] {
+        assert!(
+            !kind.is_connect_class(),
+            "{kind:?} is post-handshake — must not be a connect-class kind"
+        );
+    }
 }
 
 #[test]
@@ -748,6 +750,7 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
         K::ProtocolUnproven,
         K::InvalidServerName,
         K::BackendRequest,
+        K::ResponseBody,
         K::DispatchCanceled,
         K::ProtocolNack,
         K::MaxConnections,
@@ -765,6 +768,7 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
             | K::ProtocolUnproven
             | K::InvalidServerName
             | K::BackendRequest
+            | K::ResponseBody
             | K::DispatchCanceled
             | K::ProtocolNack
             | K::TrustWithdrawn
@@ -1335,6 +1339,18 @@ mod h2_body_reset_classification {
             let (class, disconnected) = classify_body_error(&*boxed);
             assert_eq!(class, ErrorClass::ProtocolError, "{reason:?}");
             assert!(!disconnected, "{reason:?}");
+
+            // And as the error of a buffered native gRPC response.
+            let buffered = GrpcProxyError::BackendUnavailable {
+                kind: ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind::ResponseBody,
+                message: "reading the response body".to_string(),
+                source: Some(boxed),
+            };
+            assert_eq!(
+                classify_grpc_proxy_error(&buffered),
+                ErrorClass::ProtocolError,
+                "{reason:?}"
+            );
         }
     }
 

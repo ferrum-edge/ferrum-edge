@@ -3269,6 +3269,12 @@ pub enum GrpcBackendUnavailableKind {
     /// `request_reached_wire` returns true and the connect-failure retry
     /// path does not replay non-idempotent POSTs across the same stream.
     BackendRequest,
+    /// The response headers arrived, but reading the buffered response body
+    /// failed. Post-wire like [`Self::BackendRequest`]. Maps to
+    /// [`crate::retry::ErrorClass::ProtocolError`] when the backend ended the
+    /// stream with `RST_STREAM` or `GOAWAY`, as for a streamed response, and to
+    /// [`crate::retry::ErrorClass::ConnectionReset`] otherwise.
+    ResponseBody,
     /// A pooled H2 `send_request` failed with hyper `is_canceled() == true`
     /// while the outbound body was still fully buffered and replayable.
     /// hyper's contract for that flag is that the request was **never
@@ -3315,7 +3321,8 @@ impl GrpcBackendUnavailableKind {
     ///
     /// Returns `false` for [`Self::BackendRequest`], which is emitted
     /// post-handshake from `send_request().await` and may have committed the
-    /// request headers / body bytes to the wire. The outer gRPC retry loops
+    /// request headers / body bytes to the wire, and for
+    /// [`Self::ResponseBody`], which follows it. The outer gRPC retry loops
     /// match on this predicate so `retry_on_connect_failure` doesn't bypass
     /// `retry_on_methods` for post-wire failures.
     pub fn is_connect_class(self) -> bool {
@@ -3335,7 +3342,7 @@ impl GrpcBackendUnavailableKind {
             // `retry_on_connect_failure` may rotate to another LB target (with
             // its own admission lane) — the same posture the raw-TCP path takes.
             | Self::MaxConnections => true,
-            Self::BackendRequest => false,
+            Self::BackendRequest | Self::ResponseBody => false,
         }
     }
 }
@@ -8139,7 +8146,7 @@ pub(crate) async fn proxy_grpc_request_core(
                     }
                     warn_sampled!("gRPC: error reading backend response frame: {}", e);
                     return Err(GrpcProxyError::backend_unavailable_with_source(
-                        GrpcBackendUnavailableKind::BackendRequest,
+                        GrpcBackendUnavailableKind::ResponseBody,
                         format!("Error reading backend response body: {}", e),
                         e,
                     ));
