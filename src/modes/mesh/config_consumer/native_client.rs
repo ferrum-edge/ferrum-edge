@@ -14,9 +14,9 @@ use super::native_tls::{
 };
 use super::stream_lifecycle::{
     MeshConfigStreamCredential, MeshStreamAttachment, MeshStreamAttempt, MeshStreamAttemptProgress,
-    MeshStreamConnectError, MeshStreamRetirement, MeshStreamTimings, MeshStreamTracker,
-    configure_mesh_config_stream_endpoint, connect_mesh_config_stream,
-    reconnect_backoff_after_attempt,
+    MeshStreamConnectError, MeshStreamEstablished, MeshStreamRetirement, MeshStreamTimings,
+    MeshStreamTracker, configure_mesh_config_stream_endpoint, connect_mesh_config_stream,
+    reconnect_backoff_after_attempt, wait_to_retry_primary,
 };
 use super::update_validation::{
     MeshUpdateConsumer, MeshUpdateExpectation, MeshUpdateRejection, validate_mesh_config_update,
@@ -259,7 +259,7 @@ pub async fn start_native_mesh_client_with_shutdown(
         tracker.set_endpoint_index(current_cp_index);
         let should_retry_primary = is_fallback && config.primary_retry_secs > 0;
         let mut delivered_usable_state = false;
-        let mut stream_established = false;
+        let stream_established = MeshStreamEstablished::default();
         let mut force_primary = false;
         // Shutdown is recorded as an intentional retirement rather than an
         // unobserved `return`, so `/metrics` distinguishes a clean stop from a
@@ -280,10 +280,11 @@ pub async fn start_native_mesh_client_with_shutdown(
                     MeshStreamAttemptProgress {
                         tracker: &mut tracker,
                         delivered_usable_state: &mut delivered_usable_state,
-                        stream_established: &mut stream_established,
+                        stream_established: &stream_established,
                     },
                 ) => result,
-                _ = wait_for_first_slice_then_primary_retry(
+                _ = wait_to_retry_primary(
+                    &stream_established,
                     state.clone(),
                     Duration::from_secs(config.primary_retry_secs),
                 ) => {
@@ -313,7 +314,7 @@ pub async fn start_native_mesh_client_with_shutdown(
                     MeshStreamAttemptProgress {
                         tracker: &mut tracker,
                         delivered_usable_state: &mut delivered_usable_state,
-                        stream_established: &mut stream_established,
+                        stream_established: &stream_established,
                     },
                 ) => result,
                 _ = wait_for_shutdown(&mut stream_shutdown_rx) => {
@@ -388,7 +389,8 @@ pub async fn start_native_mesh_client_with_shutdown(
                     .downcast_ref::<tonic::Status>()
                     .map(tonic::Status::code)
                     .filter(|code| {
-                        !stream_established && subscribe_status_is_credential_refusal(*code)
+                        !stream_established.is_set()
+                            && subscribe_status_is_credential_refusal(*code)
                     });
                 if let Some(code) = auth_refusal {
                     error!(
@@ -422,7 +424,7 @@ pub async fn start_native_mesh_client_with_shutdown(
                     // detects a blackhole). It is observed, never assumed.
                     MeshStreamAttempt::TransportFailure {
                         delivered_usable_state,
-                        after_established: stream_established,
+                        after_established: stream_established.is_set(),
                     }
                 };
                 // Keep the live native mTLS classifier's closed-set
@@ -621,7 +623,7 @@ async fn connect_mesh_subscribe(
     // The streaming RPC is open: that is what `/health` means by `connected`,
     // and it is also the observation that lets a later transport failure be
     // attributed to an ESTABLISHED stream rather than to a dial refusal.
-    *stream_established = true;
+    stream_established.set();
     tracker.set_attachment(MeshStreamAttachment::Established);
     state.set_config_stream_status(tracker.status(state.has_first_slice()));
 
@@ -917,11 +919,6 @@ fn status_report_deadline_exceeded() -> tonic::Status {
     )
 }
 
-async fn wait_for_first_slice_then_primary_retry(state: MeshRuntimeState, interval: Duration) {
-    state.wait_for_first_slice().await;
-    tokio::time::sleep(interval).await;
-}
-
 /// Applies native `MeshSubscribe` updates into the shared mesh runtime state.
 ///
 /// The consumer carries the subscription context the CP was asked to serve, so
@@ -1145,29 +1142,36 @@ mod tests {
             .expect("current ferrum_version should be compatible");
     }
 
-    #[tokio::test]
-    async fn primary_retry_waits_until_first_slice_on_fallback_stream() {
-        let state = MeshRuntimeState::new();
-        let retry = tokio::spawn(wait_for_first_slice_then_primary_retry(
-            state.clone(),
-            Duration::from_millis(1),
-        ));
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(
-            !retry.is_finished(),
-            "timer must not run before the first slice arrives"
-        );
-
-        state.install_slice(MeshSlice {
+    #[tokio::test(start_paused = true)]
+    async fn primary_retry_waits_for_an_open_stream_and_a_first_slice() {
+        let interval = Duration::from_secs(5);
+        let slice = || MeshSlice {
             version: "first".to_string(),
             ..MeshSlice::default()
-        });
+        };
+        for slice_first in [true, false] {
+            let state = MeshRuntimeState::new();
+            let established = MeshStreamEstablished::default();
+            let retry = wait_to_retry_primary(&established, state.clone(), interval);
+            tokio::pin!(retry);
 
-        tokio::time::timeout(Duration::from_secs(1), retry)
-            .await
-            .expect("primary retry wait should complete after first slice")
-            .expect("primary retry wait task should join");
+            for second in [false, true] {
+                assert!(
+                    tokio::time::timeout(interval * 10, &mut retry)
+                        .await
+                        .is_err(),
+                    "slice first: {slice_first}, one done: {second}: the timer must wait for both"
+                );
+                if slice_first != second {
+                    state.install_slice(slice());
+                } else {
+                    established.set();
+                }
+            }
+            let both_ready = tokio::time::Instant::now();
+            retry.await;
+            assert!(both_ready.elapsed() >= interval);
+        }
     }
 
     #[test]

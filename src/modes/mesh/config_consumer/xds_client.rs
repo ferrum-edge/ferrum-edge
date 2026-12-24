@@ -18,9 +18,9 @@ use super::pending_generation::{
 };
 use super::stream_lifecycle::{
     MeshConfigStreamCredential, MeshStreamAttachment, MeshStreamAttempt, MeshStreamAttemptProgress,
-    MeshStreamConnectError, MeshStreamRetirement, MeshStreamTimings, MeshStreamTracker,
-    configure_mesh_config_stream_endpoint, connect_mesh_config_stream,
-    reconnect_backoff_after_attempt,
+    MeshStreamConnectError, MeshStreamEstablished, MeshStreamRetirement, MeshStreamTimings,
+    MeshStreamTracker, configure_mesh_config_stream_endpoint, connect_mesh_config_stream,
+    reconnect_backoff_after_attempt, wait_to_retry_primary,
 };
 use crate::grpc::dp_client::{DpGrpcTlsConfig, DpGrpcTlsReload, GrpcJwtSecret};
 use crate::modes::mesh::config::{
@@ -823,7 +823,7 @@ pub async fn start_xds_client_with_shutdown(
         let mut stream_shutdown_rx = shutdown_rx.clone();
         let should_race_primary = should_race_primary_retry(is_fallback, config.primary_retry_secs);
         let mut delivered_usable_state = false;
-        let mut stream_established = false;
+        let stream_established = MeshStreamEstablished::default();
         let mut force_primary = false;
         // Shutdown is recorded as an intentional retirement rather than an
         // unobserved `return`, so `/metrics` distinguishes a clean stop from a
@@ -841,9 +841,10 @@ pub async fn start_xds_client_with_shutdown(
                     timings,
                     &mut tracker,
                     &mut delivered_usable_state,
-                    &mut stream_established,
+                    &stream_established,
                 ) => result,
-                _ = wait_for_first_slice_then_primary_retry(
+                _ = wait_to_retry_primary(
+                    &stream_established,
                     state.clone(),
                     Duration::from_secs(config.primary_retry_secs),
                 ) => {
@@ -874,7 +875,7 @@ pub async fn start_xds_client_with_shutdown(
                     timings,
                     &mut tracker,
                     &mut delivered_usable_state,
-                    &mut stream_established,
+                    &stream_established,
                 ) => result,
                 _ = wait_for_shutdown(&mut stream_shutdown_rx) => {
                     info!("xDS mesh client shutting down");
@@ -918,7 +919,7 @@ pub async fn start_xds_client_with_shutdown(
                     XdsAttemptError::Policy(_) => MeshStreamAttempt::PolicyRejected,
                     XdsAttemptError::Transport(_) => MeshStreamAttempt::TransportFailure {
                         delivered_usable_state,
-                        after_established: stream_established,
+                        after_established: stream_established.is_set(),
                     },
                 };
                 error!(
@@ -975,11 +976,6 @@ pub async fn start_xds_client_with_shutdown(
     }
 }
 
-async fn wait_for_first_slice_then_primary_retry(state: MeshRuntimeState, interval: Duration) {
-    state.wait_for_first_slice().await;
-    tokio::time::sleep(interval).await;
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn connect_ads(
     cp_url: &str,
@@ -991,7 +987,7 @@ async fn connect_ads(
     timings: MeshStreamTimings,
     tracker: &mut MeshStreamTracker,
     delivered_usable_state: &mut bool,
-    stream_established: &mut bool,
+    stream_established: &MeshStreamEstablished,
 ) -> Result<MeshStreamAttempt, XdsAttemptError> {
     // Bounded transport liveness, shared with the native and stock consumers.
     let mut endpoint = configure_mesh_config_stream_endpoint(
@@ -1110,7 +1106,7 @@ async fn run_ads_stream_with_auth(
     };
     // The streaming RPC is open: `/health` may now report `connected`, and a
     // later transport failure is attributable to an established stream.
-    *stream_established = true;
+    stream_established.set();
     tracker.set_attachment(MeshStreamAttachment::Established);
     consumer
         .state()
@@ -3334,31 +3330,6 @@ mod tests {
         assert!(should_race_primary_retry(true, 300));
         assert!(!should_race_primary_retry(false, 300));
         assert!(!should_race_primary_retry(true, 0));
-    }
-
-    #[tokio::test]
-    async fn primary_retry_waits_until_first_slice_on_fallback_stream() {
-        let state = MeshRuntimeState::new();
-        let retry = tokio::spawn(wait_for_first_slice_then_primary_retry(
-            state.clone(),
-            Duration::from_millis(1),
-        ));
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(
-            !retry.is_finished(),
-            "timer must not run before the first slice arrives"
-        );
-
-        state.install_slice(MeshSlice {
-            version: "first".to_string(),
-            ..MeshSlice::default()
-        });
-
-        tokio::time::timeout(Duration::from_secs(1), retry)
-            .await
-            .expect("primary retry wait should complete after first slice")
-            .expect("primary retry wait task should join");
     }
 
     #[test]

@@ -28,10 +28,12 @@
 //! Nothing here decides when a slice may be built — it decides only what a
 //! *stream attempt outcome* means for endpoint rotation and backoff.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tonic::transport::{Channel, Endpoint};
 
+use crate::modes::mesh::runtime::MeshRuntimeState;
 use crate::util::backoff::{BACKOFF_INITIAL_SECS, next_backoff_secs};
 
 /// HTTP/2 PING interval on every mesh configuration stream.
@@ -791,5 +793,48 @@ impl MeshStreamTracker {
 pub(crate) struct MeshStreamAttemptProgress<'a> {
     pub tracker: &'a mut MeshStreamTracker,
     pub delivered_usable_state: &'a mut bool,
-    pub stream_established: &'a mut bool,
+    pub stream_established: &'a MeshStreamEstablished,
+}
+
+/// Raised once by an attempt when its streaming RPC is open.
+#[derive(Debug, Default)]
+pub(crate) struct MeshStreamEstablished {
+    established: AtomicBool,
+    raised: tokio::sync::Notify,
+}
+
+impl MeshStreamEstablished {
+    pub fn set(&self) {
+        self.established.store(true, Ordering::Release);
+        // Stores a permit when nothing waits yet.
+        self.raised.notify_one();
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.established.load(Ordering::Acquire)
+    }
+
+    /// For one waiter.
+    async fn wait(&self) {
+        while !self.is_set() {
+            self.raised.notified().await;
+        }
+    }
+}
+
+/// When an attempt on a fallback endpoint gives way to the primary: `interval`
+/// after its stream opened and this data plane has a first slice.
+///
+/// Connecting is not part of the interval. A fallback that accepts the
+/// connection and stays silent must run into its own connect limit, which moves
+/// on to the next endpoint. Going back to the primary would skip that endpoint
+/// every time.
+pub(crate) async fn wait_to_retry_primary(
+    established: &MeshStreamEstablished,
+    state: MeshRuntimeState,
+    interval: Duration,
+) {
+    established.wait().await;
+    state.wait_for_first_slice().await;
+    tokio::time::sleep(interval).await;
 }
