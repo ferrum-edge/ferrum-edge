@@ -301,6 +301,8 @@ async fn text_that_only_resembles_a_form_charset_field_is_not_reported() {
         "a=b&_charset_=utf-8&note=utf-7",
         "note=set+_charset_+to+utf-7",
         "_charset_=utf-7+is+an+encoding",
+        "note=_charset_=utf-7",
+        "_charset_=utf-7=extra",
         "%5F=utf-7",
         "=utf-7",
         "=",
@@ -336,6 +338,12 @@ async fn a_multipart_charset_field_is_read_wherever_its_value_stands() {
         "Content-Disposition: form-data; name*=utf-8''%5Fcharset_",
         "Content-Disposition: form-data; name*0=\"_char\"; name*1=\"set_\"",
         "Content-Disposition: form-data; name=\"=?utf-8?Q?=5Fcharset=5F?=\"",
+        "Content-Disposition: form-data; name*=utf-7''+AF8-charset+AF8-",
+        "Content-Disposition: form-data; filename=\"a.txt\"; NAME = '_charset_'",
+        "Content-Disposition: form-data; name\r\n =\"_charset_\"",
+        "Content-Disposition: form-data; name=\"_charset_\"\r\n--",
+        "Content-Disposition: form-data; name=\"_charset_\"\r\n--abc",
+        "Content-Disposition: form-data; name=\"_charset_\"\n\n--abc",
     ] {
         for label in ["utf-7", "utf%2D7", " ibm037 "] {
             assert_reported(&plugin, multipart, form(headers, label).as_bytes()).await;
@@ -344,9 +352,55 @@ async fn a_multipart_charset_field_is_read_wherever_its_value_stands() {
             assert_not_recorded(&plugin, multipart, form(headers, label).as_bytes()).await;
         }
     }
-    // The label alone says nothing in a field of another name.
-    let other = form("Content-Disposition: form-data; name=\"encoding\"", "utf-7");
-    assert_not_recorded(&plugin, multipart, other.as_bytes()).await;
+}
+
+/// The label alone says nothing in a field of another name, whatever the file
+/// name of the part looks like.
+#[tokio::test]
+async fn a_multipart_field_of_another_name_is_not_a_charset_field() {
+    let plugin = waf();
+    for disposition in [
+        "name=\"encoding\"",
+        "name=\"my_charset_\"",
+        "name=\"_charset_2\"",
+        "name=\"file\"; filename=\"my_charset_.txt\"",
+        "name=\"file\"; filename=\"_charset_\"",
+        "name=\"file\"; filename=\"=?UTF-8?B?cmVwb3J0LnR4dA==?=\"",
+        "name=\"file\";\r\n filename=\"=?UTF-8?B?cmVwb3J0LnR4dA==?=\"",
+        "name=\"file\"; filename*0=\"long_\"; filename*1=\"report.txt\"",
+        "name=\"file\"; filename*=utf-8''r%C3%A9sum%C3%A9.txt",
+    ] {
+        for value in ["utf-7", "first\r\nhz\r\nlast"] {
+            let body = format!(
+                "--abc\r\nContent-Disposition: form-data; {disposition}\r\n\r\n{value}\r\n--abc--\r\n"
+            );
+            assert_not_recorded(
+                &plugin,
+                "multipart/form-data; boundary=abc",
+                body.as_bytes(),
+            )
+            .await;
+        }
+    }
+}
+
+/// `:` is a legal boundary character, so such a boundary ends a `_charset_` part
+/// like any other.
+#[tokio::test]
+async fn a_boundary_with_a_colon_ends_a_multipart_charset_field() {
+    let plugin = waf();
+    for (label, reported) in [("utf-7", true), ("utf-8", false), ("", false)] {
+        let body = format!(
+            "--form:1\r\nContent-Disposition: form-data; name=\"_charset_\"\r\n\r\n{label}\r\n\
+             --form:1\r\nContent-Disposition: form-data; name=\"unit\"\r\n\r\nhz\r\n--form:1--\r\n"
+        );
+        let content_type = "multipart/form-data; boundary=\"form:1\"";
+        if reported {
+            assert_reported(&plugin, content_type, body.as_bytes()).await;
+        } else {
+            assert_not_recorded(&plugin, content_type, body.as_bytes()).await;
+        }
+    }
 }
 
 #[tokio::test]
