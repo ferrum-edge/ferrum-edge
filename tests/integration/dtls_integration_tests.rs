@@ -1243,8 +1243,11 @@ async fn test_frontend_dtls_client_is_told_when_the_gateway_ends_its_session() {
         let _ = server_runner.run().await;
     });
 
-    for dtls13 in [false, true] {
-        let label = if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" };
+    for (dtls13, unread) in [(false, false), (false, true), (true, false), (true, true)] {
+        let label = format!(
+            "{}, unread data: {unread}",
+            if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" }
+        );
         let socket = UdpSocket::bind_test("127.0.0.1:0")
             .await
             .expect("bind client");
@@ -1276,10 +1279,31 @@ async fn test_frontend_dtls_client_is_told_when_the_gateway_ends_its_session() {
             .await
             .unwrap_or_else(|_| panic!("{label}: the session was not accepted"))
             .expect("accept the session");
-        session.close().await;
+        let mut out_buf = vec![0u8; 16_384 + 64];
+        if unread {
+            // More than the session keeps for a reader that is busy, so that
+            // its driver waits for room when the gateway drops the session.
+            for _ in 0..300 {
+                client
+                    .send_application_data(b"unread")
+                    .expect("send application data");
+                loop {
+                    match client.poll_output(&mut out_buf) {
+                        dimpl::Output::Packet(packet) => {
+                            socket.send(packet).await.expect("send");
+                        }
+                        dimpl::Output::Timeout(_) => break,
+                        _ => {}
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            drop(session);
+        } else {
+            session.close().await;
+        }
 
         let mut datagram = [0u8; 2048];
-        let mut out_buf = vec![0u8; 16_384 + 64];
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let len = socket.recv(&mut datagram).await.expect("receive");

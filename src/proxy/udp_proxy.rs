@@ -3070,6 +3070,8 @@ pub(crate) struct UdpSetupProgress {
     /// Set by [`Self::mark_published`] at the `sessions.insert` that publishes
     /// the session. Once set, setup owns nothing.
     published: bool,
+    /// `(namespace, id)` of the proxy the datagram selected, once known.
+    proxy: Option<(String, String)>,
     /// Present once stream admission ran against a resolved epoch view.
     attribution: Option<UdpSetupAttribution>,
     /// The backend target actually selected for this session (load balancer,
@@ -3103,6 +3105,21 @@ struct UdpSetupAttribution {
 }
 
 impl UdpSetupProgress {
+    /// The proxy this attempt belongs to. A listener that several proxies share
+    /// starts every attempt under the proxy that names it.
+    pub(crate) fn record_proxy(&mut self, namespace: &str, proxy_id: &str) {
+        self.proxy = Some((namespace.to_string(), proxy_id.to_string()));
+    }
+
+    /// `(namespace, id)` of the proxy to report a failure for.
+    fn proxy_or<'a>(&'a self, namespace: &'a str, proxy_id: &'a str) -> (&'a str, &'a str) {
+        self.proxy
+            .as_ref()
+            .map_or((namespace, proxy_id), |(namespace, proxy_id)| {
+                (namespace.as_str(), proxy_id.as_str())
+            })
+    }
+
     /// Record the epoch/plugin/identity facts of the admission chain that just
     /// ran. Called on the admission chain's single exit point so a rejected,
     /// revalidation-failed, and admitted attempt all carry the same generation.
@@ -3185,10 +3202,11 @@ impl UdpSetupProgress {
         // redacting serializer on `StreamTransactionSummary`.
         let connection_error = Some(context.error.to_string());
         let selected_backend_target = self.backend_target.clone();
+        let (namespace, proxy_id) = self.proxy_or(context.namespace, context.proxy_id);
         let summary = match self.attribution.as_ref() {
             Some(attribution) => StreamTransactionSummary {
-                namespace: context.namespace.to_string(),
-                proxy_id: context.proxy_id.to_string(),
+                namespace: namespace.to_string(),
+                proxy_id: proxy_id.to_string(),
                 proxy_lifecycle_generation: attribution.proxy_lifecycle_generation,
                 plugin_trigger_decisions: attribution.plugin_trigger_decisions.clone(),
                 proxy_name: attribution.proxy_name.clone(),
@@ -3222,8 +3240,8 @@ impl UdpSetupProgress {
             // plugins here would attribute a failure to a configuration that
             // never admitted it.
             None => StreamTransactionSummary {
-                namespace: context.namespace.to_string(),
-                proxy_id: context.proxy_id.to_string(),
+                namespace: namespace.to_string(),
+                proxy_id: proxy_id.to_string(),
                 proxy_lifecycle_generation: None,
                 plugin_trigger_decisions: Default::default(),
                 proxy_name: None,
@@ -5800,6 +5818,7 @@ fn spawn_new_session_datagram(
         // The hooks below must not keep the port bound.
         drop(frontend_socket);
         if let Err(e) = result {
+            let (_, proxy_id) = progress.proxy_or(&proxy_namespace, &proxy_id);
             let client_or_policy_drop = is_client_or_policy_udp_setup_drop(&e);
             // An open breaker and a refused target are reported where they reject
             // the session, which is where the selected proxy is known. One
@@ -5844,7 +5863,7 @@ fn spawn_new_session_datagram(
             if progress.has_admitted_attribution() || !client_or_policy_drop {
                 let failure = UdpSetupFailureContext {
                     namespace: &proxy_namespace,
-                    proxy_id: &proxy_id,
+                    proxy_id,
                     client_ip: client_ip.as_ref(),
                     listen_port,
                     connected_wall_at,
@@ -5959,6 +5978,7 @@ async fn process_new_session_datagram(
         sni_proxy_ids,
         listen_port,
     )?;
+    progress.record_proxy(&view.proxy.namespace, &view.proxy.id);
     let mesh_enforcement_snapshot = mesh_outbound_enforcement.load_full();
     let mut preselected_backend_target = None;
     if let Some(enforcement) = mesh_enforcement_snapshot.as_ref() {

@@ -158,6 +158,34 @@ async fn a_pre_publication_dns_failure_emits_exactly_one_attributed_summary() {
     );
 }
 
+/// A listener that several proxies share by SNI reports a failure for the proxy
+/// that the datagram selected, not for the one that names the listener.
+#[tokio::test]
+async fn a_failure_on_a_shared_listener_names_the_selected_proxy() {
+    let (plugins, captured) = capture();
+    let proxy = udp_proxy();
+
+    let mut progress = UdpSetupProgressForTest::new();
+    progress.record_proxy(NS, PROXY_ID);
+    progress.record_stream_admission(plugins, &proxy, &admitted_ctx(Some(7)));
+    let emitted = progress
+        .emit_setup_failure_if_owner(
+            "other",
+            "names-the-listener",
+            "198.51.100.4",
+            LISTEN_PORT,
+            &dns_setup_error(),
+        )
+        .await;
+    assert!(emitted);
+
+    let summaries = captured.lock().unwrap_or_else(|p| p.into_inner());
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].namespace, NS);
+    assert_eq!(summaries[0].proxy_id, PROXY_ID);
+    assert_eq!(summaries[0].proxy_name.as_deref(), Some("UDP DNS Proxy"));
+}
+
 /// A failure observed after `sessions.insert` belongs to the session, even
 /// though the session has already been removed by the time setup sees the
 /// error. This is the race the old `sessions.contains_key` probe lost: the

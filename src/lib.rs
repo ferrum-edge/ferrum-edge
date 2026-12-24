@@ -6220,6 +6220,11 @@ pub mod _test_support {
             Self(crate::proxy::udp_proxy::UdpSetupProgress::default())
         }
 
+        /// Mirror the route resolution of `process_new_session_datagram`.
+        pub fn record_proxy(&mut self, namespace: &str, proxy_id: &str) {
+            self.0.record_proxy(namespace, proxy_id);
+        }
+
         /// Mirror `admit_plain_udp_stream`'s single snapshot point: the
         /// admitted plugin slice plus everything the `on_stream_connect` chain
         /// memoized on the context.

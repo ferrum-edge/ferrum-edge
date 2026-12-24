@@ -3788,7 +3788,7 @@ impl DtlsServer {
             let handshake_sleep = handshake_deadline.map(tokio::time::sleep_until);
             tokio::pin!(handshake_sleep);
 
-            loop {
+            'session: loop {
                 // Check the handshake deadline at the top of each iteration so
                 // a sustained datagram flood cannot starve the timeout arm
                 // in the select below.
@@ -4269,7 +4269,7 @@ impl DtlsServer {
                                         drain_round_exhausted = false;
                                         break;
                                     }
-                                    Ok(Err(_)) | Err(_) => {
+                                    undelivered => {
                                         if let Some(inflight) = in_flight.take() {
                                             let _ = inflight.completion.send(Err(
                                                 FrontendAppSendReject::Closed.as_str().to_string(),
@@ -4279,7 +4279,15 @@ impl DtlsServer {
                                             &mut app_in_rx,
                                             auth_deadline.get(),
                                         );
-                                        return;
+                                        if undelivered.is_err() {
+                                            // Trust was withdrawn: say nothing.
+                                            return;
+                                        }
+                                        // The gateway dropped the connection,
+                                        // which the shutdown signal reports as
+                                        // well. Take the same exit.
+                                        ended_by_gateway = true;
+                                        break 'session;
                                     }
                                 }
                             }
@@ -4359,7 +4367,9 @@ impl DtlsServer {
                         }
                         let _ = send_dtls_record(&socket, data, peer_addr, reply_local).await;
                     }
-                    _ => break,
+                    Output::Timeout(_) => break,
+                    // Application data that nobody reads any more.
+                    _ => {}
                 }
             }
         });
