@@ -9959,6 +9959,65 @@ async fn replay_partition_binds_matched_proxy_request_construction() {
     );
 }
 
+// A dispatch rule keeps the proxy's subset and DNS pin only when it names the
+// same upstream or host as the proxy, and a direct rule on a proxy with an
+// upstream uses the proxy's own TLS fields. An edit of the proxy can therefore
+// change where an unchanged rule sends the request.
+#[tokio::test]
+async fn replay_partition_binds_proxy_fields_that_decide_what_a_rule_inherits() {
+    let _policy_guard = response_cache_replay_policy_guard();
+
+    let mut upstream_proxy = create_test_proxy();
+    upstream_proxy.upstream_id = Some("a".to_string());
+    upstream_proxy.upstream_subset = Some("blue".to_string());
+    let to_upstream_b = |ctx: &mut RequestContext| {
+        ctx.route_override_upstream_id = Some("b".to_string());
+    };
+
+    let mut pinned_proxy = create_test_proxy();
+    pinned_proxy.backend_host = "catalog.example".to_string();
+    pinned_proxy.dns_override = Some("192.0.2.10".to_string());
+    let to_catalog = |ctx: &mut RequestContext| {
+        ctx.route_override_backend_host = Some("catalog.example".to_string());
+    };
+
+    type Edit = fn(&mut ferrum_edge::config::types::Proxy);
+    type Rule<'a> = &'a dyn Fn(&mut RequestContext);
+    let cases: [(&str, &ferrum_edge::config::types::Proxy, Rule, Edit); 3] = [
+        ("upstream_id", &upstream_proxy, &to_upstream_b, |p| {
+            p.upstream_id = Some("b".to_string())
+        }),
+        (
+            "backend_tls_client_cert_path",
+            &upstream_proxy,
+            &to_catalog,
+            |p| p.backend_tls_client_cert_path = Some("/etc/other.pem".to_string()),
+        ),
+        ("backend_host", &pinned_proxy, &to_catalog, |p| {
+            p.backend_host = "other.example".to_string()
+        }),
+    ];
+    for (field, proxy, rule, edit) in cases {
+        let plugin = plugin_with_config(json!({ "ttl_seconds": 60 }));
+        let ctx_for = |proxy: ferrum_edge::config::types::Proxy| {
+            let mut ctx = ctx_for_proxy(proxy, "/test/items");
+            rule(&mut ctx);
+            ctx
+        };
+        seed_public_entry(&plugin, &mut ctx_for(proxy.clone()), b"before").await;
+        assert!(
+            lookup_is_hit(&plugin, &mut ctx_for(proxy.clone())).await,
+            "{field}: an unchanged proxy must still hit"
+        );
+        let mut edited = proxy.clone();
+        edit(&mut edited);
+        assert!(
+            !lookup_is_hit(&plugin, &mut ctx_for(edited)).await,
+            "an answer stored before an edit of {field} must not be replayed after it"
+        );
+    }
+}
+
 // response_caching-SOL-3: an honored request no-cache refresh keeps its
 // partition and stores the replacement, so its own response must carry the
 // same downstream Vary contract as the MISS and the later HIT.

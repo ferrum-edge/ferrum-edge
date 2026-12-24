@@ -7632,6 +7632,10 @@ async fn exact_key_binds_how_the_route_builds_the_backend_request() {
             "backend_tls_refused",
             edit(|p| p.resolved_tls.tls_refused = true),
         ),
+        (
+            "pool_enable_http2",
+            edit(|p| p.pool_enable_http2 = Some(false)),
+        ),
     ] {
         assert!(
             !partition_is_hit(&plugin, &mut ctx_for(&edited)).await,
