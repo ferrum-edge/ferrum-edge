@@ -691,6 +691,14 @@ struct StreamTexts {
     fully_reassembled: bool,
 }
 
+/// What [`AiResponseGuard::extract_record_texts`] read from a record stream.
+struct RecordTexts {
+    /// Where in the collected texts those beside the completion start.
+    side_start: usize,
+    /// Whether the texts cover everything a client reads from the stream.
+    fully_reassembled: bool,
+}
+
 pub struct AiResponseGuard {
     instance_id: u64,
     action: GuardAction,
@@ -1240,19 +1248,23 @@ impl AiResponseGuard {
 
     /// Collect the completion texts of a stream delivered as JSON records: each
     /// record read as a document of its own, then the texts assembled across
-    /// records. Returns whether the assembled texts cover the whole stream.
+    /// records, and last the texts beside the completion.
     fn extract_record_texts<'a>(
         &self,
         records: &'a [Value],
         texts: &mut Vec<Cow<'a, str>>,
-    ) -> bool {
+    ) -> RecordTexts {
         for record in records {
             collect_document_texts(record, texts);
         }
         // Array frames and records carry no SSE `event:` line.
         let assembled = self.extract_sse_completion_texts_checked(records, &[]);
+        let side_start = texts.len().saturating_add(assembled.completion_texts);
         texts.extend(assembled.texts.into_iter().map(Cow::Owned));
-        assembled.fully_reassembled
+        RecordTexts {
+            side_start,
+            fully_reassembled: assembled.fully_reassembled,
+        }
     }
 
     /// Detect content matches against all patterns. Returns names of detected matches.
@@ -1932,10 +1944,14 @@ impl AiResponseGuard {
     /// rewritten first, as for tool input. The second pass rewrites a match in a
     /// number or a member name: nothing runs a tool result, so it may stop being
     /// valid JSON, and a common value such as a ten-digit timestamp must not turn
-    /// a redactable response into a refusal.
+    /// a redactable response into a refusal. Without one there is no second pass:
+    /// a pattern may match its own placeholder.
     fn redact_tool_result_string(&self, value: &mut Value, budget: &RedactionBudget) {
         self.redact_arguments_value(value, budget);
-        self.redact_string_value(value, budget);
+        let text = value.as_str().unwrap_or_default();
+        if self.text_residual_bounded(text.as_bytes(), usize::MAX) != Some(false) {
+            self.redact_string_value(value, budget);
+        }
     }
 
     fn redact_function_value(&self, value: &mut Value, budget: &RedactionBudget) {
@@ -5152,7 +5168,11 @@ impl AiResponseGuard {
         let mut side_texts = Vec::new();
         let mut covered = true;
         match stream_frame_array(&json) {
-            Some(frames) => covered = self.extract_record_texts(frames, &mut texts),
+            Some(frames) => {
+                let read = self.extract_record_texts(frames, &mut texts);
+                covered = read.fully_reassembled;
+                side_texts = texts.split_off(read.side_start.min(texts.len()));
+            }
             None if self.scan_mode == ScanMode::Content || self.max_completion_length > 0 => {
                 collect_document_texts(&json, &mut texts);
                 collect_side_texts(&json, &mut side_texts);
@@ -5327,11 +5347,11 @@ impl AiResponseGuard {
         }
 
         let mut texts: Vec<Cow<'_, str>> = Vec::new();
-        let covered = self.extract_record_texts(&records, &mut texts);
+        let read = self.extract_record_texts(&records, &mut texts);
         // Content mode has no mapping for a stream none of whose records is a
         // completion it knows; scan-all still reads every string of it.
         let unmapped = texts.is_empty() && self.scan_mode == ScanMode::Content;
-        if !covered || unmapped {
+        if !read.fully_reassembled || unmapped {
             let result = self.respond_to_uninspectable(
                 ctx,
                 if unmapped {
@@ -5351,7 +5371,7 @@ impl AiResponseGuard {
         let over_length = if texts.is_empty() {
             self.check_completion_length(&[raw])
         } else {
-            self.check_completion_length(&texts)
+            self.check_completion_length(texts.get(..read.side_start).unwrap_or(&texts))
         };
         if let Some(reason) = over_length {
             if self.action != GuardAction::Warn {

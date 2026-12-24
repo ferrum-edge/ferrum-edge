@@ -60,6 +60,11 @@ pub struct FinishedText<'a> {
 }
 
 impl FinishedText<'_> {
+    /// Whether this is why the response failed, and no part of an answer.
+    pub fn is_error_message(&self) -> bool {
+        self.place == Place::ErrorMessage
+    }
+
     /// The path of the text in the buffered response document.
     pub fn json_path(&self) -> String {
         match self.place {

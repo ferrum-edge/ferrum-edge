@@ -33,7 +33,7 @@ use crate::util::json_dup_keys::str_ambiguity;
 /// What a value inside a JSON schema is, and so what the names and strings
 /// below it are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Position {
+pub(super) enum Position {
     /// A schema, or an object that wraps one, such as a tool definition.
     Schema,
     /// A map from names of the client's choice to schemas, such as
@@ -47,7 +47,7 @@ enum Position {
 
 impl Position {
     /// The position of the member `name` with the value `value`.
-    fn member(self, name: &str, value: &Value) -> Self {
+    pub(super) fn member(self, name: &str, value: &Value) -> Self {
         match self {
             Self::Members => Self::Schema,
             Self::Prose | Self::Accepted => self,
