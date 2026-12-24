@@ -9329,6 +9329,8 @@ pub mod _test_support {
         crate::config::db_loader::parse_plugin_scope(s)
     }
 
+    pub const MYSQL_STRICT_MODE_SQL: &str = crate::config::db_loader::MYSQL_STRICT_MODE_SQL;
+
     pub fn lock_wait_timeout_sql(timeout_seconds: u64, is_mysql: bool) -> Option<String> {
         crate::config::db_loader::lock_wait_timeout_sql(timeout_seconds, is_mysql)
     }

@@ -765,6 +765,14 @@ async fn sql_guarded_admission_still_refuses_policy_conflicts() {
     crate::common::guarded_admission::assert_guarded_admission_refusals(&db).await;
 }
 
+#[tokio::test]
+async fn sql_guarded_admission_finds_a_policy_after_the_first_pages() {
+    let tmp = TempDir::new().unwrap();
+    let mut db = make_store(&tmp).await;
+    db.set_full_load_page_size(2);
+    crate::common::guarded_admission::assert_a_policy_after_the_first_pages_is_found(&db).await;
+}
+
 /// A single write used to decode every proxy and plugin config of the
 /// namespace, so its cost grew with the namespace and one damaged row that it
 /// never touches refused it.
