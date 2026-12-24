@@ -492,6 +492,15 @@ impl Drop for NamedBackend {
 
 impl NamedBackend {
     async fn start(name: &'static str) -> Self {
+        Self::answering(Some(name)).await
+    }
+
+    /// One that takes datagrams and never answers.
+    async fn silent() -> Self {
+        Self::answering(None).await
+    }
+
+    async fn answering(name: Option<&'static str>) -> Self {
         let socket = UdpSocket::bind_test("127.0.0.1:0")
             .await
             .expect("bind backend");
@@ -502,8 +511,10 @@ impl NamedBackend {
             let mut buffer = [0u8; 2048];
             while let Ok((_, peer)) = socket.recv_from(&mut buffer).await {
                 count.fetch_add(1, Ordering::SeqCst);
-                let reply = format!("{name} {}", peer.port());
-                let _ = socket.send_to(reply.as_bytes(), peer).await;
+                if let Some(name) = name {
+                    let reply = format!("{name} {}", peer.port());
+                    let _ = socket.send_to(reply.as_bytes(), peer).await;
+                }
             }
         });
         Self {
@@ -837,6 +848,25 @@ impl ListeningRoute {
         );
     }
 
+    /// Reload without the route, and wait until its port is free.
+    async fn remove(&self) {
+        let state = &self.gateway.state;
+        let mut next = (*state.config.load_full()).clone();
+        next.proxies.retain(|proxy| proxy.id != ROUTE);
+        assert_eq!(
+            state.update_config(next),
+            ferrum_edge::proxy::ConfigApplyOutcome::Applied
+        );
+        let deadline = Instant::now() + PATIENCE;
+        while let Err(error) = UdpSocket::bind_test(self.address).await {
+            assert!(
+                Instant::now() < deadline,
+                "the port is still bound: {error}"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Publish a discovery answer that lists exactly `backends`.
     async fn discover(&self, backends: &[&NamedBackend]) {
         self.discover_targets(backends.iter().map(|backend| backend.target()).collect())
@@ -962,24 +992,54 @@ async fn a_stopped_listener_abandons_the_sessions_it_is_opening() {
     // Let the listener take the datagrams off its socket.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let state = &route.gateway.state;
-    let mut next = (*state.config.load_full()).clone();
-    next.proxies.retain(|proxy| proxy.id != ROUTE);
-    assert_eq!(
-        state.update_config(next),
-        ferrum_edge::proxy::ConfigApplyOutcome::Applied
-    );
-
     // The port is free long before the delay is over.
-    let deadline = Instant::now() + PATIENCE;
-    while let Err(error) = UdpSocket::bind_test(route.address).await {
-        assert!(
-            Instant::now() < deadline,
-            "the port is still bound: {error}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    route.remove().await;
     assert_eq!(backend.received(), 0);
+}
+
+/// That also holds while the gateway waits for the backend's handshake. The
+/// backend did not fail, so its latency score does not change.
+#[tokio::test]
+async fn a_stopped_listener_abandons_its_backend_handshakes_and_blames_nobody() {
+    let _guard = isolated().await;
+    for listen in [Listen::Udp, Listen::Dtls] {
+        let backend = NamedBackend::silent().await;
+        // Much longer than this test waits.
+        let handshake = json!({
+            "backend_scheme": "dtls",
+            "backend_tls_verify_server_cert": false,
+            "backend_connect_timeout_ms": 60_000
+        });
+        let configured = Configured::Upstream(&[&backend]);
+        let route = ListeningRoute::start_with(configured, listen, 16, handshake, None).await;
+        let balancer = route.gateway.balancer(ROUTE);
+        let target = balancer
+            .target_runtime_state(&backend.target())
+            .expect("the route's target");
+
+        let client = UdpClient::connect(route.address).await.expect("client");
+        let _dtls_client = match listen {
+            Listen::Dtls => Some(DtlsClient::connect(route.address).await.expect("handshake")),
+            _ => {
+                client.send_datagram(PING).await.expect("send");
+                None
+            }
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while backend.received() == 0 {
+            assert!(Instant::now() < deadline, "{listen:?}: no handshake");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(target.active_connections(), 1, "{listen:?}");
+
+        route.remove().await;
+        let deadline = Instant::now() + PATIENCE;
+        while target.active_connections() != 0 {
+            assert!(Instant::now() < deadline, "{listen:?}: the setup goes on");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(target.latency_sample_count(), 0, "{listen:?}");
+    }
 }
 
 #[tokio::test]

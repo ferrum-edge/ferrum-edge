@@ -6661,18 +6661,25 @@ impl LoadBalancerConnectionGuard {
 /// selected (circuit breaker open, socket bind/connect, DTLS handshake,
 /// NodeWaypoint ownership re-checks). Recording the penalty from `Drop` keeps
 /// the accounting exactly-once across all of them without threading an error
-/// path through each one; the committed session disarms it.
+/// path through each one; the committed session disarms it. A setup that ends
+/// because its listener stops says nothing about the target.
 pub(crate) struct StreamLbSetupFailureGuard {
     target: Option<Arc<UpstreamTarget>>,
     balancer: Option<Arc<LoadBalancer>>,
+    listener_stop: udp_proxy::UdpListenerStop,
 }
 
 impl StreamLbSetupFailureGuard {
     pub(crate) fn new(
         target: Option<Arc<UpstreamTarget>>,
         balancer: Option<Arc<LoadBalancer>>,
+        listener_stop: udp_proxy::UdpListenerStop,
     ) -> Self {
-        Self { target, balancer }
+        Self {
+            target,
+            balancer,
+            listener_stop,
+        }
     }
 
     /// The session reached a committed state; no failure penalty is owed.
@@ -6684,7 +6691,9 @@ impl StreamLbSetupFailureGuard {
 
 impl Drop for StreamLbSetupFailureGuard {
     fn drop(&mut self) {
-        if let (Some(target), Some(balancer)) = (self.target.as_ref(), self.balancer.as_ref()) {
+        if let (Some(target), Some(balancer)) = (self.target.as_ref(), self.balancer.as_ref())
+            && !self.listener_stop.is_stopped()
+        {
             balancer.record_failed_attempt(target);
         }
     }

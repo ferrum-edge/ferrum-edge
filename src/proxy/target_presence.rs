@@ -81,10 +81,12 @@ pub(crate) enum Membership {
 }
 
 impl Membership {
-    /// The pool of `route` does not hold `host:port`.
+    /// The pool of `route` does not hold `host:port`. The caller looked it up in
+    /// `subset`, or in the whole upstream.
     pub(crate) fn absent(
         route: &Proxy,
         lb_snapshot: &LoadBalancerCacheInner,
+        subset: Option<&str>,
         host: &str,
         port: u16,
     ) -> Self {
@@ -92,7 +94,7 @@ impl Membership {
             .upstream_id
             .as_deref()
             .and_then(|upstream_id| lb_snapshot.balancer(&route.namespace, upstream_id))
-            .and_then(|balancer| balancer.departure_of(host, port));
+            .and_then(|balancer| balancer.departure_of(subset, host, port));
         Self::Absent { departure }
     }
 }
@@ -338,7 +340,7 @@ impl<'e> Standing<'e> {
             dns_override: route.dns_override.as_deref(),
             pool: ConfiguredPool::of(route, balancers),
             listing,
-            absence: Membership::absent(route, balancers, &target.host, target.port),
+            absence: Membership::absent(route, balancers, None, &target.host, target.port),
         })
     }
 }

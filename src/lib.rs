@@ -2322,6 +2322,28 @@ pub mod _test_support {
             .await
     }
 
+    /// Send one UDP reply with the production race against the stop of its session,
+    /// its listener, and the gateway.
+    pub async fn udp_reply_send_unless_stopped_for_test<F>(
+        stop_flag: &std::sync::atomic::AtomicBool,
+        stop_notify: &tokio::sync::Notify,
+        listener_shutdown: &mut tokio::sync::watch::Receiver<bool>,
+        global_shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>,
+        send: F,
+    ) -> Option<F::Output>
+    where
+        F: std::future::Future,
+    {
+        crate::proxy::udp_proxy::udp_reply_send_unless_stopped(
+            stop_flag,
+            stop_notify,
+            listener_shutdown,
+            global_shutdown,
+            send,
+        )
+        .await
+    }
+
     /// Resolve a live UDP `last_client` cache hit, clearing the entry when the
     /// cached session is expired (same seam the recv loop uses).
     pub fn take_udp_last_client_if_live_for_test<T>(

@@ -1163,6 +1163,66 @@ async fn udp_listener_stopped(
     }
 }
 
+/// The signals that stop a listener: its own and the gateway's.
+#[derive(Clone)]
+pub(crate) struct UdpListenerStop {
+    listener: watch::Receiver<bool>,
+    gateway: Option<watch::Receiver<bool>>,
+}
+
+impl UdpListenerStop {
+    fn new(listener: &watch::Receiver<bool>, gateway: Option<&watch::Receiver<bool>>) -> Self {
+        Self {
+            listener: listener.clone(),
+            gateway: gateway.cloned(),
+        }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        // As in [`udp_listener_stopped`], a dropped per-listener sender is a stop.
+        self.listener.has_changed().is_err()
+            || *self.listener.borrow()
+            || self.gateway.as_ref().is_some_and(|stop| *stop.borrow())
+    }
+
+    async fn stopped(&mut self) {
+        udp_listener_stopped(&mut self.listener, &mut self.gateway).await;
+    }
+}
+
+/// Send one reply unless its session or its listener has stopped. Returns `None`
+/// when a stop wins, also when the send becomes ready together with it.
+pub(crate) async fn udp_reply_send_unless_stopped<F>(
+    stop_flag: &std::sync::atomic::AtomicBool,
+    stop_notify: &tokio::sync::Notify,
+    listener_shutdown: &mut watch::Receiver<bool>,
+    global_shutdown: &mut Option<watch::Receiver<bool>>,
+    send: F,
+) -> Option<F::Output>
+where
+    F: std::future::Future,
+{
+    let notified = stop_notify.notified();
+    tokio::pin!(notified);
+    // Registered before the flags are read, as in [`udp_reply_recv_until_stop`].
+    notified.as_mut().enable();
+    if stop_flag.load(Ordering::Acquire)
+        || shutdown_watch_triggered(listener_shutdown)
+        || global_shutdown
+            .as_ref()
+            .is_some_and(shutdown_watch_triggered)
+    {
+        return None;
+    }
+
+    tokio::select! {
+        biased;
+        _ = notified => None,
+        _ = udp_reply_shutdown_cancel(listener_shutdown, global_shutdown) => None,
+        sent = send => Some(sent),
+    }
+}
+
 /// Race `recv` against the per-session reply-task stop signal and an optional
 /// additional cancellation future (listener/global shutdown in production;
 /// `pending()` in unit tests).
@@ -5770,8 +5830,7 @@ fn spawn_new_session_datagram(
         // itself. See `UdpSetupProgress`: probing the session map after the
         // fact races a concurrently removed session and double-emits.
         let mut progress = UdpSetupProgress::default();
-        let mut listener_stop = listener_shutdown.clone();
-        let mut global_stop = global_shutdown.clone();
+        let mut listener_stop = UdpListenerStop::new(&listener_shutdown, global_shutdown.as_ref());
         let setup = process_new_session_datagram(
             data,
             identity,
@@ -5810,9 +5869,7 @@ fn spawn_new_session_datagram(
         // setup releases everything it holds.
         let result = tokio::select! {
             biased;
-            () = udp_listener_stopped(&mut listener_stop, &mut global_stop) => {
-                Err(UdpSetupListenerStopped.into())
-            }
+            () = listener_stop.stopped() => Err(UdpSetupListenerStopped.into()),
             result = setup => result,
         };
         // The hooks below must not keep the port bound.
@@ -7187,6 +7244,8 @@ async fn start_dtls_frontend_listener(
                 // NodeWaypoint per-datagram source attribution for this DTLS
                 // session (issue #3286); `None` for every other listener.
                 let handler_node_waypoint_source = node_waypoint_udp_source_scoping.clone();
+                let mut handler_listener_stop =
+                    UdpListenerStop::new(&shutdown_rx, global_shutdown_rx.as_ref());
                 // Monotonic session start for duration_ms; wall clock is only
                 // for human-readable connect/disconnect timestamps. Captured
                 // at accept so admission wait is included in the summary.
@@ -7335,13 +7394,22 @@ async fn start_dtls_frontend_listener(
                             }
                         }
                     }
-                    match run_dtls_stream_connect_plugins(
-                        plugins.as_slice(),
-                        &mut stream_ctx,
-                        &client_trust,
-                    )
-                    .await
-                    {
+                    let admission = tokio::select! {
+                        biased;
+                        // As for a plain UDP session, a listener that stops
+                        // abandons the sessions it is opening.
+                        () = handler_listener_stop.stopped() => {
+                            stream_ctx.release_admission_permits();
+                            client_conn.close().await;
+                            return;
+                        }
+                        admission = run_dtls_stream_connect_plugins(
+                            plugins.as_slice(),
+                            &mut stream_ctx,
+                            &client_trust,
+                        ) => admission,
+                    };
+                    match admission {
                         DtlsStreamConnectOutcome::Admitted => {}
                         DtlsStreamConnectOutcome::Rejected => {
                             debug!(
@@ -7490,6 +7558,7 @@ async fn start_dtls_frontend_listener(
                         &client_trust,
                         &handler_mesh_outbound_enforcement,
                         &handler_session_targets,
+                        handler_listener_stop,
                     )
                     .await;
                     let (err_msg, error_class, disconnect_cause, disconnect_direction) =
@@ -7674,6 +7743,7 @@ async fn handle_dtls_client(
     mesh_outbound_enforcement:
         &crate::modes::mesh::outbound_enforcement::SharedMeshOutboundEnforcement,
     session_targets: &Arc<DtlsSessionTargets>,
+    listener_stop: UdpListenerStop,
 ) -> DtlsHandlerResult {
     let mut backend_info = DtlsBackendInfo {
         backend_target: String::new(),
@@ -7714,6 +7784,7 @@ async fn handle_dtls_client(
         client_trust,
         mesh_outbound_enforcement,
         session_targets,
+        listener_stop,
     )
     .await;
     DtlsHandlerResult {
@@ -8931,6 +9002,7 @@ async fn handle_dtls_client_inner(
     mesh_outbound_enforcement:
         &crate::modes::mesh::outbound_enforcement::SharedMeshOutboundEnforcement,
     session_targets: &Arc<DtlsSessionTargets>,
+    mut listener_stop: UdpListenerStop,
 ) -> Result<(), anyhow::Error> {
     // Frontend client-trust fence, before any post-admission work (issue
     // #3857). A withdrawal can land between the driver's accept handoff and
@@ -9068,6 +9140,7 @@ async fn handle_dtls_client_inner(
         } else {
             None
         },
+        listener_stop.clone(),
     );
 
     // Circuit breaker check — reject before creating backend connection if open.
@@ -9113,7 +9186,7 @@ async fn handle_dtls_client_inner(
     // it (issue #3816).
     let auth_termination_latch = crate::proxy::auth_lifetime::StreamAuthTerminationLatch::default();
 
-    let candidates = match dtls_setup_stage_under_bounds(
+    let resolved = dtls_setup_stage_under_bounds(
         auth_deadline,
         &auth_termination_latch,
         &datagram_metadata,
@@ -9126,9 +9199,13 @@ async fn handle_dtls_client_inner(
                 proxy.dns_cache_ttl_seconds,
             )
         },
-    )
-    .await?
-    {
+    );
+    let resolved = tokio::select! {
+        biased;
+        () = listener_stop.stopped() => return Err(UdpSetupListenerStopped.into()),
+        resolved = resolved => resolved?,
+    };
+    let candidates = match resolved {
         Ok(addresses) => addresses,
         Err(e) => {
             // Settle any HALF_OPEN probe slot `can_execute` admitted. A
@@ -9170,7 +9247,7 @@ async fn handle_dtls_client_inner(
         })
         .transpose()?;
     let connect_timeout = Duration::from_millis(proxy.backend_connect_timeout_ms);
-    let (connected, backend_addr) = match dtls_setup_stage_under_bounds(
+    let connected = dtls_setup_stage_under_bounds(
         auth_deadline,
         &auth_termination_latch,
         &datagram_metadata,
@@ -9187,9 +9264,13 @@ async fn handle_dtls_client_inner(
                     .map(|_| crate::ebpf::NODE_WAYPOINT_INBOUND_AUTH_MARK),
             )
         },
-    )
-    .await?
-    {
+    );
+    let connected = tokio::select! {
+        biased;
+        () = listener_stop.stopped() => return Err(UdpSetupListenerStopped.into()),
+        connected = connected => connected?,
+    };
+    let (connected, backend_addr) = match connected {
         Ok(connected) => connected,
         Err(error) => {
             if let Some(cb) = cb_probe.current_breaker(
@@ -10044,6 +10125,7 @@ async fn create_session(
         } else {
             None
         },
+        UdpListenerStop::new(listener_shutdown, global_shutdown),
     );
 
     // Circuit breaker check — reject before creating backend socket if open.
@@ -12120,16 +12202,14 @@ async fn create_session(
                     // A hook above can outlast the session. Its reply must not
                     // reach the client, which may already have a session on
                     // another backend.
-                    let sent = udp_reply_recv_until_stop(
+                    let sent = udp_reply_send_unless_stopped(
                         &reply_session.stop_reply_task,
                         reply_stop_notify.as_ref(),
+                        &mut reply_listener_shutdown,
+                        &mut reply_global_shutdown,
                         udp_frontend_send_until_expiry(
                             reply_authorization_plan,
                             udp_direct!(frontend.send_to(send_data, client_addr)),
-                        ),
-                        udp_reply_shutdown_cancel(
-                            &mut reply_listener_shutdown,
-                            &mut reply_global_shutdown,
                         ),
                     )
                     .await;
@@ -12390,18 +12470,16 @@ async fn create_session(
                                         }
                                     }
                                 } else {
-                                    let sent = udp_reply_recv_until_stop(
+                                    let sent = udp_reply_send_unless_stopped(
                                         &reply_session.stop_reply_task,
                                         reply_stop_notify.as_ref(),
+                                        &mut reply_listener_shutdown,
+                                        &mut reply_global_shutdown,
                                         udp_frontend_send_until_expiry(
                                             reply_authorization_plan,
                                             udp_direct!(
                                                 frontend.send_to(&buf[..len2], client_addr)
                                             ),
-                                        ),
-                                        udp_reply_shutdown_cancel(
-                                            &mut reply_listener_shutdown,
-                                            &mut reply_global_shutdown,
                                         ),
                                     )
                                     .await;

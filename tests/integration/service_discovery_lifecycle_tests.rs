@@ -3897,6 +3897,55 @@ async fn a_configuration_change_that_withdraws_a_tunnel_target_does_not_wait() {
     assert_eq!(deleted.tick(1), Some(SessionEnd::RouteWithdrawn));
 }
 
+/// A target can leave the subset of a route and return to it at the same address,
+/// for example when its Consul tags change.
+#[tokio::test]
+async fn an_unseen_return_to_a_subset_starts_the_grace_of_a_tunnel_again() {
+    use ferrum_edge::http3::connect_udp::SessionEnd;
+
+    async fn tag(tunnel: &OpenTunnel, color: &str) {
+        let mut target = closed_target(TUNNELED_PORT);
+        target.tags.insert("color".to_string(), color.to_string());
+        tunnel
+            .gateway
+            .publish_discovered("discovered", vec![vec![target]])
+            .await;
+    }
+
+    let _guard = isolated().await;
+    let mut tunnel = OpenTunnel::new().await;
+    let mut upstream = tunnel.gateway.edited("discovered");
+    upstream.subsets = Some(
+        serde_json::from_value(serde_json::json!([
+            { "name": "blue", "labels": { "color": "blue" } }
+        ]))
+        .unwrap(),
+    );
+    tunnel.gateway.reload(false, vec![upstream], &[]).await;
+    tunnel.reload_route(|route| {
+        route.upstream_subset = Some("blue".to_string());
+        true
+    });
+    tunnel.route.upstream_subset = Some("blue".to_string());
+    tag(&tunnel, "blue").await;
+    let mut supervisor = tunnel.supervisor(false);
+    assert_eq!(supervisor.tick(1), None);
+
+    tag(&tunnel, "green").await;
+    assert_eq!(supervisor.tick(10), None);
+    // Two answers that no check sees apart.
+    tag(&tunnel, "blue").await;
+    tag(&tunnel, "green").await;
+    let again = 10 + TUNNEL_GRACE;
+    for second in [again, again + TUNNEL_GRACE - 1] {
+        assert_eq!(supervisor.tick(second), None, "second {second}");
+    }
+    assert_eq!(
+        supervisor.tick(again + TUNNEL_GRACE),
+        Some(SessionEnd::TargetWithdrawn)
+    );
+}
+
 #[tokio::test]
 async fn a_tunnel_target_that_needs_another_transport_ends_the_tunnel_at_once() {
     use ferrum_edge::http3::connect_udp::SessionEnd;

@@ -791,50 +791,53 @@ fn next_pool_revision() -> u64 {
 /// target every few seconds, so it sees the departure long before this.
 const DEPARTURE_RETENTION: Duration = Duration::from_secs(300);
 
-/// The targets that left an upstream a short time ago, each with a number that
-/// no other departure has.
+/// A target's place in the whole upstream (`None`) or in one of its subsets.
+type PoolMember = (Option<String>, String, u16);
+
+/// The targets that left an upstream or one of its subsets a short time ago, each
+/// with a number that no other departure has.
 ///
 /// A long-lived session looks at the published balancer from time to time.
 /// Between two looks its target can come back and leave again, and only the
-/// number tells the new absence from the old one.
+/// number tells the new absence from the old one. A target whose tags change
+/// moves between subsets and keeps its address.
 #[derive(Default)]
-struct Departures(HashMap<(String, u16), (u64, Instant)>);
+struct Departures(HashMap<PoolMember, (u64, Instant)>);
 
 impl Departures {
-    /// The departures known once `targets` replace those of `previous`.
-    fn after(previous: Option<&LoadBalancer>, targets: &[Arc<UpstreamTarget>]) -> Self {
+    /// The departures known once `current` replaces `previous`.
+    fn after(previous: Option<&LoadBalancer>, current: &LoadBalancer) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
 
         let Some(previous) = previous else {
             return Self::default();
         };
-        let unchanged = previous.targets.len() == targets.len()
+        let unchanged = previous.targets.len() == current.targets.len()
             && previous
                 .targets
                 .iter()
-                .zip(targets)
-                .all(|(old, new)| old.port == new.port && old.host == new.host);
+                .zip(&current.targets)
+                .all(|(old, new)| old.port == new.port && old.host == new.host)
+            && previous.subset_indices == current.subset_indices;
         if unchanged && previous.departures.0.is_empty() {
             return Self::default();
         }
-        let key = |target: &UpstreamTarget| (target.host.to_ascii_lowercase(), target.port);
-        let listed: HashSet<(String, u16)> = targets.iter().map(|target| key(target)).collect();
+        let listed: HashSet<PoolMember> = current.pool_members().collect();
         let now = Instant::now();
         let mut departures: HashMap<_, _> = previous
             .departures
             .0
             .iter()
-            .filter(|(target, (_, left))| {
-                !listed.contains(*target)
+            .filter(|(member, (_, left))| {
+                !listed.contains(*member)
                     && now.saturating_duration_since(*left) < DEPARTURE_RETENTION
             })
-            .map(|(target, departure)| (target.clone(), *departure))
+            .map(|(member, departure)| (member.clone(), *departure))
             .collect();
-        for target in &previous.targets {
-            let target = key(target);
-            if !listed.contains(&target) {
+        for member in previous.pool_members() {
+            if !listed.contains(&member) {
                 departures
-                    .entry(target)
+                    .entry(member)
                     .or_insert_with(|| (NEXT.fetch_add(1, Ordering::Relaxed), now));
             }
         }
@@ -2039,7 +2042,7 @@ impl LoadBalancerCache {
             previous,
         );
         balancer.pool_revision = pool_revision;
-        balancer.departures = Departures::after(previous, &balancer.targets);
+        balancer.departures = Departures::after(previous, &balancer);
         Arc::new(balancer)
     }
 
@@ -7731,12 +7734,31 @@ impl LoadBalancer {
         })
     }
 
-    /// The number of the target's latest departure, if it left a short time ago
-    /// and is not back. See [`Departures`].
-    pub(crate) fn departure_of(&self, host: &str, port: u16) -> Option<u64> {
+    /// Every place that [`Departures`] follows.
+    fn pool_members(&self) -> impl Iterator<Item = PoolMember> + '_ {
+        let member = |subset: Option<&String>, target: &UpstreamTarget| {
+            (
+                subset.cloned(),
+                target.host.to_ascii_lowercase(),
+                target.port,
+            )
+        };
+        let whole = self.targets.iter().map(move |target| member(None, target));
+        let subsets = self.subset_indices.iter().flat_map(move |(name, indices)| {
+            indices
+                .iter()
+                .map(move |&index| member(Some(name), &self.targets[index]))
+        });
+        whole.chain(subsets)
+    }
+
+    /// The number of the target's latest departure from `subset`, or from the
+    /// whole upstream, if it left a short time ago and is not back. See
+    /// [`Departures`].
+    pub(crate) fn departure_of(&self, subset: Option<&str>, host: &str, port: u16) -> Option<u64> {
         self.departures
             .0
-            .get(&(host.to_ascii_lowercase(), port))
+            .get(&(subset.map(str::to_owned), host.to_ascii_lowercase(), port))
             .map(|(number, _)| *number)
     }
 

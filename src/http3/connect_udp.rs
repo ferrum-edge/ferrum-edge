@@ -904,7 +904,14 @@ impl<'a> DestinationWatch<'a> {
         let membership = match live_destination(route, balancers, self.target) {
             LiveDestination::InPool => Membership::Listed,
             LiveDestination::NotInPool => {
-                Membership::absent(route, balancers, &self.target.host, self.target.port)
+                let subset = route.upstream_subset.as_deref();
+                Membership::absent(
+                    route,
+                    balancers,
+                    subset,
+                    &self.target.host,
+                    self.target.port,
+                )
             }
             LiveDestination::TransportRequired => {
                 return Some(SessionEnd::TargetTransportChanged);
