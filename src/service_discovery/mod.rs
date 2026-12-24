@@ -93,6 +93,23 @@ impl DiscoveryTaskSpec {
             unbounded_request_refused: resolved.unbounded_request_refused,
         }
     }
+
+    /// Whether `config` still declares the upstream this task was started for,
+    /// with the same inputs. The staleness fields follow from `sd_config`.
+    fn is_authored_in(&self, config: &GatewayConfig) -> bool {
+        config
+            .upstreams
+            .iter()
+            .find(|upstream| {
+                upstream.id == self.upstream_id && upstream.namespace == self.namespace
+            })
+            .is_some_and(|upstream| {
+                upstream.service_discovery.as_ref() == Some(&self.sd_config)
+                    && upstream.targets == self.static_targets
+                    && upstream.algorithm == self.algorithm
+                    && upstream.hash_on == self.hash_on
+            })
+    }
 }
 
 /// A running service discovery supervisor with its cancellation handle.
@@ -822,6 +839,7 @@ impl ServiceDiscoveryManager {
             backend_capabilities: self.backend_capabilities.get().cloned(),
             poll_interval_seconds: poll_interval,
             staleness: spec.staleness,
+            spec: Some(Arc::clone(&spec)),
         });
 
         // Per-task cancel channel — signaled on reconcile/stop.
@@ -896,6 +914,9 @@ pub(crate) struct DiscoveryTaskContext {
     backend_capabilities: Option<Arc<BackendCapabilityRegistry>>,
     poll_interval_seconds: u64,
     staleness: DiscoveryStaleness,
+    /// What the published configuration must still declare for this task to
+    /// publish. `None` in tests that have no configured provider.
+    spec: Option<Arc<DiscoveryTaskSpec>>,
 }
 
 /// Supervise one upstream's poller for the lifetime of its generation.
@@ -1141,6 +1162,7 @@ pub fn spawn_supervised_discovery_task_for_test(
         backend_capabilities: None,
         poll_interval_seconds,
         staleness,
+        spec: None,
     });
 
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -1201,6 +1223,41 @@ impl StalenessExpiryProbeForTest {
         }
     }
 
+    /// Tie the task to the upstream it was started for, as the manager does.
+    pub fn start_from(&mut self, upstream: &Upstream) {
+        if let Some(ctx) = Arc::get_mut(&mut self.ctx)
+            && let Some(sd_config) = &upstream.service_discovery
+        {
+            ctx.spec = Some(Arc::new(DiscoveryTaskSpec::build(upstream, sd_config)));
+        }
+    }
+
+    /// Run the production publication of one discovered set.
+    pub async fn apply_discovered(&mut self, targets: Vec<UpstreamTarget>) {
+        let ctx = &self.ctx;
+        let lifecycle = DiscoveryLifecycle::new(ctx.key.clone(), ctx.generation);
+        let _ = apply_discovered_snapshot(
+            &ctx.upstream_namespace,
+            &ctx.upstream_id,
+            ctx.provider_name,
+            DiscoverySnapshot::from_targets(targets),
+            &mut self.state,
+            &ctx.lb_cache,
+            &ctx.request_epoch,
+            &ctx.static_targets,
+            ctx.algorithm,
+            &ctx.hash_on,
+            &self.cancel_rx,
+            &self.shutdown_rx,
+            &ctx.dns_cache,
+            &ctx.health_checker,
+            &ctx.circuit_breaker_cache,
+            Some(&lifecycle),
+            Some(ctx.as_ref()),
+        )
+        .await;
+    }
+
     /// Run the production expiry application once.
     pub fn apply_expiry(&mut self) -> StalenessExpiryOutcome {
         apply_staleness_expiry(
@@ -1252,6 +1309,7 @@ pub fn staleness_expiry_probe_for_test(
         backend_capabilities: None,
         poll_interval_seconds,
         staleness,
+        spec: None,
     });
 
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -1833,6 +1891,9 @@ enum FencedInstall {
     Failed(String),
     /// Cancel or shutdown was observed inside the fence; nothing was published.
     Aborted,
+    /// A published configuration no longer declares this task's upstream as the
+    /// task knows it; nothing was published.
+    Outdated,
 }
 
 /// Exact production admission → publication → cursor-commit pipeline for one
@@ -2091,8 +2152,10 @@ pub(crate) async fn apply_discovered_snapshot(
                 health_checker,
                 circuit_breaker_cache,
                 supervised.and_then(|ctx| ctx.backend_capabilities.as_deref()),
+                supervised.and_then(|ctx| ctx.spec.as_deref()),
             ) {
-                Ok(()) => FencedInstall::Published,
+                Ok(true) => FencedInstall::Published,
+                Ok(false) => FencedInstall::Outdated,
                 Err(error) => FencedInstall::Failed(error),
             }
         };
@@ -2121,6 +2184,15 @@ pub(crate) async fn apply_discovered_snapshot(
                     upstream_id,
                 );
                 return DiscoveryApplyControl::Stop;
+            }
+            FencedInstall::Outdated => {
+                // The reconcile that follows the configuration publication ends
+                // or replaces this task. The cursor stays uncommitted.
+                info!(
+                    upstream = %upstream_id,
+                    "Service discovery: the upstream was reconfigured; discarding results of the previous configuration"
+                );
+                return DiscoveryApplyControl::Continue;
             }
             FencedInstall::Failed(error) => {
                 warn!(
@@ -2163,6 +2235,11 @@ pub(crate) async fn apply_discovered_snapshot(
 /// paths install through the same epoch/load-balancer contract. Withdrawal
 /// releases breakers too: a withdrawn target is not live, so retaining its
 /// admission slot is the same leak (issue #4516).
+///
+/// `Ok(false)`: nothing was changed, because the published configuration no
+/// longer matches `spec`. A reload publishes its epoch before it signals the
+/// tasks it replaces, so only a check under the epoch's writer lock keeps an
+/// answer to the previous configuration from replacing the reloaded targets.
 #[allow(clippy::too_many_arguments)]
 fn install_merged_targets(
     upstream_namespace: &str,
@@ -2175,11 +2252,15 @@ fn install_merged_targets(
     health_checker: &HealthChecker,
     circuit_breaker_cache: &CircuitBreakerCache,
     backend_capabilities: Option<&BackendCapabilityRegistry>,
-) -> Result<(), String> {
+    spec: Option<&DiscoveryTaskSpec>,
+) -> Result<bool, String> {
     let replaced = lb_cache.load_inner();
     if let Some(epoch_store) = request_epoch {
-        let _published = epoch_store.update_load_balancer(
+        let published = epoch_store.update_load_balancer(
             |current| {
+                if spec.is_some_and(|spec| !spec.is_authored_in(&current.config)) {
+                    return None;
+                }
                 Some(LoadBalancerCache::build_update_targets_inner(
                     &current.load_balancer,
                     upstream_namespace,
@@ -2193,6 +2274,9 @@ fn install_merged_targets(
                 lb_cache.store_inner(Arc::clone(&published.load_balancer));
             },
         )?;
+        if published.is_none() {
+            return Ok(false);
+        }
     } else {
         lb_cache.update_targets(
             upstream_namespace,
@@ -2244,7 +2328,7 @@ fn install_merged_targets(
                 .chain(direct_backends),
         );
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Health-registry handle for one supervised task generation.
@@ -2507,8 +2591,10 @@ fn apply_staleness_expiry(
             &ctx.health_checker,
             &ctx.circuit_breaker_cache,
             ctx.backend_capabilities.as_deref(),
+            ctx.spec.as_deref(),
         ) {
-            Ok(()) => WithdrawalAttempt::Published,
+            Ok(true) => WithdrawalAttempt::Published,
+            Ok(false) => WithdrawalAttempt::Aborted,
             Err(error) => WithdrawalAttempt::Failed(error),
         }
     });

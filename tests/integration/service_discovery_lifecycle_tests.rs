@@ -1736,6 +1736,90 @@ async fn a_canceled_generation_neither_withdraws_nor_claims_its_expiry_episode()
     );
 }
 
+/// A reload publishes its configuration before it cancels the discovery tasks it
+/// replaces. A task that finishes in between must not put its own targets over
+/// the reloaded ones: nothing would correct them once the task has stopped.
+#[tokio::test]
+async fn a_task_from_before_a_reload_does_not_replace_the_reloaded_targets() {
+    let _guard = isolated().await;
+
+    let id = "reloaded";
+    let statics = vec![target("192.0.2.1", 9000)];
+    let started = upstream_with_sd(id, statics.clone(), Some(mesh_sd_config("svc-a", 30)));
+    let edited = |edit: fn(&mut Upstream)| {
+        let mut upstream = started.clone();
+        edit(&mut upstream);
+        Some(upstream)
+    };
+    for (published, publishes) in [
+        (Some(started.clone()), true),
+        // A change that the task's targets do not depend on.
+        (
+            edited(|upstream| upstream.name = Some("renamed".to_string())),
+            true,
+        ),
+        (edited(|upstream| upstream.service_discovery = None), false),
+        (
+            edited(|upstream| upstream.service_discovery = Some(mesh_sd_config("svc-b", 30))),
+            false,
+        ),
+        (
+            edited(|upstream| upstream.targets = vec![target("192.0.2.2", 9000)]),
+            false,
+        ),
+        (
+            edited(|upstream| upstream.algorithm = LoadBalancerAlgorithm::Random),
+            false,
+        ),
+        (None, false),
+    ] {
+        let config = config_with(published.into_iter().collect());
+        let lb_cache = Arc::new(LoadBalancerCache::new(&config));
+        let reloaded = lb_hosts(&lb_cache, id);
+        let mut probe = ferrum_edge::service_discovery::staleness_expiry_probe_for_test(
+            &default_namespace(),
+            id,
+            "scripted",
+            Arc::clone(&lb_cache),
+            Some(epoch_store(&config)),
+            Arc::new(HealthChecker::new()),
+            Arc::new(CircuitBreakerCache::default()),
+            DnsCache::new(Default::default()),
+            statics.clone(),
+            LoadBalancerAlgorithm::RoundRobin,
+            1,
+            60,
+            SdStalePolicy::Withdraw,
+            1,
+            true,
+        );
+        probe.start_from(&started);
+
+        probe
+            .apply_discovered(vec![target("192.0.2.10", 8080)])
+            .await;
+        let mut expected = reloaded.clone();
+        if publishes {
+            expected.push("192.0.2.10".to_string());
+        }
+        assert_eq!(lb_hosts(&lb_cache, id), expected, "discovered: {config:?}");
+
+        // The same holds when the task gives up its old answer.
+        let outcome = probe.apply_expiry();
+        assert_eq!(lb_hosts(&lb_cache, id), reloaded, "expired: {config:?}");
+        assert_eq!(
+            outcome == ferrum_edge::service_discovery::StalenessExpiryOutcome::Applied,
+            publishes,
+            "{outcome:?}: {config:?}"
+        );
+        assert_eq!(
+            health::expiry_applied_for_test(&probe.key),
+            Some(publishes),
+            "{config:?}"
+        );
+    }
+}
+
 /// An address that discovery withdrew may be handed to another workload, so
 /// what its last holder served must not be held against the next one.
 #[tokio::test]

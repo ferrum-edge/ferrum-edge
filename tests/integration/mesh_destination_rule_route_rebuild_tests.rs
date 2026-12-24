@@ -1212,6 +1212,7 @@ async fn empty_delta_same_timestamp_upstream_target_change_republishes_load_bala
 
 #[tokio::test]
 async fn empty_delta_dr_rebuild_preserves_live_service_discovery_targets() {
+    let _discovering = DISCOVERING_REVIEWS.lock().await;
     let stamp = UtcTimestamp::now()
         .checked_sub(::time::SignedDuration::seconds(30))
         .unwrap();
@@ -1242,6 +1243,7 @@ async fn empty_delta_dr_rebuild_preserves_live_service_discovery_targets() {
 /// and its old `updated_at` rebuilds the balancer and keeps discovered targets.
 #[tokio::test]
 async fn incremental_same_timestamp_edit_preserves_live_service_discovery_targets() {
+    let _discovering = DISCOVERING_REVIEWS.lock().await;
     let stamp = UtcTimestamp::now()
         .checked_sub(::time::SignedDuration::seconds(30))
         .unwrap();
@@ -1283,6 +1285,11 @@ async fn incremental_same_timestamp_edit_preserves_live_service_discovery_target
         "the edit must not drop the discovered target"
     );
 }
+
+/// Held by a test for as long as it discovers `reviews-u`. Discovery tasks are
+/// registered per process under namespace and upstream ID, so two tests that
+/// discover the same upstream at once would stop each other's task.
+static DISCOVERING_REVIEWS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Start service discovery and wait until it has published its target.
 async fn discover_reviews_target(state: &ProxyState) {

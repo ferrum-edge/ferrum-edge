@@ -637,6 +637,7 @@ use crossbeam_utils::CachePadded;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Cap on a precomputed smooth-WRR schedule length.
 ///
@@ -784,6 +785,61 @@ impl WrrSchedule {
 fn next_pool_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// How long a balancer remembers that a target left. A session looks for its
+/// target every few seconds, so it sees the departure long before this.
+const DEPARTURE_RETENTION: Duration = Duration::from_secs(300);
+
+/// The targets that left an upstream a short time ago, each with a number that
+/// no other departure has.
+///
+/// A long-lived session looks at the published balancer from time to time.
+/// Between two looks its target can come back and leave again, and only the
+/// number tells the new absence from the old one.
+#[derive(Default)]
+struct Departures(HashMap<(String, u16), (u64, Instant)>);
+
+impl Departures {
+    /// The departures known once `targets` replace those of `previous`.
+    fn after(previous: Option<&LoadBalancer>, targets: &[Arc<UpstreamTarget>]) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let Some(previous) = previous else {
+            return Self::default();
+        };
+        let unchanged = previous.targets.len() == targets.len()
+            && previous
+                .targets
+                .iter()
+                .zip(targets)
+                .all(|(old, new)| old.port == new.port && old.host == new.host);
+        if unchanged && previous.departures.0.is_empty() {
+            return Self::default();
+        }
+        let key = |target: &UpstreamTarget| (target.host.to_ascii_lowercase(), target.port);
+        let listed: HashSet<(String, u16)> = targets.iter().map(|target| key(target)).collect();
+        let now = Instant::now();
+        let mut departures: HashMap<_, _> = previous
+            .departures
+            .0
+            .iter()
+            .filter(|(target, (_, left))| {
+                !listed.contains(*target)
+                    && now.saturating_duration_since(*left) < DEPARTURE_RETENTION
+            })
+            .map(|(target, departure)| (target.clone(), *departure))
+            .collect();
+        for target in &previous.targets {
+            let target = key(target);
+            if !listed.contains(&target) {
+                departures
+                    .entry(target)
+                    .or_insert_with(|| (NEXT.fetch_add(1, Ordering::Relaxed), now));
+            }
+        }
+        Self(departures)
+    }
 }
 
 /// Whether two values of one upstream define its candidate pools alike: the
@@ -1983,6 +2039,7 @@ impl LoadBalancerCache {
             previous,
         );
         balancer.pool_revision = pool_revision;
+        balancer.departures = Departures::after(previous, &balancer.targets);
         Arc::new(balancer)
     }
 
@@ -4042,6 +4099,7 @@ pub struct LoadBalancer {
     /// changing its pools. Any other configuration change gets a new one. While
     /// the revision stays the same, only discovery added or removed targets.
     pub(crate) pool_revision: u64,
+    departures: Departures,
 }
 
 /// Per-target state derived from `UpstreamLocalityLbSetting` so the hot
@@ -4552,6 +4610,7 @@ impl LoadBalancer {
             cross_cluster_failover_present,
             // The cache assigns it in `build_balancer_with_targets`.
             pool_revision: 0,
+            departures: Departures::default(),
         }
     }
 
@@ -7670,6 +7729,15 @@ impl LoadBalancer {
         self.targets.iter().enumerate().filter(move |(_, target)| {
             target.port == port && target.host.eq_ignore_ascii_case(host)
         })
+    }
+
+    /// The number of the target's latest departure, if it left a short time ago
+    /// and is not back. See [`Departures`].
+    pub(crate) fn departure_of(&self, host: &str, port: u16) -> Option<u64> {
+        self.departures
+            .0
+            .get(&(host.to_ascii_lowercase(), port))
+            .map(|(number, _)| *number)
     }
 
     /// Resolve a CLIENT-NAMED `host:port` inside the `(port lane, subset)`

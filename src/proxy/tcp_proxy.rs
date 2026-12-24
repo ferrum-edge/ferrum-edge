@@ -2265,6 +2265,11 @@ pub struct TcpListenerConfig {
     /// listener's runtime state (issue #3094).
     pub proxy_namespace: String,
     pub config: Arc<arc_swap::ArcSwap<GatewayConfig>>,
+    /// The proxy that the listener manager validated the backend TLS settings
+    /// of. The listener keeps one TLS client for as long as it runs, so it must
+    /// come from the settings that the manager compares later reloads with, not
+    /// from what `config` holds when the task starts. `None` reads `config`.
+    pub backend_tls_proxy: Option<Arc<Proxy>>,
     pub dns_cache: DnsCache,
     pub request_epoch: Arc<RequestEpochStore>,
     pub health_checker: Arc<HealthChecker>,
@@ -2654,6 +2659,7 @@ pub async fn start_tcp_listener(cfg: TcpListenerConfig) -> Result<(), anyhow::Er
         proxy_id,
         proxy_namespace,
         config,
+        backend_tls_proxy,
         dns_cache,
         request_epoch,
         health_checker,
@@ -2728,7 +2734,11 @@ pub async fn start_tcp_listener(cfg: TcpListenerConfig) -> Result<(), anyhow::Er
     // This avoids reading certificate files from disk on every connection.
     let backend_tls_cache: Option<Arc<CachedBackendTlsConfig>> = {
         let current_config = config.load();
-        find_listener_proxy(&current_config, proxy_namespace.as_ref(), proxy_id.as_ref())
+        backend_tls_proxy
+            .as_deref()
+            .or_else(|| {
+                find_listener_proxy(&current_config, proxy_namespace.as_ref(), proxy_id.as_ref())
+            })
             // Passthrough proxies relay raw bytes without originating backend
             // TLS; their listener must not fail because unrelated TLS material
             // (global CA bundle / upstream-resolved fields) is unreadable.

@@ -203,7 +203,7 @@ use crate::load_balancer::{LoadBalancer, LoadBalancerCacheInner, NamedTarget};
 use crate::plugins::{Plugin, RequestContext, TransactionSummary};
 use crate::proxy::ProxyState;
 pub use crate::proxy::target_presence::DISCOVERY_WITHDRAWAL_GRACE;
-use crate::proxy::target_presence::{ConfiguredPool, NewEpoch, TargetPresence};
+use crate::proxy::target_presence::{ConfiguredPool, Membership, NewEpoch, TargetPresence};
 use crate::request_epoch::RequestEpoch;
 
 /// RFC 9298 §5: "endpoints MUST NOT send HTTP Datagrams with a UDP Proxying
@@ -900,16 +900,19 @@ impl<'a> DestinationWatch<'a> {
             live
         };
 
-        let listed = match live_destination(route, &current.load_balancer, self.target) {
-            LiveDestination::InPool => true,
-            LiveDestination::NotInPool => false,
+        let balancers = &current.load_balancer;
+        let membership = match live_destination(route, balancers, self.target) {
+            LiveDestination::InPool => Membership::Listed,
+            LiveDestination::NotInPool => {
+                Membership::absent(route, balancers, &self.target.host, self.target.port)
+            }
             LiveDestination::TransportRequired => {
                 return Some(SessionEnd::TargetTransportChanged);
             }
         };
-        let pool = ConfiguredPool::of(route, &current.load_balancer);
+        let pool = ConfiguredPool::of(route, balancers);
         self.presence
-            .record(epoch, pool, listed, now)
+            .record(epoch, pool, membership, now)
             .then_some(SessionEnd::RouteWithdrawn)
     }
 }

@@ -4062,6 +4062,11 @@ impl StreamListenerManager {
                 let failure_proxy_ids = sni_ids
                     .clone()
                     .unwrap_or_else(|| vec![listener_identity.clone()]);
+                // From the snapshot that `backend_tls_reload_key` describes.
+                let backend_tls_proxy = backend_tls_reload_key
+                    .as_ref()
+                    .and_then(|_| find_proxy_by_identity(&current_config, identity))
+                    .map(|proxy| Arc::new(proxy.clone()));
                 let join_handle = tokio::spawn(async move {
                     if let Err(e) = super::tcp_proxy::start_tcp_listener(TcpListenerConfig {
                         port: port_val,
@@ -4069,6 +4074,7 @@ impl StreamListenerManager {
                         proxy_id: proxy_id_owned.clone(),
                         proxy_namespace: proxy_namespace_owned,
                         config,
+                        backend_tls_proxy,
                         dns_cache,
                         request_epoch,
                         health_checker,

@@ -95,6 +95,67 @@ async fn a_session_ends_after_discovery_leaves_its_target_out_for_the_whole_grac
     );
 }
 
+/// Both kinds of session measure one continuous absence, also when the target
+/// came back and left again without a check in between.
+#[tokio::test]
+async fn an_unseen_return_starts_the_grace_again() {
+    let _guard = isolated().await;
+    let fixture = OpenTunnel::new().await;
+    let mut session = OpenSession::new(&fixture, TUNNELED_PORT);
+    let mut tunnel = fixture.supervisor(false);
+
+    fixture.discover(false).await;
+    assert_eq!(session.tick(10), None);
+    assert_eq!(tunnel.tick(10), None);
+    fixture.discover(true).await;
+    fixture.discover(false).await;
+    // Neither another answer nor a reload hides the return.
+    fixture
+        .gateway
+        .publish_discovered("discovered", vec![vec![closed_target(14)]])
+        .await;
+    fixture.reload_unrelated(false).await;
+
+    let again = 10 + GRACE;
+    for second in [again, again + GRACE - 1] {
+        assert_eq!(session.tick(second), None, "second {second}");
+        assert_eq!(tunnel.tick(second), None, "second {second}");
+    }
+    assert_eq!(
+        session.tick(again + GRACE),
+        Some(SessionTargetEnd::TargetWithdrawn)
+    );
+    assert_eq!(
+        tunnel.tick(again + GRACE),
+        Some(SessionEnd::TargetWithdrawn)
+    );
+}
+
+/// An upstream-backed route without port overrides ignores its `backend_port`,
+/// so an edit of it does not change the pool.
+#[tokio::test]
+async fn an_unused_backend_port_does_not_shorten_the_grace() {
+    let _guard = isolated().await;
+    let fixture = OpenTunnel::new().await;
+    let mut session = OpenSession::new(&fixture, TUNNELED_PORT);
+    let mut tunnel = fixture.supervisor(false);
+
+    fixture.discover(false).await;
+    assert_eq!(session.tick(1), None);
+    assert_eq!(tunnel.tick(1), None);
+    fixture.reload_route(|route| {
+        route.backend_port += 1;
+        true
+    });
+    assert_eq!(session.tick(GRACE), None);
+    assert_eq!(tunnel.tick(GRACE), None);
+    assert_eq!(
+        session.tick(1 + GRACE),
+        Some(SessionTargetEnd::TargetWithdrawn)
+    );
+    assert_eq!(tunnel.tick(1 + GRACE), Some(SessionEnd::TargetWithdrawn));
+}
+
 async fn an_unrelated_reload_does_not_change_the_grace_of_a_session(incremental: bool) {
     let _guard = isolated().await;
     let fixture = OpenTunnel::new().await;

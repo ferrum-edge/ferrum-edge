@@ -1967,6 +1967,8 @@ impl HealthChecker {
 
         // Prune active-probe state for upstreams / targets that are no longer
         // in the config so the shared maps don't accumulate stale entries.
+        // An upstream that lost its active check loses its marks too: dispatch
+        // honors them, and no probe is left to clear them.
         // The replacement generation only ever writes keys that are in
         // `active_keys`, so running this after the spawn cannot drop live
         // state. Active probes defer `target_states` / `unhealthy` entry until
@@ -1976,6 +1978,11 @@ impl HealthChecker {
         let active_keys: std::collections::HashSet<String> = new_config
             .upstreams
             .iter()
+            .filter(|u| {
+                u.health_checks
+                    .as_ref()
+                    .is_some_and(|checks| checks.active.is_some())
+            })
             .flat_map(|u| {
                 let upstream_key =
                     crate::config::db_backend::namespaced_runtime_key(&u.namespace, &u.id);

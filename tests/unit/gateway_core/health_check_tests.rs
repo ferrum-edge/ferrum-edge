@@ -1389,6 +1389,36 @@ async fn test_restart_aborts_handles_for_removed_upstream() {
     );
 }
 
+/// Dispatch keeps honoring a failure mark, and only a probe clears it, so a mark
+/// must not outlive the active check that set it.
+#[tokio::test]
+async fn test_restart_clears_marks_of_an_upstream_that_lost_its_active_check() {
+    let checker = HealthChecker::new();
+    let checked = make_upstream_with_active_probe("up", vec![make_target("host", 9001)], 60);
+    checker.start(&config_with_upstreams(vec![checked.clone()]));
+    checker
+        .active_unhealthy_targets
+        .insert("ferrum|up::host:9001".to_string(), 1);
+
+    checker.restart_with_shutdown(&config_with_upstreams(vec![checked.clone()]), None);
+    assert!(
+        checker
+            .active_unhealthy_targets
+            .contains_key("ferrum|up::host:9001"),
+        "a mark survives while the target is still probed"
+    );
+
+    let mut unchecked = checked;
+    unchecked
+        .health_checks
+        .as_mut()
+        .expect("active check")
+        .active = None;
+    checker.restart_with_shutdown(&config_with_upstreams(vec![unchecked]), None);
+    assert_eq!(checker.active_task_count(), 0);
+    assert!(checker.active_unhealthy_targets.is_empty());
+}
+
 #[tokio::test]
 async fn test_restart_spawns_handles_for_new_upstream() {
     // Start with one upstream, then restart with an additional one. The
