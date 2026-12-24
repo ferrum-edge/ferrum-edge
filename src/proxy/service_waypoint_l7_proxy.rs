@@ -90,8 +90,10 @@ pub enum ServiceWaypointL7TunnelTermination {
     /// The admission fence revoked the tunnel (credential, PeerAuthentication,
     /// or bound-Service withdrawal). `RST_STREAM(CONNECT_ERROR)`.
     FenceRevoked,
-    /// The inner HTTP framing failed: malformed or non-HTTP bytes, or an
-    /// HTTP/2 protocol error. `RST_STREAM(CONNECT_ERROR)`; never an L4 relay.
+    /// The inner HTTP framing failed: malformed or non-HTTP bytes, an HTTP/2
+    /// protocol error, or a peer that closed the tunnel before a request head
+    /// or a response was complete. `RST_STREAM(CONNECT_ERROR)`; never an L4
+    /// relay.
     InnerProtocolError,
     /// The gateway tore the tunnel down: the shutdown drain wait ended with
     /// requests still in flight, or an authorization-lifetime transport close.
@@ -775,9 +777,9 @@ impl TunnelIo {
     /// has left the gateway completely. A peer that has the whole response
     /// always finds this true: the connection task that reads its `END_STREAM`
     /// framed those bytes before. In every other state the end of stream is
-    /// delivered at once, so a close in the middle of a request or a response
-    /// stays an error, and a peer that closes while it withholds flow-control
-    /// credit is never waited for.
+    /// delivered at once, so a close in the middle of a request head or a
+    /// response stays an error, and a peer that closes while it withholds
+    /// flow-control credit is never waited for.
     ///
     /// Held at most once per tunnel, and the caller wakes the reader before it
     /// returns `Pending`, so the end of stream is neither lost nor polled for
@@ -1371,7 +1373,13 @@ async fn serve_tunnel(
     let mut shutdown_rx = facts.shutdown_rx.clone();
     let revocation = tunnel.revocation_token();
 
-    let classify_conn_result = |result: Result<(), Box<dyn std::error::Error + Send + Sync>>| {
+    // Whether the inner server failed because the tunnel ended before a
+    // request head or a response was complete. Only the log tells it apart.
+    let mut ended_mid_message = false;
+    let mut classify_conn_result = |result: Result<
+        (),
+        Box<dyn std::error::Error + Send + Sync>,
+    >| {
         match result {
             Ok(()) => ServiceWaypointL7TunnelTermination::CleanClose,
             Err(err) => {
@@ -1383,6 +1391,9 @@ async fn serve_tunnel(
                     );
                     ServiceWaypointL7TunnelTermination::Overload
                 } else {
+                    ended_mid_message = err
+                        .downcast_ref::<hyper::Error>()
+                        .is_some_and(hyper::Error::is_incomplete_message);
                     ServiceWaypointL7TunnelTermination::InnerProtocolError
                 }
             }
@@ -1463,10 +1474,21 @@ async fn serve_tunnel(
                 .unwrap_or("unknown"),
             "ServiceWaypoint L7 HBONE tunnel closed: admission revoked"
         ),
+        // The framing guard shows hyper a head it refused as an end of stream,
+        // so a parse reject is never the peer's close.
+        ServiceWaypointL7TunnelTermination::InnerProtocolError
+            if ended_mid_message && parse_rejects == 0 =>
+        {
+            warn_sampled!(
+                service_port = facts.context.target.service_port,
+                termination = ending.as_str(),
+                "ServiceWaypoint L7 HBONE tunnel reset: the peer closed it before a request head or a response was complete"
+            )
+        }
         ServiceWaypointL7TunnelTermination::InnerProtocolError => warn_sampled!(
             service_port = facts.context.target.service_port,
             termination = ending.as_str(),
-            "ServiceWaypoint L7 HBONE tunnel reset: the inner bytes are not valid HTTP"
+            "ServiceWaypoint L7 HBONE tunnel reset: the inner bytes are not valid HTTP, or the inner connection failed"
         ),
         _ => debug!(
             namespace = %namespace,

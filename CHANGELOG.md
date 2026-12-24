@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A peer that closes a ServiceWaypoint HTTP tunnel right after its last response
+  no longer counts as a protocol error (#8250).** Such a tunnel sometimes ended as
+  `inner_protocol_error` instead of `clean_close` in
+  `ferrum_mesh_service_waypoint_l7_tunnel_terminations_total`. The gateway then
+  also logged a warning that "the inner bytes are not valid HTTP" and reset the
+  tunnel with `RST_STREAM(CONNECT_ERROR)`. It happened when the close arrived
+  before the gateway had registered that its last HTTP/1 response was sent. That
+  was rare, and more likely under load. The peer already had the whole response,
+  so nothing was lost, and no tunnel hung.
+
+  A peer that closes before a request head or a response is complete still counts
+  as `inner_protocol_error`. The warning for that case now says that the peer
+  closed the tunnel. If you match on the old text, update the match.
+
 ## [1.3.0] - 2026-12-24
 
 1.3.0 is a minor release of Ferrum Edge on the 1.x line. It fixes several
