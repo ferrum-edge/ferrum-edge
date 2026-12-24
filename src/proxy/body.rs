@@ -8974,7 +8974,7 @@ mod tests {
 
     #[tokio::test]
     async fn coalescing_flush_after_waits_for_timer() {
-        let mut body = Box::pin(Coalescing::with_flush_after(
+        let mut body = std::pin::pin!(Coalescing::with_flush_after(
             MockSource::new(vec![
                 MockStep::Frame(Ok(Frame::data(Bytes::from("tail")))),
                 MockStep::Pending,
@@ -9005,7 +9005,7 @@ mod tests {
         // then frames B+C arrive into a non-empty buffer. The timer must be
         // re-armed after the first flush so B+C are flushed by the timer
         // rather than sitting in the buffer indefinitely.
-        let mut body = Box::pin(Coalescing::with_flush_after(
+        let mut body = std::pin::pin!(Coalescing::with_flush_after(
             MockSource::new(vec![
                 // Phase 1: single frame, then source stalls.
                 MockStep::Frame(Ok(Frame::data(Bytes::from("aaa")))),
@@ -9055,7 +9055,7 @@ mod tests {
 
     #[tokio::test]
     async fn coalescing_empty_frame_does_not_stale_arm_flush_timer() {
-        let mut body = Box::pin(Coalescing::with_flush_after(
+        let mut body = std::pin::pin!(Coalescing::with_flush_after(
             MockSource::new(vec![
                 MockStep::Frame(Ok(Frame::data(Bytes::new()))),
                 MockStep::Pending,

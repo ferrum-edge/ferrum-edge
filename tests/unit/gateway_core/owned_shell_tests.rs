@@ -103,6 +103,8 @@ fn a_stalled_child_is_killed_with_its_process_group_at_deadline() {
 /// True when `pid` is still running, or is a zombie this process still parents
 /// (an unreaped leak). `kill(pid, 0)` returns success for both live processes
 /// and zombies, so a reaped-by-init grandchild would otherwise look alive.
+// Without the Linux-only zombie check the body reduces to one comparison.
+#[cfg_attr(not(target_os = "linux"), allow(clippy::needless_bool))]
 #[cfg(unix)]
 fn process_still_owned_after_deadline(pid: i32) -> bool {
     if unsafe { libc::kill(pid, 0) } != 0 {
