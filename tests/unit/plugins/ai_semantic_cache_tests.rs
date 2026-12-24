@@ -390,6 +390,10 @@ fn semantic_cache_schema_matches_constructor_admission() {
         (json!({"redis_local_copy_max_bytes": 0}), true),
         (json!({"redis_local_copy_max_bytes": 1073741824}), true),
         (json!({"redis_local_copy_max_bytes": 1073741825}), false),
+        (json!({"redis_local_copy_max_bytes": 1048576.0}), true),
+        (json!({"redis_local_copy_max_bytes": 1e6}), true),
+        (json!({"redis_local_copy_max_bytes": 1048576.5}), false),
+        (json!({"redis_local_copy_max_bytes": 1e300}), false),
         (json!({"redis_local_copy_max_bytes": -1}), false),
         (json!({"redis_local_copy_max_bytes": "1"}), false),
         (json!({"redis_local_copy_max_bytes": null}), false),
@@ -10631,6 +10635,27 @@ async fn local_store_of_the_same_key_removes_the_peer_copy() {
         let (_, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
         assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
     }
+}
+
+/// The background sweep frees a copy that a local store removed, although no
+/// copy is left for it to find.
+#[tokio::test]
+async fn sweep_frees_a_copy_that_a_local_store_removed() {
+    let redis = CountingRedis::start().await;
+    let reader = copying_plugin(&redis, json!({}));
+    let (mut store_ctx, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+    assert!(matches!(result, PluginResult::Continue));
+    let writer = redis.plugin(json!({}));
+    store_response(&writer, ORDER_REQUEST, None, br#"{"answer":"peer"}"#).await;
+    assert!(hit_and_commands(&redis, &reader, ORDER_REQUEST).await.0);
+    assert_eq!(copies_kept(&reader), 1);
+
+    reader
+        .on_final_response_body(&mut store_ctx, 200, &json_request_headers(), ORDER_RESPONSE)
+        .await;
+    ai_semantic_cache_sweep_peer_copies_for_test(&reader, || {});
+    let (_, _, entries) = ai_semantic_cache_peer_copies_for_test(&reader).expect("copies");
+    assert_eq!(entries, 0, "the removed copy must not stay counted");
 }
 
 /// An admission that read an older answer does not replace a fresh copy that

@@ -86,11 +86,16 @@ fn token_cache(max_bytes: u64, max_retention: Duration) -> TokenCache {
         runtime.spawn(async move {
             loop {
                 tokio::time::sleep(SWEEP_INTERVAL).await;
-                // Removed entries are dropped a few reclamation epochs later,
-                // and each pass advances by one.
-                for _ in 0..4 {
-                    cache.run_pending_tasks();
-                }
+                // Off the runtime's workers: many entries can expire at once.
+                let cache = cache.clone();
+                let sweep = tokio::task::spawn_blocking(move || {
+                    // Removed entries are dropped a few reclamation epochs
+                    // later, and each pass advances by one.
+                    for _ in 0..4 {
+                        cache.run_pending_tasks();
+                    }
+                });
+                let _ = sweep.await;
             }
         });
     }

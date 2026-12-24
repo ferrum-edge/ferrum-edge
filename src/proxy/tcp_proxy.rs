@@ -8902,13 +8902,16 @@ thread_local! {
     static TCP_COPY_BUFFER_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The smallest pooled buffer that holds `buf_size`, unless it is more than
+/// twice as large: a relay keeps its buffer for as long as it runs, so a much
+/// larger one would undo the size that was chosen for it.
 fn take_pooled_copy_buffer(buf_size: usize) -> Option<Vec<u8>> {
     TCP_COPY_BUFFER_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         let best_fit = pool
             .iter()
             .enumerate()
-            .filter(|(_, buf)| buf.capacity() >= buf_size)
+            .filter(|(_, buf)| (buf_size..=buf_size * 2).contains(&buf.capacity()))
             .min_by_key(|(_, buf)| buf.capacity())
             .map(|(idx, _)| idx);
         if let Some(idx) = best_fit {
@@ -9010,6 +9013,20 @@ mod pooled_copy_buffer_tests {
             "the pool should choose the smallest retained buffer that satisfies the request"
         );
         assert_eq!(buf.buf.len(), 32 * 1024);
+
+        drop(buf);
+        clear_pool();
+    }
+
+    #[test]
+    fn new_does_not_hold_a_much_larger_pooled_buffer() {
+        clear_pool();
+        drop(PooledCopyBuffer::new(256 * 1024));
+        assert_eq!(pool_capacities(), [256 * 1024]);
+
+        let buf = PooledCopyBuffer::new(64 * 1024);
+        assert_eq!(buf.buf.capacity(), 64 * 1024);
+        assert_eq!(pool_capacities(), [256 * 1024], "kept for a bulk relay");
 
         drop(buf);
         clear_pool();
