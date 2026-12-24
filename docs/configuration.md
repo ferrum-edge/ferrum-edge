@@ -338,8 +338,9 @@ provisioning needs to append another saturated batch.
 In database mode, repeated rejected database deltas use bounded backoff and
 low-cardinality metrics. CP mode retries at its next poll. It exports the
 `ferrum_database_delta_*` metrics but never updates them; there,
-`ferrum_database_poll_failures_total{reason="validation_rejected"}` counts the
-rejections. In both modes, after
+`ferrum_database_poll_failures_total{reason="validation_rejected"}` increases
+when a rejection starts, when it leads to a full reload, and when that reload is
+rejected too, but not for each retry in between. In both modes, after
 `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD` identical rejections, Ferrum
 attempts an authoritative full reload and keeps the last known-good config if
 that reload fails or is also rejected. The public
@@ -1249,7 +1250,7 @@ See [connection_pooling.md](connection_pooling.md) for the full configuration re
 | `FERRUM_ADAPTIVE_BATCH_LIMIT_ENABLED` | No | `true` | Enable adaptive UDP batch limit sizing |
 | `FERRUM_ADAPTIVE_BUFFER_EWMA_ALPHA` | No | `300` | EWMA smoothing factor, clamped 1..999 |
 | `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE` | No | `8192` | Adaptive buffer floor in bytes. Clamped to `1024..=1048576` |
-| `FERRUM_ADAPTIVE_BUFFER_MAX_SIZE` | No | `262144` | Adaptive buffer ceiling in bytes. Clamped to `1024..=1048576`. TCP relays and HTTP/1.1 WebSocket tunnels with TLS on both sides adapt up to `65536` at most, because the TLS library takes no more than that per write by default. HTTP/2 and HTTP/3 WebSocket clients keep the full range |
+| `FERRUM_ADAPTIVE_BUFFER_MAX_SIZE` | No | `262144` | Adaptive buffer ceiling in bytes. Clamped to `1024..=1048576`. TCP relays and HTTP/1.1 WebSocket tunnels with TLS on both sides adapt up to `65536` at most, or up to `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE` if that is higher, because the TLS library takes no more than `65536` per write by default. HTTP/2 and HTTP/3 WebSocket clients keep the full range |
 | `FERRUM_ADAPTIVE_BUFFER_DEFAULT_SIZE` | No | `65536` | Initial adaptive buffer size before traffic data exists. Clamped to `1024..=1048576` |
 | `FERRUM_ADAPTIVE_BATCH_LIMIT_DEFAULT` | No | `6000` | Initial adaptive UDP batch limit |
 | `FERRUM_TCP_FASTOPEN_ENABLED` | No | `auto` | TCP Fast Open toggle: `auto`, `true`, or `false` |
@@ -1624,7 +1625,8 @@ per-direction *idle* bound on writing the request body to the backend. HTTP-fami
 uploads arm it in the gateway-owned upload pump (H1/H2/reqwest and native gRPC;
 three HTTP/2 uploads are bounded inside hyper instead, see below)
 or on each native-H3 `send_data`/`finish`, where it starts again for every client
-chunk of a [merged batch](http3.md#upload-batching) — streaming uploads through their body
+chunk of a [merged batch](http3.md#upload-batching) (the native-H3 gRPC upload
+pump arms no write timeout) — streaming uploads through their body
 adapter, and buffered uploads (retries, body-processing policy, retry replays)
 by handing the collected buffer to the same pump in bounded slices. `0` disables
 the write bound. Because the bound is idle rather than total, a buffered body is

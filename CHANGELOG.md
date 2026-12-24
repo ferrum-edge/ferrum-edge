@@ -136,8 +136,8 @@ and what to do.
 - **A change to a large configuration is applied faster.** Each database poll or
   control-plane delta compared most configured resources with their previous
   version by converting both to JSON, partly twice. Resources that are equal are
-  now recognized without the conversion, and the second comparison is skipped
-  when neither configuration was replaced in the meantime. In a benchmark with
+  now recognized without the conversion, and the second comparison is usually
+  skipped when nothing else changed the configuration in the meantime. In a benchmark with
   30,000 resources, applying a change to one proxy took 90 to 123 ms instead of
   190 to 234 ms; loading the change is not included. The more rows a change
   touches, the smaller the gain: about a third for 12,000 of 120,000. The set of
@@ -209,10 +209,12 @@ and what to do.
     one of them applies to the proxy.
   - Every write that these checks refused is still refused. One thing changes: a
     stored row that cannot be decoded no longer blocks creating or updating an
-    HTTP proxy or a plugin config that needs neither check.
+    HTTP proxy or a plugin config that needs neither check and does not read that
+    row for another one.
   - Some writes still read the whole namespace for other checks: creating or
-    updating a stream proxy or a proxy with `mtls_auth`, deleting a proxy or a
-    plugin config, and writing a Consumer with an mTLS, HMAC or JWT credential.
+    updating a stream proxy, a proxy with `mtls_auth` or a global plugin config,
+    deleting a proxy or a plugin config, and writing a Consumer with an mTLS, HMAC
+    or JWT credential.
 - **`jwks_auth` no longer repeats the signature check for a token that keeps
   coming back.** A token that is used often costs less CPU per request; one that
   is used a few times gains nothing, and a changed JWKS document starts it over.
@@ -220,8 +222,8 @@ and what to do.
   key set past `jwks_max_stale_seconds`, `exp`, `nbf`, scopes, roles, the
   certificate binding, and the DPoP proof all still apply to every request.
   The verified claims of such a token, which can include personal data, now
-  stay in process memory until the token expires, for at most 15 minutes after
-  its last signature check. Set the new `cache_verified_tokens: false` to
+  stay in process memory. They are used until the token expires, for at most 15
+  minutes after its last signature check, and freed up to a minute later. Set the new `cache_verified_tokens: false` to
   verify every request in full and keep no claims.
   `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` limits the memory for the whole
   process (default 64 MiB); `0` turns this off for every instance, including
@@ -259,8 +261,7 @@ and what to do.
     could pass there before, depending on how it arrived, and is now refused.
     **Breaking** if you use such heads.
   - **`Content-Length` next to `Transfer-Encoding`.** When an HTTP/1.1 backend
-    sends both, the response is read as chunked and `Content-Length` is no longer
-    passed on.
+    sends both, `Content-Length` is no longer passed on.
 
 ### Fixed
 
@@ -320,7 +321,8 @@ and what to do.
   first check already refused an attachment to a TCP or HTTP proxy, so this
   closes a gap in the second check, not in the first. If the namespace already
   holds an invalid attachment, for example from a direct database edit, such a
-  batch is now refused with 409 until that is repaired. **Breaking** for such a
+  batch is now refused until that is repaired, with 409, or 400 if the first
+  check already reads the attachment. **Breaking** for such a
   namespace; `ferrum-edge validate --backup` finds the attachment.
 - **The caches no longer serve an answer stored before an edit of how its proxy
   reaches the backend (#8232).** A global or proxy-group instance keeps its

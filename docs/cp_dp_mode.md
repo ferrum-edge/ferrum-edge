@@ -325,7 +325,7 @@ A successful config write through a CP's admin API wakes that CP's own poll loop
   - writes to a namespace outside this CP's scope, which a CP that serves the namespace must pick up;
   - writes sent with [`?apply=async`](admin_api.md#deferred-apply-for-bulk-provisioning-applyasync), which do not wake the poll.
 - **Use `?apply=async` for a bulk load,** and send the last write without it to publish the whole load at once. Otherwise the extra polls and broadcasts cost CPU on the CP and on every DP. A load that causes full reloads, such as consumers with `hmac_auth` or `jwt` credentials, also sends a full snapshot to every DP every few seconds. The pause between polls does not count that sending, so allow for its network traffic and for the CP memory that [slow DPs hold](cp_namespace_tenancy.md#memory-footprint).
-- **A rejected namespace makes other tenants' writes more expensive.** Until it is repaired, every third poll that rejects the same change is a full reload that sends a full snapshot to every healthy namespace, so steady writes by other tenants repeat it every few seconds instead of every third tick.
+- **A rejected namespace makes other tenants' writes more expensive.** Until it is repaired, polls that reject the same change regularly become a full reload: every third one by default (`FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD`). A successful reload sends a full snapshot of every healthy namespace, so steady writes by other tenants repeat it every few seconds instead of every few ticks.
 - MongoDB [change-stream wake-ups](mongodb.md#change-stream-triggered-reloads) are a database-mode feature. In CP mode the admin-write wake and the periodic tick are the only triggers.
 
 #### Admission parity with the data plane
