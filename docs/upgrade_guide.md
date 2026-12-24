@@ -1808,8 +1808,7 @@ the results evaluated.
 - the `title` and `filename` of each source in a content part's `annotations[]`;
 - the `revised_prompt` of an image generation;
 - the `pending_safety_checks` of a computer call;
-- the `error.message` of a failed response, and the `message` of a stream's
-  `error` event.
+- the `error.message` of a failed response.
 
 `ai_semantic_firewall` also reads an output item's `content` or `summary` that is
 one string instead of a list of parts, and `ai_response_guard` the `description`
@@ -4645,7 +4644,7 @@ Releases before 1.0.0 carry no compatibility commitment. From 1.0.0 onward, the
 |-----------|-------------------|---------------------|
 | Database schema, `0.x` releases and `0.x` → 1.0.0 | No — rebuild a fresh DB + `POST /restore` | No — old binary + old DB only |
 | Database schema, from 1.0.0 onward | Yes — forward-only migrations ([support policy](support_policy.md#database-schema)) | No — restore the pre-upgrade database |
-| Config file and backup documents | `0.x`: no guarantee; update the config shape and validate. From 1.0.0: a document written by a 1.x release loads on every later 1.x release, except that 1.2.0 refuses the values listed in [Upgrading to 1.2.0](#upgrading-to-120) ([support policy](support_policy.md#backup-export-and-file-config-format)) | No guarantee |
+| Config file and backup documents | `0.x`: no guarantee; update the config shape and validate. From 1.0.0: a document written by a 1.x release loads on every later 1.x release, apart from values refused under [Tighter validation](support_policy.md#tighter-validation), such as those listed in [Upgrading to 1.2.0](#upgrading-to-120) ([support policy](support_policy.md#backup-export-and-file-config-format)) | No guarantee |
 | gRPC protocol (CP↔DP) | No — CP and DP must run the same build in every release; any other ConfigSync wire identity (`<crate version>+configsync.r<revision>`) is rejected at Subscribe ([support policy](support_policy.md#control-plane--data-plane-version-skew)) | No — same build required |
 | Admin API | `0.x`: no guarantee; changes are visible through the `openapi.yaml` parity gate. From 1.0.0: SemVer and the deprecation notice period ([support policy](support_policy.md#deprecation-notice-period)) | Check release notes |
 
