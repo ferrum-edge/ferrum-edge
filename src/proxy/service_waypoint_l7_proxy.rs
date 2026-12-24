@@ -718,9 +718,89 @@ struct InnerTunnelFacts {
 /// sends. The reset is requested on DROP because the inner server owns the
 /// transport until it is torn down, which is exactly when a revocation or a
 /// protocol error must be signalled.
+///
+/// It also tells a peer that closes right after its last response from one
+/// that closes in the middle of it. hyper's HTTP/1 server leaves a message
+/// only when the transport's flush completes, and it polls read before flush.
+/// An upgraded HTTP/2 stream completes a flush some task hops after h2 framed
+/// the bytes, so the peer can have the whole response, and its `END_STREAM`
+/// can be back here, while the server still counts itself mid-message and
+/// would report an incomplete one. See [`Self::defer_end_of_stream`].
 struct TunnelIo {
     inner: TokioIo<hyper::upgrade::Upgraded>,
     activity: Arc<TunnelActivity>,
+    /// Counts the bytes h2 has framed for the outer stream. `None` when the
+    /// tunnel is not an HTTP/2 stream.
+    send_progress: Option<hyper::upgrade::H2SendProgress>,
+    /// Bytes the outer stream has accepted from the inner server.
+    accepted_bytes: u64,
+    /// The last call on the write half was a `poll_flush` that stayed pending,
+    /// so the inner server has no byte left to hand over.
+    flush_pending: bool,
+    /// The peer's end of stream was held back once and is never held again.
+    end_of_stream_deferred: bool,
+}
+
+impl TunnelIo {
+    fn new(
+        upgraded: hyper::upgrade::Upgraded,
+        send_progress: Option<hyper::upgrade::H2SendProgress>,
+        activity: Arc<TunnelActivity>,
+    ) -> Self {
+        Self {
+            inner: TokioIo::new(upgraded),
+            activity,
+            send_progress,
+            accepted_bytes: 0,
+            flush_pending: false,
+            end_of_stream_deferred: false,
+        }
+    }
+
+    /// Whether no response is outstanding and h2 has framed every accepted
+    /// byte: all that a flush can still wait for is its own acknowledgement,
+    /// which needs nothing from the peer.
+    fn responses_framed(&self) -> bool {
+        self.activity.requests_in_flight.load(Ordering::Acquire) == 0
+            && self.activity.queued_response_chunks.load(Ordering::Acquire) == 0
+            && self
+                .send_progress
+                .as_ref()
+                .is_some_and(|progress| progress.snapshot().0 == self.accepted_bytes)
+    }
+
+    /// Whether to hold the peer's end of stream back for one more poll.
+    ///
+    /// Only when the inner server still waits for the flush of a response that
+    /// has left the gateway completely. A peer that has the whole response
+    /// always finds this true: the connection task that reads its `END_STREAM`
+    /// framed those bytes before. In every other state the end of stream is
+    /// delivered at once, so a close in the middle of a request or a response
+    /// stays an error, and a peer that closes while it withholds flow-control
+    /// credit is never waited for.
+    ///
+    /// Held at most once per tunnel, and the caller wakes the reader before it
+    /// returns `Pending`, so the end of stream is neither lost nor polled for
+    /// in a loop. The server's own flush, polled after this read, completes
+    /// through [`Self::responses_framed`], and the next read finds it idle.
+    fn defer_end_of_stream(&mut self) -> bool {
+        if self.end_of_stream_deferred || !self.flush_pending || !self.responses_framed() {
+            return false;
+        }
+        self.end_of_stream_deferred = true;
+        true
+    }
+
+    fn record_write(&mut self, polled: &Poll<std::io::Result<usize>>) {
+        self.flush_pending = false;
+        if let Poll::Ready(Ok(written)) = polled
+            && *written > 0
+        {
+            self.accepted_bytes = self.accepted_bytes.saturating_add(*written as u64);
+            self.activity.output_pending.store(true, Ordering::Release);
+            self.activity.touch();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -729,7 +809,9 @@ struct TunnelActivity {
     last_activity_ms: AtomicU64,
     /// Set when the tunnel ends in a way that must reset the outer stream.
     reset_on_drop: AtomicBool,
-    /// Inner requests whose response body has not yet ended.
+    /// Inner requests whose response body has not yet ended. An HTTP/1
+    /// response of known length ends with its last byte, even while hyper
+    /// still holds the body.
     requests_in_flight: AtomicUsize,
     /// Non-empty response body chunks still queued in inner HTTP/1 or HTTP/2
     /// framing buffers. Kept in idle accounting (and teardown `reset_on_drop`)
@@ -749,6 +831,13 @@ impl TunnelActivity {
     fn touch(&self) {
         self.last_activity_ms
             .fetch_max(crate::socket_opts::monotonic_now_ms(), Ordering::Release);
+    }
+
+    /// Whether response bytes may not have left the gateway, so that ending
+    /// the tunnel now must reset the outer stream.
+    fn output_undelivered(&self) -> bool {
+        self.output_pending.load(Ordering::Acquire)
+            || self.queued_response_chunks.load(Ordering::Acquire) > 0
     }
 }
 
@@ -770,8 +859,14 @@ impl AsyncRead for TunnelIo {
     ) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if matches!(polled, Poll::Ready(Ok(()))) && buf.filled().len() > before {
-            self.activity.touch();
+        if matches!(polled, Poll::Ready(Ok(()))) {
+            if buf.filled().len() > before {
+                self.activity.touch();
+            } else if buf.remaining() > 0 && self.defer_end_of_stream() {
+                // This read registered no waker: schedule the next one here.
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
         }
         polled
     }
@@ -784,15 +879,22 @@ impl AsyncWrite for TunnelIo {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if matches!(polled, Poll::Ready(Ok(written)) if written > 0) {
-            self.activity.output_pending.store(true, Ordering::Release);
-            self.activity.touch();
-        }
+        self.record_write(&polled);
         polled
     }
 
+    /// Complete once h2 has framed every accepted byte, which is what the
+    /// outer stream's own flush reports after a further task hop. That later
+    /// report can also fail although nothing was lost: a peer that closes the
+    /// tunnel by dropping it sends `END_STREAM` and then `RST_STREAM`, and the
+    /// reset ends the send task before it acknowledges the flush. How the peer
+    /// ended the stream is for the read half to say.
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        let polled = Pin::new(&mut self.inner).poll_flush(cx);
+        let mut polled = Pin::new(&mut self.inner).poll_flush(cx);
+        if !matches!(polled, Poll::Ready(Ok(()))) && self.responses_framed() {
+            polled = Poll::Ready(Ok(()));
+        }
+        self.flush_pending = polled.is_pending();
         if matches!(polled, Poll::Ready(Ok(())))
             && self.activity.output_pending.load(Ordering::Acquire)
         {
@@ -819,10 +921,7 @@ impl AsyncWrite for TunnelIo {
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
         let polled = Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
-        if matches!(polled, Poll::Ready(Ok(written)) if written > 0) {
-            self.activity.output_pending.store(true, Ordering::Release);
-            self.activity.touch();
-        }
+        self.record_write(&polled);
         polled
     }
 
@@ -931,22 +1030,38 @@ impl Drop for TrackedResponseChunk {
 /// Decrements the in-flight count when an inner request ends, however it
 /// ends: carried by the service future and then by the response body
 /// ([`TunnelResponseBody`]), so a request counts until its body is done.
-struct InFlightRequest(Arc<TunnelActivity>);
+struct InFlightRequest {
+    activity: Arc<TunnelActivity>,
+    counted: bool,
+}
 
 impl InFlightRequest {
     fn new(activity: &Arc<TunnelActivity>) -> Self {
         activity.requests_in_flight.fetch_add(1, Ordering::AcqRel);
         activity.touch();
-        Self(Arc::clone(activity))
+        Self {
+            activity: Arc::clone(activity),
+            counted: true,
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.counted {
+            return;
+        }
+        self.counted = false;
+        // Publish completion activity BEFORE releasing `requests_in_flight` so
+        // `tunnel_idle` always observes the refreshed timestamp once it reads 0.
+        self.activity.touch();
+        self.activity
+            .requests_in_flight
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 
 impl Drop for InFlightRequest {
     fn drop(&mut self) {
-        // Publish completion activity BEFORE releasing `requests_in_flight` so
-        // `tunnel_idle` always observes the refreshed timestamp once it reads 0.
-        self.0.touch();
-        self.0.requests_in_flight.fetch_sub(1, Ordering::AcqRel);
+        self.finish();
     }
 }
 
@@ -958,6 +1073,51 @@ impl Drop for InFlightRequest {
 struct TunnelResponseBody {
     inner: ProxyBody,
     in_flight: InFlightRequest,
+    /// Bytes an HTTP/1 response of known length still owes. hyper keeps such
+    /// a body until its flush completes when the last chunk fills the write
+    /// buffer, although nothing can follow that chunk. `None` for an unknown
+    /// length, and for HTTP/2, where trailers can still follow the data.
+    http1_bytes_owed: Option<u64>,
+}
+
+/// Keep `response`'s request counted in flight on the tunnel until its body
+/// ends.
+fn track_response(
+    response: Response<ProxyBody>,
+    in_flight: InFlightRequest,
+    http1: bool,
+) -> Response<TunnelResponseBody> {
+    // The length hyper frames the response with: the header, else the body's
+    // exact size.
+    let http1_bytes_owed = if http1 {
+        response
+            .headers()
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|length| length.to_str().ok())
+            .and_then(|length| length.parse::<u64>().ok())
+            .or_else(|| hyper::body::Body::size_hint(response.body()).exact())
+    } else {
+        None
+    };
+    response.map(|inner| TunnelResponseBody {
+        inner,
+        in_flight,
+        http1_bytes_owed,
+    })
+}
+
+impl TunnelResponseBody {
+    /// Account for `len` body bytes handed to hyper. Called after the chunk is
+    /// counted as queued, so idle accounting never sees the tunnel idle
+    /// between the two.
+    fn handed_over(&mut self, len: usize) {
+        if let Some(owed) = self.http1_bytes_owed.as_mut() {
+            *owed = owed.saturating_sub(len as u64);
+            if *owed == 0 {
+                self.in_flight.finish();
+            }
+        }
+    }
 }
 
 impl hyper::body::Body for TunnelResponseBody {
@@ -973,10 +1133,15 @@ impl hyper::body::Body for TunnelResponseBody {
         let polled = Pin::new(&mut this.inner).poll_frame(cx);
         match polled {
             Poll::Ready(Some(Ok(frame))) => {
-                this.in_flight.0.touch();
-                let activity = Arc::clone(&this.in_flight.0);
+                this.in_flight.activity.touch();
+                let activity = Arc::clone(&this.in_flight.activity);
                 let mapped = match frame.into_data() {
-                    Ok(data) => hyper::body::Frame::data(TrackedResponseChunk::new(data, activity)),
+                    Ok(data) => {
+                        let len = data.len();
+                        let chunk = TrackedResponseChunk::new(data, activity);
+                        this.handed_over(len);
+                        hyper::body::Frame::data(chunk)
+                    }
                     Err(frame) => match frame.into_trailers() {
                         Ok(trailers) => hyper::body::Frame::trailers(trailers),
                         Err(_) => hyper::body::Frame::data(TrackedResponseChunk::new(
@@ -1002,6 +1167,48 @@ impl hyper::body::Body for TunnelResponseBody {
     }
 }
 
+/// The transport the inner server of an L7-terminated tunnel runs on, and the
+/// tunnel's accounting, for a test that polls the outer stream step by step.
+#[doc(hidden)]
+pub fn tunnel_transport_for_tests(
+    mut upgraded: hyper::upgrade::Upgraded,
+) -> (
+    impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    TunnelAccountingForTests,
+) {
+    let activity = Arc::new(TunnelActivity::default());
+    let send_progress = upgraded.send_progress();
+    let io = TunnelIo::new(upgraded, send_progress, Arc::clone(&activity));
+    (io, TunnelAccountingForTests(activity))
+}
+
+/// See [`tunnel_transport_for_tests`].
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TunnelAccountingForTests(Arc<TunnelActivity>);
+
+impl TunnelAccountingForTests {
+    /// `response` as the inner server sends it for one HTTP/1 request.
+    pub fn http1_response(
+        self,
+        response: Response<ProxyBody>,
+    ) -> Response<
+        impl hyper::body::Body<
+            Data = impl bytes::Buf + Send + 'static,
+            Error = <ProxyBody as hyper::body::Body>::Error,
+        > + Send
+        + 'static,
+    > {
+        track_response(response, InFlightRequest::new(&self.0), true)
+    }
+
+    /// Whether a tunnel that ended now would reset the outer stream because
+    /// response bytes may not have left the gateway.
+    pub fn output_undelivered(&self) -> bool {
+        self.0.output_undelivered()
+    }
+}
+
 // ── Inner server ───────────────────────────────────────────────────────────
 
 /// Serve one admitted, upgraded L7 tunnel to its end.
@@ -1015,10 +1222,7 @@ async fn serve_tunnel(
     let activity = Arc::new(TunnelActivity::default());
     activity.touch();
     let send_progress = upgraded.send_progress();
-    let io = TunnelIo {
-        inner: TokioIo::new(upgraded),
-        activity: Arc::clone(&activity),
-    };
+    let io = TunnelIo::new(upgraded, send_progress.clone(), Arc::clone(&activity));
     // Bound stalled outer HTTP/2 writes (e.g. a peer that stops granting outer
     // flow-control credit during a large inner HTTP/1 response): the idle
     // timer skips in-flight responses and undrained output, so without this
@@ -1102,6 +1306,7 @@ async fn serve_tunnel(
             hyper::Version::HTTP_10 | hyper::Version::HTTP_11
         )
         .then(|| Arc::clone(&service_signals));
+        let http1 = response_h1_framing_signals.is_some();
         let connection_metadata = RequestConnectionMetadata {
             frontend_listen_port: facts.frontend_listen_port,
             http1_framing_result,
@@ -1153,12 +1358,7 @@ async fn serve_tunnel(
             // BODY ends (or is dropped), not when the head is produced: a
             // streaming body that pauses longer than the idle timeout is
             // still an active request, and the idle timer must not cut it.
-            response.map(|response| {
-                response.map(|body| TunnelResponseBody {
-                    inner: body,
-                    in_flight,
-                })
-            })
+            response.map(|response| track_response(response, in_flight, http1))
         }
     });
 
@@ -1242,10 +1442,7 @@ async fn serve_tunnel(
     } else {
         ending
     };
-    if ending.resets_stream()
-        || activity.output_pending.load(Ordering::Acquire)
-        || activity.queued_response_chunks.load(Ordering::Acquire) > 0
-    {
+    if ending.resets_stream() || activity.output_undelivered() {
         activity.reset_on_drop.store(true, Ordering::Release);
     }
     // Dropping the connection drops the transport, which ends (or resets)
