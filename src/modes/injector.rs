@@ -2415,6 +2415,40 @@ fn sidecar_exec_health_probe(host: &str, period_seconds: u64, failure_threshold:
     })
 }
 
+/// Longest setup script passed as one argument, and the size of the pieces of a
+/// longer one. Linux refuses to start a program with an argument of 32 pages,
+/// 128 KiB with the smallest page size, whatever the total limit is.
+const MAX_INIT_SCRIPT_ARG_BYTES: usize = 96 * 1024;
+
+/// Joins its arguments with line breaks and runs the result, for a script that is
+/// too long for one argument.
+const INIT_SCRIPT_LAUNCHER: &str =
+    "IFS=\"\n\"; ferrum_setup=\"$*\"; unset IFS; eval \"$ferrum_setup\"";
+
+/// The arguments of `/bin/sh -c` that run `script`. A pod that lists hundreds of
+/// ports has a script that needs more than one.
+fn init_script_args(script: String) -> Vec<String> {
+    if script.len() <= MAX_INIT_SCRIPT_ARG_BYTES {
+        return vec![script];
+    }
+    // The second argument is `$0`, the name in the shell's own messages.
+    let mut args = vec![
+        INIT_SCRIPT_LAUNCHER.to_string(),
+        "ferrum-edge-init".to_string(),
+    ];
+    let mut piece = String::new();
+    for line in script.split('\n') {
+        if !piece.is_empty() && piece.len() + 1 + line.len() > MAX_INIT_SCRIPT_ARG_BYTES {
+            args.push(std::mem::take(&mut piece));
+        } else if !piece.is_empty() {
+            piece.push('\n');
+        }
+        piece.push_str(line);
+    }
+    args.push(piece);
+    args
+}
+
 fn init_container(config: &InjectorConfig, pod: &Value) -> Result<Value, String> {
     let plan = IptablesPlan::for_config(&capture_config(config, pod)?)?;
     let script = plan.script();
@@ -2454,7 +2488,7 @@ fn init_container(config: &InjectorConfig, pod: &Value) -> Result<Value, String>
             {"name": "FERRUM_MESH_IP6TABLES_ENABLED", "value": config.ip6tables_mode.as_env_value()}
         ],
         "command": ["/bin/sh", "-c"],
-        "args": [script]
+        "args": init_script_args(script)
     }))
 }
 

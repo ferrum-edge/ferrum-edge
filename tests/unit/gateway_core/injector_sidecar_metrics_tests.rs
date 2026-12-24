@@ -158,6 +158,53 @@ fn init_script(ops: &[Value]) -> &str {
         .expect("init script")
 }
 
+/// Linux starts no program with an argument of 128 KiB. A pod that lists many
+/// ports has a longer setup script, which is passed in pieces.
+#[test]
+fn a_long_init_script_is_split_into_arguments_that_linux_accepts() {
+    let config = parse(&[("FERRUM_MESH_CAPTURE_MODE", "iptables")]).expect("config");
+    let init_args = |ports: std::ops::Range<u16>| -> Vec<String> {
+        let ports: Vec<String> = ports.map(|port| port.to_string()).collect();
+        let mut object = pod();
+        object["metadata"]["annotations"] =
+            json!({"ferrum.io/includeOutboundPorts": ports.join(",")});
+        let ops = admit_pod(&config, &object);
+        let container = added_container(&ops, "ferrum-edge-init").expect("init container");
+        assert_eq!(container["command"], json!(["/bin/sh", "-c"]));
+        serde_json::from_value(container["args"].clone()).expect("string arguments")
+    };
+
+    let [short]: [String; 1] = init_args(20000..20002).try_into().expect("one argument");
+    let long = init_args(20000..21000);
+    let [_, _, pieces @ ..] = long.as_slice() else {
+        panic!("a launcher, its name, and the pieces: {long:?}");
+    };
+    assert!(pieces.len() > 1);
+    for argument in &long {
+        assert!(argument.len() < 128 * 1024, "{}", argument.len());
+    }
+    // The pieces are the whole script, in order.
+    let script = pieces.join("\n");
+    assert_eq!(script.lines().next(), short.lines().next());
+    assert_eq!(script.lines().last(), short.lines().last());
+    for port in 20000..21000 {
+        assert!(script.contains(&format!("--dport {port} ")), "{port}");
+    }
+
+    // The launcher runs them as one script that stops at the first failure.
+    #[cfg(unix)]
+    for (last_piece, expected) in [("echo \"$step  end\"", "a  end\n"), ("false", "")] {
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .args(&long[..2])
+            .args(["set -e\nstep=a", last_piece, "ls /nonexistent || true"])
+            .output()
+            .expect("run the launcher");
+        assert_eq!(output.status.success(), !expected.is_empty());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    }
+}
+
 /// The `--host` each exec health probe dials.
 fn probe_hosts(sidecar: &Value) -> [&str; 2] {
     ["startupProbe", "readinessProbe"].map(|probe| {

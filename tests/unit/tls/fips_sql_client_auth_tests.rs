@@ -16,7 +16,8 @@ use ferrum_edge::config::sql_store_url::{SqlDriver, UnreadableUrl};
 use ferrum_edge::fips::inventory;
 use ferrum_edge::fips::policy::check_env_config_enforced;
 use ferrum_edge::fips::sql_client_auth::{
-    PasswordSource, password_source, without_ambient_password,
+    PasswordLookupError, PasswordSource, password_source, password_source_within,
+    without_ambient_password,
 };
 
 use crate::unit::env_lock::EnvGuard;
@@ -29,9 +30,12 @@ const PG_CERT_URL: &str = "postgres://ferrum@db.example/ferrum\
 const MYSQL_CERT_URL: &str = "mysql://ferrum@db.example/ferrum\
                               ?ssl-mode=VERIFY_IDENTITY&ssl-cert=/certs/c.crt&ssl-key=/certs/c.key";
 
-/// Hold the environment lock with no ambient PostgreSQL or MySQL credential.
+/// Hold the environment lock with no ambient PostgreSQL or MySQL credential, and
+/// nothing else that decides which line of a password file matches.
 fn clean_env() -> EnvGuard {
     let keys = [
+        "HOME",
+        "PGPORT",
         "PGPASSWORD",
         "PGPASSFILE",
         "PGSSLCERT",
@@ -42,6 +46,9 @@ fn clean_env() -> EnvGuard {
     for key in keys {
         env.unset(key);
     }
+    // The driver also reads `.pgpass` in the home directory. Without `HOME` it
+    // would ask the user database for one.
+    env.set("HOME", "/nonexistent");
     env
 }
 
@@ -161,6 +168,41 @@ fn a_postgres_password_outside_the_url_is_refused() {
         other_host.path().to_str().expect("UTF-8 path"),
     );
     check_env_config_enforced(&config).expect("no line of the password file matches this URL");
+}
+
+/// Opening a FIFO waits for a writer, here for ever.
+#[cfg(unix)]
+#[test]
+fn a_password_file_that_never_opens_does_not_hold_up_admission() {
+    let env = clean_env();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fifo = dir.path().join("pgpass");
+    let c_path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).expect("fifo path");
+    // SAFETY: `c_path` is a valid NUL-terminated path for the call's duration.
+    let created = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+    assert_eq!(created, 0, "mkfifo failed");
+    env.set("PGPASSFILE", fifo.to_str().expect("UTF-8 path"));
+
+    let lookup = |url: &str| {
+        password_source_within(
+            SqlDriver::Postgres,
+            url,
+            std::time::Duration::from_millis(200),
+        )
+    };
+    assert_eq!(lookup(PG_CERT_URL), Err(PasswordLookupError::TimedOut));
+    // The driver does not look for a password that the URL sets.
+    let empty = format!("{PG_CERT_URL}&password=");
+    assert_eq!(
+        password_source_within(
+            SqlDriver::Postgres,
+            &empty,
+            std::time::Duration::from_secs(30)
+        ),
+        Ok(None)
+    );
+    // Release the abandoned reader.
+    drop(std::fs::OpenOptions::new().write(true).open(&fifo));
 }
 
 #[test]

@@ -597,7 +597,12 @@ switch first and upgrade afterwards:
 3. Remove the password from every URL, and unset `PGPASSWORD`. Changing
    `FERRUM_DB_URL` changes the destination that spooled audit records are bound
    to, so let the audit spool drain before the restart.
-4. Run the new binary's `ferrum-edge validate` with the production settings, in
+4. For PostgreSQL, remove every line that matches one of the URLs, wildcard lines
+   included, from the password file that `PGPASSFILE` names **and** from
+   `.pgpass` in the home directory of the gateway's account. The driver reads the
+   second file when the first has no match, and it uses either only when nothing
+   else sets a password, so a line that was not used before can take effect now.
+5. Run the new binary's `ferrum-edge validate` with the production settings, in
    the gateway's own environment, so that it sees the same environment variables
    and password file.
 
