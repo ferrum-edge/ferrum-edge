@@ -783,7 +783,10 @@ impl K8sPublication {
         managed_namespaces: &BTreeSet<String>,
     ) -> Self {
         let candidate = merge_k8s_translation(active, translation, managed_namespaces);
-        let held_namespaces = k8s_overlay_namespaces(active, translation, managed_namespaces)
+        let mut namespaces = k8s_overlay_namespaces(active, translation, managed_namespaces);
+        namespaces.extend(gateway_listener_namespaces(&candidate));
+        namespaces.extend(gateway_listener_namespaces(active));
+        let held_namespaces = namespaces
             .into_iter()
             .filter(|namespace| {
                 gateway_config_content_changed(
@@ -1362,6 +1365,32 @@ fn k8s_overlay_namespaces(
     );
     namespaces.retain(|namespace| !namespace.trim().is_empty());
     namespaces
+}
+
+/// Namespaces in which `config` describes Gateway listeners: their frontend
+/// certificates, their ports, and their mesh Services. A Gateway without routes
+/// publishes nothing else, so [`k8s_overlay_namespaces`] does not name it.
+fn gateway_listener_namespaces(config: &GatewayConfig) -> impl Iterator<Item = String> + '_ {
+    let services = config.mesh.iter().flat_map(|mesh| &mesh.services);
+    config
+        .frontend_tls_certificate_sources
+        .iter()
+        .map(|source| &source.namespace)
+        .chain(&config.frontend_tls_source_namespace)
+        .chain(
+            config
+                .http_tls_listen_ports
+                .iter()
+                .map(|(namespace, _)| namespace),
+        )
+        .chain(
+            config
+                .stream_tls_alpn_disabled_ports
+                .iter()
+                .map(|(namespace, _)| namespace),
+        )
+        .chain(services.map(|service| &service.namespace))
+        .cloned()
 }
 
 /// The composed candidate and rejecting-contract errors of each of

@@ -3779,6 +3779,9 @@ impl DtlsServer {
             // must not emit queued packets after this retirement even when the
             // session authorization deadline has not elapsed.
             let mut retired_by_trust_withdrawal = false;
+            // Whether the gateway ends this session, rather than the client or an
+            // error.
+            let mut ended_by_gateway = false;
             let mut armed_timeout: Option<Instant> = None;
             let retransmit_sleep: Option<tokio::time::Sleep> = None;
             tokio::pin!(retransmit_sleep);
@@ -3931,6 +3934,7 @@ impl DtlsServer {
                             &mut app_in_rx,
                             auth_deadline.get(),
                         );
+                        ended_by_gateway = true;
                         break;
                     }
                     // Incoming UDP packet from this client (demuxed by the server)
@@ -4337,8 +4341,16 @@ impl DtlsServer {
             // whose authorization expired is discarded. Trust withdrawal must
             // not emit any queued packet: the peer is no longer authorized,
             // even if the session deadline has not elapsed.
-            let discard_final_packets =
-                retired_by_trust_withdrawal || session_authorization_elapsed(&auth_deadline);
+            let discard_final_packets = retired_by_trust_withdrawal
+                || session_authorization_elapsed(&auth_deadline)
+                || client_trust_guard
+                    .as_ref()
+                    .is_some_and(|guard| guard.session().is_retired());
+            // Queue a close_notify, so that the client opens a new session instead
+            // of sending into one that is gone.
+            if ended_by_gateway && connected && !discard_final_packets {
+                let _ = dtls.close();
+            }
             for _ in 0..MAX_OUTPUTS_PER_DRAIN {
                 match dtls.poll_output(&mut out_buf) {
                     Output::Packet(data) => {

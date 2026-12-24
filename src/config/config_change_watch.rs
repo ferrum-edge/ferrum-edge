@@ -560,12 +560,30 @@ const ADMIN_WRITE_POLL_GAP_FACTOR: u32 = 9;
 /// starved the namespace admission-lease renewer (issue #4139). The gap
 /// therefore grows with the cost of the last poll, up to the periodic tick: a
 /// pending wake-up never runs later than the tick it replaces.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AdminWritePollPacer {
+    /// When the current period began: at construction, then at each poll.
+    period_started: tokio::time::Instant,
+    /// `None` until the first poll, which has no earlier one to keep a gap to.
     last_poll_started: Option<tokio::time::Instant>,
 }
 
+impl Default for AdminWritePollPacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AdminWritePollPacer {
+    /// Create the pacer when the interval has just been armed, so that the
+    /// first periodic tick is due one period from now.
+    pub fn new() -> Self {
+        Self {
+            period_started: tokio::time::Instant::now(),
+            last_poll_started: None,
+        }
+    }
+
     /// Await the next poll. Call it when the previous poll has ended. Without a
     /// `wake` this is the periodic tick alone.
     ///
@@ -587,9 +605,7 @@ impl AdminWritePollPacer {
         });
         // The wait below stops watching the interval once a wake arrives, so
         // hold the tick here for a write that lands just before it.
-        let tick = self
-            .last_poll_started
-            .map(|started| started + interval.period());
+        let tick = self.period_started + interval.period();
         let source = tokio::select! {
             biased;
             source = wait_for_config_poll_wake(
@@ -598,7 +614,7 @@ impl AdminWritePollPacer {
                 ADMIN_WRITE_POLL_DEBOUNCE,
                 earliest_wake,
             ) => Some(source),
-            _ = sleep_until_some(tick) => None,
+            _ = tokio::time::sleep_until(tick) => None,
         };
         let source = source.unwrap_or_else(|| {
             // This poll covers the pending write and replaces the tick.
@@ -608,16 +624,9 @@ impl AdminWritePollPacer {
             interval.reset();
             ConfigPollWake::Interval
         });
-        self.last_poll_started = Some(tokio::time::Instant::now());
+        self.period_started = tokio::time::Instant::now();
+        self.last_poll_started = Some(self.period_started);
         source
-    }
-}
-
-/// Sleep until `deadline`, or forever without one.
-async fn sleep_until_some(deadline: Option<tokio::time::Instant>) {
-    match deadline {
-        Some(deadline) => tokio::time::sleep_until(deadline).await,
-        None => std::future::pending().await,
     }
 }
 

@@ -599,6 +599,8 @@ def node_waypoint_probe_paths() -> list[str]:
             probes.append(".github/actions/setup-sccache/action.yml")
         elif pattern == r"^\.github/actions/setup-fast-linker/":
             probes.append(".github/actions/setup-fast-linker/action.yml")
+        elif pattern == r"^\.github/scripts/prewrite_snapshot_swap\.sh$":
+            probes.append(".github/scripts/prewrite_snapshot_swap.sh")
         elif pattern == r"^\.github/actions/setup-bpf-linker/":
             probes.append(".github/actions/setup-bpf-linker/action.yml")
         elif pattern == r"^Cargo\.(toml|lock)$":

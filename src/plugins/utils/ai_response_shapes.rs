@@ -517,6 +517,22 @@ pub fn response_error_message_mut(document: &mut Value) -> Option<&mut Value> {
     document.get_mut("error")?.get_mut("message")
 }
 
+/// Why a Responses API stream broke off: the `message` at the root of its
+/// `error` event. The Anthropic event of the same name nests its message in
+/// `error`, where [`SseReassembler`](super::sse::SseReassembler) reads it.
+pub fn stream_error_message(frame: &Value) -> Option<&Value> {
+    if frame.get("type").and_then(Value::as_str) != Some("error") {
+        return None;
+    }
+    frame.get("message").filter(|message| message.is_string())
+}
+
+/// Rewriting twin of [`stream_error_message`].
+pub fn stream_error_message_mut(frame: &mut Value) -> Option<&mut Value> {
+    stream_error_message(frame)?;
+    frame.get_mut("message")
+}
+
 impl OutputItemField {
     /// The value of such a member as one text. `None` for [`Self::Parts`] and
     /// [`Self::ToolDefinitions`], which hold many texts, and for a value that is

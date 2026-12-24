@@ -671,6 +671,13 @@ async fn cited_sources_and_the_reason_of_a_failure_are_redacted() {
             sse(&[json!({"type": "response.failed", "response": failed})]),
         ),
         (
+            "error event",
+            SSE,
+            sse(&[
+                json!({"type": "error", "code": "server_error", "message": secret, "param": null}),
+            ]),
+        ),
+        (
             "response.output_text.annotation.added",
             SSE,
             sse(&[json!({

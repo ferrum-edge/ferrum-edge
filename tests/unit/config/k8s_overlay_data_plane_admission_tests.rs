@@ -24,7 +24,7 @@ use ferrum_edge::grpc::cp_server::{CpScope, DpNodeRegistry, NamespaceBroadcasts}
 use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
 use ferrum_edge::grpc::mesh_server::MeshConfigBroadcast;
 use ferrum_edge::modes::mesh::config::{
-    MeshConfig, MeshVirtualServiceHttpRoutes, MeshWaypointServiceRef,
+    MeshConfig, MeshService, MeshVirtualServiceHttpRoutes, MeshWaypointServiceRef,
 };
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -437,6 +437,48 @@ fn containment_does_not_resurrect_a_single_frontend_certificate_another_namespac
     assert_eq!(live.frontend_tls_cert_path, None);
     assert_eq!(live.frontend_tls_key_path, None);
     assert_eq!(live.frontend_tls_source_namespace, None);
+}
+
+/// A Gateway that no route uses yet publishes a certificate source or only a
+/// mesh Service. Its status must not claim that data planes serve it.
+#[test]
+fn a_refused_translation_holds_a_gateway_namespace_without_routes() {
+    let harness = Harness::new(active_with_db_proxy());
+    store_accepted_k8s_overlay(
+        &harness.overlay_slot,
+        translation("/api", "/b1"),
+        harness.managed.clone(),
+        None,
+    );
+    let service = |namespace: &str| -> MeshService {
+        serde_json::from_value(json!({"name": "edge", "namespace": namespace}))
+            .expect("mesh Service fixture")
+    };
+    let mut refused = translation("/api", "/b2");
+    refused.frontend_tls_certificate_sources = vec![FrontendTlsCertificateSource {
+        namespace: "infra-tls".to_string(),
+        gateway: "edge".to_string(),
+        listener: "https".to_string(),
+        cert_path: "k8s://infra-tls/edge#tls.crt".to_string(),
+        key_path: "k8s://infra-tls/edge#tls.key".to_string(),
+        default_certificate: true,
+        ..Default::default()
+    }];
+    refused.k8s_mesh_overlay = K8sMeshOverlay::authoritative_translation();
+    refused.mesh = Some(Box::new(MeshConfig {
+        services: vec![service("infra-http")],
+        ..MeshConfig::default()
+    }));
+
+    let publication = harness.publication(&refused);
+    assert!(publication.config.is_none());
+    for namespace in ["ferrum", "team-b", "infra-tls", "infra-http"] {
+        assert!(
+            publication.held_namespaces.contains(namespace),
+            "{namespace}: {:?}",
+            publication.held_namespaces
+        );
+    }
 }
 
 #[test]

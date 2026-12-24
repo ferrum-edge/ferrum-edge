@@ -38978,7 +38978,7 @@ pub mod request_stack_test_support {
             &'a RequestContext,
             &'a mut Instant,
             &'a BackendAttemptHandoff,
-            &'a mut Option<Arc<str>>,
+            &'a mut Option<MeshAttemptPeer>,
         ) -> F,
     ) -> usize {
         std::mem::size_of::<F>()
@@ -46523,6 +46523,8 @@ async fn handle_proxy_request_inner(
                         grpc_result = Err(GrpcProxyError::ClientDeadlineExceeded(
                             grpc_proxy::GrpcDeadlinePhase::RetryBackoff,
                         ));
+                        // No attempt was served, so the sample names no peer.
+                        grpc_mesh_peer = None;
                         break;
                     }
                 } else {
@@ -47025,7 +47027,7 @@ async fn handle_proxy_request_inner(
             &mut ctx,
             grpc_final_upstream_target.as_deref(),
             dispatch_error,
-            grpc_mesh_peer.as_ref(),
+            grpc_mesh_peer.as_ref().filter(|_| grpc_dispatch_on_wire),
         );
         match grpc_result {
             Ok(GrpcResponseKind::Streaming(grpc_streaming)) => {
@@ -49771,7 +49773,7 @@ async fn handle_proxy_request_inner(
     // attempt that never reached a connection leaves it `None`. Cleared before
     // every retry and for every refused rotation: it must never name the peer
     // of an earlier attempt.
-    let mut final_mesh_peer_principal: Option<Arc<str>> = None;
+    let mut final_mesh_peer_principal: Option<MeshAttemptPeer> = None;
     let (mut backend_resp, final_cb_target_key, final_upstream_target) = if let Some(retry_config) =
         retry_config
     {
@@ -50982,7 +50984,9 @@ async fn handle_proxy_request_inner(
             None
         }),
         backend_error_class,
-        final_mesh_peer_principal.as_ref(),
+        final_mesh_peer_principal
+            .as_ref()
+            .and_then(MeshAttemptPeer::undeclared_principal),
     );
 
     debug!(
@@ -55062,8 +55066,8 @@ async fn proxy_to_backend_mesh_retry(
     request_is_secure: bool,
     ctx_bytes_sent_observed: &Arc<std::sync::atomic::AtomicU64>,
     inbound_version: hyper::Version,
-    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
-    mesh_peer_principal: &mut Option<Arc<str>>,
+    // Out-parameter: the verified connection this attempt was sent on.
+    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
 ) -> (
     retry::BackendResponse,
     Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -55322,7 +55326,7 @@ fn boxed_proxy_to_backend_hbone<'a>(
     route_request_body_limit: Option<usize>,
     route_response_body_limit: Option<usize>,
     inbound_version: hyper::Version,
-    mesh_peer_principal: &'a mut Option<Arc<str>>,
+    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_hbone(
@@ -55439,7 +55443,7 @@ fn boxed_proxy_to_backend_mesh_mtls<'a>(
     route_response_body_limit: Option<usize>,
     unix_socket_path: Option<&'a str>,
     inbound_version: hyper::Version,
-    mesh_peer_principal: &'a mut Option<Arc<str>>,
+    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_mesh_mtls(
@@ -55576,7 +55580,7 @@ fn boxed_proxy_to_backend_mesh_retry<'a>(
     request_is_secure: bool,
     ctx_bytes_sent_observed: &'a Arc<std::sync::atomic::AtomicU64>,
     inbound_version: hyper::Version,
-    mesh_peer_principal: &'a mut Option<Arc<str>>,
+    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
 ) -> BoxedMeshRetryDispatchFuture<'a> {
     Box::pin(proxy_to_backend_mesh_retry(
         state,
@@ -55628,8 +55632,8 @@ pub(crate) async fn proxy_h3_plain_http_mesh_buffered(
     client_ip: &str,
     xff_append_ip: &str,
     request_is_secure: bool,
-    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
-    mesh_peer_principal: &mut Option<Arc<str>>,
+    // Out-parameter: the verified connection this attempt was sent on.
+    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
 ) -> retry::BackendResponse {
     let dispatch_hbone = hbone_pool::target_hbone_enabled(upstream_target);
     let dispatch_mesh_mtls = mesh_mtls_pool::target_mesh_mtls_enabled(upstream_target);
@@ -55733,7 +55737,7 @@ pub(crate) fn boxed_proxy_h3_plain_http_mesh_buffered<'a>(
     client_ip: &'a str,
     xff_append_ip: &'a str,
     request_is_secure: bool,
-    mesh_peer_principal: &'a mut Option<Arc<str>>,
+    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
 ) -> BoxedH3PlainHttpMeshBufferedFuture<'a> {
     Box::pin(proxy_h3_plain_http_mesh_buffered(
         state,
@@ -56804,7 +56808,7 @@ fn boxed_proxy_to_backend_unix_h2c<'a>(
     route_response_body_limit: Option<usize>,
     unix_socket_path: Option<&'a str>,
     inbound_version: hyper::Version,
-    mesh_peer_principal: &'a mut Option<Arc<str>>,
+    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
 ) -> BoxedBackendDispatchFuture<'a> {
     Box::pin(proxy_to_backend_mesh_mtls(
         state,
@@ -56903,11 +56907,11 @@ async fn proxy_to_backend(
     // with it so a retry can replay it after the budget cancels this future.
     // Left unmarked on paths that answer without a backend.
     backend_attempt_handoff: &BackendAttemptHandoff,
-    // Out-parameter for the mesh transports: the destination principal of a
-    // target that declares none, taken from the connection this attempt was
-    // sent on (`hbone_pool::undeclared_destination_principal`). It outlives a
-    // route deadline that cancels the attempt after the send.
-    mesh_peer_principal: &mut Option<Arc<str>>,
+    // Out-parameter for the mesh transports: the verified connection this
+    // attempt was sent on, with the destination principal of a target that
+    // declares none. It outlives a route deadline that cancels the attempt after
+    // the send, and stays empty when one cancels it during the dial.
+    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
     // Optional peeked native-gRPC prefix/trailers and incremental framing
     // validation state for the mesh-mTLS / Unix-socket h2c streaming path.
     native_grpc_streaming_prefix: Option<Box<grpc_proxy::GrpcStreamingPrefixOptions>>,
@@ -67080,8 +67084,8 @@ async fn proxy_to_backend_hbone(
     // (`GHSA-xrfj-852f-645j`).
     route_response_body_limit: Option<usize>,
     inbound_version: hyper::Version,
-    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
-    mesh_peer_principal: &mut Option<Arc<str>>,
+    // Out-parameter: the verified connection this attempt was sent on.
+    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -67495,7 +67499,7 @@ fn boxed_proxy_to_backend_hbone_after_ready<'a>(
     inner_plan: Option<&'a HboneInnerDispatchPlan<'a>>,
     inbound_version: hyper::Version,
     upload_auth: Option<RequestAuthLifetimePlan>,
-    mesh_peer_principal: &'a mut Option<Arc<str>>,
+    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_hbone_after_ready(
@@ -67554,8 +67558,8 @@ async fn proxy_to_backend_hbone_after_ready(
     inbound_version: hyper::Version,
     // The plan the outer dispatcher derived once (issue #7166).
     upload_auth: Option<RequestAuthLifetimePlan>,
-    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
-    mesh_peer_principal: &mut Option<Arc<str>>,
+    // Out-parameter: the verified connection this attempt was sent on.
+    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -67861,10 +67865,8 @@ async fn proxy_to_backend_hbone_after_ready(
         };
         let reused = checkout.reused();
         let dial_started = checkout.dial_started();
-        *mesh_peer_principal = hbone_pool::undeclared_destination_principal(
-            target,
-            checkout.verified_peer_spiffe_id(),
-        );
+        *mesh_peer_principal =
+            MeshAttemptPeer::verified(target, checkout.verified_peer_spiffe_id());
         // The response wait OWNS the lease (issue #5720). If the inner
         // connection stops reading requests while this one may still be queued
         // on it — the destination reset or closed it at the moment tokio's
@@ -69739,8 +69741,8 @@ async fn proxy_to_backend_mesh_mtls(
     // identity boundary instead.
     unix_socket_path: Option<&str>,
     inbound_version: hyper::Version,
-    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
-    mesh_peer_principal: &mut Option<Arc<str>>,
+    // Out-parameter: the verified connection this attempt was sent on.
+    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -70344,7 +70346,7 @@ fn boxed_proxy_to_backend_mesh_mtls_after_ready<'a>(
     client_grpc_deadline_at: Option<tokio::time::Instant>,
     inbound_version: hyper::Version,
     upload_auth: Option<RequestAuthLifetimePlan>,
-    mesh_peer_principal: &'a mut Option<Arc<str>>,
+    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_mesh_mtls_after_ready(
@@ -70409,8 +70411,8 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     inbound_version: hyper::Version,
     // The plan the outer dispatcher derived once (issue #7166).
     upload_auth: Option<RequestAuthLifetimePlan>,
-    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
-    mesh_peer_principal: &mut Option<Arc<str>>,
+    // Out-parameter: the verified connection this attempt was sent on.
+    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -70853,10 +70855,8 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let send_fut = match sender.send_request(backend_req) {
         Ok(fut) => {
-            *mesh_peer_principal = hbone_pool::undeclared_destination_principal(
-                target,
-                sender.verified_peer_spiffe_id(),
-            );
+            *mesh_peer_principal =
+                MeshAttemptPeer::verified(target, sender.verified_peer_spiffe_id());
             fut
         }
         Err(err) => {

@@ -156,6 +156,9 @@ impl Handshake {
         buffer.extend_from_slice(&first_buffer[range.clone()]);
         first_handshake.set_handled();
 
+        let mut assembled_end =
+            first_handshake.header.fragment_offset + first_handshake.header.fragment_length;
+
         for (handshake, source_buf) in iter {
             // A datagram can hold fragments of several messages, so one of the next
             // message can come before the last one of this message.
@@ -173,7 +176,15 @@ impl Handshake {
 
             handshake.handled.store(true, Ordering::Relaxed);
 
-            buffer.extend_from_slice(&source_buf[range.clone()]);
+            // Handle overlapping fragment data: skip bytes already assembled
+            let frag_start = handshake.header.fragment_offset as usize;
+            let frag_len = handshake.header.fragment_length as usize;
+            let skip = (assembled_end as usize).saturating_sub(frag_start);
+            if skip < frag_len {
+                buffer.extend_from_slice(&source_buf[range.start + skip..range.end]);
+            }
+            assembled_end = assembled_end
+                .max(handshake.header.fragment_offset + handshake.header.fragment_length);
         }
 
         if buffer.len() != first_handshake.header.length as usize {

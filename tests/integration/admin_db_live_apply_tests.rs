@@ -1151,6 +1151,48 @@ async fn control_plane_restore_wakes_the_poll_loop_on_success_and_after_a_rollba
     assert_eq!(wake.signals_total(), 2, "an incomplete rollback");
 }
 
+/// The namespace registry row is written after the configuration is committed.
+/// When only that row fails, the `500` must not hold back the configuration; a
+/// deferred restore still leaves it to the periodic tick.
+#[tokio::test]
+async fn control_plane_restore_wakes_the_poll_loop_when_only_the_registry_row_fails() {
+    let (store, _tmp) = sqlite_store().await;
+    for operation in ["INSERT", "UPDATE"] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER \"fail_registry_{operation}\" BEFORE {operation} ON namespaces \
+             BEGIN SELECT RAISE(FAIL, 'injected persistence failure'); END"
+        )))
+        .execute(&store.pool())
+        .await
+        .expect("install the fault trigger");
+    }
+    let wake = Arc::new(ConfigChangeWakeSignal::new());
+    let (base, _shutdown) = start_admin(control_plane_state(store, &wake)).await;
+
+    let mut proxy = proxy_payload("/restored");
+    proxy["id"] = json!("restored");
+    for (query, expected_wakes) in [("&apply=async", 0), ("", 1)] {
+        let (status, _headers, body) = admin_request(
+            reqwest::Method::POST,
+            &base,
+            &format!("/restore?confirm=true{query}"),
+            &admin_token(),
+            Some(&json!({
+                "proxies": [proxy],
+                "namespace_registry": {
+                    "section_version": "1",
+                    "name": default_namespace(),
+                    "description": "from the backup",
+                },
+            })),
+        )
+        .await;
+        assert_eq!(status, 500, "{body}");
+        assert_eq!(body["configuration_restored"], true, "{body}");
+        assert_eq!(wake.signals_total(), expected_wakes, "restore{query}");
+    }
+}
+
 #[tokio::test]
 async fn deferred_batch_returns_202_with_cursor_and_converges() {
     // The exact shape the 30k scaling harness relies on (issues #4136/#4139):

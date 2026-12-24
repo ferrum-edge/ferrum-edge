@@ -82,6 +82,11 @@ fn the_text_of_a_done_event_has_its_document_path() {
             "$.error.message",
         ),
         (
+            json!({"type": "error", "code": "b", "message": "a", "param": null, "sequence_number": 1}),
+            SseTextKind::ResponsesText,
+            "$.error.message",
+        ),
+        (
             json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "message", "content": "a"}}),
             SseTextKind::ResponsesText,
             "$.output[1].content",

@@ -423,7 +423,8 @@ pub(crate) enum DetectedVersion {
 /// - ServerHello with `supported_versions` containing DTLS 1.3 → `Dtls13`
 /// - ServerHello without `supported_versions` → `Dtls12`
 /// - First fragment of a ServerHello that is split → by its cipher suite
-/// - Anything else, also a later fragment or a protected record → `Unknown`
+/// - Anything else, also a later fragment, a first one that ends before the cipher
+///   suite, or a protected record → `Unknown`
 pub(crate) fn server_hello_version(packet: &[u8]) -> DetectedVersion {
     server_hello_version_inner(packet).unwrap_or(DetectedVersion::Unknown)
 }
@@ -479,14 +480,14 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
     let mut pos = 34; // past version(2) + random(32)
 
     // session_id: 1-byte length + data
-    let sid_len = body.get(pos).copied().unwrap_or(0) as usize;
+    let sid_len = *body.get(pos)? as usize;
     pos += 1 + sid_len;
 
     // A split ServerHello can end before its extensions do. The suites that start
     // with 0x13 are those of DTLS 1.3, and a HelloRetryRequest names one as well.
     if fragment_len < message_len {
-        return Some(match body.get(pos..pos + 2) {
-            Some([0x13, _]) => DetectedVersion::Dtls13,
+        return Some(match body.get(pos..pos + 2)? {
+            [0x13, _] => DetectedVersion::Dtls13,
             _ => DetectedVersion::Dtls12,
         });
     }

@@ -39,7 +39,9 @@ const CLIENT_HELLO: u8 = 1;
 const SERVER_HELLO: u8 = 2;
 const NEW_SESSION_TICKET: u8 = 4;
 const CERTIFICATE: u8 = 11;
+const SERVER_KEY_EXCHANGE: u8 = 12;
 const CERTIFICATE_REQUEST: u8 = 13;
+const CERTIFICATE_VERIFY: u8 = 15;
 const CLIENT_KEY_EXCHANGE: u8 = 16;
 const FINISHED: u8 = 20;
 
@@ -1446,6 +1448,90 @@ fn a_damaged_server_hello_gives_way_to_its_retransmission() {
     }
 }
 
+/// Where the body of a message has a length that makes it unreadable when damaged.
+fn length_in_body(msg_type: u8) -> Option<usize> {
+    match msg_type {
+        CERTIFICATE | CERTIFICATE_REQUEST | CLIENT_KEY_EXCHANGE => Some(0),
+        CERTIFICATE_VERIFY => Some(2),
+        SERVER_KEY_EXCHANGE => Some(3),
+        SERVER_HELLO => Some(34),
+        _ => None,
+    }
+}
+
+/// One datagram with these records. `in_one_record` puts the plaintext messages at
+/// its start into a single record, as some peers do.
+fn flight_datagram(records: &[Vec<u8>], in_one_record: bool) -> Vec<u8> {
+    if !in_one_record {
+        return records.concat();
+    }
+    let messages = records
+        .iter()
+        .take_while(|record| is_plaintext_handshake(record))
+        .count();
+    let (messages, others) = records.split_at(messages);
+    let fragments: Vec<&[u8]> = messages.iter().map(|record| &record[13..]).collect();
+    let mut datagram = record(HANDSHAKE, 0, 0, &fragments.concat());
+    datagram.extend_from_slice(&others.concat());
+    datagram
+}
+
+#[test]
+fn a_damaged_message_gives_way_to_its_retransmission_anywhere_in_a_flight() {
+    for (sender, in_one_record, expected) in [
+        (Side::Server, false, SERVER_KEY_EXCHANGE),
+        (Side::Server, true, SERVER_KEY_EXCHANGE),
+        (Side::Client, false, CLIENT_KEY_EXCHANGE),
+        (Side::Client, true, CLIENT_KEY_EXCHANGE),
+    ] {
+        let mut damaged_types = Vec::new();
+        for position in 0.. {
+            let mut pair = Pair::new(Version::Dtls12);
+            pair.client.tick(pair.now);
+            pair.server.tick(pair.now);
+            for datagram in pair.client.poll() {
+                pair.server.deliver(&datagram);
+            }
+            let mut flight = pair.server.poll();
+            if sender == Side::Client {
+                for datagram in &flight {
+                    pair.client.deliver(datagram);
+                }
+                flight = pair.client.poll();
+            }
+            assert_eq!(flight.len(), 1, "one datagram holds the flight");
+            let records = split_records(&flight[0]);
+            let Some(damaged) = records.get(position) else {
+                break;
+            };
+            if !is_plaintext_handshake(damaged) {
+                continue;
+            }
+            let msg_type = damaged[13];
+            let Some(at) = length_in_body(msg_type) else {
+                continue;
+            };
+            damaged_types.push(msg_type);
+            let name =
+                format!("message {msg_type} from the {sender:?}, in one record: {in_one_record}");
+
+            let mut copy = records.clone();
+            copy[position][13 + 12 + at] = 0xFF;
+            let receiver = match sender {
+                Side::Client => &mut pair.server,
+                Side::Server => &mut pair.client,
+            };
+            receiver.deliver(&flight_datagram(&copy, in_one_record));
+            assert!(receiver.poll().is_empty(), "{name}: no answer");
+
+            receiver.deliver(&flight_datagram(&records, in_one_record));
+            pair.connect(|_| Vec::new());
+            pair.exchange(&name);
+        }
+        assert!(damaged_types.contains(&expected), "{damaged_types:?}");
+    }
+}
+
 #[test]
 fn a_client_refuses_a_key_exchange_group_it_did_not_offer() {
     let now = Instant::now();
@@ -1628,8 +1714,18 @@ fn datagrams_without_a_version() -> Vec<(&'static str, Vec<u8>)> {
     let mut long_session_id = hello.clone();
     long_session_id[HELLO_SESSION_ID] = 0xFF;
     let cut_off = [0, 4, 0, EXT_SUPPORTED_VERSIONS as u8, 0, 2];
+    // The first fragment of the hello, with this much of its body.
+    let first_fragment = |length: usize| {
+        let mut fragment = hello[13..22].to_vec();
+        fragment.extend_from_slice(&(length as u32).to_be_bytes()[1..]);
+        fragment.extend_from_slice(&hello[25..25 + length]);
+        record(HANDSHAKE, 0, 0, &fragment)
+    };
 
     vec![
+        ("an empty first fragment", first_fragment(0)),
+        ("a fragment without the session id", first_fragment(34)),
+        ("a fragment with half a cipher suite", first_fragment(36)),
         ("nothing", Vec::new()),
         ("no record at all", vec![0xFF; 64]),
         ("the start of a record", hello[..40].to_vec()),
@@ -2136,10 +2232,77 @@ fn session_tickets_behind_application_data_do_not_fill_the_receive_queue() {
         let datagrams = pair.server.poll();
         assert_eq!(datagrams.len(), 1, "both share a datagram");
         pair.client.deliver(&datagrams[0]);
-        pair.client.poll();
+        assert_eq!(pair.client.poll().len(), 1, "ticket {n} is acknowledged");
     }
     assert_eq!(pair.client.app_data, vec![b"data"; usize::from(MESSAGES)]);
     pair.exchange_without_timers("after the tickets");
+}
+
+#[test]
+fn tickets_that_share_datagrams_with_application_data_can_be_out_of_order() {
+    let mut pair = pair_with_messages_after_the_handshake();
+    let ticket = |n| message_after_the_handshake(NEW_SESSION_TICKET, n);
+    let data = || b"data".to_vec();
+
+    // What the server sends in one datagram, one record each, and whether the client
+    // has something to acknowledge.
+    for (name, messages, acknowledged) in [
+        ("one that is early", vec![data(), ticket(1)], false),
+        ("the one before it", vec![data(), ticket(0)], true),
+        ("another early one", vec![ticket(3)], false),
+        (
+            "the ones around it",
+            vec![ticket(2), data(), ticket(4)],
+            true,
+        ),
+        ("the next one", vec![data(), ticket(5)], true),
+    ] {
+        for message in &messages {
+            pair.server
+                .dtls
+                .send_application_data(message)
+                .expect("send application data");
+        }
+        let datagrams = pair.server.poll();
+        assert_eq!(datagrams.len(), 1, "{name}");
+        pair.client
+            .dtls
+            .handle_packet(&datagrams[0])
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let answer = pair.client.poll();
+        assert_eq!(answer.len(), usize::from(acknowledged), "{name}");
+    }
+    assert_eq!(pair.client.app_data, [b"data"; 4]);
+    pair.exchange_without_timers("after the tickets");
+}
+
+#[test]
+fn a_refused_message_does_not_take_application_data_with_it() {
+    let mut pair = pair_with_messages_after_the_handshake();
+    for message in [
+        b"data".to_vec(),
+        message_after_the_handshake(CERTIFICATE_REQUEST, 0),
+    ] {
+        pair.server
+            .dtls
+            .send_application_data(&message)
+            .expect("send application data");
+    }
+    let datagrams = pair.server.poll();
+    assert_eq!(datagrams.len(), 1, "both share a datagram");
+
+    let error = pair
+        .client
+        .dtls
+        .handle_packet(&datagrams[0])
+        .expect_err("refuse the message");
+    assert!(
+        matches!(error, dimpl::Error::RenegotiationAttempt),
+        "{error}"
+    );
+    assert!(pair.client.poll().is_empty(), "nothing to acknowledge");
+    assert_eq!(pair.client.app_data, [b"data"]);
+    pair.exchange_without_timers("the session goes on");
 }
 
 #[test]

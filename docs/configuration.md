@@ -336,8 +336,10 @@ plugin config, so a 30k-proxy full reload finishes well inside the time bulk
 provisioning needs to append another saturated batch.
 
 In database mode, repeated rejected database deltas use bounded backoff and
-low-cardinality metrics. CP mode retries at its next poll and has no
-`ferrum_database_delta_*` metrics. In both modes, after
+low-cardinality metrics. CP mode retries at its next poll. It exports the
+`ferrum_database_delta_*` metrics but never updates them; there,
+`ferrum_database_poll_failures_total{reason="validation_rejected"}` counts the
+rejections. In both modes, after
 `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD` identical rejections, Ferrum
 attempts an authoritative full reload and keeps the last known-good config if
 that reload fails or is also rejected. The public
