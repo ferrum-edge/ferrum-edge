@@ -791,6 +791,34 @@ async fn a_file_part_is_validated_by_its_metadata_when_the_schema_names_only_tha
 }
 
 #[tokio::test]
+async fn a_file_part_is_validated_by_its_metadata_under_every_declared_encoding() {
+    let by_size = json!({
+        "type": "object",
+        "required": ["filename"],
+        "properties": {"size": {"type": "integer", "maximum": 20}}
+    });
+    for encoding in [
+        json!({"contentType": "text/plain"}),
+        json!({"style": "form", "explode": true}),
+        json!({"style": "form", "explode": false}),
+        json!({"style": "deepObject", "explode": true}),
+    ] {
+        let plugin = plugin(
+            "multipart/form-data",
+            json!({
+                "schema": {"type": "object", "properties": {"field": by_size}},
+                "encoding": {"field": encoding}
+            }),
+        );
+        let file = |value| field_body("; filename=\"a.txt\"", Some("text/plain"), value);
+        let label = encoding.to_string();
+        assert_accepted(&plugin, &label, MULTIPART, file("hello").as_bytes()).await;
+        let long = file("more than twenty bytes");
+        assert_refused(&plugin, &label, MULTIPART, long.as_bytes(), "keyword").await;
+    }
+}
+
+#[tokio::test]
 async fn a_file_part_under_a_schema_that_names_no_member_is_read_by_its_content() {
     let plugin = field_plugin(json!({
         "type": "object",
@@ -882,16 +910,20 @@ async fn an_object_field_inside_a_composed_or_nested_schema_is_validated_as_its_
         ),
     ];
     for (schema, value, accepted) in cases {
-        let label = format!("{schema} {value}");
-        let plugin = field_plugin(schema);
-        for content_type in [None, Some("text/plain")] {
-            let text = field_body("", content_type, value);
-            for (result, error) in decide(&plugin, MULTIPART, text.as_bytes()).await {
-                assert_eq!(error.is_none(), accepted, "{label}: got {error:?}");
-                if accepted {
-                    assert_continue(result);
-                } else {
-                    assert_reject(result, Some(400));
+        let plugin = field_plugin(schema.clone());
+        // The schema names a member of the value, so a file name changes
+        // nothing.
+        for file_name in ["", "; filename=\"blob\""] {
+            let label = format!("{schema} {value}{file_name}");
+            for content_type in [None, Some("text/plain")] {
+                let text = field_body(file_name, content_type, value);
+                for (result, error) in decide(&plugin, MULTIPART, text.as_bytes()).await {
+                    assert_eq!(error.is_none(), accepted, "{label}: got {error:?}");
+                    if accepted {
+                        assert_continue(result);
+                    } else {
+                        assert_reject(result, Some(400));
+                    }
                 }
             }
         }

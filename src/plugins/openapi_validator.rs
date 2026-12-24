@@ -5213,7 +5213,9 @@ fn multipart_parts_to_schema_object(
         let property_encoding = encoding.get(property.as_str());
         if conversion.accepts_object(property_schema)
             && let Some([part]) = parts.get(property).map(Vec::as_slice)
-            && part_is_whole_object(part, property_schema, conversion)
+            && (part_is_whole_object(part, property_schema, conversion)
+                || (part_is_described_file(part, property_schema, conversion)
+                    && !conversion.accepts_array(property_schema)))
         {
             if property_encoding.is_some_and(|encoding| {
                 has_exploded_member_part(&parts, property, property_schema, encoding, conversion)
@@ -5689,11 +5691,12 @@ fn multipart_part_to_schema_value(
 ) -> Result<Value, String> {
     validate_multipart_part_headers(part, encoding)?;
 
+    let mut is_file = part.filename.is_some();
     if conversion.accepts_object(schema) || schema.get("properties").is_some() {
         if part_is_whole_object(part, schema, conversion) {
             return multipart_object_part_to_value(part, schema, conversion);
         }
-        if part.filename.is_some() && named_members(schema, conversion) != NamedMembers::Other {
+        if part_is_described_file(part, schema, conversion) {
             return Ok(multipart_file_metadata(part));
         }
         // The text is no JSON object. Where the schema also admits a scalar
@@ -5701,8 +5704,11 @@ fn multipart_part_to_schema_value(
         if !conversion.schema_types(schema).has_scalar_primitive() {
             return multipart_object_part_to_value(part, schema, conversion);
         }
+        // The schema describes the value of the field and not a file, so a
+        // file name does not change how the value is read.
+        is_file = false;
     }
-    if schema_format(schema) == Some("binary") || part.filename.is_some() {
+    if schema_format(schema) == Some("binary") || is_file {
         return binary_to_schema_value(&part.body);
     }
     let text =
@@ -5771,6 +5777,16 @@ fn part_is_whole_object(part: &MultipartPart, schema: &Value, conversion: &Conve
             is_structured_multipart_object_part(part) || is_json_object(&part.body)
         }
     }
+}
+
+/// Whether an object schema describes `part` as a file, by its metadata. Only
+/// for a part that is not a whole object.
+fn part_is_described_file(
+    part: &MultipartPart,
+    schema: &Value,
+    conversion: &ConversionPlan,
+) -> bool {
+    part.filename.is_some() && named_members(schema, conversion) != NamedMembers::Other
 }
 
 /// Whether `body` is one complete JSON object. Builds no value.
