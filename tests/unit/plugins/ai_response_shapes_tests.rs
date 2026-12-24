@@ -5,10 +5,11 @@ use ferrum_edge::plugins::utils::ai_response_shapes::{
     MessageField, MessageSideText, OutputItemField, RecordField, RecordTextAssembler,
     annotation_lines, carries_unread_text, is_json_record_stream, is_json_records_media_type,
     looks_like_json, parse_json_records, response_error_message, response_error_message_mut,
-    stream_frame_array, visit_annotation_texts, visit_annotation_texts_mut, visit_message_fields,
-    visit_message_fields_mut, visit_message_side_texts, visit_output_item_fields,
-    visit_output_item_fields_mut, visit_tool_descriptions, visit_tool_descriptions_mut,
-    visit_tool_result_strings, visit_tool_result_strings_mut,
+    stream_error_message, stream_error_message_mut, stream_frame_array, visit_annotation_texts,
+    visit_annotation_texts_mut, visit_message_fields, visit_message_fields_mut,
+    visit_message_side_texts, visit_output_item_fields, visit_output_item_fields_mut,
+    visit_tool_descriptions, visit_tool_descriptions_mut, visit_tool_result_strings,
+    visit_tool_result_strings_mut,
 };
 use serde_json::{Value, json};
 use std::borrow::Cow;
@@ -340,6 +341,28 @@ fn a_failed_response_says_why() {
     ] {
         assert_eq!(response_error_message(&document), expected.as_ref());
         let rewritten = response_error_message_mut(&mut document).map(Value::take);
+        assert_eq!(rewritten, expected);
+    }
+}
+
+/// The `error` event of a Responses API stream has its message at the root. The
+/// Anthropic event of the same name, and an error body, do not.
+#[test]
+fn a_broken_off_stream_says_why() {
+    for (mut frame, expected) in [
+        (
+            json!({"type": "error", "code": "x", "message": "a", "param": null}),
+            Some(json!("a")),
+        ),
+        (
+            json!({"type": "error", "error": {"type": "overloaded_error", "message": "a"}}),
+            None,
+        ),
+        (json!({"type": "error", "message": {"content": "a"}}), None),
+        (json!({"message": "a"}), None),
+    ] {
+        assert_eq!(stream_error_message(&frame), expected.as_ref());
+        let rewritten = stream_error_message_mut(&mut frame).map(Value::take);
         assert_eq!(rewritten, expected);
     }
 }

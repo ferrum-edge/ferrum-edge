@@ -1808,7 +1808,8 @@ the results evaluated.
 - the `title` and `filename` of each source in a content part's `annotations[]`;
 - the `revised_prompt` of an image generation;
 - the `pending_safety_checks` of a computer call;
-- the `error.message` of a failed response.
+- the `error.message` of a failed response, and the `message` of a stream's
+  `error` event.
 
 `ai_semantic_firewall` also reads an output item's `content` or `summary` that is
 one string instead of a list of parts, and `ai_response_guard` the `description`
