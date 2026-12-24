@@ -277,21 +277,6 @@ impl Engine {
             handshake.header.fragment_offset,
         );
 
-        let maybe_dupe_seq = incoming
-            .records()
-            .iter()
-            .filter_map(|r| r.first_handshake())
-            .filter_map(|h| h.dupe_triggers_resend())
-            .next();
-
-        // Some MessageType when resent, means we must trigger
-        // an immediate resend of the entire flight.
-        if let Some(dupe_seq) = maybe_dupe_seq {
-            if dupe_seq < self.peer_handshake_seq_no {
-                self.flight_resend_on_dupe()?;
-            }
-        }
-
         // Drop old duplicates we've already processed - don't let them block newer messages.
         if handshake.header.message_seq < self.peer_handshake_seq_no {
             return Ok(());
@@ -335,7 +320,12 @@ impl Engine {
             }
             // The queued fragment belongs to a message that was consumed but
             // could not be parsed. Take the retransmission in its place.
-            Ok(index) if self.queue_rx[index].first().is_handled() => {
+            Ok(index)
+                if self.queue_rx[index]
+                    .first()
+                    .first_handshake()
+                    .is_some_and(|h| h.is_handled()) =>
+            {
                 let consumed = mem::replace(&mut self.queue_rx[index], incoming);
                 self.recycle_incoming(consumed);
             }
@@ -685,7 +675,7 @@ impl Engine {
             return false;
         }
 
-        let mut skip_handled = self
+        let mut fragments = self
             .queue_rx
             .iter()
             .flat_map(|i| i.records().iter())
@@ -693,38 +683,30 @@ impl Engine {
             // Cap to MAX_DEFRAGMENT_PACKETS to avoid misbehaving peers
             .take(MAX_DEFRAGMENT_PACKETS)
             .flat_map(|r| r.handshakes().iter())
-            .skip_while(|h| h.is_handled())
+            // A later message of an earlier entry can come before this one, for
+            // example when this one is a retransmission.
+            .filter(|h| !h.is_handled() && h.header.message_seq == expected_seq)
             .peekable();
 
-        let maybe_first_handshake = skip_handled.peek();
-
-        let Some(first) = maybe_first_handshake else {
+        let Some(first) = fragments.peek() else {
             return false;
         };
-
-        if first.header.message_seq != expected_seq {
-            return false;
-        }
 
         if first.header.msg_type != wanted {
             return false;
         }
 
-        let wanted_seq = first.header.message_seq;
         let wanted_length = first.header.length;
         let mut last_fragment_end = 0;
 
-        for h in skip_handled {
-            // A different seq means we're looking at a different handshake
-            if wanted_seq != h.header.message_seq {
-                continue;
-            }
-
-            // Check fragment contiguity
-            if h.header.fragment_offset != last_fragment_end {
+        for h in fragments {
+            // Overlap-tolerant, since a retransmission can be queued next to its
+            // original: only reject if there's an actual gap
+            if h.header.fragment_offset > last_fragment_end {
                 return false;
             }
-            last_fragment_end = h.header.fragment_offset + h.header.fragment_length;
+            last_fragment_end =
+                last_fragment_end.max(h.header.fragment_offset + h.header.fragment_length);
 
             // Found the last fragment to complete the wanted handshake.
             if last_fragment_end == wanted_length {
@@ -744,13 +726,13 @@ impl Engine {
             return Ok(None);
         }
 
+        let expected_seq = self.peer_handshake_seq_no;
         let iter = self
             .queue_rx
             .iter()
             .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
             .flat_map(|r| r.handshakes().iter().map(move |h| (h, r.buffer())))
-            .skip_while(|(h, _)| h.is_handled());
+            .filter(|(h, _)| !h.is_handled() && h.header.message_seq == expected_seq);
 
         // This sets the handled flag on the handshake.
         // Passing Some(&mut self.transcript) to have defragment write to transcript
@@ -1332,7 +1314,7 @@ impl RecordHandler for Engine {
         Engine::pop_buffer(self)
     }
 
-    fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
+    fn classify_record(&mut self, mut record: Record) -> Result<Option<Record>, Error> {
         let content_type = record.record().content_type;
         let is_plaintext_epoch = record.record().sequence.epoch == 0;
 
@@ -1401,7 +1383,18 @@ impl RecordHandler for Engine {
         // Only queue what something consumes in the current phase.
         let keep = if is_plaintext_epoch {
             match content_type {
-                ContentType::Handshake => record.first_handshake().is_some(),
+                // Repeats of consumed messages are dropped one at a time, so that they
+                // do not take the rest of their datagram with them. Some of them mean
+                // that the peer is missing our flight.
+                ContentType::Handshake => {
+                    let next_seq = self.peer_handshake_seq_no;
+                    self.resend_requested |= record
+                        .first_handshake()
+                        .and_then(|handshake| handshake.dupe_triggers_resend())
+                        .is_some_and(|seq| seq < next_seq);
+                    record.retain_handshakes(|h| h.header.message_seq >= next_seq);
+                    record.first_handshake().is_some()
+                }
                 ContentType::ChangeCipherSpec => true,
                 _ => false,
             }
