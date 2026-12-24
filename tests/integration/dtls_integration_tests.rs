@@ -1212,6 +1212,96 @@ async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer()
     server.close().await;
 }
 
+/// When the gateway ends a session, for example because its target is gone, the
+/// client gets a `close_notify`. It would otherwise go on sending into the session
+/// until its own timeout.
+#[tokio::test]
+async fn test_frontend_dtls_client_is_told_when_the_gateway_ends_its_session() {
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+
+    let self_signed =
+        || dimpl::certificate::generate_self_signed_certificate().expect("generate certificate");
+    let config = Arc::new(
+        dimpl::Config::builder()
+            .use_server_cookie(false)
+            .build()
+            .expect("build config"),
+    );
+    let frontend_config = ferrum_edge::dtls::FrontendDtlsConfig {
+        dimpl_config: config.clone(),
+        certificate: self_signed().into(),
+        client_cert_verifier: None,
+        client_trust: None,
+    };
+    let server = Arc::new(
+        bind_dtls("127.0.0.1:0".parse().unwrap(), frontend_config)
+            .await
+            .expect("bind server"),
+    );
+    let server_runner = server.clone();
+    tokio::spawn(async move {
+        let _ = server_runner.run().await;
+    });
+
+    for dtls13 in [false, true] {
+        let label = if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" };
+        let socket = UdpSocket::bind_test("127.0.0.1:0")
+            .await
+            .expect("bind client");
+        socket
+            .connect(server.local_addr())
+            .await
+            .expect("connect client");
+        let mut client = if dtls13 {
+            dimpl::Dtls::new_13(config.clone(), self_signed(), Instant::now())
+        } else {
+            dimpl::Dtls::new_12(config.clone(), self_signed(), Instant::now())
+        };
+        client.set_active(true);
+        client
+            .handle_timeout(Instant::now())
+            .expect("prime client handshake");
+        pump_dtls_client_until(
+            &mut client,
+            &socket,
+            &mut false,
+            &mut None,
+            Duration::from_secs(10),
+            |connected, _| connected,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{label} handshake: {error}"));
+
+        let (session, _) = tokio::time::timeout(Duration::from_secs(5), server.accept())
+            .await
+            .unwrap_or_else(|_| panic!("{label}: the session was not accepted"))
+            .expect("accept the session");
+        session.close().await;
+
+        let mut datagram = [0u8; 2048];
+        let mut out_buf = vec![0u8; 16_384 + 64];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let len = socket.recv(&mut datagram).await.expect("receive");
+                client
+                    .handle_packet(&datagram[..len])
+                    .expect("handle the datagram");
+                loop {
+                    match client.poll_output(&mut out_buf) {
+                        dimpl::Output::CloseNotify => return,
+                        dimpl::Output::Timeout(_) => break,
+                        _ => {}
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{label}: the client got no close_notify"));
+    }
+
+    server.close().await;
+}
+
 #[tokio::test]
 async fn test_backend_dtls_verification_rejects_hostname_mismatch() {
     let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
