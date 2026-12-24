@@ -34,6 +34,7 @@ use tokio::sync::watch;
 
 use ferrum_edge::adaptive_buffer::AdaptiveBufferTracker;
 use ferrum_edge::circuit_breaker::CircuitBreakerCache;
+use ferrum_edge::config::db_backend::NamespacedResourceId;
 use ferrum_edge::config::types::{AuthMode, BackendScheme, DispatchKind, GatewayConfig, Proxy};
 use ferrum_edge::dns::{DnsCache, DnsConfig};
 use ferrum_edge::modes::mesh::outbound_enforcement::{
@@ -47,6 +48,7 @@ use ferrum_edge::proxy::udp_proxy::{UdpListenerConfig, UdpProxyMetrics, start_ud
 use ferrum_edge::request_epoch::RequestEpochStore;
 use serde_json::json;
 
+use crate::scaffolding::clients::dtls::dtls_client_hello_with_sni;
 use crate::scaffolding::ports::reserve_port;
 use ferrum_edge::time_compat::UtcTimestamp;
 
@@ -649,11 +651,85 @@ async fn udp_listener_refuses_a_proxy_that_became_http() {
     let _ = tokio::time::timeout(TEST_TIMEOUT, join).await;
 }
 
+/// The proxy that names a shared passthrough port can be the one that became
+/// HTTP. The other hosts keep their own backends, and no host falls through to
+/// the port's catch-all proxy.
+#[tokio::test]
+async fn shared_udp_listener_reads_the_sni_after_its_first_proxy_became_http() {
+    let mut backends = Vec::new();
+    for _ in 0..3 {
+        let socket = Arc::new(
+            UdpSocket::bind_test("127.0.0.1:0")
+                .await
+                .expect("backend bind"),
+        );
+        let port = socket.local_addr().expect("backend addr").port();
+        let received = Arc::new(AtomicU64::new(0));
+        let task = spawn_udp_echo_backend(socket, received.clone()).await;
+        backends.push((port, received, task));
+    }
+    let received = |index: usize| backends[index].1.load(Ordering::Relaxed);
+    let passthrough = |listen_port: u16, index: usize, id: &str, hosts: &[&str]| {
+        let mut proxy = udp_proxy(listen_port, backends[index].0);
+        proxy.id = id.to_string();
+        proxy.hosts = hosts.iter().map(|host| host.to_string()).collect();
+        proxy.passthrough = true;
+        proxy
+    };
+
+    let (listen_port, shutdown_tx, join) = spawn_udp_listener_for_proxies_with_retry(
+        |port| {
+            let mut edited = edited_into_http(passthrough(port, 0, "edited", &["a.example.com"]));
+            edited.passthrough = false;
+            vec![
+                edited,
+                passthrough(port, 1, "kept", &["b.example.com"]),
+                passthrough(port, 2, "catch-all", &[]),
+            ]
+        },
+        |_| ferrum_edge::modes::mesh::outbound_enforcement::empty_slot(),
+    )
+    .await;
+
+    // One source per hostname, because a session is keyed by its source.
+    let send_hello = async |hostname: &str| {
+        let client = UdpSocket::bind_test("127.0.0.1:0")
+            .await
+            .expect("client bind");
+        let hello = dtls_client_hello_with_sni(hostname);
+        client
+            .send_to(&hello, (Ipv4Addr::LOCALHOST, listen_port))
+            .await
+            .expect("send");
+        (client, hello)
+    };
+    let mut buf = [0u8; 2048];
+
+    let (client, hello) = send_hello("b.example.com").await;
+    let (read, _) = tokio::time::timeout(TEST_TIMEOUT, client.recv_from(&mut buf))
+        .await
+        .expect("the proxy of this host must still be served")
+        .expect("recv");
+    assert_eq!(&buf[..read], hello.as_slice());
+    assert_eq!(received(1), hello.len() as u64);
+    assert_eq!(received(2), 0, "b.example.com reached the catch-all proxy");
+
+    let (client, _) = send_hello("a.example.com").await;
+    let read = tokio::time::timeout(Duration::from_millis(500), client.recv_from(&mut buf)).await;
+    assert!(read.is_err(), "relayed a host whose proxy is now HTTP");
+    assert_eq!(received(0), 0, "a.example.com reached an HTTP backend");
+    assert_eq!(received(2), 0, "a.example.com reached the catch-all proxy");
+
+    shutdown_tx.send(true).expect("shutdown");
+    let _ = tokio::time::timeout(TEST_TIMEOUT, join).await;
+}
+
 // ── UDP enforcement ───────────────────────────────────────────────────────
 
+/// The first proxy names the listener. More than one share its port by SNI.
 async fn try_spawn_udp_listener(
     listen_port: u16,
-    proxy: Proxy,
+    proxies: Vec<Proxy>,
     enforcement: SharedMeshOutboundEnforcement,
 ) -> Result<
     (
@@ -663,9 +739,19 @@ async fn try_spawn_udp_listener(
     ),
     String,
 > {
+    let proxy_id = proxies[0].id.clone();
+    let sni_proxy_ids = (proxies.len() > 1).then(|| {
+        proxies
+            .iter()
+            .map(|proxy| NamespacedResourceId {
+                namespace: proxy.namespace.clone(),
+                id: proxy.id.clone(),
+            })
+            .collect()
+    });
     let gateway_config = GatewayConfig {
         version: "1".to_string(),
-        proxies: vec![proxy],
+        proxies,
         consumers: vec![],
         plugin_configs: vec![],
         upstreams: vec![],
@@ -703,7 +789,7 @@ async fn try_spawn_udp_listener(
     let cfg = UdpListenerConfig {
         port: listen_port,
         bind_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        proxy_id: format!("{PROXY_ID}-udp"),
+        proxy_id,
         proxy_namespace: ferrum_edge::config::types::default_namespace(),
         dns_cache,
         request_epoch,
@@ -724,7 +810,7 @@ async fn try_spawn_udp_listener(
         backend_tls_reload_epoch: Arc::new(AtomicU64::new(0)),
         tls_policy: None,
         started: listener_started,
-        sni_proxy_ids: None,
+        sni_proxy_ids,
         adaptive_buffer,
         recvmmsg_batch_size: 64,
         overload,
@@ -783,6 +869,22 @@ async fn spawn_udp_listener_for_proxy_with_retry(
     watch::Sender<bool>,
     tokio::task::JoinHandle<Result<(), anyhow::Error>>,
 ) {
+    spawn_udp_listener_for_proxies_with_retry(
+        |listen_port| vec![proxy_for_port(listen_port)],
+        enforcement_for_port,
+    )
+    .await
+}
+
+/// [`spawn_udp_listener_for_proxy_with_retry`] for proxies that share the port.
+async fn spawn_udp_listener_for_proxies_with_retry(
+    proxies_for_port: impl Fn(u16) -> Vec<Proxy>,
+    enforcement_for_port: impl Fn(u16) -> SharedMeshOutboundEnforcement,
+) -> (
+    u16,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<Result<(), anyhow::Error>>,
+) {
     let mut last_port = 0u16;
     let mut last_error = String::from("no listener error recorded");
     for attempt in 1..=MAX_GATEWAY_ATTEMPTS {
@@ -791,7 +893,7 @@ async fn spawn_udp_listener_for_proxy_with_retry(
         last_port = frontend_port;
         match try_spawn_udp_listener(
             frontend_port,
-            proxy_for_port(frontend_port),
+            proxies_for_port(frontend_port),
             enforcement_for_port(frontend_port),
         )
         .await

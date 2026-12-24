@@ -2689,13 +2689,29 @@ fn resolve_udp_session_epoch_view<'e>(
     sni_proxy_ids: Option<&[NamespacedResourceId]>,
     listen_port: u16,
 ) -> Result<UdpSessionEpochView<'e>, anyhow::Error> {
-    let base_proxy = epoch
-        .proxy_by_namespaced_id(listener_proxy_namespace, listener_proxy_id)
-        .ok_or_else(|| {
-            anyhow::anyhow!("Proxy {listener_proxy_namespace}/{listener_proxy_id} not found")
-        })?;
+    // The proxy that names a shared listener is one candidate among several, and
+    // an edit can take it out of the group while the listener still runs. Ask
+    // every candidate, as the TCP listener does: a datagram whose SNI is not
+    // read goes to the port's catch-all proxy, whichever host it names.
+    let routes_by_sni = match sni_proxy_ids {
+        Some(candidates) => candidates.iter().any(|candidate| {
+            epoch
+                .proxy_by_namespaced_id(&candidate.namespace, &candidate.id)
+                .is_some_and(|proxy| proxy.passthrough)
+        }),
+        None => {
+            epoch
+                .proxy_by_namespaced_id(listener_proxy_namespace, listener_proxy_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Proxy {listener_proxy_namespace}/{listener_proxy_id} not found"
+                    )
+                })?
+                .passthrough
+        }
+    };
 
-    let sni_hostname = if base_proxy.passthrough {
+    let sni_hostname = if routes_by_sni {
         match super::sni::extract_sni_from_dtls_client_hello(initial_data) {
             super::sni::DtlsSniResult::Hostname(host) => Some(host),
             super::sni::DtlsSniResult::NoSni => None,
