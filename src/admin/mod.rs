@@ -625,15 +625,18 @@ impl AdminState {
         false
     }
 
-    /// Wake a control plane's poll loop after a failed restore was rolled back.
-    /// The restore's clear and import commit separately, so a poll that another
-    /// write woke may have published the gap between them, and the error
-    /// response skips [`Self::complete_live_config_mutation_after_commit`].
-    /// `?apply=async` does not suppress this wake: it repairs what the data
-    /// planes hold rather than publishing the client's change. The caller still
-    /// holds its pins, which can only delay a reconnect until it returns. A
-    /// no-op outside control-plane mode.
-    fn wake_control_plane_after_rollback(&self, namespace: &str) {
+    /// Wake a control plane's poll loop after a restore that answers an error but
+    /// left a complete configuration: it was rolled back, or only the namespace
+    /// registry row that follows the import failed. The restore's clear and
+    /// import commit separately, so a poll that another write woke may have
+    /// published the gap between them, and the error response skips
+    /// [`Self::complete_live_config_mutation_after_commit`].
+    ///
+    /// After a rollback `?apply=async` does not suppress this wake: it repairs
+    /// what the data planes hold rather than publishing the client's change. The
+    /// caller still holds its pins, which can only delay a reconnect until it
+    /// returns. A no-op outside control-plane mode.
+    fn wake_control_plane_after_restore_error(&self, namespace: &str) {
         if let Some(AdminWriteApply::Wake { scope, signal }) = self.runtime_config_apply.as_ref()
             && scope.includes(namespace)
         {
@@ -9663,7 +9666,7 @@ async fn finish_failed_restore(
     // An incomplete rollback gets no wake: a half-restored namespace must not
     // reach the data planes any sooner than the periodic poll takes it there.
     if rollback_status == "completed" {
-        state.wake_control_plane_after_rollback(namespace);
+        state.wake_control_plane_after_restore_error(namespace);
     }
 
     let error_message = match rollback_status {
@@ -9777,7 +9780,7 @@ async fn finish_failed_restore_after_intervening_clear(
     }
 
     if rollback_status == "completed" {
-        state.wake_control_plane_after_rollback(namespace);
+        state.wake_control_plane_after_restore_error(namespace);
     }
 
     let mut response = json!({
@@ -13885,6 +13888,12 @@ async fn handle_restore(
     // The registry row is settled; live apply needs only the namespace guard
     // and the write-topology permit.
     drop(namespace_registry_lease);
+
+    // The configuration is committed even when the registry row is not. Publish
+    // it as a successful restore would: a deferred one waits for the tick.
+    if !response.status().is_success() && apply_mode == LiveApplyMode::Sync {
+        state.wake_control_plane_after_restore_error(namespace);
+    }
 
     Ok(state
         .complete_live_config_mutation_after_commit_boxed(
