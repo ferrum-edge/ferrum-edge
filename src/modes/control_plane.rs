@@ -3848,7 +3848,10 @@ pub async fn run(
             // poll that a write starts could overlap the next write and publish
             // a mix of old and new rows, so it keeps to the periodic tick, as
             // the change-stream watcher does. Asked before every wait, because
-            // a reconnect or failover can change the topology.
+            // a reconnect or failover can change the topology. One that happens
+            // inside a woken poll still loads at once: its timing no longer
+            // follows the write, so it is no more likely to overlap another one
+            // than a load at the tick, and the next tick reads everything again.
             let poll_wake = db_poll
                 .config_reads_are_snapshots()
                 .then_some(&admin_write_wake);
