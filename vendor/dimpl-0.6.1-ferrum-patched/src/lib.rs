@@ -949,7 +949,10 @@ impl Dtls {
 
     fn handle_pending_auto_client(&mut self, packet: &[u8]) -> Result<(), Error> {
         // Auto-sense client: resolve version on first server response
-        let version = auto::server_hello_version(packet);
+        let Inner::ClientPending(cp) = self.inner.as_mut().unwrap() else {
+            unreachable!()
+        };
+        let version = cp.detect_version(packet);
 
         // Check version before taking inner — returning an error
         // while inner is None would leave us unable to poll/timeout.
@@ -962,7 +965,7 @@ impl Dtls {
                 )));
             }
             // Datagrams can overtake each other, so this may be a later part of the
-            // server's answer. Nothing is kept of it: the server sends it again, and
+            // server's answer. The datagram is not kept: the server sends it again, and
             // until then the timers for the ClientHello go on as before.
             debug!("Ignoring a datagram that does not tell the server's version");
             return Ok(());

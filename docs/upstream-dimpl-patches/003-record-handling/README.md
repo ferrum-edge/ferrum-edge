@@ -63,7 +63,13 @@ Records:
 - During the handshake, a fragment more than eight messages ahead is dropped. A
   datagram that does not fit the receive queue is dropped without an error; until
   the peer's keys are active, a fragment that is needed sooner takes the place of
-  the last queued entry.
+  the last queued entry. In DTLS 1.3 it also does afterwards, except on a client
+  during the handshake, which acknowledges messages it has not processed yet.
+- Application data that arrives before the end of the handshake waits in the receive
+  queue. A full queue gives up the last of it for a record that the handshake needs,
+  and in DTLS 1.2 it does not hide the ChangeCipherSpec behind it.
+- An entry of the receive queue is freed as soon as it has been used, also when an
+  earlier one still waits, for example a session ticket for the one before it.
 - `poll_output` drops a packet or application data that does not fit the caller's
   buffer.
 
@@ -84,7 +90,13 @@ Messages:
   their datagrams and records. A ClientHello or ServerHello with a malformed
   extension that dimpl reads counts as not parsed, and so does a known message with
   trailing bytes.
+- When a damaged message is replaced, the other messages of its datagram stay queued.
 - A message that is complete is used although a later one is queued in front of it.
+- A protected DTLS 1.3 record can have up to 64 handshake messages (it had 8, and the
+  rest was lost although the record was acknowledged). One with more is dropped and not
+  acknowledged.
+- The DTLS 1.2 ClientHello has no `supported_groups` and `ec_point_formats` extension
+  when no group is configured, as is possible with PSK.
 - The DTLS 1.2 client accepts only a named curve from its configured groups in a
   ServerKeyExchange.
 
@@ -94,10 +106,12 @@ State:
   and every endpoint has its random before it handles its first datagram.
 - An auto-sense client ignores a datagram that does not tell which version the server
   speaks, such as a later fragment or a protected record that overtook the ServerHello.
-  It keeps nothing of it, and its timers go on. The first fragment of a split
-  ServerHello tells the version by its cipher suite, and one that ends before it does
-  not tell the version. A plaintext fatal alert still
-  ends the attempt, as it does for the clients of one version.
+  It does not keep the datagram, and its timers go on. The first fragment of a split
+  ServerHello tells the version by its cipher suite. When that is not in one fragment,
+  the client puts the first 69 bytes of the message together, whatever the order of the
+  fragments. Any fragment of a HelloVerifyRequest means DTLS 1.2. A plaintext fatal
+  alert still ends the attempt, as it does for the clients of one version, also when it
+  is not the first record of its datagram.
 - A flight that could not be resent completely is kept for the next attempt, and a
   DTLS 1.3 flight can have any number of records (it had 12).
 - Received records are copied into buffers from the pool that consumed records are
@@ -130,11 +144,20 @@ Timers and ACKs:
   the handshake epoch for that; an application epoch with the same low bits takes
   precedence.
 - An ACK can name any of the last nine transmissions of a record.
-- An auto-sense client that has found a DTLS 1.3 server keeps its ClientHello as the
-  current flight. A server repeats a HelloRetryRequest only in answer to another one.
-- The answer to a KeyUpdate waits until this endpoint's own KeyUpdate has been
-  acknowledged (RFC 9147 §8). Otherwise `poll_output` asks for a `handle_timeout` call
-  that sends it at once.
+- An ACK names only records whose messages have all been processed, in increasing order,
+  and it does not name records of the handshake that the client's last flight has
+  acknowledged already.
+- An auto-sense client keeps its ClientHello as the current flight when it has found the
+  version. A server repeats a HelloVerifyRequest or HelloRetryRequest only in answer to
+  another one. It asks for the `handle_timeout` call that starts its first timer at once.
+- The new keys of a KeyUpdate are used for sending only after the peer has acknowledged
+  it (RFC 9147 §8). Until then everything is sent with the current ones, without a
+  limit of its own: the retries of the KeyUpdate end the session after about half a
+  minute, and the configured limit is well below that of the cipher.
+- A KeyUpdate, also one that answers the peer's, waits until this endpoint's last flight
+  has been acknowledged, because it takes the place of the flight that is resent. When
+  nothing is outstanding, `poll_output` asks for a `handle_timeout` call that sends the
+  answer at once.
 
 Behavior that a peer can notice: a DTLS 1.2 `NewSessionTicket` that arrives in
 plaintext before the ChangeCipherSpec is ignored once the ChangeCipherSpec is
@@ -196,8 +219,9 @@ The rows with links are taken in this scope:
 - #234: the messages within one record.
 
 The rules for a message that shares its datagram with others (a damaged one, one that
-is queued behind a later one, a ticket or KeyUpdate behind application data) and for a
-first fragment that ends before the cipher suite were written for this tree.
+is queued behind a later one, a ticket or KeyUpdate behind application data), for a
+ServerHello whose cipher suite is not in its first fragment, for early application data,
+for what an ACK names and for when a KeyUpdate takes effect were written for this tree.
 
 Two alternatives were considered:
 

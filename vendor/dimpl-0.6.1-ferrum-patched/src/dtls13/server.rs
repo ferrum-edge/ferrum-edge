@@ -293,11 +293,12 @@ impl Server {
     }
 
     /// Whether the peer waits for our answer to its KeyUpdate. The answer waits for
-    /// the ACK of our own KeyUpdate, which would not be resent after it.
+    /// the ACK of our last flight, for example of our own KeyUpdate, which would not be
+    /// resent after it.
     fn key_update_response_due(&self) -> bool {
         self.state == State::AwaitApplicationData
             && self.pending_key_update_response
-            && !self.engine.is_key_update_in_flight()
+            && !self.engine.is_flight_unacknowledged()
     }
 
     /// Handle a timeout event.
@@ -1169,7 +1170,7 @@ impl State {
 
     fn await_application_data(self, server: &mut Server) -> Result<Self, Error> {
         // Auto-trigger KeyUpdate when AEAD encryption limit is reached
-        if server.engine.needs_key_update() && !server.engine.is_key_update_in_flight() {
+        if server.engine.needs_key_update() && !server.engine.is_flight_unacknowledged() {
             server.initiate_key_update()?;
         }
 
@@ -1214,8 +1215,9 @@ impl State {
 
                 // Install new recv keys
                 server.engine.update_recv_keys()?;
+                server.engine.advance_peer_handshake_seq();
 
-                // ACK the KeyUpdate record
+                // ACK the KeyUpdate record. The peer switches to its new keys then.
                 server.engine.send_ack()?;
 
                 // If peer requested us to update, schedule our own KeyUpdate
@@ -1223,7 +1225,6 @@ impl State {
                     server.pending_key_update_response = true;
                 }
 
-                server.engine.advance_peer_handshake_seq();
                 debug!("Received KeyUpdate (request={:?})", request);
             }
         }

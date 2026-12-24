@@ -1,6 +1,6 @@
 /// Version detection and hybrid ClientHello for auto-sensing DTLS endpoints.
 ///
-/// `server_hello_version` does lightweight parsing of the first record in a
+/// `server_hello_version` does lightweight parsing of the plaintext records in a
 /// datagram. It looks for a `HelloVerifyRequest` or a `ServerHello` with the
 /// `supported_versions` extension to decide between DTLS 1.2 and 1.3 for the
 /// client auto-sense path.
@@ -327,6 +327,8 @@ pub(crate) struct ClientPending {
     retransmit_at: Option<Instant>,
     /// How many retransmits have occurred.
     retransmit_count: usize,
+    /// What has arrived of a ServerHello that does not tell the version yet.
+    hello_start: HelloStart,
 }
 
 impl ClientPending {
@@ -346,7 +348,23 @@ impl ClientPending {
             last_now: now,
             retransmit_at: None,
             retransmit_count: 0,
+            hello_start: HelloStart::new(),
         })
+    }
+
+    /// The version of the server, as far as this datagram tells, or completes a split
+    /// ServerHello that does.
+    pub fn detect_version(&mut self, packet: &[u8]) -> DetectedVersion {
+        let version = server_hello_version(packet);
+        if version != DetectedVersion::Unknown {
+            return version;
+        }
+        for fragment in handshake_fragments(packet) {
+            self.hello_start.add(&fragment);
+        }
+        self.hello_start
+            .version()
+            .unwrap_or(DetectedVersion::Unknown)
     }
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
@@ -378,19 +396,18 @@ impl ClientPending {
             if buf.len() < len {
                 // Buffer too small; keep needs_send armed so the packet
                 // is emitted on the next poll with a sufficiently large buffer.
-                let next = self
-                    .retransmit_at
-                    .unwrap_or(self.last_now + Duration::from_secs(1));
-                return Output::Timeout(next);
+                return Output::Timeout(self.next_timeout());
             }
             self.needs_send = false;
             buf[..len].copy_from_slice(&self.wire_packet);
             return Output::Packet(&buf[..len]);
         }
-        let next = self
-            .retransmit_at
-            .unwrap_or(self.last_now + Duration::from_secs(1));
-        Output::Timeout(next)
+        Output::Timeout(self.next_timeout())
+    }
+
+    /// Until the timer is armed, this asks for the handle_timeout call that arms it.
+    fn next_timeout(&self) -> Instant {
+        self.retransmit_at.unwrap_or(self.last_now)
     }
 
     pub fn into_parts(
@@ -419,62 +436,111 @@ pub(crate) enum DetectedVersion {
 
 /// Detect DTLS version from a server response (ServerHello or HelloVerifyRequest).
 ///
-/// - HelloVerifyRequest (msg_type 3) → `Dtls12`
+/// - HelloVerifyRequest (msg_type 3), also a later fragment of one → `Dtls12`
 /// - ServerHello with `supported_versions` containing DTLS 1.3 → `Dtls13`
 /// - ServerHello without `supported_versions` → `Dtls12`
 /// - First fragment of a ServerHello that is split → by its cipher suite
 /// - Anything else, also a later fragment, a first one that ends before the cipher
 ///   suite, or a protected record → `Unknown`
 pub(crate) fn server_hello_version(packet: &[u8]) -> DetectedVersion {
-    server_hello_version_inner(packet).unwrap_or(DetectedVersion::Unknown)
+    handshake_fragments(packet)
+        .find_map(|fragment| fragment.version())
+        .unwrap_or(DetectedVersion::Unknown)
 }
 
-fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
-    // Record header: content_type(1) + version(2) + epoch(2) + seq(6) + length(2) = 13
-    if packet.len() < 13 {
+/// The content type and content of each plaintext record of a datagram, up to the
+/// first record whose end is not known.
+fn plaintext_records(mut packet: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    std::iter::from_fn(move || {
+        loop {
+            // Record header: content_type(1) + version(2) + epoch(2) + seq(6) + length(2)
+            let (header, rest) = packet.split_at_checked(13)?;
+            // Any other value starts a protected DTLS 1.3 record, whose header is shorter.
+            if !matches!(header[0], 20..=26) {
+                return None;
+            }
+            let length = u16::from_be_bytes([header[11], header[12]]) as usize;
+            let (content, rest) = rest.split_at_checked(length)?;
+            packet = rest;
+            // A protected record of DTLS 1.2 has nothing to read, but its end is known.
+            if header[3..5] == [0, 0] {
+                return Some((header[0], content));
+            }
+        }
+    })
+}
+
+/// A plaintext handshake message, or a part of it.
+struct HandshakeFragment<'a> {
+    msg_type: u8,
+    message_len: usize,
+    message_seq: u16,
+    offset: usize,
+    body: &'a [u8],
+}
+
+/// The first handshake message of each plaintext record of a datagram.
+fn handshake_fragments(packet: &[u8]) -> impl Iterator<Item = HandshakeFragment<'_>> {
+    plaintext_records(packet)
+        .filter(|(content_type, _)| *content_type == 0x16)
+        .filter_map(|(_, content)| HandshakeFragment::parse(content))
+}
+
+impl<'a> HandshakeFragment<'a> {
+    fn parse(content: &'a [u8]) -> Option<Self> {
+        // Handshake header: msg_type(1) + length(3) + message_seq(2) +
+        //   fragment_offset(3) + fragment_length(3) = 12
+        let (header, rest) = content.split_at_checked(12)?;
+        let u24_at = |at: usize| {
+            u32::from_be_bytes([0, header[at], header[at + 1], header[at + 2]]) as usize
+        };
+        let (message_len, offset) = (u24_at(1), u24_at(6));
+        let body = rest.get(..u24_at(9))?;
+        (offset + body.len() <= message_len).then_some(Self {
+            msg_type: header[0],
+            message_len,
+            message_seq: u16::from_be_bytes([header[4], header[5]]),
+            offset,
+            body,
+        })
+    }
+
+    fn is_part(&self) -> bool {
+        self.body.len() < self.message_len
+    }
+
+    fn version(&self) -> Option<DetectedVersion> {
+        match self.msg_type {
+            // HelloVerifyRequest. Only DTLS 1.2 has it, so any part of one tells.
+            3 => Some(DetectedVersion::Dtls12),
+            // A split ServerHello can end before its extensions do.
+            2 if self.offset == 0 && self.is_part() => version_by_cipher_suite(self.body),
+            2 if self.offset == 0 => version_by_extensions(self.body),
+            _ => None,
+        }
+    }
+}
+
+/// The longest start of a ServerHello body up to the end of its cipher suite:
+/// server_version(2) + random(32) + session_id_len(1) + session_id(32) + cipher_suite(2).
+const HELLO_START_LEN: usize = 69;
+
+/// The version that the start of a ServerHello body tells. The suites that start with
+/// 0x13 are those of DTLS 1.3, and a HelloRetryRequest names one as well.
+fn version_by_cipher_suite(body: &[u8]) -> Option<DetectedVersion> {
+    let session_id_len = *body.get(34)? as usize;
+    if session_id_len > 32 {
         return None;
     }
+    let cipher_suite = 35 + session_id_len;
+    Some(match body.get(cipher_suite..cipher_suite + 2)? {
+        [0x13, _] => DetectedVersion::Dtls13,
+        _ => DetectedVersion::Dtls12,
+    })
+}
 
-    // content_type must be 0x16 (Handshake), and epoch 0: a protected record has no
-    // readable handshake header
-    if packet[0] != 0x16 || packet[3..5] != [0, 0] {
-        return None;
-    }
-
-    let record_len = u16::from_be_bytes([packet[11], packet[12]]) as usize;
-    let record_body = packet.get(13..13 + record_len)?;
-
-    // Handshake header: msg_type(1) + length(3) + message_seq(2) +
-    //   fragment_offset(3) + fragment_length(3) = 12
-    if record_body.len() < 12 {
-        return None;
-    }
-
-    let msg_type = record_body[0];
-
-    // Only the first fragment of a message tells the version.
-    if record_body[6..9] != [0, 0, 0] {
-        return None;
-    }
-
-    // HelloVerifyRequest → DTLS 1.2
-    if msg_type == 3 {
-        return Some(DetectedVersion::Dtls12);
-    }
-
-    // ServerHello → inspect supported_versions
-    if msg_type != 2 {
-        return None;
-    }
-
-    let message_len = ((record_body[1] as usize) << 16)
-        | ((record_body[2] as usize) << 8)
-        | (record_body[3] as usize);
-    let fragment_len = ((record_body[9] as usize) << 16)
-        | ((record_body[10] as usize) << 8)
-        | (record_body[11] as usize);
-    let body = record_body.get(12..12 + fragment_len)?;
-
+/// The version that a complete ServerHello body tells.
+fn version_by_extensions(body: &[u8]) -> Option<DetectedVersion> {
     // ServerHello body:
     //   server_version(2) + random(32) + session_id_len(1) + session_id + ...
     let mut pos = 34; // past version(2) + random(32)
@@ -482,15 +548,6 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
     // session_id: 1-byte length + data
     let sid_len = *body.get(pos)? as usize;
     pos += 1 + sid_len;
-
-    // A split ServerHello can end before its extensions do. The suites that start
-    // with 0x13 are those of DTLS 1.3, and a HelloRetryRequest names one as well.
-    if fragment_len < message_len {
-        return Some(match body.get(pos..pos + 2)? {
-            [0x13, _] => DetectedVersion::Dtls13,
-            _ => DetectedVersion::Dtls12,
-        });
-    }
 
     // cipher_suite: 2 bytes
     pos += 2;
@@ -536,17 +593,45 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
     Some(DetectedVersion::Dtls12)
 }
 
-/// The description of a fatal alert, if the datagram starts with one in plaintext.
-pub(crate) fn fatal_alert(packet: &[u8]) -> Option<u8> {
-    // Record header as above, then level(1) + description(1).
-    let (header, alert) = packet.split_at_checked(13)?;
-    let is_plaintext_alert = header[0] == 0x15 && header[3..5] == [0, 0];
-    match alert {
-        [2, description, ..] if is_plaintext_alert && header[11..13] == [0, 2] => {
-            Some(*description)
+/// The start of a ServerHello body, put together from fragments that do not tell the
+/// version one by one. A server can split every transmission in the same place.
+struct HelloStart {
+    bytes: [u8; HELLO_START_LEN],
+    /// Which of `bytes` have arrived, one bit each.
+    known: u128,
+}
+
+impl HelloStart {
+    fn new() -> Self {
+        Self {
+            bytes: [0; HELLO_START_LEN],
+            known: 0,
         }
-        _ => None,
     }
+
+    fn add(&mut self, fragment: &HandshakeFragment<'_>) {
+        // Only the start of the server's first message counts.
+        if fragment.msg_type != 2 || fragment.message_seq != 0 || !fragment.is_part() {
+            return;
+        }
+        for (at, byte) in (fragment.offset..HELLO_START_LEN).zip(fragment.body) {
+            self.bytes[at] = *byte;
+            self.known |= 1 << at;
+        }
+    }
+
+    fn version(&self) -> Option<DetectedVersion> {
+        version_by_cipher_suite(&self.bytes[..self.known.trailing_ones() as usize])
+    }
+}
+
+/// The description of a fatal alert, if the datagram has one in plaintext.
+pub(crate) fn fatal_alert(packet: &[u8]) -> Option<u8> {
+    plaintext_records(packet).find_map(|record| match record {
+        // level(1) + description(1)
+        (0x15, &[2, description]) => Some(description),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

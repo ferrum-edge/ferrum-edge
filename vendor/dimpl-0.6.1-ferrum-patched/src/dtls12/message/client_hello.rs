@@ -52,8 +52,9 @@ impl ClientHello {
         // First write all extension data
         let mut ranges = ArrayVec::<(ExtensionType, usize, usize), 8>::new();
 
-        // Check if provider has ECDH support
-        let has_ecdh = config.crypto_provider().has_ecdh();
+        // Check if provider has ECDH support. A PSK-only configuration can have no
+        // groups, and an empty list would be malformed.
+        let has_ecdh = config.crypto_provider().has_ecdh() && config.kx_groups().next().is_some();
 
         // Add supported groups and EC point formats if using ECDH
         if has_ecdh {
