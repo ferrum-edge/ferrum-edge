@@ -326,23 +326,27 @@ impl Engine {
                 // Insert in order of handshake key
                 self.queue_rx.insert(index, incoming);
             }
-            // The queued fragment belongs to a message that was consumed but
-            // could not be parsed. Take the retransmission in its place.
-            Ok(index)
-                if self.queue_rx[index]
-                    .first()
-                    .first_handshake()
-                    .is_some_and(|h| h.is_handled()) =>
-            {
-                let consumed = mem::replace(&mut self.queue_rx[index], incoming);
+            Ok(index) => {
+                let queued = self.queue_rx[index].first().first_handshake();
+                let Some(replaced) = queued.filter(|queued| {
+                    // It belongs to a message that was consumed but could not be parsed.
+                    queued.is_handled()
+                        // Or the rest of its message is missing, and this one has more.
+                        || (queued.header.msg_type == handshake.header.msg_type
+                            && queued.header.length == handshake.header.length
+                            && queued.header.fragment_length < handshake.header.fragment_length)
+                }) else {
+                    // Nothing new in this handshake fragment
+                    return Ok(());
+                };
+                // Take the retransmission in its place.
+                replaced.set_handled();
+                let old = mem::replace(&mut self.queue_rx[index], incoming);
                 // The other messages of the old datagram may still be needed: the
                 // retransmission can have other boundaries.
-                if let Some(pending) = consumed.into_pending() {
+                if let Some(pending) = old.into_pending() {
                     self.insert_incoming(pending)?;
                 }
-            }
-            Ok(_) => {
-                // Exact duplicate handshake fragment
             }
         }
 
@@ -1681,6 +1685,32 @@ mod tests {
             .parse_packet(&duplicate_handshake(furthest))
             .expect("queue last fragment a flight reaches");
         assert_eq!(engine.queue_rx.len(), 1);
+    }
+
+    #[test]
+    fn longer_retransmission_takes_the_place_of_a_fragment() {
+        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+        // The first `length` bytes of a message of `total` bytes.
+        let start = |total: u8, length: u8| {
+            let mut packet = vec![22, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12 + length];
+            packet.extend_from_slice(&[14, 0, 0, total, 0, 0, 0, 0, 0, 0, 0, length]);
+            packet.resize(packet.len() + usize::from(length), 0);
+            packet
+        };
+        let mut deliver = |total: u8, length: u8| {
+            engine
+                .parse_packet(&start(total, length))
+                .expect("queue or drop fragment");
+            assert_eq!(engine.queue_rx.len(), 1);
+            let queued = engine.queue_rx[0].first().first_handshake().unwrap();
+            queued.header.fragment_length
+        };
+
+        assert_eq!(deliver(4, 2), 2);
+        assert_eq!(deliver(4, 1), 2, "it has less");
+        assert_eq!(deliver(9, 3), 2, "it is of another message");
+        assert_eq!(deliver(4, 4), 4);
+        assert!(engine.has_complete_handshake(MessageType::ServerHelloDone));
     }
 
     #[test]

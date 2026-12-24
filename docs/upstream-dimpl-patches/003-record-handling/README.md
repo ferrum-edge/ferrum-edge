@@ -91,6 +91,9 @@ Messages:
   extension that dimpl reads counts as not parsed, and so does a known message with
   trailing bytes.
 - When a damaged message is replaced, the other messages of its datagram stay queued.
+- In DTLS 1.2, a retransmission that has more of a message than the fragment queued for
+  the same offset takes its place. It was dropped as a duplicate, so a message whose end
+  was lost never became complete. DTLS 1.3 already took a complete one.
 - A message that is complete is used although a later one is queued in front of it.
 - A protected DTLS 1.3 record can have up to 64 handshake messages (it had 8, and the
   rest was lost although the record was acknowledged). One with more is dropped and not

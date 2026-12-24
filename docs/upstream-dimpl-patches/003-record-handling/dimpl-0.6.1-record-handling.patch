@@ -475,7 +475,7 @@ index 95821dfeb..490b9092a 100644
  
          let Some(_) = maybe else {
 diff --git a/src/dtls12/engine.rs b/src/dtls12/engine.rs
-index 42f5db2d9..94956a47c 100644
+index 42f5db2d9..5cda012f3 100644
 --- a/src/dtls12/engine.rs
 +++ b/src/dtls12/engine.rs
 @@ -16,6 +16,11 @@ use crate::{Config, Error, Output, SeededRng};
@@ -547,9 +547,7 @@ index 42f5db2d9..94956a47c 100644
      }
  
 -    /// Set the next outgoing handshake message sequence number.
-+    /// Take over a hybrid ClientHello that was already sent outside this engine, as
-+    /// message 0 in epoch-0 record 0.
-     ///
+-    ///
 -    /// Used by `Client::new_from_hybrid` to account for the hybrid
 -    /// ClientHello (message_seq=0) that was already sent outside this engine.
 -    pub fn set_next_handshake_seq_no(&mut self, seq: u16) {
@@ -557,7 +555,9 @@ index 42f5db2d9..94956a47c 100644
 -    }
 -
 -    /// Advance the epoch-0 record sequence number by one.
--    ///
++    /// Take over a hybrid ClientHello that was already sent outside this engine, as
++    /// message 0 in epoch-0 record 0.
+     ///
 -    /// Used by `Client::new_from_hybrid` so subsequent epoch-0 records
 -    /// don't reuse the sequence number of the hybrid ClientHello record.
 -    pub fn advance_epoch_0_sequence(&mut self) {
@@ -656,7 +656,7 @@ index 42f5db2d9..94956a47c 100644
          let search_result = self.queue_rx.binary_search_by(|item| {
              let key_other = item
                  .first()
-@@ -276,9 +318,29 @@ impl Engine {
+@@ -276,17 +318,95 @@ impl Engine {
  
          match search_result {
              Err(index) => {
@@ -668,25 +668,32 @@ index 42f5db2d9..94956a47c 100644
                  // Insert in order of handshake key
                  self.queue_rx.insert(index, incoming);
              }
-+            // The queued fragment belongs to a message that was consumed but
-+            // could not be parsed. Take the retransmission in its place.
-+            Ok(index)
-+                if self.queue_rx[index]
-+                    .first()
-+                    .first_handshake()
-+                    .is_some_and(|h| h.is_handled()) =>
-+            {
-+                let consumed = mem::replace(&mut self.queue_rx[index], incoming);
+-            Ok(_) => {
+-                // Exact duplicate handshake fragment
++            Ok(index) => {
++                let queued = self.queue_rx[index].first().first_handshake();
++                let Some(replaced) = queued.filter(|queued| {
++                    // It belongs to a message that was consumed but could not be parsed.
++                    queued.is_handled()
++                        // Or the rest of its message is missing, and this one has more.
++                        || (queued.header.msg_type == handshake.header.msg_type
++                            && queued.header.length == handshake.header.length
++                            && queued.header.fragment_length < handshake.header.fragment_length)
++                }) else {
++                    // Nothing new in this handshake fragment
++                    return Ok(());
++                };
++                // Take the retransmission in its place.
++                replaced.set_handled();
++                let old = mem::replace(&mut self.queue_rx[index], incoming);
 +                // The other messages of the old datagram may still be needed: the
 +                // retransmission can have other boundaries.
-+                if let Some(pending) = consumed.into_pending() {
++                if let Some(pending) = old.into_pending() {
 +                    self.insert_incoming(pending)?;
 +                }
-+            }
-             Ok(_) => {
-                 // Exact duplicate handshake fragment
              }
-@@ -287,6 +349,60 @@ impl Engine {
+         }
+ 
          Ok(())
      }
  
@@ -747,7 +754,7 @@ index 42f5db2d9..94956a47c 100644
      fn insert_incoming_non_handshake(&mut self, incoming: Incoming) -> Result<(), Error> {
          let first = incoming.first();
          let seq_current = first.record().sequence;
-@@ -296,12 +412,16 @@ impl Engine {
+@@ -296,12 +416,16 @@ impl Engine {
              .binary_search_by_key(&seq_current, |item| item.first().record().sequence);
  
          match search_result {
@@ -769,7 +776,7 @@ index 42f5db2d9..94956a47c 100644
              }
          }
  
-@@ -325,6 +445,15 @@ impl Engine {
+@@ -325,6 +449,15 @@ impl Engine {
              let timeout = now + self.flight_backoff.rto();
              self.flight_timeout = Timeout::Armed(timeout);
          }
@@ -785,7 +792,7 @@ index 42f5db2d9..94956a47c 100644
  
          // The connect timeout is the overall timeout for establishing the connection
          if let Timeout::Armed(connect_timeout) = self.connect_timeout {
-@@ -348,6 +477,7 @@ impl Engine {
+@@ -348,6 +481,7 @@ impl Engine {
                  let timeout = now + self.flight_backoff.rto();
                  self.flight_timeout = Timeout::Armed(timeout);
                  self.flight_resend("flight timeout")?;
@@ -793,7 +800,7 @@ index 42f5db2d9..94956a47c 100644
              } else {
                  return Err(Error::Timeout("handshake"));
              }
-@@ -385,68 +515,92 @@ impl Engine {
+@@ -385,68 +519,92 @@ impl Engine {
              return Err(buf);
          }
  
@@ -924,7 +931,7 @@ index 42f5db2d9..94956a47c 100644
          // No timeouts, return a distant future
          if self.connect_timeout == Timeout::Disabled && self.flight_timeout == Timeout::Disabled {
              const DISTANT_FUTURE: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
-@@ -454,6 +608,11 @@ impl Engine {
+@@ -454,6 +612,11 @@ impl Engine {
          }
  
          match (self.connect_timeout, self.flight_timeout) {
@@ -936,7 +943,7 @@ index 42f5db2d9..94956a47c 100644
              (Timeout::Armed(c), Timeout::Armed(f)) => {
                  if c < f {
                      c
-@@ -463,8 +622,6 @@ impl Engine {
+@@ -463,8 +626,6 @@ impl Engine {
              }
              (Timeout::Armed(c), _) => c,
              (_, Timeout::Armed(f)) => f,
@@ -945,7 +952,7 @@ index 42f5db2d9..94956a47c 100644
              _ => now,
          }
      }
-@@ -474,12 +631,29 @@ impl Engine {
+@@ -474,12 +635,29 @@ impl Engine {
          self.flight_backoff.reset(&mut self.rng);
          self.flight_clear_resends();
          self.flight_timeout = Timeout::Unarmed;
@@ -975,7 +982,7 @@ index 42f5db2d9..94956a47c 100644
      }
  
      fn flight_clear_resends(&mut self) {
-@@ -493,15 +667,42 @@ impl Engine {
+@@ -493,15 +671,42 @@ impl Engine {
          // For lifetime issues, we take the entries out of self
          let records = mem::take(&mut self.flight_saved_records);
  
@@ -1022,7 +1029,7 @@ index 42f5db2d9..94956a47c 100644
          Ok(())
      }
  
-@@ -510,7 +711,13 @@ impl Engine {
+@@ -510,7 +715,13 @@ impl Engine {
      }
  
      fn has_complete_handshake_with_seq(&mut self, wanted: MessageType, expected_seq: u16) -> bool {
@@ -1037,7 +1044,7 @@ index 42f5db2d9..94956a47c 100644
              .queue_rx
              .iter()
              .flat_map(|i| i.records().iter())
-@@ -518,38 +725,30 @@ impl Engine {
+@@ -518,38 +729,30 @@ impl Engine {
              // Cap to MAX_DEFRAGMENT_PACKETS to avoid misbehaving peers
              .take(MAX_DEFRAGMENT_PACKETS)
              .flat_map(|r| r.handshakes().iter())
@@ -1086,7 +1093,7 @@ index 42f5db2d9..94956a47c 100644
  
              // Found the last fragment to complete the wanted handshake.
              if last_fragment_end == wanted_length {
-@@ -569,13 +768,13 @@ impl Engine {
+@@ -569,13 +772,13 @@ impl Engine {
              return Ok(None);
          }
  
@@ -1102,7 +1109,7 @@ index 42f5db2d9..94956a47c 100644
  
          // This sets the handled flag on the handshake.
          // Passing Some(&mut self.transcript) to have defragment write to transcript
-@@ -587,18 +786,22 @@ impl Engine {
+@@ -587,18 +790,22 @@ impl Engine {
              Some(&mut self.transcript),
          )?;
  
@@ -1127,7 +1134,7 @@ index 42f5db2d9..94956a47c 100644
  
          if record.record().content_type != ctype {
              return None;
-@@ -678,7 +881,7 @@ impl Engine {
+@@ -678,7 +885,7 @@ impl Engine {
  
          // If we cannot append, ensure we have space for a new datagram
          if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
@@ -1136,7 +1143,7 @@ index 42f5db2d9..94956a47c 100644
                  "Transmit queue full (max {}): {:?}",
                  self.config.max_queue_tx(),
                  self.queue_tx
-@@ -812,7 +1015,10 @@ impl Engine {
+@@ -812,7 +1019,10 @@ impl Engine {
          self.buffers_free.push(buffer_full);
  
          // Increment the sequence number for the next handshake message
@@ -1148,7 +1155,7 @@ index 42f5db2d9..94956a47c 100644
  
          // We want to pack as much as possible into the outgoing datagram and
          // remain within the MTU. Fragment the handshake across records as needed.
-@@ -922,6 +1128,7 @@ impl Engine {
+@@ -922,6 +1132,7 @@ impl Engine {
          self.queue_tx.clear();
          self.flight_saved_records.clear();
          self.flight_timeout = Timeout::Disabled;
@@ -1156,7 +1163,7 @@ index 42f5db2d9..94956a47c 100644
          self.connect_timeout = Timeout::Disabled;
      }
  
-@@ -983,8 +1190,8 @@ impl Engine {
+@@ -983,8 +1194,8 @@ impl Engine {
          // Clear queued incoming handshakes so the next ClientHello (with cookie)
          // isn't rejected as a duplicate of the first ClientHello (without cookie).
          self.queue_rx.clear();
@@ -1167,7 +1174,7 @@ index 42f5db2d9..94956a47c 100644
          // The flight_begin(4) call when processing the cookie-bearing ClientHello will
          // clear the old records.
      }
-@@ -1029,33 +1236,56 @@ impl Engine {
+@@ -1029,33 +1240,56 @@ impl Engine {
          self.cipher_suite = Some(cipher_suite);
      }
  
@@ -1239,7 +1246,7 @@ index 42f5db2d9..94956a47c 100644
      }
  
      fn peer_iv(&self) -> Iv {
-@@ -1125,38 +1355,52 @@ impl Engine {
+@@ -1125,38 +1359,52 @@ impl Engine {
  }
  
  impl RecordHandler for Engine {
@@ -1318,7 +1325,7 @@ index 42f5db2d9..94956a47c 100644
              let alert = {
                  let fragment = record.record().fragment(record.buffer());
                  (fragment.len() >= 2).then(|| (fragment[0], fragment[1]))
-@@ -1180,9 +1424,45 @@ impl RecordHandler for Engine {
+@@ -1180,9 +1428,45 @@ impl RecordHandler for Engine {
              return Ok(None);
          }
  
@@ -1367,7 +1374,7 @@ index 42f5db2d9..94956a47c 100644
              self.push_buffer(record.into_buffer());
              return Ok(None);
          }
-@@ -1204,6 +1484,16 @@ impl RecordHandler for Engine {
+@@ -1204,6 +1488,16 @@ impl RecordHandler for Engine {
          self.replay.update(seq.sequence_number);
      }
  
@@ -1384,7 +1391,7 @@ index 42f5db2d9..94956a47c 100644
      fn decryption_aad_and_nonce(&self, dtls: &DTLSRecord, buf: &[u8]) -> (Aad, Nonce) {
          Engine::decryption_aad_and_nonce(self, dtls, buf)
      }
-@@ -1212,6 +1502,14 @@ impl RecordHandler for Engine {
+@@ -1212,6 +1506,14 @@ impl RecordHandler for Engine {
          self.explicit_nonce_len
      }
  
@@ -1399,7 +1406,7 @@ index 42f5db2d9..94956a47c 100644
      fn decrypt_data(
          &mut self,
          ciphertext: &mut TmpBuf,
-@@ -1221,3 +1519,243 @@ impl RecordHandler for Engine {
+@@ -1221,3 +1523,269 @@ impl RecordHandler for Engine {
          Engine::decrypt_data(self, ciphertext, aad, nonce)
      }
  }
@@ -1565,6 +1572,32 @@ index 42f5db2d9..94956a47c 100644
 +            .parse_packet(&duplicate_handshake(furthest))
 +            .expect("queue last fragment a flight reaches");
 +        assert_eq!(engine.queue_rx.len(), 1);
++    }
++
++    #[test]
++    fn longer_retransmission_takes_the_place_of_a_fragment() {
++        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
++        // The first `length` bytes of a message of `total` bytes.
++        let start = |total: u8, length: u8| {
++            let mut packet = vec![22, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12 + length];
++            packet.extend_from_slice(&[14, 0, 0, total, 0, 0, 0, 0, 0, 0, 0, length]);
++            packet.resize(packet.len() + usize::from(length), 0);
++            packet
++        };
++        let mut deliver = |total: u8, length: u8| {
++            engine
++                .parse_packet(&start(total, length))
++                .expect("queue or drop fragment");
++            assert_eq!(engine.queue_rx.len(), 1);
++            let queued = engine.queue_rx[0].first().first_handshake().unwrap();
++            queued.header.fragment_length
++        };
++
++        assert_eq!(deliver(4, 2), 2);
++        assert_eq!(deliver(4, 1), 2, "it has less");
++        assert_eq!(deliver(9, 3), 2, "it is of another message");
++        assert_eq!(deliver(4, 4), 4);
++        assert!(engine.has_complete_handshake(MessageType::ServerHelloDone));
 +    }
 +
 +    #[test]
