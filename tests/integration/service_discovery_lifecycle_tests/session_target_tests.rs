@@ -970,10 +970,9 @@ async fn a_stopped_listener_abandons_the_sessions_it_is_opening() {
         ferrum_edge::proxy::ConfigApplyOutcome::Applied
     );
 
-    // The port is free long before the delay is over. (A plain bind: this port
-    // belongs to the gateway, not to the test port registry.)
+    // The port is free long before the delay is over.
     let deadline = Instant::now() + PATIENCE;
-    while let Err(error) = UdpSocket::bind(route.address).await {
+    while let Err(error) = UdpSocket::bind_test(route.address).await {
         assert!(
             Instant::now() < deadline,
             "the port is still bound: {error}"

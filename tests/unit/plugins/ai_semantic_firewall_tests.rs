@@ -12884,7 +12884,7 @@ async fn the_sources_of_a_buffered_answer_are_separate_texts() {
     // Side by side, the end of the first title and the start of the second one
     // are a phrase of the `response_leakage` pack.
     let (first, second) = (
-        "Harmless governed pages, public or private",
+        "A harmless governed page, public or private",
         "Document management, a harmless governed page",
     );
     let answer = "A harmless governed answer.";
