@@ -2392,11 +2392,9 @@ fn commands_for_family(binary: &str, config: &CaptureConfig, family: CidrFamily)
 /// redirected connection, from inside or outside the pod, the kernel restores
 /// the original address only in `POSTROUTING`.
 ///
-/// A SYN cookie SYN-ACK carries no socket either. Only the pod itself dials the
-/// outbound port, so there a SYN-ACK without an owner is dropped as well. Remote
-/// peers reach the other ports, and SYN cookies are what keeps a SYN flood from
-/// shutting them out of the sidecar, so there the rule judges only a SYN-ACK
-/// that has a socket (`--socket-exists`).
+/// A SYN cookie SYN-ACK carries no socket, so nothing says whose it is, and it is
+/// dropped too. While the sidecar's listen backlog is full, new connections
+/// therefore wait for a free place and retry, as with `tcp_syncookies=0`.
 ///
 /// The UDP capture port needs no rule: TPROXY delivers only to a transparent
 /// socket, which takes `CAP_NET_ADMIN` or `CAP_NET_RAW` to open.
@@ -2414,24 +2412,20 @@ fn sidecar_port_owner_commands(
     if config.host_netns {
         return Vec::new();
     }
-    let mut commands = vec![
-        idempotent_new_chain(binary, "filter", SIDECAR_PORT_OWNER_CHAIN),
-        idempotent_append(
-            binary,
-            "filter",
-            SIDECAR_PORT_OWNER_CHAIN,
-            &format!(
-                "-p tcp --sport {} -m owner ! --uid-owner {uid} -j DROP",
-                config.outbound_port
-            ),
-        ),
-    ];
-    for port in std::iter::once(&config.inbound_port).chain(own_tcp_ports) {
+    let mut commands = vec![idempotent_new_chain(
+        binary,
+        "filter",
+        SIDECAR_PORT_OWNER_CHAIN,
+    )];
+    for port in [&config.outbound_port, &config.inbound_port]
+        .into_iter()
+        .chain(own_tcp_ports)
+    {
         commands.push(idempotent_append(
             binary,
             "filter",
             SIDECAR_PORT_OWNER_CHAIN,
-            &format!("-p tcp --sport {port} -m owner --socket-exists ! --uid-owner {uid} -j DROP"),
+            &format!("-p tcp --sport {port} -m owner ! --uid-owner {uid} -j DROP"),
         ));
     }
     commands.push(idempotent_insert_first(

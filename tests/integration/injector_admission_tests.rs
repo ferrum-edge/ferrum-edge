@@ -549,7 +549,7 @@ fn admission_rewrites_application_probes_to_the_sidecar_probe_port() {
         assert!(
             script.contains(&format!(
                 "{binary} -t filter -w 5 -A FERRUM_MESH_PORT_OWNER -p tcp --sport 15020 \
-                 -m owner --socket-exists ! --uid-owner 1337 -j DROP"
+                 -m owner ! --uid-owner 1337 -j DROP"
             )),
             "an uncaptured port must be reserved for the proxy uid by {binary}:\n{script}"
         );

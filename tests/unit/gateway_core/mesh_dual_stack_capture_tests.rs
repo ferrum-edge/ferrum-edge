@@ -717,12 +717,11 @@ fn only_the_proxy_uid_accepts_connections_on_the_sidecar_ports() {
         assert_eq!(
             appended_rules(commands, CHAIN),
             [
-                // Dialed only from inside the pod: a SYN-ACK without a socket
-                // (a SYN cookie) is dropped too.
+                // `! --uid-owner` also matches a SYN-ACK without a socket (a
+                // SYN cookie).
                 "-p tcp --sport 15001 -m owner ! --uid-owner 4242 -j DROP".to_string(),
-                "-p tcp --sport 15006 -m owner --socket-exists ! --uid-owner 4242 -j DROP"
-                    .to_string(),
-                format!("-p tcp --sport {own} -m owner --socket-exists ! --uid-owner 4242 -j DROP"),
+                "-p tcp --sport 15006 -m owner ! --uid-owner 4242 -j DROP".to_string(),
+                format!("-p tcp --sport {own} -m owner ! --uid-owner 4242 -j DROP"),
             ],
             "{binary}: {commands:#?}"
         );

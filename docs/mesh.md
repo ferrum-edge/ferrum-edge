@@ -4626,13 +4626,13 @@ A dual-stack accept reports an IPv4 connection's local address as the IPv4-mappe
 ```bash
 iptables -t filter -N FERRUM_MESH_PORT_OWNER
 iptables -t filter -A FERRUM_MESH_PORT_OWNER -p tcp --sport 15001 -m owner ! --uid-owner 1337 -j DROP
-iptables -t filter -A FERRUM_MESH_PORT_OWNER -p tcp --sport 15006 -m owner --socket-exists ! --uid-owner 1337 -j DROP
+iptables -t filter -A FERRUM_MESH_PORT_OWNER -p tcp --sport 15006 -m owner ! --uid-owner 1337 -j DROP
 iptables -t filter -I OUTPUT 1 -p tcp --tcp-flags SYN,ACK SYN,ACK -j FERRUM_MESH_PORT_OWNER
 ```
 
 - **Ports.** `15001`, `15006`, and the sidecar ports that inbound capture leaves out: `15020` when application probes are rewritten, and `9000` when the metrics scrape is on, each only in the address families it is left out in. Do not listen on them in an application container. A connection from the application that uses one of these numbers as its source port, or dials one on another host, is not affected.
 - **UID.** The rules know the sidecar by its UID only. Do not run an application container as `FERRUM_MESH_PROXY_UID`, or let one switch to it: it would count as the sidecar here, and its outbound traffic is already exempt from capture.
-- **SYN cookies.** When a listener's backlog overflows, the kernel answers with SYN cookies, and those packets have no owner. On `15001`, which only the pod itself dials, they are dropped. On the other ports they pass, so a SYN flood cannot turn the rules into an outage. A pod that sets `net.ipv4.tcp_syncookies=2` (a cookie for every connection) loses captured outbound TCP; keep the default `1`.
+- **SYN cookies.** When a listener's backlog overflows, the kernel answers with SYN cookies. Those packets have no owner, so the rules drop them on every sidecar port. While the sidecar's backlog is full, new connections wait and retry instead of getting a cookie. The backlog is `FERRUM_TCP_LISTEN_BACKLOG`, limited by `net.core.somaxconn`; raise both for a sidecar that takes very large bursts of new connections, and keep SYN floods away from pods in the network. A pod that sets `net.ipv4.tcp_syncookies=2` (a cookie for every connection) gets no TCP connection through its sidecar; keep the default `1`.
 - **UDP.** The UDP capture port has no such rule. TPROXY delivers only to a transparent socket, which an unprivileged container cannot open.
 
 ### SPIFFE ID Derivation

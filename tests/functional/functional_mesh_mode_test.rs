@@ -16103,7 +16103,7 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
         .unwrap()
         .script();
     netns_command(veth.pod.pid(), &setup_script).expect("install production TCP REDIRECT rules");
-    // `2` answers every SYN with a cookie, as a SYN flood would.
+    // `2` answers every SYN with a cookie, as a full backlog does.
     let set_syncookies = |value: u8| {
         netns_command(
             veth.pod.pid(),
@@ -16112,17 +16112,14 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
         .expect("set the pod's SYN cookie mode")
     };
 
-    for syncookies in [2, 1] {
-        set_syncookies(syncookies);
-        for address in app_addresses {
-            assert_eq!(
-                plaintext_reaches_app(&app, address),
-                Ok(false),
-                "a STRICT sidecar must answer {address} and refuse plaintext \
-                 (tcp_syncookies={syncookies})\n--- gateway A ---\n{}",
-                captured_output(&temp_a)
-            );
-        }
+    for address in app_addresses {
+        assert_eq!(
+            plaintext_reaches_app(&app, address),
+            Ok(false),
+            "a STRICT sidecar must answer {address} and refuse plaintext\n\
+             --- gateway A ---\n{}",
+            captured_output(&temp_a)
+        );
     }
 
     // Gateway A runs as uid 1337 inside the pod netns. Deny that uid direct
@@ -16197,7 +16194,7 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
     let inbound_accepted = |address: SocketAddr| {
         listener_accepts(&other_inbound, None, address).expect("dial into the pod")
     };
-    // A SYN cookie reply has no socket, and must not open the outbound port.
+    // A SYN cookie reply has no socket, and must not open a port either.
     for syncookies in [2, 1] {
         set_syncookies(syncookies);
         for address in outbound_destinations {
@@ -16207,12 +16204,13 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
                  (tcp_syncookies={syncookies})"
             );
         }
-    }
-    for address in app_addresses {
-        assert!(
-            !inbound_accepted(address),
-            "a process other than the proxy got the connection to {address}"
-        );
+        for address in app_addresses {
+            assert!(
+                !inbound_accepted(address),
+                "a process other than the proxy got the connection to {address} \
+                 (tcp_syncookies={syncookies})"
+            );
+        }
     }
     // Without the owner rules the same listeners do get these connections, so
     // the checks above did not pass for another reason.

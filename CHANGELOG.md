@@ -46,6 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   encoding.** With an `encoding` for the part, a schema that describes the file,
   for example its `size`, was applied to the content instead. A part whose schema
   names other members is read as a value, also when it has a file name.
+- **The owner rules for the ports of an injected sidecar treat all of them
+  alike.** Since 1.2.0, `FERRUM_MESH_PORT_OWNER` drops a SYN-ACK that does not come
+  from the proxy UID. On `15006`, `15020` and `9000` it let one pass that has no
+  owner, which is what the kernel sends as a SYN cookie. It now drops those too,
+  as it always did on `15001`. While the backlog of the sidecar is full, new
+  connections wait and retry instead of getting a cookie; raise
+  `FERRUM_TCP_LISTEN_BACKLOG` and `net.core.somaxconn` if you expect very large
+  bursts. **Breaking** for a pod with `net.ipv4.tcp_syncookies=2`: it gets no
+  inbound TCP connection through the sidecar any more, so keep the default `1`.
+  Re-create injected pods to apply the new rules.
 
 ### Fixed
 

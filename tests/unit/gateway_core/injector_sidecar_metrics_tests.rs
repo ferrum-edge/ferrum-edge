@@ -450,7 +450,7 @@ fn admin_port_excluded(script: &str, binary: &str) -> bool {
     assert_eq!(
         script.contains(&format!(
             "{binary} -t filter -w 5 -A FERRUM_MESH_PORT_OWNER -p tcp --sport 9000 \
-             -m owner --socket-exists ! --uid-owner 1337 -j DROP"
+             -m owner ! --uid-owner 1337 -j DROP"
         )),
         exclusion.is_some(),
         "{binary}: the owner rule must follow the exclusion:\n{script}"
