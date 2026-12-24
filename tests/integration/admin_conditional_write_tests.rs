@@ -1666,6 +1666,61 @@ async fn conditional_restore_rolls_back_all_phases_and_checks_empty_replacements
     );
 }
 
+/// A restore attaches a proxy-scoped plugin to the proxy its `proxy_id` names,
+/// so admission checks that attachment although the proxy does not list it.
+#[tokio::test]
+async fn a_restore_checks_the_attachment_a_proxy_scoped_plugin_implies() {
+    let (_dir, base, _shutdown) = serve().await;
+    create(&base, "/proxies", proxy("original.internal", 30_000)).await;
+    let opened = get(&base, "/backup?conditional=true").await;
+    let restore = async |if_match: Option<&str>, plugin_name: &str, config: Value| {
+        let payload = json!({
+            "proxies": [proxy("replacement.internal", 30_000)],
+            "plugin_configs": [{
+                "id": "implied",
+                "plugin_name": plugin_name,
+                "scope": "proxy",
+                "proxy_id": "shared-proxy",
+                "enabled": true,
+                "config": config,
+            }],
+        });
+        send(
+            Method::POST,
+            &base,
+            "/restore?confirm=true",
+            &admin_token(),
+            if_match,
+            Some(&payload),
+        )
+        .await
+    };
+
+    // `udp_rate_limiting` has no effect on an HTTP proxy.
+    for if_match in [None, opened.etag.as_deref()] {
+        let config = json!({"datagrams_per_second": 100});
+        let refused = restore(if_match, "udp_rate_limiting", config).await;
+        assert_eq!(refused.status, 400, "{if_match:?}: {}", refused.body);
+        let errors = refused.body["validation_errors"].to_string();
+        assert!(errors.contains("udp_rate_limiting"), "{errors}");
+        assert_eq!(
+            get(&base, "/backup?conditional=true").await.etag,
+            opened.etag,
+            "nothing was replaced"
+        );
+    }
+
+    let config = json!({"allowed_origins": ["https://app.example.com"]});
+    let restored = restore(opened.etag.as_deref(), "cors", config).await;
+    assert_eq!(restored.status, 200, "{}", restored.body);
+    let stored = get(&base, "/proxies/shared-proxy").await;
+    assert_eq!(stored.body["backend_host"], "replacement.internal");
+    assert_eq!(
+        stored.body["plugins"],
+        json!([{"plugin_config_id": "implied"}])
+    );
+}
+
 #[tokio::test]
 async fn standalone_mongo_refuses_conditional_snapshots_and_restore_without_io() {
     use ferrum_edge::config::db_backend::{

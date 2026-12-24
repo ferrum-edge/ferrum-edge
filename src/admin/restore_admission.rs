@@ -284,6 +284,12 @@ pub(crate) fn admit_restore_payload(
     for upstream in &mut candidate.upstreams {
         upstream.namespace = namespace.to_string();
     }
+    // The write attaches them, so the checks below must see them attached.
+    super::crud::attach_proxy_scoped_plugins(
+        &mut candidate.proxies,
+        namespace,
+        &candidate.plugin_configs,
+    );
 
     let mut validation_errors = super::restore_candidate_validation_errors(
         &mut candidate,
