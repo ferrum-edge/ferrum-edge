@@ -2455,6 +2455,259 @@ async fn a_tunnel_the_peer_closes_ends_cleanly_and_releases_its_gauge_slot() {
     waypoint.teardown().await;
 }
 
+/// Read the tunnel until the first body chunk of [`start_pausing_backend`]
+/// is here.
+async fn read_first_chunk_of_pausing_backend(recv: &mut h2::RecvStream) {
+    tokio::time::timeout(DEADLINE, async {
+        let mut received = Vec::new();
+        while !received.windows(8).any(|bytes| bytes == b"reviews\n") {
+            let chunk = recv
+                .data()
+                .await
+                .expect("the tunnel stays open during the response")
+                .expect("the tunnel is not reset during the response");
+            let _ = recv.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+    })
+    .await
+    .expect("the first response chunk within the deadline");
+}
+
+/// A peer that closes its tunnel in the middle of a response has not ended it
+/// cleanly: the tunnel counts as an inner protocol error and is reset.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tunnel_the_peer_closes_mid_response_is_reset_with_connect_error() {
+    // The backend sends the first chunk and keeps the rest back for longer
+    // than this test runs.
+    let (pausing_addr, pausing_handle) = start_pausing_backend(Duration::from_secs(120)).await;
+    let mut backends = start_backends().await;
+    backends.reviews = pausing_addr;
+    backends.handles.push(pausing_handle);
+    let mut waypoint = Waypoint::start_with(backends, Scenario::default(), CLIENT_SPIFFE).await;
+    let (response, mut send) = waypoint
+        .connect_with(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut recv = response.into_body();
+    let request = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", host("reviews"));
+    send.send_data(Bytes::from(request), false)
+        .expect("send inner request");
+    read_first_chunk_of_pausing_backend(&mut recv).await;
+
+    send.send_data(Bytes::new(), true)
+        .expect("send outer H2 END_STREAM");
+    assert_reset_with_connect_error(&mut recv).await;
+    wait_until(
+        || {
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
+                == 1
+                && waypoint.state.hbone_admission_fence.live_tunnels() == 0
+                && waypoint.state.service_waypoint_l7_metrics.active_tunnels() == 0
+        },
+        "the inner protocol error termination and the fence and gauge release",
+    )
+    .await;
+    assert_eq!(
+        waypoint
+            .state
+            .service_waypoint_l7_metrics
+            .terminations(ServiceWaypointL7TunnelTermination::CleanClose),
+        0,
+        "a truncated response is not a clean close"
+    );
+    waypoint.teardown().await;
+}
+
+/// A peer that closes its tunnel without granting the window for the rest of
+/// its response cannot pin the tunnel, not even with the write-stall bound
+/// switched off: the close ends the tunnel, which is reset, and the
+/// `FERRUM_MAX_CONNECTIONS` permit is released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tunnel_the_peer_closes_without_credit_is_reset_and_releases_its_permit() {
+    let responder: BackendResponder = Arc::new(|_| vec![b't'; 80 * 1024]);
+    let (tail_addr, tail_handle) = start_http_backend(responder).await;
+    let mut backends = start_backends().await;
+    backends.reviews = tail_addr;
+    backends.handles.push(tail_handle);
+    let mut waypoint = Waypoint::start_with(
+        backends,
+        Scenario {
+            max_connections: 1,
+            http_client_write_timeout_seconds: Some(0),
+            ..Scenario::default()
+        },
+        CLIENT_SPIFFE,
+    )
+    .await;
+    let (response, mut send) = waypoint
+        .connect_with(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut recv = response.into_body();
+    let request = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", host("reviews"));
+    send.send_data(Bytes::from(request), false)
+        .expect("send inner request");
+    // Use up the 65,535-byte outer stream window and grant no more of it.
+    tokio::time::timeout(DEADLINE, async {
+        let mut received = 0;
+        while received < 65_535 {
+            received += recv
+                .data()
+                .await
+                .expect("the tunnel stays open during the response")
+                .expect("the tunnel is not reset during the response")
+                .len();
+        }
+    })
+    .await
+    .expect("a full window of the response within the deadline");
+
+    send.send_data(Bytes::new(), true)
+        .expect("send outer H2 END_STREAM");
+    assert_reset_with_connect_error_without_credit(&mut recv).await;
+    let permits = waypoint
+        .state
+        .service_waypoint_l7_tunnels
+        .as_ref()
+        .expect("max_connections=1 initializes tunnel semaphore");
+    wait_until(
+        || {
+            waypoint
+                .state
+                .service_waypoint_l7_metrics
+                .terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
+                == 1
+                && waypoint.state.hbone_admission_fence.live_tunnels() == 0
+                && permits.available_permits() == 1
+        },
+        "the inner protocol error termination and the permit release",
+    )
+    .await;
+    waypoint.teardown().await;
+}
+
+/// Everything the current thread logs, down to DEBUG.
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+    /// The lines that mention `needle`.
+    fn lines(&self, needle: &str) -> Vec<String> {
+        let bytes = self.0.lock().expect("captured logs").clone();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .filter(|line| line.contains(needle))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("captured logs").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLogs {
+    type Writer = CapturedLogs;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// The log of a tunnel reset as an inner protocol error says whether the peer
+/// closed it too early or sent bytes that are not HTTP. The test runs on one
+/// thread, so the tunnel's own task logs into the capture.
+#[tokio::test]
+async fn a_reset_tunnel_is_logged_with_what_ended_it() {
+    const RESET: &str = "ServiceWaypoint L7 HBONE tunnel reset";
+    const CLOSED_EARLY: &str =
+        "the peer closed it before a request head or a response was complete";
+    const NOT_HTTP: &str = "the inner bytes are not valid HTTP, or the inner connection failed";
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_target(false)
+        .without_time()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (pausing_addr, pausing_handle) = start_pausing_backend(Duration::from_secs(120)).await;
+    let mut backends = start_backends().await;
+    backends.reviews = pausing_addr;
+    backends.handles.push(pausing_handle);
+    let mut waypoint = Waypoint::start_with(backends, Scenario::default(), CLIENT_SPIFFE).await;
+    let authority = format!("{}:{SERVICE_PORT}", host("reviews"));
+    let request = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", host("reviews"));
+    let conflicting_lengths = format!(
+        "POST / HTTP/1.1\r\nHost: {}\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nxx",
+        host("reviews")
+    );
+    let cases = [
+        // Half a request head, and half a response.
+        (
+            "GET / HTTP/1.1\r\nHost: rev".to_string(),
+            false,
+            CLOSED_EARLY,
+        ),
+        (request, true, CLOSED_EARLY),
+        // Refused by hyper, and by the framing guard in front of it.
+        ("\u{16}\u{3}\u{1}\0".to_string(), false, NOT_HTTP),
+        (conflicting_lengths, false, NOT_HTTP),
+    ];
+    for (index, (bytes, answered, expected)) in cases.into_iter().enumerate() {
+        let before = logs.lines(RESET).len();
+        let (response, mut send) = waypoint.connect_with(&authority, &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut recv = response.into_body();
+        send.send_data(Bytes::from(bytes), false)
+            .expect("send inner bytes");
+        if answered {
+            read_first_chunk_of_pausing_backend(&mut recv).await;
+        }
+        if expected == CLOSED_EARLY {
+            send.send_data(Bytes::new(), true)
+                .expect("send outer H2 END_STREAM");
+        }
+        assert_reset_with_connect_error(&mut recv).await;
+        wait_until(
+            || {
+                waypoint
+                    .state
+                    .service_waypoint_l7_metrics
+                    .terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
+                    == index as u64 + 1
+            },
+            "the inner protocol error termination",
+        )
+        .await;
+        let lines = logs.lines(RESET).split_off(before);
+        // Always the DEBUG copy, and the WARN when it is not sampled away.
+        assert!(!lines.is_empty(), "case {index}: the reset is logged");
+        for line in lines {
+            assert!(line.contains(expected), "case {index}: {line}");
+            assert!(
+                line.contains("termination=\"inner_protocol_error\""),
+                "case {index}: {line}"
+            );
+        }
+    }
+    waypoint.teardown().await;
+}
+
 /// Acceptance: the 90/10 split is checked over 1000 selections when a
 /// DestinationRule governs a leg, so the split is dispatched leg by leg, each
 /// leg through its own rule-bearing upstream and judged on its own verdict.
