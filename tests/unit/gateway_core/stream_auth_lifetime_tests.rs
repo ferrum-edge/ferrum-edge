@@ -4768,7 +4768,7 @@ fn the_buffered_grpc_dispatch_races_every_header_wait_shape_against_the_watermar
         .find("pump.arm_write_watermark();")
         .expect("buffered gRPC write-watermark arm");
     let request_sent = core
-        .find("sender.send_request(backend_req, &handed_to_backend)")
+        .find("sender.send_request(backend_req, &handed_to_backend, transport.attempt())")
         .expect("buffered gRPC dispatch");
     assert!(
         sender_acquired < pump_installed
@@ -4803,7 +4803,7 @@ fn the_buffered_grpc_dispatch_races_every_header_wait_shape_against_the_watermar
         .find("dispatch_bounds.admit_handoff(auth)?;")
         .expect("handoff gate");
     let send = protocol_wait
-        .find("sender.send_request(backend_req, &handed_to_backend)")
+        .find("sender.send_request(backend_req, &handed_to_backend, transport.attempt())")
         .expect("gated send");
     assert!(gate < send);
     assert!(!protocol_wait[gate..send].contains(".await"));

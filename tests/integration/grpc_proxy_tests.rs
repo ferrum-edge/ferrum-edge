@@ -3654,7 +3654,7 @@ async fn grpc_web_transformed_response_suppresses_native_trailers() {
         had_set_cookie_header = response.headers().get("set-cookie").is_some();
         had_x_powered_by_header = response.headers().get("x-powered-by").is_some();
 
-        body_bytes = Vec::new();
+        body_bytes.clear();
         saw_native_trailers = false;
         let mut body = response.into_body();
         while let Some(frame_result) = body.frame().await {

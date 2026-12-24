@@ -11,16 +11,17 @@
 | Patch ID | `002-optional-use-srtp-offer` |
 | Target crate | `dimpl` |
 | Target version | 0.6.1, applied after [patch 001](../001-certificate-chain-and-key-zeroization/README.md) |
-| Latest upstream audited | 0.9.0 (every client ClientHello still carries `use_srtp`) and the 0.10.0 tag (an empty `srtp_profiles` list omits it), 2026-12-23 |
+| Latest upstream audited | 0.10.0 (an empty `srtp_profiles` list omits `use_srtp`), 2026-12-24 |
 | State | Applied through `vendor/dimpl-0.6.1-ferrum-patched` and `[patch.crates-io]` |
-| Upstream issue / PR | Issue [algesten/dimpl#229](https://github.com/algesten/dimpl/issues/229), PR [algesten/dimpl#232](https://github.com/algesten/dimpl/pull/232) (ours, merged 2026-12-22 as `a4615ba3cb47e11c3807ffe52b58adb614dc1241`, in tag 0.10.0; not on crates.io) |
+| Upstream issue / PR | Issue [algesten/dimpl#229](https://github.com/algesten/dimpl/issues/229), PR [algesten/dimpl#232](https://github.com/algesten/dimpl/pull/232) (ours, merged 2026-12-22 as `a4615ba3cb47e11c3807ffe52b58adb614dc1241`, in 0.10.0) |
 | Owner | `@jeremyjpj0916` |
 
-Release hold reviewed 2026-12-23 by @jeremyjpj0916; latest stable 0.9.0; expires 2027-01-22.
+Release hold reviewed 2026-12-24 by @jeremyjpj0916; latest stable 0.10.0; expires 2027-01-23.
 
-The fix is merged and tagged in 0.10.0, but crates.io still has 0.9.0, and
+0.10.0 has the fix, but it still takes one local certificate and keeps its private
+key in a plain `Vec<u8>`, so
 [patch 001](../001-certificate-chain-and-key-zeroization/README.md) keeps Ferrum on
-a vendored copy anyway.
+the vendored copy.
 
 ## Why the patch is required
 

@@ -700,7 +700,9 @@ all of the following, or startup and `ferrum-edge validate` refuse it:
 
 The error names the setting and the password source, never a value. Ferrum also
 stops the PostgreSQL driver from reading `PGPASSWORD` or the password file again
-later, so a password file that appears after startup is not used.
+later, so a password file that appears after startup is not used. A password file
+that cannot be read within 10 seconds, on a stalled network mount for example,
+is refused too.
 
 SQLite has no login, and MongoDB stays refused. Nothing changes when FIPS mode
 is `off`.
@@ -719,7 +721,16 @@ hostssl  ferrum  ferrum  10.0.0.0/8  cert
 
 Set `ssl = on` and point `ssl_ca_file` at the CA that signed the client
 certificate. With `cert`, the common name of the certificate must equal the
-database user name; use a `map=` entry in `pg_ident.conf` if it does not.
+database user name. If it does not, name a map in that `pg_hba.conf` line and
+define it in `pg_ident.conf`:
+
+```text
+# pg_hba.conf
+hostssl  ferrum  ferrum  10.0.0.0/8  cert  map=edge_clients
+
+# pg_ident.conf: map, common name of the certificate, database user
+edge_clients  ferrum-edge  ferrum
+```
 
 **MySQL server setup.** MySQL has no certificate-only login. It checks the
 password first and the certificate second, so the account needs an empty

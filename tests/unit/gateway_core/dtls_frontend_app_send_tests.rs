@@ -708,12 +708,13 @@ fn trust_withdrawal_suppresses_final_packet_drain_while_deadline_unexpired() {
         "plaintext application delivery must observe trust retirement"
     );
     assert!(
-        app_data_arm.contains("app_out_tx.send(data.to_vec())"),
+        app_data_arm.contains("deliver_plaintext(&app_out_tx, data.to_vec(), &mut shutdown_rx)"),
         "plaintext still goes through the proxy delivery channel"
     );
     assert!(
-        !app_data_arm.contains("if app_out_tx.send(data.to_vec()).await.is_err()"),
-        "app_out_tx.send must not await in a match guard outside the trust-retirement race"
+        !app_data_arm.contains("app_out_tx.send(")
+            && !app_data_arm.contains("app_out_tx.try_send("),
+        "plaintext must not reach the proxy outside the trust-retirement race"
     );
 
     // Window = the withdrawal arm's BODY (from its warn! literal to its

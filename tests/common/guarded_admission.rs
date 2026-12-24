@@ -344,6 +344,43 @@ async fn refuses_unsupported_stream_protection(store: &dyn DatabaseBackend) {
     );
 }
 
+/// The stored configs that may need the policy graph are read in pages. The one
+/// that does need it here comes after more than two pages of disabled ones; the
+/// caller has set the page size of `store` to 2.
+pub async fn assert_a_policy_after_the_first_pages_is_found(store: &dyn DatabaseBackend) {
+    let ns = &namespace("paged");
+    store
+        .create_proxy(&proxy(ns, "tcp", "tcp", &[]))
+        .await
+        .unwrap();
+    for index in 0..5 {
+        store
+            .create_plugin_config(&disabled(throttle(ns, &format!("a-{index}"), None)))
+            .await
+            .expect("a disabled throttle protects nothing");
+    }
+    // Reads every page and finds nothing that matters.
+    store
+        .update_proxy(&proxy(ns, "tcp", "http", &[]))
+        .await
+        .expect("nothing protects the proxy yet");
+    store
+        .update_proxy(&proxy(ns, "tcp", "tcp", &[]))
+        .await
+        .expect("nothing protects the proxy yet");
+
+    store
+        .create_plugin_config(&throttle(ns, "z-enabled", Some("tcp")))
+        .await
+        .expect("a TCP throttle on a TCP proxy is valid");
+    assert_attachment_conflict(
+        store
+            .update_proxy(&proxy(ns, "tcp", "http", &["z-enabled"]))
+            .await,
+        "change a proxy to HTTP that a throttle on a later page protects",
+    );
+}
+
 async fn refuses_losing_the_last_protected_proxy(store: &dyn DatabaseBackend) {
     let ns = &namespace("global-throttle");
     store

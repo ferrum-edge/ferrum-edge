@@ -616,11 +616,13 @@ impl AdminWritePollPacer {
             ) => Some(source),
             _ = tokio::time::sleep_until(tick) => None,
         };
+        // The poll that starts now covers every write so far, also one that was
+        // pending when the tick became due.
+        if let Some(wake) = wake {
+            wake.take_pending();
+        }
         let source = source.unwrap_or_else(|| {
-            // This poll covers the pending write and replaces the tick.
-            if let Some(wake) = wake {
-                wake.take_pending();
-            }
+            // It replaces the tick.
             interval.reset();
             ConfigPollWake::Interval
         });

@@ -191,13 +191,16 @@ fn run_with_a_zombie_in_the_group(reap_during_cleanup: bool) -> Result<(), Owned
     let dir = tempfile::tempdir().expect("tempdir");
     let pid_file = dir.path().join("shell.pid");
     let go_file = dir.path().join("go");
+    // The temporary directory may contain spaces.
+    let quoted =
+        |path: &std::path::Path| format!("'{}'", path.display().to_string().replace('\'', r"'\''"));
     // The loop is bounded so that the shell also ends if this process dies
     // first. It outlasts the deadline below.
     let script = format!(
         "echo $$ > {pid}; i=0; \
          while [ ! -e {go} ] && [ $i -lt 2500 ]; do i=$((i+1)); sleep 0.01; done",
-        pid = pid_file.display(),
-        go = go_file.display(),
+        pid = quoted(&pid_file),
+        go = quoted(&go_file),
     );
     let deadline = Instant::now() + Duration::from_secs(20);
     let shell = std::thread::spawn(move || owned_shell::run_sh_c(&script, Some(deadline)));

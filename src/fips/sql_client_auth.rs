@@ -23,7 +23,23 @@
 //!   digest has been computed. Only the server's `pg_hba.conf` can prevent
 //!   that; `docs/fips.md` says so.
 
+use std::time::Duration;
+
 use crate::config::sql_store_url::{SqlDriver, TlsParameter, UnreadableUrl, resolved_options};
+
+/// How long the driver may take to look for a password. It opens the PostgreSQL
+/// password file with a blocking read, which never returns for a FIFO without a
+/// writer or a stalled network mount.
+const PASSWORD_LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why it is not known where a driver takes its password from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordLookupError {
+    Unreadable,
+    TimedOut,
+    /// The operating system gave no thread for the lookup.
+    NotStarted,
+}
 
 /// Where a driver takes its password from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +102,55 @@ pub fn password_source(
     Ok(Some(source))
 }
 
+/// [`password_source`], given up after `timeout`.
+///
+/// The lookup runs on a thread of its own that is never joined, so a read that
+/// blocks for ever holds up neither startup nor shutdown. Admission ends with the
+/// first lookup that times out, so at most one such thread is left behind.
+pub fn password_source_within(
+    driver: SqlDriver,
+    url: &str,
+    timeout: Duration,
+) -> Result<Option<PasswordSource>, PasswordLookupError> {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    let url = url.to_string();
+    std::thread::Builder::new()
+        .name("ferrum-sql-login-check".to_string())
+        .spawn(move || {
+            let _ = sender.send(password_source(driver, &url));
+        })
+        .map_err(|_| PasswordLookupError::NotStarted)?;
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result.map_err(|UnreadableUrl| PasswordLookupError::Unreadable),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(PasswordLookupError::TimedOut),
+        // The driver panicked on the URL.
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(PasswordLookupError::Unreadable)
+        }
+    }
+}
+
+fn unchecked_store_url(setting: &str, driver: SqlDriver, error: PasswordLookupError) -> String {
+    let reason = match error {
+        PasswordLookupError::Unreadable => {
+            format!("cannot be read by the {} driver", driver.name())
+        }
+        PasswordLookupError::TimedOut => format!(
+            "could not be checked in {} seconds, because the {} driver is still reading {}",
+            PASSWORD_LOOKUP_TIMEOUT.as_secs(),
+            driver.name(),
+            PasswordSource::PgPassFile.describe()
+        ),
+        PasswordLookupError::NotStarted => {
+            "could not be checked, because no thread could be started for it".to_string()
+        }
+    };
+    format!(
+        "{setting} {reason}. How it logs in is unknown, so it is refused while FIPS mode is \
+         enforced."
+    )
+}
+
 /// Refuse a SQL config-store URL that does not log in with a client
 /// certificate and without a password.
 ///
@@ -97,13 +162,8 @@ pub(super) fn check_store_url(setting: &str, url: &str, db_type: &str) -> Result
         return Ok(());
     };
 
-    let password = password_source(driver, url).map_err(|UnreadableUrl| {
-        format!(
-            "{setting} cannot be read by the {} driver, so how it logs in cannot be checked. It is \
-             refused while FIPS mode is enforced.",
-            driver.name()
-        )
-    })?;
+    let password = password_source_within(driver, url, PASSWORD_LOOKUP_TIMEOUT)
+        .map_err(|error| unchecked_store_url(setting, driver, error))?;
     let mut problems = Vec::new();
     if let Some(source) = password {
         problems.push(format!("it takes a password from {}", source.describe()));

@@ -793,11 +793,12 @@ fn assert_coverage(plugin: &str, shape: &str, coverage: Coverage, result: Plugin
 ///
 /// `fail_on_uninspectable_body` is disabled so a passing row proves the marker
 /// was actually extracted, rather than that the fail-closed admission refused
-/// the body unread.
+/// the body unread. `on_error` is `warn` for the same reason: the text beside
+/// the marker needs the provider, and its failure must not refuse the body.
 async fn semantic_firewall_result(body: &Value) -> PluginResult {
     let config = json!({
         "inspect": {"request": false, "response": true},
-        "on_error": "reject",
+        "on_error": "warn",
         "provider": {
             "type": "openai_compatible_embeddings",
             "endpoint": "http://127.0.0.1:9/v1/embeddings",

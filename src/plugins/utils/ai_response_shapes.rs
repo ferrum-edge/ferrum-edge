@@ -22,8 +22,9 @@
 
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
+use super::ai_request_schemas::Position;
 use super::sse::is_gemini_stream_frame;
 
 /// Media types whose body is a sequence of JSON documents: newline-delimited
@@ -397,20 +398,31 @@ pub fn visit_tool_result_strings_mut(value: &mut Value, visit: &mut impl FnMut(&
 
 /// Visit the texts that describe the tools in a list of definitions: every
 /// `description` and `title`, those inside a schema included. The other strings
-/// of a definition are names and accepted values, which a caller that rewrites
-/// must leave alone.
+/// of a definition are names and accepted values, whatever they contain, which a
+/// caller that rewrites must leave alone.
 pub fn visit_tool_descriptions<'a>(value: &'a Value, visit: &mut impl FnMut(&'a str)) {
+    visit_descriptions_at(value, Position::Schema, visit);
+}
+
+fn visit_descriptions_at<'a>(
+    value: &'a Value,
+    position: Position,
+    visit: &mut impl FnMut(&'a str),
+) {
     match value {
         Value::Array(items) => {
             for item in items {
-                visit_tool_descriptions(item, visit);
+                visit_descriptions_at(item, position, visit);
             }
         }
         Value::Object(members) => {
             for (name, member) in members {
+                let position = position.member(name, member);
                 match member {
+                    // An accepted value can have a member of that name too.
+                    _ if position == Position::Accepted => {}
                     Value::String(text) if is_description_member(name) => visit(text),
-                    _ => visit_tool_descriptions(member, visit),
+                    _ => visit_descriptions_at(member, position, visit),
                 }
             }
         }
@@ -421,18 +433,30 @@ pub fn visit_tool_descriptions<'a>(value: &'a Value, visit: &mut impl FnMut(&'a 
 /// Rewriting twin of [`visit_tool_descriptions`]: every value it hands over is a
 /// string.
 pub fn visit_tool_descriptions_mut(value: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    visit_descriptions_at_mut(value, Position::Schema, visit);
+}
+
+fn visit_descriptions_at_mut(
+    value: &mut Value,
+    position: Position,
+    visit: &mut impl FnMut(&mut Value),
+) {
     match value {
         Value::Array(items) => {
             for item in items {
-                visit_tool_descriptions_mut(item, visit);
+                visit_descriptions_at_mut(item, position, visit);
             }
         }
         Value::Object(members) => {
             for (name, member) in members.iter_mut() {
+                let position = position.member(name, member);
+                if position == Position::Accepted {
+                    continue;
+                }
                 if member.is_string() && is_description_member(name) {
                     visit(member);
                 } else {
-                    visit_tool_descriptions_mut(member, visit);
+                    visit_descriptions_at_mut(member, position, visit);
                 }
             }
         }
@@ -475,24 +499,6 @@ pub fn visit_annotation_texts_mut(annotation: &mut Value, visit: &mut impl FnMut
             visit(text);
         }
     }
-}
-
-/// The texts of all annotations of one content part, each different one on a
-/// line of its own: a long answer cites the same few sources again and again.
-pub fn annotation_lines(part: &Value) -> String {
-    let mut seen = HashSet::new();
-    let mut lines = String::new();
-    for annotation in part_annotations(part) {
-        visit_annotation_texts(annotation, &mut |_, text| {
-            if seen.insert(text) {
-                if !lines.is_empty() {
-                    lines.push('\n');
-                }
-                lines.push_str(text);
-            }
-        });
-    }
-    lines
 }
 
 /// Whether a JSON document is a Responses API response, rather than an error

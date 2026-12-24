@@ -717,10 +717,12 @@ fn test_grpc_kind_is_connect_class_partitions_correctly() {
     }
     // Post-wire: retry loops must EXCLUDE this from the connect-failure
     // matcher so retry_on_methods governs replay decisions.
-    assert!(
-        !K::BackendRequest.is_connect_class(),
-        "BackendRequest is post-handshake — must not be a connect-class kind"
-    );
+    for kind in [K::BackendRequest, K::ResponseBody] {
+        assert!(
+            !kind.is_connect_class(),
+            "{kind:?} is post-handshake — must not be a connect-class kind"
+        );
+    }
 }
 
 #[test]
@@ -748,6 +750,7 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
         K::ProtocolUnproven,
         K::InvalidServerName,
         K::BackendRequest,
+        K::ResponseBody,
         K::DispatchCanceled,
         K::ProtocolNack,
         K::MaxConnections,
@@ -765,6 +768,7 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
             | K::ProtocolUnproven
             | K::InvalidServerName
             | K::BackendRequest
+            | K::ResponseBody
             | K::DispatchCanceled
             | K::ProtocolNack
             | K::TrustWithdrawn
@@ -1335,6 +1339,18 @@ mod h2_body_reset_classification {
             let (class, disconnected) = classify_body_error(&*boxed);
             assert_eq!(class, ErrorClass::ProtocolError, "{reason:?}");
             assert!(!disconnected, "{reason:?}");
+
+            // And as the error of a buffered native gRPC response.
+            let buffered = GrpcProxyError::BackendUnavailable {
+                kind: ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind::ResponseBody,
+                message: "reading the response body".to_string(),
+                source: Some(boxed),
+            };
+            assert_eq!(
+                classify_grpc_proxy_error(&buffered),
+                ErrorClass::ProtocolError,
+                "{reason:?}"
+            );
         }
     }
 
@@ -3808,7 +3824,7 @@ async fn summary_backend_ip_resolves_the_target_that_served_the_request() {
 
 /// Issue #7159: after a retry rotates targets, every attribution the summary
 /// carries follows the attempt that answered. H1/H2 stamps mesh metadata from
-/// the final target and the final attempt's transport; the H3 buffered loop
+/// the record of the final attempt; the H3 buffered loop
 /// carries its final URL out (restored with the target when an open breaker
 /// refuses the rotation) and logs it, with the final target's address.
 #[test]
@@ -3817,10 +3833,9 @@ fn retry_rotation_attributes_mesh_metadata_and_h3_summary_to_the_final_attempt()
     let squeeze = |text: &str| -> String { text.split_whitespace().collect() };
     let proxy_squeezed = squeeze(proxy);
     assert!(
-        proxy_squeezed.contains(
-            "annotate_gateway_mesh_metadata(&mutctx,final_upstream_target.as_deref(),final_dispatch_transport.unwrap_or("
-        ),
-        "mesh metadata must name the final target and transport"
+        proxy_squeezed
+            .contains("ctx.end_mesh_attempt();annotate_mesh_attempt(&mutctx,&final_mesh_attempt);"),
+        "mesh metadata must name the final attempt"
     );
     let loop_start = proxy
         .find("while retry::should_retry(retry_config, &method, &result, attempt)")
@@ -3831,18 +3846,18 @@ fn retry_rotation_attributes_mesh_metadata_and_h3_summary_to_the_final_attempt()
         .expect("HTTP retry loop end")];
     assert_eq!(
         loop_body
-            .matches("final_dispatch_transport = Some(")
+            .matches("final_mesh_attempt = ctx.begin_mesh_attempt(current_target.as_ref());")
             .count(),
         1,
-        "only an attempt that was dispatched updates the final transport"
+        "every retry records its own attempt"
     );
     let dispatched = loop_body
         .rfind("final_backend_url = Some(current_url.clone());")
         .expect("dispatched attempt attribution");
-    let transport = loop_body
-        .find("final_dispatch_transport = Some(")
-        .expect("final transport update");
-    assert!(dispatched < transport);
+    let recorded = loop_body
+        .find("final_mesh_attempt = ctx.begin_mesh_attempt(")
+        .expect("attempt record");
+    assert!(recorded < dispatched);
 
     let server = include_str!("../../../src/http3/server.rs");
     let server_squeezed = squeeze(server);

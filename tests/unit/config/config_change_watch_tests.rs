@@ -415,6 +415,33 @@ async fn an_admin_write_just_before_the_first_tick_does_not_postpone_it() {
     assert_eq!(idle_from.elapsed(), period);
 }
 
+/// After a poll that took longer than the period, the tick and a write that was
+/// committed meanwhile are both due. One poll covers them.
+#[tokio::test(start_paused = true)]
+async fn an_overdue_tick_and_a_pending_admin_write_share_one_poll() {
+    let period = Duration::from_secs(30);
+    // Which of the two wins is random.
+    for _ in 0..20 {
+        let signal = Arc::new(ConfigChangeWakeSignal::new());
+        let mut interval = armed_interval(period);
+        interval.tick().await;
+        let mut pacer = AdminWritePollPacer::new();
+        pacer.next_poll(&mut interval, Some(&signal)).await;
+        tokio::time::advance(period + Duration::from_secs(1)).await;
+        signal.signal();
+
+        pacer.next_poll(&mut interval, Some(&signal)).await;
+        let idle_from = tokio::time::Instant::now();
+        let wake = pacer.next_poll(&mut interval, Some(&signal)).await;
+        assert_eq!(wake, ConfigPollWake::Interval);
+        assert!(
+            idle_from.elapsed() > period / 2,
+            "{:?}",
+            idle_from.elapsed()
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn without_a_wake_the_pacer_keeps_to_the_periodic_tick() {
     let period = Duration::from_secs(30);

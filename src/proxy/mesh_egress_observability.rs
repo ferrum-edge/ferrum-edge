@@ -1,88 +1,126 @@
 //! Observability for mesh egress: the lifecycle of captured L4 sessions, and
-//! the destination labels of WebSocket, HTTP/3, and native gRPC attempts
-//! ([`MeshAttemptPeer`]).
+//! the destination labels of HTTP, WebSocket, and native gRPC attempts
+//! ([`MeshAttempt`]).
 //!
 //! The captured L4 handlers bypass the ordinary stream proxy, so they invoke
 //! only the configured builtin observability plugins. Destination-side mesh
 //! policy remains the sole authorization point; no authn/authz plugin is run a
 //! second time here.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::config::types::UpstreamTarget;
 use crate::consumer_index::ConsumerIndex;
 use crate::modes::mesh::MeshTrafficDirection;
 use crate::plugins::{
-    Direction, DisconnectCause, Plugin, PluginResult, ProxyProtocol, StreamConnectionContext,
-    StreamTransactionSummary,
+    Direction, DisconnectCause, Plugin, PluginResult, ProxyProtocol, RequestContext,
+    StreamConnectionContext, StreamTransactionSummary,
 };
 use crate::request_epoch::RequestEpoch;
 use crate::retry::ErrorClass;
 
 use super::mesh_udp_capture::{CapturedUdpOutcome, CapturedUdpOutcomeSignal};
 
-/// The secured mesh connection one dispatch attempt rode, for the caller's
-/// destination labels (issue #8114).
+/// One dispatch attempt to a mesh target, for the caller's destination labels
+/// (issue #8114).
 ///
-/// It exists only once that connection's handshake verified the peer, so an
-/// attempt whose dial failed, or was cancelled by a deadline, has none and
-/// labels nothing. Each attempt starts without one, so a retry never keeps an
-/// earlier attempt's peer. An attempt that ends before its request is handed to
-/// the connection labels nothing either.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MeshAttemptPeer {
+/// It names its destination only once the request was handed to a connection whose
+/// handshake verified the peer ([`Self::handed_over`]). An attempt whose dial failed
+/// or was cancelled, or that a gate refused before that, labels nothing. Each attempt
+/// gets a new one, so a retry never keeps an earlier attempt's peer.
+///
+/// Clones share what the dispatch records: the handler keeps one to label the outcome
+/// it logs, and the request context holds one while the attempt is in flight, for a
+/// request that is aborted before the handler can do that
+/// ([`super::client_abort_scope`]). Without a mesh target it is empty and allocates
+/// nothing.
+#[derive(Clone, Debug, Default)]
+pub struct MeshAttempt(Option<Arc<MeshAttemptState>>);
+
+#[derive(Debug)]
+struct MeshAttemptState {
+    target: Arc<UpstreamTarget>,
     transport: &'static str,
+    carrier: Mutex<Option<MeshCarrier>>,
+}
+
+/// The connection that was handed the request of an attempt.
+#[derive(Clone, Debug)]
+struct MeshCarrier {
     /// See [`super::hbone_pool::undeclared_destination_principal`].
     undeclared_principal: Option<Arc<str>>,
 }
 
-impl MeshAttemptPeer {
-    /// The attempt to `target` over a mesh connection that proved
-    /// `verified_peer`. `None` for a target that rides no mesh transport.
-    pub(crate) fn verified(
-        target: &crate::config::types::UpstreamTarget,
-        verified_peer: Option<&Arc<str>>,
-    ) -> Option<Self> {
-        let transport = match super::websocket_mesh_egress(target)? {
-            super::MeshWsEgress::AmbientHbone => "hbone",
-            super::MeshWsEgress::SidecarMtls => "mtls",
+impl MeshAttempt {
+    pub(crate) fn to(target: Option<&Arc<UpstreamTarget>>) -> Self {
+        let Some(target) = target else {
+            return Self::default();
         };
-        Some(Self {
+        let transport = match super::websocket_mesh_egress(target) {
+            Some(super::MeshWsEgress::AmbientHbone) => "hbone",
+            Some(super::MeshWsEgress::SidecarMtls) => "mtls",
+            None => return Self::default(),
+        };
+        Self(Some(Arc::new(MeshAttemptState {
+            target: Arc::clone(target),
             transport,
-            undeclared_principal: super::hbone_pool::undeclared_destination_principal(
-                target,
-                verified_peer,
-            ),
-        })
+            carrier: Mutex::new(None),
+        })))
     }
 
-    /// The destination principal the connection proved, for a target that
-    /// declares none.
-    pub(crate) fn undeclared_principal(&self) -> Option<&Arc<str>> {
-        self.undeclared_principal.as_ref()
+    /// The request was handed to a mesh connection that proved `verified_peer`.
+    pub(crate) fn handed_over(&self, verified_peer: Option<&Arc<str>>) {
+        if let Some(attempt) = &self.0 {
+            *attempt.carrier() = Some(MeshCarrier {
+                undeclared_principal: super::hbone_pool::undeclared_destination_principal(
+                    &attempt.target,
+                    verified_peer,
+                ),
+            });
+        }
+    }
+
+    /// The connection gave the request back unsent.
+    pub(crate) fn handed_back(&self) {
+        if let Some(attempt) = &self.0 {
+            *attempt.carrier() = None;
+        }
+    }
+
+    /// The send of the request failed. hyper cancels a request only while it is
+    /// still queued for the connection; the peer never got that one, even when its
+    /// body cannot be sent again.
+    pub(crate) fn send_failed(&self, error: &hyper::Error) {
+        if error.is_canceled() {
+            self.handed_back();
+        }
+    }
+}
+
+impl MeshAttemptState {
+    fn carrier(&self) -> MutexGuard<'_, Option<MeshCarrier>> {
+        self.carrier.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// Stamp the caller's mesh destination labels for the attempt whose outcome the
-/// client sees: the step the WebSocket, HTTP/3, and native gRPC frontends share
+/// client sees: the step the HTTP, WebSocket, and native gRPC frontends share
 /// (issue #8114). Call it once, after the last attempt and before any log
-/// summary or response hook reads the context. A request that rode no mesh
-/// connection passes `None`, which costs nothing.
-pub(crate) fn annotate_mesh_attempt(
-    ctx: &mut crate::plugins::RequestContext,
-    target: Option<&crate::config::types::UpstreamTarget>,
-    error_class: Option<ErrorClass>,
-    attempt: Option<&MeshAttemptPeer>,
-) {
-    let Some(attempt) = attempt else {
+/// summary or response hook reads the context. How the attempt ended does not
+/// matter here: a peer that resets the call is still its destination.
+pub(crate) fn annotate_mesh_attempt(ctx: &mut RequestContext, attempt: &MeshAttempt) {
+    let Some(attempt) = &attempt.0 else {
         return;
     };
-    super::annotate_gateway_mesh_metadata(
+    let Some(carrier) = attempt.carrier().clone() else {
+        return;
+    };
+    super::stamp_gateway_mesh_metadata(
         ctx,
-        target,
-        Some(attempt.transport),
-        error_class,
-        attempt.undeclared_principal.as_ref(),
+        Some(&attempt.target),
+        attempt.transport,
+        carrier.undeclared_principal.as_ref(),
     );
 }
 

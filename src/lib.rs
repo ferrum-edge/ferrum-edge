@@ -2322,6 +2322,28 @@ pub mod _test_support {
             .await
     }
 
+    /// Send one UDP reply with the production race against the stop of its session,
+    /// its listener, and the gateway.
+    pub async fn udp_reply_send_unless_stopped_for_test<F>(
+        stop_flag: &std::sync::atomic::AtomicBool,
+        stop_notify: &tokio::sync::Notify,
+        listener_shutdown: &mut tokio::sync::watch::Receiver<bool>,
+        global_shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>,
+        send: F,
+    ) -> Option<F::Output>
+    where
+        F: std::future::Future,
+    {
+        crate::proxy::udp_proxy::udp_reply_send_unless_stopped(
+            stop_flag,
+            stop_notify,
+            listener_shutdown,
+            global_shutdown,
+            send,
+        )
+        .await
+    }
+
     /// Resolve a live UDP `last_client` cache hit, clearing the entry when the
     /// cached session is expired (same seam the recv loop uses).
     pub fn take_udp_last_client_if_live_for_test<T>(
@@ -2706,13 +2728,41 @@ pub mod _test_support {
             &target,
             verified_peer_spiffe_id.as_ref(),
         );
-        crate::proxy::annotate_gateway_mesh_metadata(
+        crate::proxy::stamp_gateway_mesh_metadata(
             ctx,
             Some(&target),
-            Some("mtls"),
-            None,
+            "mtls",
             undeclared_principal.as_ref(),
         );
+    }
+
+    /// Whether the caller's sample names the peer of a mesh attempt whose request
+    /// was handed to the connection and whose send then failed with `error`.
+    pub fn failed_mesh_send_names_the_peer_for_test(error: &hyper::Error) -> bool {
+        use crate::proxy::mesh_egress_observability::{MeshAttempt, annotate_mesh_attempt};
+
+        let target = Arc::new(crate::config::types::UpstreamTarget {
+            host: "10.0.0.8".to_string(),
+            port: 8443,
+            service_port_policy_key: None,
+            weight: 1,
+            tags: std::collections::HashMap::from([(
+                crate::proxy::mesh_mtls_pool::MESH_MTLS_TARGET_TAG.to_string(),
+                "true".to_string(),
+            )]),
+            locality: None,
+            path: None,
+        });
+        let attempt = MeshAttempt::to(Some(&target));
+        attempt.handed_over(None);
+        attempt.send_failed(error);
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "POST".to_string(),
+            "/".to_string(),
+        );
+        annotate_mesh_attempt(&mut ctx, &attempt);
+        ctx.metadata.contains_key("mesh.connection_security_policy")
     }
 
     /// Prepend a plugin onto one proxy's resolved list for external tests.
@@ -6220,6 +6270,11 @@ pub mod _test_support {
             Self(crate::proxy::udp_proxy::UdpSetupProgress::default())
         }
 
+        /// Mirror the route resolution of `process_new_session_datagram`.
+        pub fn record_proxy(&mut self, namespace: &str, proxy_id: &str) {
+            self.0.record_proxy(namespace, proxy_id);
+        }
+
         /// Mirror `admit_plain_udp_stream`'s single snapshot point: the
         /// admitted plugin slice plus everything the `on_stream_connect` chain
         /// memoized on the context.
@@ -9323,6 +9378,8 @@ pub mod _test_support {
     pub fn parse_plugin_scope(s: &str) -> Result<crate::config::types::PluginScope, String> {
         crate::config::db_loader::parse_plugin_scope(s)
     }
+
+    pub const MYSQL_STRICT_MODE_SQL: &str = crate::config::db_loader::MYSQL_STRICT_MODE_SQL;
 
     pub fn lock_wait_timeout_sql(timeout_seconds: u64, is_mysql: bool) -> Option<String> {
         crate::config::db_loader::lock_wait_timeout_sql(timeout_seconds, is_mysql)
@@ -17618,20 +17675,11 @@ pub mod _test_support {
         crate::plugins::udp_logging::duplicate_dtls_materialization_probe_for_test(config)
     }
 
-    pub fn dtls_client_send_output_drain_needs_another_round_for_test(
-        has_pending_completion: bool,
-        wrote_ciphertext_datagram: bool,
-        socket_send_failed: bool,
-        fatal_send_failed: bool,
+    pub fn dtls_output_drain_needs_another_round_for_test(
         drain_round_exhausted: bool,
+        send_failed: bool,
     ) -> bool {
-        crate::dtls::client_send_output_drain_needs_another_round_for_test(
-            has_pending_completion,
-            wrote_ciphertext_datagram,
-            socket_send_failed,
-            fatal_send_failed,
-            drain_round_exhausted,
-        )
+        crate::dtls::output_drain_needs_another_round_for_test(drain_round_exhausted, send_failed)
     }
 
     /// Whether one UDP datagram may open a new frontend DTLS demux session.

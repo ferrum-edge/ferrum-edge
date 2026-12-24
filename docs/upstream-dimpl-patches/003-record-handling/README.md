@@ -11,9 +11,9 @@
 | Patch ID | `003-record-handling` |
 | Target crate | `dimpl` |
 | Target version | 0.6.1, applied after [patch 001](../001-certificate-chain-and-key-zeroization/README.md) and [patch 002](../002-optional-use-srtp-offer/README.md) |
-| Latest upstream audited | 0.9.0 (2026-12-21) and the 0.10.0 tag (2026-12-23): they have their own version of most of these changes, see [Relation to upstream](#relation-to-upstream) |
+| Latest upstream audited | 0.9.0 (2026-12-21) and 0.10.0 (2026-12-23): they have their own version of most of these changes, see [Relation to upstream](#relation-to-upstream) |
 | State | Applied through `vendor/dimpl-0.6.1-ferrum-patched` and `[patch.crates-io]` |
-| Upstream issue / PR | Issue [algesten/dimpl#236](https://github.com/algesten/dimpl/issues/236) (handshake random). The flight-size half is fixed by [algesten/dimpl#224](https://github.com/algesten/dimpl/pull/224) (tag 0.10.0). No PR yet; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla) |
+| Upstream issue / PR | Issue [algesten/dimpl#236](https://github.com/algesten/dimpl/issues/236) (handshake random). The flight-size half is fixed by [algesten/dimpl#224](https://github.com/algesten/dimpl/pull/224) (in 0.10.0). No PR yet; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla) |
 | Owner | `@jeremyjpj0916` |
 
 Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: dimpl 0.9.0 and the 0.10.0 tag still create the handshake random only in `handle_timeout` (filed as algesten/dimpl#236); upstream has its own version of most of the other changes, but patch 001 keeps Ferrum on 0.6.1.
@@ -63,7 +63,13 @@ Records:
 - During the handshake, a fragment more than eight messages ahead is dropped. A
   datagram that does not fit the receive queue is dropped without an error; until
   the peer's keys are active, a fragment that is needed sooner takes the place of
-  the last queued entry.
+  the last queued entry. In DTLS 1.3 it also does afterwards, except on a client
+  during the handshake, which acknowledges messages it has not processed yet.
+- Application data that arrives before the end of the handshake waits in the receive
+  queue. A full queue gives up the last of it for a record that the handshake needs,
+  and in DTLS 1.2 it does not hide the ChangeCipherSpec behind it.
+- An entry of the receive queue is freed as soon as it has been used, also when an
+  earlier one still waits, for example a session ticket for the one before it.
 - `poll_output` drops a packet or application data that does not fit the caller's
   buffer.
 
@@ -84,7 +90,17 @@ Messages:
   their datagrams and records. A ClientHello or ServerHello with a malformed
   extension that dimpl reads counts as not parsed, and so does a known message with
   trailing bytes.
+- When a damaged message is replaced, the other messages of its datagram stay queued.
+- A retransmission that has more of a message than the fragment queued for the same
+  offset takes its place, also when it is not the whole message. DTLS 1.2 dropped it as
+  a duplicate, and DTLS 1.3 took only a complete one, so a message that was divided in
+  another way when it was sent again never became complete.
 - A message that is complete is used although a later one is queued in front of it.
+- A protected DTLS 1.3 record can have up to 64 handshake messages (it had 8, and the
+  rest was lost although the record was acknowledged). One with more is dropped and not
+  acknowledged.
+- The DTLS 1.2 ClientHello has no `supported_groups` and `ec_point_formats` extension
+  when no group is configured, as is possible with PSK.
 - The DTLS 1.2 client accepts only a named curve from its configured groups in a
   ServerKeyExchange.
 
@@ -94,10 +110,12 @@ State:
   and every endpoint has its random before it handles its first datagram.
 - An auto-sense client ignores a datagram that does not tell which version the server
   speaks, such as a later fragment or a protected record that overtook the ServerHello.
-  It keeps nothing of it, and its timers go on. The first fragment of a split
-  ServerHello tells the version by its cipher suite, and one that ends before it does
-  not tell the version. A plaintext fatal alert still
-  ends the attempt, as it does for the clients of one version.
+  It does not keep the datagram, and its timers go on. The first fragment of a split
+  ServerHello tells the version by its cipher suite. When that is not in one fragment,
+  the client puts the first 69 bytes of the message together, whatever the order of the
+  fragments. Any fragment of a HelloVerifyRequest means DTLS 1.2. A plaintext fatal
+  alert still ends the attempt, as it does for the clients of one version, also when it
+  is not the first record of its datagram.
 - A flight that could not be resent completely is kept for the next attempt, and a
   DTLS 1.3 flight can have any number of records (it had 12).
 - Received records are copied into buffers from the pool that consumed records are
@@ -112,7 +130,9 @@ State:
   which is delivered in any case.
 - Messages that have already been processed are dropped one at a time, so that a new
   message in the same record is used. In DTLS 1.2 this applies to plaintext messages,
-  and before it, a repeated message took its whole datagram with it.
+  and before it, a repeated message took its whole datagram with it. In both versions,
+  what follows such a message, or a fragment that is queued already, is used unless it
+  is queued itself.
 - Full queues are logged at `debug`.
 
 Timers and ACKs:
@@ -130,11 +150,20 @@ Timers and ACKs:
   the handshake epoch for that; an application epoch with the same low bits takes
   precedence.
 - An ACK can name any of the last nine transmissions of a record.
-- An auto-sense client that has found a DTLS 1.3 server keeps its ClientHello as the
-  current flight. A server repeats a HelloRetryRequest only in answer to another one.
-- The answer to a KeyUpdate waits until this endpoint's own KeyUpdate has been
-  acknowledged (RFC 9147 §8). Otherwise `poll_output` asks for a `handle_timeout` call
-  that sends it at once.
+- An ACK names only records whose messages have all been processed, in increasing order,
+  and it does not name records of the handshake that the client's last flight has
+  acknowledged already.
+- An auto-sense client keeps its ClientHello as the current flight when it has found the
+  version. A server repeats a HelloVerifyRequest or HelloRetryRequest only in answer to
+  another one. It asks for the `handle_timeout` call that starts its first timer at once.
+- The new keys of a KeyUpdate are used for sending only after the peer has acknowledged
+  it (RFC 9147 §8). Until then everything is sent with the current ones, without a
+  limit of its own: the retries of the KeyUpdate end the session after about half a
+  minute, and the configured limit is well below that of the cipher.
+- A KeyUpdate, also one that answers the peer's, waits until this endpoint's last flight
+  has been acknowledged, because it takes the place of the flight that is resent. When
+  nothing is outstanding, `poll_output` asks for a `handle_timeout` call that sends the
+  answer at once.
 
 Behavior that a peer can notice: a DTLS 1.2 `NewSessionTicket` that arrives in
 plaintext before the ChangeCipherSpec is ignored once the ChangeCipherSpec is
@@ -156,7 +185,7 @@ are written against this tree:
 | #150 | packets larger than the output buffer | 0.7.0 |
 | #151 | fragments of different messages | 0.7.0 |
 | #167 | receive buffers come from the pool | 0.7.5 |
-| #224 | a DTLS 1.3 flight can have more than 12 records | 0.10.0 (tag only) |
+| #224 | a DTLS 1.3 flight can have more than 12 records | 0.10.0 |
 | [#144](https://github.com/algesten/dimpl/pull/144), [#174](https://github.com/algesten/dimpl/pull/174) | parse a handshake message before it enters the transcript | 0.7.0, 0.8.0 |
 | [#147](https://github.com/algesten/dimpl/pull/147) | acknowledge a repeated last flight of the client | 0.7.0 |
 | [#160](https://github.com/algesten/dimpl/pull/160) | start the timer of a flight while the handshake deadline is running | 0.7.3 |
@@ -196,8 +225,9 @@ The rows with links are taken in this scope:
 - #234: the messages within one record.
 
 The rules for a message that shares its datagram with others (a damaged one, one that
-is queued behind a later one, a ticket or KeyUpdate behind application data) and for a
-first fragment that ends before the cipher suite were written for this tree.
+is queued behind a later one, a ticket or KeyUpdate behind application data), for a
+ServerHello whose cipher suite is not in its first fragment, for early application data,
+for what an ACK names and for when a KeyUpdate takes effect were written for this tree.
 
 Two alternatives were considered:
 

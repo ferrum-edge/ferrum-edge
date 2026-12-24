@@ -3241,6 +3241,33 @@ mod inner {
             }
         }
 
+        /// The checks of `validate_plugin_graph_admission_candidate` for a graph that
+        /// replaces the whole namespace, so that nothing stored matters.
+        fn validate_plugin_graph_replacement(
+            graph: &AtomicBatchGraph<'_>,
+        ) -> Result<(), anyhow::Error> {
+            if !graph.plugin_configs.iter().any(is_guarded_admission_policy) {
+                return Ok(());
+            }
+            let mut candidate = GatewayConfig {
+                consumers: graph.consumers.to_vec(),
+                proxies: graph.proxies.to_vec(),
+                plugin_configs: graph.plugin_configs.to_vec(),
+                ..Default::default()
+            };
+            project_proxy_scoped_attachments(&mut candidate, graph.plugin_configs);
+            candidate.normalize_fields();
+            crate::plugin_cache::validate_tcp_connection_throttle_attachments(&candidate).map_err(
+                |errors| anyhow::Error::new(TcpConnectionThrottleAttachmentConflict::new(errors)),
+            )?;
+            if !candidate.has_effective_mtls_dns_identity_policy() {
+                return Ok(());
+            }
+            candidate
+                .validate_unique_mtls_dns_identities()
+                .map_err(|errors| anyhow::Error::new(MtlsDnsIdentityConflict::new(errors)))
+        }
+
         /// Whether the namespace stores a plugin config that `matters` to a
         /// guarded admission validator; see the SQL store's
         /// `stores_guarded_admission_policy_tx`. The caller holds the namespace
@@ -3259,10 +3286,22 @@ mod inner {
                 "namespace": namespace,
                 "plugin_name": { "$in": guarded_admission_policy_plugin_names() },
             };
-            let stored = self
-                .find_plugin_configs_opt_session(filter, None, true)
-                .await?;
-            Ok(stored.iter().any(matters))
+            // One config at a time: the namespace can hold thousands of them.
+            let mut stored = self.plugin_configs().find(filter).await?;
+            while stored.advance().await? {
+                let doc = stored.deserialize_current().map_err(|error| {
+                    map_snapshot_document_error(true, "plugin_config", None, error)
+                })?;
+                if matters(&decode_loaded_document(
+                    doc,
+                    true,
+                    "plugin_config",
+                    doc_to_plugin_config,
+                )?) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         }
 
         async fn load_mtls_dns_policy_candidate(
@@ -8431,6 +8470,9 @@ mod inner {
             let mut mtls_leases = self
                 .acquire_mtls_dns_admission_leases_for_mode([graph.namespace], mode)
                 .await?;
+            if mode.validates_mtls_dns() {
+                Self::validate_plugin_graph_replacement(graph)?;
+            }
             let (fault, chunk_size) =
                 crate::config::batch_atomicity::atomic_batch_test_overrides(graph.namespace);
             let chunk_size = chunk_size.unwrap_or(MONGO_ATOMIC_BATCH_CHUNK_SIZE).max(1);

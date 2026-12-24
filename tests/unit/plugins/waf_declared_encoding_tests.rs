@@ -304,6 +304,10 @@ async fn text_that_only_resembles_a_form_charset_field_is_not_reported() {
         "note=_charset_=utf-7",
         "_charset_=utf-7=extra",
         "%5F=utf-7",
+        "_char+set_=utf-7",
+        "_char%2Bset_=utf-7",
+        "%2B_charset_=utf-7",
+        "_charset_=%2Butf-7",
         "=utf-7",
         "=",
         "",
@@ -344,14 +348,35 @@ async fn a_multipart_charset_field_is_read_wherever_its_value_stands() {
         "Content-Disposition: form-data; name=\"_charset_\"\r\n--",
         "Content-Disposition: form-data; name=\"_charset_\"\r\n--abc",
         "Content-Disposition: form-data; name=\"_charset_\"\n\n--abc",
+        "Content-Disposition: form-data; name=\r\n \"_charset_\"",
+        "Content-Disposition: form-data; name=\"_charset_\"; filename=\r\n \"a.txt\"",
+        "Content-Disposition: form-data; name=\" _charset_ \"",
+        "Content-Disposition: form-data; name=\"_charset_",
+        "Content-Disposition: form-data name=_charset_, filename=a.txt",
+        // Where the quoted value ends depends on what a backslash means.
+        "Content-Disposition: form-data; filename=\"a\\\"; name=_charset_; x=\"b\"",
+        "Content-Disposition: form-data; filename=\"a\\\"b\"; name=\"_charset_\"",
+        // No quoted value starts in the middle of a word or never ends.
+        "Content-Disposition: form-data; filename=a\"b; name=_charset_; x=\"b\"",
+        "Content-Disposition: form-data; filename=\"a; name=_charset_",
     ] {
         for label in ["utf-7", "utf%2D7", " ibm037 "] {
             assert_reported(&plugin, multipart, form(headers, label).as_bytes()).await;
         }
-        for label in ["utf-8", "ISO-8859-1", "", "utf-7 is an encoding"] {
+        for label in [
+            "utf-8",
+            "ISO-8859-1",
+            "",
+            "utf-7 is an encoding",
+            "utf-8\r\nhz",
+        ] {
             assert_not_recorded(&plugin, multipart, form(headers, label).as_bytes()).await;
         }
     }
+    // The end of the body ends a value as well.
+    let headers = "Content-Disposition: form-data; name=\"_charset_\"";
+    let unfinished = format!("--abc\r\n{headers}\r\n\r\nutf-7\r\n");
+    assert_reported(&plugin, multipart, unfinished.as_bytes()).await;
 }
 
 /// The label alone says nothing in a field of another name, whatever the file
@@ -369,6 +394,13 @@ async fn a_multipart_field_of_another_name_is_not_a_charset_field() {
         "name=\"file\";\r\n filename=\"=?UTF-8?B?cmVwb3J0LnR4dA==?=\"",
         "name=\"file\"; filename*0=\"long_\"; filename*1=\"report.txt\"",
         "name=\"file\"; filename*=utf-8''r%C3%A9sum%C3%A9.txt",
+        "name=\"file\"; filename=\r\n \"=?UTF-8?B?cmVwb3J0LnR4dA==?=\"",
+        "name=\"file\"; filename=\"name=%5Fcharset%5F\"",
+        "name=\"file\"; filename=\"a\\\"; name=b.txt\"",
+        "name=\"_charset_ units\"",
+        "name=\"_charset_;units\"",
+        "name=\"_charset_, units\"",
+        "name=\"product-name*\"",
     ] {
         for value in ["utf-7", "first\r\nhz\r\nlast"] {
             let body = format!(

@@ -2265,6 +2265,11 @@ pub struct TcpListenerConfig {
     /// listener's runtime state (issue #3094).
     pub proxy_namespace: String,
     pub config: Arc<arc_swap::ArcSwap<GatewayConfig>>,
+    /// The proxy that the listener manager validated the backend TLS settings
+    /// of. The listener keeps one TLS client for as long as it runs, so it must
+    /// come from the settings that the manager compares later reloads with, not
+    /// from what `config` holds when the task starts. `None` reads `config`.
+    pub backend_tls_proxy: Option<Arc<Proxy>>,
     pub dns_cache: DnsCache,
     pub request_epoch: Arc<RequestEpochStore>,
     pub health_checker: Arc<HealthChecker>,
@@ -2654,6 +2659,7 @@ pub async fn start_tcp_listener(cfg: TcpListenerConfig) -> Result<(), anyhow::Er
         proxy_id,
         proxy_namespace,
         config,
+        backend_tls_proxy,
         dns_cache,
         request_epoch,
         health_checker,
@@ -2728,7 +2734,11 @@ pub async fn start_tcp_listener(cfg: TcpListenerConfig) -> Result<(), anyhow::Er
     // This avoids reading certificate files from disk on every connection.
     let backend_tls_cache: Option<Arc<CachedBackendTlsConfig>> = {
         let current_config = config.load();
-        find_listener_proxy(&current_config, proxy_namespace.as_ref(), proxy_id.as_ref())
+        backend_tls_proxy
+            .as_deref()
+            .or_else(|| {
+                find_listener_proxy(&current_config, proxy_namespace.as_ref(), proxy_id.as_ref())
+            })
             // Passthrough proxies relay raw bytes without originating backend
             // TLS; their listener must not fail because unrelated TLS material
             // (global CA bundle / upstream-resolved fields) is unreadable.
@@ -8902,13 +8912,16 @@ thread_local! {
     static TCP_COPY_BUFFER_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The smallest pooled buffer that holds `buf_size`, unless it is more than
+/// twice as large: a relay keeps its buffer for as long as it runs, so a much
+/// larger one would undo the size that was chosen for it.
 fn take_pooled_copy_buffer(buf_size: usize) -> Option<Vec<u8>> {
     TCP_COPY_BUFFER_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         let best_fit = pool
             .iter()
             .enumerate()
-            .filter(|(_, buf)| buf.capacity() >= buf_size)
+            .filter(|(_, buf)| (buf_size..=buf_size * 2).contains(&buf.capacity()))
             .min_by_key(|(_, buf)| buf.capacity())
             .map(|(idx, _)| idx);
         if let Some(idx) = best_fit {
@@ -9010,6 +9023,20 @@ mod pooled_copy_buffer_tests {
             "the pool should choose the smallest retained buffer that satisfies the request"
         );
         assert_eq!(buf.buf.len(), 32 * 1024);
+
+        drop(buf);
+        clear_pool();
+    }
+
+    #[test]
+    fn new_does_not_hold_a_much_larger_pooled_buffer() {
+        clear_pool();
+        drop(PooledCopyBuffer::new(256 * 1024));
+        assert_eq!(pool_capacities(), [256 * 1024]);
+
+        let buf = PooledCopyBuffer::new(64 * 1024);
+        assert_eq!(buf.buf.capacity(), 64 * 1024);
+        assert_eq!(pool_capacities(), [256 * 1024], "kept for a bulk relay");
 
         drop(buf);
         clear_pool();

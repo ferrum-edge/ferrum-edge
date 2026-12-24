@@ -3,9 +3,9 @@
 
 use ferrum_edge::plugins::utils::ai_response_shapes::{
     MessageField, MessageSideText, OutputItemField, RecordField, RecordTextAssembler,
-    annotation_lines, carries_unread_text, is_json_record_stream, is_json_records_media_type,
-    looks_like_json, parse_json_records, response_error_message, response_error_message_mut,
-    stream_error_message, stream_error_message_mut, stream_frame_array, visit_annotation_texts,
+    carries_unread_text, is_json_record_stream, is_json_records_media_type, looks_like_json,
+    parse_json_records, response_error_message, response_error_message_mut, stream_error_message,
+    stream_error_message_mut, stream_frame_array, visit_annotation_texts,
     visit_annotation_texts_mut, visit_message_fields, visit_message_fields_mut,
     visit_message_side_texts, visit_output_item_fields, visit_output_item_fields_mut,
     visit_tool_descriptions, visit_tool_descriptions_mut, visit_tool_result_strings,
@@ -268,7 +268,11 @@ fn the_walks_over_tool_definitions_visit_the_same_descriptions() {
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "c", "enum": ["x"]},
-                    "title": {"items": {"description": "d"}, "default": "x"}
+                    "title": {"items": {"description": "d"}, "default": "x"},
+                    "book": {"const": {"title": "x", "description": "x"}},
+                    "shelf": {"enum": [{"title": "x"}, [{"description": "x"}]]},
+                    "const": {"description": "f"},
+                    "enum": {"title": "g"}
                 }
             }
         },
@@ -284,7 +288,7 @@ fn the_walks_over_tool_definitions_visit_the_same_descriptions() {
     });
     assert_eq!(rewritten, read);
     read.sort_unstable();
-    assert_eq!(read, ["a", "b", "c", "d", "e"]);
+    assert_eq!(read, ["a", "b", "c", "d", "e", "f", "g"]);
 }
 
 #[test]
@@ -304,17 +308,8 @@ fn an_annotation_names_its_source() {
     visit_annotation_texts_mut(&mut annotation, &mut |value| rewritten.push(value.take()));
     assert_eq!(rewritten, [json!("a"), json!("b")]);
 
-    // A source that is cited again is no second text.
-    let part = json!({"type": "output_text", "text": "x", "annotations": [
-        {"title": "a"}, {"title": "b"}, {"title": "a"}, {"title": 1}, "x"
-    ]});
-    assert_eq!(annotation_lines(&part), "a\nb");
-    for none in [
-        json!({"text": "x"}),
-        json!({"annotations": null}),
-        json!("x"),
-    ] {
-        assert_eq!(annotation_lines(&none), "", "{none}");
+    for none in [json!({"title": 1}), json!({"url": "x"}), json!("x")] {
+        visit_annotation_texts(&none, &mut |_, text| panic!("{none}: {text}"));
     }
 }
 

@@ -142,7 +142,7 @@ use crate::proxy::headers::{
     reconcile_streaming_backend_trailers, sanitize_backend_request_trailers,
     sanitize_client_response_headers_for_wire, strip_response_hop_by_hop_trailers,
 };
-use crate::proxy::mesh_egress_observability::annotate_mesh_attempt;
+use crate::proxy::mesh_egress_observability::{MeshAttempt, annotate_mesh_attempt};
 use crate::proxy::{
     BufferedUploadReplay, absolute_response_header_read_bound, await_upload_write_watermark_first,
     install_buffered_upload_write_watermark, optional_sleep_elapsed,
@@ -4304,15 +4304,15 @@ where
                                     route,
                                 );
                         }
+                        // For the caller's destination labels (issue #8114).
+                        let mesh_attempt = ctx.begin_mesh_attempt(current_target.as_ref());
                         // The attempt's `otel_tracing` CLIENT span (issue #5875):
                         // the mesh request carries the attempt's own
                         // `traceparent`, and the attempt is polled in its scope.
                         let attempt_span =
                             ctx.begin_backend_attempt_span(&current_url, proxy_headers);
-                        // This attempt's own, so a retry starts without one.
-                        let mut mesh_peer = None;
                         // Boxed out of line — see `boxed_proxy_h3_plain_http_mesh_buffered`.
-                        let mesh_attempt = crate::proxy::await_backend_attempt_route_deadline(
+                        let attempt_outcome = crate::proxy::await_backend_attempt_route_deadline(
                             route.total(),
                             crate::proxy::RouteAttemptBudget::from_start(
                                 route.attempt_timeout(),
@@ -4332,11 +4332,11 @@ where
                                 client_ip,
                                 xff_append_ip,
                                 ctx.request_is_secure,
-                                &mut mesh_peer,
+                                &mesh_attempt,
                             ),
                         )
                         .await;
-                        let mut attempt_result = match mesh_attempt {
+                        let mut attempt_result = match attempt_outcome {
                             Ok(result) => result,
                             Err(expiry) => {
                                 crate::http3::route_deadline::expiry_backend_response(ctx, expiry)
@@ -4455,6 +4455,7 @@ where
                                         plain_auth_deadline_plan,
                                         route,
                                     );
+                                ctx.end_mesh_attempt();
                                 let delay = crate::retry::retry_delay(retry_config, attempt);
                                 if crate::plugins::await_deadline_first(
                                     plain_local_bound.deadline(),
@@ -4546,14 +4547,10 @@ where
                             }
                         }
 
-                        annotate_mesh_attempt(
-                            ctx,
-                            current_target.as_deref(),
-                            attempt_result.error_class,
-                            mesh_peer
-                                .as_ref()
-                                .filter(|_| attempt_result.request_on_wire),
-                        );
+                        ctx.end_mesh_attempt();
+                        if attempt_result.request_on_wire {
+                            annotate_mesh_attempt(ctx, &mesh_attempt);
+                        }
                         // Terminal mesh attempt. `proxy_h3_plain_http_mesh_buffered`
                         // is a buffered-mode dispatch, so a streaming body variant
                         // here means that contract broke: fail closed with a
@@ -9316,12 +9313,16 @@ where
     // ambiguous-transport, or unmaterializable-identity target is refused here.
     // The probe slot a HALF_OPEN breaker may have admitted is released,
     // mirroring the pre-dispatch rejects below.
+    //
+    // The attempt behind `result`, for the caller's destination labels
+    // (issue #8114). Every retry dispatch replaces it.
+    let mut mesh_attempt = ctx.begin_mesh_attempt(current_target.as_ref());
     let initial_grpc_transport = match resolve_h3_grpc_transport(
         state,
         current_target.as_deref(),
         ctx.peer_spiffe_id.as_ref(),
     ) {
-        Ok(transport) => transport,
+        Ok(transport) => transport.for_attempt(&mesh_attempt),
         Err(transport_error) => {
             let message = transport_error.message();
             let diagnostic = transport_error.diagnostic().as_str();
@@ -9719,9 +9720,6 @@ where
     // A stall the matched rule's per-attempt budget (`backendRequest`) cut is
     // the backend's, exactly as on the H1/H2 gRPC path (#5646).
     crate::proxy::charge_grpc_route_attempt_budget_expiry(ctx, &mut result);
-    // The mesh connection the attempt behind `result` rode (issue #8114).
-    // Every retry dispatch replaces it.
-    let mut mesh_peer = initial_grpc_transport.attempt_peer();
     // Set once the retry loop recorded the attempt behind `result`, and
     // cleared by every retry dispatch, so a loop that stops without
     // dispatching again records no attempt twice (issue #5867).
@@ -9864,7 +9862,7 @@ where
                         grpc_proxy::GrpcDeadlinePhase::RetryBackoff,
                     ));
                     // No attempt was served, so the sample names no peer.
-                    mesh_peer = None;
+                    mesh_attempt = MeshAttempt::default();
                     break;
                 }
             } else {
@@ -9895,12 +9893,13 @@ where
             // rather than direct-dialing past the secured transport. The prior
             // attempt's failure was already recorded and the probe slot
             // released above, so only the refusal is written here.
+            let retry_mesh_attempt = ctx.begin_mesh_attempt(current_target.as_ref());
             let grpc_retry_transport = match resolve_h3_grpc_transport(
                 state,
                 current_target.as_deref(),
                 ctx.peer_spiffe_id.as_ref(),
             ) {
-                Ok(transport) => transport,
+                Ok(transport) => transport.for_attempt(&retry_mesh_attempt),
                 Err(transport_error) => {
                     let message = transport_error.message();
                     let diagnostic = transport_error.diagnostic().as_str();
@@ -10050,7 +10049,7 @@ where
                 attempt_span.scope(attempt).await
             };
             last_attempt_recorded = false;
-            mesh_peer = grpc_retry_transport.attempt_peer();
+            mesh_attempt = retry_mesh_attempt;
             crate::proxy::charge_grpc_route_attempt_budget_expiry(ctx, &mut result);
         }
     }
@@ -10071,12 +10070,10 @@ where
         }
         ctx.record_backend_attempt(dispatch_error, dispatch_on_wire, None);
     }
-    annotate_mesh_attempt(
-        ctx,
-        current_target.as_deref(),
-        dispatch_error,
-        mesh_peer.as_ref().filter(|_| dispatch_on_wire),
-    );
+    ctx.end_mesh_attempt();
+    if dispatch_on_wire {
+        annotate_mesh_attempt(ctx, &mesh_attempt);
+    }
 
     let final_backend_resolved_ip =
         resolve_cross_protocol_backend_ip(state, proxy, current_target.as_deref()).await;
@@ -11464,12 +11461,13 @@ pub(crate) async fn dispatch_grpc_streaming(
     // this path, so the single pre-dispatch resolution covers it. The probe slot
     // a HALF_OPEN breaker may have admitted is released, mirroring the buffered
     // path's pre-dispatch rejects.
+    let mesh_attempt = ctx.begin_mesh_attempt(current_target.as_ref());
     let grpc_transport = match resolve_h3_grpc_transport(
         state,
         current_target.as_deref(),
         ctx.peer_spiffe_id.as_ref(),
     ) {
-        Ok(transport) => transport,
+        Ok(transport) => transport.for_attempt(&mesh_attempt),
         Err(transport_error) => {
             let message = transport_error.message();
             let diagnostic = transport_error.diagnostic().as_str();
@@ -11947,15 +11945,12 @@ pub(crate) async fn dispatch_grpc_streaming(
         dispatch_on_wire || response_cancel.is_some(),
     );
     ctx.record_backend_attempt(dispatch_error, dispatch_on_wire, None);
-    annotate_mesh_attempt(
-        ctx,
-        current_target.as_deref(),
-        dispatch_error,
-        grpc_transport
-            .attempt_peer()
-            .as_ref()
-            .filter(|_| dispatch_on_wire),
-    );
+    ctx.end_mesh_attempt();
+    // The attempt itself knows whether the backend had the request when that
+    // client left.
+    if dispatch_on_wire || response_cancel.is_some() {
+        annotate_mesh_attempt(ctx, &mesh_attempt);
+    }
 
     let final_backend_resolved_ip =
         resolve_cross_protocol_backend_ip(state, proxy, current_target.as_deref()).await;

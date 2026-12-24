@@ -368,6 +368,8 @@ fn statuses(
     let route_conflicts = translation.route_conflicts.clone();
     let reuse = StatusTranslationReuse::from_owned(translation, skipped)
         .with_held_namespaces(publication.held_namespaces.clone())
+        .with_held_virtual_services(publication.held_virtual_services.clone())
+        .with_held_listener_services(publication.held_listener_services.clone())
         .with_refused_route_proxies(&publication.refused_route_proxies);
     let gateway_api = plan_gateway_api_status_updates_budgeted(
         objects,

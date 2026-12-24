@@ -887,6 +887,8 @@ mod capture_script {
         NoTable,
         /// The kernel refuses every rule.
         RefusesRules,
+        /// The `nat` table loads and the `filter` table does not.
+        NoFilterTable,
     }
 
     struct Run {
@@ -924,6 +926,7 @@ mod capture_script {
             Ip6Tables::Works => stand_in("ip6tables", ""),
             Ip6Tables::NoTable => stand_in("ip6tables", "*' -L') return 3 ;;"),
             Ip6Tables::RefusesRules => stand_in("ip6tables", "*' -A '*) return 4 ;;"),
+            Ip6Tables::NoFilterTable => stand_in("ip6tables", "'-t filter '*) return 3 ;;"),
         };
         let script = script
             .replace(IPV6_ADDRESS_TABLE_PATH, &addresses.display().to_string())
@@ -1040,14 +1043,30 @@ mod capture_script {
 
     #[test]
     fn explicit_modes_do_not_depend_on_the_pods_addresses() {
-        // `true` needs the tooling everywhere, and checks before any IPv4 rule.
-        let refused = run(
-            &init_script(Ip6TablesMode::Required),
-            Some(LINK_LOCAL),
+        // `true` needs the tooling everywhere, and fails before any IPv4 rule.
+        let required = init_script(Ip6TablesMode::Required);
+        for tool in [
             Ip6Tables::Missing,
-        );
-        assert!(!refused.success, "{}", refused.stdout);
-        assert_eq!(refused.calls, "");
+            Ip6Tables::NoTable,
+            Ip6Tables::RefusesRules,
+            Ip6Tables::NoFilterTable,
+        ] {
+            let refused = run(&required, Some(LINK_LOCAL), tool);
+            assert!(!refused.success, "{tool:?}: {}", refused.stdout);
+            assert!(
+                !refused
+                    .calls
+                    .lines()
+                    .any(|call| call.starts_with("iptables ")),
+                "{tool:?}: {}",
+                refused.calls
+            );
+        }
+        let works = run(&required, Some(LINK_LOCAL), Ip6Tables::Works);
+        assert!(works.success, "{}", works.stderr);
+        for rule in [IPV4_INBOUND, IPV6_INBOUND] {
+            assert!(works.calls.contains(rule), "{}", works.calls);
+        }
 
         // `false` is the operator's opt-out, whatever the pod has.
         let opted_out = run(

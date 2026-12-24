@@ -481,6 +481,63 @@ fn a_refused_translation_holds_a_gateway_namespace_without_routes() {
     }
 }
 
+/// The view of a namespace leaves out what its VirtualServices export only to
+/// other namespaces, but a ServiceWaypoint there serves by that list.
+#[test]
+fn a_refused_translation_holds_a_namespace_whose_exports_change() {
+    let routes = |export_to: &str| MeshConfig {
+        virtual_service_http_routes: vec![
+            serde_json::from_value(json!({
+                "name": "orders",
+                "namespace": "infra",
+                "export_to": [export_to],
+                "proxy_ids": ["istio-vs-infra-orders-0"],
+            }))
+            .expect("binding fixture"),
+        ],
+        ..MeshConfig::default()
+    };
+    let cors = |export_to: &str| MeshConfig {
+        virtual_service_cors_policies: vec![
+            serde_json::from_value(json!({
+                "name": "orders",
+                "namespace": "infra",
+                "host": "orders",
+                "export_to": [export_to],
+                "cors": {"allowed_origins": [{"exact": "https://app.example.com"}]},
+            }))
+            .expect("CORS policy fixture"),
+        ],
+        ..MeshConfig::default()
+    };
+
+    for mesh in [&routes as &dyn Fn(&str) -> MeshConfig, &cors] {
+        for (export_to, held) in [("other", false), ("tenant", true)] {
+            let mut active = active_with_db_proxy();
+            active.mesh = Some(Box::new(mesh("other")));
+            let harness = Harness::new(active);
+            store_accepted_k8s_overlay(
+                &harness.overlay_slot,
+                translation("/api", "/b1"),
+                harness.managed.clone(),
+                None,
+            );
+            let mut refused = translation("/api", "/b2");
+            refused.k8s_mesh_overlay = K8sMeshOverlay::authoritative_translation();
+            refused.mesh = Some(Box::new(mesh(export_to)));
+
+            let publication = harness.publication(&refused);
+            assert!(publication.config.is_none());
+            assert_eq!(
+                publication.held_namespaces.contains("infra"),
+                held,
+                "exported to {export_to}: {:?}",
+                publication.held_namespaces
+            );
+        }
+    }
+}
+
 #[test]
 fn unchanged_namespace_is_not_revalidated_and_active_is_merged_once() {
     let harness = Harness::new(active_with_db_proxy());

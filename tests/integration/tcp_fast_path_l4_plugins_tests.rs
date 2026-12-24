@@ -348,6 +348,7 @@ async fn try_spawn_fast_path_gateway(
             proxy_id: PROXY_ID.to_string(),
             proxy_namespace: ferrum_edge::config::types::default_namespace(),
             config: config_swap,
+            backend_tls_proxy: None,
             dns_cache,
             request_epoch,
             health_checker: Arc::new(ferrum_edge::health_check::HealthChecker::new()),

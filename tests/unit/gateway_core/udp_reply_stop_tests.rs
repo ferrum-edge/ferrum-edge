@@ -14,9 +14,9 @@ use std::time::Duration;
 
 use ferrum_edge::_test_support::{
     signal_udp_reply_task_stop_for_test, take_udp_last_client_if_live_for_test,
-    udp_reply_recv_until_stop_for_test,
+    udp_reply_recv_until_stop_for_test, udp_reply_send_unless_stopped_for_test,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot, watch};
 
 /// Stop signaled before the waiter starts must be observed immediately via the
 /// flag / stored permit — without parking on a backend recv.
@@ -147,6 +147,62 @@ async fn udp_reply_stop_independent_sessions_all_observe_signal() {
             .expect("each session stop must wake without backend traffic")
             .expect("waiter task panicked");
         assert!(outcome.is_none());
+    }
+}
+
+/// A reply does not follow the end of its session or listener to the client, also
+/// when its send is ready at the same moment as the stop.
+#[tokio::test]
+async fn udp_reply_is_not_sent_once_its_session_or_listener_has_stopped() {
+    #[derive(Clone, Copy, Debug)]
+    enum Stop {
+        Session,
+        Listener,
+        Gateway,
+    }
+
+    // A race without an order would send about every other reply.
+    for _ in 0..32 {
+        for stop in [Stop::Session, Stop::Listener, Stop::Gateway] {
+            for stopped_before in [true, false] {
+                let stop_flag = AtomicBool::new(false);
+                let stop_notify = Notify::new();
+                let (listener, mut listener_stop) = watch::channel(false);
+                let (gateway, gateway_stop) = watch::channel(false);
+                let mut gateway_stop = Some(gateway_stop);
+                let signal = || match stop {
+                    Stop::Session => {
+                        signal_udp_reply_task_stop_for_test(&stop_flag, &stop_notify);
+                    }
+                    Stop::Listener => listener.send(true).expect("stop the listener"),
+                    Stop::Gateway => gateway.send(true).expect("stop the gateway"),
+                };
+
+                let (writable, send) = oneshot::channel::<()>();
+                let mut reply = std::pin::pin!(udp_reply_send_unless_stopped_for_test(
+                    &stop_flag,
+                    &stop_notify,
+                    &mut listener_stop,
+                    &mut gateway_stop,
+                    send,
+                ));
+                if stopped_before {
+                    signal();
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = &mut reply => panic!("the socket is not writable yet"),
+                        () = std::future::ready(()) => {}
+                    }
+                    signal();
+                }
+                writable.send(()).expect("make the socket writable");
+                assert!(
+                    reply.await.is_none(),
+                    "{stop:?}, stopped before the send: {stopped_before}"
+                );
+            }
+        }
     }
 }
 

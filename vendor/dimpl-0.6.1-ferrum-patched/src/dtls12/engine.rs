@@ -186,19 +186,22 @@ impl Engine {
         self.is_client = is_client;
     }
 
-    /// Set the next outgoing handshake message sequence number.
+    /// Take over a hybrid ClientHello that was already sent outside this engine, as
+    /// message 0 in epoch-0 record 0.
     ///
-    /// Used by `Client::new_from_hybrid` to account for the hybrid
-    /// ClientHello (message_seq=0) that was already sent outside this engine.
-    pub fn set_next_handshake_seq_no(&mut self, seq: u16) {
-        self.next_handshake_seq_no = seq;
-    }
-
-    /// Advance the epoch-0 record sequence number by one.
-    ///
-    /// Used by `Client::new_from_hybrid` so subsequent epoch-0 records
-    /// don't reuse the sequence number of the hybrid ClientHello record.
-    pub fn advance_epoch_0_sequence(&mut self) {
+    /// It enters the transcript, which has to match the server's when the server skips
+    /// the HelloVerifyRequest. It is also kept as the current flight: a server repeats
+    /// a HelloVerifyRequest only in answer to another ClientHello.
+    pub fn inject_hybrid_client_hello(&mut self, handshake_fragment: &[u8]) {
+        self.transcript.extend_from_slice(handshake_fragment);
+        let mut fragment = self.buffers_free.pop();
+        fragment.extend_from_slice(handshake_fragment);
+        self.flight_saved_records.push(Entry {
+            content_type: ContentType::Handshake,
+            epoch: 0,
+            fragment,
+        });
+        self.next_handshake_seq_no = 1;
         self.sequence_epoch_0.sequence_number += 1;
     }
 
@@ -258,6 +261,11 @@ impl Engine {
 
     /// Insert a parsed datagram into the receive queue.
     fn insert_incoming(&mut self, incoming: Incoming) -> Result<(), Error> {
+        // Before the place of the new entry is looked up.
+        if self.queue_rx.len() >= self.config.max_queue_rx() {
+            self.purge_handled_queue_rx();
+        }
+
         // Dispatch to specialized handlers
         if incoming.first().first_handshake().is_some() {
             self.insert_incoming_handshake(incoming)
@@ -279,7 +287,7 @@ impl Engine {
 
         // Drop old duplicates we've already processed - don't let them block newer messages.
         if handshake.header.message_seq < self.peer_handshake_seq_no {
-            return Ok(());
+            return self.insert_rest(incoming);
         }
 
         // Reject new handshakes after initial handshake is complete (renegotiation not supported).
@@ -311,57 +319,121 @@ impl Engine {
         match search_result {
             Err(index) => {
                 let sorts_before_last = index < self.queue_rx.len();
-                if !self.make_room(sorts_before_last) {
+                let Some(index) = self.make_room(index, &incoming, sorts_before_last) else {
                     self.recycle_incoming(incoming);
                     return Ok(());
-                }
+                };
                 // Insert in order of handshake key
                 self.queue_rx.insert(index, incoming);
             }
-            // The queued fragment belongs to a message that was consumed but
-            // could not be parsed. Take the retransmission in its place.
-            Ok(index)
-                if self.queue_rx[index]
-                    .first()
-                    .first_handshake()
-                    .is_some_and(|h| h.is_handled()) =>
-            {
-                let consumed = mem::replace(&mut self.queue_rx[index], incoming);
-                self.recycle_incoming(consumed);
-            }
-            Ok(_) => {
-                // Exact duplicate handshake fragment
+            Ok(index) => {
+                let queued = self.queue_rx[index].first().first_handshake();
+                let Some(replaced) = queued.filter(|queued| {
+                    // It belongs to a message that was consumed but could not be parsed.
+                    queued.is_handled()
+                        // Or the rest of its message is missing, and this one has more.
+                        || (queued.header.msg_type == handshake.header.msg_type
+                            && queued.header.length == handshake.header.length
+                            && queued.header.fragment_length < handshake.header.fragment_length)
+                }) else {
+                    // Nothing new in this handshake fragment
+                    return self.insert_rest(incoming);
+                };
+                // Take the retransmission in its place.
+                replaced.set_handled();
+                let old = mem::replace(&mut self.queue_rx[index], incoming);
+                // The other messages of the old datagram may still be needed: the
+                // retransmission can have other boundaries.
+                if let Some(pending) = old.into_pending() {
+                    self.insert_incoming(pending)?;
+                }
             }
         }
 
         Ok(())
     }
 
-    /// Whether the queue has room for another entry.
+    /// Queue what a datagram has behind its first handshake message, for which there
+    /// is no use. A peer can pack a flight that it repeats in another way, so the rest
+    /// may be what is missing here.
+    fn insert_rest(&mut self, incoming: Incoming) -> Result<(), Error> {
+        if let Some(handshake) = incoming.first().first_handshake() {
+            handshake.set_handled();
+        }
+        // Repetitions must not fill the queue.
+        let messages = incoming.records().iter().flat_map(|r| r.handshakes());
+        for handshake in messages.filter(|h| self.is_queued(h)) {
+            handshake.set_handled();
+        }
+        match incoming.into_pending() {
+            Some(rest) => self.insert_incoming(rest),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether one queued fragment has all of this one.
+    fn is_queued(&self, wanted: &Handshake) -> bool {
+        let end = |h: &Handshake| h.header.fragment_offset + h.header.fragment_length;
+        self.queue_rx
+            .iter()
+            .flat_map(|i| i.records().iter())
+            .flat_map(|r| r.handshakes().iter())
+            .any(|queued| {
+                !queued.is_handled()
+                    && queued.header.message_seq == wanted.header.message_seq
+                    && queued.header.msg_type == wanted.header.msg_type
+                    && queued.header.length == wanted.header.length
+                    && queued.header.fragment_offset <= wanted.header.fragment_offset
+                    && end(queued) >= end(wanted)
+            })
+    }
+
+    /// Make room for `incoming`, which belongs at `index`. Returns where it belongs
+    /// afterwards.
     ///
-    /// Until the peer's keys are installed nothing queued is authenticated, so
-    /// a full queue may give up its last entry for a fragment the handshake
-    /// reaches sooner. Otherwise the caller drops the datagram, like one lost
-    /// in transit.
-    fn make_room(&mut self, may_evict_last: bool) -> bool {
+    /// Application data can arrive before the end of the handshake. A full queue gives
+    /// up the last of it for a record that the handshake needs. Until the peer's keys
+    /// are installed nothing queued is authenticated, so it may also give up its last
+    /// entry for a fragment the handshake reaches sooner. Otherwise the result is
+    /// `None`, and the caller drops the datagram, like one lost in transit.
+    fn make_room(
+        &mut self,
+        index: usize,
+        incoming: &Incoming,
+        sorts_before_last: bool,
+    ) -> Option<usize> {
         if self.queue_rx.len() < self.config.max_queue_rx() {
-            return true;
+            return Some(index);
         }
 
-        if self.peer_encryption_enabled || !may_evict_last {
+        let is_app_data = |incoming: &Incoming| {
+            incoming
+                .records()
+                .iter()
+                .all(|r| r.record().content_type == ContentType::ApplicationData)
+        };
+        let evicted = if is_app_data(incoming) {
+            None
+        } else {
+            let may_evict_last = sorts_before_last && !self.peer_encryption_enabled;
+            let last = may_evict_last.then(|| self.queue_rx.len().saturating_sub(1));
+            self.queue_rx.iter().rposition(is_app_data).or(last)
+        };
+
+        let Some(evicted) = evicted else {
             debug!(
                 "Receive queue full (max {}): {:?}",
                 self.config.max_queue_rx(),
                 self.queue_rx
             );
-            return false;
+            return None;
+        };
+
+        if let Some(evicted) = self.queue_rx.remove(evicted) {
+            self.recycle_incoming(evicted);
         }
 
-        if let Some(last) = self.queue_rx.pop_back() {
-            self.recycle_incoming(last);
-        }
-
-        true
+        Some(if evicted < index { index - 1 } else { index })
     }
 
     fn recycle_incoming(&mut self, incoming: Incoming) {
@@ -379,9 +451,11 @@ impl Engine {
             .binary_search_by_key(&seq_current, |item| item.first().record().sequence);
 
         match search_result {
-            // Record order alone cannot justify evicting a queued entry.
-            Err(index) if self.make_room(false) => self.queue_rx.insert(index, incoming),
-            Err(_) => self.recycle_incoming(incoming),
+            // Record order alone cannot justify evicting a queued handshake message.
+            Err(index) => match self.make_room(index, &incoming, false) {
+                Some(index) => self.queue_rx.insert(index, incoming),
+                None => self.recycle_incoming(incoming),
+            },
             Ok(_) => {
                 // Duplicate record number. In epoch 0 that is a resend. In epoch 1
                 // it is a copy that arrived before peer encryption was enabled:
@@ -512,17 +586,24 @@ impl Engine {
         Err(buf)
     }
 
+    /// Free every entry that is fully handled, also behind one that is not.
     fn purge_handled_queue_rx(&mut self) {
-        while let Some(peek) = self.queue_rx.front() {
-            let fully_handled = peek.records().iter().all(|r| r.is_handled());
+        // Nothing reads a handshake message any more once application data is released.
+        // One can only be here because it shares its datagram with application data.
+        let release_app_data = self.release_app_data;
+        let is_done = |r: &Record| {
+            r.is_handled()
+                || (release_app_data && r.record().content_type != ContentType::ApplicationData)
+        };
 
-            if fully_handled {
-                let incoming = self.queue_rx.pop_front().unwrap();
-                incoming
-                    .into_records()
-                    .for_each(|r| self.buffers_free.push(r.into_buffer()));
+        let mut index = 0;
+        while let Some(entry) = self.queue_rx.get(index) {
+            if entry.records().iter().all(is_done) {
+                // unwrap: the entry was found at this index
+                let incoming = self.queue_rx.remove(index).unwrap();
+                self.recycle_incoming(incoming);
             } else {
-                break;
+                index += 1;
             }
         }
     }
@@ -751,12 +832,15 @@ impl Engine {
         Ok(Some(handshake))
     }
 
+    /// Take the next plaintext record if it has this type.
+    ///
+    /// Protected records in front of it only wait for the peer's keys.
     pub(crate) fn next_record(&mut self, ctype: ContentType) -> Option<&Record> {
         let record = self
             .queue_rx
             .iter()
             .flat_map(|i| i.records().iter())
-            .find(|r| !r.is_handled())?;
+            .find(|r| !r.is_handled() && r.record().sequence.epoch == 0)?;
 
         if record.record().content_type != ctype {
             return None;
@@ -1321,8 +1405,7 @@ impl RecordHandler for Engine {
         if is_plaintext_epoch && self.peer_encryption_enabled {
             // The peer protects everything it sends after its ChangeCipherSpec, so a
             // plaintext record is stale at best, whatever its type. Queuing one would
-            // leave an entry that nothing consumes in front of the application data,
-            // and handled entries behind it could no longer be purged.
+            // leave an entry that nothing consumes.
             //
             // A repeated handshake message still tells us that the peer may be
             // missing our last flight.
@@ -1640,6 +1723,32 @@ mod tests {
     }
 
     #[test]
+    fn longer_retransmission_takes_the_place_of_a_fragment() {
+        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+        // The first `length` bytes of a message of `total` bytes.
+        let start = |total: u8, length: u8| {
+            let mut packet = vec![22, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12 + length];
+            packet.extend_from_slice(&[14, 0, 0, total, 0, 0, 0, 0, 0, 0, 0, length]);
+            packet.resize(packet.len() + usize::from(length), 0);
+            packet
+        };
+        let mut deliver = |total: u8, length: u8| {
+            engine
+                .parse_packet(&start(total, length))
+                .expect("queue or drop fragment");
+            assert_eq!(engine.queue_rx.len(), 1);
+            let queued = engine.queue_rx[0].first().first_handshake().unwrap();
+            queued.header.fragment_length
+        };
+
+        assert_eq!(deliver(4, 2), 2);
+        assert_eq!(deliver(4, 1), 2, "it has less");
+        assert_eq!(deliver(9, 3), 2, "it is of another message");
+        assert_eq!(deliver(4, 4), 4);
+        assert!(engine.has_complete_handshake(MessageType::ServerHelloDone));
+    }
+
+    #[test]
     fn full_queue_keeps_fragments_needed_first() {
         let mut engine = engine_with_queue(2);
         engine.peer_handshake_seq_no = 2;
@@ -1689,7 +1798,29 @@ mod tests {
             .expect("fill the queue");
         engine.peer_encryption_enabled = true;
 
-        assert!(!engine.make_room(true));
-        assert_eq!(engine.queue_rx.len(), 1);
+        engine
+            .parse_packet(&duplicate_handshake(0))
+            .expect("drop plaintext message");
+        assert_eq!(queued_messages(&engine), [1]);
+    }
+
+    #[test]
+    fn full_queue_gives_up_application_data_for_the_handshake() {
+        let mut engine = engine_with_queue(2);
+        // Protected records that arrive before the ChangeCipherSpec.
+        for record_seq in [1, 2] {
+            engine
+                .parse_packet(&[23, 0xFE, 0xFD, 0, 1, 0, 0, 0, 0, 0, record_seq, 0, 1, 0xA5])
+                .expect("queue application data");
+        }
+
+        engine
+            .parse_packet(&[20, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 7, 0, 1, 1])
+            .expect("queue ChangeCipherSpec");
+        assert_eq!(engine.queue_rx.len(), 2);
+        assert!(
+            engine.next_record(ContentType::ChangeCipherSpec).is_some(),
+            "the ChangeCipherSpec takes the place of application data"
+        );
     }
 }

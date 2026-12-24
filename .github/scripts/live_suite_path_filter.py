@@ -84,6 +84,7 @@ SUITE_PATTERNS: dict[str, list[str]] = {
     "gateway-api": [
         r"^\.github/workflows/gateway-api-conformance\.yml$",
         r"^\.github/scripts/live_suite_path_filter\.py$",
+        r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
         r"^\.github/actions/package-ferrum-runtime-image/",
         r"^\.github/actions/setup-kubernetes-tools/",
         r"^scripts/gateway_api_conformance_lab_setup\.sh$",
@@ -102,6 +103,7 @@ SUITE_PATTERNS: dict[str, list[str]] = {
     "mesh-federation": [
         r"^\.github/workflows/(multicluster-federation-live|multicluster-poller-partition-live)\.yml$",
         r"^\.github/scripts/(live_suite_path_filter|validate_live_assertions)\.py$",
+        r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
         r"^\.github/actions/package-ferrum-runtime-image/",
         r"^\.github/actions/setup-kubernetes-tools/",
         r"^tests/k8s/multicluster-federation/",
@@ -123,6 +125,7 @@ SUITE_PATTERNS: dict[str, list[str]] = {
     "mesh-e2e-sidecar": [
         r"^\.github/workflows/mesh-e2e-sidecar-live\.yml$",
         r"^\.github/scripts/live_suite_path_filter\.py$",
+        r"^\.github/scripts/prewrite_snapshot_swap\.sh$",
         r"^\.github/actions/package-ferrum-runtime-image/",
         r"^\.github/actions/setup-kubernetes-tools/",
         r"^tests/k8s/mesh_e2e_sidecar/",
@@ -1393,6 +1396,7 @@ def local_action_dependency_self_test() -> list[str]:
 def self_test() -> int:
     cases = [
         ("gateway-api", [".github/scripts/live_suite_path_filter.py"], True),
+        ("gateway-api", [".github/scripts/prewrite_snapshot_swap.sh"], True),
         ("gateway-api", [".github/actions/setup-kubernetes-tools/action.yml"], True),
         ("gateway-api", ["scripts/gateway_api_conformance_lab_setup.sh"], True),
         ("gateway-api", ["scripts/gateway_api_tcproute_conformance.sh"], True),
@@ -1412,6 +1416,7 @@ def self_test() -> int:
         ("mesh-federation", ["tests/k8s/lib/spire.sh"], True),
         ("mesh-federation", ["tests/k8s/multicluster-poller-partition/run.sh"], True),
         ("mesh-federation", [".github/scripts/live_suite_path_filter.py"], True),
+        ("mesh-federation", [".github/scripts/prewrite_snapshot_swap.sh"], True),
         ("mesh-federation", [".github/actions/setup-kubernetes-tools/action.yml"], True),
         ("mesh-federation", ["src/service_discovery/kubernetes.rs"], True),
         ("mesh-federation", ["src/service_discovery/mesh.rs"], True),
@@ -1503,6 +1508,7 @@ def self_test() -> int:
         ("mesh-e2e-sidecar", ["tests/fixtures/k8s/gateway_api_referencegrant_crd.yaml"], True),
         ("mesh-e2e-sidecar", ["tests/fixtures/k8s/istio_authorizationpolicy_status_crd.yaml"], False),
         ("mesh-e2e-sidecar", [".github/actions/setup-kubernetes-tools/action.yml"], True),
+        ("mesh-e2e-sidecar", [".github/scripts/prewrite_snapshot_swap.sh"], True),
         ("mesh-e2e-sidecar", ["tests/conformance/ga_contract.yaml"], True),
         ("mesh-e2e-sidecar", ["tests/conformance/mod.rs"], True),
         ("mesh-e2e-sidecar", ["tests/conformance_tests.rs"], True),

@@ -108,9 +108,9 @@ use super::stock_xds_transport::{
     classify_stock_xds_endpoint,
 };
 use super::stream_lifecycle::{
-    MeshStreamAttachment, MeshStreamAttempt, MeshStreamRetirement, MeshStreamTimings,
-    MeshStreamTracker, configure_mesh_config_stream_endpoint, connect_mesh_config_stream,
-    reconnect_backoff_after_attempt,
+    MeshStreamAttachment, MeshStreamAttempt, MeshStreamEstablished, MeshStreamRetirement,
+    MeshStreamTimings, MeshStreamTracker, configure_mesh_config_stream_endpoint,
+    connect_mesh_config_stream, reconnect_backoff_after_attempt, wait_to_retry_primary,
 };
 use crate::grpc::dp_client::{DpGrpcTlsConfig, DpGrpcTlsReload};
 use crate::modes::mesh::config::MeshConfig;
@@ -905,6 +905,7 @@ pub async fn start_stock_xds_client_with_shutdown(
         tracker.set_endpoint_index(current_index);
         let mut stream_shutdown_rx = shutdown_rx.clone();
         let should_race_primary = should_race_primary_retry(is_fallback, config.primary_retry_secs);
+        let stream_established = MeshStreamEstablished::default();
 
         let mut force_primary = false;
         // Shutdown is recorded as an intentional retirement rather than an
@@ -943,6 +944,7 @@ pub async fn start_stock_xds_client_with_shutdown(
                     &credential_watch,
                     &mut credential_rx,
                     &mut tracker,
+                    &stream_established,
                 ) => outcome,
                 _ = wait_optional_tls_reload(
                     tls_reload.as_ref().map(|reload| reload.revision_rx.clone()),
@@ -951,7 +953,8 @@ pub async fn start_stock_xds_client_with_shutdown(
                     MeshStreamRetirement::TlsReload,
                     &mut credential_rx,
                 ),
-                _ = wait_for_first_slice_then_primary_retry(
+                _ = wait_to_retry_primary(
+                    &stream_established,
                     state.clone(),
                     Duration::from_secs(config.primary_retry_secs),
                 ) => {
@@ -989,6 +992,7 @@ pub async fn start_stock_xds_client_with_shutdown(
                     &credential_watch,
                     &mut credential_rx,
                     &mut tracker,
+                    &stream_established,
                 ) => outcome,
                 _ = wait_optional_tls_reload(
                     tls_reload.as_ref().map(|reload| reload.revision_rx.clone()),
@@ -1092,11 +1096,6 @@ pub async fn start_stock_xds_client_with_shutdown(
     }
 }
 
-async fn wait_for_first_slice_then_primary_retry(state: MeshRuntimeState, interval: Duration) {
-    state.wait_for_first_slice().await;
-    tokio::time::sleep(interval).await;
-}
-
 /// TLS-reload and primary-retry cancel the inner ADS future. If that future
 /// already had a pending credential observation (rotation, invalidation) that
 /// it had not yet consumed, the cancellation would otherwise report the
@@ -1135,6 +1134,7 @@ async fn connect_stock_ads(
     credential_watch: &StockCredentialWatch,
     credential_rx: &mut tokio::sync::watch::Receiver<StockCredentialObservation>,
     tracker: &mut MeshStreamTracker,
+    stream_established: &MeshStreamEstablished,
 ) -> StockAttemptOutcome {
     // Defense in depth (issue #3853): re-classify the endpoint about to be
     // dialed. `admit_stock_xds_endpoints` already ran at startup and at client
@@ -1307,6 +1307,7 @@ async fn connect_stock_ads(
         recovery,
         credential_rx,
         tracker,
+        stream_established,
         &mut delivered_usable_state,
         attempt_started_at,
     )
@@ -1379,6 +1380,7 @@ async fn run_stock_ads_stream(
     recovery: Arc<MeshLocalSourceRecovery>,
     credential_rx: &mut tokio::sync::watch::Receiver<StockCredentialObservation>,
     tracker: &mut MeshStreamTracker,
+    stream_established: &MeshStreamEstablished,
     delivered_usable_state: &mut bool,
     attempt_started_at: tokio::time::Instant,
 ) -> Result<MeshStreamAttempt, StockStreamError> {
@@ -1438,6 +1440,7 @@ async fn run_stock_ads_stream(
 
     // The streaming RPC is open and this consumer is about to read it: that is
     // exactly what `/health` means by `connected` (issue #3854).
+    stream_established.set();
     tracker.set_attachment(MeshStreamAttachment::Established);
     state.set_config_stream_status(tracker.status(state.has_first_slice()));
 

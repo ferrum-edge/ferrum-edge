@@ -479,6 +479,8 @@ struct ReceivedUpload {
 enum UploadEnd {
     Finished,
     Reset,
+    /// The whole connection ended, with every other request on it.
+    ConnectionLost,
 }
 
 /// A raw HTTP/3 origin. h3's receive API does not say where a DATA frame ends,
@@ -627,7 +629,8 @@ async fn receive_upload(
         match recv.read_chunk(max, true).await {
             Ok(Some(chunk)) => raw.extend_from_slice(&chunk.bytes),
             Ok(None) => break UploadEnd::Finished,
-            Err(_) => break UploadEnd::Reset,
+            Err(quinn::ReadError::Reset(_)) => break UploadEnd::Reset,
+            Err(_) => break UploadEnd::ConnectionLost,
         }
         upload_tx.send_replace(parse_upload(&raw));
         if let Some(pause) = pause {

@@ -483,11 +483,20 @@ fn env_policy_accepts_unset_sql_db_tls_mode_with_url_owned_verifying_params() {
 
 /// Hold the environment lock with nothing the PostgreSQL driver would read.
 fn no_postgres_env() -> EnvGuard {
-    let keys = ["PGPASSWORD", "PGPASSFILE", "PGSSLMODE", "PGSSLROOTCERT"];
+    let keys = [
+        "HOME",
+        "PGPORT",
+        "PGPASSWORD",
+        "PGPASSFILE",
+        "PGSSLMODE",
+        "PGSSLROOTCERT",
+    ];
     let env = EnvGuard::new(&keys);
     for key in keys {
         env.unset(key);
     }
+    // The driver also reads `.pgpass` in the home directory.
+    env.set("HOME", "/nonexistent");
     env
 }
 

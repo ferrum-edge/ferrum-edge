@@ -3283,10 +3283,16 @@ fn iptables_script(
              ip6tables -t nat -w {XTABLES_LOCK_WAIT_SECONDS} -L >/dev/null 2>&1 || {{ echo \"ip6tables nat table is required for IPv6 mesh capture\" >&2; exit 1; }}"
         ));
     }
+    // `true` promises a failure before any IPv4 rule. The probe above cannot
+    // answer for every table the rules use, so they are applied first.
+    let v6_first = is_setup && ip6tables_mode == Ip6TablesMode::Required;
+    if v6_first && !v6_commands.is_empty() {
+        chunks.push(v6_commands.join("\n"));
+    }
     if !v4_commands.is_empty() {
         chunks.push(v4_commands.join("\n"));
     }
-    if !v6_commands.is_empty() {
+    if !v6_first && !v6_commands.is_empty() {
         let v6_script = v6_commands.join("\n");
         match ip6tables_mode {
             Ip6TablesMode::Auto if is_setup => chunks.push(ip6tables_auto_setup_script(

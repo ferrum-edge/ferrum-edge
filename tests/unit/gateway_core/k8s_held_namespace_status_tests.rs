@@ -7,12 +7,21 @@
 //! no data plane serves. The defect was established by code inspection: the
 //! gate's outcome never reached the status planners.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use arc_swap::ArcSwap;
+use ferrum_edge::_test_support::{
+    CpPublicationGate, K8sOverlaySlot, K8sPublication, empty_k8s_overlay_slot,
+    publish_k8s_reconcile,
+};
+use ferrum_edge::config::types::{GatewayConfig, Proxy};
 use ferrum_edge::config_sources::k8s::{
-    ISTIO_GATEWAY_KIND, K8sMetadata, K8sObject, K8sTranslationOptions,
+    ISTIO_GATEWAY_KIND, K8sMetadata, K8sObject, K8sTranslation, K8sTranslationOptions,
     translate_k8s_objects_collecting_skips,
 };
+use ferrum_edge::grpc::cp_server::{CpScope, DpNodeRegistry, NamespaceBroadcasts};
+use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
+use ferrum_edge::grpc::mesh_server::MeshConfigBroadcast;
 use ferrum_edge::identity::spiffe::TrustDomain;
 use ferrum_edge::k8s_controller::istio_status::plan_istio_status_updates_budgeted;
 use ferrum_edge::k8s_controller::status::{
@@ -21,20 +30,21 @@ use ferrum_edge::k8s_controller::status::{
 };
 use ferrum_edge::k8s_controller::status_plan::StatusPlanBudget;
 use serde_json::{Value, json};
+use tokio::sync::broadcast;
 
 const GATEWAY_API: &str = "gateway.networking.k8s.io/v1";
 const ISTIO_API: &str = "networking.istio.io/v1beta1";
+const NAMESPACES: [&str; 3] = ["team-a", "team-b", "infra"];
+
+/// Planned status updates, as `(kind, namespace, name) -> status`.
+type Statuses = HashMap<(String, String, String), Value>;
 
 fn options() -> K8sTranslationOptions {
     K8sTranslationOptions::new(
         "team-a".to_string(),
         TrustDomain::new("cluster.local").expect("test trust domain"),
     )
-    .with_source_namespaces(vec![
-        "team-a".to_string(),
-        "team-b".to_string(),
-        "infra".to_string(),
-    ])
+    .with_source_namespaces(NAMESPACES.map(str::to_string).to_vec())
 }
 
 fn object(api_version: &str, kind: &str, namespace: &str, name: &str, spec: Value) -> K8sObject {
@@ -113,24 +123,29 @@ fn http_route(namespace: &str, name: &str, parent_refs: Value) -> K8sObject {
     )
 }
 
-/// Every status update planned for `objects` while the publication gate holds
-/// `held` back, as `(kind, namespace, name) -> status`.
-fn planned_statuses(
-    objects: &[K8sObject],
-    held: &[&str],
-) -> HashMap<(String, String, String), Value> {
+fn translate(objects: &[K8sObject]) -> K8sTranslation {
     let (translation, errors) =
         translate_k8s_objects_collecting_skips(objects, options()).expect("translation");
     assert!(errors.is_empty(), "every fixture translates: {errors:?}");
-    let route_conflicts = translation.route_conflicts.clone();
+    translation
+}
+
+/// Every status update planned for `objects` while the publication gate holds
+/// `held` back.
+fn planned_statuses(objects: &[K8sObject], held: &[&str]) -> Statuses {
     let held: BTreeSet<String> = held.iter().map(|name| (*name).to_string()).collect();
-    let reuse = StatusTranslationReuse::from_owned(translation, errors).with_held_namespaces(held);
+    let reuse = StatusTranslationReuse::from_owned(translate(objects), HashMap::new())
+        .with_held_namespaces(held);
+    plan(objects, &reuse)
+}
+
+fn plan(objects: &[K8sObject], reuse: &StatusTranslationReuse) -> Statuses {
     let gateway_api = plan_gateway_api_status_updates_budgeted(
         objects,
         options(),
-        &route_conflicts,
+        &reuse.translation.route_conflicts,
         Default::default(),
-        &reuse,
+        reuse,
         StatusPlanBudget::unlimited(0),
     )
     .updates
@@ -139,7 +154,7 @@ fn planned_statuses(
     let istio = plan_istio_status_updates_budgeted(
         objects,
         options(),
-        &reuse,
+        reuse,
         StatusPlanBudget::unlimited(0),
     )
     .updates
@@ -148,12 +163,92 @@ fn planned_statuses(
     gateway_api.chain(istio).collect()
 }
 
-fn status_of<'a>(
-    statuses: &'a HashMap<(String, String, String), Value>,
-    kind: &str,
-    namespace: &str,
-    name: &str,
-) -> &'a Value {
+/// Publishes translations and plans their status as the reconciler does.
+struct Publisher {
+    gate: CpPublicationGate,
+    config: ArcSwap<GatewayConfig>,
+    overlay: K8sOverlaySlot,
+    broadcasts: NamespaceBroadcasts,
+    dp_registry: DpNodeRegistry,
+    mesh_tx: broadcast::Sender<MeshConfigBroadcast>,
+    mesh_registry: MeshNodeRegistry,
+}
+
+impl Publisher {
+    fn new() -> Self {
+        let (mesh_tx, _) = broadcast::channel(64);
+        Self {
+            gate: CpPublicationGate::new(),
+            config: ArcSwap::from_pointee(GatewayConfig::default()),
+            overlay: empty_k8s_overlay_slot(),
+            broadcasts: NamespaceBroadcasts::new(64),
+            dp_registry: DpNodeRegistry::new(),
+            mesh_tx,
+            mesh_registry: MeshNodeRegistry::new(),
+        }
+    }
+
+    /// Reconcile `objects`, and `route` if there is one, a route proxy beside
+    /// theirs.
+    fn reconcile(&self, objects: &[K8sObject], route: Option<Proxy>) -> (K8sPublication, Statuses) {
+        let mut translation = translate(objects);
+        translation.config.proxies.extend(route);
+        let publication = publish_k8s_reconcile(
+            &self.gate,
+            &self.config,
+            &self.overlay,
+            &translation.config,
+            &BTreeSet::from(NAMESPACES.map(str::to_string)),
+            "team-a",
+            &self.broadcasts,
+            &self.dp_registry,
+            &CpScope::Set(HashSet::from(NAMESPACES.map(str::to_string))),
+            &self.mesh_tx,
+            &self.mesh_registry,
+            None,
+            None,
+        );
+        let reuse = StatusTranslationReuse::from_owned(translation, HashMap::new())
+            .with_held_namespaces(publication.held_namespaces.clone())
+            .with_held_virtual_services(publication.held_virtual_services.clone())
+            .with_held_listener_services(publication.held_listener_services.clone())
+            .with_refused_route_proxies(&publication.refused_route_proxies);
+        let statuses = plan(objects, &reuse);
+        (publication, statuses)
+    }
+
+    /// Replace the published proxies, as a change in the database can.
+    fn set_proxies(&self, proxies: Vec<Proxy>) {
+        let mut config = GatewayConfig::clone(&self.config.load());
+        config.proxies = proxies;
+        config.normalize_fields();
+        self.config.store(config.into());
+    }
+
+    fn serves_port(&self, namespace: &str, port: u16) -> bool {
+        self.config
+            .load()
+            .proxies
+            .iter()
+            .any(|proxy| proxy.namespace == namespace && proxy.listen_port == Some(port))
+    }
+}
+
+/// A proxy on `api.example.com/api`. Two of them cannot be in one namespace.
+fn api_proxy(id: &str, namespace: &str) -> Proxy {
+    serde_json::from_value(json!({
+        "id": id,
+        "namespace": namespace,
+        "hosts": ["api.example.com"],
+        "listen_path": "/api",
+        "backend_scheme": "http",
+        "backend_host": format!("{id}.backend"),
+        "backend_port": 8080,
+    }))
+    .expect("proxy fixture")
+}
+
+fn status_of<'a>(statuses: &'a Statuses, kind: &str, namespace: &str, name: &str) -> &'a Value {
     statuses
         .get(&(kind.to_string(), namespace.to_string(), name.to_string()))
         .unwrap_or_else(|| panic!("{kind} {namespace}/{name} gets a status: {statuses:?}"))
@@ -403,5 +498,178 @@ fn a_virtual_service_waits_on_every_namespace_its_routes_reach() {
             ("False", "NamespaceHeld")
         );
         assert!(message.contains("namespace \"team-a\""), "{message}");
+    }
+}
+
+/// The `edge` Gateway of `team-b`, for TCP routes of `team-a` on port 3306.
+fn database_gateway() -> K8sObject {
+    object(
+        ISTIO_API,
+        ISTIO_GATEWAY_KIND,
+        "team-b",
+        "edge",
+        json!({
+            "servers": [{
+                "port": {"number": 3306, "name": "tcp-db", "protocol": "TCP"},
+                "hosts": ["team-a/db.example.com"]
+            }]
+        }),
+    )
+}
+
+/// A VirtualService of `team-a` with one TCP route on port 3306.
+fn database_virtual_service(gateways: Value, export_to: Value) -> K8sObject {
+    object(
+        ISTIO_API,
+        "VirtualService",
+        "team-a",
+        "db",
+        json!({
+            "hosts": ["db.example.com"],
+            "gateways": gateways,
+            "exportTo": export_to,
+            "tcp": [{
+                "route": [{"destination": {"host": "mysql", "port": {"number": 3306}}}]
+            }]
+        }),
+    )
+}
+
+/// `(status, reason, message)` of the `FerrumAccepted` condition of that
+/// VirtualService.
+fn database_accepted(statuses: &Statuses) -> (&str, &str, &str) {
+    condition(
+        status_of(statuses, "VirtualService", "team-a", "db"),
+        "FerrumAccepted",
+    )
+}
+
+/// Established by code inspection: the namespace of a VirtualService counted as
+/// one it serves in, also when all of its routes are on a gateway elsewhere.
+#[test]
+fn a_virtual_service_does_not_wait_on_its_own_namespace_without_a_route_there() {
+    let objects = [
+        database_gateway(),
+        database_virtual_service(json!(["team-b/edge"]), json!(["team-b"])),
+    ];
+
+    let own = planned_statuses(&objects, &["team-a"]);
+    let (status, reason, _) = database_accepted(&own);
+    assert_eq!((status, reason), ("True", "Accepted"));
+
+    let served = planned_statuses(&objects, &["team-a", "team-b"]);
+    let (status, reason, message) = database_accepted(&served);
+    assert_eq!((status, reason), ("False", "NamespaceHeld"));
+    assert!(message.contains("namespace \"team-b\""), "{message}");
+}
+
+/// Established by code inspection: status knew only the namespaces the current
+/// VirtualService serves in, not the one where its removed route still ran.
+#[test]
+fn a_virtual_service_waits_while_a_held_namespace_serves_its_removed_route() {
+    let on_gateways = |gateways: Value| {
+        [
+            database_gateway(),
+            database_virtual_service(gateways, json!(["*"])),
+        ]
+    };
+    let publisher = Publisher::new();
+    publisher.set_proxies(vec![api_proxy("db-api", "team-b")]);
+
+    let (_, statuses) = publisher.reconcile(&on_gateways(json!(["mesh", "team-b/edge"])), None);
+    let (status, reason, _) = database_accepted(&statuses);
+    assert_eq!((status, reason), ("True", "Accepted"));
+    assert!(publisher.serves_port("team-b", 3306));
+
+    // The route leaves the gateway while `team-b` is held. The second reconcile
+    // reads the overlay the first one contained.
+    let mesh_only = on_gateways(json!(["mesh"]));
+    for _ in 0..2 {
+        let conflict = api_proxy("istio-vs-team-b-conflict-0", "team-b");
+        let (publication, statuses) = publisher.reconcile(&mesh_only, Some(conflict));
+        assert_eq!(
+            publication.held_namespaces,
+            BTreeSet::from(["team-b".to_string()])
+        );
+        assert!(publisher.serves_port("team-b", 3306));
+        let (status, reason, message) = database_accepted(&statuses);
+        assert_eq!((status, reason), ("False", "NamespaceHeld"));
+        assert!(message.contains("namespace \"team-b\""), "{message}");
+    }
+
+    let (publication, statuses) = publisher.reconcile(&mesh_only, None);
+    assert!(publication.held_namespaces.is_empty());
+    assert!(!publisher.serves_port("team-b", 3306));
+    let (status, reason, _) = database_accepted(&statuses);
+    assert_eq!((status, reason), ("True", "Accepted"));
+}
+
+/// Established by code inspection: a ListenerSet's ports are published in its
+/// own namespace, but its status followed only the parent Gateway's.
+#[test]
+fn a_listenerset_waits_when_its_new_ports_are_refused() {
+    let listener_set = |name: &str, ports: &[u16]| {
+        let listeners: Vec<Value> = ports
+            .iter()
+            .enumerate()
+            .map(|(index, port)| {
+                json!({"name": format!("http-{index}"), "port": port, "protocol": "HTTP"})
+            })
+            .collect();
+        object(
+            GATEWAY_API,
+            "ListenerSet",
+            "team-b",
+            name,
+            json!({
+                "parentRef": {
+                    "group": "gateway.networking.k8s.io",
+                    "kind": "Gateway",
+                    "namespace": "infra",
+                    "name": "edge"
+                },
+                "listeners": listeners
+            }),
+        )
+    };
+    let objects = |ports: &[u16]| {
+        [
+            gateway_class(),
+            gateway("infra"),
+            listener_set("extra", ports),
+            // Its name starts with that of the other one.
+            listener_set("extra-http", &[9090]),
+        ]
+    };
+    let route = || Some(api_proxy("istio-vs-team-a-api-0", "team-a"));
+
+    // `(new ports, whether data planes have the first listener as it is now)`
+    for (ports, first_is_live) in [(&[8082, 8083][..], false), (&[8081][..], true)] {
+        let publisher = Publisher::new();
+        let (_, statuses) = publisher.reconcile(&objects(&[8081, 8083]), route());
+        assert_programmed(status_of(&statuses, "ListenerSet", "team-b", "extra"));
+
+        // The route of `team-a` now collides with a proxy of the database, both
+        // as it is and as it was last accepted, so nothing is published.
+        publisher.set_proxies(vec![api_proxy("db-api", "team-a")]);
+        let (publication, statuses) = publisher.reconcile(&objects(ports), route());
+        assert!(publication.config.is_none());
+        assert_eq!(
+            publication.held_namespaces,
+            BTreeSet::from(["team-a".to_string(), "team-b".to_string()])
+        );
+
+        let changed = status_of(&statuses, "ListenerSet", "team-b", "extra");
+        assert_held(changed, "team-b");
+        if first_is_live {
+            assert_programmed(&changed["listeners"][0]);
+        } else {
+            assert_held(&changed["listeners"][0], "team-b");
+            assert_programmed(&changed["listeners"][1]);
+        }
+        let unchanged = status_of(&statuses, "ListenerSet", "team-b", "extra-http");
+        assert_programmed(unchanged);
+        assert_programmed(&unchanged["listeners"][0]);
+        assert_programmed(status_of(&statuses, "Gateway", "infra", "edge"));
     }
 }

@@ -34,6 +34,17 @@ impl Incoming {
     pub fn into_records(self) -> impl Iterator<Item = Record> {
         self.records.records.into_iter()
     }
+
+    /// What is left of this datagram without the records and messages that have been
+    /// handled.
+    pub fn into_pending(self) -> Option<Incoming> {
+        let mut records = self.records;
+        records.records.retain(|record| !record.is_handled());
+        for record in &mut records.records {
+            record.retain_handshakes(|handshake| !handshake.is_handled());
+        }
+        (!records.records.is_empty()).then_some(Incoming { records })
+    }
 }
 
 impl Incoming {

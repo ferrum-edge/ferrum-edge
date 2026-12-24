@@ -2950,6 +2950,11 @@ pub struct RequestContext {
     /// to the backend, not the client's deadline
     /// ([`Self::grpc_deadline_is_route_attempt_budget`]).
     pub(crate) grpc_route_attempt_deadline_at: Option<tokio::time::Instant>,
+    /// The mesh attempt whose outcome the handler is waiting for, so that the
+    /// terminal record of a request that is aborted meanwhile can name its
+    /// destination. Empty between attempts. Not visible to plugins and not
+    /// serialized.
+    pub(crate) mesh_attempt: crate::proxy::mesh_egress_observability::MeshAttempt,
     /// Once any `grpc_deadline` instance requests gateway-time subtraction,
     /// every later instance forwards the same remaining budget instead of
     /// subtracting receipt-to-hook elapsed time again.
@@ -4920,6 +4925,21 @@ impl RequestContext {
         self.mesh_label_projection_deferred = deferred;
     }
 
+    /// Start a dispatch attempt to `target`. The dispatch records in the returned
+    /// attempt, or through [`Self::mesh_attempt`], which connection takes the request.
+    pub(crate) fn begin_mesh_attempt(
+        &mut self,
+        target: Option<&Arc<crate::config::types::UpstreamTarget>>,
+    ) -> crate::proxy::mesh_egress_observability::MeshAttempt {
+        self.mesh_attempt = crate::proxy::mesh_egress_observability::MeshAttempt::to(target);
+        self.mesh_attempt.clone()
+    }
+
+    /// The attempt is over: a request that ends from here on is not its outcome.
+    pub(crate) fn end_mesh_attempt(&mut self) {
+        self.mesh_attempt = Default::default();
+    }
+
     /// Apply the gateway's outbound mesh-dispatch destination overlay
     /// (`mesh.destination.*` from the selected target's tags) to the typed
     /// label projection, matching the metadata keys an eager request carries.
@@ -5149,6 +5169,7 @@ impl RequestContext {
             route_attempt_timeout: None,
             grpc_route_attempt_timeout: None,
             grpc_route_attempt_deadline_at: None,
+            mesh_attempt: Default::default(),
             grpc_deadline_header_is_remaining: false,
             gateway_deadline_response_selected: false,
             charged_backend_deadline_terminal: false,
@@ -7024,6 +7045,7 @@ impl RequestContext {
             route_attempt_timeout: self.route_attempt_timeout,
             grpc_route_attempt_timeout: self.grpc_route_attempt_timeout,
             grpc_route_attempt_deadline_at: self.grpc_route_attempt_deadline_at,
+            mesh_attempt: self.mesh_attempt.clone(),
             grpc_deadline_header_is_remaining: self.grpc_deadline_header_is_remaining,
             gateway_deadline_response_selected: self.gateway_deadline_response_selected,
             charged_backend_deadline_terminal: self.charged_backend_deadline_terminal,

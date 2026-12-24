@@ -1987,6 +1987,157 @@ async fn assert_transaction_precondition(db: &dyn DatabaseBackend) {
     );
 }
 
+/// The store checks the replacement itself, whatever its caller has checked.
+async fn assert_conditional_restore_checks_plugin_attachments(db: &dyn DatabaseBackend) {
+    use ferrum_edge::config::db_backend::{
+        AtomicBatchGraph, BatchConfigWriteMode, ConditionalNamespaceRestore,
+        NamespaceConfigAdmissionLeaseRef,
+    };
+    use ferrum_edge::config::types::{PluginConfig, Proxy};
+
+    let namespace = format!("attachment-{}", uuid::Uuid::new_v4());
+    let digest = async || {
+        db.load_conditional_namespace_snapshot(&namespace)
+            .await
+            .unwrap()
+            .digest()
+            .unwrap()
+    };
+    let http_proxy = |plugins: Value| -> Proxy {
+        serde_json::from_value(json!({
+            "namespace": namespace,
+            "id": "web",
+            "listen_path": "/web",
+            "backend_scheme": "http",
+            "backend_host": "backend.internal",
+            "backend_port": 8080,
+            "plugins": plugins,
+        }))
+        .unwrap()
+    };
+    let plugin = |fields: Value| -> PluginConfig {
+        let mut plugin = json!({"namespace": namespace, "id": "limit", "enabled": true});
+        let fields = fields.as_object().unwrap().clone();
+        plugin.as_object_mut().unwrap().extend(fields);
+        serde_json::from_value(plugin).unwrap()
+    };
+    let listed = json!([{"plugin_config_id": "limit"}]);
+    let udp_limit = json!({"datagrams_per_second": 100});
+
+    let owner = uuid::Uuid::new_v4().to_string();
+    let generation = db
+        .try_acquire_namespace_config_admission_lease(&namespace, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    let empty = digest().await;
+    // `udp_rate_limiting` has no effect on an HTTP proxy, listed or implied.
+    for (proxy, plugin, is_accepted) in [
+        (
+            http_proxy(listed.clone()),
+            plugin(json!({
+                "plugin_name": "udp_rate_limiting", "scope": "proxy_group", "config": udp_limit,
+            })),
+            false,
+        ),
+        (
+            http_proxy(json!([])),
+            plugin(json!({
+                "plugin_name": "udp_rate_limiting", "scope": "proxy", "proxy_id": "web",
+                "config": udp_limit,
+            })),
+            false,
+        ),
+        (
+            http_proxy(listed),
+            plugin(json!({
+                "plugin_name": "cors", "scope": "proxy_group",
+                "config": {"allowed_origins": ["https://app.example.com"]},
+            })),
+            true,
+        ),
+    ] {
+        let restore = ConditionalNamespaceRestore {
+            graph: AtomicBatchGraph {
+                namespace: &namespace,
+                consumers: &[],
+                upstreams: &[],
+                proxies: std::slice::from_ref(&proxy),
+                plugin_configs: std::slice::from_ref(&plugin),
+                admission_lease: Some(NamespaceConfigAdmissionLeaseRef {
+                    owner: &owner,
+                    generation,
+                }),
+            },
+            expected: empty,
+            api_specs: &[],
+            gateway_trust_bundles: None,
+            namespace_registry: None,
+        };
+        let restored = db
+            .restore_namespace_conditionally(&restore, &BatchConfigWriteMode::Admission)
+            .await;
+        let scope = &plugin.scope;
+        if is_accepted {
+            restored.expect("a plugin that applies to the proxy is restored");
+            assert_ne!(digest().await, empty);
+        } else {
+            let error = restored.expect_err("the attachment must be refused");
+            assert!(
+                format!("{error:#}").contains("udp_rate_limiting"),
+                "{scope:?}: {error:#}"
+            );
+            assert_eq!(digest().await, empty, "{scope:?}: nothing is stored");
+        }
+    }
+    assert!(
+        db.release_namespace_config_admission_lease(&namespace, &owner)
+            .await
+            .unwrap()
+    );
+}
+
+/// Whatever the server's SQL mode, MySQL must refuse a value that is too long for
+/// its column instead of cutting it: the cut row could not be read again.
+async fn assert_mysql_refuses_values_too_long_for_a_column(db: &DatabaseStore, url: &str) {
+    use ferrum_edge::config::types::Proxy;
+    use sqlx::{Connection, Executor, Row};
+
+    let mut connection = sqlx::AnyConnection::connect(url).await.unwrap();
+    connection
+        .execute("SET SESSION sql_mode = ''")
+        .await
+        .unwrap();
+    connection
+        .execute(ferrum_edge::_test_support::MYSQL_STRICT_MODE_SQL)
+        .await
+        .unwrap();
+    let mode: String = connection
+        .fetch_one("SELECT CAST(@@SESSION.sql_mode AS CHAR) AS mode")
+        .await
+        .unwrap()
+        .get("mode");
+    assert!(mode.contains("STRICT_TRANS_TABLES"), "{mode}");
+    connection.close().await.unwrap();
+
+    let namespace = format!("too-long-{}", uuid::Uuid::new_v4());
+    let proxy: Proxy = serde_json::from_value(json!({
+        "namespace": namespace,
+        "id": "p1",
+        "listen_path": "/p1",
+        "backend_scheme": "http",
+        "backend_host": "backend.internal",
+        "backend_port": 8080,
+        // More than the 65,535 bytes of a TEXT column.
+        "allowed_methods": vec!["GET"; 11_000],
+    }))
+    .unwrap();
+    db.create_proxy(&proxy)
+        .await
+        .expect_err("the value does not fit its column");
+    assert!(db.get_proxy(&namespace, "p1").await.unwrap().is_none());
+}
+
 /// Batch admission validates the graph the batch commits, including each
 /// proxy-scoped config's implied association with its `proxy_id` (issue
 /// #6070). A proxy-scoped policy whose target proxy does not list it is still
@@ -2314,6 +2465,7 @@ async fn sqlite_conditional_restore_checks_state_and_lease_inside_the_transactio
     assert_transaction_precondition(db.as_ref()).await;
     assert_batch_proxy_scoped_plugin_association_parity(db.as_ref()).await;
     assert_batch_admission_sees_implied_proxy_associations(db.as_ref()).await;
+    assert_conditional_restore_checks_plugin_attachments(db.as_ref()).await;
     assert_sql_deployment_raw_preservation(db.clone(), "sqlite", &url).await;
     assert_deployment_mutation_contract(db.clone()).await;
     assert_deployment_cancellation_and_live_ack(db.clone()).await;
@@ -3323,6 +3475,7 @@ async fn mongo_replica_set_conditional_restore_checks_state_and_lease_in_transac
     assert_transaction_precondition(&db).await;
     assert_batch_proxy_scoped_plugin_association_parity(&db).await;
     assert_batch_admission_sees_implied_proxy_associations(&db).await;
+    assert_conditional_restore_checks_plugin_attachments(&db).await;
     let db = Arc::new(db);
     crate::integration::admin_plugin_graph_scope_tests::assert_policy_neighborhood_matches_restricted_graph(
         db.as_ref(),
@@ -3475,6 +3628,7 @@ async fn postgres_conditional_restore_checks_state_and_lease_in_transaction() {
     assert_transaction_precondition(&db).await;
     assert_batch_proxy_scoped_plugin_association_parity(&db).await;
     assert_batch_admission_sees_implied_proxy_associations(&db).await;
+    assert_conditional_restore_checks_plugin_attachments(&db).await;
     let db = Arc::new(db);
     assert_sql_deployment_raw_preservation(db.clone(), "postgres", &url).await;
     crate::integration::consumer_delta_quarantine_tests::assert_consumer_delta_quarantine_contract(
@@ -3523,6 +3677,8 @@ async fn mysql_conditional_restore_checks_state_and_lease_in_transaction() {
     assert_transaction_precondition(&db).await;
     assert_batch_proxy_scoped_plugin_association_parity(&db).await;
     assert_batch_admission_sees_implied_proxy_associations(&db).await;
+    assert_conditional_restore_checks_plugin_attachments(&db).await;
+    assert_mysql_refuses_values_too_long_for_a_column(&db, &url).await;
     let db = Arc::new(db);
     assert_sql_deployment_raw_preservation(db.clone(), "mysql", &url).await;
     crate::integration::consumer_delta_quarantine_tests::assert_consumer_delta_quarantine_contract(

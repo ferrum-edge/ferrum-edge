@@ -30,9 +30,10 @@ use super::utils::ai_request_schemas::{
 };
 use super::utils::ai_response_shapes::{
     JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField, RecordTextAssembler,
-    annotation_lines, cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
-    is_responses_event, looks_like_json, parse_json_records, response_error_message,
-    stream_frame_array, strip_json_bom, visit_message_side_texts, visit_output_item_fields,
+    cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
+    is_responses_event, looks_like_json, parse_json_records, part_annotations,
+    response_error_message, stream_frame_array, strip_json_bom, visit_annotation_texts,
+    visit_message_side_texts, visit_output_item_fields,
 };
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
@@ -4476,6 +4477,11 @@ fn extract_sse_frame_segments<'a>(
         .response_json_paths
         .iter()
         .any(|path| path == "$.output[*].content[*].text" || path == "$.output_text");
+    // As in a buffered document, only this path reads why a response failed.
+    let reads_error_message = extraction
+        .response_json_paths
+        .iter()
+        .any(|path| path == "$.output_text");
     let mut seen: HashSet<(SseTextKind, Cow<'a, str>)> = HashSet::new();
     for (index, frame) in frames.enumerate() {
         let prefix = format!("sse[{index}]");
@@ -4493,6 +4499,9 @@ fn extract_sse_frame_segments<'a>(
             );
         }
         visit_finished_texts(frame, &mut |finished| {
+            if finished.is_error_message() && !reads_error_message {
+                return;
+            }
             if known.contains(finished.kind, &finished.text)
                 || !seen.insert((finished.kind, finished.text.clone()))
             {
@@ -8683,33 +8692,41 @@ fn extract_output_item_fields(
     }
 }
 
-/// Push the sources that each Responses-API content part cites, as one text per
-/// part. They come from a tool that the provider ran, not from the model.
+/// Push the sources that a Responses API answer cites. They come from a tool
+/// that the provider ran, not from the model.
+///
+/// Each is a text of its own, as in a stream: two titles side by side say nothing
+/// together. A long answer cites the same few sources again and again, so a text
+/// is pushed only where it is cited first.
 fn extract_output_annotations(
     json: &Value,
     direction: Direction,
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
+    let mut seen: HashSet<&str> = HashSet::new();
     let output = json.get("output").and_then(Value::as_array);
     for (output_index, item) in output.into_iter().flatten().enumerate() {
         let parts = item.get("content").and_then(Value::as_array);
         for (part_index, part) in parts.into_iter().flatten().enumerate() {
-            let sources = annotation_lines(part);
-            if sources.is_empty() {
-                continue;
+            for (index, annotation) in part_annotations(part).iter().enumerate() {
+                visit_annotation_texts(annotation, &mut |member, text| {
+                    if !seen.insert(text) {
+                        return;
+                    }
+                    let path = format!(
+                        "$.output[{output_index}].content[{part_index}].annotations[{index}].{member}"
+                    );
+                    push_segment(
+                        direction,
+                        SegmentKind::GenericText,
+                        Some("assistant".to_string()),
+                        Some(prefixed_json_path(prefix, path)),
+                        text,
+                        segments,
+                    );
+                });
             }
-            push_segment(
-                direction,
-                SegmentKind::GenericText,
-                Some("assistant".to_string()),
-                Some(prefixed_json_path(
-                    prefix,
-                    format!("$.output[{output_index}].content[{part_index}].annotations"),
-                )),
-                &sources,
-                segments,
-            );
         }
     }
 }

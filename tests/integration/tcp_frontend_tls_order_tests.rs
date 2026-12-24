@@ -347,6 +347,7 @@ async fn try_spawn_tcp_tls_gateway(
             proxy_id: PROXY_ID.to_string(),
             proxy_namespace: ferrum_edge::config::types::default_namespace(),
             config: config_swap,
+            backend_tls_proxy: None,
             dns_cache: DnsCache::new(DnsConfig::default()),
             request_epoch,
             health_checker: Arc::new(ferrum_edge::health_check::HealthChecker::new()),

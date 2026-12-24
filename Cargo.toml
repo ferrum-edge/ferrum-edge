@@ -712,11 +712,12 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # uses the upstream API as proposed in the PR, so it stays intact.
 # See `docs/upstream-reqwest-patches/001-per-request-connect-timeout/README.md`.
 #
-# We also carry a vendored copy of h3 0.0.9 with four Ferrum patches that the
+# We also carry a vendored copy of h3 0.0.9 with five Ferrum patches that the
 # release does not contain: 002 matches registered Extended CONNECT
 # `:protocol` tokens case-insensitively (RFC 9110 section 7.8), 003 adds
-# `peek_recv_trailers()`, 004 adds the `SendStreamStopped` watch, and 005 adds
-# the configurable `max_buffered_frame_len` ceiling production installs. Patches
+# `peek_recv_trailers()`, 004 adds the `SendStreamStopped` watch, 005 adds
+# the configurable `max_buffered_frame_len` ceiling production installs, and 007
+# skips empty DATA frames, with a limit per poll. Patches
 # 001 (frame drain on QUIC close) and 006 (malformed header sections) shipped in
 # h3 0.0.9 and are retired under `docs/upstream-h3-patches/_retired/`.
 #

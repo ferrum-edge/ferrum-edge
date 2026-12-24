@@ -842,6 +842,14 @@ pub(crate) fn lock_wait_timeout_sql(timeout_seconds: u64, is_mysql: bool) -> Opt
     ))
 }
 
+/// Add strict mode to a MySQL session, next to the modes it already has.
+///
+/// Without it, which is a server setting, MySQL cuts a value that is too long for
+/// its column and only warns. A cut JSON column cannot be read back, so one accepted
+/// write would keep every later load of its namespace from succeeding.
+pub(crate) const MYSQL_STRICT_MODE_SQL: &str =
+    "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',STRICT_TRANS_TABLES')";
+
 /// Build the `SET` SQL for per-statement timeouts, or `None` when disabled.
 ///
 /// Returns:
@@ -1601,24 +1609,45 @@ impl DatabaseStore {
         let name_placeholders = std::iter::repeat_n("?", names.len())
             .collect::<Vec<_>>()
             .join(", ");
-        // `plugin_name` compares byte for byte on every dialect (`_bin` on
-        // MySQL) and is never normalized, so this matches the Rust predicate.
-        let sql = self.q(&format!(
-            "SELECT * FROM plugin_configs WHERE namespace = ? AND plugin_name IN ({name_placeholders})"
-        ));
-        let mut query = sqlx::query(&sql).bind(namespace);
-        for name in names {
-            query = query.bind(name);
-        }
-        for row in query.fetch_all(&mut **tx).await? {
-            let plugin = row_to_plugin_config(&row).map_err(|error| {
-                purpose.map_row_error("plugin_config", row.try_get("id").ok(), error)
-            })?;
-            if matters(&plugin) {
-                return Ok(true);
+        let mut last_id: Option<String> = None;
+
+        // One page is usually enough: the first config that matters ends the search.
+        loop {
+            let after_last_id = if last_id.is_some() { "AND id > ? " } else { "" };
+            // `plugin_name` compares byte for byte on every dialect (`_bin` on
+            // MySQL) and is never normalized, so this matches the Rust predicate.
+            let sql = self.q(&format!(
+                "SELECT * FROM plugin_configs WHERE namespace = ? \
+                 AND plugin_name IN ({name_placeholders}) {after_last_id}ORDER BY id LIMIT ?"
+            ));
+            let mut query = sqlx::query(&sql).bind(namespace);
+            for name in &names {
+                query = query.bind(*name);
+            }
+            if let Some(last_id) = last_id.as_deref() {
+                query = query.bind(last_id);
+            }
+            let rows: Vec<AnyRow> = query
+                .bind(self.full_load_page_size)
+                .fetch_all(&mut **tx)
+                .await?;
+            let fetched = rows.len();
+            for row in rows {
+                let id: String = row.try_get("id").map_err(|error| {
+                    purpose.map_row_error("plugin_config", None, anyhow::Error::new(error))
+                })?;
+                let plugin = row_to_plugin_config(&row).map_err(|error| {
+                    purpose.map_row_error("plugin_config", Some(id.clone()), error)
+                })?;
+                if matters(&plugin) {
+                    return Ok(true);
+                }
+                last_id = Some(id);
+            }
+            if (fetched as i64) < self.full_load_page_size {
+                return Ok(false);
             }
         }
-        Ok(false)
     }
 
     /// Load the proxy/plugin policy graph once while the caller holds the
@@ -2107,6 +2136,9 @@ impl DatabaseStore {
                         // with SQLITE_BUSY. 5 000 ms gives the WAL writer time to
                         // finish before returning an error.
                         conn.execute("PRAGMA busy_timeout = 5000").await?;
+                    }
+                    if is_mysql {
+                        conn.execute(MYSQL_STRICT_MODE_SQL).await?;
                     }
                     // Set per-statement timeout on network databases to prevent
                     // runaway queries from holding connections indefinitely.

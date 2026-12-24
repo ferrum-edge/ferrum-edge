@@ -1604,29 +1604,34 @@ pub const VIRTUAL_SERVICE_CROSS_NAMESPACE_DESTINATIONS_NOTE: &str = "cross-names
      data plane that cannot route one does not receive the route, leaving plain Service routing \
      for that host where it already exists";
 
-/// The first namespace this VirtualService's routes serve in that the
-/// publication gate held back: its own, or that of a gateway its L4 routes
-/// name and that serves them.
+/// The first namespace the publication gate held back in which this
+/// VirtualService's routes should serve, or still do as they were last accepted:
+/// its own, or that of a gateway its L4 routes name or named.
 fn virtual_service_held_namespace<'a>(
-    object: &'a K8sObject,
+    object: &K8sObject,
     reuse: &'a StatusTranslationReuse,
 ) -> Option<&'a str> {
     let held = &reuse.held_namespaces;
     if held.is_empty() {
         return None;
     }
-    let own = object.metadata.namespace.as_str();
-    if held.contains(own) {
-        return Some(own);
-    }
-    reuse
+    let key = K8sResourceKey::from_object(object);
+    let current = reuse
         .translation
-        .virtual_service_projected_namespaces
-        .get(&K8sResourceKey::from_object(object))
-        .into_iter()
-        .flatten()
+        .config
+        .k8s_granted_references
+        .virtual_services();
+    let serves_in = |namespace: &str| {
+        [current, &reuse.held_virtual_services]
+            .into_iter()
+            .filter_map(|virtual_services| virtual_services.get(namespace))
+            .any(|names| names.contains(&key))
+    };
+    let own = held.get(object.metadata.namespace.as_str());
+    own.into_iter()
+        .chain(held)
         .map(String::as_str)
-        .find(|namespace| held.contains(*namespace))
+        .find(|namespace| serves_in(namespace))
 }
 
 /// Why published configuration does not serve this VirtualService as it was

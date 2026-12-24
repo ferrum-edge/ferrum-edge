@@ -100,7 +100,7 @@ an uncommon DTLS library, against 1.3.0 before the upgrade.
 | An HTTP/3 CORS preflight with a body behind an empty DATA frame gets `403` on a route with `grpc_method_router` (#8236) **Breaking.** In 1.2.1 the `cors` plugin answered it. | a client that is not a browser sends a body with its preflight over HTTP/3 | Send the preflight without a body |
 | A DTLS 1.2 backend must pick a key exchange group that the gateway offered **Breaking.** | the backend ignores the offered groups and picks another one, for example `secp384r1` with the default `FERRUM_TLS_KEY_EXCHANGE_GROUPS` (`X25519,secp256r1`). The handshake then does not complete | Fix the backend, or add its group to `FERRUM_TLS_KEY_EXCHANGE_GROUPS`, which applies to TLS as well |
 | A malformed DTLS handshake message is dropped **Breaking.** This covers extra bytes at the end of a message and an empty or malformed list in an extension that the gateway reads, such as `supported_groups`, `ec_point_formats` or `use_srtp`. 1.2.1 ignored both. | a DTLS client or backend sends such messages. The handshake then does not complete | Update or fix the DTLS library of the peer |
-| `Content-Length` next to `Transfer-Encoding` is dropped from an HTTP/1.1 backend's response | a client or a response plugin reads the `Content-Length` of a chunked response | Let the backend send only one of the two |
+| `Content-Length` next to `Transfer-Encoding` is dropped from an HTTP/1.1 backend's response | a client or a response plugin reads the `Content-Length` of such a response | Let the backend send only one of the two |
 | [Connections that a backend closes before the request is sent](#connections-closed-before-the-request-is-sent) have the class `connection_pool_error`, and `retry_on_connect_failure` applies | you alert on `connection_closed` or `connection_reset`, or use retries | Add `connection_pool_error` to the alerts |
 | [Control planes broadcast admin writes soon](#control-planes-broadcast-admin-writes-soon) | you create resources that belong together in several requests, or load many resources one by one | Use one `POST /batch` or API spec, or `?apply=async` |
 | `POST /batch` with a `udp_rate_limiting` plugin config answers `409` when the namespace already holds an invalid `udp_rate_limiting` attachment **Breaking.** It is a `400`, as before, when the first check already sees the attachment, for example because the batch also writes a `global` plugin config | the plugin is attached to a TCP or HTTP proxy in the database, for example after a direct edit | `validate --backup` finds the attachment. Attach the plugin to UDP or DTLS proxies only, or remove it |
@@ -162,8 +162,8 @@ for the other writes that wait for the tick.
 
 ### Verified JWT claims stay in memory
 
-`jwks_auth` no longer repeats the signature check for a token that it has already
-verified twice. This is on by default. What is accepted does not change: expiry,
+`jwks_auth` no longer repeats the signature check for a token that is used
+repeatedly. This is on by default. What is accepted does not change: expiry,
 key rotation and withdrawal, scopes, roles, the certificate binding and the DPoP
 proof still apply to every request.
 
@@ -234,11 +234,11 @@ These fixes change a limit or a default. Apart from
 
 | Change | You are affected if | What to do |
 |---|---|---|
-| The sample `docker-compose.yml` publishes the control plane's gRPC port `50051` on `127.0.0.1` only. 1.2.0 published it on every host interface. | you run the `cp-dp` profile of the sample and a data plane on another host connects to that port | Configure TLS on the control plane and publish the port explicitly |
-| `FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS=0` no longer means that connecting has no limit. It removes only the separate TCP limit. The whole connection (name resolution, TCP, TLS, HTTP/2) is limited to 20 seconds, or to the value plus 10 seconds when that is longer. | you set `0`, or connecting to the mesh control plane over `xds` or `stock_xds` takes longer than 20 seconds | Set the value to the longest connect time you expect; the limit is then 10 seconds longer |
+| The sample `docker-compose.yml` publishes the control plane's gRPC port `50051` on `127.0.0.1` only. 1.2.0 published it on every host interface. | you run the `cp-dp` profile of the sample and a data plane on another host connects to that port | Configure [TLS on the control plane](cp_dp_mode.md) and publish the port explicitly. The control plane has one listener, so also change the URL of every data plane to `https://`, both of the sample's included, with a name the certificate covers and, if needed, the CA to trust |
+| `FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS=0` no longer means that connecting has no limit. It removes only the separate TCP limit. The whole connection (name resolution, TCP, TLS, sending the HTTP/2 preface) is limited to 20 seconds, or to the value plus 10 seconds when that is longer. | you set `0`, or connecting to the mesh control plane over `xds` or `stock_xds` takes longer than 20 seconds | Set the value to the longest connect time you expect; the limit is then 10 seconds longer |
 | A native `MeshSubscribe` connection is limited to 20 seconds in the same way. | connecting to the control plane takes longer than that | Check the network path and the control plane |
 | A data plane waits at most 30 seconds, not 150, for the control plane's answer to `Subscribe`. The control plane builds the snapshot before it answers; the transfer is not part of the limit. | your control plane needs longer than 30 seconds to build a snapshot. The data plane then logs `ConfigSync Subscribe was not answered within 30s`, retries and fails over, and keeps serving its last configuration | Check the load on the control plane |
-| A SPIRE agent has 60 seconds to send its first message on a stream, and an open stream ends when the agent does not answer a keepalive (sent every 330 seconds, 20 seconds to answer). Before, neither had a limit. | you use SPIRE and the agent stalls or needs longer than that. Ferrum now logs the failure, increments `ferrum_mesh_cert_rotation_failures_total`, sets `ferrum_mesh_ca_health` to `0` and reconnects; the current SVID keeps serving | Check the SPIRE agent. An alert on these metrics can now fire where 1.2.0 reported nothing |
+| A SPIRE agent has 60 seconds to send its first message on a stream, and an open stream ends when the agent does not answer a keepalive (sent every 330 seconds, 20 seconds to answer). Before, neither had a limit. | you use SPIRE and the agent stalls or needs longer than that. Ferrum now logs the failure, increments `ferrum_mesh_cert_rotation_failures_total`, sets `ferrum_mesh_ca_health` to `0` and reconnects; the current SVID keeps serving. At startup the first SVID must still arrive within 30 seconds, as before | Check the SPIRE agent. An alert on these metrics can now fire where 1.2.0 reported nothing |
 
 The other fix needs no action: a request that is handed to an HTTP/2 connection
 while that connection closes now fails at once instead of waiting for a timeout.
@@ -288,7 +288,10 @@ every such value, how to find it and how to fix it.
 - **Rolling back to 1.1.1:** The database needs no change. First remove
   configuration that 1.1.1 does not know, for example the `jwks_auth` provider keys
   `allow_id_tokens`, `required_token_types` and `required_claims`. Roll back every
-  CP and DP together. On nodes with eBPF capture, follow
+  CP and DP together. A 1.1.1 data plane does not start without
+  `FERRUM_ADMIN_JWT_SECRET`: if you removed it, first give every data plane a random
+  value of at least 32 characters that no control plane uses. On nodes with eBPF
+  capture, follow
   [Downgrading below this release](#ebpf-node-agent-per-pod-capture-and-guard-survive-the-node-agent).
 
 ### At a glance
@@ -318,7 +321,7 @@ other rows are described in the [changelog](../CHANGELOG.md#120---2026-12-22).
 |---|---|---|
 | `jwks_auth` refuses OpenID Connect ID tokens **Breaking.** | clients send ID tokens as API credentials | Send access tokens, or set `providers[].allow_id_tokens: true`. Data planes on 1.1.1 refuse the new keys, so add them after the upgrade |
 | Data planes need no admin secret | your data planes hold the control plane's `FERRUM_ADMIN_JWT_SECRET` | Remove it from every data plane, then rotate it on every control plane replica |
-| `redis_key_prefix` must stay inside the namespace | namespace-bounded operators configure Redis-backed plugins | Use a prefix that starts with the namespace; review the stored prefixes after the upgrade |
+| `redis_key_prefix` must stay inside the namespace | namespace-bounded operators configure Redis-backed plugins | Omit the key, or set it to the namespace or to a value that starts with `<namespace>:`; review the stored prefixes after the upgrade |
 | [mTLS listeners do not resume sessions](#mtls-listeners-do-a-full-handshake-on-every-connection) | clients present certificates and open many short connections | Keep connections open; renew client certificates before they expire |
 | [Backend sessions end with the certificate](#backend-tls-sessions-end-with-the-server-certificate) | a backend serves an expired certificate | Renew it before the upgrade |
 | Gateway `spec.tls.frontend` validation is refused **Breaking.** | a Gateway sets `spec.tls.frontend` with a `validation` block | Remove the block (the listener then checks no client certificate), or use the gateway-wide client CA options in [frontend_tls.md](frontend_tls.md) |
@@ -354,7 +357,7 @@ other rows are described in the [changelog](../CHANGELOG.md#120---2026-12-22).
 | gRPC-Web framing from a backend ends in `INTERNAL` | a backend behind `grpc_web` answers native gRPC with gRPC-Web frames | Let the backend answer in native gRPC |
 | Oversized headers to HTTP/3 backends answer `431` | you alert on `error_class` | Add `request_header_too_large` |
 | Chargeback `received_at` is a string (#7643) | you read the sink's rows or spool files yourself | Accept a decimal string of seconds; drain old spool files as the plugin documentation describes |
-| Chargeback `spool.dir` is checked (#7660) | `spool.dir` starts with `.` or contains `..` | Use an absolute path or a plain relative path |
+| Chargeback `spool.dir` is checked (#7660) | `spool.dir` starts with `./`, or has a `..` component, also in an absolute path | Remove the leading `./` and write the path without `..` |
 | Query string in `clickhouse.url` is deprecated (#7660) | your `clickhouse.url` has `?` or `#` | Move the settings to `clickhouse.insert_query_params` |
 | Custom plugins | you build custom plugins | Rebuild against 1.2.0. A new warning at startup names each request-phase plugin that gRPC or WebSocket requests skip; see [CUSTOM_PLUGINS.md](../CUSTOM_PLUGINS.md) |
 
@@ -399,7 +402,7 @@ other rows are described in the [changelog](../CHANGELOG.md#120---2026-12-22).
 
 | Change | You are affected if | What to do |
 |---|---|---|
-| [Conflicting routes are refused](#conflicting-kubernetes-routes-are-refused-instead-of-published-8052) **Breaking.** | two routes claim one host and path, or one port | After the upgrade look for `Accepted=False` and `FerrumAccepted=False`; separate the routes |
+| [Conflicting routes are refused](#conflicting-kubernetes-routes-are-refused-instead-of-published-8052) **Breaking.** | two routes claim one host and path, or one port | After the upgrade look for `Accepted=False` and `FerrumAccepted=False`, and for `Conflicted=True` on TCPRoutes and UDPRoutes; separate the routes |
 | [Oversized routes are refused one by one](#per-route-admission-for-oversized-kubernetes-route-expansions-and-dispatch-configs) | a route has more than 1000 targets, a path above 500 bytes, or very many rules | Split the route |
 | [Routes with invalid values are refused one by one](#kubernetes-routes-with-values-the-data-plane-refuses-are-refused-one-by-one) | a redirect, rewrite, CORS or header filter has an unusual value | Correct the value the condition names |
 | [Status `NamespaceHeld`](#kubernetes-status-reports-a-namespace-the-controller-did-not-publish-8102) | automation waits for `Programmed` or `FerrumAccepted` | Fix the resource named in the control plane's log |
@@ -429,7 +432,7 @@ other rows are described in the [changelog](../CHANGELOG.md#120---2026-12-22).
 | [ServiceWaypoint bindings need a class](#servicewaypoint-bindings-without-a-class-refuse-enforcing-gatewayclass-policies) | an enforcing policy targets a `GatewayClass` | Record the class on each binding before you upgrade the control plane |
 | [TCP and TLS routes stay in their namespace](#tcp-and-tls-virtualservice-routes-apply-in-their-own-namespace) **Breaking.** | a VirtualService with `tcp[]` or `tls[]` serves clients in other namespaces | Add a VirtualService in each client namespace |
 | [The Istio Gateway decides about TCP and TLS routes](#an-istio-gateway-decides-which-tcp-and-tls-routes-its-data-planes-serve) **Breaking.** | `tcp[]` or `tls[]` routes name a gateway | Declare the port and hosts in the Gateway; extend self-managed RBAC first |
-| [The oldest ServiceEntry owns a host](#the-oldest-serviceentry-supplies-a-contested-external-host) | namespaces declare the same external host | Keep one entry per host, or restrict `exportTo` |
+| [One ServiceEntry owns a host](#the-oldest-serviceentry-supplies-a-contested-external-host): the gateway's namespace first, then the root namespace, then the oldest | namespaces declare the same external host | Keep one entry per host, or restrict `exportTo` |
 | [Trust-domain aliases form one set](#trust-domain-aliases-apply-only-between-equivalent-trust-domains) | you set `FERRUM_MESH_TRUST_DOMAIN_ALIASES` | List every trust domain of your own mesh |
 | [Mesh DNS keeps names in their namespace](#mesh-dns-answers-a-services-name-only-from-its-own-namespace) | a ServiceEntry declares a cluster name of another namespace | Declare it in that namespace or in the mesh root namespace |
 | [Invalid mesh objects are refused one by one](#invalid-mesh-objects-are-refused-one-by-one) | you use Istio resources | After the upgrade look for `FerrumAccepted=False` |
@@ -598,7 +601,12 @@ switch first and upgrade afterwards:
 3. Remove the password from every URL, and unset `PGPASSWORD`. Changing
    `FERRUM_DB_URL` changes the destination that spooled audit records are bound
    to, so let the audit spool drain before the restart.
-4. Run the new binary's `ferrum-edge validate` with the production settings, in
+4. For PostgreSQL, remove every line that matches one of the URLs, wildcard lines
+   included, from the password file that `PGPASSFILE` names **and** from
+   `.pgpass` in the home directory of the gateway's account. The driver reads the
+   second file when the first has no match, and it uses either only when nothing
+   else sets a password, so a line that was not used before can take effect now.
+5. Run the new binary's `ferrum-edge validate` with the production settings, in
    the gateway's own environment, so that it sees the same environment variables
    and password file.
 
@@ -2054,7 +2062,9 @@ reports the refusal in its status, and the namespace's data planes apply
 changes again.
 
 **How to check.** Look for VirtualServices and routes that report
-`FerrumAccepted=False` or `Accepted=False` after the upgrade, and for CP
+`FerrumAccepted=False` or `Accepted=False` after the upgrade, for TCPRoutes and
+UDPRoutes that report `Conflicted=True` (they can stay `Accepted=True`; one that
+lost all its listeners also has `Programmed=False` / `Conflicted`), and for CP
 errors containing `Kubernetes configuration rejected for namespace`.
 
 **How to fix.** Give the newer resource a distinct host, path or port, merge
@@ -2161,7 +2171,9 @@ were programmed. Now, for as long as the namespace is held:
 
 - Gateway API routes, Gateways, listeners and ListenerSets served from it
   report `Programmed=False` with reason `NamespaceHeld`. `Accepted` stays
-  `True`.
+  `True`. While the Service named by
+  `FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAME` has no ready endpoint, a
+  Gateway, listener or ListenerSet reports `DataPlaneNotReady` instead.
 - A VirtualService that serves in it reports `FerrumAccepted=False` with
   reason `NamespaceHeld`.
 

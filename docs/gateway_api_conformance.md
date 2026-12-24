@@ -1254,8 +1254,10 @@ status.
 
 `Programmed=True` on a Gateway is additionally gated on the serving data-plane
 Service having a ready EndpointSlice endpoint when
-`FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAMESPACE`/`_NAME` are set; otherwise it
-reflects translation/materialization only. Route programming uses the typed
+`FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAMESPACE`/`_NAME` are set. Until then the
+reason is `DataPlaneNotReady`. With such an endpoint, or without the setting, it is
+`False` with reason `NamespaceHeld` while the controller does not publish the
+Gateway's namespace. Route programming uses the typed
 route-to-parent materialization records emitted alongside proxy generation; it
 does not reconstruct source routes from proxy ID strings.
 

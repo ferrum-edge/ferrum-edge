@@ -29,16 +29,103 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a failed response, but not the `message` of the `error` event with which a
   stream can break off. The firewall reads it through `$.output_text`, and
   `max_completion_length` does not count it.
+- **MySQL sessions use strict mode.** With a server that does not set it, MySQL
+  cut a value that is too long for its column and only warned. A cut JSON column
+  cannot be read back, so one accepted write kept every later load of its
+  namespace from succeeding. Such a write now fails and stores nothing.
+  **Breaking** if you relied on the cut: shorten the value.
+- **An HTTP/3 backend response that does not match its `Content-Length` is
+  reset.** A body that ended early, or that was longer than declared, was passed
+  on as a complete response.
+- **The keys of `response_caching` and `ai_semantic_cache` cover more of the
+  proxy.** They now include the destination and TLS fields of the proxy that a
+  dispatch rule can inherit, and `pool_enable_http2`. An edit of one of them can
+  no longer replay an answer that the old backend gave. `ai_semantic_cache`
+  entries in Redis are not used again after the upgrade.
+- **`openapi_validator` validates a file part by its metadata under every declared
+  encoding.** With an `encoding` for the part, a schema that describes the file,
+  for example its `size`, was applied to the content instead. A part whose schema
+  names other members is read as a value, also when it has a file name.
 
 ### Fixed
 
-- **DTLS handshakes recover in three more cases.** A damaged handshake message
+- **DTLS handshakes recover in more cases.** A damaged handshake message
   that shares a datagram with other messages is now replaced by its
   retransmission, and a retransmitted message is no longer hidden behind another
-  one in its datagram. A first datagram that ends before the cipher suite of the
-  ServerHello no longer fixes the version to DTLS 1.2. A session ticket or key
-  update that arrives behind application data is acknowledged at once. The changes
-  are part of patch 003 of the vendored `dimpl`.
+  one in its datagram. The same holds for a message whose first copy was cut
+  short, or that is divided in another way when it is sent again. A first datagram
+  that ends before the cipher suite of the ServerHello no longer fixes the version
+  to DTLS 1.2, and a ServerHello in several pieces is put together. A client
+  repeats its ClientHello after one second also while the version is still open.
+  Application data that arrives before the end of the handshake no longer fills the
+  receive queue. The changes are part of patch 003 of the vendored `dimpl`.
+- **DTLS 1.3 sessions handle tickets and key updates by the protocol.** A session
+  ticket or key update that arrives behind application data is acknowledged at
+  once. An acknowledgement names only messages that were processed. New send keys
+  are used only after the peer acknowledged the key update.
+- **The first data of a DTLS backend is delivered when it overtakes the end of the
+  handshake.** A greeting that the gateway received before the last handshake
+  message was lost.
+- **A DTLS client is also told about the end of a session whose queue is full.** A
+  failure while a session is set up on a shared port is reported for the proxy
+  that the session selected, not for the one that names the listener.
+- **UDP sessions end completely.** Datagrams that were kept while a session was
+  being set up are no longer sent to a target that is gone, a reply that a plugin
+  still held is no longer sent to the client after the session ended, and a
+  stopped listener gives up the sessions it is still opening, without counting them
+  as failures of their targets.
+- **A changed order of proxies on a shared stream port takes effect at a reload.**
+  They are tried in the order of the configuration, but the listener kept the
+  order it started with.
+- **An answer of service discovery to the previous configuration no longer
+  replaces the targets of a reload.** An upstream that loses its active health
+  check also loses the marks that the check had set.
+- **The 60 seconds after which a session leaves an absent target are measured
+  exactly.** A target that came back to its upstream or subset and left again
+  between two checks started no new wait, and an edit of a `backend_port` that has
+  no effect ended the wait at once.
+- **A TCP listener takes its backend TLS client from the settings it was checked
+  with.** A reload while the listener started could give it other ones, which a
+  later reload did not correct.
+- **The totals in repeated UDP and DTLS warnings agree with their `suppressed`
+  counts.** Sessions that reported at the same moment could separate them.
+- **A mesh data plane that uses a fallback control plane reaches it before it
+  tries the primary again.** `FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS` now starts
+  when the stream to the fallback is open and the data plane has a first slice. With
+  a short value, a fallback that accepted the connection and stayed silent was tried
+  again and again, and the control planes after it never.
+- **An HTTP/3 CORS preflight is answered when its request stream has ended.** A
+  trailer section was taken for the end.
+- **HTTP/2 requests are settled by their own stream when the connection closes.** A
+  request that was handed over just before a `GOAWAY` was reported as canceled,
+  also when its response had already arrived.
+- **A buffered gRPC response that the backend cuts off with `RST_STREAM` or
+  `GOAWAY` is classed as `protocol_error`,** like a streamed one. It was
+  `connection_reset`.
+- **AI plugins read a stream like the buffered answer.** Text beside the
+  completion in a stream of JSON records no longer counts for
+  `max_completion_length` of `ai_response_guard`. Redaction leaves the accepted
+  values (`const`, `enum`) in a tool schema alone and does not redact its own
+  placeholder. `ai_semantic_firewall` evaluates each source that an answer cites
+  as a text of its own, and reads why a stream failed only through
+  `$.output_text`.
+- **The memory of `ai_semantic_cache` copies that a store replaced is freed by the
+  background sweep.** It was held until other work reached them.
+  `redis_local_copy_max_bytes` accepts an integer in a decimal spelling such as
+  `1024.0`, as the schema says.
+- **A relay uses a pooled buffer only when it is at most twice the size it asked
+  for.** A relay with a small buffer could hold a much larger one for as long as
+  it ran.
+- **The sidecar injector starts pods with very long capture scripts.** Linux
+  refuses a program argument of 128 KiB, which a pod with hundreds of ports could
+  reach. When IPv6 capture is required, its rules are applied first, so a node
+  that cannot apply them fails before any IPv4 rule is in place.
+- **A FIPS build does not wait without limit for a PostgreSQL password file.** A
+  file that cannot be read within 10 seconds is refused at startup.
+- **A conditional restore on MongoDB checks plugin attachments and mTLS DNS
+  identities again when it writes,** as the SQL stores do.
+- **Admin writes read stored policies page by page.** The search for a policy that
+  concerns a write loaded every plugin of that name in the namespace.
 - **Passthrough proxies on a shared UDP port keep getting the sessions for their
   hosts while one of them is edited into an HTTP proxy.** Until the listener was
   reconciled, the gateway could stop reading the host name of new sessions on that
@@ -47,7 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   namespace registry row alone.** The configuration is committed then, but the
   poll loop was not woken and the data planes waited for the next poll tick.
   Admin writes shortly before the first poll after a start no longer push that
-  poll back.
+  poll back. The same holds for a restore that was committed, but could not
+  release its guard, and one poll now covers a write that was pending when a
+  periodic poll began.
 - **`waf` finds a multipart `_charset_` field in more forms.** A line that starts
   with `--` inside the headers of a part, or a field name in the extended
   `name*=` form, hid the field from `FE-ENCODING-001`. A field whose name only
@@ -56,11 +145,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A Gateway without routes no longer reports `Programmed=True` for a refused
   configuration.** When the control plane refuses a whole Kubernetes translation,
   it marks the namespaces that keep their last accepted configuration. It left out
-  a namespace in which only a Gateway changed.
-- **Mesh telemetry names no destination for a request that never reached one.** A
-  request that a deadline ended while the gateway was still connecting (HTTP/3),
-  or between two attempts (gRPC), was recorded with the workload identity of its
-  target and with mutual TLS. It is now recorded with an `unknown` destination.
+  a namespace in which only a Gateway changed, and one in which only the services
+  exported to it or the routes of a VirtualService changed.
+- **A VirtualService waits only for the namespaces that serve it.** It reports
+  `NamespaceHeld` also while a namespace that is held back still serves a route
+  that the VirtualService no longer has. It no longer does so for its own
+  namespace when it has no route there.
+- **A ListenerSet reports `NamespaceHeld` when its new listeners are refused**
+  with the whole translation. It stayed `Programmed=True` before.
+- **Mesh telemetry names the destination of a request exactly when it reached
+  one.** A request that a deadline ended while the gateway was still connecting or
+  between two attempts, or whose upload an HTTP/2 connection gave back unsent, was
+  recorded with the workload identity of its target and with mutual TLS. It is now
+  recorded with an `unknown` destination. A request that the target already had, and
+  that the client or a deadline then ended, or whose WebSocket upgrade the target
+  refused, now names that target.
 - **A peer that closes a ServiceWaypoint HTTP tunnel right after its last response
   no longer counts as a protocol error (#8250).** Such a tunnel sometimes ended as
   `inner_protocol_error` instead of `clean_close` in
@@ -149,8 +248,8 @@ and what to do.
 - **A change to a large configuration is applied faster.** Each database poll or
   control-plane delta compared most configured resources with their previous
   version by converting both to JSON, partly twice. Resources that are equal are
-  now recognized without the conversion, and the second comparison is skipped
-  when neither configuration was replaced in the meantime. In a benchmark with
+  now recognized without the conversion, and the second comparison is usually
+  skipped when nothing else changed the configuration in the meantime. In a benchmark with
   30,000 resources, applying a change to one proxy took 90 to 123 ms instead of
   190 to 234 ms; loading the change is not included. The more rows a change
   touches, the smaller the gain: about a third for 12,000 of 120,000. The set of
@@ -277,8 +376,7 @@ and what to do.
     could pass there before, depending on how it arrived, and is now refused.
     **Breaking** if you use such heads.
   - **`Content-Length` next to `Transfer-Encoding`.** When an HTTP/1.1 backend
-    sends both, the response is read as chunked and `Content-Length` is no longer
-    passed on.
+    sends both, `Content-Length` is no longer passed on.
 
 ### Fixed
 

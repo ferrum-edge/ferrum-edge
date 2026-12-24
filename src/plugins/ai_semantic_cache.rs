@@ -551,6 +551,11 @@ impl PeerCopies {
                 self.entries.run_pending_tasks();
             }
         }
+        // A copy that a local store removed is in no iteration, but its memory
+        // and its charge are held until these runs free it.
+        for _ in 0..PEER_COPY_RECLAIM_RUNS {
+            self.entries.run_pending_tasks();
+        }
     }
 }
 
@@ -1397,7 +1402,7 @@ impl AiSemanticCache {
 
         let redis_local_copy_max_bytes = config
             .get("redis_local_copy_max_bytes")
-            .map_or(Some(0), Value::as_u64)
+            .map_or(Some(0), integral_u64)
             .filter(|bytes| *bytes <= MAX_REDIS_LOCAL_COPY_BYTES_HARD_CAP)
             .ok_or_else(|| {
                 format!(
@@ -4534,6 +4539,18 @@ fn request_forbids_cache(headers: &HashMap<String, String>) -> bool {
     cache_control_has_directive(headers, &["no-store", "no-cache"])
 }
 
+/// An unsigned integer, also in a decimal spelling such as `1024.0` or `1e3`,
+/// which the published schema accepts as an integer. A value that `f64` cannot
+/// hold exactly is far above every limit.
+fn integral_u64(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|number| number.fract() == 0.0 && *number >= 0.0)
+            .map(|number| number as u64)
+    })
+}
+
 /// Whole seconds elapsed on the monotonic clock since `origin`.
 fn monotonic_elapsed_secs(origin: Instant) -> u64 {
     Instant::now().saturating_duration_since(origin).as_secs()
@@ -4547,11 +4564,18 @@ fn vector_rebuild_throttled(last: u64, now_secs: u64) -> bool {
 
 /// What is left of `ttl` since an authenticated seal time, if anything. `None`
 /// also for a seal further ahead than the clock-skew allowance.
+///
+/// The time already used counts to the fraction of a second. The remainder also
+/// bounds a copy by the monotonic clock, and rounding it up would extend the
+/// copy when the wall clock steps back.
 fn redis_seal_remaining(sealed_at_epoch_seconds: u64, ttl: Duration) -> Option<Duration> {
-    let now = current_epoch_seconds();
-    let age = Duration::from_secs(now.saturating_sub(sealed_at_epoch_seconds));
-    let in_reach = now.saturating_add(REDIS_SEAL_CLOCK_SKEW_ALLOWANCE_SECONDS);
-    (sealed_at_epoch_seconds <= in_reach && age < ttl).then(|| ttl.saturating_sub(age))
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let sealed_at = Duration::from_secs(sealed_at_epoch_seconds);
+    let skew = Duration::from_secs(REDIS_SEAL_CLOCK_SKEW_ALLOWANCE_SECONDS);
+    let age = now.saturating_sub(sealed_at);
+    (sealed_at <= now.saturating_add(skew) && age < ttl).then(|| ttl.saturating_sub(age))
 }
 
 fn current_epoch_seconds() -> u64 {

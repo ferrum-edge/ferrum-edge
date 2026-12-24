@@ -12,6 +12,13 @@ use crate::dtls13::message::{ContentType, Dtls13CipherSuite, Dtls13Record, Hands
 /// datagram is discarded unread. Bounds the work a forged datagram can cause.
 const MAX_DECRYPT_FAILURES: usize = 4;
 
+/// Handshake messages in one plaintext record. Nothing but a hello is sent in one.
+const MAX_PLAINTEXT_HANDSHAKES: usize = 8;
+
+/// Handshake messages in one protected record. The smallest session tickets that fit
+/// one datagram stay below this.
+const MAX_PROTECTED_HANDSHAKES: usize = 64;
+
 /// Holds both the UDP packet and the parsed result of that packet.
 pub struct Incoming {
     // Box is here to reduce the size of the Incoming struct
@@ -51,6 +58,17 @@ impl Incoming {
             records: Box::new(Records { records }),
         };
         (incoming(handshakes), incoming(others))
+    }
+
+    /// What is left of this datagram without the records and messages that have been
+    /// handled.
+    pub fn into_pending(self) -> Option<Incoming> {
+        let mut records = self.records;
+        records.records.retain(|record| !record.is_handled());
+        for record in &mut records.records {
+            record.retain_handshakes(|handshake| !handshake.is_handled());
+        }
+        (!records.records.is_empty()).then_some(Incoming { records })
     }
 }
 
@@ -404,7 +422,7 @@ impl Record {
 
 pub struct ParsedRecord {
     record: Dtls13Record,
-    handshakes: ArrayVec<Handshake, 8>,
+    handshakes: Vec<Handshake>,
     handled: AtomicBool,
 }
 
@@ -417,9 +435,14 @@ impl ParsedRecord {
 
         let handshakes = if record.content_type == ContentType::Handshake {
             let fragment_offset = record.fragment_range.start;
-            parse_handshakes(record.fragment(input), fragment_offset, cipher_suite)
+            parse_handshakes(
+                record.fragment(input),
+                fragment_offset,
+                cipher_suite,
+                MAX_PLAINTEXT_HANDSHAKES,
+            )
         } else {
-            ArrayVec::new()
+            Vec::new()
         };
 
         Ok(ParsedRecord {
@@ -437,9 +460,14 @@ impl ParsedRecord {
     ) -> ParsedRecord {
         let handshakes = if record.content_type == ContentType::Handshake {
             let fragment_offset = record.fragment_range.start;
-            parse_handshakes(record.fragment(input), fragment_offset, cipher_suite)
+            parse_handshakes(
+                record.fragment(input),
+                fragment_offset,
+                cipher_suite,
+                MAX_PROTECTED_HANDSHAKES,
+            )
         } else {
-            ArrayVec::new()
+            Vec::new()
         };
 
         ParsedRecord {
@@ -486,21 +514,26 @@ pub trait RecordHandler {
     );
 }
 
+/// The messages of a record, or none if there are more than `limit`. An ACK names a
+/// whole record, so a part of it cannot be used.
 fn parse_handshakes(
     mut input: &[u8],
     mut base_offset: usize,
     cipher_suite: Option<Dtls13CipherSuite>,
-) -> ArrayVec<Handshake, 8> {
-    let mut handshakes = ArrayVec::new();
+    limit: usize,
+) -> Vec<Handshake> {
+    let mut handshakes = Vec::new();
     while !input.is_empty() {
         if let Ok((remaining, handshake)) = Handshake::parse(input, base_offset, cipher_suite, true)
         {
             let len = input.len() - remaining.len();
             base_offset += len;
             input = remaining;
-            if handshakes.try_push(handshake).is_err() {
-                break;
+            if handshakes.len() == limit {
+                debug!("Discarding record with more than {limit} handshake messages");
+                return Vec::new();
             }
+            handshakes.push(handshake);
         } else {
             break;
         }

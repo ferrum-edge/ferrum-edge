@@ -154,16 +154,8 @@ impl Client {
         let mut engine = Engine::new(config, auth);
         engine.set_client(true);
         // The hybrid ClientHello was sent with message_seq=0 outside this
-        // engine. Advance the counter so the with-cookie CH gets message_seq=1
-        // per RFC 6347 §4.2.2.
-        engine.set_next_handshake_seq_no(1);
-        // Inject the hybrid CH into the transcript so it matches the server's
-        // transcript when the server skips HelloVerifyRequest.
-        engine
-            .transcript
-            .extend_from_slice(&hybrid.handshake_fragment);
-        // Advance epoch-0 record sequence past the hybrid CH record.
-        engine.advance_epoch_0_sequence();
+        // engine. The with-cookie CH gets message_seq=1 per RFC 6347 §4.2.2.
+        engine.inject_hybrid_client_hello(&hybrid.handshake_fragment);
 
         Client {
             state: State::AwaitHelloVerifyRequest,

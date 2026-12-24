@@ -338,8 +338,9 @@ provisioning needs to append another saturated batch.
 In database mode, repeated rejected database deltas use bounded backoff and
 low-cardinality metrics. CP mode retries at its next poll. It exports the
 `ferrum_database_delta_*` metrics but never updates them; there,
-`ferrum_database_poll_failures_total{reason="validation_rejected"}` counts the
-rejections. In both modes, after
+`ferrum_database_poll_failures_total{reason="validation_rejected"}` increases
+when a rejection starts, when it leads to a full reload, and when that reload is
+rejected too, but not for each retry in between. In both modes, after
 `FERRUM_DB_REJECTED_DELTA_FULL_RELOAD_THRESHOLD` identical rejections, Ferrum
 attempts an authoritative full reload and keeps the last known-good config if
 that reload fails or is also rejected. The public
@@ -583,7 +584,7 @@ With the xDS ADS protocol, invalid resource updates are NACKed and the last acce
 | `FERRUM_MESH_STOCK_XDS_MAX_RESOURCE_BYTES` | No | `1048576` | Per-resource byte ceiling for stock xDS. Exceeding it NACKs the response |
 | `FERRUM_MESH_STOCK_XDS_MAX_ENDPOINTS` | No | `4096` | Per-cluster endpoint ceiling for stock xDS. Exceeding it refuses that cluster's endpoints (the cluster keeps no stale endpoints) |
 | `FERRUM_MESH_XDS_NODE_CLUSTER` | No | `FERRUM_NAMESPACE` | xDS `Node.cluster` identity sent by mesh-mode ADS clients |
-| `FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS` | No | `10` | TCP connect timeout of the mesh xDS clients. The connection as a whole (name resolution, TCP, TLS, HTTP/2) is limited to 20 seconds, or to this value plus 10 seconds when that is longer. `0` removes only the separate TCP limit |
+| `FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS` | No | `10` | TCP connect timeout of the mesh xDS clients. The connection as a whole (name resolution, TCP, TLS, sending the HTTP/2 preface) is limited to 20 seconds, or to this value plus 10 seconds when that is longer. `0` removes only the separate TCP limit |
 | `FERRUM_MESH_NODE_ID` | No | `$HOSTNAME` or `ferrum-mesh-node` | Stable mesh data-plane node ID used for xDS/MeshSubscribe. On the xDS path this value becomes `DiscoveryRequest.node.id`, which a Ferrum CP admits only when it is non-empty, at most `FERRUM_XDS_MAX_NODE_ID_BYTES` UTF-8 bytes (default `253`), and printable ASCII (`0x21`–`0x7E`) only — no whitespace, control characters, or non-ASCII. A value outside that contract is refused with gRPC `INVALID_ARGUMENT` and the ADS stream never establishes |
 | `FERRUM_MESH_TOPOLOGY` | No | `sidecar` | Mesh topology flag: `sidecar`, `ambient`, `node_waypoint`, `service_waypoint`, `east_west_gateway`, or `egress_gateway`. All share the same data-plane path |
 | `FERRUM_MESH_WAYPOINT_NAME` | ServiceWaypoint only | — | Required when `FERRUM_MESH_TOPOLOGY=service_waypoint`; names the GAMMA waypoint binding requested from the CP via native `MeshSubscribe` and stamped onto xDS-reconstructed local slices for admin visibility |
@@ -751,8 +752,8 @@ For NodeWaypoint discovery, `FERRUM_K8S_CONTROLLER_NAMESPACE` identifies the nam
 | `FERRUM_K8S_ISTIO_ROOT_NAMESPACE` | No | `istio-system` | Istio root namespace used by the K8s source translator for mesh-wide resources, including root-namespace `Sidecar` defaults/selectors and root-scoped `PeerAuthentication`, `RequestAuthentication`, `Telemetry`, and `ProxyConfig` resources |
 | `FERRUM_K8S_WATCH_MESH_CONFIG` | No | `true` | Watch the root-namespace `istio` ConfigMap for `meshConfig.extensionProviders` / `defaultProviders.tracing` lookup, including the `envoyExtAuthzHttp` external authorization providers an `AuthorizationPolicy` with `action: CUSTOM` binds. With the watch disabled, every CUSTOM policy is rejected at translation because no provider can be resolved. Requires `configmaps` `get/list/watch` RBAC in the istio root namespace (the watcher is scoped with a `metadata.name=istio` field selector). Set to `false` to skip the watch when the gateway runs in a different trust boundary from `istio-system` and cannot easily grant cross-namespace ConfigMap access. Only effective when `FERRUM_K8S_WATCH_ISTIO_CRDS=true` |
 | `FERRUM_K8S_WATCH_GATEWAY_API_CRDS` | No | `true` | Enable watching Gateway API CRDs (`gateway.networking.k8s.io`: GatewayClass/Gateway/HTTPRoute (`v1`+`v1beta1`)/GRPCRoute/TCPRoute/TLSRoute (`v1`+`v1alpha2`)/UDPRoute/ReferenceGrant/BackendTLSPolicy (`v1`+`v1alpha3`), plus MCS `ServiceImport` when installed, plus core Secret/ConfigMap/Service/EndpointSlice material for certificate and backend TLS refs) in the CP K8s controller. An unserved CRD version is skipped at discovery. Only effective when `FERRUM_K8S_CONTROLLER_ENABLED=true` |
-| `FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAMESPACE` | No | — | Namespace of the routable Ferrum data-plane Service used to gate Gateway API `Gateway.status.conditions[Programmed]`. Set together with `FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAME`; when unset, Gateway `Programmed` reflects translation/materialization only |
-| `FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAME` | No | — | Name of the routable Ferrum data-plane Service used to gate Gateway API `Gateway.status.conditions[Programmed]`. The controller watches EndpointSlices and reports `Programmed=True` only after the Service has at least one ready endpoint |
+| `FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAMESPACE` | No | — | Namespace of the routable Ferrum data-plane Service used to gate Gateway API `Gateway.status.conditions[Programmed]`. Set together with `FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAME`; when unset, `Programmed` does not depend on ready endpoints, but a Gateway in a namespace the controller did not publish still reports `Programmed=False` / [`NamespaceHeld`](mesh.md#kubernetes-overlay-data-plane-admission) |
+| `FERRUM_GATEWAY_API_DATA_PLANE_SERVICE_NAME` | No | — | Name of the routable Ferrum data-plane Service used to gate Gateway API `Gateway.status.conditions[Programmed]`. The controller watches EndpointSlices and reports `Programmed=True` only after the Service has at least one ready endpoint. Until then the reason is `DataPlaneNotReady`, also in a namespace that would report `NamespaceHeld` |
 | `FERRUM_GATEWAY_API_STATUS_ADDRESS` | No | — | Optional Gateway API address advertised in `Gateway.status.addresses`. IP strings are reported as `IPAddress`; other values are reported as `Hostname` |
 | `FERRUM_GATEWAY_LISTENER_FAILURE_FAILS_READINESS` | No | `false` | Whether an active dynamic Gateway API listener bind failure also degrades `/health` readiness (`ready: false`, HTTP 503, `status: "degraded"`) in file, database, and data-plane modes. Default `false` reports `status: "degraded"` with HTTP 200 and `ready: true`, because a Gateway listener port is control-plane input and its failure is recoverable on the 30s retry — one unbindable port should not withdraw a replica whose other listeners serve normally. `/live` stays healthy and no healthy listener is closed either way |
 | `FERRUM_K8S_FULL_SYNC_INTERVAL_SECS` | No | `300` | Periodic re-reconcile interval (seconds) for the K8s controller. Re-translates the current reflector-store contents; it does **not** re-list Kubernetes, so it cannot recover objects a stalled watch never delivered — see `FERRUM_K8S_WATCH_IDLE_RELIST_SECS` |
@@ -1249,7 +1250,7 @@ See [connection_pooling.md](connection_pooling.md) for the full configuration re
 | `FERRUM_ADAPTIVE_BATCH_LIMIT_ENABLED` | No | `true` | Enable adaptive UDP batch limit sizing |
 | `FERRUM_ADAPTIVE_BUFFER_EWMA_ALPHA` | No | `300` | EWMA smoothing factor, clamped 1..999 |
 | `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE` | No | `8192` | Adaptive buffer floor in bytes. Clamped to `1024..=1048576` |
-| `FERRUM_ADAPTIVE_BUFFER_MAX_SIZE` | No | `262144` | Adaptive buffer ceiling in bytes. Clamped to `1024..=1048576`. TCP relays and HTTP/1.1 WebSocket tunnels with TLS on both sides adapt up to `65536` at most, because the TLS library takes no more than that per write by default. HTTP/2 and HTTP/3 WebSocket clients keep the full range |
+| `FERRUM_ADAPTIVE_BUFFER_MAX_SIZE` | No | `262144` | Adaptive buffer ceiling in bytes. Clamped to `1024..=1048576`. TCP relays and HTTP/1.1 WebSocket tunnels with TLS on both sides adapt up to `65536` at most, or up to `FERRUM_ADAPTIVE_BUFFER_MIN_SIZE` if that is higher, because the TLS library takes no more than `65536` per write by default. HTTP/2 and HTTP/3 WebSocket clients keep the full range |
 | `FERRUM_ADAPTIVE_BUFFER_DEFAULT_SIZE` | No | `65536` | Initial adaptive buffer size before traffic data exists. Clamped to `1024..=1048576` |
 | `FERRUM_ADAPTIVE_BATCH_LIMIT_DEFAULT` | No | `6000` | Initial adaptive UDP batch limit |
 | `FERRUM_TCP_FASTOPEN_ENABLED` | No | `auto` | TCP Fast Open toggle: `auto`, `true`, or `false` |
@@ -1624,7 +1625,8 @@ per-direction *idle* bound on writing the request body to the backend. HTTP-fami
 uploads arm it in the gateway-owned upload pump (H1/H2/reqwest and native gRPC;
 three HTTP/2 uploads are bounded inside hyper instead, see below)
 or on each native-H3 `send_data`/`finish`, where it starts again for every client
-chunk of a [merged batch](http3.md#upload-batching) — streaming uploads through their body
+chunk of a [merged batch](http3.md#upload-batching) (the native-H3 gRPC upload
+pump arms no write timeout) — streaming uploads through their body
 adapter, and buffered uploads (retries, body-processing policy, retry replays)
 by handing the collected buffer to the same pump in bounded slices. `0` disables
 the write bound. Because the bound is idle rather than total, a buffered body is

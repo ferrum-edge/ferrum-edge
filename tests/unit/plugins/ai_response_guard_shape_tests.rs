@@ -781,6 +781,47 @@ async fn completion_length_leaves_the_texts_beside_the_answer_out() {
                 "{content_type}: {body}"
             );
         }
+        // The same stream as one JSON record per event.
+        let records = [
+            json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": answer}),
+            json!({"type": "response.output_text.annotation.added", "output_index": 0, "content_index": 0, "annotation_index": 0,
+                "annotation": {"type": "url_citation", "url": "https://example.com", "title": "the long title of a page"}}),
+        ];
+        let body: String = records.iter().map(|record| format!("{record}\n")).collect();
+        assert_eq!(
+            deliver(config.clone(), "application/x-ndjson", &body)
+                .await
+                .is_ok(),
+            within,
+            "{body}"
+        );
+    }
+}
+
+/// A pattern may match the placeholder that stands for its own matches. The
+/// placeholder is not redacted once more.
+#[tokio::test]
+async fn a_placeholder_is_not_redacted_again() {
+    let config = json!({
+        "blocked_patterns": [{"name": "draft", "regex": "draft"}],
+        "action": "redact"
+    });
+    for text in [
+        "a draft",
+        "{\"note\":\"a draft\"}",
+        // A member name is rewritten after the values are.
+        "{\"draft\":\"a draft\",\"other\":\"draft draft\"}",
+    ] {
+        let body = json!({"object": "response", "output": [
+            {"type": "image_generation_call", "id": "i", "result": "aGk=", "revised_prompt": text},
+            {"type": "mcp_call", "id": "m", "name": "find", "arguments": "{}", "output": text}
+        ]})
+        .to_string();
+        assert_eq!(
+            deliver(config.clone(), JSON, &body).await,
+            Ok(body.replace("draft", "[REDACTED:draft]")),
+            "{text}"
+        );
     }
 }
 

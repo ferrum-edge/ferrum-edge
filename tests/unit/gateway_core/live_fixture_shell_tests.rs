@@ -859,6 +859,7 @@ fn node_waypoint_functions() -> String {
     let mut prelude = shell_line(&source, "LAST_HTTP_DENIAL_EVIDENCE=");
     prelude.push_str(&shell_line(&source, "DTLS_PROBE_RC_MARKER="));
     prelude.push_str(&shell_line(&source, "DTLS_PROBE_DEADLINE_MARKER="));
+    prelude.push_str(&shell_line(&source, "DTLS_GENERATED_LISTENER_CN="));
     let functions = shell_functions(
         &source,
         &[
@@ -1168,7 +1169,15 @@ STUB_OPENSSL_OUTPUT='BIO_lookup_ex:system lib: Name does not resolve'
 verdict_for
 STUB_OPENSSL_RC=127 STUB_OPENSSL_OUTPUT=''
 verdict_for
-STUB_OPENSSL_RC=0 STUB_OPENSSL_OUTPUT='dtls-ok:dtls-b'
+STUB_OPENSSL_RC=0 STUB_OPENSSL_OUTPUT=''
+verdict_for
+STUB_OPENSSL_OUTPUT='depth=0 CN=ferrum-node-waypoint-dtls'
+verdict_for
+STUB_OPENSSL_OUTPUT='depth=0 CN=ferrum-node-waypoint-dtls read:errno=0'
+verdict_for
+STUB_OPENSSL_OUTPUT='depth=0 CN=some-other-listener'
+verdict_for
+STUB_OPENSSL_OUTPUT='dtls-ok:dtls-b'
 verdict_for
 STUB_OPENSSL_RC=1 STUB_OPENSSL_OUTPUT=''
 BACKEND_LOGS='recv:dtls-b\n'
@@ -1198,11 +1207,16 @@ verdict_for
             "2|probe-inconclusive rc=1",
             "2|probe-setup-failed rc=1",
             "2|probe-tool-unavailable rc=127",
+            "2|probe-inconclusive rc=0",
+            "0|probe-peer-closed rc=0 backend_hits=0",
+            "2|probe-inconclusive rc=0",
+            "2|probe-inconclusive rc=0",
             "1|echo-returned backend_hits=0",
             "1|backend_hits=1",
         ],
-        "only an expiry of the probe's own deadline or a received DTLS alert, \
-         with the backend log read, satisfies a DTLS denial row; an unrelated \
+        "only an expiry of the probe's own deadline, a received DTLS alert, or a \
+         clean close by the listener, with the backend log read, satisfies a DTLS \
+         denial row; an unrelated \
          TERM/KILL, setup, and unrecognized client failures are inconclusive"
     );
 }

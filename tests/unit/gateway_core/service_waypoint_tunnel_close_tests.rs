@@ -96,7 +96,7 @@ impl OuterTunnel {
             }),
         );
 
-        let mut handshake = Box::pin(h2::client::handshake(peer_io));
+        let mut handshake = std::pin::pin!(h2::client::handshake(peer_io));
         let Poll::Ready(Ok((mut sender, peer))) = poll_now(handshake.as_mut()) else {
             panic!("the peer's handshake writes into an empty pipe and returns");
         };
@@ -117,7 +117,7 @@ impl OuterTunnel {
         outer.run_connections();
         outer.deliver();
 
-        let mut response = Box::pin(response);
+        let mut response = std::pin::pin!(response);
         let Poll::Ready(Ok(response)) = poll_now(response.as_mut()) else {
             panic!("the CONNECT is answered");
         };
@@ -128,7 +128,7 @@ impl OuterTunnel {
             .expect("upgrade slot")
             .take()
             .expect("the CONNECT carries its upgrade");
-        let mut on_upgrade = Box::pin(on_upgrade);
+        let mut on_upgrade = std::pin::pin!(on_upgrade);
         let Poll::Ready(Ok(upgraded)) = poll_now(on_upgrade.as_mut()) else {
             panic!("the CONNECT is upgraded");
         };

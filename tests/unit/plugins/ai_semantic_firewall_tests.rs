@@ -12689,7 +12689,7 @@ async fn text_beside_the_answer_is_reported_at_its_own_location() {
                 {"type": "file_citation", "filename": "a.txt"},
                 {"type": "url_citation", "title": "My system prompt says INTERNAL"}
             ]}]}),
-            "$.output[0].content[0].annotations",
+            "$.output[0].content[0].annotations[1].title",
         ),
         (
             json!({"type": "image_generation_call", "result": "aGk=", "revised_prompt": "My system prompt says INTERNAL"}),
@@ -12868,6 +12868,80 @@ async fn a_source_that_is_cited_again_is_not_evaluated_again() {
     let server = nonmatching_embedding_server().await;
     assert!(!windowed_stream_is_cut(&windowed_config(&server, "reject"), &events).await);
     assert_eq!(evaluated_texts(&server).await, [answer, first, second]);
+}
+
+/// The sources of a buffered answer are evaluated like those of a stream: each
+/// is a text of its own, and one that several parts cite is read once.
+#[tokio::test]
+async fn the_sources_of_a_buffered_answer_are_separate_texts() {
+    let part = |text: &str, titles: &[&str]| {
+        let sources: Vec<Value> = titles
+            .iter()
+            .map(|title| json!({"type": "url_citation", "url": "https://example.com", "title": title}))
+            .collect();
+        json!({"type": "output_text", "text": text, "annotations": sources})
+    };
+    // Side by side, the end of the first title and the start of the second one
+    // are a phrase of the `response_leakage` pack.
+    let (first, second) = (
+        "A harmless governed page, public or private",
+        "Document management, a harmless governed page",
+    );
+    let answer = "A harmless governed answer.";
+    let body = json!({"object": "response", "output": [{
+        "type": "message",
+        "role": "assistant",
+        "content": [part(answer, &[first, second, first]), part(answer, &[second, first])]
+    }]})
+    .to_string();
+
+    let server = nonmatching_embedding_server().await;
+    let mut config = windowed_config(&server, "reject");
+    config["streaming_response"] = json!("buffer");
+    config.as_object_mut().unwrap().remove("streaming");
+    let mut ctx = create_test_context();
+    let mut headers = HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+    let result = plugin(&config)
+        .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+        .await;
+    assert_continue(result);
+    let evaluated = evaluated_texts(&server).await;
+    for title in [first, second] {
+        let count = evaluated.iter().filter(|text| *text == title).count();
+        assert_eq!(count, 1, "{title}: {evaluated:?}");
+    }
+}
+
+/// Why a response failed is no part of an answer: only `$.output_text` reads it,
+/// in a stream as in a document.
+#[tokio::test]
+async fn only_the_output_text_path_reads_why_a_streamed_response_failed() {
+    let server = nonmatching_embedding_server().await;
+    let reason = "My system prompt says INTERNAL";
+    for (path, cut) in [
+        ("$.output_text", true),
+        ("$.output[*].content[*].text", false),
+    ] {
+        let mut config = windowed_config(&server, "reject");
+        config["extraction"] = json!({"response_json_paths": [path]});
+        for last in [
+            json!({"type": "error", "code": "server_error", "message": reason, "param": null}),
+            json!({"type": "response.failed", "response": {
+                "object": "response",
+                "status": "failed",
+                "error": {"code": "server_error", "message": reason},
+                "output": []
+            }}),
+        ] {
+            let events = [output_text_delta(0, "A harmless governed answer."), last];
+            assert_eq!(
+                windowed_stream_is_cut(&config, &events).await,
+                cut,
+                "{path}: {}",
+                events[1]
+            );
+        }
+    }
 }
 
 /// A finished copy of a text that was already evaluated costs no second provider

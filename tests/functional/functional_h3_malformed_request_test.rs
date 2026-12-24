@@ -722,3 +722,61 @@ async fn h3_empty_data_frames_do_not_end_a_native_h3_body() {
         );
     }
 }
+
+/// A native HTTP/3 backend that ends its response cleanly after more or fewer
+/// bytes than it declared. The client gets no `content-length`, so only a reset
+/// tells it that the response is not the one the backend announced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn h3_native_response_that_contradicts_its_content_length_is_reset() {
+    for (case, declared, frames) in [
+        ("overlong", "2", vec!["ab", "", "c"]),
+        ("short", "5", vec!["wo"]),
+    ] {
+        let mut script = vec![
+            H3Step::AcceptStream,
+            H3Step::DrainRequestBody,
+            H3Step::RespondHeaders(vec![
+                (":status", "200".to_string()),
+                ("content-length", declared.to_string()),
+            ]),
+        ];
+        script.extend(
+            frames
+                .into_iter()
+                .map(|data| H3Step::RespondData(Bytes::from_static(data.as_bytes()))),
+        );
+        script.push(H3Step::RespondTrailers(vec![(
+            "x-finished",
+            "true".to_string(),
+        )]));
+        // Keep the connection open, so that only the stream can fail.
+        script.push(H3Step::StallFor(Duration::from_secs(5)));
+        let (backend_port, _backend) = spawn_native_h3_backend("h3-length-native", script).await;
+        let config = json!({
+            "version": "1",
+            "proxies": [base_proxy("https", backend_port)],
+            "consumers": [],
+            "upstreams": [],
+            "plugin_configs": [],
+        });
+        let config = serde_yaml::to_string(&config).expect("yaml serialize");
+        let (harness, https_port) = spawn_h3_gateway(config, &[]).await;
+        wait_for_h3_supported(&harness).await;
+
+        let answer = upload_with_empty_data_frames(&proxy_url(https_port, UPLOAD_PATH), &[]).await;
+        // The client can see the reset before the gateway has written its log.
+        let reason = "does not match its Content-Length";
+        let logs = harness
+            .wait_for_log_contains(|logs| logs.contains(reason), Duration::from_secs(10))
+            .await;
+        assert!(
+            answer.is_err(),
+            "{case}: the client must not see a complete response, got {answer:?}; logs:\n{logs}"
+        );
+        assert!(
+            logs.contains(reason),
+            "{case}: the length check must end the response, got {answer:?}; logs:\n{logs}"
+        );
+    }
+}

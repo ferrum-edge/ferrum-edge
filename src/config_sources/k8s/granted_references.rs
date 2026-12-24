@@ -16,9 +16,10 @@
 //! route.
 //!
 //! The record also holds what [`super::admitted_routes`] needs to do the same
-//! for a route its Gateway no longer admits.
+//! for a route its Gateway no longer admits, and the VirtualServices whose routes
+//! serve in each namespace, for their status.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
 use tracing::warn;
@@ -131,6 +132,10 @@ struct GrantedReferenceUse {
     references: Vec<GrantedReference>,
 }
 
+/// The VirtualServices whose routes serve in each namespace: their own for HTTP and
+/// mesh routes, and that of a named gateway for the L4 routes it serves.
+pub type VirtualServicesByNamespace = BTreeMap<String, BTreeSet<K8sResourceKey>>;
+
 /// The grants of one translation, and every place in its configuration that
 /// depends on one. Likewise for what Gateway listeners admit.
 #[derive(Debug, Clone, Default)]
@@ -138,9 +143,26 @@ pub struct K8sGrantedReferences {
     grants: HashSet<ReferenceGrantPermission>,
     uses: Vec<GrantedReferenceUse>,
     routes: AdmittedRoutes,
+    virtual_services: VirtualServicesByNamespace,
 }
 
 impl K8sGrantedReferences {
+    pub(crate) fn virtual_services(&self) -> &VirtualServicesByNamespace {
+        &self.virtual_services
+    }
+
+    /// The part of [`Self::virtual_services`] for `namespaces`.
+    pub(crate) fn virtual_services_in(
+        &self,
+        namespaces: &BTreeSet<String>,
+    ) -> VirtualServicesByNamespace {
+        namespaces
+            .iter()
+            .filter_map(|namespace| self.virtual_services.get_key_value(namespace))
+            .map(|(namespace, names)| (namespace.clone(), names.clone()))
+            .collect()
+    }
+
     fn permits(&self, reference: &GrantedReference) -> bool {
         self.grants.iter().any(|grant| {
             grant.permits(
@@ -304,10 +326,18 @@ impl K8sAccumulator {
             self.locate_granted_proxy_backends(&backends, &mut uses);
             self.locate_granted_dispatch_rules(&backends, &mut uses);
         }
+        let mut virtual_services = VirtualServicesByNamespace::new();
+        for (proxy, owner) in &self.istio_virtual_service_proxy_owners {
+            virtual_services
+                .entry(proxy.namespace.clone())
+                .or_default()
+                .insert(owner.clone());
+        }
         K8sGrantedReferences {
             grants: std::mem::take(&mut self.reference_grants),
             uses,
             routes: self.take_admitted_routes(),
+            virtual_services,
         }
     }
 
@@ -474,11 +504,11 @@ pub(crate) enum Containment {
 /// that `current`'s Gateway listeners no longer admit.
 ///
 /// Returns the record that describes `contained`: the current grants and
-/// listeners, the uses and routes of the namespaces that are published, and the
-/// restored ones that stay. It is stored beside the contained translation, so a
-/// namespace held again is checked again. A withdrawn reference or route has no
-/// entry left and does not come back before its namespace is published from a
-/// new translation.
+/// listeners, the uses, routes and VirtualServices of the namespaces that are
+/// published, and the restored ones that stay. It is stored beside the contained
+/// translation, so a namespace held again is checked again. A withdrawn reference
+/// or route has no entry left and does not come back before its namespace is
+/// published from a new translation.
 pub(crate) fn withdraw_unpermitted_resources(
     contained: &mut GatewayConfig,
     current: &K8sGrantedReferences,
@@ -499,6 +529,18 @@ pub(crate) fn withdraw_unpermitted_resources(
             previous.map(|previous| &previous.routes),
             containment,
         ),
+        virtual_services: current
+            .virtual_services
+            .iter()
+            .filter(|(namespace, _)| containment(namespace) == Containment::Published)
+            .chain(
+                previous
+                    .into_iter()
+                    .flat_map(|previous| &previous.virtual_services)
+                    .filter(|(namespace, _)| containment(namespace) != Containment::Published),
+            )
+            .map(|(namespace, names)| (namespace.clone(), names.clone()))
+            .collect(),
     };
     let mut verdicts: HashMap<&GrantedReference, bool> = HashMap::new();
     let mut revoked: Vec<&GrantedReferenceUse> = Vec::new();

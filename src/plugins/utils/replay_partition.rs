@@ -32,7 +32,8 @@
 //!   policy. `request_deduplication`'s logical key names an *execution* and
 //!   uses [`append_execution_destination_partition`], which omits the
 //!   response-header policy; its fingerprint binds the full destination. The
-//!   two caches also bind how the matched proxy builds the request
+//!   two caches also bind how the matched proxy builds the request, and the
+//!   proxy fields a dispatch rule can inherit
 //!   ([`append_route_construction_partition`]).
 //! * **Request target** — the original client authority, `Host`, method, path,
 //!   and effective outbound query
@@ -732,7 +733,15 @@ fn append_destination_partition_with(
 /// assembly (`backend_path`, `strip_listen_path`), the outbound `Host` policy
 /// (`preserve_host_header`), the narrowed destination (`upstream_subset`,
 /// `dns_override`), and how the backend is reached (`backend_scheme`, resolved
-/// backend TLS). A changed client certificate makes the gateway another caller.
+/// backend TLS, `pool_enable_http2`). A changed client certificate makes the
+/// gateway another caller.
+///
+/// The proxy's own destination and TLS fields are bound even when a dispatch
+/// rule overrides the destination. Whether the rule keeps `upstream_subset` and
+/// `dns_override` depends on whether it names the same upstream or host as the
+/// proxy, and a direct rule on a proxy with an upstream falls back to the
+/// proxy's TLS fields. At worst an edit of a field that the rule does not use
+/// costs a miss.
 ///
 /// [`append_destination_partition`] does not cover these. A proxy-only reload
 /// can change any of them without changing the proxy id, listen path, upstream
@@ -757,9 +766,35 @@ pub fn append_route_construction_partition(hasher: &mut PartitionHasher, ctx: &R
             hasher.bool_value("rc.preserve_host_header", proxy.preserve_host_header);
             hasher.optional_text("rc.upstream_subset", proxy.upstream_subset.as_deref());
             hasher.optional_text("rc.dns_override", proxy.dns_override.as_deref());
+            hasher.optional_text("rc.upstream_id", proxy.upstream_id.as_deref());
+            hasher.text("rc.backend_host", &proxy.backend_host);
             let scheme = proxy.backend_scheme.map(|scheme| scheme.to_scheme_str());
             hasher.optional_text("rc.backend_scheme", scheme);
+            // Without HTTP/2 the backend is offered another ALPN list, which can
+            // select another handler.
+            hasher.bool_value("rc.http2_set", proxy.pool_enable_http2.is_some());
+            hasher.bool_value("rc.http2", proxy.pool_enable_http2.unwrap_or(false));
             append_backend_tls_partition(hasher, Some(&proxy.resolved_tls));
+            // `resolved_tls` holds the upstream's fields on a proxy that has one.
+            hasher.bool_value("rc.own_tls", proxy.upstream_id.is_some());
+            if proxy.upstream_id.is_some() {
+                hasher.optional_text(
+                    "rc.own_tls_client_cert",
+                    proxy.backend_tls_client_cert_path.as_deref(),
+                );
+                hasher.optional_text(
+                    "rc.own_tls_client_key",
+                    proxy.backend_tls_client_key_path.as_deref(),
+                );
+                hasher.optional_text(
+                    "rc.own_tls_server_ca",
+                    proxy.backend_tls_server_ca_cert_path.as_deref(),
+                );
+                hasher.bool_value(
+                    "rc.own_tls_verify_server_cert",
+                    proxy.backend_tls_verify_server_cert,
+                );
+            }
         }
         None => hasher.bool_value("rc.proxy_construction", false),
     }
@@ -874,8 +909,10 @@ fn append_route_override_partition(
 /// * `tls_refused` — whether this node refused the destination's TLS settings,
 ///   so that new requests to it fail (bound only when set).
 ///
-/// There is no min-version or ALPN field on `BackendTlsConfig`; those follow
-/// the gateway-global TLS policy, which is identical for every rule.
+/// There is no min-version or ALPN field on `BackendTlsConfig`. The versions
+/// follow the gateway-global TLS policy, which is identical for every rule; the
+/// ALPN list also depends on the proxy's `pool_enable_http2`, which
+/// [`append_route_construction_partition`] binds.
 fn append_backend_tls_partition(hasher: &mut PartitionHasher, tls: Option<&BackendTlsConfig>) {
     let Some(tls) = tls else {
         hasher.bool_value("dst.override_tls_present", false);

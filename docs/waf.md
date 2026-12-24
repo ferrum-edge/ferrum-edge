@@ -392,10 +392,13 @@ declaration counts wherever a backend may take it from:
   it, whatever the media type is. A declaration at the start of the body that
   cannot be read, or that names UTF-16 or UTF-32 in 8-bit text and then
   continues in wide characters, is recorded too;
-- a `Content-Type` line inside a multipart body (with `inspect_multipart` on);
-- the `_charset_` field of a urlencoded or `text/plain` form, or of a multipart
-  form with `inspect_multipart` on. The name and the label are read
-  form-decoded, as a server reads them, and the value must be the label alone.
+- a `Content-Type` line inside a multipart body that is in
+  [scan scope](#bodies-outside-the-scan-scope-on_unlisted_content_type): with
+  `inspect_multipart` on, or for a response with `inspect_binary_body` on;
+- the `_charset_` field of a urlencoded or `text/plain` form, or of such a
+  multipart body. The name and the label are read form-decoded, as a server reads
+  them, and the value must be the label alone. In a multipart body, a line that
+  starts with `--` ends the value, also when it is not the declared boundary.
 
 These
 encodings can represent ASCII payloads in bytes that no rule matches — UTF-7

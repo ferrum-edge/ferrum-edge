@@ -1704,8 +1704,20 @@ pub fn resolve_proxy_by_sni_in_epoch<'a>(
     candidates: &'a [crate::config::db_backend::NamespacedResourceId],
     epoch: &crate::request_epoch::RequestEpoch,
 ) -> Option<&'a crate::config::db_backend::NamespacedResourceId> {
+    resolve_serving_proxy_by_sni_in_epoch(sni, candidates, epoch, |_| true)
+}
+
+/// [`resolve_proxy_by_sni_in_epoch`] among the candidates that `serves` accepts.
+pub(crate) fn resolve_serving_proxy_by_sni_in_epoch<'a>(
+    sni: Option<&str>,
+    candidates: &'a [crate::config::db_backend::NamespacedResourceId],
+    epoch: &crate::request_epoch::RequestEpoch,
+    serves: impl Fn(&crate::config::types::Proxy) -> bool,
+) -> Option<&'a crate::config::db_backend::NamespacedResourceId> {
     resolve_proxy_by_sni_with_lookup(sni, candidates, |candidate| {
-        epoch.proxy_by_namespaced_id(&candidate.namespace, &candidate.id)
+        epoch
+            .proxy_by_namespaced_id(&candidate.namespace, &candidate.id)
+            .filter(|proxy| serves(proxy))
     })
 }
 

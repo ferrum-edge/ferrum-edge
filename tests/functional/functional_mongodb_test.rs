@@ -52,6 +52,10 @@ use uuid::Uuid;
 const DEFAULT_MONGO_URL: &str = "mongodb://localhost:27017/ferrum_test";
 const DEFAULT_MONGO_DATABASE: &str = "ferrum_test";
 
+// A server has one `failCommand` fail point, and the filters in its data do not
+// change that: arming it replaces what another test armed. Every test that uses
+// it is therefore in the `mongo_fail_command` serial group.
+
 /// Check if MongoDB is reachable at the expected address.
 async fn mongodb_is_available(url: &str) -> bool {
     let host_port = host_port_from_db_url(url);
@@ -231,6 +235,40 @@ impl MongoTestHarness {
             MAX_ATTEMPTS, last_err
         )
         .into())
+    }
+
+    /// Start against a database of this test's own, which no other test's
+    /// namespace-wide restore can clear. The caller drops it afterwards.
+    async fn start_gateway_on_database(
+        &mut self,
+        mongo_url: &str,
+        replica_set: Option<&str>,
+        database: &str,
+    ) -> Result<(), String> {
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut last_err = String::new();
+        for attempt in 1..=MAX_ATTEMPTS {
+            let started = self
+                .try_start_gateway_plaintext_with_env(
+                    mongo_url,
+                    replica_set,
+                    &[("FERRUM_MONGO_DATABASE", database)],
+                )
+                .await
+                .map_err(|error| error.to_string());
+            let Err(error) = started else {
+                return Ok(());
+            };
+            eprintln!("start on {database} attempt {attempt}/{MAX_ATTEMPTS} failed: {error}");
+            last_err = error;
+            if attempt < MAX_ATTEMPTS {
+                self.reallocate_ports()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+        Err(last_err)
     }
 
     /// Start against a replica set with the `config_changes` change-stream
@@ -1130,33 +1168,10 @@ async fn test_mongodb_standalone_restores_an_unchanged_backup_with_its_registry_
     // are the whole `ferrum` namespace being backed up and restored.
     let database = format!("ferrum_registry_restore_{}", Uuid::new_v4().simple());
     let mut harness = MongoTestHarness::new().await.expect("Create harness");
-    let mut started = Err(String::new());
-    for attempt in 1..=3 {
-        match harness
-            .try_start_gateway_plaintext_with_env(
-                &mongo_url,
-                None,
-                &[("FERRUM_MONGO_DATABASE", database.as_str())],
-            )
-            .await
-        {
-            Ok(()) => {
-                started = Ok(());
-                break;
-            }
-            Err(error) => {
-                let message = error.to_string();
-                drop(error);
-                eprintln!(
-                    "standalone registry restore start attempt {attempt}/3 failed: {message}"
-                );
-                started = Err(message);
-                harness.reallocate_ports().await.expect("reallocate ports");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
-    started.expect("Start gateway with standalone MongoDB");
+    harness
+        .start_gateway_on_database(&mongo_url, None, &database)
+        .await
+        .expect("Start gateway with standalone MongoDB");
 
     let client = reqwest::Client::new();
     let auth_header = format!("Bearer {}", harness.generate_token().expect("token"));
@@ -3040,6 +3055,7 @@ async fn assert_replica_set_delete_failure_rolls_back(collection: &str) {
 /// transaction. Injecting failure there must abort the whole transaction.
 #[tokio::test]
 #[ignore]
+#[serial_test::serial(mongo_fail_command)]
 async fn test_mongodb_replica_set_owner_delete_failure_rolls_back() {
     assert_replica_set_delete_failure_rolls_back("api_specs").await;
 }
@@ -3049,6 +3065,7 @@ async fn test_mongodb_replica_set_owner_delete_failure_rolls_back() {
 /// no convergence tombstones because nothing committed.
 #[tokio::test]
 #[ignore]
+#[serial_test::serial(mongo_fail_command)]
 async fn test_mongodb_replica_set_owned_upstream_delete_failure_rolls_back() {
     assert_replica_set_delete_failure_rolls_back("upstreams").await;
 }
@@ -3057,6 +3074,7 @@ async fn test_mongodb_replica_set_owned_upstream_delete_failure_rolls_back() {
 /// snapshot, including the API spec document and its complete ownership graph.
 #[tokio::test]
 #[ignore]
+#[serial_test::serial(mongo_fail_command)]
 async fn test_mongodb_replica_set_restore_failure_rolls_back_api_specs() {
     let Ok(replica_set) = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET") else {
         println!("SKIP: FERRUM_TEST_MONGO_REPLICA_SET not set");
@@ -3314,6 +3332,7 @@ const CHANGE_STREAM_TEST_DROP_JOIN_BUDGET: Duration = Duration::from_secs(12);
 /// plain `mongo:9` container cannot serve change streams.
 #[tokio::test]
 #[ignore]
+#[serial_test::serial(mongo_fail_command)]
 async fn test_mongodb_change_stream_wakes_config_reload_on_replica_set() {
     println!("\n=== MongoDB Change-Stream Wake / Reconnect / Fallback Test ===\n");
 
@@ -5318,6 +5337,7 @@ async fn test_mongodb_incremental_load_decodes_nested_documents_in_place() {
 /// namespace waits for the next poll.
 #[tokio::test]
 #[ignore]
+#[serial_test::serial(mongo_fail_command)]
 async fn test_mongodb_refused_batched_read_forces_a_control_plane_full_reload() {
     use ferrum_edge::config::db_backend::is_incremental_batch_read_rejected;
     use ferrum_edge::modes::control_plane::load_incremental_config_multi_for_test;
@@ -5439,6 +5459,22 @@ async fn assert_concurrent_creates_share_no_api_key(harness: &MongoTestHarness) 
     }
 }
 
+/// Runs the race above in a database of its own: a restore of the shared one
+/// clears it for a moment, and a winner read then would be missing.
+async fn race_creates_for_one_api_key(url: &str, replica_set: Option<&str>) {
+    let database = format!("ferrum_key_race_{}", Uuid::new_v4().simple());
+    let mut harness = MongoTestHarness::new().await.expect("Create harness");
+    harness
+        .start_gateway_on_database(url, replica_set, &database)
+        .await
+        .expect("Start gateway");
+    assert_concurrent_creates_share_no_api_key(&harness).await;
+    drop(harness);
+    if let Ok(client) = MongoClient::with_uri_str(url).await {
+        let _ = client.database(&database).drop().await;
+    }
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_mongodb_concurrent_creates_with_one_api_key_yield_one_conflict() {
@@ -5449,20 +5485,10 @@ async fn test_mongodb_concurrent_creates_with_one_api_key_yield_one_conflict() {
         mongodb_is_available(&url).await,
         &format!("not available at {}", host_port_from_db_url(&url)),
     ) {
-        let mut harness = MongoTestHarness::new().await.expect("Create harness");
-        harness
-            .start_gateway_plaintext(&url)
-            .await
-            .expect("Start gateway with standalone MongoDB");
-        assert_concurrent_creates_share_no_api_key(&harness).await;
+        race_creates_for_one_api_key(&url, None).await;
     }
     if let Some((url, replica_set)) = available_replica_set().await {
-        let mut harness = MongoTestHarness::new().await.expect("Create harness");
-        harness
-            .start_gateway_replica_set(&url, &replica_set)
-            .await
-            .expect("Start gateway with MongoDB replica set");
-        assert_concurrent_creates_share_no_api_key(&harness).await;
+        race_creates_for_one_api_key(&url, Some(&replica_set)).await;
     }
 }
 

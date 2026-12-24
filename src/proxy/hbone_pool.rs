@@ -35,6 +35,7 @@ use crate::modes::mesh::hbone::{
     baggage_header_for_udp_source,
 };
 use crate::pool::{PoolCreateCaller, SharedCreationRole, SharedCreationSlot};
+use crate::proxy::mesh_egress_observability::MeshAttempt;
 use crate::proxy::mesh_trust_registry::{
     MESH_KEEPALIVE_FAILED_MESSAGE, MeshTransportGate, MeshTransportKind, MeshTransportRegistration,
     MeshTrustRegistry,
@@ -3701,6 +3702,7 @@ pub(crate) async fn open_h2_ws_connect_stream_within(
     ws_handshake_headers: &[(String, String)],
     baggage: Option<&str>,
     marker: Option<&'static str>,
+    mesh_attempt: &MeshAttempt,
 ) -> Result<H2WsConnectTunnel, HbonePoolError> {
     let head = tokio::time::timeout(
         head_timeout,
@@ -3711,6 +3713,7 @@ pub(crate) async fn open_h2_ws_connect_stream_within(
             ws_handshake_headers,
             baggage,
             marker,
+            mesh_attempt,
         ),
     )
     .await
@@ -4410,6 +4413,7 @@ async fn open_h2_ws_connect_stream_head(
     ws_handshake_headers: &[(String, String)],
     baggage: Option<&str>,
     marker: Option<&'static str>,
+    mesh_attempt: &MeshAttempt,
 ) -> Result<WsConnectHead, HbonePoolError> {
     // Synchronous refusal (issue #3859): a transport retired between checkout
     // and Extended CONNECT may not open a new stream.
@@ -4489,6 +4493,7 @@ async fn open_h2_ws_connect_stream_head(
                 authority: authority.clone(),
                 message: e.to_string(),
             })?;
+    mesh_attempt.handed_over(gate.verified_peer_spiffe_id());
     let response = response_fut
         .await
         .map_err(|e| HbonePoolError::ConnectStream {
@@ -6643,6 +6648,7 @@ mod tests {
             &[],
             None,
             None,
+            &MeshAttempt::default(),
         )
         .await;
         match result {
@@ -6706,6 +6712,7 @@ mod tests {
             &[],
             None,
             None,
+            &MeshAttempt::default(),
         )
         .await
         else {
@@ -6777,6 +6784,7 @@ mod tests {
             &[],
             None,
             None,
+            &MeshAttempt::default(),
         )
         .await
         else {
@@ -6898,6 +6906,7 @@ mod tests {
             &[("Sec-WebSocket-Protocol".to_string(), "chat".to_string())],
             None,
             None,
+            &MeshAttempt::default(),
         )
         .await
         .expect("extended connect tunnel opens");
@@ -6967,6 +6976,7 @@ mod tests {
                 &req_headers,
                 None,
                 None,
+                &MeshAttempt::default(),
             )
             .await;
             server.abort();

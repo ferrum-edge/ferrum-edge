@@ -5453,6 +5453,11 @@ dtls_denial_probe_from() {
 # - `probe-timed-out`: the supervisor's deadline fired (its marker is present)
 #   and the client then died of the TERM/KILL it sent (143/137), the
 #   non-delivery signature of a dropped datagram or session.
+# - `probe-peer-closed`: the listener finished the handshake and then ended the
+#   session with a close_notify, as it does for a source that a policy denies.
+#   `-quiet` keeps the client running past the end of its input and through a
+#   silent peer, so it exits with 0 only for that close. The listener's own
+#   certificate has to be in the report, and no read error.
 # Everything else returns 2 (inconclusive): a missing marker, a client that
 # could not launch (126/127), a client that failed before it could send (name
 # resolution, local connect, ICMP-refused port), a TERM/KILL status with no
@@ -5487,6 +5492,13 @@ classify_dtls_denial_probe() {
       fi
       printf 'probe-killed-without-deadline rc=%s' "$rc"
       return 2
+      ;;
+    0)
+      if [[ "$report" == *"CN=${DTLS_GENERATED_LISTENER_CN}"* \
+        && "$report" != *"read:errno"* ]]; then
+        printf 'probe-peer-closed rc=%s' "$rc"
+        return 0
+      fi
       ;;
   esac
   printf 'probe-inconclusive rc=%s' "$rc"

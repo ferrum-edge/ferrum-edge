@@ -1764,17 +1764,18 @@ fn every_plain_udp_setup_stage_runs_under_the_authorization_deadline() {
     // The pending drain stops at expiry. It returns with the pending gate still
     // armed, so the gate's `Drop` removes the entry (GHSA-4wqw-qq7v-pwhp; see
     // `pending_drain_authorization_expiry_returns_with_the_gate_armed`).
-    let drain_gate = new_session
+    let forward = body_of("async fn forward_retained_datagrams(");
+    let drain = &forward[forward
         .find("while let Some(batch) = take_pending_datagrams(")
-        .expect("the pending-datagram drain");
-    let drain_expiry = new_session[drain_gate..]
+        .expect("the pending-datagram drain")..];
+    let drain_expiry = drain
         .find("if session.refuse_if_authorization_expired().is_some() {")
         .expect("the drain's expiry check");
-    let drain_stop = new_session[drain_gate + drain_expiry..]
-        .find("return Ok(());")
+    let drain_stop = drain[drain_expiry..]
+        .find("return Ok(false);")
         .map(|at| drain_expiry + at)
         .expect("the drain's expiry stop");
-    let drain_hook = new_session[drain_gate..]
+    let drain_hook = drain
         .find("udp_datagram_allowed(")
         .expect("the drain's per-datagram hook");
     assert!(
@@ -2412,24 +2413,42 @@ async fn an_unauthenticated_dtls_c2b_stage_has_no_timer() {
 /// pending slot against `max_sessions` for the listener's lifetime.
 ///
 /// The drain runs inside `process_new_session_datagram` with no seam to expire
-/// a credential mid-drain, so this pins the shape structurally: the loop has
-/// no `break` (the only exit that reaches `gate.disarm()` is the empty take
-/// that removed the entry) and the expiry check returns with the gate armed.
+/// a credential mid-drain, so this pins the shape structurally: the gate is
+/// disarmed only when `forward_retained_datagrams` returns `true`, its loop has
+/// no `break` (the only exit that returns `true` is the empty take that removed
+/// the entry), and the expiry check returns `false`.
 #[test]
 fn pending_drain_authorization_expiry_returns_with_the_gate_armed() {
-    const UDP_PROXY_SOURCE: &str = include_str!("../../../src/proxy/udp_proxy.rs");
-    let drain = UDP_PROXY_SOURCE
-        .split("while let Some(batch) = take_pending_datagrams(pending_sessions, &session_key) {")
+    let setup = body_of("async fn process_new_session_datagram(");
+    let setup = &setup[..setup
+        .find("async fn forward_retained_datagrams(")
+        .expect("the drain follows the session setup")];
+    let disarm = setup.find("gate.disarm();").expect("the gate disarm");
+    let condition = setup[..disarm]
+        .rfind("if drained {")
+        .expect("the gate is disarmed only after a complete drain");
+    assert!(
+        !setup[condition..disarm].contains('}'),
+        "the disarm must be inside the condition"
+    );
+    assert_eq!(setup.matches("gate.disarm();").count(), 1);
+    assert!(
+        setup.contains("() = session.retired() => false,"),
+        "a session that ends mid-drain must leave the gate armed"
+    );
+
+    let drain = body_of("async fn forward_retained_datagrams(")
+        .split("while let Some(batch) = take_pending_datagrams(pending_sessions, session_key) {")
         .nth(1)
         .expect("post-setup pending datagram drain")
-        .split("gate.disarm();")
+        .split("Ok(true)")
         .next()
-        .expect("drain ends at the gate disarm");
+        .expect("a complete drain ends the function");
     assert!(
         !drain
             .lines()
             .any(|line| line.trim_start().starts_with("break")),
-        "no drain exit may reach `gate.disarm()` while the pending entry is still mapped"
+        "no drain exit may reach `Ok(true)` while the pending entry is still mapped"
     );
     let expiry = drain
         .split("if session.refuse_if_authorization_expired().is_some() {")
@@ -2438,7 +2457,7 @@ fn pending_drain_authorization_expiry_returns_with_the_gate_armed() {
     let arm = expiry.split('}').next().unwrap_or_default();
     assert_eq!(
         arm.trim(),
-        "return Ok(());",
+        "return Ok(false);",
         "a mid-drain authorization expiry must return with the gate still armed"
     );
 }

@@ -1193,6 +1193,71 @@ async fn control_plane_restore_wakes_the_poll_loop_when_only_the_registry_row_fa
     }
 }
 
+/// The admission guard is released after the import is committed. When only that
+/// fails, the error must not hold back the configuration either.
+#[tokio::test]
+async fn control_plane_restore_wakes_the_poll_loop_when_only_the_guard_release_fails() {
+    let (store, _tmp) = sqlite_store().await;
+    sqlx::query(
+        "CREATE TRIGGER fail_guard_release BEFORE UPDATE ON mtls_dns_admission_locks \
+         WHEN OLD.restore_owner IS NOT NULL AND NEW.restore_owner IS NULL \
+         BEGIN SELECT RAISE(FAIL, 'injected persistence failure'); END",
+    )
+    .execute(&store.pool())
+    .await
+    .expect("install the fault trigger");
+    let wake = Arc::new(ConfigChangeWakeSignal::new());
+    let mut state = control_plane_state(store.clone(), &wake);
+    state.runtime_config_apply = Some(AdminWriteApply::Wake {
+        scope: Arc::new(CpScope::All),
+        signal: wake.clone(),
+    });
+    let (base, _shutdown) = start_admin(state).await;
+
+    let mut proxy = proxy_payload("/restored");
+    let mut expected_wakes = 0;
+    // The guard stays with the restore that could not release it, so each one
+    // writes a namespace of its own.
+    for (is_conditional, query, wakes) in [
+        (false, "&apply=async", 0),
+        (false, "", 1),
+        (true, "&apply=async", 0),
+        (true, "", 1),
+    ] {
+        let namespace = format!("guard-{is_conditional}-{wakes}");
+        proxy["id"] = json!(namespace);
+        let client = reqwest::Client::new();
+        let mut request = client
+            .post(format!("{base}/restore?confirm=true{query}"))
+            .bearer_auth(admin_token())
+            .header("X-Ferrum-Namespace", &namespace)
+            .json(&json!({"proxies": [proxy]}));
+        if is_conditional {
+            let opened = client
+                .get(format!("{base}/backup?conditional=true"))
+                .bearer_auth(admin_token())
+                .header("X-Ferrum-Namespace", &namespace)
+                .send()
+                .await
+                .expect("read the namespace");
+            let tag = opened.headers()["etag"].clone();
+            request = request.header("If-Match", tag);
+        }
+        let refused = request.send().await.expect("restore");
+        assert!(refused.status().is_server_error(), "{namespace}");
+        assert!(
+            store
+                .get_proxy(&namespace, &namespace)
+                .await
+                .expect("read the proxy")
+                .is_some(),
+            "{namespace}: the configuration is committed"
+        );
+        expected_wakes += wakes;
+        assert_eq!(wake.signals_total(), expected_wakes, "{namespace}");
+    }
+}
+
 #[tokio::test]
 async fn deferred_batch_returns_202_with_cursor_and_converges() {
     // The exact shape the 30k scaling harness relies on (issues #4136/#4139):

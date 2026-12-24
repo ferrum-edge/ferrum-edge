@@ -626,8 +626,9 @@ impl AdminState {
     }
 
     /// Wake a control plane's poll loop after a restore that answers an error but
-    /// left a complete configuration: it was rolled back, or only the namespace
-    /// registry row that follows the import failed. The restore's clear and
+    /// left a complete configuration: it was rolled back, or only something that
+    /// follows the import failed, which is the release of the admission guard or
+    /// the namespace registry row. The restore's clear and
     /// import commit separately, so a poll that another write woke may have
     /// published the gap between them, and the error response skips
     /// [`Self::complete_live_config_mutation_after_commit`].
@@ -13266,6 +13267,9 @@ async fn handle_restore(
         .await;
         if restore_guard.release().await.is_err() {
             error_persistence_failure_redacted("conditional_restore_guard_release");
+            if response.status().is_success() && apply_mode == LiveApplyMode::Sync {
+                state.wake_control_plane_after_restore_error(namespace);
+            }
             return Ok(json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 &json!({"error": "Conditional restore outcome requires verification; admission guard release failed"}),
@@ -13834,6 +13838,9 @@ async fn handle_restore(
 
     if let Err(_error) = restore_guard.release().await {
         error_persistence_failure_redacted("restore_guard_release_after_successful_import");
+        if apply_mode == LiveApplyMode::Sync {
+            state.wake_control_plane_after_restore_error(namespace);
+        }
         return Ok(json_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             &json!({

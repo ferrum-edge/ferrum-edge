@@ -60,7 +60,7 @@ use crate::proxy::headers::{
     is_backend_response_strip_header, merge_proxy_headers_and_strip_for_grpc,
     parse_connection_listed_headers,
 };
-use crate::proxy::mesh_egress_observability::MeshAttemptPeer;
+use crate::proxy::mesh_egress_observability::MeshAttempt;
 use crate::tls::TlsPolicy;
 use crate::tls::backend::{
     BackendSvidGeneration, BackendTlsConfigCache, OwnedBackendTlsConfigInputs,
@@ -3269,6 +3269,12 @@ pub enum GrpcBackendUnavailableKind {
     /// `request_reached_wire` returns true and the connect-failure retry
     /// path does not replay non-idempotent POSTs across the same stream.
     BackendRequest,
+    /// The response headers arrived, but reading the buffered response body
+    /// failed. Post-wire like [`Self::BackendRequest`]. Maps to
+    /// [`crate::retry::ErrorClass::ProtocolError`] when the backend ended the
+    /// stream with `RST_STREAM` or `GOAWAY`, as for a streamed response, and to
+    /// [`crate::retry::ErrorClass::ConnectionReset`] otherwise.
+    ResponseBody,
     /// A pooled H2 `send_request` failed with hyper `is_canceled() == true`
     /// while the outbound body was still fully buffered and replayable.
     /// hyper's contract for that flag is that the request was **never
@@ -3315,7 +3321,8 @@ impl GrpcBackendUnavailableKind {
     ///
     /// Returns `false` for [`Self::BackendRequest`], which is emitted
     /// post-handshake from `send_request().await` and may have committed the
-    /// request headers / body bytes to the wire. The outer gRPC retry loops
+    /// request headers / body bytes to the wire, and for
+    /// [`Self::ResponseBody`], which follows it. The outer gRPC retry loops
     /// match on this predicate so `retry_on_connect_failure` doesn't bypass
     /// `retry_on_methods` for post-wire failures.
     pub fn is_connect_class(self) -> bool {
@@ -3335,7 +3342,7 @@ impl GrpcBackendUnavailableKind {
             // `retry_on_connect_failure` may rotate to another LB target (with
             // its own admission lane) — the same posture the raw-TCP path takes.
             | Self::MaxConnections => true,
-            Self::BackendRequest => false,
+            Self::BackendRequest | Self::ResponseBody => false,
         }
     }
 }
@@ -4852,8 +4859,8 @@ pub struct MeshMtlsGrpcTransport<'a> {
     target: &'a crate::config::types::UpstreamTarget,
     plan: crate::proxy::mesh_mtls_pool::MeshMtlsDialPlan<'a>,
     baggage_strip_prefixes: &'a [String],
-    /// See [`GrpcDispatchTransport::attempt_peer`].
-    attempt_peer: OnceLock<MeshAttemptPeer>,
+    /// See [`GrpcDispatchTransport::for_attempt`].
+    attempt: MeshAttempt,
 }
 
 /// A materialized Ambient HBONE gRPC transport: the pool, the target it was
@@ -4881,20 +4888,8 @@ pub struct HboneGrpcTransport<'a> {
     plan: crate::proxy::hbone_pool::HboneDialPlan<'a>,
     asserted_source_identity: Option<crate::identity::SpiffeId>,
     baggage_strip_prefixes: &'a [String],
-    /// See [`GrpcDispatchTransport::attempt_peer`].
-    attempt_peer: OnceLock<MeshAttemptPeer>,
-}
-
-/// Record the mesh connection an acquired sender rides in its transport's
-/// `attempt_peer` slot. A transport serves one attempt, so the slot is set once.
-fn note_attempt_peer(
-    slot: &OnceLock<MeshAttemptPeer>,
-    target: &crate::config::types::UpstreamTarget,
-    verified_peer: Option<&Arc<str>>,
-) {
-    if let Some(peer) = MeshAttemptPeer::verified(target, verified_peer) {
-        let _ = slot.set(peer);
-    }
+    /// See [`GrpcDispatchTransport::for_attempt`].
+    attempt: MeshAttempt,
 }
 
 /// Client-visible refusal when a `mesh.mtls` target's destination identity
@@ -5165,7 +5160,7 @@ impl<'a> GrpcDispatchTransport<'a> {
                     target,
                     plan,
                     baggage_strip_prefixes,
-                    attempt_peer: OnceLock::new(),
+                    attempt: MeshAttempt::default(),
                 }))
             }
             GrpcMeshDispatch::Hbone | GrpcMeshDispatch::HboneCrossCluster => {
@@ -5196,7 +5191,7 @@ impl<'a> GrpcDispatchTransport<'a> {
                     plan,
                     asserted_source_identity: asserted_source_identity.cloned(),
                     baggage_strip_prefixes,
-                    attempt_peer: OnceLock::new(),
+                    attempt: MeshAttempt::default(),
                 }))
             }
             GrpcMeshDispatch::RefuseCrossClusterMalformed => Err(GrpcTransportError::Unsupported {
@@ -5235,16 +5230,25 @@ impl<'a> GrpcDispatchTransport<'a> {
         }
     }
 
-    /// The mesh connection the attempt over this transport rode, for the
-    /// caller's destination labels (issue #8114). `None` until a sender was
-    /// acquired, so a failed dial names no peer, and always `None` for the
-    /// direct pool. Both frontends materialize a new transport per attempt, so
-    /// a retry never reads an earlier attempt's peer.
-    pub(crate) fn attempt_peer(&self) -> Option<MeshAttemptPeer> {
+    /// Use this transport for `attempt`, which then learns the connection that takes
+    /// the request, for the caller's destination labels (issue #8114). Both frontends
+    /// materialize a new transport per attempt. The direct pool carries no mesh
+    /// attempt.
+    pub(crate) fn for_attempt(mut self, attempt: &MeshAttempt) -> Self {
+        match &mut self {
+            Self::Direct(_) => {}
+            Self::MeshMtls(mesh) => mesh.attempt = attempt.clone(),
+            Self::Hbone(hbone) => hbone.attempt = attempt.clone(),
+        }
+        self
+    }
+
+    /// See [`Self::for_attempt`]. `None` for the direct pool.
+    fn attempt(&self) -> Option<&MeshAttempt> {
         match self {
             Self::Direct(_) => None,
-            Self::MeshMtls(mesh) => mesh.attempt_peer.get().cloned(),
-            Self::Hbone(hbone) => hbone.attempt_peer.get().cloned(),
+            Self::MeshMtls(mesh) => Some(&mesh.attempt),
+            Self::Hbone(hbone) => Some(&hbone.attempt),
         }
     }
 
@@ -5306,14 +5310,7 @@ impl<'a> GrpcDispatchTransport<'a> {
                         mesh.plan.sni_override,
                     )
                     .await
-                    .map(|sender| {
-                        note_attempt_peer(
-                            &mesh.attempt_peer,
-                            mesh.target,
-                            sender.verified_peer_spiffe_id(),
-                        );
-                        GrpcDispatchSender::MeshMtls(sender)
-                    })
+                    .map(GrpcDispatchSender::MeshMtls)
                     .map_err(mesh_mtls_pool_error_to_grpc)
             }
             Self::Hbone(hbone) => {
@@ -5335,24 +5332,15 @@ impl<'a> GrpcDispatchTransport<'a> {
                 )
                 .await
                 {
-                    Ok(result) => result
-                        .map(|sender| {
-                            note_attempt_peer(
-                                &hbone.attempt_peer,
-                                hbone.target,
-                                sender.verified_peer_spiffe_id(),
-                            );
-                            GrpcDispatchSender::H2(sender)
-                        })
-                        .map_err(|error| {
-                            hbone.grpc_pool.pool.manager().attribute_handshake_failure(
-                                proxy,
-                                Some(hbone.target),
-                                dial_started,
-                                GrpcBackendUnavailableKind::H2cHandshake,
-                                error,
-                            )
-                        }),
+                    Ok(result) => result.map(GrpcDispatchSender::H2).map_err(|error| {
+                        hbone.grpc_pool.pool.manager().attribute_handshake_failure(
+                            proxy,
+                            Some(hbone.target),
+                            dial_started,
+                            GrpcBackendUnavailableKind::H2cHandshake,
+                            error,
+                        )
+                    }),
                     Err(_) => Err(hbone
                         .grpc_pool
                         .pool
@@ -5940,13 +5928,18 @@ impl GrpcDispatchSender {
         &mut self,
         request: Request<GrpcBody>,
         handed_to_backend: &AtomicBool,
+        mesh_attempt: Option<&MeshAttempt>,
     ) -> Result<hyper::Response<Incoming>, GrpcDispatchSendError> {
         match self {
             Self::H2(sender) => {
                 handed_to_backend.store(true, Ordering::Relaxed);
+                if let Some(attempt) = mesh_attempt {
+                    attempt.handed_over(sender.verified_peer_spiffe_id());
+                }
                 sender
                     .send_request(request)
                     .await
+                    .inspect_err(|error| note_failed_send(mesh_attempt, error))
                     .map_err(GrpcDispatchSendError::Hyper)
             }
             Self::MeshMtls(sender) => {
@@ -5959,11 +5952,22 @@ impl GrpcDispatchSender {
                     Err(_) => Err(GrpcDispatchSendError::TrustWithdrawn),
                     Ok(fut) => {
                         handed_to_backend.store(true, Ordering::Relaxed);
-                        fut.await.map_err(GrpcDispatchSendError::Hyper)
+                        if let Some(attempt) = mesh_attempt {
+                            attempt.handed_over(sender.verified_peer_spiffe_id());
+                        }
+                        fut.await
+                            .inspect_err(|error| note_failed_send(mesh_attempt, error))
+                            .map_err(GrpcDispatchSendError::Hyper)
                     }
                 }
             }
         }
+    }
+}
+
+fn note_failed_send(mesh_attempt: Option<&MeshAttempt>, error: &hyper::Error) {
+    if let Some(attempt) = mesh_attempt {
+        attempt.send_failed(error);
     }
 }
 
@@ -7070,7 +7074,7 @@ async fn proxy_grpc_streaming_dispatch(
     let handed_to_backend = AtomicBool::new(false);
     let protocol_send_wait = async {
         // Gated above, before the upload was moved into `backend_req`.
-        let send_fut = sender.send_request(backend_req, &handed_to_backend);
+        let send_fut = sender.send_request(backend_req, &handed_to_backend, transport.attempt());
         let send_result = if let Some(deadline) = grpc_deadline_at {
             let bounded = send_with_post_upload_read_bound(
                 send_fut,
@@ -7927,7 +7931,7 @@ pub(crate) async fn proxy_grpc_request_core(
         // deadline or authorization lifetime that elapsed while the sender was
         // acquired is therefore refused here, with nothing handed over.
         dispatch_bounds.admit_handoff(auth)?;
-        let send_fut = sender.send_request(backend_req, &handed_to_backend);
+        let send_fut = sender.send_request(backend_req, &handed_to_backend, transport.attempt());
         if let Some((timeout_ms, deadline)) = shared_response_deadline {
             tokio::time::timeout_at(deadline, send_fut)
                 .await
@@ -8139,7 +8143,7 @@ pub(crate) async fn proxy_grpc_request_core(
                     }
                     warn_sampled!("gRPC: error reading backend response frame: {}", e);
                     return Err(GrpcProxyError::backend_unavailable_with_source(
-                        GrpcBackendUnavailableKind::BackendRequest,
+                        GrpcBackendUnavailableKind::ResponseBody,
                         format!("Error reading backend response body: {}", e),
                         e,
                     ));

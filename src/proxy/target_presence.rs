@@ -6,11 +6,12 @@
 //! not notice when its target leaves the route's pool. [`TargetPresence`] holds
 //! the rule both protocols end such a session by:
 //!
-//! * configuration took the target out of the pool: at the next check;
+//! * a reload changed the pool since the last check, and the target is not in
+//!   it: at this check;
 //! * only service discovery left it out: after [`DISCOVERY_WITHDRAWAL_GRACE`] of
-//!   continuous absence. A target that returns earlier keeps the session, and a
-//!   reload that does not change the pool neither shortens nor restarts the
-//!   wait.
+//!   continuous absence. A target that returns earlier keeps the session, also
+//!   when it left again before the next check, and a reload that does not change
+//!   the pool neither shortens nor restarts the wait.
 //!
 //! Both protocols also end a session whose target is still listed but now
 //! requires a transport that the session's plain UDP socket cannot provide. That
@@ -48,8 +49,9 @@ pub(crate) struct ConfiguredPool {
     /// `LoadBalancer::pool_revision` of the route's upstream.
     upstream_revision: u64,
     subset: Option<String>,
-    /// Can name the per-port lane of the route's first pick.
-    backend_port: u16,
+    /// The route's `backend_port` if a port override makes it select the lane
+    /// of the route's first pick. Without one the value has no effect.
+    lane_port: Option<u16>,
 }
 
 impl ConfiguredPool {
@@ -59,8 +61,41 @@ impl ConfiguredPool {
         Some(Self {
             upstream_revision: balancer.pool_revision,
             subset: route.upstream_subset.clone(),
-            backend_port: route.backend_port,
+            lane_port: route
+                .dispatch_port_overrides
+                .as_ref()
+                .is_some_and(|overrides| overrides.contains_key(&route.backend_port))
+                .then_some(route.backend_port),
         })
+    }
+}
+
+/// Whether the pool of one epoch holds the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Membership {
+    Listed,
+    Absent {
+        /// `LoadBalancer::departure_of` the target.
+        departure: Option<u64>,
+    },
+}
+
+impl Membership {
+    /// The pool of `route` does not hold `host:port`. The caller looked it up in
+    /// `subset`, or in the whole upstream.
+    pub(crate) fn absent(
+        route: &Proxy,
+        lb_snapshot: &LoadBalancerCacheInner,
+        subset: Option<&str>,
+        host: &str,
+        port: u16,
+    ) -> Self {
+        let departure = route
+            .upstream_id
+            .as_deref()
+            .and_then(|upstream_id| lb_snapshot.balancer(&route.namespace, upstream_id))
+            .and_then(|balancer| balancer.departure_of(subset, host, port));
+        Self::Absent { departure }
     }
 }
 
@@ -78,6 +113,8 @@ pub(crate) struct TargetPresence {
     /// When service discovery was first seen to leave the target out of the
     /// pool. `None` while the target is in it.
     absent_since: Option<Instant>,
+    /// The departure that began the absence, as far as it is known.
+    departure: Option<u64>,
 }
 
 /// A newer epoch that the caller has to look the target up in.
@@ -95,6 +132,7 @@ impl TargetPresence {
             lb_generation: epoch.lb_generation,
             pool: ConfiguredPool::of(route, &epoch.load_balancer),
             absent_since: None,
+            departure: None,
         }
     }
 
@@ -114,24 +152,29 @@ impl TargetPresence {
         Some(NewEpoch { reloaded })
     }
 
-    /// Record whether the target is `listed` in the route's `pool` of the new
-    /// epoch. Returns `true` when configuration took it out, which ends the
-    /// session at once.
+    /// Record the target's `membership` in the route's `pool` of the new epoch.
+    /// Returns `true` when it is absent after a reload changed the pool, which
+    /// ends the session at once.
     pub(crate) fn record(
         &mut self,
         epoch: NewEpoch,
         pool: Option<ConfiguredPool>,
-        listed: bool,
+        membership: Membership,
         now: Instant,
     ) -> bool {
         let reconfigured = epoch.reloaded && (pool.is_none() || pool != self.pool);
         self.pool = pool;
-        if listed {
+        let Membership::Absent { departure } = membership else {
             self.absent_since = None;
             return false;
-        }
+        };
         if reconfigured {
             return true;
+        }
+        if departure.is_some() && departure != self.departure {
+            // It came back and left again since the last check.
+            self.departure = departure;
+            self.absent_since = None;
         }
         self.absent_since.get_or_insert(now);
         false
@@ -225,15 +268,15 @@ impl SessionTarget {
             if standing.dns_override != self.dns_override.as_deref() {
                 return Some(SessionTargetEnd::RouteTargetPinChanged);
             }
-            let listed = match standing.listing {
-                Listing::Dialable => true,
-                Listing::Absent => false,
+            let membership = match standing.listing {
+                Listing::Dialable => Membership::Listed,
+                Listing::Absent => standing.absence,
                 Listing::TransportRequired => {
                     return Some(SessionTargetEnd::TargetTransportChanged);
                 }
             };
             let pool = standing.pool.clone();
-            if self.presence.record(epoch, pool, listed, now) {
+            if self.presence.record(epoch, pool, membership, now) {
                 return Some(SessionTargetEnd::RouteWithdrawn);
             }
         }
@@ -271,6 +314,8 @@ struct Standing<'e> {
     dns_override: Option<&'e str>,
     pool: Option<ConfiguredPool>,
     listing: Listing,
+    /// What to record when the listing is [`Listing::Absent`].
+    absence: Membership,
 }
 
 impl<'e> Standing<'e> {
@@ -295,6 +340,7 @@ impl<'e> Standing<'e> {
             dns_override: route.dns_override.as_deref(),
             pool: ConfiguredPool::of(route, balancers),
             listing,
+            absence: Membership::absent(route, balancers, None, &target.host, target.port),
         })
     }
 }

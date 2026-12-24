@@ -36,7 +36,7 @@ From 1.0.0 onward:
 | Custom-plugin Rust API | **Unstable**: not covered by SemVer; changes only in minor or major releases (not patch, except for a security fix), each with an upgrade-guide entry | [Custom plugins](#custom-plugin-rust-api) |
 | gRPC / proto | Internal between Ferrum components; not a public API | [gRPC and protobuf](#grpc-and-protobuf-surfaces) |
 | ClickHouse charge schema | Native row contract changes only in minor (additive) or major (incompatible) releases, with the DDL to apply | [ClickHouse](#clickhouse-chargeback-schema) |
-| Backup and config documents | A `GET /backup` export and a file-mode config file written by a 1.x release keep loading on later 1.x releases, through the entry points listed for each | [Backup and config format](#backup-export-and-file-config-format) |
+| Backup and config documents | A `GET /backup` export and a file-mode config file written by a 1.x release keep loading on later 1.x releases, through the entry points listed for each, apart from values refused under [Tighter validation](#tighter-validation) | [Backup and config format](#backup-export-and-file-config-format) |
 | Database schema | Forward-only migrations from 1.0.0 | [Database schema](#database-schema) |
 | Feature maturity | GA, Beta, Experimental, Dev-only, Out-of-scope, each with its own promise | [Feature maturity](#feature-maturity-levels) |
 
@@ -152,19 +152,23 @@ A minor release that refuses more than the release before it:
 
 - marks each such change **Breaking.** in the release notes and the upgrade guide,
   which say who is affected, how to find the values, and what to use instead;
-- refuses the value with an error that names the field, instead of ignoring it;
+- refuses a configuration value with an error that names the field, instead of
+  ignoring it;
 - sets a new limit well above ordinary use and states the number.
 
 Before a minor upgrade, run the new release's
-[`ferrum-edge validate`](cli.md) with the production settings, and
-`validate --backup` on a `GET /backup` export of every namespace. The upgrade
-guide names the changes these commands cannot see, such as a change to which
-requests a plugin accepts.
+[`ferrum-edge validate`](cli.md) with the production settings. For database and
+control-plane deployments, also run
+[`validate --backup`](cli.md#backup-export-check) on a `GET /backup` export of
+every namespace. The upgrade guide names the changes these commands cannot see,
+such as a change to which requests a plugin accepts.
 
 This rule was adopted on 2026-12-23. Before that, the policy reserved every
 tightening for a major release, but [1.1.0](upgrade_guide.md#upgrading-to-110) and
 [1.2.0](upgrade_guide.md#upgrading-to-120) already refused some values and requests
-that earlier releases accepted. Their upgrade notes list them.
+that earlier releases accepted. Their upgrade notes list them. The rule took
+effect at once in 1.3.0, without the notice of one minor release that
+[Changes to this policy](#changes-to-this-policy) requires for a weaker rule.
 
 ### Supported versions
 

@@ -258,7 +258,7 @@ use self::grpc_proxy::{
 use self::grpc_proxy::{GrpcConnectionPool, GrpcProxyError, GrpcResponseKind};
 use self::hbone_pool::{HboneConnectionPool, HbonePoolError};
 use self::http2_pool::Http2ConnectionPool;
-use self::mesh_egress_observability::{MeshAttemptPeer, annotate_mesh_attempt};
+use self::mesh_egress_observability::{MeshAttempt, annotate_mesh_attempt};
 use self::response_buffer_budget::charge_covers;
 
 /// Static empty HashMap used by rejection responses to avoid allocating a new
@@ -1279,51 +1279,18 @@ fn config_differs_only_in_document_metadata(a: &GatewayConfig, b: &GatewayConfig
     a == b
 }
 
-fn gateway_hbone_mtls_observed(error_class: Option<retry::ErrorClass>) -> bool {
-    !matches!(
-        error_class,
-        Some(
-            retry::ErrorClass::ConnectionTimeout
-                | retry::ErrorClass::ConnectionRefused
-                | retry::ErrorClass::ConnectionReset
-                | retry::ErrorClass::ConnectionClosed
-                | retry::ErrorClass::DnsLookupError
-                | retry::ErrorClass::TlsError
-                | retry::ErrorClass::ConnectionPoolError
-                | retry::ErrorClass::PortExhaustion
-                | retry::ErrorClass::ProtocolError
-                | retry::ErrorClass::DispatchPolicyRejected
-                | retry::ErrorClass::BackendConnectionLimit
-                | retry::ErrorClass::TrustWithdrawn
-                | retry::ErrorClass::BackendProtocolMismatch
-                | retry::ErrorClass::RequestError
-                | retry::ErrorClass::RequestBodyTooLarge
-                | retry::ErrorClass::RequestHeaderTooLarge
-        )
-    )
-}
-
-/// Stamp mesh transport metadata for an outbound mesh-mTLS-secured dispatch.
-/// `transport` is `Some("hbone")` for Ambient HBONE and `Some("mtls")` for
-/// Sidecar SVID-mTLS; `None` (non-mesh dispatch) stamps nothing.
+/// Write the mesh transport metadata of a dispatch over mutual TLS. `transport`
+/// is `"hbone"` for Ambient HBONE and `"mtls"` for Sidecar SVID-mTLS.
 ///
 /// `verified_peer_principal` is the destination principal of a target that
 /// declares none, as [`hbone_pool::undeclared_destination_principal`] read it
 /// from the connection that carried the attempt (issue #8094).
-pub(crate) fn annotate_gateway_mesh_metadata(
+pub(crate) fn stamp_gateway_mesh_metadata(
     ctx: &mut RequestContext,
     target: Option<&UpstreamTarget>,
-    transport: Option<&'static str>,
-    error_class: Option<retry::ErrorClass>,
+    transport: &'static str,
     verified_peer_principal: Option<&Arc<str>>,
 ) {
-    let Some(transport) = transport else {
-        return;
-    };
-    if !gateway_hbone_mtls_observed(error_class) {
-        return;
-    }
-
     ctx.metadata.insert(
         "mesh.connection_security_policy".to_string(),
         "mutual_tls".to_string(),
@@ -6653,18 +6620,25 @@ impl LoadBalancerConnectionGuard {
 /// selected (circuit breaker open, socket bind/connect, DTLS handshake,
 /// NodeWaypoint ownership re-checks). Recording the penalty from `Drop` keeps
 /// the accounting exactly-once across all of them without threading an error
-/// path through each one; the committed session disarms it.
+/// path through each one; the committed session disarms it. A setup that ends
+/// because its listener stops says nothing about the target.
 pub(crate) struct StreamLbSetupFailureGuard {
     target: Option<Arc<UpstreamTarget>>,
     balancer: Option<Arc<LoadBalancer>>,
+    listener_stop: udp_proxy::UdpListenerStop,
 }
 
 impl StreamLbSetupFailureGuard {
     pub(crate) fn new(
         target: Option<Arc<UpstreamTarget>>,
         balancer: Option<Arc<LoadBalancer>>,
+        listener_stop: udp_proxy::UdpListenerStop,
     ) -> Self {
-        Self { target, balancer }
+        Self {
+            target,
+            balancer,
+            listener_stop,
+        }
     }
 
     /// The session reached a committed state; no failure penalty is owed.
@@ -6676,7 +6650,9 @@ impl StreamLbSetupFailureGuard {
 
 impl Drop for StreamLbSetupFailureGuard {
     fn drop(&mut self) {
-        if let (Some(target), Some(balancer)) = (self.target.as_ref(), self.balancer.as_ref()) {
+        if let (Some(target), Some(balancer)) = (self.target.as_ref(), self.balancer.as_ref())
+            && !self.listener_stop.is_stopped()
+        {
             balancer.record_failed_attempt(target);
         }
     }
@@ -14881,9 +14857,12 @@ impl ProxyState {
     /// diffing is `updated_at`-based). Reconcile is idempotent and only restarts
     /// listeners whose reload key actually changed. `lb_changed` covers
     /// upstream edits the delta cannot see.
+    ///
+    /// A change of the order counts as well: see
+    /// [`Self::stream_proxy_order_changed`].
     fn delta_stream_listeners_changed(
         delta: &crate::config_delta::ConfigDelta,
-        old_config: &GatewayConfig,
+        stored_config: &GatewayConfig,
         new_config: &GatewayConfig,
         lb_changed: bool,
     ) -> bool {
@@ -14893,28 +14872,48 @@ impl ProxyState {
             || !delta.removed_upstream_ids.is_empty()
             || !delta.modified_upstreams.is_empty();
 
-        if delta.added_proxies.iter().any(is_stream)
-            || delta.modified_proxies.iter().any(is_stream)
+        delta.modified_proxies.iter().any(is_stream)
             || (upstreams_changed && new_config.proxies.iter().any(is_stream))
-        {
-            return true;
-        }
-        if delta.modified_proxies.is_empty() && delta.removed_proxy_ids.is_empty() {
-            return false;
-        }
+            || Self::stream_proxy_order_changed(stored_config, new_config)
+    }
 
-        let old_stream_proxy_ids: std::collections::HashSet<(&str, &str)> = old_config
-            .proxies
-            .iter()
-            .filter(|proxy| is_stream(proxy))
-            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
-            .collect();
-        delta
-            .modified_proxies
-            .iter()
-            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
-            .chain(delta.removed_proxy_ids.iter().map(|key| key.as_key()))
-            .any(|id| old_stream_proxy_ids.contains(&id))
+    fn spawn_stream_listener_reconcile(&self) {
+        let slm = self.stream_listener_manager.clone();
+        tokio::spawn(async move {
+            let failures = slm.reconcile().await;
+            for (proxy_id, port, err) in &failures {
+                tracing::error!(
+                    proxy_id = %proxy_id,
+                    port = port,
+                    "Stream listener failed to bind on config update: {}",
+                    err
+                );
+            }
+        });
+    }
+
+    /// Whether the two configurations list different stream proxies, or the
+    /// same ones in another order.
+    ///
+    /// Proxies that share a listener are tried in the order of the
+    /// configuration, and the listener keeps the order it started with.
+    /// `ConfigDelta` compares proxies by identity and does not see a reorder.
+    ///
+    /// `stored_config` is `ProxyState.config`, which the listeners follow. The
+    /// request epoch does not do: a reload that only reorders replaces the
+    /// former alone, so the epoch can still have an older order.
+    fn stream_proxy_order_changed(
+        stored_config: &GatewayConfig,
+        new_config: &GatewayConfig,
+    ) -> bool {
+        fn stream_proxies(config: &GatewayConfig) -> impl Iterator<Item = (&str, &str)> {
+            config
+                .proxies
+                .iter()
+                .filter(|proxy| proxy.dispatch_kind.is_stream())
+                .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+        }
+        !stream_proxies(stored_config).eq(stream_proxies(new_config))
     }
 
     /// Whether a route-indexed proxy's effective route-table content changed
@@ -15192,7 +15191,8 @@ impl ProxyState {
     /// Reconcile the runtime around an epoch that was published without a
     /// `ConfigDelta`, because the changed proxies or upstreams kept their
     /// `updated_at`: target health, DNS warmup, capability refresh, service
-    /// discovery, active health checks and stream listeners (upstream TLS).
+    /// discovery, active health checks and stream listeners (upstream TLS, or
+    /// the order of the proxies: `stream_order_changed`).
     ///
     /// Shared by the full-snapshot and the incremental apply, so a change that
     /// `ConfigDelta` cannot see ends in the same state on both.
@@ -15201,6 +15201,7 @@ impl ProxyState {
         new_config: &GatewayConfig,
         route_hostnames: Vec<(String, Option<String>, Option<u64>)>,
         changed_upstreams: &[Upstream],
+        stream_order_changed: bool,
     ) {
         self.prune_stale_target_health(new_config);
         let mut new_hostnames = route_hostnames;
@@ -15227,29 +15228,29 @@ impl ProxyState {
             self.health_checker
                 .restart_with_shutdown(&new_cfg, self.health_check_shutdown_rx.clone());
         }
-        let slm = self.stream_listener_manager.clone();
-        if upstreams_changed
+        let upstream_reaches_a_listener = upstreams_changed
             && new_config
                 .proxies
                 .iter()
-                .any(|p| p.dispatch_kind.is_stream())
-        {
-            tokio::spawn(async move {
-                let failures = slm.reconcile().await;
-                for (proxy_id, port, err) in &failures {
-                    tracing::error!(
-                        proxy_id = %proxy_id,
-                        port = port,
-                        "Stream listener failed to bind on config update: {}",
-                        err
-                    );
-                }
-            });
-        } else {
-            tokio::spawn(async move {
-                slm.sync_node_waypoint_udp_steering().await;
-            });
+                .any(|p| p.dispatch_kind.is_stream());
+        self.settle_stream_listeners(upstream_reaches_a_listener || stream_order_changed);
+    }
+
+    /// Bring the stream listeners in line with a publication in the background:
+    /// reconcile them when it can affect one. A publication that cannot may still
+    /// change the desired NodeWaypoint UDP steering set (ClusterIP-only mesh
+    /// updates), so that is synced against the sockets bound now. A
+    /// rejected-or-unbound destination then cannot stay marked, and a newly
+    /// desired VIP on an already-bound port need not wait for a proxy delta.
+    fn settle_stream_listeners(&self, listeners_changed: bool) {
+        if listeners_changed {
+            self.spawn_stream_listener_reconcile();
+            return;
         }
+        let slm = self.stream_listener_manager.clone();
+        tokio::spawn(async move {
+            slm.sync_node_waypoint_udp_steering().await;
+        });
     }
 
     /// Prune target health against one live load-balancer snapshot.
@@ -16084,6 +16085,10 @@ impl ProxyState {
             |current| {
                 let delta = ConfigDelta::compute(&current.config, new_config);
                 if delta.is_empty() {
+                    stream_listeners_changed.set(Self::stream_proxy_order_changed(
+                        &self.config.load(),
+                        new_config,
+                    ));
                     // ConfigDelta does not represent node-local plugin-file
                     // contents or the mesh block. Claim an accepted MMDB
                     // validation handoff before deciding this generation is a
@@ -16221,7 +16226,7 @@ impl ProxyState {
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
                     &delta,
-                    &current.config,
+                    &self.config.load(),
                     new_config,
                     staged.request_epoch.lb_changed,
                 ));
@@ -16242,6 +16247,9 @@ impl ProxyState {
                 // The staging closure already stored the unchanged candidate
                 // (and its `loaded_at`) under the publication lock.
                 debug!("Config poll: candidate valid but unchanged, skipping update");
+                if stream_listeners_changed.get() {
+                    self.spawn_stream_listener_reconcile();
+                }
                 return ConfigApplyOutcome::Unchanged;
             }
             Err(e) => {
@@ -16300,19 +16308,12 @@ impl ProxyState {
                     new_config,
                     projected_route_hostnames_for_warmup,
                     &projected_lb_upstreams_for_reconcile,
+                    stream_listeners_changed.get(),
                 );
                 return ConfigApplyOutcome::Applied;
             }
             debug!("Config update: out-of-band mesh/trust/MMDB generation republished");
-            // ClusterIP-only mesh updates do not restart stream listeners, but
-            // they can change the desired NodeWaypoint UDP steering set. Sync
-            // against currently bound sockets so a rejected-or-unbound
-            // destination cannot stay marked, and a newly desired VIP on an
-            // already-bound port is published without waiting for a proxy delta.
-            let slm = self.stream_listener_manager.clone();
-            tokio::spawn(async move {
-                slm.sync_node_waypoint_udp_steering().await;
-            });
+            self.settle_stream_listeners(stream_listeners_changed.get());
             return ConfigApplyOutcome::Applied;
         };
         let proxy_plugin_rebuild_count = proxy_plugin_rebuild_count.get();
@@ -16391,25 +16392,7 @@ impl ProxyState {
             || !delta.removed_upstream_ids.is_empty()
             || !delta.modified_upstreams.is_empty()
             || lb_changed.get();
-        if stream_listeners_changed.get() {
-            let slm = self.stream_listener_manager.clone();
-            tokio::spawn(async move {
-                let failures = slm.reconcile().await;
-                for (proxy_id, port, err) in &failures {
-                    tracing::error!(
-                        proxy_id = %proxy_id,
-                        port = port,
-                        "Stream listener failed to bind on config update: {}",
-                        err
-                    );
-                }
-            });
-        } else {
-            let slm = self.stream_listener_manager.clone();
-            tokio::spawn(async move {
-                slm.sync_node_waypoint_udp_steering().await;
-            });
-        }
+        self.settle_stream_listeners(stream_listeners_changed.get());
 
         // Log a concise summary of what changed
         let total_changes = delta.added_proxies.len()
@@ -16863,6 +16846,10 @@ impl ProxyState {
                     new_config,
                 );
                 if delta.is_empty() {
+                    stream_listeners_changed.set(Self::stream_proxy_order_changed(
+                        &self.config.load(),
+                        new_config,
+                    ));
                     // A concurrent writer can make the prospective delta above
                     // disappear after its off-thread MMDB generation was
                     // accepted. Claim and publish that handoff rather than
@@ -16981,7 +16968,7 @@ impl ProxyState {
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
                     &delta,
-                    &current.config,
+                    &self.config.load(),
                     new_config,
                     staged.request_epoch.lb_changed,
                 ));
@@ -17040,7 +17027,10 @@ impl ProxyState {
                     new_config,
                     projected_route_hostnames_for_warmup,
                     &projected_lb_upstreams_for_reconcile,
+                    stream_listeners_changed.get(),
                 );
+            } else if stream_listeners_changed.get() {
+                self.spawn_stream_listener_reconcile();
             }
             return IncrementalApplyResult::Outcome(ConfigApplyOutcome::Applied);
         };
@@ -18548,9 +18538,8 @@ async fn handle_websocket_request_authenticated(
     // released exactly when the dedicated backend connection closes. Captured
     // out of the loop alongside the handshake.
     let backend_conn_guard;
-    // The mesh connection the current attempt rode, for the caller's
-    // destination labels (issue #8114). Cleared by every attempt.
-    let mut ws_mesh_peer: Option<MeshAttemptPeer>;
+    // The current attempt, for the caller's destination labels (issue #8114).
+    let mut ws_mesh_attempt;
     let backend_handshake = loop {
         // Enforce DestinationRule `connectionPool.tcp.maxConnections` for this
         // destination port BEFORE dialing. A proxied WebSocket opens one
@@ -18648,7 +18637,7 @@ async fn handle_websocket_request_authenticated(
         // calls `connect_websocket_backend`). Recomputed per attempt because the
         // retry loop may rotate `current_target`.
         let ws_mesh_egress = current_target.as_deref().and_then(websocket_mesh_egress);
-        ws_mesh_peer = None;
+        ws_mesh_attempt = ctx.begin_mesh_attempt(current_target.as_ref());
         // The client's request target (`:path`), preserved byte-for-byte into the
         // mesh WS dial so `ws://svc-b/ws?room=1` reaches the destination as
         // `/ws?room=1` (not `/`). Derived from the SAME computed backend URL the
@@ -18906,7 +18895,7 @@ async fn handle_websocket_request_authenticated(
                         // `None` on an unauthenticated client → gateway SVID
                         // (HTTP-path parity).
                         ctx.mesh_source_principal(),
-                        &mut ws_mesh_peer,
+                        &ws_mesh_attempt,
                     )
                     .await
                     .map(|handshake| WsBackendHandshake::Mesh(Box::new(handshake))),
@@ -19196,6 +19185,7 @@ async fn handle_websocket_request_authenticated(
                     }
 
                     if !retry_path_mismatch {
+                        ctx.end_mesh_attempt();
                         let delay = retry::retry_delay(retry_config, ws_attempt);
                         tokio::time::sleep(delay).await;
                         ws_attempt += 1;
@@ -19356,12 +19346,9 @@ async fn handle_websocket_request_authenticated(
                 ctx.terminal_record.mark_counted();
                 state.request_count.fetch_add(1, Ordering::Relaxed);
                 record_status(&state, ws_failure_status.as_u16());
-                annotate_mesh_attempt(
-                    ctx,
-                    current_target.as_deref(),
-                    ws_outcome_error_class,
-                    ws_mesh_peer.as_ref(),
-                );
+                if !ws_is_pre_wire {
+                    annotate_mesh_attempt(ctx, &ws_mesh_attempt);
+                }
 
                 // Log with error_class for WebSocket backend failures.
                 // Dispatch to the full plugin chain — the default `.log()` impl
@@ -19446,7 +19433,7 @@ async fn handle_websocket_request_authenticated(
         }
     };
 
-    annotate_mesh_attempt(ctx, current_target.as_deref(), None, ws_mesh_peer.as_ref());
+    annotate_mesh_attempt(ctx, &ws_mesh_attempt);
 
     // A successful CROSS-CLUSTER Ambient HBONE WS dial leaves `current_target.host`
     // and `current_backend_url` holding the SCOPED SYNTHETIC `mesh-xc-hbone|...`
@@ -22227,10 +22214,9 @@ pub(crate) async fn connect_mesh_websocket_backend(
     // client cert authenticates the gateway; see `MeshMtlsConnectionPool`). `None`
     // falls back to the gateway SVID, mirroring the HTTP HBONE path.
     source_identity: Option<&crate::identity::SpiffeId>,
-    // Out-parameter: the mesh connection this attempt rode, set once its peer
-    // is verified. It survives a refusal the backend answered, so a denied
+    // Learns the connection that takes the upgrade request, so that a denied
     // upgrade still names its destination (issue #8114).
-    mesh_peer: &mut Option<MeshAttemptPeer>,
+    mesh_attempt: &MeshAttempt,
 ) -> Result<MeshBackendWsHandshake, Box<dyn std::error::Error + Send + Sync>> {
     let mut ws_config = WebSocketConfig::default();
     ws_config.max_frame_size = Some(max_websocket_frame_size_bytes);
@@ -22320,8 +22306,7 @@ pub(crate) async fn connect_mesh_websocket_backend(
                 }
             };
             let mtls_port = mesh_mtls_pool::target_mesh_mtls_port(target);
-            let mut verified_peer = None;
-            let opened = state
+            let ws_tunnel = state
                 .mesh_mtls_pool
                 .open_ws_connect_tunnel(
                     proxy,
@@ -22335,13 +22320,9 @@ pub(crate) async fn connect_mesh_websocket_backend(
                     dial_plan.expected_trust_domain.as_ref(),
                     dial_plan.sni_override,
                     forwarded_headers,
-                    &mut verified_peer,
+                    mesh_attempt,
                 )
-                .await;
-            if opened.is_ok() || verified_peer.is_some() {
-                *mesh_peer = MeshAttemptPeer::verified(target, verified_peer.as_ref());
-            }
-            let ws_tunnel = opened?;
+                .await?;
 
             // The Extended CONNECT response (200) already confirmed the upgrade,
             // so the tunnel IS the raw WebSocket frame transport — wrap it as a
@@ -22504,7 +22485,6 @@ pub(crate) async fn connect_mesh_websocket_backend(
                     )));
                 }
             };
-            *mesh_peer = MeshAttemptPeer::verified(target, tunnel.verified_peer_spiffe_id());
 
             // Speak the WebSocket THROUGH the byte tunnel with an inner H1
             // client handshake (`Sec-WebSocket-Key`/`Upgrade`/`Connection`,
@@ -22559,6 +22539,7 @@ pub(crate) async fn connect_mesh_websocket_backend(
             // replay a non-idempotent upgrade. Do not use inner-first
             // `timeout_at`: an elapsed deadline or exact timer/result tie
             // must expire.
+            mesh_attempt.handed_over(tunnel.verified_peer_spiffe_id());
             let (stream, response) = match await_deadline_first(
                 establishment_deadline,
                 client_async_with_config(
@@ -38978,7 +38959,7 @@ pub mod request_stack_test_support {
             &'a RequestContext,
             &'a mut Instant,
             &'a BackendAttemptHandoff,
-            &'a mut Option<MeshAttemptPeer>,
+            &'a MeshAttempt,
         ) -> F,
     ) -> usize {
         std::mem::size_of::<F>()
@@ -45113,12 +45094,16 @@ async fn handle_proxy_request_inner(
         // with a Trailers-Only gRPC UNAVAILABLE whose message names the failed
         // contract and never echoes a SPIFFE ID, SNI name, trust domain, or dial
         // address. There is deliberately no direct-dial fallback.
+        //
+        // The attempt behind `grpc_result`, for the caller's destination labels
+        // (issue #8114). Every retry dispatch replaces it.
+        let mut grpc_mesh_attempt = ctx.begin_mesh_attempt(upstream_target.as_ref());
         let grpc_transport = match resolve_grpc_dispatch_transport(
             &state,
             upstream_target.as_deref(),
             ctx.mesh_source_principal(),
         ) {
-            Ok(transport) => transport,
+            Ok(transport) => transport.for_attempt(&grpc_mesh_attempt),
             Err(transport_error) => {
                 let message = transport_error.message();
                 let diagnostic = transport_error.diagnostic().as_str();
@@ -46318,9 +46303,6 @@ async fn handle_proxy_request_inner(
         // backoff deadline, an open breaker) records no attempt that was never
         // sent.
         let mut grpc_last_attempt_recorded = false;
-        // The mesh connection the attempt behind `grpc_result` rode (issue
-        // #8114). Every retry dispatch replaces it.
-        let mut grpc_mesh_peer = grpc_transport.attempt_peer();
         // gRPC retry loop — retries on connection failures
         if grpc_has_retry && let Some(retry_config) = &proxy.retry {
             let mut grpc_attempt = 0u32;
@@ -46514,6 +46496,7 @@ async fn handle_proxy_request_inner(
                 // The failed attempt's route budget ends here: backoff is bounded
                 // by the RPC's total deadline alone.
                 ctx.end_grpc_route_attempt();
+                ctx.end_mesh_attempt();
                 let delay = retry::retry_delay(retry_config, grpc_attempt);
                 if let Some(deadline) = ctx.grpc_deadline_at() {
                     if tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
@@ -46524,7 +46507,7 @@ async fn handle_proxy_request_inner(
                             grpc_proxy::GrpcDeadlinePhase::RetryBackoff,
                         ));
                         // No attempt was served, so the sample names no peer.
-                        grpc_mesh_peer = None;
+                        grpc_mesh_attempt = MeshAttempt::default();
                         break;
                     }
                 } else {
@@ -46774,12 +46757,13 @@ async fn handle_proxy_request_inner(
                 // authority, pinned peer, and cross-cluster SNI / trust-domain
                 // scope, so a target that mutated across a live reload fails
                 // closed here instead of being dialed on a stale plan.
+                let retry_mesh_attempt = ctx.begin_mesh_attempt(grpc_current_target.as_ref());
                 let grpc_retry_transport = match resolve_grpc_dispatch_transport(
                     &state,
                     grpc_current_target.as_deref(),
                     ctx.mesh_source_principal(),
                 ) {
-                    Ok(transport) => transport,
+                    Ok(transport) => transport.for_attempt(&retry_mesh_attempt),
                     Err(transport_error) => {
                         let message = transport_error.message();
                         warn!(
@@ -46866,7 +46850,7 @@ async fn handle_proxy_request_inner(
                     attempt_span.scope(attempt).await
                 };
                 grpc_last_attempt_recorded = false;
-                grpc_mesh_peer = grpc_retry_transport.attempt_peer();
+                grpc_mesh_attempt = retry_mesh_attempt;
                 if charge_grpc_route_attempt_budget_expiry(&ctx, &mut grpc_result) {
                     // As for the initial attempt: the charged terminal bounds
                     // its hooks by the marker.
@@ -47023,12 +47007,10 @@ async fn handle_proxy_request_inner(
             }
             ctx.record_backend_attempt(dispatch_error, grpc_dispatch_on_wire, None);
         }
-        annotate_mesh_attempt(
-            &mut ctx,
-            grpc_final_upstream_target.as_deref(),
-            dispatch_error,
-            grpc_mesh_peer.as_ref().filter(|_| grpc_dispatch_on_wire),
-        );
+        ctx.end_mesh_attempt();
+        if grpc_dispatch_on_wire {
+            annotate_mesh_attempt(&mut ctx, &grpc_mesh_attempt);
+        }
         match grpc_result {
             Ok(GrpcResponseKind::Streaming(grpc_streaming)) => {
                 let grpc_backend_admission_elapsed = grpc_backend_admission_started_at.elapsed();
@@ -49763,17 +49745,11 @@ async fn handle_proxy_request_inner(
     // `mut`: the pre-commitment authorization terminal below neutralizes the
     // health inputs of a dispatch the gateway itself cancelled (#3815).
     let mut final_backend_url: Option<String> = None;
-    // The mesh transport of the last attempt actually dispatched, set where
-    // `final_backend_url` is set after a retry dispatch; `None` while the
-    // initial attempt's transport stands (issue #7159).
-    let mut final_dispatch_transport: Option<Option<&'static str>> = None;
-    // The verified peer of the connection that carried the attempt behind the
-    // final result, for a mesh target that declares no destination principal
-    // (issue #8094). The dispatch writes it as it sends the request, so an
-    // attempt that never reached a connection leaves it `None`. Cleared before
-    // every retry and for every refused rotation: it must never name the peer
-    // of an earlier attempt.
-    let mut final_mesh_peer_principal: Option<MeshAttemptPeer> = None;
+    // The attempt behind the final result, for the caller's destination labels.
+    // The dispatch notes in it which connection it sends the request on. Every
+    // retry replaces it and every refused rotation clears it: it must never name
+    // the peer of an earlier attempt.
+    let mut final_mesh_attempt = ctx.begin_mesh_attempt(upstream_target.as_ref());
     let (mut backend_resp, final_cb_target_key, final_upstream_target) = if let Some(retry_config) =
         retry_config
     {
@@ -49840,7 +49816,7 @@ async fn handle_proxy_request_inner(
                         inbound_version,
                         &mut backend_admission_started_at,
                         &initial_attempt_handoff,
-                        &mut final_mesh_peer_principal,
+                        &final_mesh_attempt,
                         None,
                     )
                 }),
@@ -50115,6 +50091,7 @@ async fn handle_proxy_request_inner(
             // A gRPC-flavored request's route attempt budget ends with the
             // failed attempt, so backoff is bounded by its total deadline alone.
             ctx.end_grpc_route_attempt();
+            ctx.end_mesh_attempt();
             let delay = retry::retry_delay(retry_config, attempt);
             if let Some(deadline) = ctx.grpc_deadline_at() {
                 if tokio::time::timeout_at(deadline, tokio::time::sleep(delay))
@@ -50128,6 +50105,8 @@ async fn handle_proxy_request_inner(
                         &ctx.request_headers_view(owned_proxy_headers_ref),
                         result.backend_resolved_ip.clone(),
                     );
+                    // No attempt was served, so the sample names no peer.
+                    final_mesh_attempt = MeshAttempt::default();
                     break;
                 }
             } else if let Some(deadline) = route_request_deadline {
@@ -50145,6 +50124,7 @@ async fn handle_proxy_request_inner(
                         retry::ErrorClass::DispatchPolicyRejected,
                     );
                     route_request_timeout_phase = Some(ROUTE_REQUEST_TIMEOUT_PHASE_RETRY_BACKOFF);
+                    final_mesh_attempt = MeshAttempt::default();
                     break;
                 }
             } else {
@@ -50260,7 +50240,7 @@ async fn handle_proxy_request_inner(
                 };
                 final_upstream_target = current_target.clone();
                 final_backend_url = Some(current_url.clone());
-                final_mesh_peer_principal = None;
+                final_mesh_attempt = MeshAttempt::default();
                 sticky_dispatch_refused = true;
                 backend_admission_started_at = Instant::now();
                 skip_final_cb_record = true;
@@ -50336,7 +50316,7 @@ async fn handle_proxy_request_inner(
                 };
                 final_upstream_target = current_target.clone();
                 final_backend_url = Some(current_url.clone());
-                final_mesh_peer_principal = None;
+                final_mesh_attempt = MeshAttempt::default();
                 sticky_dispatch_refused = true;
                 backend_admission_started_at = Instant::now();
                 // No backend attempt was made for the rotated target. Keep the
@@ -50392,7 +50372,7 @@ async fn handle_proxy_request_inner(
                 };
                 final_upstream_target = current_target.clone();
                 final_backend_url = Some(current_url.clone());
-                final_mesh_peer_principal = None;
+                final_mesh_attempt = MeshAttempt::default();
                 sticky_dispatch_refused = true;
                 backend_admission_started_at = Instant::now();
                 skip_final_cb_record = true;
@@ -50418,7 +50398,7 @@ async fn handle_proxy_request_inner(
                 );
                 final_upstream_target = current_target.clone();
                 final_backend_url = Some(current_url.clone());
-                final_mesh_peer_principal = None;
+                final_mesh_attempt = MeshAttempt::default();
                 sticky_dispatch_refused = true;
                 backend_admission_started_at = Instant::now();
                 skip_final_cb_record = true;
@@ -50526,6 +50506,7 @@ async fn handle_proxy_request_inner(
             ctx.begin_grpc_route_attempt();
             let retry_attempt_budget =
                 RouteAttemptBudget::from_start(route_attempt_timeout, &mut route_attempt_deadline);
+            final_mesh_attempt = ctx.begin_mesh_attempt(current_target.as_ref());
             // This retry's own `otel_tracing` CLIENT span and `traceparent`
             // (issue #5864).
             let retry_attempt_span = ctx.begin_backend_attempt_span_for_view(
@@ -50534,7 +50515,6 @@ async fn handle_proxy_request_inner(
             );
             let retry_attempt_headers =
                 retry_attempt_span.headers_view(ctx.request_headers_view(owned_proxy_headers_ref));
-            final_mesh_peer_principal = None;
             let attempt_result = if retry_dispatch_hbone || retry_dispatch_mesh_mtls {
                 let retry_attempt_header_map = retry_attempt_headers.to_map();
                 match await_backend_attempt_route_deadline(
@@ -50560,7 +50540,7 @@ async fn handle_proxy_request_inner(
                             ctx.request_is_secure,
                             &bytes_sent_observed,
                             inbound_version,
-                            &mut final_mesh_peer_principal,
+                            &final_mesh_attempt,
                         )
                     }),
                 )
@@ -50687,13 +50667,6 @@ async fn handle_proxy_request_inner(
             }
             final_upstream_target = current_target.clone();
             final_backend_url = Some(current_url.clone());
-            final_dispatch_transport = Some(if retry_dispatch_hbone {
-                Some("hbone")
-            } else if retry_dispatch_mesh_mtls {
-                Some("mtls")
-            } else {
-                None
-            });
         }
         (result, current_cb_target_key, final_upstream_target)
     } else {
@@ -50751,7 +50724,7 @@ async fn handle_proxy_request_inner(
                         inbound_version,
                         &mut backend_admission_started_at,
                         &dispatch_attempt_handoff,
-                        &mut final_mesh_peer_principal,
+                        &final_mesh_attempt,
                         native_grpc_streaming_prefix,
                     )
                 }),
@@ -50972,22 +50945,11 @@ async fn handle_proxy_request_inner(
     let backend_resolved_ip = backend_resp.backend_resolved_ip;
     let backend_error_class = backend_resp.error_class;
     // Attribute the target and transport of the attempt that answered, not
-    // the first attempt's, after a retry rotation (issue #7159).
-    annotate_gateway_mesh_metadata(
-        &mut ctx,
-        final_upstream_target.as_deref(),
-        final_dispatch_transport.unwrap_or(if current_dispatch_hbone {
-            Some("hbone")
-        } else if current_dispatch_mesh_mtls {
-            Some("mtls")
-        } else {
-            None
-        }),
-        backend_error_class,
-        final_mesh_peer_principal
-            .as_ref()
-            .and_then(MeshAttemptPeer::undeclared_principal),
-    );
+    // the first attempt's, after a retry rotation (issue #7159). A target that
+    // had the request is the destination however the attempt ended, and no
+    // other one is: a deadline can also end an attempt during its dial.
+    ctx.end_mesh_attempt();
+    annotate_mesh_attempt(&mut ctx, &final_mesh_attempt);
 
     debug!(
         proxy_id = %proxy.id,
@@ -55066,8 +55028,8 @@ async fn proxy_to_backend_mesh_retry(
     request_is_secure: bool,
     ctx_bytes_sent_observed: &Arc<std::sync::atomic::AtomicU64>,
     inbound_version: hyper::Version,
-    // Out-parameter: the verified connection this attempt was sent on.
-    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
+    // Learns the verified connection this attempt is sent on.
+    mesh_attempt: &MeshAttempt,
 ) -> (
     retry::BackendResponse,
     Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -55194,7 +55156,7 @@ async fn proxy_to_backend_mesh_retry(
             route_request_body_limit,
             route_response_body_limit,
             inbound_version,
-            mesh_peer_principal,
+            mesh_attempt,
         )
     } else {
         boxed_proxy_to_backend_mesh_mtls(
@@ -55218,7 +55180,7 @@ async fn proxy_to_backend_mesh_retry(
             route_response_body_limit,
             None,
             inbound_version,
-            mesh_peer_principal,
+            mesh_attempt,
         )
     };
     let (response, _, request_body_exceeded) = mesh_dispatch.await;
@@ -55326,7 +55288,7 @@ fn boxed_proxy_to_backend_hbone<'a>(
     route_request_body_limit: Option<usize>,
     route_response_body_limit: Option<usize>,
     inbound_version: hyper::Version,
-    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
+    mesh_attempt: &'a MeshAttempt,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_hbone(
@@ -55349,7 +55311,7 @@ fn boxed_proxy_to_backend_hbone<'a>(
             route_request_body_limit,
             route_response_body_limit,
             inbound_version,
-            mesh_peer_principal,
+            mesh_attempt,
         )
         .await
     })
@@ -55443,7 +55405,7 @@ fn boxed_proxy_to_backend_mesh_mtls<'a>(
     route_response_body_limit: Option<usize>,
     unix_socket_path: Option<&'a str>,
     inbound_version: hyper::Version,
-    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
+    mesh_attempt: &'a MeshAttempt,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_mesh_mtls(
@@ -55467,7 +55429,7 @@ fn boxed_proxy_to_backend_mesh_mtls<'a>(
             route_response_body_limit,
             unix_socket_path,
             inbound_version,
-            mesh_peer_principal,
+            mesh_attempt,
         )
         .await
     })
@@ -55580,7 +55542,7 @@ fn boxed_proxy_to_backend_mesh_retry<'a>(
     request_is_secure: bool,
     ctx_bytes_sent_observed: &'a Arc<std::sync::atomic::AtomicU64>,
     inbound_version: hyper::Version,
-    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
+    mesh_attempt: &'a MeshAttempt,
 ) -> BoxedMeshRetryDispatchFuture<'a> {
     Box::pin(proxy_to_backend_mesh_retry(
         state,
@@ -55600,7 +55562,7 @@ fn boxed_proxy_to_backend_mesh_retry<'a>(
         request_is_secure,
         ctx_bytes_sent_observed,
         inbound_version,
-        mesh_peer_principal,
+        mesh_attempt,
     ))
 }
 
@@ -55632,8 +55594,8 @@ pub(crate) async fn proxy_h3_plain_http_mesh_buffered(
     client_ip: &str,
     xff_append_ip: &str,
     request_is_secure: bool,
-    // Out-parameter: the verified connection this attempt was sent on.
-    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
+    // Learns the verified connection this attempt is sent on.
+    mesh_attempt: &MeshAttempt,
 ) -> retry::BackendResponse {
     let dispatch_hbone = hbone_pool::target_hbone_enabled(upstream_target);
     let dispatch_mesh_mtls = mesh_mtls_pool::target_mesh_mtls_enabled(upstream_target);
@@ -55695,7 +55657,7 @@ pub(crate) async fn proxy_h3_plain_http_mesh_buffered(
         &request_ctx.bytes_sent_observed,
         // The client spoke HTTP/3, as on every other H3 bridge (issue #7165).
         hyper::Version::HTTP_3,
-        mesh_peer_principal,
+        mesh_attempt,
     )
     .await;
     h3_mesh_buffered_retry_response(response, request_body_exceeded)
@@ -55737,7 +55699,7 @@ pub(crate) fn boxed_proxy_h3_plain_http_mesh_buffered<'a>(
     client_ip: &'a str,
     xff_append_ip: &'a str,
     request_is_secure: bool,
-    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
+    mesh_attempt: &'a MeshAttempt,
 ) -> BoxedH3PlainHttpMeshBufferedFuture<'a> {
     Box::pin(proxy_h3_plain_http_mesh_buffered(
         state,
@@ -55752,7 +55714,7 @@ pub(crate) fn boxed_proxy_h3_plain_http_mesh_buffered<'a>(
         client_ip,
         xff_append_ip,
         request_is_secure,
-        mesh_peer_principal,
+        mesh_attempt,
     ))
 }
 
@@ -56808,7 +56770,7 @@ fn boxed_proxy_to_backend_unix_h2c<'a>(
     route_response_body_limit: Option<usize>,
     unix_socket_path: Option<&'a str>,
     inbound_version: hyper::Version,
-    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
+    mesh_attempt: &'a MeshAttempt,
 ) -> BoxedBackendDispatchFuture<'a> {
     Box::pin(proxy_to_backend_mesh_mtls(
         state,
@@ -56831,7 +56793,7 @@ fn boxed_proxy_to_backend_unix_h2c<'a>(
         route_response_body_limit,
         unix_socket_path,
         inbound_version,
-        mesh_peer_principal,
+        mesh_attempt,
     ))
 }
 
@@ -56907,11 +56869,10 @@ async fn proxy_to_backend(
     // with it so a retry can replay it after the budget cancels this future.
     // Left unmarked on paths that answer without a backend.
     backend_attempt_handoff: &BackendAttemptHandoff,
-    // Out-parameter for the mesh transports: the verified connection this
-    // attempt was sent on, with the destination principal of a target that
-    // declares none. It outlives a route deadline that cancels the attempt after
-    // the send, and stays empty when one cancels it during the dial.
-    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
+    // For the mesh transports: learns the verified connection this attempt is
+    // sent on. What it learned outlives a route deadline that cancels the attempt
+    // after the send; one that cancels it during the dial leaves nothing.
+    mesh_attempt: &MeshAttempt,
     // Optional peeked native-gRPC prefix/trailers and incremental framing
     // validation state for the mesh-mTLS / Unix-socket h2c streaming path.
     native_grpc_streaming_prefix: Option<Box<grpc_proxy::GrpcStreamingPrefixOptions>>,
@@ -57256,7 +57217,7 @@ async fn proxy_to_backend(
                 route_response_body_limit,
                 Some(socket_path),
                 inbound_version,
-                mesh_peer_principal,
+                mesh_attempt,
             )
             .await
         } else {
@@ -57369,7 +57330,7 @@ async fn proxy_to_backend(
                 route_request_body_limit,
                 route_response_body_limit,
                 inbound_version,
-                mesh_peer_principal,
+                mesh_attempt,
             )
         })
         .await;
@@ -57522,7 +57483,7 @@ async fn proxy_to_backend(
                 // SVID-mTLS transport, not a unix socket.
                 None,
                 inbound_version,
-                mesh_peer_principal,
+                mesh_attempt,
             )
         })
         .await;
@@ -67084,8 +67045,8 @@ async fn proxy_to_backend_hbone(
     // (`GHSA-xrfj-852f-645j`).
     route_response_body_limit: Option<usize>,
     inbound_version: hyper::Version,
-    // Out-parameter: the verified connection this attempt was sent on.
-    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
+    // Learns the verified connection this attempt is sent on.
+    mesh_attempt: &MeshAttempt,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -67461,7 +67422,7 @@ async fn proxy_to_backend_hbone(
         inner_plan.as_ref(),
         inbound_version,
         upload_auth,
-        mesh_peer_principal,
+        mesh_attempt,
     )
     .await
 }
@@ -67499,7 +67460,7 @@ fn boxed_proxy_to_backend_hbone_after_ready<'a>(
     inner_plan: Option<&'a HboneInnerDispatchPlan<'a>>,
     inbound_version: hyper::Version,
     upload_auth: Option<RequestAuthLifetimePlan>,
-    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
+    mesh_attempt: &'a MeshAttempt,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_hbone_after_ready(
@@ -67526,7 +67487,7 @@ fn boxed_proxy_to_backend_hbone_after_ready<'a>(
             inner_plan,
             inbound_version,
             upload_auth,
-            mesh_peer_principal,
+            mesh_attempt,
         )
         .await
     })
@@ -67558,8 +67519,8 @@ async fn proxy_to_backend_hbone_after_ready(
     inbound_version: hyper::Version,
     // The plan the outer dispatcher derived once (issue #7166).
     upload_auth: Option<RequestAuthLifetimePlan>,
-    // Out-parameter: the verified connection this attempt was sent on.
-    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
+    // Learns the verified connection this attempt is sent on.
+    mesh_attempt: &MeshAttempt,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -67865,8 +67826,7 @@ async fn proxy_to_backend_hbone_after_ready(
         };
         let reused = checkout.reused();
         let dial_started = checkout.dial_started();
-        *mesh_peer_principal =
-            MeshAttemptPeer::verified(target, checkout.verified_peer_spiffe_id());
+        mesh_attempt.handed_over(checkout.verified_peer_spiffe_id());
         // The response wait OWNS the lease (issue #5720). If the inner
         // connection stops reading requests while this one may still be queued
         // on it — the destination reset or closed it at the moment tokio's
@@ -68039,7 +67999,7 @@ async fn proxy_to_backend_hbone_after_ready(
                     backend_req = unsent;
                     // That connection never carried the request; the replacement
                     // can reach a different peer.
-                    *mesh_peer_principal = None;
+                    mesh_attempt.handed_back();
                     checkout = match boxed_open_hbone_inner_h1(
                         state,
                         proxy,
@@ -68109,6 +68069,9 @@ async fn proxy_to_backend_hbone_after_ready(
                 // That makes it a pre-wire `ConnectionPoolError` on a fresh
                 // lease too (issue #5720).
                 let never_sent = try_err.take_message().is_some();
+                if never_sent {
+                    mesh_attempt.handed_back();
+                }
                 // The gateway's own request body failing is not the
                 // destination's failure (issue #6776): the typed upload
                 // terminals name the cause. A handed-back request was never
@@ -69741,8 +69704,8 @@ async fn proxy_to_backend_mesh_mtls(
     // identity boundary instead.
     unix_socket_path: Option<&str>,
     inbound_version: hyper::Version,
-    // Out-parameter: the verified connection this attempt was sent on.
-    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
+    // Learns the verified connection this attempt is sent on.
+    mesh_attempt: &MeshAttempt,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -70282,7 +70245,7 @@ async fn proxy_to_backend_mesh_mtls(
         inbound_version,
         // The plan derived once for this dispatch (issue #7166).
         checkout_auth,
-        mesh_peer_principal,
+        mesh_attempt,
     )
     .await
 }
@@ -70346,7 +70309,7 @@ fn boxed_proxy_to_backend_mesh_mtls_after_ready<'a>(
     client_grpc_deadline_at: Option<tokio::time::Instant>,
     inbound_version: hyper::Version,
     upload_auth: Option<RequestAuthLifetimePlan>,
-    mesh_peer_principal: &'a mut Option<MeshAttemptPeer>,
+    mesh_attempt: &'a MeshAttempt,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_mesh_mtls_after_ready(
@@ -70376,7 +70339,7 @@ fn boxed_proxy_to_backend_mesh_mtls_after_ready<'a>(
             client_grpc_deadline_at,
             inbound_version,
             upload_auth,
-            mesh_peer_principal,
+            mesh_attempt,
         )
         .await
     })
@@ -70411,8 +70374,8 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     inbound_version: hyper::Version,
     // The plan the outer dispatcher derived once (issue #7166).
     upload_auth: Option<RequestAuthLifetimePlan>,
-    // Out-parameter: the verified connection this attempt was sent on.
-    mesh_peer_principal: &mut Option<MeshAttemptPeer>,
+    // Learns the verified connection this attempt is sent on.
+    mesh_attempt: &MeshAttempt,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -70855,9 +70818,11 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let send_fut = match sender.send_request(backend_req) {
         Ok(fut) => {
-            *mesh_peer_principal =
-                MeshAttemptPeer::verified(target, sender.verified_peer_spiffe_id());
-            fut
+            mesh_attempt.handed_over(sender.verified_peer_spiffe_id());
+            async move {
+                fut.await
+                    .inspect_err(|error| mesh_attempt.send_failed(error))
+            }
         }
         Err(err) => {
             if is_grpc_flavored {
@@ -79322,7 +79287,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut backend_start,
             &BackendAttemptHandoff::default(),
-            &mut None,
+            &MeshAttempt::default(),
             None,
         )
         .await;
@@ -79392,7 +79357,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
-                &mut None,
+                &MeshAttempt::default(),
                 None,
             )
             .await;
@@ -79520,7 +79485,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
-                &mut None,
+                &MeshAttempt::default(),
                 None,
             )
             .await;
@@ -79700,7 +79665,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut std::time::Instant::now(),
             &BackendAttemptHandoff::default(),
-            &mut None,
+            &MeshAttempt::default(),
             None,
         )
         .await;
@@ -81168,6 +81133,36 @@ mod tests {
         assert!(!changed(&http, &config(DispatchKind::HttpPool, t1), false));
         assert!(!changed(&empty, &http, false));
         assert!(!changed(&http, &empty, false));
+
+        // Proxies that share a port are tried in the order of the
+        // configuration. The HTTP proxies between them do not matter.
+        let ordered = |ids: &[&str]| {
+            route_delta_config(
+                ids.iter()
+                    .map(|id| {
+                        let kind = if id.starts_with("http") {
+                            DispatchKind::HttpPool
+                        } else {
+                            DispatchKind::TcpRaw
+                        };
+                        route_delta_proxy(id, kind, t0)
+                    })
+                    .collect(),
+            )
+        };
+        let before = ordered(&["any", "http", "subnet"]);
+        assert!(changed(&before, &ordered(&["subnet", "any"]), false));
+        assert!(changed(
+            &before,
+            &ordered(&["subnet", "http", "any"]),
+            false
+        ));
+        assert!(!changed(&before, &ordered(&["any", "subnet"]), false));
+        assert!(!changed(
+            &before,
+            &ordered(&["http", "any", "subnet"]),
+            false
+        ));
 
         // An upstream edit can change a stream proxy's backend TLS.
         assert!(changed(&tcp, &tcp, true));
@@ -84901,7 +84896,7 @@ mod tests {
             "edge-proxy-default".to_string(),
         );
 
-        annotate_gateway_mesh_metadata(&mut ctx, Some(&target), Some("hbone"), None, None);
+        stamp_gateway_mesh_metadata(&mut ctx, Some(&target), "hbone", None);
 
         assert_eq!(
             ctx.metadata
@@ -84927,74 +84922,6 @@ mod tests {
                 .map(String::as_str),
             Some("payments")
         );
-    }
-
-    #[test]
-    fn gateway_hbone_metadata_skips_pre_mtls_failures() {
-        let mut ctx =
-            RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/".to_string());
-
-        annotate_gateway_mesh_metadata(
-            &mut ctx,
-            None,
-            Some("hbone"),
-            Some(retry::ErrorClass::TlsError),
-            None,
-        );
-
-        assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
-        assert!(!ctx.metadata.contains_key("mesh.gateway.transport"));
-    }
-
-    #[test]
-    fn gateway_hbone_metadata_skips_unclassified_connect_failures() {
-        let mut ctx =
-            RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/".to_string());
-
-        annotate_gateway_mesh_metadata(
-            &mut ctx,
-            None,
-            Some("hbone"),
-            Some(retry::ErrorClass::RequestError),
-            None,
-        );
-
-        assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
-        assert!(!ctx.metadata.contains_key("mesh.gateway.transport"));
-    }
-
-    #[test]
-    fn gateway_hbone_metadata_skips_pre_tunnel_body_limit_failures() {
-        let mut ctx =
-            RequestContext::new("127.0.0.1".to_string(), "POST".to_string(), "/".to_string());
-
-        annotate_gateway_mesh_metadata(
-            &mut ctx,
-            None,
-            Some("hbone"),
-            Some(retry::ErrorClass::RequestBodyTooLarge),
-            None,
-        );
-
-        assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
-        assert!(!ctx.metadata.contains_key("mesh.gateway.transport"));
-    }
-
-    #[test]
-    fn gateway_hbone_metadata_skips_connect_rejection_protocol_errors() {
-        let mut ctx =
-            RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/".to_string());
-
-        annotate_gateway_mesh_metadata(
-            &mut ctx,
-            None,
-            Some("hbone"),
-            Some(retry::ErrorClass::ProtocolError),
-            None,
-        );
-
-        assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
-        assert!(!ctx.metadata.contains_key("mesh.gateway.transport"));
     }
 
     /// Build a workload record for the guard tests.

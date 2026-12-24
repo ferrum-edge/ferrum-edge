@@ -637,6 +637,7 @@ use crossbeam_utils::CachePadded;
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 /// Cap on a precomputed smooth-WRR schedule length.
 ///
@@ -784,6 +785,64 @@ impl WrrSchedule {
 fn next_pool_revision() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// How long a balancer remembers that a target left. A session looks for its
+/// target every few seconds, so it sees the departure long before this.
+const DEPARTURE_RETENTION: Duration = Duration::from_secs(300);
+
+/// A target's place in the whole upstream (`None`) or in one of its subsets.
+type PoolMember = (Option<String>, String, u16);
+
+/// The targets that left an upstream or one of its subsets a short time ago, each
+/// with a number that no other departure has.
+///
+/// A long-lived session looks at the published balancer from time to time.
+/// Between two looks its target can come back and leave again, and only the
+/// number tells the new absence from the old one. A target whose tags change
+/// moves between subsets and keeps its address.
+#[derive(Default)]
+struct Departures(HashMap<PoolMember, (u64, Instant)>);
+
+impl Departures {
+    /// The departures known once `current` replaces `previous`.
+    fn after(previous: Option<&LoadBalancer>, current: &LoadBalancer) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
+        let Some(previous) = previous else {
+            return Self::default();
+        };
+        let unchanged = previous.targets.len() == current.targets.len()
+            && previous
+                .targets
+                .iter()
+                .zip(&current.targets)
+                .all(|(old, new)| old.port == new.port && old.host == new.host)
+            && previous.subset_indices == current.subset_indices;
+        if unchanged && previous.departures.0.is_empty() {
+            return Self::default();
+        }
+        let listed: HashSet<PoolMember> = current.pool_members().collect();
+        let now = Instant::now();
+        let mut departures: HashMap<_, _> = previous
+            .departures
+            .0
+            .iter()
+            .filter(|(member, (_, left))| {
+                !listed.contains(*member)
+                    && now.saturating_duration_since(*left) < DEPARTURE_RETENTION
+            })
+            .map(|(member, departure)| (member.clone(), *departure))
+            .collect();
+        for member in previous.pool_members() {
+            if !listed.contains(&member) {
+                departures
+                    .entry(member)
+                    .or_insert_with(|| (NEXT.fetch_add(1, Ordering::Relaxed), now));
+            }
+        }
+        Self(departures)
+    }
 }
 
 /// Whether two values of one upstream define its candidate pools alike: the
@@ -1983,6 +2042,7 @@ impl LoadBalancerCache {
             previous,
         );
         balancer.pool_revision = pool_revision;
+        balancer.departures = Departures::after(previous, &balancer);
         Arc::new(balancer)
     }
 
@@ -4042,6 +4102,7 @@ pub struct LoadBalancer {
     /// changing its pools. Any other configuration change gets a new one. While
     /// the revision stays the same, only discovery added or removed targets.
     pub(crate) pool_revision: u64,
+    departures: Departures,
 }
 
 /// Per-target state derived from `UpstreamLocalityLbSetting` so the hot
@@ -4552,6 +4613,7 @@ impl LoadBalancer {
             cross_cluster_failover_present,
             // The cache assigns it in `build_balancer_with_targets`.
             pool_revision: 0,
+            departures: Departures::default(),
         }
     }
 
@@ -7670,6 +7732,34 @@ impl LoadBalancer {
         self.targets.iter().enumerate().filter(move |(_, target)| {
             target.port == port && target.host.eq_ignore_ascii_case(host)
         })
+    }
+
+    /// Every place that [`Departures`] follows.
+    fn pool_members(&self) -> impl Iterator<Item = PoolMember> + '_ {
+        let member = |subset: Option<&String>, target: &UpstreamTarget| {
+            (
+                subset.cloned(),
+                target.host.to_ascii_lowercase(),
+                target.port,
+            )
+        };
+        let whole = self.targets.iter().map(move |target| member(None, target));
+        let subsets = self.subset_indices.iter().flat_map(move |(name, indices)| {
+            indices
+                .iter()
+                .map(move |&index| member(Some(name), &self.targets[index]))
+        });
+        whole.chain(subsets)
+    }
+
+    /// The number of the target's latest departure from `subset`, or from the
+    /// whole upstream, if it left a short time ago and is not back. See
+    /// [`Departures`].
+    pub(crate) fn departure_of(&self, subset: Option<&str>, host: &str, port: u16) -> Option<u64> {
+        self.departures
+            .0
+            .get(&(subset.map(str::to_owned), host.to_ascii_lowercase(), port))
+            .map(|(number, _)| *number)
     }
 
     /// Resolve a CLIENT-NAMED `host:port` inside the `(port lane, subset)`

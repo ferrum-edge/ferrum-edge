@@ -281,6 +281,7 @@ async fn try_spawn_tcp_listener(
         proxy_id: PROXY_ID.to_string(),
         proxy_namespace: ferrum_edge::config::types::default_namespace(),
         config: config_swap,
+        backend_tls_proxy: None,
         dns_cache,
         request_epoch,
         health_checker: Arc::new(ferrum_edge::health_check::HealthChecker::new()),
@@ -681,6 +682,9 @@ async fn shared_udp_listener_reads_the_sni_after_its_first_proxy_became_http() {
         |port| {
             let mut edited = edited_into_http(passthrough(port, 0, "edited", &["a.example.com"]));
             edited.passthrough = false;
+            // Its new hosts belong to HTTP routing. One of them names a host
+            // that another proxy still serves here.
+            edited.hosts.push("b.example.com".to_string());
             vec![
                 edited,
                 passthrough(port, 1, "kept", &["b.example.com"]),
