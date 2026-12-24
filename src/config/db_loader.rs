@@ -1621,8 +1621,8 @@ impl DatabaseStore {
                  AND plugin_name IN ({name_placeholders}) {after_last_id}ORDER BY id LIMIT ?"
             ));
             let mut query = sqlx::query(&sql).bind(namespace);
-            for name in names {
-                query = query.bind(name);
+            for name in &names {
+                query = query.bind(*name);
             }
             if let Some(last_id) = last_id.as_deref() {
                 query = query.bind(last_id);

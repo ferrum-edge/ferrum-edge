@@ -7045,6 +7045,7 @@ impl RequestContext {
             route_attempt_timeout: self.route_attempt_timeout,
             grpc_route_attempt_timeout: self.grpc_route_attempt_timeout,
             grpc_route_attempt_deadline_at: self.grpc_route_attempt_deadline_at,
+            mesh_attempt: self.mesh_attempt.clone(),
             grpc_deadline_header_is_remaining: self.grpc_deadline_header_is_remaining,
             gateway_deadline_response_selected: self.gateway_deadline_response_selected,
             charged_backend_deadline_terminal: self.charged_backend_deadline_terminal,
