@@ -968,7 +968,10 @@ async fn an_exploded_property_of_several_kinds_can_be_one_plain_field() {
         assert_accepted(&multipart, &text, MULTIPART, parts(fields).as_bytes()).await;
     }
     for (fields, detail) in [
-        (&[("field", "x")][..], "at /field"),
+        (
+            &[("field", "x")][..],
+            "No compatible composed-schema scalar conversion",
+        ),
         (&[("role", "admin")], "at /field"),
         (&[("role", "user"), ("field", "5")], TWICE),
     ] {

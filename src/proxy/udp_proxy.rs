@@ -3548,7 +3548,6 @@ enum UdpReplyCommitStop {
 /// `RwLock`) on the common unchanged (`false`) path, falling back to
 /// `borrow()` only after the sender actually publishes a new value. Treating
 /// a closed channel (`Err`) as triggered matches `udp_reply_shutdown_cancel`.
-#[cfg(target_os = "linux")]
 #[inline]
 fn shutdown_watch_triggered(rx: &watch::Receiver<bool>) -> bool {
     match rx.has_changed() {

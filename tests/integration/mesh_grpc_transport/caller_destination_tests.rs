@@ -1105,11 +1105,11 @@ async fn an_abandoned_call_that_no_peer_has_names_nobody_inner() {
         .await;
     assert_none_named(&dialling.series_for(1).await);
 
-    let (peer, mut streams) = start_scripted_sidecar_peer(
-        Arc::clone(&files.identities.server_slot),
-        StreamFate::Refuse,
-    )
-    .await;
+    // It hangs up on every dial, so the call has to wait before the next one.
+    let closing = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind closing peer");
+    let peer = closing.local_addr().expect("listener addr");
     let waiting = Caller::start(
         "caller-abandoned-backoff",
         &files,
@@ -1122,8 +1122,8 @@ async fn an_abandoned_call_that_no_peer_has_names_nobody_inner() {
     .await;
     waiting
         .cancel_grpc_after(async {
-            streams.recv().await.expect("the peer is up");
-            // Ample time for the refusal to put the call into its backoff.
+            drop(closing.accept().await.expect("the gateway dials the peer"));
+            // Ample time for the failed dial to put the call into its backoff.
             tokio::time::sleep(Duration::from_secs(1)).await;
         })
         .await;
