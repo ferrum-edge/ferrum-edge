@@ -61,6 +61,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request that a deadline ended while the gateway was still connecting (HTTP/3),
   or between two attempts (gRPC), was recorded with the workload identity of its
   target and with mutual TLS. It is now recorded with an `unknown` destination.
+- **A peer that closes a ServiceWaypoint HTTP tunnel right after its last response
+  no longer counts as a protocol error (#8250).** Such a tunnel sometimes ended as
+  `inner_protocol_error` instead of `clean_close` in
+  `ferrum_mesh_service_waypoint_l7_tunnel_terminations_total`. The gateway then
+  also logged a warning that "the inner bytes are not valid HTTP" and reset the
+  tunnel with `RST_STREAM(CONNECT_ERROR)`. It happened when the close arrived
+  before the gateway had registered that its last HTTP/1 response was sent. That
+  was rare, and more likely under load. The peer already had the whole response,
+  so nothing was lost, and no tunnel hung.
+
+  A peer that closes before a request head or a response is complete still counts
+  as `inner_protocol_error`. The warning for that case now says that the peer
+  closed the tunnel. If you match on the old text, update the match.
 
 ## [1.3.0] - 2026-12-24
 
@@ -209,12 +222,13 @@ and what to do.
     one of them applies to the proxy.
   - Every write that these checks refused is still refused. One thing changes: a
     stored row that cannot be decoded no longer blocks creating or updating an
-    HTTP proxy or a plugin config that needs neither check and does not read that
-    row for another one.
+    HTTP proxy, or a `proxy` or `proxy_group` scoped plugin config, that needs
+    neither check.
   - Some writes still read the whole namespace for other checks: creating or
-    updating a stream proxy, a proxy with `mtls_auth` or a global plugin config,
-    deleting a proxy or a plugin config, and writing a Consumer with an mTLS, HMAC
-    or JWT credential.
+    updating a stream proxy, a proxy with `mtls_auth`, a `global` plugin config,
+    an enabled `transaction_log_schema` or a plugin config with a `schema_ref`,
+    deleting a proxy or a plugin config, and writing a Consumer with an mTLS,
+    HMAC or JWT credential.
 - **`jwks_auth` no longer repeats the signature check for a token that keeps
   coming back.** A token that is used often costs less CPU per request; one that
   is used a few times gains nothing, and a changed JWKS document starts it over.
@@ -222,9 +236,10 @@ and what to do.
   key set past `jwks_max_stale_seconds`, `exp`, `nbf`, scopes, roles, the
   certificate binding, and the DPoP proof all still apply to every request.
   The verified claims of such a token, which can include personal data, now
-  stay in process memory. They are used until the token expires, for at most 15
-  minutes after its last signature check, and freed up to a minute later. Set the new `cache_verified_tokens: false` to
-  verify every request in full and keep no claims.
+  stay in process memory until the token expires, for at most 15 minutes after
+  its last signature check; a sweep once a minute then frees them. Set the new
+  `cache_verified_tokens: false` to verify every request in full and keep no new
+  claims.
   `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` limits the memory for the whole
   process (default 64 MiB); `0` turns this off for every instance, including
   the one mesh mode generates. See **Repeated tokens** in
@@ -240,10 +255,11 @@ and what to do.
   our own patches, which are gone (hyper 010 to 013 and hyper-util 001). No
   setting changes. You may notice:
   - **Retries through the reqwest client.** A backend can close a fresh HTTP/1.1
-    connection before the gateway has sent anything on it. hyper now says that
-    the request was never sent, so the gateway logs `connection_pool_error`
+    connection while the request still waits to be sent on it. hyper now says
+    that the request was never sent, so the gateway logs `connection_pool_error`
     instead of `connection_closed` or `connection_reset`, and
-    `retry_on_connect_failure` applies whatever the method. The direct HTTP/1.1
+    `retry_on_connect_failure` applies whatever the method. A first write that
+    fails keeps its old class. The direct HTTP/1.1
     pool already worked this way. The reqwest client carries retries, requests
     that body plugins still work on, and all HTTP/1.1 backend requests with
     `FERRUM_POOL_HTTP1_DIRECT=false`.
@@ -273,7 +289,9 @@ and what to do.
   without the final chunk, and a response that the gateway buffers becomes a
   `502`. The log has `body_error_class`
   `protocol_error`, and the failure counts against the backend like any other
-  reset during the response. A backend that ends its response first and then
+  reset during the response. A native gRPC response that the gateway buffers
+  has the class `connection_reset` instead and answers `UNAVAILABLE` under HTTP
+  `200`. A backend that ends its response first and then
   sends the reset, to say that it does not need the rest of the upload, is not
   affected.
 - **DTLS handshakes recover better from lost, repeated and damaged messages.** The
@@ -321,8 +339,9 @@ and what to do.
   first check already refused an attachment to a TCP or HTTP proxy, so this
   closes a gap in the second check, not in the first. If the namespace already
   holds an invalid attachment, for example from a direct database edit, such a
-  batch is now refused until that is repaired, with 409, or 400 if the first
-  check already reads the attachment. **Breaking** for such a
+  batch is now refused with 409 until that is repaired. A batch whose first check
+  already sees the attachment, for example because it also writes a `global`
+  plugin config, still gets a 400. **Breaking** for such a
   namespace; `ferrum-edge validate --backup` finds the attachment.
 - **The caches no longer serve an answer stored before an edit of how its proxy
   reaches the backend (#8232).** A global or proxy-group instance keeps its

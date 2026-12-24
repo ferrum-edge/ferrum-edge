@@ -78,8 +78,9 @@ concern malformed messages, which common clients and servers do not send.
 - **Rolling back to 1.2.1:** The database needs no change. First remove
   `cache_verified_tokens` from every `jwks_auth` config and
   `redis_local_copy_max_bytes` from every `ai_semantic_cache` config: 1.2.1
-  refuses keys it does not know. `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` can
-  stay; 1.2.1 ignores it. Roll back every CP and DP together.
+  refuses keys it does not know, on a disabled plugin config once it is
+  enabled. `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` can stay; 1.2.1 ignores
+  it. Roll back every CP and DP together.
 
 ### At a glance: 1.3.0
 
@@ -102,7 +103,7 @@ an uncommon DTLS library, against 1.3.0 before the upgrade.
 | `Content-Length` next to `Transfer-Encoding` is dropped from an HTTP/1.1 backend's response | a client or a response plugin reads the `Content-Length` of such a response | Let the backend send only one of the two |
 | [Connections that a backend closes before the request is sent](#connections-closed-before-the-request-is-sent) have the class `connection_pool_error`, and `retry_on_connect_failure` applies | you alert on `connection_closed` or `connection_reset`, or use retries | Add `connection_pool_error` to the alerts |
 | [Control planes broadcast admin writes soon](#control-planes-broadcast-admin-writes-soon) | you create resources that belong together in several requests, or load many resources one by one | Use one `POST /batch` or API spec, or `?apply=async` |
-| `POST /batch` with a `udp_rate_limiting` plugin config answers `409`, or `400` for a `global` one, when the namespace already holds an invalid `udp_rate_limiting` attachment **Breaking.** | the plugin is attached to a TCP or HTTP proxy in the database, for example after a direct edit | `validate --backup` finds the attachment. Attach the plugin to UDP or DTLS proxies only, or remove it |
+| `POST /batch` with a `udp_rate_limiting` plugin config answers `409` when the namespace already holds an invalid `udp_rate_limiting` attachment **Breaking.** It is a `400`, as before, when the first check already sees the attachment, for example because the batch also writes a `global` plugin config | the plugin is attached to a TCP or HTTP proxy in the database, for example after a direct edit | `validate --backup` finds the attachment. Attach the plugin to UDP or DTLS proxies only, or remove it |
 | [Verified JWT claims stay in memory](#verified-jwt-claims-stay-in-memory) | you use `jwks_auth`, or mesh `RequestAuthentication`, and claims must not be kept | Set `cache_verified_tokens: false`, or `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES=0` |
 | `ai_semantic_cache` entries in Redis are not used again (#8232) | you use `sync_mode: redis` | Expect more provider calls until the cache is warm. Old entries expire by their TTL. Gateways on 1.2.1 and 1.3.0 do not share entries |
 | `ai_semantic_cache` in Redis mode answers from local memory first | you delete or replace keys in Redis to change answers | Change `redis_key_prefix`, or restart the gateways; otherwise an entry is served until its `ttl_seconds` ends |
@@ -118,17 +119,20 @@ complete. 1.3.0 treats it as a failure:
 - an HTTP/1.1 connection is closed without the final chunk;
 - a response that the gateway buffers becomes a `502`;
 - the log has `body_error_class` `protocol_error`, and the failure counts against
-  the backend, like any other reset during the response.
+  the backend, like any other reset during the response;
+- a native gRPC response that the gateway buffers has the class
+  `connection_reset` instead and answers `UNAVAILABLE` under HTTP `200`.
 
 A backend that ends its response first and then sends the reset, because it does
 not need the rest of the upload, is not affected.
 
 ### Connections closed before the request is sent
 
-A backend can close a fresh HTTP/1.1 connection before the gateway has sent
-anything on it. On the reqwest path, the gateway logged this as
+A backend can close a fresh HTTP/1.1 connection while the request still waits to
+be sent on it. On the reqwest path, the gateway logged this as
 `connection_closed` or `connection_reset`. It now logs `connection_pool_error`,
-as the direct HTTP/1.1 pool already did. The reqwest path carries retries,
+as the direct HTTP/1.1 pool already did. A first write that fails keeps its old
+class. The reqwest path carries retries,
 requests that body plugins still work on, and all HTTP/1.1 backend requests with
 `FERRUM_POOL_HTTP1_DIRECT=false`.
 
@@ -165,15 +169,15 @@ proof still apply to every request.
 
 For this, the gateway keeps the verified claims in process memory. They can
 include personal data, such as an email address. The token itself is not kept,
-only its SHA-256. The claims are used until the token expires (`exp` plus the
-clock skew), and for at most 15 minutes after the last signature check; they are
-freed up to a minute later. This includes
+only its SHA-256. The claims stay until the token expires (`exp` plus the clock
+skew), and for at most 15 minutes after the last signature check. A sweep once a
+minute frees expired claims. This includes
 correctly signed tokens whose request was then refused, for example for a missing
 scope.
 
 | Setting | Effect |
 |---|---|
-| `cache_verified_tokens: false` in a `jwks_auth` config | This instance verifies every request in full and keeps no claims |
+| `cache_verified_tokens: false` in a `jwks_auth` config | This instance verifies every request in full and keeps no new claims. Claims kept before the change stay until the deadlines above |
 | `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES=0` | The same for every instance in the process, also for the one that mesh mode generates from `RequestAuthentication`. It wins over `cache_verified_tokens: true` |
 | `FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES` from `32768` to `1073741824` | Memory limit for the whole process; the default is `67108864` (64 MiB). Another value stops startup |
 
@@ -185,8 +189,8 @@ the cache limit as well.
 ### New settings
 
 All three are optional. In 1.2.1 the two plugin options are unknown keys and the
-plugin config is refused, so add them only when every gateway and control plane
-that reads the configuration runs 1.3.0.
+plugin config is refused (a disabled one once it is enabled), so add them only
+when every gateway and control plane that reads the configuration runs 1.3.0.
 
 | Setting | Default | Purpose |
 |---|---|---|
