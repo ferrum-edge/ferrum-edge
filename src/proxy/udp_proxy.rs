@@ -664,6 +664,9 @@ struct UdpSession {
     /// Dedicated cancellation wake for an in-flight datagram hook. Unlike
     /// `stop_notify`, this is not shared with the backend reply task.
     hook_ingress_stop_notify: Arc<tokio::sync::Notify>,
+    /// Wakes the setup task that still forwards the datagrams it retained. It
+    /// is the only waiter; see [`Self::retired`].
+    setup_stop_notify: tokio::sync::Notify,
     /// Bounded client→backend backend-send writer (issue #5045). `None` until
     /// this session first has to hand a send off — a `WouldBlock` on the
     /// connected backend socket, or DTLS origination — so an uncongested plain
@@ -1055,7 +1058,20 @@ impl UdpSession {
         udp_count!(HookNotifyCalls, 1);
         self.hook_ingress_stop_notify.notify_one();
         drop(guard);
+        self.setup_stop_notify.notify_one();
         self.close_egress_writer();
+    }
+
+    /// Wait until this session is being torn down.
+    ///
+    /// Every teardown marks the session before it calls
+    /// [`Self::close_hook_ingress`], and `notify_one` keeps its permit, so the
+    /// one waiter cannot miss it.
+    async fn retired(&self) {
+        while !self.stop_reply_task.load(Ordering::Acquire) && !self.expired.load(Ordering::Acquire)
+        {
+            self.setup_stop_notify.notified().await;
+        }
     }
 
     /// Drop the egress-writer sender so an idle per-session backend-send worker
@@ -1119,6 +1135,31 @@ async fn udp_reply_shutdown_cancel(
                 None => std::future::pending::<()>().await,
             }
         } => {},
+    }
+}
+
+/// Wait until the listener or the gateway stops. Unlike
+/// [`udp_reply_shutdown_cancel`], this also returns when the stop came before
+/// the receivers were cloned.
+async fn udp_listener_stopped(
+    listener_shutdown: &mut watch::Receiver<bool>,
+    global_shutdown: &mut Option<watch::Receiver<bool>>,
+) {
+    let global = async {
+        let stopped = match global_shutdown.as_mut() {
+            Some(rx) => rx.wait_for(|stop| *stop).await.is_ok(),
+            None => false,
+        };
+        if !stopped {
+            // No global signal, or its sender is gone: nothing to wait on.
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        // A dropped per-listener sender means the handle that owned this
+        // listener is gone, which is a stop as well.
+        _ = listener_shutdown.wait_for(|stop| *stop) => {}
+        () = global => {}
     }
 }
 
@@ -2633,6 +2674,18 @@ impl std::fmt::Display for UdpSessionAdmissionRefused {
 
 impl std::error::Error for UdpSessionAdmissionRefused {}
 
+/// The listener stopped while a session was still being set up.
+#[derive(Debug)]
+struct UdpSetupListenerStopped;
+
+impl std::fmt::Display for UdpSetupListenerStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UDP listener stopped during session setup")
+    }
+}
+
+impl std::error::Error for UdpSetupListenerStopped {}
+
 /// Reserve one session slot against BOTH the listener-wide
 /// `FERRUM_UDP_MAX_SESSIONS` bound and the per-effective-source-IP
 /// `FERRUM_UDP_MAX_SESSIONS_PER_IP` bound (issue #4544).
@@ -2759,6 +2812,27 @@ fn resolve_udp_session_epoch_view<'e>(
                         listen_port
                     )
                 })?;
+        let proxy_of =
+            |id: &NamespacedResourceId| epoch.proxy_by_namespaced_id(&id.namespace, &id.id);
+        let serves_port = |proxy: &Proxy| {
+            proxy.effective_scheme().is_udp() && proxy.listen_port == Some(listen_port)
+        };
+        let matched = if proxy_of(matched).is_some_and(serves_port) {
+            matched
+        } else {
+            // This candidate left the port, and its new `hosts` say nothing
+            // about the port. Prefer a remaining candidate that names the host.
+            // The catch-all proxy does not inherit it before the listener
+            // restarts without the candidate.
+            super::sni::resolve_serving_proxy_by_sni_in_epoch(
+                sni_hostname.as_deref(),
+                sni_ids,
+                epoch,
+                serves_port,
+            )
+            .filter(|id| proxy_of(id).is_some_and(|proxy| !proxy.hosts.is_empty()))
+            .unwrap_or(matched)
+        };
         (matched.namespace.as_str(), matched.id.as_str())
     } else {
         (listener_proxy_namespace, listener_proxy_id)
@@ -4219,24 +4293,7 @@ async fn bind_frontend_udp_socket(
     // Clones, so waiting here consumes nothing the accept loop later watches.
     let mut shutdown = shutdown.clone();
     let mut global_shutdown = global_shutdown.cloned();
-    let stopped = async {
-        let global = async {
-            let stopped = match global_shutdown.as_mut() {
-                Some(rx) => rx.wait_for(|stop| *stop).await.is_ok(),
-                None => false,
-            };
-            if !stopped {
-                // No global signal, or its sender is gone: nothing to wait on.
-                std::future::pending::<()>().await;
-            }
-        };
-        tokio::select! {
-            // A dropped per-listener sender means the handle that owned this
-            // listener is gone, which is a stop as well.
-            _ = shutdown.wait_for(|stop| *stop) => {}
-            _ = global => {}
-        }
-    };
+    let stopped = udp_listener_stopped(&mut shutdown, &mut global_shutdown);
     tokio::select! {
         biased;
         _ = stopped => Ok(None),
@@ -5695,7 +5752,9 @@ fn spawn_new_session_datagram(
         // itself. See `UdpSetupProgress`: probing the session map after the
         // fact races a concurrently removed session and double-emits.
         let mut progress = UdpSetupProgress::default();
-        let result = process_new_session_datagram(
+        let mut listener_stop = listener_shutdown.clone();
+        let mut global_stop = global_shutdown.clone();
+        let setup = process_new_session_datagram(
             data,
             identity,
             &proxy_id,
@@ -5727,8 +5786,19 @@ fn spawn_new_session_datagram(
             session_key,
             gate,
             &mut progress,
-        )
-        .await;
+        );
+        // A stopped listener opens no session and forwards nothing more, also
+        // when a hook, a lookup, or a handshake is still running. Dropping the
+        // setup releases everything it holds.
+        let result = tokio::select! {
+            biased;
+            () = udp_listener_stopped(&mut listener_stop, &mut global_stop) => {
+                Err(UdpSetupListenerStopped.into())
+            }
+            result = setup => result,
+        };
+        // The hooks below must not keep the port bound.
+        drop(frontend_socket);
         if let Err(e) = result {
             let client_or_policy_drop = is_client_or_policy_udp_setup_drop(&e);
             // An open breaker and a refused target are reported where they reject
@@ -5794,10 +5864,9 @@ fn is_client_or_policy_udp_setup_drop(error: &anyhow::Error) -> bool {
         return true;
     }
 
-    if error
-        .chain()
-        .any(|cause| cause.is::<UdpSessionAdmissionRefused>())
-    {
+    if error.chain().any(|cause| {
+        cause.is::<UdpSessionAdmissionRefused>() || cause.is::<UdpSetupListenerStopped>()
+    }) {
         return true;
     }
 
@@ -6166,14 +6235,50 @@ async fn process_new_session_datagram(
         ));
     }
 
-    forward_client_datagram_to_backend(&session, &data).await?;
+    // The session is published, so its target, its credential, or the gateway
+    // can end it from now on. A retained datagram must not follow it to the
+    // old backend, and new ones must not queue behind it: return with the gate
+    // ARMED, and the next datagram of this client opens a new session.
+    let drained = tokio::select! {
+        biased;
+        () = session.retired() => false,
+        drained = forward_retained_datagrams(
+            &session,
+            &data,
+            pending_sessions,
+            &session_key,
+            client_addr,
+            metrics,
+        ) => drained?,
+    };
+    if drained {
+        // The queue was found empty and the gate entry was removed under the
+        // shard lock; disarm so Drop doesn't double-remove (harmless, but
+        // explicit).
+        gate.disarm();
+    }
+    Ok(())
+}
+
+/// Forward the first datagram of a new session and then the ones that queued
+/// up behind it. Returns `true` once the pending gate entry is gone, and
+/// `false` when the session ended first and the entry is still there.
+async fn forward_retained_datagrams(
+    session: &Arc<UdpSession>,
+    data: &[u8],
+    pending_sessions: &PendingSessionMap,
+    session_key: &UdpSessionKey,
+    client_addr: SocketAddr,
+    metrics: &UdpProxyMetrics,
+) -> Result<bool, anyhow::Error> {
+    forward_client_datagram_to_backend(session, data).await?;
     metrics.record_datagrams_out(1, data.len() as u64);
 
     // Drain follow-up datagrams that arrived while setup ran, in arrival
     // order, then atomically remove the pending gate. Each drained datagram
     // goes through the same per-datagram plugin hooks and debug-level
     // packet-error handling as the established-session path.
-    while let Some(batch) = take_pending_datagrams(pending_sessions, &session_key) {
+    while let Some(batch) = take_pending_datagrams(pending_sessions, session_key) {
         for dgram in batch {
             // Stop the drain the moment the admitted credential stops
             // authorizing this session: no further hook runs and no further
@@ -6186,7 +6291,7 @@ async fn process_new_session_datagram(
             // entry, blackholing this client tuple and holding a pending slot
             // against `max_sessions` for the listener's lifetime.
             if session.refuse_if_authorization_expired().is_some() {
-                return Ok(());
+                return Ok(false);
             }
             // The pending gate is keyed by the full session identity, but the
             // client tuple inside that key is still forgeable. Re-authorize
@@ -6258,7 +6363,7 @@ async fn process_new_session_datagram(
                     refusal.as_str()
                 ));
             }
-            if let Err(e) = forward_client_datagram_to_backend(&session, &dgram.data).await {
+            if let Err(e) = forward_client_datagram_to_backend(session, &dgram.data).await {
                 debug!(
                     proxy_id = %session.datagram_proxy_id,
                     client = %udp_client_log_addr(client_addr),
@@ -6271,11 +6376,8 @@ async fn process_new_session_datagram(
             metrics.record_datagrams_out(1, dgram.data.len() as u64);
         }
     }
-    // The loop only ends when `take_pending_datagrams` found the queue empty
-    // and removed the gate entry under the shard lock; disarm so Drop doesn't
-    // double-remove (harmless, but explicit).
-    gate.disarm();
-    Ok(())
+    // The loop only ends when `take_pending_datagrams` found the queue empty.
+    Ok(true)
 }
 
 async fn forward_client_datagram_to_backend(
@@ -7653,6 +7755,9 @@ pub(crate) fn dtls_disconnect_cause(
 
     if is_udp_dtls_idle_timeout(error) {
         return DisconnectCause::IdleTimeout;
+    }
+    if error.is::<UdpSetupListenerStopped>() {
+        return DisconnectCause::GracefulShutdown;
     }
 
     // A relay-phase authorization expiry is a gateway-policy decision about the
@@ -10250,6 +10355,7 @@ async fn create_session(
         hook_ingress_tx: std::sync::Mutex::new(hook_ingress_tx),
         hook_ingress_queued_bytes,
         hook_ingress_stop_notify: Arc::new(tokio::sync::Notify::new()),
+        setup_stop_notify: tokio::sync::Notify::new(),
         egress_tx: std::sync::Mutex::new(None),
         egress_inflight: AtomicUsize::new(0),
         egress_queued_bytes: AtomicUsize::new(0),
@@ -11990,12 +12096,32 @@ async fn create_session(
                     // non-Linux frontend send. The send future is owned by the
                     // same absolute plan — a pre-send check cannot cover a
                     // pending `send_to`.
-                    match udp_frontend_send_until_expiry(
-                        reply_authorization_plan,
-                        udp_direct!(frontend.send_to(send_data, client_addr)),
+                    //
+                    // A hook above can outlast the session. Its reply must not
+                    // reach the client, which may already have a session on
+                    // another backend.
+                    let sent = udp_reply_recv_until_stop(
+                        &reply_session.stop_reply_task,
+                        reply_stop_notify.as_ref(),
+                        udp_frontend_send_until_expiry(
+                            reply_authorization_plan,
+                            udp_direct!(frontend.send_to(send_data, client_addr)),
+                        ),
+                        udp_reply_shutdown_cancel(
+                            &mut reply_listener_shutdown,
+                            &mut reply_global_shutdown,
+                        ),
                     )
-                    .await
-                    {
+                    .await;
+                    let Some(sent) = sent else {
+                        #[cfg(target_os = "linux")]
+                        {
+                            gso_batch.discard();
+                            send_batch.discard();
+                        }
+                        break 'reply;
+                    };
+                    match sent {
                         UdpFrontendSendOutcome::AuthorizationExpired(termination) => {
                             reply_session.settle_authorization_expiry(termination);
                             #[cfg(target_os = "linux")]
@@ -12244,12 +12370,30 @@ async fn create_session(
                                         }
                                     }
                                 } else {
-                                    match udp_frontend_send_until_expiry(
-                                        reply_authorization_plan,
-                                        udp_direct!(frontend.send_to(&buf[..len2], client_addr)),
+                                    let sent = udp_reply_recv_until_stop(
+                                        &reply_session.stop_reply_task,
+                                        reply_stop_notify.as_ref(),
+                                        udp_frontend_send_until_expiry(
+                                            reply_authorization_plan,
+                                            udp_direct!(
+                                                frontend.send_to(&buf[..len2], client_addr)
+                                            ),
+                                        ),
+                                        udp_reply_shutdown_cancel(
+                                            &mut reply_listener_shutdown,
+                                            &mut reply_global_shutdown,
+                                        ),
                                     )
-                                    .await
-                                    {
+                                    .await;
+                                    let Some(sent) = sent else {
+                                        #[cfg(target_os = "linux")]
+                                        {
+                                            gso_batch.discard();
+                                            send_batch.discard();
+                                        }
+                                        break 'reply;
+                                    };
+                                    match sent {
                                         UdpFrontendSendOutcome::AuthorizationExpired(
                                             termination,
                                         ) => {
@@ -12987,6 +13131,7 @@ impl UdpAuthorizationSessionProbe {
             hook_ingress_tx: std::sync::Mutex::new(hook_ingress_tx),
             hook_ingress_queued_bytes: Arc::new(AtomicUsize::new(0)),
             hook_ingress_stop_notify: Arc::new(tokio::sync::Notify::new()),
+            setup_stop_notify: tokio::sync::Notify::new(),
             egress_tx: std::sync::Mutex::new(None),
             egress_inflight: AtomicUsize::new(0),
             egress_queued_bytes: AtomicUsize::new(0),
@@ -13388,6 +13533,7 @@ impl UdpEgressWriterProbe {
             hook_ingress_tx: std::sync::Mutex::new(None),
             hook_ingress_queued_bytes: Arc::new(AtomicUsize::new(0)),
             hook_ingress_stop_notify: Arc::new(tokio::sync::Notify::new()),
+            setup_stop_notify: tokio::sync::Notify::new(),
             egress_tx: std::sync::Mutex::new(None),
             egress_inflight: AtomicUsize::new(0),
             egress_queued_bytes: AtomicUsize::new(0),
@@ -13673,6 +13819,7 @@ mod tests {
             hook_ingress_tx: std::sync::Mutex::new(None),
             hook_ingress_queued_bytes: Arc::new(AtomicUsize::new(0)),
             hook_ingress_stop_notify: Arc::new(tokio::sync::Notify::new()),
+            setup_stop_notify: tokio::sync::Notify::new(),
             egress_tx: std::sync::Mutex::new(None),
             egress_inflight: AtomicUsize::new(0),
             egress_queued_bytes: AtomicUsize::new(0),
@@ -15160,6 +15307,7 @@ backend_tls_verify_server_cert: false
             hook_ingress_tx: std::sync::Mutex::new(None),
             hook_ingress_queued_bytes: Arc::new(AtomicUsize::new(0)),
             hook_ingress_stop_notify: Arc::new(tokio::sync::Notify::new()),
+            setup_stop_notify: tokio::sync::Notify::new(),
             egress_tx: std::sync::Mutex::new(None),
             egress_inflight: AtomicUsize::new(0),
             egress_queued_bytes: AtomicUsize::new(0),

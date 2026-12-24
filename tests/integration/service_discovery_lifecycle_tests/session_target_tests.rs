@@ -9,6 +9,7 @@ mod target_transport_tests;
 use super::*;
 
 use std::net::SocketAddr;
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use ferrum_edge::config::EnvConfig;
@@ -479,6 +480,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// the port of the session's backend socket.
 struct NamedBackend {
     port: u16,
+    received: Arc<AtomicUsize>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -494,18 +496,30 @@ impl NamedBackend {
             .await
             .expect("bind backend");
         let port = socket.local_addr().expect("backend address").port();
+        let received = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&received);
         let task = tokio::spawn(async move {
             let mut buffer = [0u8; 2048];
             while let Ok((_, peer)) = socket.recv_from(&mut buffer).await {
+                count.fetch_add(1, Ordering::SeqCst);
                 let reply = format!("{name} {}", peer.port());
                 let _ = socket.send_to(reply.as_bytes(), peer).await;
             }
         });
-        Self { port, task }
+        Self {
+            port,
+            received,
+            task,
+        }
     }
 
     fn target(&self) -> UpstreamTarget {
         target("127.0.0.1", self.port)
+    }
+
+    /// How many datagrams arrived.
+    fn received(&self) -> usize {
+        self.received.load(Ordering::SeqCst)
     }
 }
 
@@ -672,15 +686,29 @@ struct ListeningRoute {
 impl ListeningRoute {
     /// The listener holds at most `max_sessions` datagram sessions at a time.
     async fn start(configured: Configured<'_>, listen: Listen, max_sessions: usize) -> Self {
-        Self::start_with(configured, listen, max_sessions, json!({})).await
+        Self::start_with(configured, listen, max_sessions, json!({}), None).await
     }
 
-    /// [`Self::start`] with `extra` fields on the route.
+    /// A UDP route to `backend` that holds the opening of a session, and then
+    /// every datagram of a client, back for `delay`.
+    async fn start_delayed(backend: &NamedBackend, delay: Duration) -> Self {
+        let delay = json!({
+            "id": "delay", "plugin_name": "fault_injection", "scope": "global",
+            "config": {
+                "delay": { "duration_ms": delay.as_millis() as u64, "percentage": 100.0 }
+            }
+        });
+        let configured = Configured::Backend(backend);
+        Self::start_with(configured, Listen::Udp, 16, json!({}), Some(delay)).await
+    }
+
+    /// [`Self::start`] with `extra` fields on the route, and with `plugin`.
     async fn start_with(
         configured: Configured<'_>,
         listen: Listen,
         max_sessions: usize,
         extra: Value,
+        plugin: Option<Value>,
     ) -> Self {
         let collector = UdpSocket::bind_test("127.0.0.1:0")
             .await
@@ -739,6 +767,11 @@ impl ListeningRoute {
                     }))
                     .expect("session log"),
                 );
+                if let Some(plugin) = &plugin {
+                    config
+                        .plugin_configs
+                        .push(serde_json::from_value(plugin.clone()).expect("plugin"));
+                }
             })
             .await;
 
@@ -882,6 +915,72 @@ async fn removing_a_target_from_the_upstream_moves_an_open_udp_session() {
 #[tokio::test]
 async fn changing_the_backend_of_a_route_moves_an_open_udp_session() {
     a_configuration_change_moves_an_open_session(false).await;
+}
+
+/// Datagrams that arrive while a session opens wait for it. They must not
+/// follow the session to its old backend once that has ended, and the client's
+/// next datagram must not wait behind them.
+#[tokio::test]
+async fn datagrams_retained_for_a_session_do_not_outlive_its_target() {
+    let _guard = isolated().await;
+    let old = NamedBackend::start("old").await;
+    let new = NamedBackend::start("new").await;
+    // Long enough that a check of the sessions, one every second, ends the
+    // session while its second datagram is still held back.
+    let mut route = ListeningRoute::start_delayed(&old, Duration::from_secs(4)).await;
+    let client = UdpClient::connect(route.address).await.expect("client");
+    for _ in 0..4 {
+        client.send_datagram(PING).await.expect("send");
+    }
+    let answer = client
+        .recv_datagram_with_timeout(PATIENCE)
+        .await
+        .expect("the answer to the first datagram");
+    assert!(answer.starts_with(b"old "));
+
+    route.point_at(&new).await;
+    route.log.expect_withdrawn(&old).await;
+    client.send_datagram(PING).await.expect("send");
+    let answer = client
+        .recv_datagram_with_timeout(PATIENCE)
+        .await
+        .expect("the answer to the next datagram");
+    assert!(answer.starts_with(b"new "), "the old session took it");
+    assert_eq!(old.received(), 1, "a retained datagram reached it");
+}
+
+/// A session that is still being opened ends with its listener.
+#[tokio::test]
+async fn a_stopped_listener_abandons_the_sessions_it_is_opening() {
+    let _guard = isolated().await;
+    let backend = NamedBackend::start("backend").await;
+    let route = ListeningRoute::start_delayed(&backend, Duration::from_secs(60)).await;
+    let client = UdpClient::connect(route.address).await.expect("client");
+    for _ in 0..2 {
+        client.send_datagram(PING).await.expect("send");
+    }
+    // Let the listener take the datagrams off its socket.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let state = &route.gateway.state;
+    let mut next = (*state.config.load_full()).clone();
+    next.proxies.retain(|proxy| proxy.id != ROUTE);
+    assert_eq!(
+        state.update_config(next),
+        ferrum_edge::proxy::ConfigApplyOutcome::Applied
+    );
+
+    // The port is free long before the delay is over. (A plain bind: this port
+    // belongs to the gateway, not to the test port registry.)
+    let deadline = Instant::now() + PATIENCE;
+    while let Err(error) = UdpSocket::bind(route.address).await {
+        assert!(
+            Instant::now() < deadline,
+            "the port is still bound: {error}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(backend.received(), 0);
 }
 
 #[tokio::test]

@@ -1241,6 +1241,18 @@ impl Http3ConnectionStream {
         Ok(())
     }
 
+    /// Send request trailers without FINning.
+    pub async fn send_request_trailers(
+        &mut self,
+        trailers: HeaderMap,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        tokio::time::timeout(Duration::from_secs(15), self.stream.send_trailers(trailers))
+            .await
+            .map_err(|_| "send_trailers timed out")?
+            .map_err(|e| format!("send_trailers: {e}"))?;
+        Ok(())
+    }
+
     /// FIN the request direction of a stream opened with `finish_body: false`.
     pub async fn finish(&mut self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tokio::time::timeout(Duration::from_secs(15), self.stream.finish())

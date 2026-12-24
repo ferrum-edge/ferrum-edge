@@ -14881,6 +14881,9 @@ impl ProxyState {
     /// diffing is `updated_at`-based). Reconcile is idempotent and only restarts
     /// listeners whose reload key actually changed. `lb_changed` covers
     /// upstream edits the delta cannot see.
+    ///
+    /// A change of the order counts as well: see
+    /// [`Self::stream_proxy_order_changed`].
     fn delta_stream_listeners_changed(
         delta: &crate::config_delta::ConfigDelta,
         old_config: &GatewayConfig,
@@ -14893,28 +14896,41 @@ impl ProxyState {
             || !delta.removed_upstream_ids.is_empty()
             || !delta.modified_upstreams.is_empty();
 
-        if delta.added_proxies.iter().any(is_stream)
-            || delta.modified_proxies.iter().any(is_stream)
+        delta.modified_proxies.iter().any(is_stream)
             || (upstreams_changed && new_config.proxies.iter().any(is_stream))
-        {
-            return true;
-        }
-        if delta.modified_proxies.is_empty() && delta.removed_proxy_ids.is_empty() {
-            return false;
-        }
+            || Self::stream_proxy_order_changed(old_config, new_config)
+    }
 
-        let old_stream_proxy_ids: std::collections::HashSet<(&str, &str)> = old_config
-            .proxies
-            .iter()
-            .filter(|proxy| is_stream(proxy))
-            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
-            .collect();
-        delta
-            .modified_proxies
-            .iter()
-            .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
-            .chain(delta.removed_proxy_ids.iter().map(|key| key.as_key()))
-            .any(|id| old_stream_proxy_ids.contains(&id))
+    fn spawn_stream_listener_reconcile(&self) {
+        let slm = self.stream_listener_manager.clone();
+        tokio::spawn(async move {
+            let failures = slm.reconcile().await;
+            for (proxy_id, port, err) in &failures {
+                tracing::error!(
+                    proxy_id = %proxy_id,
+                    port = port,
+                    "Stream listener failed to bind on config update: {}",
+                    err
+                );
+            }
+        });
+    }
+
+    /// Whether the two configurations list different stream proxies, or the
+    /// same ones in another order.
+    ///
+    /// Proxies that share a listener are tried in the order of the
+    /// configuration, and the listener keeps the order it started with.
+    /// `ConfigDelta` compares proxies by identity and does not see a reorder.
+    fn stream_proxy_order_changed(old_config: &GatewayConfig, new_config: &GatewayConfig) -> bool {
+        fn stream_proxies(config: &GatewayConfig) -> impl Iterator<Item = (&str, &str)> {
+            config
+                .proxies
+                .iter()
+                .filter(|proxy| proxy.dispatch_kind.is_stream())
+                .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+        }
+        !stream_proxies(old_config).eq(stream_proxies(new_config))
     }
 
     /// Whether a route-indexed proxy's effective route-table content changed
@@ -16084,6 +16100,13 @@ impl ProxyState {
             |current| {
                 let delta = ConfigDelta::compute(&current.config, new_config);
                 if delta.is_empty() {
+                    // The stored snapshot, not the epoch's: an unchanged
+                    // candidate replaces only the former, and the listeners
+                    // follow it.
+                    stream_listeners_changed.set(Self::stream_proxy_order_changed(
+                        &self.config.load(),
+                        new_config,
+                    ));
                     // ConfigDelta does not represent node-local plugin-file
                     // contents or the mesh block. Claim an accepted MMDB
                     // validation handoff before deciding this generation is a
@@ -16242,6 +16265,9 @@ impl ProxyState {
                 // The staging closure already stored the unchanged candidate
                 // (and its `loaded_at`) under the publication lock.
                 debug!("Config poll: candidate valid but unchanged, skipping update");
+                if stream_listeners_changed.get() {
+                    self.spawn_stream_listener_reconcile();
+                }
                 return ConfigApplyOutcome::Unchanged;
             }
             Err(e) => {
@@ -16392,18 +16418,7 @@ impl ProxyState {
             || !delta.modified_upstreams.is_empty()
             || lb_changed.get();
         if stream_listeners_changed.get() {
-            let slm = self.stream_listener_manager.clone();
-            tokio::spawn(async move {
-                let failures = slm.reconcile().await;
-                for (proxy_id, port, err) in &failures {
-                    tracing::error!(
-                        proxy_id = %proxy_id,
-                        port = port,
-                        "Stream listener failed to bind on config update: {}",
-                        err
-                    );
-                }
-            });
+            self.spawn_stream_listener_reconcile();
         } else {
             let slm = self.stream_listener_manager.clone();
             tokio::spawn(async move {
@@ -81168,6 +81183,36 @@ mod tests {
         assert!(!changed(&http, &config(DispatchKind::HttpPool, t1), false));
         assert!(!changed(&empty, &http, false));
         assert!(!changed(&http, &empty, false));
+
+        // Proxies that share a port are tried in the order of the
+        // configuration. The HTTP proxies between them do not matter.
+        let ordered = |ids: &[&str]| {
+            route_delta_config(
+                ids.iter()
+                    .map(|id| {
+                        let kind = if id.starts_with("http") {
+                            DispatchKind::HttpPool
+                        } else {
+                            DispatchKind::TcpRaw
+                        };
+                        route_delta_proxy(id, kind, t0)
+                    })
+                    .collect(),
+            )
+        };
+        let before = ordered(&["any", "http", "subnet"]);
+        assert!(changed(&before, &ordered(&["subnet", "any"]), false));
+        assert!(changed(
+            &before,
+            &ordered(&["subnet", "http", "any"]),
+            false
+        ));
+        assert!(!changed(&before, &ordered(&["any", "subnet"]), false));
+        assert!(!changed(
+            &before,
+            &ordered(&["http", "any", "subnet"]),
+            false
+        ));
 
         // An upstream edit can change a stream proxy's backend TLS.
         assert!(changed(&tcp, &tcp, true));

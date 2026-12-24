@@ -113,7 +113,7 @@ async fn a_route_dials_only_targets_it_has_a_transport_for(listen: Listen) {
         "circuit_breaker": { "failure_threshold": 1, "timeout_seconds": 3600 }
     });
     let mut route =
-        ListeningRoute::start_with(Configured::Upstream(&[]), listen, 16, breaker).await;
+        ListeningRoute::start_with(Configured::Upstream(&[]), listen, 16, breaker, None).await;
 
     for (tag, value, reason) in TRANSPORTS {
         let mut tagged = plain.clone();
