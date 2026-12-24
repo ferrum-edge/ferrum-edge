@@ -10,7 +10,11 @@ policy](../../dependency-policy.md). The directory and lifecycle ID keep their
 original `verify-ca-name-context` name; the hostname-error part of the patch is
 upstream since SQLx 0.9.1 (see "Retired change 3" below).
 
-Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: SQLx 0.9.1 is still the newest release and still adds a configured root CA to the bundled public roots; transact-rs/sqlx#4553 (merged 2026-12-17, not released) makes a configured root CA exclusive, so the fork stays until the next SQLx release.
+Release hold reviewed 2026-12-24 by Ferrum Edge maintainers; latest stable 0.9.1; expires 2027-01-23.
+
+SQLx 0.9.1 is still the newest release and still adds a configured root CA to the
+bundled public roots. The PR, merged 2026-12-17, makes it exclusive and builds the
+verify-ca verifier with the selected crypto provider.
 
 ## Patch
 
@@ -122,7 +126,7 @@ exclusive, builds the verify-ca verifier with the selected crypto provider (or
 otherwise cannot panic on a dual-provider build), and passes the same
 handshake controls. SQLx `main` does both since
 [transact-rs/sqlx#4553](https://github.com/transact-rs/sqlx/pull/4553) (merged
-2026-12-17, in no release as of 2026-12-23), so re-check this patch against the
+2026-12-17, in no release as of 2026-12-24), so re-check this patch against the
 next SQLx release. Once [patch 003](../003-process-default-crypto-provider/README.md)
 is also retired, remove the `[patch.crates-io]` entries (root
 `Cargo.toml`, `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`) and

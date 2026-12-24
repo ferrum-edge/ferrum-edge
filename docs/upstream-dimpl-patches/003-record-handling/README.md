@@ -11,9 +11,9 @@
 | Patch ID | `003-record-handling` |
 | Target crate | `dimpl` |
 | Target version | 0.6.1, applied after [patch 001](../001-certificate-chain-and-key-zeroization/README.md) and [patch 002](../002-optional-use-srtp-offer/README.md) |
-| Latest upstream audited | 0.9.0 (2026-12-21) and the 0.10.0 tag (2026-12-23): they have their own version of most of these changes, see [Relation to upstream](#relation-to-upstream) |
+| Latest upstream audited | 0.9.0 (2026-12-21) and 0.10.0 (2026-12-23): they have their own version of most of these changes, see [Relation to upstream](#relation-to-upstream) |
 | State | Applied through `vendor/dimpl-0.6.1-ferrum-patched` and `[patch.crates-io]` |
-| Upstream issue / PR | Issue [algesten/dimpl#236](https://github.com/algesten/dimpl/issues/236) (handshake random). The flight-size half is fixed by [algesten/dimpl#224](https://github.com/algesten/dimpl/pull/224) (tag 0.10.0). No PR yet; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla) |
+| Upstream issue / PR | Issue [algesten/dimpl#236](https://github.com/algesten/dimpl/issues/236) (handshake random). The flight-size half is fixed by [algesten/dimpl#224](https://github.com/algesten/dimpl/pull/224) (in 0.10.0). No PR yet; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla) |
 | Owner | `@jeremyjpj0916` |
 
 Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: dimpl 0.9.0 and the 0.10.0 tag still create the handshake random only in `handle_timeout` (filed as algesten/dimpl#236); upstream has its own version of most of the other changes, but patch 001 keeps Ferrum on 0.6.1.
@@ -156,7 +156,7 @@ are written against this tree:
 | #150 | packets larger than the output buffer | 0.7.0 |
 | #151 | fragments of different messages | 0.7.0 |
 | #167 | receive buffers come from the pool | 0.7.5 |
-| #224 | a DTLS 1.3 flight can have more than 12 records | 0.10.0 (tag only) |
+| #224 | a DTLS 1.3 flight can have more than 12 records | 0.10.0 |
 | [#144](https://github.com/algesten/dimpl/pull/144), [#174](https://github.com/algesten/dimpl/pull/174) | parse a handshake message before it enters the transcript | 0.7.0, 0.8.0 |
 | [#147](https://github.com/algesten/dimpl/pull/147) | acknowledge a repeated last flight of the client | 0.7.0 |
 | [#160](https://github.com/algesten/dimpl/pull/160) | start the timer of a flight while the handshake deadline is running | 0.7.3 |

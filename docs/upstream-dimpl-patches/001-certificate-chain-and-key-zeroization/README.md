@@ -10,7 +10,7 @@
 | Registry checksum | `ef7eed0cf766b110880acdd89a860061dee42ed5f64df0fa43c80203e4f60916` |
 | Upstream source commit | [`37bb0fa83f4167420729de5ea71c61852f82e9ed`](https://github.com/algesten/dimpl/commit/37bb0fa83f4167420729de5ea71c61852f82e9ed) |
 | License | MIT OR Apache-2.0 (both license files are retained in the vendor directory) |
-| Latest upstream audited | 0.9.0 (`b2c7b707106416bb46237cf25b702975015079fc5fa8791232b639bc4619c2de`), re-audited 2026-11-10 with 0.8.0 (`df69b372e2de9011f8c22a58d1b5f5afa1752041bc5c0ae6b8a126aadaea5ed2`), and the 0.10.0 tag (not on crates.io) on 2026-12-23; see [Upstream re-audit](#upstream-re-audit) |
+| Latest upstream audited | 0.9.0 (`b2c7b707106416bb46237cf25b702975015079fc5fa8791232b639bc4619c2de`), re-audited 2026-11-10 with 0.8.0 (`df69b372e2de9011f8c22a58d1b5f5afa1752041bc5c0ae6b8a126aadaea5ed2`), and 0.10.0 on 2026-12-23; see [Upstream re-audit](#upstream-re-audit) |
 | State | Applied through `vendor/dimpl-0.6.1-ferrum-patched` and `[patch.crates-io]` |
 | Upstream issue / PR | Issue [algesten/dimpl#235](https://github.com/algesten/dimpl/issues/235) (certificate chain); key clearing follows after it. No PR yet; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla) |
 | Owner | `@jeremyjpj0916` |
@@ -167,7 +167,7 @@ Neither meets it, so the fork stays:
   `certificate_list`, but the local-chain and key-clearing gaps above already
   fail the trigger.
 
-Checked again on 2026-12-23 against the 0.10.0 tag, which is not on crates.io.
+Checked again on 2026-12-23 against 0.10.0, which was published the same day.
 0.10.0 does depend on `zeroize`: it clears exported `KeyingMaterial` and generated
 signing keys on drop. `DtlsCertificate` still holds one certificate and a plain
 `Vec<u8>` private key, so the trigger is not met.

@@ -78,23 +78,31 @@
       "owner_github": null,
       "reason": "PostgreSQL and MySQL verify-ca waive the hostname check, so a configured root CA must be the only trust anchor (upstream adds it to the bundled public roots), and the verify-ca WebPKI verifier must be built with the selected crypto provider (the provider-less builder panics when both ring and aws-lc-rs are compiled in without a process default).",
       "upstream": {
-        "filing": "deliberate_fork_unfiled",
+        "filing": "filed",
         "github_repo": "transact-rs/sqlx",
-        "pr_number": null,
+        "pr_number": 4553,
         "issue_number": null,
         "fork_ref": null
       },
-      "reaffirmation": {
-        "date": "2026-12-23",
-        "owner": "@jeremyjpj0916",
-        "reason": "SQLx 0.9.1 is still the newest release and still adds a configured root CA to the bundled public roots; transact-rs/sqlx#4553 (merged 2026-12-17, not released) makes a configured root CA exclusive, so the fork stays until the next SQLx release."
-      },
+      "reaffirmation": null,
       "retirement": {
         "trigger": "The next SQLx release (the first with transact-rs/sqlx#4553) treats a configured root CA as exclusive and builds the verify-ca WebPKI verifier with the selected crypto provider while retaining certificate chain, validity, and handshake signature verification.",
         "co_retirement_group": null,
         "compatible_release_test": {
-          "status": "not_started",
-          "notes": "transact-rs/sqlx#4553 merged 2026-12-17; no SQLx release contained it as of 2026-12-23 (newest: 0.9.1)."
+          "status": "blocked",
+          "notes": "transact-rs/sqlx#4553 merged 2026-12-17; no SQLx release contained it as of 2026-12-24 (newest: 0.9.1)."
+        },
+        "merged_release_hold": {
+          "reviewed_on": "2026-12-24",
+          "expires_on": "2027-01-23",
+          "owner": "Ferrum Edge maintainers",
+          "latest_release": "0.9.1",
+          "merge_commit": "c9fdac4208b3dbee6fe5f35f9fa18f9f169211ca",
+          "reason": "SQLx 0.9.1 is still the newest release and still adds a configured root CA to the bundled public roots; transact-rs/sqlx#4553 makes it exclusive and builds the verify-ca verifier with the selected provider, but no release has it yet.",
+          "evidence": [
+            "https://github.com/transact-rs/sqlx/pull/4553",
+            "https://crates.io/crates/sqlx-core/versions"
+          ]
         }
       },
       "regression_tests": [
@@ -263,7 +271,7 @@
         "filing": "deliberate_fork_unfiled",
         "github_repo": "seanmonstar/reqwest",
         "pr_number": null,
-        "issue_number": null,
+        "issue_number": 1330,
         "fork_ref": null
       },
       "reaffirmation": {
@@ -844,7 +852,7 @@
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "failed",
-          "notes": "Reviewed 2026-11-10: registry dimpl 0.8.0 (already resolved as the strict_dimpl dev-dependency) and 0.9.0 (newest upstream tag) still take one DER certificate in DtlsCertificate, serialize a one-entry certificate_list in DTLS 1.2 and 1.3, and keep the private key in a cloneable plain Vec<u8> with no zeroization. Reviewed 2026-12-23: the 0.10.0 tag (not on crates.io) depends on zeroize and clears exported keying material and generated signing keys, but DtlsCertificate is unchanged. The retirement trigger is not met; see the patch README's Upstream re-audit section."
+          "notes": "Reviewed 2026-11-10: registry dimpl 0.8.0 (already resolved as the strict_dimpl dev-dependency) and 0.9.0 (newest upstream tag) still take one DER certificate in DtlsCertificate, serialize a one-entry certificate_list in DTLS 1.2 and 1.3, and keep the private key in a cloneable plain Vec<u8> with no zeroization. Reviewed 2026-12-23: 0.10.0 (published the same day) depends on zeroize and clears exported keying material and generated signing keys, but DtlsCertificate is unchanged. The retirement trigger is not met; see the patch README's Upstream re-audit section."
         }
       },
       "regression_tests": [
@@ -877,18 +885,19 @@
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "blocked",
-          "notes": "Reviewed 2026-12-23: algesten/dimpl#232 lets an empty srtp_profiles list omit use_srtp and is in the 0.10.0 tag, but crates.io still has 0.9.0, which always offers it."
+          "notes": "Reviewed 2026-12-24: dimpl 0.10.0 has algesten/dimpl#232, which lets an empty srtp_profiles list omit use_srtp, but it does not meet the trigger of patch 001, so it cannot replace the vendored copy yet."
         },
         "merged_release_hold": {
-          "reviewed_on": "2026-12-23",
-          "expires_on": "2027-01-22",
+          "reviewed_on": "2026-12-24",
+          "expires_on": "2027-01-23",
           "owner": "@jeremyjpj0916",
-          "latest_release": "0.9.0",
+          "latest_release": "0.10.0",
           "merge_commit": "a4615ba3cb47e11c3807ffe52b58adb614dc1241",
-          "reason": "algesten/dimpl#232 is merged and tagged in 0.10.0, but crates.io still has 0.9.0 as the newest release, and the certificate chain patch (dimpl 001) keeps Ferrum on a vendored copy anyway.",
+          "reason": "dimpl 0.10.0 has algesten/dimpl#232, but it still takes one local certificate and keeps its private key in a plain Vec<u8>, so the certificate chain patch (dimpl 001) keeps Ferrum on the vendored copy.",
           "evidence": [
             "https://github.com/algesten/dimpl/pull/232",
-            "https://github.com/algesten/dimpl/tree/0.10.0"
+            "https://crates.io/crates/dimpl/0.10.0",
+            "https://github.com/algesten/dimpl/issues/235"
           ]
         }
       },
@@ -925,7 +934,7 @@
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "failed",
-          "notes": "Reviewed 2026-12-23: dimpl 0.9.0 and the 0.10.0 tag have their own version of most of these changes, and algesten/dimpl#224 (0.10.0) lifts the 12-record limit of a DTLS 1.3 flight. Neither meets the trigger of patch 001, so they cannot replace the vendored copy yet."
+          "notes": "Reviewed 2026-12-23: dimpl 0.9.0 and 0.10.0 have their own version of most of these changes, and algesten/dimpl#224 (0.10.0) lifts the 12-record limit of a DTLS 1.3 flight. Neither meets the trigger of patch 001, so they cannot replace the vendored copy yet."
         }
       },
       "regression_tests": [
@@ -1056,7 +1065,7 @@
         "reason": "tokio-rustls 0.26.5 and later return more than one record per read (rustls/tokio-rustls#198) and Ferrum locks 0.26.6, so this patch is superseded one layer down; it stays until hosted runs confirm its removal."
       },
       "retirement": {
-        "trigger": "Hosted functional and benchmark runs pass without this patch on tokio-rustls 0.26.5 or later, which fills the caller's buffer from every record already readable (rustls/tokio-rustls#198), or the vendored hyper is retired.",
+        "trigger": "Hosted functional and benchmark runs pass without this patch on tokio-rustls 0.26.6 or later, which fills the caller's buffer from every record already readable (rustls/tokio-rustls#198, in 0.26.5) and returns an error met on the way with the next read (rustls/tokio-rustls#204, fixed in 0.26.6), or the vendored hyper is retired.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",

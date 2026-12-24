@@ -10,11 +10,12 @@ Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: tokio-rustls 0.26.
 
 Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
 Upstream threads:
-[rustls/tokio-rustls#198](https://github.com/rustls/tokio-rustls/pull/198).
+[rustls/tokio-rustls#198](https://github.com/rustls/tokio-rustls/pull/198) and
+[rustls/tokio-rustls#204](https://github.com/rustls/tokio-rustls/issues/204).
 Owner: Ferrum Edge maintainers. Part of Ferrum issue
 [#5588](https://github.com/ferrum-edge/ferrum-edge/issues/5588). The behaviour
 it works around comes from the transport rather than from hyper itself (see
-below), and tokio-rustls 0.26.5 fixed it there.
+below), and tokio-rustls 0.26.5 changed it there.
 
 ## The problem
 
@@ -134,7 +135,11 @@ cargo test --manifest-path vendor/hyper-1.13.1-ferrum-patched/Cargo.toml --featu
 ## Retirement plan
 
 tokio-rustls 0.26.5 and later fill the caller's buffer from every record already
-readable, which was the condition for retirement. Retire once hosted functional
+readable. 0.26.5 drops an error that it meets on the way, so that an interrupted
+body looks complete
+([rustls/tokio-rustls#204](https://github.com/rustls/tokio-rustls/issues/204));
+0.26.6 returns it with the next read, as this patch does. So 0.26.6 is the oldest
+version that can replace this patch. Retire once hosted functional
 and benchmark runs pass without this patch, or when the vendored hyper is
 retired as a whole. Drop the patch's hunks (the read-ahead and the upgrade
 handoff go together) from the vendored copy, the inventory row, the lifecycle
