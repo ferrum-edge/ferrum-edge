@@ -1,5 +1,5 @@
 //! Observability for mesh egress: the lifecycle of captured L4 sessions, and
-//! the destination labels of WebSocket, HTTP/3, and native gRPC attempts
+//! the destination labels of HTTP, WebSocket, and native gRPC attempts
 //! ([`MeshAttempt`]).
 //!
 //! The captured L4 handlers bypass the ordinary stream proxy, so they invoke
@@ -81,17 +81,20 @@ impl MeshAttempt {
         }
     }
 
-    /// The connection gave the request back unsent, so another one can carry it.
+    /// The connection gave the request back unsent.
     pub(crate) fn handed_back(&self) {
         if let Some(attempt) = &self.0 {
             *attempt.carrier() = None;
         }
     }
 
-    pub(crate) fn is_handed_over(&self) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|attempt| attempt.carrier().is_some())
+    /// The send of the request failed. hyper cancels a request only while it is
+    /// still queued for the connection; the peer never got that one, even when its
+    /// body cannot be sent again.
+    pub(crate) fn send_failed(&self, error: &hyper::Error) {
+        if error.is_canceled() {
+            self.handed_back();
+        }
     }
 }
 
@@ -102,7 +105,7 @@ impl MeshAttemptState {
 }
 
 /// Stamp the caller's mesh destination labels for the attempt whose outcome the
-/// client sees: the step the WebSocket, HTTP/3, and native gRPC frontends share
+/// client sees: the step the HTTP, WebSocket, and native gRPC frontends share
 /// (issue #8114). Call it once, after the last attempt and before any log
 /// summary or response hook reads the context. How the attempt ended does not
 /// matter here: a peer that resets the call is still its destination.

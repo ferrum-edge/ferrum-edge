@@ -2958,6 +2958,114 @@ async fn a_stream_proxy_that_becomes_http_closes_its_listener() {
     }
 }
 
+/// A TCP backend that answers one message with `name` and closes.
+async fn start_named_tcp_backend(name: &'static str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind named backend");
+    let port = listener.local_addr().expect("backend addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if stream.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    let _ = stream.write_all(name.as_bytes()).await;
+                }
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    port
+}
+
+/// Proxies that share a TCP port are tried in the order of the configuration, so
+/// a full reload that moves one ahead of the other must reach the listener. It
+/// has to do so whatever else the reload changes, and also when an earlier reload
+/// changed nothing but the order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reorder_of_shared_tcp_ports_reaches_the_listener_on_every_reload() {
+    let any_backend = start_named_tcp_backend("any").await;
+    let subnet_backend = start_named_tcp_backend("subnet").await;
+    let stream = |id: &str, proxy_port: u16, backend_port: u16| {
+        let mut proxy = test_proxy(id, "/unused");
+        proxy.listen_path = None;
+        proxy.listen_port = Some(proxy_port);
+        proxy.backend_scheme = Some(BackendScheme::Tcp);
+        proxy.dispatch_kind = DispatchKind::from(BackendScheme::Tcp);
+        proxy.backend_host = "127.0.0.1".to_string();
+        proxy.backend_port = backend_port;
+        proxy
+    };
+    let http = test_proxy("p-http", "/http");
+    let any = stream("p-any", 0, any_backend);
+    let mut subnet = stream("p-subnet", 0, subnet_backend);
+    subnet.stream_match = Some(
+        serde_json::from_value(serde_json::json!({
+            "arms": [{ "source_subnets": ["127.0.0.0/8"] }]
+        }))
+        .expect("stream match"),
+    );
+    // Every configuration has the same timestamps; only what is named changes.
+    let config = |proxy_port: u16, order: [&Proxy; 2], http: &Proxy| {
+        let mut proxies: Vec<Proxy> = order.into_iter().cloned().collect();
+        for proxy in &mut proxies {
+            proxy.listen_port = Some(proxy_port);
+        }
+        proxies.push(http.clone());
+        let mut config = GatewayConfig {
+            proxies,
+            loaded_at: UtcTimestamp::now(),
+            ..GatewayConfig::default()
+        };
+        config.normalize_fields();
+        config
+    };
+
+    let (state, port) =
+        start_stream_proxy_with_retry(|port| config(port, [&any, &subnet], &http)).await;
+    let reaches = async |name: &str, step: &str| {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            // The listener restarts in a spawned task.
+            let answer = try_relay_round_trip(port).await.unwrap_or_default();
+            if answer == name.as_bytes() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{step}: expected {name}, got {:?}",
+                String::from_utf8_lossy(&answer)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    reaches("any", "start").await;
+
+    // With an HTTP proxy edited under the timestamp it already had, which
+    // publishes a new request epoch without a delta.
+    let mut edited_http = http.clone();
+    edited_http.backend_port += 1;
+    let outcome = state.update_config(config(port, [&subnet, &any], &edited_http));
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
+    reaches("subnet", "reorder with an HTTP edit").await;
+
+    // Alone. The request epoch keeps the order it had.
+    let outcome = state.update_config(config(port, [&any, &subnet], &edited_http));
+    assert_eq!(outcome, ConfigApplyOutcome::Unchanged);
+    reaches("any", "reorder alone").await;
+
+    // Back to the order of that epoch, with a new consumer.
+    let mut with_consumer = config(port, [&subnet, &any], &edited_http);
+    with_consumer.consumers.push(test_consumer("c-new", "new"));
+    let outcome = state.update_config(with_consumer);
+    assert_eq!(outcome, ConfigApplyOutcome::Applied);
+    reaches("subnet", "reorder with a new consumer").await;
+
+    state.stream_listener_manager.shutdown_all().await;
+}
+
 /// Regression test: an UPSTREAM-only TLS change must trigger stream listener
 /// reconcile through `apply_incremental`.
 ///

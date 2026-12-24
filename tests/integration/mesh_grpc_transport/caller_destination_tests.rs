@@ -907,17 +907,18 @@ async fn a_route_deadline_during_the_dial_names_nobody_inner() {
         .await;
 
         assert_eq!(caller.get_http3("0").await, StatusCode::GATEWAY_TIMEOUT);
-        tokio::time::timeout(DEADLINE, silent.accept())
+        let _dial = tokio::time::timeout(DEADLINE, silent.accept())
             .await
             .expect("the gateway dialled the peer")
             .expect("accept");
-        assert_none_named(&caller.series_for(1).await);
+        assert_eq!(caller.get().await, StatusCode::GATEWAY_TIMEOUT);
+        assert_none_named(&caller.series_for(2).await);
     }
 }
 
-/// The first attempt reaches a verified peer that refuses the stream, and the
-/// call's deadline ends it in the backoff before the second. The answer is the
-/// gateway's own, so the sample names nobody.
+/// The first attempt reaches a verified peer that refuses the stream, or none at
+/// all, and the call's deadline ends it in the backoff before the second. The
+/// answer is the gateway's own, so the sample names nobody.
 #[test]
 fn a_grpc_deadline_in_retry_backoff_names_nobody() {
     crate::common::run_in_process_gateway_current_thread_test(
@@ -957,12 +958,25 @@ async fn a_grpc_deadline_in_retry_backoff_names_nobody_inner() {
         "caller-backoff-grpc-hbone",
         &files,
         vec![target(app.port(), hbone_tags(relay, peer_id))],
-        Some(retry),
+        Some(retry.clone()),
     )
     .await;
     let fields = hbone.grpc_within(Some("2S")).await;
     assert_eq!(fields.get("grpc-status").expect("grpc-status"), "4");
     assert_none_named(&hbone.series_for(1).await);
+
+    // It speaks no TLS, so the dial of the first attempt fails.
+    let nobody = start_refusing_app().await;
+    let sidecar = Caller::start(
+        "caller-backoff-grpc-sidecar",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(nobody, peer_id))],
+        Some(retry),
+    )
+    .await;
+    let fields = sidecar.grpc_within(Some("2S")).await;
+    assert_eq!(fields.get("grpc-status").expect("grpc-status"), "4");
+    assert_none_named(&sidecar.series_for(1).await);
 }
 
 /// The peer had the request and then broke the stream off. The call failed, but

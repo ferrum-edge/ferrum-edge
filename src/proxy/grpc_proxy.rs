@@ -5939,6 +5939,7 @@ impl GrpcDispatchSender {
                 sender
                     .send_request(request)
                     .await
+                    .inspect_err(|error| note_failed_send(mesh_attempt, error))
                     .map_err(GrpcDispatchSendError::Hyper)
             }
             Self::MeshMtls(sender) => {
@@ -5954,11 +5955,19 @@ impl GrpcDispatchSender {
                         if let Some(attempt) = mesh_attempt {
                             attempt.handed_over(sender.verified_peer_spiffe_id());
                         }
-                        fut.await.map_err(GrpcDispatchSendError::Hyper)
+                        fut.await
+                            .inspect_err(|error| note_failed_send(mesh_attempt, error))
+                            .map_err(GrpcDispatchSendError::Hyper)
                     }
                 }
             }
         }
+    }
+}
+
+fn note_failed_send(mesh_attempt: Option<&MeshAttempt>, error: &hyper::Error) {
+    if let Some(attempt) = mesh_attempt {
+        attempt.send_failed(error);
     }
 }
 

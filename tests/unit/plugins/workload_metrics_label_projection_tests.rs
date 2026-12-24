@@ -434,10 +434,10 @@ fn the_dispatcher_overlay_and_both_entry_paths_stay_wired() {
     // the same view before any plugin runs.
     let proxy = include_str!("../../../src/proxy/mod.rs");
     let overlay = proxy
-        .split("fn annotate_gateway_mesh_metadata(")
+        .split("fn stamp_gateway_mesh_metadata(")
         .nth(1)
         .and_then(|body| body.split("\nfn ").next())
-        .expect("annotate_gateway_mesh_metadata");
+        .expect("stamp_gateway_mesh_metadata");
     assert!(overlay.contains("ctx.record_mesh_gateway_destination_overlay(&target.tags);"));
     assert!(overlay.contains("ctx.record_mesh_gateway_destination_principal(principal);"));
     for source in [proxy, include_str!("../../../src/http3/server.rs")] {

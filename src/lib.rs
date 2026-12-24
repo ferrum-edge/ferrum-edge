@@ -2736,6 +2736,35 @@ pub mod _test_support {
         );
     }
 
+    /// Whether the caller's sample names the peer of a mesh attempt whose request
+    /// was handed to the connection and whose send then failed with `error`.
+    pub fn failed_mesh_send_names_the_peer_for_test(error: &hyper::Error) -> bool {
+        use crate::proxy::mesh_egress_observability::{MeshAttempt, annotate_mesh_attempt};
+
+        let target = Arc::new(crate::config::types::UpstreamTarget {
+            host: "10.0.0.8".to_string(),
+            port: 8443,
+            service_port_policy_key: None,
+            weight: 1,
+            tags: std::collections::HashMap::from([(
+                crate::proxy::mesh_mtls_pool::MESH_MTLS_TARGET_TAG.to_string(),
+                "true".to_string(),
+            )]),
+            locality: None,
+            path: None,
+        });
+        let attempt = MeshAttempt::to(Some(&target));
+        attempt.handed_over(None);
+        attempt.send_failed(error);
+        let mut ctx = crate::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "POST".to_string(),
+            "/".to_string(),
+        );
+        annotate_mesh_attempt(&mut ctx, &attempt);
+        ctx.metadata.contains_key("mesh.connection_security_policy")
+    }
+
     /// Prepend a plugin onto one proxy's resolved list for external tests.
     ///
     /// Used to inject a gated `on_stream_connect` admission seam into a live

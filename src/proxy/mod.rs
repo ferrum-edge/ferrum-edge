@@ -1279,47 +1279,6 @@ fn config_differs_only_in_document_metadata(a: &GatewayConfig, b: &GatewayConfig
     a == b
 }
 
-fn gateway_hbone_mtls_observed(error_class: Option<retry::ErrorClass>) -> bool {
-    !matches!(
-        error_class,
-        Some(
-            retry::ErrorClass::ConnectionTimeout
-                | retry::ErrorClass::ConnectionRefused
-                | retry::ErrorClass::ConnectionReset
-                | retry::ErrorClass::ConnectionClosed
-                | retry::ErrorClass::DnsLookupError
-                | retry::ErrorClass::TlsError
-                | retry::ErrorClass::ConnectionPoolError
-                | retry::ErrorClass::PortExhaustion
-                | retry::ErrorClass::ProtocolError
-                | retry::ErrorClass::DispatchPolicyRejected
-                | retry::ErrorClass::BackendConnectionLimit
-                | retry::ErrorClass::TrustWithdrawn
-                | retry::ErrorClass::BackendProtocolMismatch
-                | retry::ErrorClass::RequestError
-                | retry::ErrorClass::RequestBodyTooLarge
-                | retry::ErrorClass::RequestHeaderTooLarge
-        )
-    )
-}
-
-/// Stamp mesh transport metadata for an outbound mesh-mTLS-secured dispatch
-/// that is not known to have reached a verified peer: its error class decides
-/// whether mutual TLS was observed. `transport` is `None` for a non-mesh
-/// dispatch, which stamps nothing.
-fn annotate_gateway_mesh_metadata(
-    ctx: &mut RequestContext,
-    target: Option<&UpstreamTarget>,
-    transport: Option<&'static str>,
-    error_class: Option<retry::ErrorClass>,
-) {
-    if let Some(transport) = transport
-        && gateway_hbone_mtls_observed(error_class)
-    {
-        stamp_gateway_mesh_metadata(ctx, target, transport, None);
-    }
-}
-
 /// Write the mesh transport metadata of a dispatch over mutual TLS. `transport`
 /// is `"hbone"` for Ambient HBONE and `"mtls"` for Sidecar SVID-mTLS.
 ///
@@ -14903,7 +14862,7 @@ impl ProxyState {
     /// [`Self::stream_proxy_order_changed`].
     fn delta_stream_listeners_changed(
         delta: &crate::config_delta::ConfigDelta,
-        old_config: &GatewayConfig,
+        stored_config: &GatewayConfig,
         new_config: &GatewayConfig,
         lb_changed: bool,
     ) -> bool {
@@ -14915,7 +14874,7 @@ impl ProxyState {
 
         delta.modified_proxies.iter().any(is_stream)
             || (upstreams_changed && new_config.proxies.iter().any(is_stream))
-            || Self::stream_proxy_order_changed(old_config, new_config)
+            || Self::stream_proxy_order_changed(stored_config, new_config)
     }
 
     fn spawn_stream_listener_reconcile(&self) {
@@ -14939,7 +14898,14 @@ impl ProxyState {
     /// Proxies that share a listener are tried in the order of the
     /// configuration, and the listener keeps the order it started with.
     /// `ConfigDelta` compares proxies by identity and does not see a reorder.
-    fn stream_proxy_order_changed(old_config: &GatewayConfig, new_config: &GatewayConfig) -> bool {
+    ///
+    /// `stored_config` is `ProxyState.config`, which the listeners follow. The
+    /// request epoch does not do: a reload that only reorders replaces the
+    /// former alone, so the epoch can still have an older order.
+    fn stream_proxy_order_changed(
+        stored_config: &GatewayConfig,
+        new_config: &GatewayConfig,
+    ) -> bool {
         fn stream_proxies(config: &GatewayConfig) -> impl Iterator<Item = (&str, &str)> {
             config
                 .proxies
@@ -14947,7 +14913,7 @@ impl ProxyState {
                 .filter(|proxy| proxy.dispatch_kind.is_stream())
                 .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
         }
-        !stream_proxies(old_config).eq(stream_proxies(new_config))
+        !stream_proxies(stored_config).eq(stream_proxies(new_config))
     }
 
     /// Whether a route-indexed proxy's effective route-table content changed
@@ -15225,7 +15191,8 @@ impl ProxyState {
     /// Reconcile the runtime around an epoch that was published without a
     /// `ConfigDelta`, because the changed proxies or upstreams kept their
     /// `updated_at`: target health, DNS warmup, capability refresh, service
-    /// discovery, active health checks and stream listeners (upstream TLS).
+    /// discovery, active health checks and stream listeners (upstream TLS, or
+    /// the order of the proxies: `stream_order_changed`).
     ///
     /// Shared by the full-snapshot and the incremental apply, so a change that
     /// `ConfigDelta` cannot see ends in the same state on both.
@@ -15234,6 +15201,7 @@ impl ProxyState {
         new_config: &GatewayConfig,
         route_hostnames: Vec<(String, Option<String>, Option<u64>)>,
         changed_upstreams: &[Upstream],
+        stream_order_changed: bool,
     ) {
         self.prune_stale_target_health(new_config);
         let mut new_hostnames = route_hostnames;
@@ -15260,29 +15228,29 @@ impl ProxyState {
             self.health_checker
                 .restart_with_shutdown(&new_cfg, self.health_check_shutdown_rx.clone());
         }
-        let slm = self.stream_listener_manager.clone();
-        if upstreams_changed
+        let upstream_reaches_a_listener = upstreams_changed
             && new_config
                 .proxies
                 .iter()
-                .any(|p| p.dispatch_kind.is_stream())
-        {
-            tokio::spawn(async move {
-                let failures = slm.reconcile().await;
-                for (proxy_id, port, err) in &failures {
-                    tracing::error!(
-                        proxy_id = %proxy_id,
-                        port = port,
-                        "Stream listener failed to bind on config update: {}",
-                        err
-                    );
-                }
-            });
-        } else {
-            tokio::spawn(async move {
-                slm.sync_node_waypoint_udp_steering().await;
-            });
+                .any(|p| p.dispatch_kind.is_stream());
+        self.settle_stream_listeners(upstream_reaches_a_listener || stream_order_changed);
+    }
+
+    /// Bring the stream listeners in line with a publication in the background:
+    /// reconcile them when it can affect one. A publication that cannot may still
+    /// change the desired NodeWaypoint UDP steering set (ClusterIP-only mesh
+    /// updates), so that is synced against the sockets bound now. A
+    /// rejected-or-unbound destination then cannot stay marked, and a newly
+    /// desired VIP on an already-bound port need not wait for a proxy delta.
+    fn settle_stream_listeners(&self, listeners_changed: bool) {
+        if listeners_changed {
+            self.spawn_stream_listener_reconcile();
+            return;
         }
+        let slm = self.stream_listener_manager.clone();
+        tokio::spawn(async move {
+            slm.sync_node_waypoint_udp_steering().await;
+        });
     }
 
     /// Prune target health against one live load-balancer snapshot.
@@ -16117,9 +16085,6 @@ impl ProxyState {
             |current| {
                 let delta = ConfigDelta::compute(&current.config, new_config);
                 if delta.is_empty() {
-                    // The stored snapshot, not the epoch's: an unchanged
-                    // candidate replaces only the former, and the listeners
-                    // follow it.
                     stream_listeners_changed.set(Self::stream_proxy_order_changed(
                         &self.config.load(),
                         new_config,
@@ -16261,7 +16226,7 @@ impl ProxyState {
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
                     &delta,
-                    &current.config,
+                    &self.config.load(),
                     new_config,
                     staged.request_epoch.lb_changed,
                 ));
@@ -16343,19 +16308,12 @@ impl ProxyState {
                     new_config,
                     projected_route_hostnames_for_warmup,
                     &projected_lb_upstreams_for_reconcile,
+                    stream_listeners_changed.get(),
                 );
                 return ConfigApplyOutcome::Applied;
             }
             debug!("Config update: out-of-band mesh/trust/MMDB generation republished");
-            // ClusterIP-only mesh updates do not restart stream listeners, but
-            // they can change the desired NodeWaypoint UDP steering set. Sync
-            // against currently bound sockets so a rejected-or-unbound
-            // destination cannot stay marked, and a newly desired VIP on an
-            // already-bound port is published without waiting for a proxy delta.
-            let slm = self.stream_listener_manager.clone();
-            tokio::spawn(async move {
-                slm.sync_node_waypoint_udp_steering().await;
-            });
+            self.settle_stream_listeners(stream_listeners_changed.get());
             return ConfigApplyOutcome::Applied;
         };
         let proxy_plugin_rebuild_count = proxy_plugin_rebuild_count.get();
@@ -16434,14 +16392,7 @@ impl ProxyState {
             || !delta.removed_upstream_ids.is_empty()
             || !delta.modified_upstreams.is_empty()
             || lb_changed.get();
-        if stream_listeners_changed.get() {
-            self.spawn_stream_listener_reconcile();
-        } else {
-            let slm = self.stream_listener_manager.clone();
-            tokio::spawn(async move {
-                slm.sync_node_waypoint_udp_steering().await;
-            });
-        }
+        self.settle_stream_listeners(stream_listeners_changed.get());
 
         // Log a concise summary of what changed
         let total_changes = delta.added_proxies.len()
@@ -16895,6 +16846,10 @@ impl ProxyState {
                     new_config,
                 );
                 if delta.is_empty() {
+                    stream_listeners_changed.set(Self::stream_proxy_order_changed(
+                        &self.config.load(),
+                        new_config,
+                    ));
                     // A concurrent writer can make the prospective delta above
                     // disappear after its off-thread MMDB generation was
                     // accepted. Claim and publish that handoff rather than
@@ -17013,7 +16968,7 @@ impl ProxyState {
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
                     &delta,
-                    &current.config,
+                    &self.config.load(),
                     new_config,
                     staged.request_epoch.lb_changed,
                 ));
@@ -17072,7 +17027,10 @@ impl ProxyState {
                     new_config,
                     projected_route_hostnames_for_warmup,
                     &projected_lb_upstreams_for_reconcile,
+                    stream_listeners_changed.get(),
                 );
+            } else if stream_listeners_changed.get() {
+                self.spawn_stream_listener_reconcile();
             }
             return IncrementalApplyResult::Outcome(ConfigApplyOutcome::Applied);
         };
@@ -49787,10 +49745,6 @@ async fn handle_proxy_request_inner(
     // `mut`: the pre-commitment authorization terminal below neutralizes the
     // health inputs of a dispatch the gateway itself cancelled (#3815).
     let mut final_backend_url: Option<String> = None;
-    // The mesh transport of the last attempt actually dispatched, set where
-    // `final_backend_url` is set after a retry dispatch; `None` while the
-    // initial attempt's transport stands (issue #7159).
-    let mut final_dispatch_transport: Option<Option<&'static str>> = None;
     // The attempt behind the final result, for the caller's destination labels.
     // The dispatch notes in it which connection it sends the request on. Every
     // retry replaces it and every refused rotation clears it: it must never name
@@ -50713,13 +50667,6 @@ async fn handle_proxy_request_inner(
             }
             final_upstream_target = current_target.clone();
             final_backend_url = Some(current_url.clone());
-            final_dispatch_transport = Some(if retry_dispatch_hbone {
-                Some("hbone")
-            } else if retry_dispatch_mesh_mtls {
-                Some("mtls")
-            } else {
-                None
-            });
         }
         (result, current_cb_target_key, final_upstream_target)
     } else {
@@ -50999,25 +50946,10 @@ async fn handle_proxy_request_inner(
     let backend_error_class = backend_resp.error_class;
     // Attribute the target and transport of the attempt that answered, not
     // the first attempt's, after a retry rotation (issue #7159). A target that
-    // had the request is the destination however the attempt ended; for any
-    // other attempt, the error class tells whether it got past mutual TLS.
+    // had the request is the destination however the attempt ended, and no
+    // other one is: a deadline can also end an attempt during its dial.
     ctx.end_mesh_attempt();
-    if backend_resp.request_on_wire && final_mesh_attempt.is_handed_over() {
-        annotate_mesh_attempt(&mut ctx, &final_mesh_attempt);
-    } else {
-        annotate_gateway_mesh_metadata(
-            &mut ctx,
-            final_upstream_target.as_deref(),
-            final_dispatch_transport.unwrap_or(if current_dispatch_hbone {
-                Some("hbone")
-            } else if current_dispatch_mesh_mtls {
-                Some("mtls")
-            } else {
-                None
-            }),
-            backend_error_class,
-        );
-    }
+    annotate_mesh_attempt(&mut ctx, &final_mesh_attempt);
 
     debug!(
         proxy_id = %proxy.id,
@@ -68137,6 +68069,9 @@ async fn proxy_to_backend_hbone_after_ready(
                 // That makes it a pre-wire `ConnectionPoolError` on a fresh
                 // lease too (issue #5720).
                 let never_sent = try_err.take_message().is_some();
+                if never_sent {
+                    mesh_attempt.handed_back();
+                }
                 // The gateway's own request body failing is not the
                 // destination's failure (issue #6776): the typed upload
                 // terminals name the cause. A handed-back request was never
@@ -70884,7 +70819,10 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     let send_fut = match sender.send_request(backend_req) {
         Ok(fut) => {
             mesh_attempt.handed_over(sender.verified_peer_spiffe_id());
-            fut
+            async move {
+                fut.await
+                    .inspect_err(|error| mesh_attempt.send_failed(error))
+            }
         }
         Err(err) => {
             if is_grpc_flavored {
@@ -79349,7 +79287,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut backend_start,
             &BackendAttemptHandoff::default(),
-            &mut None,
+            &MeshAttempt::default(),
             None,
         )
         .await;
@@ -79419,7 +79357,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
-                &mut None,
+                &MeshAttempt::default(),
                 None,
             )
             .await;
@@ -79547,7 +79485,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
-                &mut None,
+                &MeshAttempt::default(),
                 None,
             )
             .await;
@@ -79727,7 +79665,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut std::time::Instant::now(),
             &BackendAttemptHandoff::default(),
-            &mut None,
+            &MeshAttempt::default(),
             None,
         )
         .await;
@@ -84958,7 +84896,7 @@ mod tests {
             "edge-proxy-default".to_string(),
         );
 
-        annotate_gateway_mesh_metadata(&mut ctx, Some(&target), Some("hbone"), None);
+        stamp_gateway_mesh_metadata(&mut ctx, Some(&target), "hbone", None);
 
         assert_eq!(
             ctx.metadata
@@ -84984,70 +84922,6 @@ mod tests {
                 .map(String::as_str),
             Some("payments")
         );
-    }
-
-    #[test]
-    fn gateway_hbone_metadata_skips_pre_mtls_failures() {
-        let mut ctx =
-            RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/".to_string());
-
-        annotate_gateway_mesh_metadata(
-            &mut ctx,
-            None,
-            Some("hbone"),
-            Some(retry::ErrorClass::TlsError),
-        );
-
-        assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
-        assert!(!ctx.metadata.contains_key("mesh.gateway.transport"));
-    }
-
-    #[test]
-    fn gateway_hbone_metadata_skips_unclassified_connect_failures() {
-        let mut ctx =
-            RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/".to_string());
-
-        annotate_gateway_mesh_metadata(
-            &mut ctx,
-            None,
-            Some("hbone"),
-            Some(retry::ErrorClass::RequestError),
-        );
-
-        assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
-        assert!(!ctx.metadata.contains_key("mesh.gateway.transport"));
-    }
-
-    #[test]
-    fn gateway_hbone_metadata_skips_pre_tunnel_body_limit_failures() {
-        let mut ctx =
-            RequestContext::new("127.0.0.1".to_string(), "POST".to_string(), "/".to_string());
-
-        annotate_gateway_mesh_metadata(
-            &mut ctx,
-            None,
-            Some("hbone"),
-            Some(retry::ErrorClass::RequestBodyTooLarge),
-        );
-
-        assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
-        assert!(!ctx.metadata.contains_key("mesh.gateway.transport"));
-    }
-
-    #[test]
-    fn gateway_hbone_metadata_skips_connect_rejection_protocol_errors() {
-        let mut ctx =
-            RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/".to_string());
-
-        annotate_gateway_mesh_metadata(
-            &mut ctx,
-            None,
-            Some("hbone"),
-            Some(retry::ErrorClass::ProtocolError),
-        );
-
-        assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
-        assert!(!ctx.metadata.contains_key("mesh.gateway.transport"));
     }
 
     /// Build a workload record for the guard tests.

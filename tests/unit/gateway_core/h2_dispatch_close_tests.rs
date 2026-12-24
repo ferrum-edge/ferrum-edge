@@ -37,6 +37,7 @@ use hyper::Request;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::time::timeout;
 
+use ferrum_edge::_test_support::failed_mesh_send_names_the_peer_for_test;
 use ferrum_edge::proxy::http2_pool::classify_pooled_h2_send_request_error;
 use ferrum_edge::retry::{ErrorClass, request_reached_wire};
 
@@ -116,6 +117,10 @@ async fn h2_client_cancels_a_request_sent_while_its_connection_ends() {
     let class = classify_pooled_h2_send_request_error(&error);
     assert_eq!(class, ErrorClass::ConnectionPoolError);
     assert!(!request_reached_wire(class));
+    assert!(
+        !failed_mesh_send_names_the_peer_for_test(&error),
+        "a mesh peer that never got the request is not its destination"
+    );
 
     drop(client);
 }
@@ -186,4 +191,5 @@ async fn h2_request_waiting_for_a_stream_slot_is_not_reported_as_unsent() {
     assert!(!error.is_canceled(), "{error:?}");
     let class = classify_pooled_h2_send_request_error(&error);
     assert!(request_reached_wire(class), "{class:?}: {error:?}");
+    assert!(failed_mesh_send_names_the_peer_for_test(&error));
 }

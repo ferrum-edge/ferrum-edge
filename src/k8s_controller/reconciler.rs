@@ -1427,10 +1427,7 @@ fn changed_resources<T: PartialEq>(
     after: &[T],
     key: fn(&T) -> (&str, &str),
 ) -> BTreeSet<(String, String)> {
-    fn by_name<'a, T>(
-        resources: &'a [T],
-        key: fn(&T) -> (&str, &str),
-    ) -> BTreeMap<(&'a str, &'a str), Vec<&'a T>> {
+    fn by_name<T>(resources: &[T], key: fn(&T) -> (&str, &str)) -> BTreeMap<(&str, &str), Vec<&T>> {
         let mut by_name: BTreeMap<_, Vec<&T>> = BTreeMap::new();
         for resource in resources {
             by_name.entry(key(resource)).or_default().push(resource);
