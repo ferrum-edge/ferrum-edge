@@ -53,23 +53,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that shares a datagram with other messages is now replaced by its
   retransmission, and a retransmitted message is no longer hidden behind another
   one in its datagram. The same holds for a message whose first copy was cut
-  short. A first datagram that ends before the cipher suite of the
-  ServerHello no longer fixes the version to DTLS 1.2, and a ServerHello in
-  several pieces is put together. A client repeats its ClientHello after one
-  second also while the version is still open. Application data that arrives
-  before the end of the handshake no longer fills the receive queue. The changes
-  are part of patch 003 of the vendored `dimpl`.
+  short, or that is divided in another way when it is sent again. A first datagram
+  that ends before the cipher suite of the ServerHello no longer fixes the version
+  to DTLS 1.2, and a ServerHello in several pieces is put together. A client
+  repeats its ClientHello after one second also while the version is still open.
+  Application data that arrives before the end of the handshake no longer fills the
+  receive queue. The changes are part of patch 003 of the vendored `dimpl`.
 - **DTLS 1.3 sessions handle tickets and key updates by the protocol.** A session
   ticket or key update that arrives behind application data is acknowledged at
   once. An acknowledgement names only messages that were processed. New send keys
   are used only after the peer acknowledged the key update.
+- **The first data of a DTLS backend is delivered when it overtakes the end of the
+  handshake.** A greeting that the gateway received before the last handshake
+  message was lost.
 - **A DTLS client is also told about the end of a session whose queue is full.** A
   failure while a session is set up on a shared port is reported for the proxy
   that the session selected, not for the one that names the listener.
 - **UDP sessions end completely.** Datagrams that were kept while a session was
   being set up are no longer sent to a target that is gone, a reply that a plugin
   still held is no longer sent to the client after the session ended, and a
-  stopped listener gives up the sessions it is still opening.
+  stopped listener gives up the sessions it is still opening, without counting them
+  as failures of their targets.
 - **A changed order of proxies on a shared stream port takes effect at a reload.**
   They are tried in the order of the configuration, but the listener kept the
   order it started with.
@@ -77,9 +81,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   replaces the targets of a reload.** An upstream that loses its active health
   check also loses the marks that the check had set.
 - **The 60 seconds after which a session leaves an absent target are measured
-  exactly.** A target that came back and left again between two checks started no
-  new wait, and an edit of a `backend_port` that has no effect ended the wait at
-  once.
+  exactly.** A target that came back to its upstream or subset and left again
+  between two checks started no new wait, and an edit of a `backend_port` that has
+  no effect ended the wait at once.
 - **A TCP listener takes its backend TLS client from the settings it was checked
   with.** A reload while the listener started could give it other ones, which a
   later reload did not correct.
@@ -87,9 +91,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts.** Sessions that reported at the same moment could separate them.
 - **A mesh data plane that uses a fallback control plane reaches it before it
   tries the primary again.** `FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS` now starts
-  when the stream to the fallback is open. With a short value, a fallback that
-  accepted the connection and stayed silent was tried again and again, and the
-  control planes after it never.
+  when the stream to the fallback is open and the data plane has a first slice. With
+  a short value, a fallback that accepted the connection and stayed silent was tried
+  again and again, and the control planes after it never.
 - **An HTTP/3 CORS preflight is answered when its request stream has ended.** A
   trailer section was taken for the end.
 - **HTTP/2 requests are settled by their own stream when the connection closes.** A
@@ -150,12 +154,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A ListenerSet reports `NamespaceHeld` when its new listeners are refused**
   with the whole translation. It stayed `Programmed=True` before.
 - **Mesh telemetry names the destination of a request exactly when it reached
-  one.** A request that a deadline ended while the gateway was still connecting
-  (HTTP/3), or between two attempts (gRPC), was recorded with the workload identity
-  of its target and with mutual TLS. It is now recorded with an `unknown`
-  destination. A request that the target already had, and that the client or a
-  deadline then ended, or whose WebSocket upgrade the target refused, now names
-  that target.
+  one.** A request that a deadline ended while the gateway was still connecting or
+  between two attempts, or whose upload an HTTP/2 connection gave back unsent, was
+  recorded with the workload identity of its target and with mutual TLS. It is now
+  recorded with an `unknown` destination. A request that the target already had, and
+  that the client or a deadline then ended, or whose WebSocket upgrade the target
+  refused, now names that target.
 - **A peer that closes a ServiceWaypoint HTTP tunnel right after its last response
   no longer counts as a protocol error (#8250).** Such a tunnel sometimes ended as
   `inner_protocol_error` instead of `clean_close` in
