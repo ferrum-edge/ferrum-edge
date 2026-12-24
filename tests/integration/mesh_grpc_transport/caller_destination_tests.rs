@@ -88,6 +88,17 @@ impl Caller {
         targets: Vec<Value>,
         retry: Option<Value>,
     ) -> Self {
+        Self::start_with_route_timeout(service, files, targets, retry, None).await
+    }
+
+    /// Like [`Self::start`], with a total request deadline on the route.
+    async fn start_with_route_timeout(
+        service: &'static str,
+        files: &MeshIdentitiesOnDisk,
+        targets: Vec<Value>,
+        retry: Option<Value>,
+        request_timeout_ms: Option<u64>,
+    ) -> Self {
         let mut proxy = json!({
             "id": service,
             "name": service,
@@ -102,29 +113,48 @@ impl Caller {
         if let Some(retry) = retry {
             proxy["retry"] = retry;
         }
+        let mut plugins = vec![
+            json!({
+                "id": format!("{service}-workload"),
+                "plugin_name": "workload_metrics",
+                "scope": "global",
+                "enabled": true,
+                "config": {
+                    "namespace": "default",
+                    "workload_spiffe_id": "spiffe://cluster.local/ns/default/sa/gateway",
+                    "span_reporting_disabled": true
+                }
+            }),
+            json!({
+                "id": format!("{service}-prometheus"),
+                "plugin_name": "prometheus_metrics",
+                "scope": "global",
+                "enabled": true,
+                "config": {}
+            }),
+        ];
+        if let Some(request_timeout_ms) = request_timeout_ms {
+            let id = format!("{service}-route");
+            proxy["plugins"] = json!([{ "plugin_config_id": &id }]);
+            plugins.push(json!({
+                "id": id,
+                "plugin_name": "mesh_route_dispatch",
+                "scope": "proxy",
+                "proxy_id": service,
+                "enabled": true,
+                "config": {
+                    "rules": [{
+                        "match": {},
+                        "destination": { "upstream_id": "reviews" },
+                        "request_timeout_ms": request_timeout_ms
+                    }]
+                }
+            }));
+        }
         let mut config: GatewayConfig = serde_json::from_value(json!({
             "version": "1",
             "consumers": [],
-            "plugin_configs": [
-                {
-                    "id": format!("{service}-workload"),
-                    "plugin_name": "workload_metrics",
-                    "scope": "global",
-                    "enabled": true,
-                    "config": {
-                        "namespace": "default",
-                        "workload_spiffe_id": "spiffe://cluster.local/ns/default/sa/gateway",
-                        "span_reporting_disabled": true
-                    }
-                },
-                {
-                    "id": format!("{service}-prometheus"),
-                    "plugin_name": "prometheus_metrics",
-                    "scope": "global",
-                    "enabled": true,
-                    "config": {}
-                }
-            ],
+            "plugin_configs": plugins,
             "proxies": [proxy],
             // The client's shard header picks the first target.
             "upstreams": [{
@@ -211,6 +241,11 @@ impl Caller {
 
     /// One native gRPC call over HTTP/2.
     async fn grpc(&self) -> HeaderMap {
+        self.grpc_within(None).await
+    }
+
+    /// Like [`Self::grpc`], with a `grpc-timeout`.
+    async fn grpc_within(&self, timeout: Option<&str>) -> HeaderMap {
         let stream = TcpStream::connect(self.http).await.expect("connect");
         let (mut sender, connection) =
             hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
@@ -219,11 +254,15 @@ impl Caller {
         tokio::spawn(async move {
             let _ = connection.await;
         });
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(Method::POST)
             .uri("http://localhost/reviews.Reviews/Get")
             .header("content-type", "application/grpc")
-            .header("te", "trailers")
+            .header("te", "trailers");
+        if let Some(timeout) = timeout {
+            request = request.header("grpc-timeout", timeout);
+        }
+        let request = request
             .body(Full::new(Bytes::from_static(EMPTY_MESSAGE)))
             .expect("gRPC request");
         let response = tokio::time::timeout(DEADLINE, sender.send_request(request))
@@ -243,9 +282,14 @@ impl Caller {
 
     /// One native gRPC call over HTTP/3.
     async fn grpc_http3(&self) -> HeaderMap {
+        self.grpc_http3_with_headers(&[]).await
+    }
+
+    /// Like [`Self::grpc_http3`], with extra request headers.
+    async fn grpc_http3_with_headers(&self, headers: &[(&str, &str)]) -> HeaderMap {
         let client = Http3Client::insecure().expect("HTTP/3 client");
         let mut call = client
-            .open_grpc_stream(&self.http3_url())
+            .open_grpc_stream_with_headers(&self.http3_url(), headers)
             .await
             .expect("open gRPC stream");
         // A refused call may be answered before the upload ends.
@@ -399,6 +443,64 @@ async fn start_websocket_app() -> SocketAddr {
         }
     });
     addr
+}
+
+/// Refuse every HTTP/2 stream before processing it. The gateway may then retry
+/// the call on another connection.
+async fn refuse_every_stream(io: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+    let Ok(mut h2) = h2::server::handshake(io).await else {
+        return;
+    };
+    while let Some(Ok((_request, mut respond))) = h2.accept().await {
+        respond.send_reset(h2::Reason::REFUSED_STREAM);
+    }
+}
+
+/// A verified Sidecar peer that refuses every stream.
+async fn start_refusing_sidecar_peer(server_slot: SharedSvidBundle) -> SocketAddr {
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind refusing Sidecar peer");
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        let inbound = build_spiffe_inbound_config(server_slot, true, Arc::new(Vec::new()))
+            .expect("server config");
+        let acceptor = TlsAcceptor::from(inbound);
+        while let Ok((tcp, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(tls) = acceptor.accept(tcp).await {
+                    refuse_every_stream(tls).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// The application behind an HBONE relay: refuses every stream.
+async fn start_refusing_app() -> SocketAddr {
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind refusing app");
+    let addr = listener.local_addr().expect("listener addr");
+    tokio::spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            tokio::spawn(refuse_every_stream(tcp));
+        }
+    });
+    addr
+}
+
+/// The samples name no destination principal and claim no mutual TLS.
+fn assert_none_named(series: &[String]) {
+    assert_all_name(series, "unknown");
+    for line in series {
+        assert!(
+            !line.contains("connection_security_policy=\"mutual_tls\""),
+            "expected no mutual TLS claim: {series:?}"
+        );
+    }
 }
 
 fn assert_all_name(series: &[String], principal: &str) {
@@ -672,4 +774,89 @@ async fn a_refused_peer_is_named_by_no_frontend_inner() {
 
         assert_all_name(&caller.series_for(5).await, "unknown");
     }
+}
+
+/// The peer accepts the TCP connection and never answers the handshake, so the
+/// route's deadline ends the attempt while it is still dialling. Nothing proved
+/// the identity the target declares.
+#[test]
+fn a_route_deadline_during_the_dial_names_nobody() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        a_route_deadline_during_the_dial_names_nobody_inner,
+    );
+}
+
+async fn a_route_deadline_during_the_dial_names_nobody_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+    let silent = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind silent peer");
+    let peer = silent.local_addr().expect("listener addr");
+    for (service, tags) in [
+        ("caller-deadline-sidecar", sidecar_tags(peer, peer_id)),
+        ("caller-deadline-hbone", hbone_tags(peer, peer_id)),
+    ] {
+        let caller = Caller::start_with_route_timeout(
+            service,
+            &files,
+            vec![target(APP_PORT, tags)],
+            None,
+            Some(1000),
+        )
+        .await;
+
+        assert_eq!(caller.get_http3("0").await, StatusCode::GATEWAY_TIMEOUT);
+        tokio::time::timeout(DEADLINE, silent.accept())
+            .await
+            .expect("the gateway dialled the peer")
+            .expect("accept");
+        assert_none_named(&caller.series_for(1).await);
+    }
+}
+
+/// The first attempt reaches a verified peer that refuses the stream, and the
+/// call's deadline ends it in the backoff before the second. The answer is the
+/// gateway's own, so the sample names nobody.
+#[test]
+fn a_grpc_deadline_in_retry_backoff_names_nobody() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        a_grpc_deadline_in_retry_backoff_names_nobody_inner,
+    );
+}
+
+async fn a_grpc_deadline_in_retry_backoff_names_nobody_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+    let retry = json!({
+        "max_retries": 1,
+        "backoff": { "fixed": { "delay_ms": 60_000 } }
+    });
+
+    let peer = start_refusing_sidecar_peer(Arc::clone(&files.identities.server_slot)).await;
+    let http3 = Caller::start(
+        "caller-backoff-h3-grpc",
+        &files,
+        vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+        Some(retry.clone()),
+    )
+    .await;
+    let fields = http3
+        .grpc_http3_with_headers(&[("grpc-timeout", "2S")])
+        .await;
+    assert_eq!(fields.get("grpc-status").expect("grpc-status"), "4");
+    assert_none_named(&http3.series_for(1).await);
+
+    let app = start_refusing_app().await;
+    let (relay, _connect) = start_hbone_grpc_relay(Arc::clone(&files.identities.server_slot)).await;
+    let hbone = Caller::start(
+        "caller-backoff-grpc-hbone",
+        &files,
+        vec![target(app.port(), hbone_tags(relay, peer_id))],
+        Some(retry),
+    )
+    .await;
+    let fields = hbone.grpc_within(Some("2S")).await;
+    assert_eq!(fields.get("grpc-status").expect("grpc-status"), "4");
+    assert_none_named(&hbone.series_for(1).await);
 }
