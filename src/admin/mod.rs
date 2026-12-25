@@ -11256,6 +11256,48 @@ async fn batch_proxy_check_scope(
     }
 }
 
+fn batch_needs_consumer_snapshot(batch: &RestorePayload) -> bool {
+    batch.consumers.iter().any(|consumer| {
+        consumer.has_credential("mtls_auth")
+            || !consumer.credential_entries("hmac_auth").is_empty()
+            || !consumer.credential_entries("jwt").is_empty()
+    }) || batch
+        .plugin_configs
+        .iter()
+        .any(|plugin| plugin.plugin_name == "mtls_auth")
+}
+
+fn batch_needs_mtls_plugin_compat(batch: &RestorePayload) -> bool {
+    // A scoped `spiffe_identity` row shares `mtls_auth`'s stream
+    // TLS-termination requirement, so it is screened against the persisted
+    // stream proxies it can attach to even when the batch carries none.
+    batch
+        .proxies
+        .iter()
+        .any(|proxy| proxy.dispatch_kind.is_stream())
+        || batch
+            .plugin_configs
+            .iter()
+            .any(|plugin| plugin.plugin_name == "spiffe_identity")
+}
+
+fn batch_submits_plugin_graph(batch: &RestorePayload) -> bool {
+    // A regex route draws on the same per-namespace pattern budget the graph
+    // check enforces for plugins.
+    !batch.plugin_configs.is_empty()
+        || batch.proxies.iter().any(|proxy| {
+            !proxy.plugins.is_empty()
+                || proxy
+                    .listen_path
+                    .as_deref()
+                    .is_some_and(|path| path.starts_with('~'))
+        })
+}
+
+fn overlay_batch_consumers(candidate: &mut GatewayConfig, consumers: &[Consumer]) {
+    crud::overlay_resources_by_id(&mut candidate.consumers, consumers, |item| item.id.as_str());
+}
+
 /// Assemble the stream-listener port buckets a batch touches from the merged
 /// namespace candidate. Only those buckets are validated — legacy conflicts
 /// elsewhere in the namespace are quarantined at load time and must not block

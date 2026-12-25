@@ -7477,7 +7477,7 @@ impl DatabaseStore {
             let port_filter = filter("listen_port", ports.len());
             let path_filter = filter("listen_path", paths.len());
             let sql = self.q(&format!(
-                "SELECT listen_port, listen_path FROM proxies WHERE namespace = ? \
+                "SELECT DISTINCT listen_port, listen_path FROM proxies WHERE namespace = ? \
                  AND backend_scheme NOT IN ('tcp', 'tcps', 'udp', 'dtls') \
                  AND {port_filter} AND {path_filter}"
             ));
