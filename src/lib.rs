@@ -7851,6 +7851,14 @@ pub mod _test_support {
         plugin.size_accounting_snapshot_for_tests()
     }
 
+    /// The entry count `response_caching` checks capacity against, then the
+    /// entries its cache actually holds.
+    pub fn response_caching_entry_count_snapshot_for_test(
+        plugin: &crate::plugins::response_caching::ResponseCaching,
+    ) -> (usize, usize) {
+        plugin.entry_count_snapshot_for_tests()
+    }
+
     pub fn response_caching_vary_index_snapshot_for_test(
         plugin: &crate::plugins::response_caching::ResponseCaching,
     ) -> Vec<(String, Vec<String>)> {

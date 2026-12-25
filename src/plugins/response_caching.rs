@@ -1524,6 +1524,11 @@ struct CacheMaintenance {
     /// tuples are removed on replacement and eviction, keeping reclamation
     /// bounded to expired entries with O(log n) maintenance and no full-cache
     /// scan under the publication mutex.
+    ///
+    /// It holds exactly one tuple per `cache` entry, so its length is the exact
+    /// live entry count: `insert_entry_locked` and `remove_entry_locked` are the
+    /// only code that changes the `cache` key set, and each updates both
+    /// structures under the one mutex.
     expiry_index: BTreeSet<(Duration, u64, String)>,
     /// `authority scope -> encoded path -> cache keys`. RFC 9111 §4.4
     /// invalidation is an exact `BTreeMap` lookup plus one ordered range over
@@ -2098,6 +2103,12 @@ impl ResponseCaching {
             self.total_size.load(Ordering::Relaxed),
             self.actual_total_size_locked(),
         )
+    }
+
+    /// The entry count capacity checks read, then the entries actually held.
+    pub(crate) fn entry_count_snapshot_for_tests(&self) -> (usize, usize) {
+        let guard = self.accounting_guard();
+        (guard.expiry_index.len(), self.cache.len())
     }
 
     pub(crate) fn vary_index_snapshot_for_tests(&self) -> Vec<(String, Vec<String>)> {
@@ -2746,8 +2757,11 @@ impl ResponseCaching {
     /// Insertion order and `stored_at` order coincide, so popping the FIFO
     /// reproduces the same oldest-first policy without materializing the key
     /// set.
+    ///
+    /// The count comes from the expiration index, not `DashMap::len()`, which
+    /// takes a read lock on every shard.
     fn evict_if_needed_locked(&self, maintenance: &mut CacheMaintenance) {
-        while self.cache.len() > self.config.max_entries {
+        while maintenance.expiry_index.len() > self.config.max_entries {
             let Some((oldest_key, oldest_seq)) = maintenance.eviction_queue.pop_front() else {
                 break;
             };
@@ -4653,6 +4667,46 @@ mod tests {
             ),
             "a different principal must MISS, not replay"
         );
+    }
+
+    #[tokio::test]
+    async fn capacity_check_takes_no_shard_lock() {
+        let plugin = plugin_with_config(json!({ "ttl_seconds": 60 }));
+        let mut ctx = make_ctx("GET", "/held");
+        let mut request_headers = ctx.headers.clone();
+        plugin.before_proxy(&mut ctx, &mut request_headers).await;
+        let response_headers = HashMap::from([(
+            "cache-control".to_string(),
+            "public, max-age=60".to_string(),
+        )]);
+        plugin
+            .on_final_response_body(&mut ctx, 200, &response_headers, b"held")
+            .await;
+        let cache_key = plugin
+            .cache
+            .iter()
+            .next()
+            .map(|entry| entry.key().clone())
+            .expect("entry stored");
+
+        // An exclusively held shard blocks any all-shard length read.
+        let held = plugin.cache.get_mut(&cache_key).expect("entry present");
+        std::thread::scope(|scope| {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let plugin = &plugin;
+            scope.spawn(move || {
+                plugin.evict_if_needed_locked(&mut plugin.accounting_guard());
+                let _ = done_tx.send(());
+            });
+            let outcome = done_rx.recv_timeout(Duration::from_secs(10));
+            // Release the shard first so a failure reports instead of hanging.
+            drop(held);
+            assert!(
+                outcome.is_ok(),
+                "a capacity check below the limit must not wait for a shard lock"
+            );
+        });
+        assert_eq!(plugin.cache.len(), 1);
     }
 
     #[tokio::test]
