@@ -46,6 +46,8 @@
 //! operator's own backend, so neither is checked.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 use serde_json::value::RawValue;
@@ -202,12 +204,31 @@ fn same_name_ignoring_case(a: &str, b: &str) -> bool {
     if a.is_ascii() && b.is_ascii() {
         return false;
     }
-    fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
-        name.chars()
-            .flat_map(char::to_uppercase)
-            .flat_map(char::to_lowercase)
-    }
     folded(a).eq(folded(b))
+}
+
+/// `name` with letter case folded away. For an ASCII name this is its ASCII
+/// lowercase form.
+fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
+    name.chars()
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+}
+
+/// Hash of [`folded`], so names equal under [`same_name_ignoring_case`] hash
+/// alike. Allocation-free.
+fn folded_name_hash(hasher: &ahash::RandomState, name: &str) -> u64 {
+    let mut state = hasher.build_hasher();
+    if name.is_ascii() {
+        for byte in name.bytes() {
+            state.write_u32(u32::from(byte.to_ascii_lowercase()));
+        }
+    } else {
+        for c in folded(name) {
+            state.write_u32(u32::from(c));
+        }
+    }
+    state.finish()
 }
 
 /// Whether a member path of the document is one the operator already spelled
@@ -228,61 +249,133 @@ fn rules_name_path(rules: &[BodyRule], rule: &BodyRule, path: &[&str]) -> bool {
             .is_some_and(|target| target.segments.iter().eq(path.iter()))
 }
 
+/// A rule whose path still matches the member names walked so far when letter
+/// case is ignored. `varied` says that one of those names already differs from
+/// the rule's spelling.
+#[derive(Clone, Copy)]
+struct CaseCandidate<'a> {
+    rule: &'a BodyRule,
+    varied: bool,
+}
+
+/// Above this many candidate rules, an object's members are looked up in an
+/// index of the rules' next segments instead of being compared with each one.
+const MAX_UNINDEXED_CASE_CANDIDATES: usize = 8;
+
 /// Whether `node`, reached over the member names in `path`, leads to a member
-/// that matches `rule`'s path only when letter case is ignored. `varied` says
-/// that a name in `path` already differs from the rule's spelling.
+/// that matches a candidate rule's path only when letter case is ignored.
 ///
 /// `remove` and `rename` act on an existing member, so only a complete path
 /// counts. `update` also creates its path: a differently cased parent would sit
 /// beside the one it creates, so for `update` the parent alone counts.
+///
+/// Every candidate at a node shares one walk over its members.
 fn has_case_variant<'a>(
     node: &'a Value,
-    rule: &'a BodyRule,
+    candidates: &[CaseCandidate<'a>],
     rules: &[BodyRule],
     path: &mut Vec<&'a str>,
-    varied: bool,
 ) -> bool {
     let depth = path.len();
-    let rest = rule.key_path.segments.get(depth..).unwrap_or_default();
-    if varied && (rest.is_empty() || rule.operation == BodyOperation::Update) {
-        path.extend(rest.iter().map(String::as_str));
-        let named = rules_name_path(rules, rule, path);
-        path.truncate(depth);
-        return !named;
-    }
-    let Some(segment) = rest.first() else {
-        return false;
-    };
-    match node {
-        Value::Object(map) => map.iter().any(|(name, value)| {
-            if !same_name_ignoring_case(name, segment) {
-                return false;
+    // Candidates with a segment left to match, beside that segment.
+    let mut pending: Vec<(&'a str, CaseCandidate<'a>)> = Vec::with_capacity(candidates.len());
+    for &candidate in candidates {
+        let CaseCandidate { rule, varied } = candidate;
+        let rest = rule.key_path.segments.get(depth..).unwrap_or_default();
+        if varied && (rest.is_empty() || rule.operation == BodyOperation::Update) {
+            path.extend(rest.iter().map(String::as_str));
+            let named = rules_name_path(rules, rule, path);
+            path.truncate(depth);
+            if !named {
+                return true;
             }
-            path.push(name);
-            let found = has_case_variant(value, rule, rules, path, varied || name != segment);
-            path.pop();
-            found
-        }),
-        Value::Array(_) => child(node, segment).is_some_and(|value| {
-            path.push(segment);
-            let found = has_case_variant(value, rule, rules, path, varied);
-            path.pop();
-            found
-        }),
+        } else if let Some(segment) = rest.first() {
+            pending.push((segment.as_str(), candidate));
+        }
+    }
+    if pending.is_empty() {
+        return false;
+    }
+    match node {
+        Value::Object(map) => {
+            let index = (pending.len() > MAX_UNINDEXED_CASE_CANDIDATES).then(|| {
+                let hasher = ahash::RandomState::new();
+                let mut by_name: HashMap<u64, Vec<(&'a str, CaseCandidate<'a>)>, _> =
+                    HashMap::with_capacity_and_hasher(pending.len(), hasher.clone());
+                for &(segment, candidate) in &pending {
+                    by_name
+                        .entry(folded_name_hash(&hasher, segment))
+                        .or_default()
+                        .push((segment, candidate));
+                }
+                (hasher, by_name)
+            });
+            let mut matched: Vec<CaseCandidate<'a>> = Vec::new();
+            for (name, value) in map {
+                let possible = match &index {
+                    Some((hasher, by_name)) => by_name
+                        .get(&folded_name_hash(hasher, name))
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                    None => pending.as_slice(),
+                };
+                matched.clear();
+                matched.extend(
+                    possible
+                        .iter()
+                        .filter(|(segment, _)| same_name_ignoring_case(name, segment))
+                        .map(|&(segment, CaseCandidate { rule, varied })| CaseCandidate {
+                            rule,
+                            varied: varied || name.as_str() != segment,
+                        }),
+                );
+                if matched.is_empty() {
+                    continue;
+                }
+                path.push(name);
+                let found = has_case_variant(value, &matched, rules, path);
+                path.pop();
+                if found {
+                    return true;
+                }
+            }
+            false
+        }
+        Value::Array(_) => {
+            pending.sort_by_key(|&(segment, _)| segment);
+            pending.chunk_by(|a, b| a.0 == b.0).any(|same_index| {
+                let Some(&(segment, _)) = same_index.first() else {
+                    return false;
+                };
+                let Some(value) = child(node, segment) else {
+                    return false;
+                };
+                let matched: Vec<CaseCandidate<'a>> =
+                    same_index.iter().map(|&(_, candidate)| candidate).collect();
+                path.push(segment);
+                let found = has_case_variant(value, &matched, rules, path);
+                path.pop();
+                found
+            })
+        }
         _ => false,
     }
 }
 
 /// Whether the client's document has a member some rule would act on if letter
 /// case were ignored, and no rule names it as spelled. `add` never replaces a
-/// client value, so it is not checked. Each rule visits only members on its own
-/// path, comparing the names beside them.
+/// client value, so it is not checked. Only objects on some rule's path are
+/// visited, each member once however many rules reach it.
 fn has_unnamed_case_variant(document: &Value, rules: &[BodyRule]) -> bool {
-    let mut path = Vec::new();
-    rules
+    let candidates: Vec<CaseCandidate<'_>> = rules
         .iter()
         .filter(|rule| rule.operation != BodyOperation::Add)
-        .any(|rule| has_case_variant(document, rule, rules, &mut path, false))
+        .map(|rule| CaseCandidate {
+            rule,
+            varied: false,
+        })
+        .collect();
+    has_case_variant(document, &candidates, rules, &mut Vec::new())
 }
 
 // ── Path operations ────────────────────────────────────────────────────────────
@@ -373,6 +466,11 @@ fn remove_nested_value_compiled(root: &mut Value, path: &CompiledPath) -> Option
             // Terminal: remove at current.
             return match current {
                 Value::Object(map) => {
+                    // `retain` visits every member, so an absent field must
+                    // not reach it.
+                    if !map.contains_key(segment) {
+                        return None;
+                    }
                     let mut removed = None;
                     map.retain(|key, value| {
                         if removed.is_none() && key == segment {

@@ -160,12 +160,19 @@ paths:
   local-mode `request_deduplication` state use per-plugin weak registries
   (`SHARED_STATES`, `SHARED_LOCAL_STATES`) whose entries are pruned on insert,
   so retention is bounded by the currently configured policies plus in-flight
-  holders. The six local rate limiters (`rate_limiting`, `ai_rate_limiter`,
+  holders. Every `local_cache` mutation in `request_deduplication` must update
+  the key's `ExpiryIndex` stripe under the same shard lock (`insert_indexed` /
+  `replace_indexed` / `remove_indexed`): cleanup finds expired entries only
+  through it. Lock order is accounting, cache shard, index stripe; never take
+  another lock while holding a stripe. The six local rate limiters
+  (`rate_limiting`, `ai_rate_limiter`,
   `graphql`, `grpc_method_router`, `ws_rate_limiting`, `udp_rate_limiting`) use
   the same weak-registry pattern inside `RateLimitBackend`
   (`SharedLocalLimiterState` / `LocalLimiterRegistry` in
   `src/plugins/utils/rate_limit.rs`, reached from `try_create_plugin` ->
-  `create_local_rate_limit_plugin`, issue #4268). Their identity is
+  `create_local_rate_limit_plugin`, issue #4268). A resolution prunes only its
+  own identity; a full sweep runs once per `live + 1` resolutions, so a reload
+  stays linear in policies. Their identity is
   `namespace` + plugin KIND + plugin-config id — the kind is load-bearing
   because three of them share one algorithm type — and each registry is
   statically typed per `(key, algorithm)` pair, so there is no downcast to get

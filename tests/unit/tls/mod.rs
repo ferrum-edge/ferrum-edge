@@ -17,6 +17,7 @@ mod fips_sql_client_auth_tests;
 mod frontend_live_reload_arming_tests;
 mod frontend_trust_binding_tests;
 mod inbound_session_resumption_tests;
+mod inline_key_component_tests;
 mod inventory_public_metadata_tests;
 mod inventory_source_references_tests;
 mod k8s_secret_source_rbac_docs_tests;

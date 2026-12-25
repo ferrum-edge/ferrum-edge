@@ -46,9 +46,66 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   encoding.** With an `encoding` for the part, a schema that describes the file,
   for example its `size`, was applied to the content instead. A part whose schema
   names other members is read as a value, also when it has a file name.
+- **BREAKING for some custom plugins: `BackendTlsConfig` has a new field (issue
+  #8297).** A custom plugin that builds this struct with every field written out no
+  longer compiles. Take the remaining fields from a constructor, for example
+  `..BackendTlsConfig::default_verify()`, or add
+  `inline_key_components: Default::default()`. See the
+  [upgrade guide](docs/upgrade_guide.md#custom-plugins-backendtlsconfig-has-a-new-field-issue-8297).
+- **A ServiceWaypoint tunnel whose backend breaks off a response has its own
+  termination reason (#8254).** When an inner HTTP/1.1 response failed after its
+  head, the tunnel was counted as `inner_protocol_error` in
+  `ferrum_mesh_service_waypoint_l7_tunnel_terminations_total`, and the warning
+  blamed the peer. It is now counted as `response_failed`, and the warning names
+  the backend side and an `error_kind`. The reason also covers a response that the
+  gateway cut, for example at a size limit. The tunnel is still reset with
+  `RST_STREAM(CONNECT_ERROR)`, and a peer that breaks off its own upload still
+  counts as `inner_protocol_error`. If you alert on `inner_protocol_error` to
+  notice backend failures, add `response_failed`.
+- **A change that alters only consumers no longer probes the backends again
+  (#8267).** It still does when gateway trust changes with it, when the
+  configuration has a mesh block, or when a configuration file omits the
+  timestamps of its other resources.
+- **The control plane does less work per configuration change (#8260, #8272, #8275,
+  #8276, #8280, #8281).** Incremental polls index only the resource kinds that
+  changed. A fixed `FERRUM_CP_NAMESPACES` scope no longer reads every resource to
+  choose what to poll. MeshSubscribe streams share a delta, xDS streams no longer
+  copy the ConfigSync payload to wake up, and Gateway API translation finds the
+  EndpointSlices of a backend by index. What data planes receive is unchanged.
+- **Large configurations load and route faster (#8264, #8268, #8277, #8282,
+  #8283).** The check for route conflicts indexes hosts instead of comparing every
+  pair of proxies. A request that misses the route cache no longer tests every
+  wildcard host and every prefix of its path. Upstream TLS settings are no longer
+  resolved twice in a row. Matching and precedence are unchanged.
+- **Requests and connections repeat less work (#8284, #8285, #8286, #8293, #8294,
+  #8295, #8296, #8297, #8298, #8299).** This covers shared-port TCP routing, UDP
+  session setup, DNS refresh, circuit breakers after service discovery, connection
+  pool keys with inline certificates, HTTPS health probes that pin a server name,
+  HTTP status metrics, HTTP/3 response buffers, the HTTP/1.1 fallback for HTTPS
+  backends, and WebSocket origins. Behavior is unchanged.
+- **Plugins repeat less work under load (#8265, #8266, #8273, #8274, #8287, #8288,
+  #8289, #8290, #8291, #8292).** This covers `mcp_gateway`, `ai_tool_governor`,
+  `ai_semantic_firewall`, `oidc_relying_party`, `request_deduplication`,
+  `response_caching`, body rules on absent fields, reloads with many local
+  rate-limit policies, and mirror transaction records. Limits, eviction order and
+  expiry are unchanged.
+- **A failed attempt gives up its response before the replacement request is sent
+  (#8300).** Large error bodies and their connections were held until the
+  replacement request had its response.
+- **Large admin writes need far fewer database round trips (#8262, #8263, #8278).**
+  `POST /batch` checks conflicts and upstream references with bulk reads, so a
+  large batch blocks other writers for less time. Batch and restore write
+  consumers with multi-row inserts on SQL. A proxy whose port and path are already
+  in use still needs its own check. Deleting an API spec, or a proxy that
+  one owns, reads its plugins in bulk. Errors and their order are unchanged.
+- **Creating or replacing an API spec no longer keeps a second copy of it in
+  memory** for undoing a late write (#8279).
 
 ### Fixed
 
+- **Documentation examples pass validation (#8261, #8269, #8271, #8301).** The
+  WebSocket Origin, file-mode testing, custom plugin and mesh service discovery
+  examples no longer contain settings that `ferrum-edge validate` refuses.
 - **DTLS handshakes recover in more cases.** A damaged handshake message
   that shares a datagram with other messages is now replaced by its
   retransmission, and a retransmitted message is no longer hidden behind another

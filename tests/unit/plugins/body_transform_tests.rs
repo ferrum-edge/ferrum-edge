@@ -764,7 +764,30 @@ fn well_formed_document_serde_cannot_materialize_is_refused() {
 // Members that differ from a rule's path only in letter case.
 // ---------------------------------------------------------------------------
 
+/// Whether the request pass refuses `document` for a case variant. The answer
+/// must not depend on how many unrelated rules share the walk, so each case is
+/// judged alone and again inside a wide rule set.
 fn refuses_case_variant(document: &Value, rules: &Value) -> bool {
+    let alone = refuses_case_variant_of(document, rules);
+    let mut wide = rules.as_array().expect("rules array").clone();
+    for index in 0..12 {
+        for parent in ["", "user.", "items.0."] {
+            wide.push(json!({
+                "operation": "remove",
+                "target": "body",
+                "key": format!("{parent}absent{index}")
+            }));
+        }
+    }
+    assert_eq!(
+        refuses_case_variant_of(document, &Value::Array(wide)),
+        alone,
+        "a wide rule set must judge {document} against {rules} the same way"
+    );
+    alone
+}
+
+fn refuses_case_variant_of(document: &Value, rules: &Value) -> bool {
     let rules = parse_body_rules(&json!({ "rules": rules })).expect("valid body rules");
     let body = serde_json::to_vec(document).expect("serialize document");
     match apply_request_body_rules(&body, &rules) {
@@ -880,4 +903,63 @@ fn a_member_case_the_rules_name_is_accepted() {
     );
     assert_eq!(apply(&json!({"UserID": 1}), rename.clone()), None);
     assert!(refuses_case_variant(&json!({"USERID": 1}), &rename));
+}
+
+/// Absent and present fields, a `null` member, nesting and renames mixed in one
+/// wide rule set over a wide document: the misses change nothing and the hits
+/// keep the remaining members in document order.
+#[test]
+fn absent_fields_in_a_wide_rule_set_leave_the_document_order_alone() {
+    // Every name is already in sorted order, so the expected bytes hold for a
+    // sorted map too.
+    let members = |prefix: &str| {
+        (0..200)
+            .map(|index| format!(r#""{prefix}{index:03}":{index}"#))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let body = format!(
+        r#"{{{},"gone":null,"inner":{{"a":1,"drop":2,"z":3}},"m_old":null,{}}}"#,
+        members("f"),
+        members("n"),
+    );
+    let mut absent: Vec<Value> = Vec::new();
+    for index in 0..32 {
+        absent.push(json!({
+            "operation": "remove", "target": "body", "key": format!("absent{index}")
+        }));
+        absent.push(json!({
+            "operation": "rename", "target": "body",
+            "key": format!("inner.absent{index}"), "new_key": format!("moved{index}")
+        }));
+    }
+    let only_absent = parse_body_rules(&json!({ "rules": absent })).expect("valid body rules");
+    assert!(matches!(
+        apply_request_body_rules(body.as_bytes(), &only_absent),
+        RequestBodyRulesOutcome::Skipped(_)
+    ));
+
+    let mut mixed = absent;
+    for (index, rule) in [
+        json!({"operation": "remove", "target": "body", "key": "gone"}),
+        json!({"operation": "remove", "target": "body", "key": "inner.drop"}),
+        json!({"operation": "rename", "target": "body", "key": "m_old", "new_key": "z_new"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        mixed.insert(index * 20, rule);
+    }
+    let mixed = parse_body_rules(&json!({ "rules": mixed })).expect("valid body rules");
+    let expected = format!(
+        r#"{{{},"inner":{{"a":1,"z":3}},{},"z_new":null}}"#,
+        members("f"),
+        members("n"),
+    );
+    match apply_request_body_rules(body.as_bytes(), &mixed) {
+        RequestBodyRulesOutcome::Replaced(bytes) => {
+            assert_eq!(String::from_utf8(bytes).expect("UTF-8 body"), expected)
+        }
+        other => panic!("the present fields must be rewritten, got {other:?}"),
+    }
 }

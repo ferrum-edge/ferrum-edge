@@ -3387,7 +3387,6 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                     );
                 }
                 config.normalize_fields();
-                config.resolve_upstream_tls();
                 // Refuse only on field errors that are the same on every node.
                 // Backend TLS files (readable here? expired yet?) and this
                 // node's `FERRUM_BACKEND_ALLOW_IPS` are checked warn-only by the

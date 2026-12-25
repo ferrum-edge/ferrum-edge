@@ -36,6 +36,7 @@ use super::proto::{
     MeshSliceStatusResponse, MeshSubscribeRequest,
 };
 use crate::FERRUM_VERSION;
+use crate::config::db_loader::IncrementalResult;
 use crate::config::incremental_apply::apply_incremental_to_config_snapshot;
 use crate::config::types::{GatewayConfig, default_namespace};
 use crate::modes::mesh::slice::{MeshSlice, MeshSliceRequest};
@@ -46,8 +47,10 @@ pub const MESH_SUBSCRIBE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Clone)]
 pub enum MeshConfigBroadcast {
     Full(Arc<GatewayConfig>),
+    /// The accepted partitions of one poll. Shared, never copied per receiver:
+    /// each stream clones only the rows it can use (issue #8281).
     Delta {
-        result: Box<crate::config::db_loader::IncrementalResult>,
+        result: Arc<IncrementalResult>,
         version: String,
     },
 }
@@ -490,9 +493,57 @@ impl MeshGrpcServer {
         Ok((next_slice, Some(update)))
     }
 
+    /// Clone the part of a shared delta that can reach one subscriber's view.
+    ///
+    /// Consumers are kept for the subscription namespace only: the request
+    /// filter that runs right after the delta is applied keeps no other
+    /// consumer, and the stream's base already holds none, so a foreign
+    /// consumer's upsert or removal could never have an effect. Every other
+    /// kind is kept whole, because that filter can admit cross-namespace rows
+    /// of it (waypoint-bound and GAMMA producer routes) and stays the one place
+    /// that decides which.
+    fn select_delta_for_subscriber(
+        delta: &IncrementalResult,
+        namespace: &str,
+    ) -> IncrementalResult {
+        // Exhaustive, so a new resource kind must be classified here.
+        let IncrementalResult {
+            added_or_modified_proxies,
+            removed_proxy_ids,
+            added_or_modified_consumers,
+            removed_consumer_ids,
+            added_or_modified_plugin_configs,
+            removed_plugin_config_ids,
+            added_or_modified_upstreams,
+            removed_upstream_ids,
+            sequence_cursor,
+            poll_timestamp,
+        } = delta;
+        IncrementalResult {
+            added_or_modified_proxies: added_or_modified_proxies.clone(),
+            removed_proxy_ids: removed_proxy_ids.clone(),
+            added_or_modified_consumers: added_or_modified_consumers
+                .iter()
+                .filter(|consumer| consumer.namespace == namespace)
+                .cloned()
+                .collect(),
+            removed_consumer_ids: removed_consumer_ids
+                .iter()
+                .filter(|key| key.namespace == namespace)
+                .cloned()
+                .collect(),
+            added_or_modified_plugin_configs: added_or_modified_plugin_configs.clone(),
+            removed_plugin_config_ids: removed_plugin_config_ids.clone(),
+            added_or_modified_upstreams: added_or_modified_upstreams.clone(),
+            removed_upstream_ids: removed_upstream_ids.clone(),
+            sequence_cursor: *sequence_cursor,
+            poll_timestamp: *poll_timestamp,
+        }
+    }
+
     fn apply_mesh_delta_to_stream_config(
         stream_config: &mut GatewayConfig,
-        delta: crate::config::db_loader::IncrementalResult,
+        delta: &IncrementalResult,
         slice_request: MeshSliceRequest,
         previous_slice: &MeshSlice,
         scope: &CpScope,
@@ -513,7 +564,10 @@ impl MeshGrpcServer {
         if let Some(revision) = candidate.mesh_revision.as_mut() {
             revision.advance_change_log_sequence(delta.sequence_cursor);
         }
-        apply_incremental_to_config_snapshot(&mut candidate, delta);
+        apply_incremental_to_config_snapshot(
+            &mut candidate,
+            Self::select_delta_for_subscriber(delta, &slice_request.namespace),
+        );
         candidate = Self::filter_config_for_request_and_scope(
             &candidate,
             &slice_request,
@@ -615,7 +669,7 @@ impl MeshGrpcServer {
 
     pub fn broadcast_delta_with_registry(
         tx: &broadcast::Sender<MeshConfigBroadcast>,
-        result: crate::config::db_loader::IncrementalResult,
+        result: IncrementalResult,
         version: &str,
         config: Arc<GatewayConfig>,
         registry: &MeshNodeRegistry,
@@ -624,7 +678,7 @@ impl MeshGrpcServer {
             drift.reconcile_desired(config.as_ref(), UtcTimestamp::now());
         }
         let _ = tx.send(MeshConfigBroadcast::Delta {
-            result: Box::new(result),
+            result: Arc::new(result),
             version: version.to_string(),
         });
         registry.touch_all();
@@ -894,7 +948,7 @@ impl MeshConfigSync for MeshGrpcServer {
                 Ok(MeshConfigBroadcast::Delta { result, version }) => {
                     match Self::apply_mesh_delta_to_stream_config(
                         &mut stream_config,
-                        *result,
+                        &result,
                         slice_request,
                         &previous_slice,
                         &stream_scope,
@@ -1175,7 +1229,8 @@ fn mesh_slice_drift_status(error: MeshSliceDriftAdmitError) -> Status {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::db_loader::{IncrementalResult, NamespacedResourceId};
+    use crate::config::db_loader::NamespacedResourceId;
+    use crate::config::types::Consumer;
     use crate::identity::spiffe::{SpiffeId, TrustDomain};
     use crate::modes::mesh::config::{
         AppProtocol, MeshConfig, MeshService, NodeWaypointEndpoint, ServicePort, Workload,
@@ -1351,7 +1406,7 @@ mod tests {
         let previous_slice = MeshSlice::from_gateway_config(&stream_config, slice_request.clone());
         let (next_slice, update) = MeshGrpcServer::apply_mesh_delta_to_stream_config(
             &mut stream_config,
-            delta,
+            &delta,
             slice_request,
             &previous_slice,
             &CpScope::Single("ferrum".to_string()),
@@ -1367,6 +1422,136 @@ mod tests {
         // next delta applies on top of it rather than re-diverging. (The fix
         // makes this advancement unconditional — it no longer hinges on the wire
         // frame building successfully; see apply_mesh_delta_to_stream_config.)
+    }
+
+    /// Issue #8281: a stream clones its own namespace's consumer rows only, and
+    /// still ends in the state that applying the whole delta and then
+    /// filtering produces.
+    #[test]
+    fn mesh_delta_selects_consumer_rows_before_cloning() {
+        let consumer = |namespace: &str, id: &str, username: &str| -> Consumer {
+            serde_json::from_value(serde_json::json!({
+                "id": id,
+                "namespace": namespace,
+                "username": username,
+            }))
+            .expect("fixture consumer should deserialize")
+        };
+        let slice_request = MeshSliceRequest {
+            namespace: "ferrum".to_string(),
+            ..MeshSliceRequest::default()
+        };
+        let scope = CpScope::All;
+        let mut base = mesh_config_with_service(0);
+        base.consumers = vec![
+            consumer("ferrum", "shared", "old"),
+            consumer("ferrum", "gone", "gone"),
+        ];
+        let stream_config = MeshGrpcServer::filter_config_for_request_and_scope(
+            &base,
+            &slice_request,
+            &scope,
+            None,
+        );
+
+        let mut foreign: Vec<Consumer> = (0..100)
+            .map(|index| consumer("tenant-a", &format!("c{index}"), &format!("u{index}")))
+            .collect();
+        foreign.push(consumer("tenant-a", "shared", "foreign"));
+        let mut delta = IncrementalResult {
+            added_or_modified_proxies: Vec::new(),
+            removed_proxy_ids: Vec::new(),
+            added_or_modified_consumers: foreign,
+            // Another tenant's removal of an id this subscriber also uses.
+            removed_consumer_ids: vec![NamespacedResourceId::new("tenant-a", "gone")],
+            added_or_modified_plugin_configs: Vec::new(),
+            removed_plugin_config_ids: Vec::new(),
+            added_or_modified_upstreams: Vec::new(),
+            removed_upstream_ids: vec![NamespacedResourceId::new("tenant-a", "up")],
+            sequence_cursor: 7,
+            poll_timestamp: "2026-05-05T12:00:42Z".parse::<UtcTimestamp>().unwrap(),
+        };
+
+        let selected = MeshGrpcServer::select_delta_for_subscriber(&delta, "ferrum");
+        assert!(selected.added_or_modified_consumers.is_empty());
+        assert!(selected.removed_consumer_ids.is_empty());
+        assert_eq!(selected.removed_upstream_ids, delta.removed_upstream_ids);
+        assert_eq!(selected.sequence_cursor, 7);
+        assert_eq!(selected.poll_timestamp, delta.poll_timestamp);
+
+        let converges = |delta: &IncrementalResult| {
+            let mut expected = stream_config.clone();
+            apply_incremental_to_config_snapshot(&mut expected, delta.clone());
+            let mut expected = MeshGrpcServer::filter_config_for_request_and_scope(
+                &expected,
+                &slice_request,
+                &scope,
+                None,
+            );
+            expected.normalize_fields();
+            expected.normalize_mesh_fields();
+            let mut actual = stream_config.clone();
+            let previous = MeshSlice::from_gateway_config(&actual, slice_request.clone());
+            MeshGrpcServer::apply_mesh_delta_to_stream_config(
+                &mut actual,
+                delta,
+                slice_request.clone(),
+                &previous,
+                &scope,
+                None,
+            )
+            .expect("mesh delta should build");
+            assert_eq!(
+                serde_json::to_value(&actual).expect("serialize actual"),
+                serde_json::to_value(&expected).expect("serialize expected")
+            );
+            actual
+                .consumers
+                .iter()
+                .map(|consumer| consumer.username.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(converges(&delta), ["old", "gone"]);
+
+        delta
+            .added_or_modified_consumers
+            .push(consumer("ferrum", "shared", "new"));
+        delta
+            .removed_consumer_ids
+            .push(NamespacedResourceId::new("ferrum", "gone"));
+        assert_eq!(converges(&delta), ["new"]);
+    }
+
+    /// Receivers of one broadcast share the delta instead of copying it.
+    #[test]
+    fn mesh_delta_broadcast_is_shared_between_receivers() {
+        let (tx, mut first) = broadcast::channel(4);
+        let mut second = tx.subscribe();
+        MeshGrpcServer::broadcast_delta_with_registry(
+            &tx,
+            IncrementalResult {
+                added_or_modified_proxies: Vec::new(),
+                removed_proxy_ids: Vec::new(),
+                added_or_modified_consumers: Vec::new(),
+                removed_consumer_ids: vec![NamespacedResourceId::new("tenant-a", "c1")],
+                added_or_modified_plugin_configs: Vec::new(),
+                removed_plugin_config_ids: Vec::new(),
+                added_or_modified_upstreams: Vec::new(),
+                removed_upstream_ids: Vec::new(),
+                sequence_cursor: 1,
+                poll_timestamp: UtcTimestamp::now(),
+            },
+            "v1",
+            Arc::new(GatewayConfig::default()),
+            &MeshNodeRegistry::new(),
+        );
+        match (first.try_recv(), second.try_recv()) {
+            (
+                Ok(MeshConfigBroadcast::Delta { result: left, .. }),
+                Ok(MeshConfigBroadcast::Delta { result: right, .. }),
+            ) => assert!(Arc::ptr_eq(&left, &right)),
+            _ => panic!("both receivers must get the delta"),
+        }
     }
 
     #[test]
@@ -1425,7 +1610,7 @@ mod tests {
 
         let (next_slice, _update) = MeshGrpcServer::apply_mesh_delta_to_stream_config(
             &mut stream_config,
-            delta,
+            &delta,
             slice_request,
             &previous_slice,
             &scope,

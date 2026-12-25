@@ -9,6 +9,7 @@ use ferrum_edge::config::types::{
 };
 use ferrum_edge::proxy::{ConfigApplyOutcome, HalfOpenProbeGuard, ProxyState};
 use ferrum_edge::time_compat::UtcTimestamp;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -3033,7 +3034,11 @@ fn scoped_target_prune_reclaims_only_the_named_proxys_retired_targets() {
     assert_eq!(cache.len(), 5);
 
     // `a|proxy1` now serves only 10.0.0.2:8080.
-    cache.prune_stale_targets_for_proxy("a", "proxy1", &[sd_target("10.0.0.2", 8080)]);
+    cache.prune_stale_targets_for_proxies(
+        "a",
+        &HashSet::from(["proxy1"]),
+        &[sd_target("10.0.0.2", 8080)],
+    );
 
     assert!(
         cache.peek("a", "proxy1", Some("10.0.0.2:8080")).is_some(),
@@ -3060,6 +3065,66 @@ fn scoped_target_prune_reclaims_only_the_named_proxys_retired_targets() {
         4,
         "exactly one admission slot must be released"
     );
+}
+
+/// Issue #8284: one pass prunes every proxy attached to the upstream, exactly
+/// as one pass per proxy did, and leaves survivors as the same breaker.
+#[test]
+fn one_target_prune_covers_every_attached_proxy() {
+    let cache = CircuitBreakerCache::new();
+    let config = default_config();
+    let live = [sd_target("10.0.0.2", 8080), sd_target("fd00::2", 8080)];
+
+    let mut survivors = Vec::new();
+    for proxy in ["proxy1", "proxy2"] {
+        for target in ["10.0.0.2:8080", "fd00::2:8080"] {
+            let breaker = cache.get_or_create("a", proxy, Some(target), &config);
+            survivors.push(("a", proxy, Some(target), breaker));
+        }
+        for target in ["10.0.0.1:8080", "fd00::1:8080", "10.0.0.2:9090"] {
+            cache.get_or_create("a", proxy, Some(target), &config);
+        }
+        let breaker = cache.get_or_create("a", proxy, None, &config);
+        survivors.push(("a", proxy, None, breaker));
+    }
+    // Outside the scope: an unattached proxy, ids that extend or prefix an
+    // attached one, and the same id in namespaces that share a prefix.
+    for (namespace, proxy) in [
+        ("a", "proxy3"),
+        ("a", "proxy"),
+        ("a", "proxy1-canary"),
+        ("b", "proxy1"),
+        ("a-b", "proxy1"),
+    ] {
+        let target = Some("10.0.0.1:8080");
+        let breaker = cache.get_or_create(namespace, proxy, target, &config);
+        survivors.push((namespace, proxy, target, breaker));
+    }
+    assert_eq!(cache.len(), survivors.len() + 6);
+
+    // No attached proxy: nothing is in scope.
+    cache.prune_stale_targets_for_proxies("a", &HashSet::new(), &live);
+    assert_eq!(cache.len(), survivors.len() + 6);
+
+    let attached = HashSet::from(["proxy1", "proxy2"]);
+    // The second pass finds nothing more to release.
+    for _ in 0..2 {
+        cache.prune_stale_targets_for_proxies("a", &attached, &live);
+        assert_eq!(
+            cache.len(),
+            survivors.len(),
+            "each retired target releases exactly one admission slot"
+        );
+    }
+    for (namespace, proxy, target, breaker) in &survivors {
+        let kept = cache
+            .peek(namespace, proxy, *target)
+            .unwrap_or_else(|| panic!("{namespace}/{proxy} {target:?} must survive"));
+        assert!(
+            Arc::ptr_eq(&kept, breaker),
+            "{namespace}/{proxy} {target:?} must keep its breaker state"
+        );
+    }
 }
 
 /// Once the cache is full, `get_or_create` hands out transient (uncached)
@@ -3103,7 +3168,11 @@ fn ceiling_refusals_are_counted_and_a_scoped_prune_restores_admission() {
     );
 
     // Service discovery retires the four dead pods and publishes the new one.
-    cache.prune_stale_targets_for_proxy("ferrum", "proxy1", &[sd_target("10.0.0.5", 8080)]);
+    cache.prune_stale_targets_for_proxies(
+        "ferrum",
+        &HashSet::from(["proxy1"]),
+        &[sd_target("10.0.0.5", 8080)],
+    );
     assert_eq!(cache.len(), 0);
 
     let admitted = cache.get_or_create("ferrum", "proxy1", Some("10.0.0.5:8080"), &config);

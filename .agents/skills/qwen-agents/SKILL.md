@@ -127,8 +127,7 @@ exits.
 Start each worker in its own long-lived execution session and retain its exact session handle or
 PID. Prefer one tool call per worker so completions and failures remain attributable. Never wrap
 the fleet in a single shell command, use `killall opencode`, or use `pkill opencode`; the user may
-have unrelated opencode sessions. Cap this workflow at seven concurrent workers unless
-the user sets a lower limit.
+have unrelated opencode sessions.
 
 ## Pin the worker role
 

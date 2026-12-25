@@ -1,3 +1,6 @@
+use ferrum_edge::proxy::websocket_origin::{
+    CompiledWebSocketOrigins, normalized_websocket_origin, websocket_origin_allowed_with,
+};
 use ferrum_edge::proxy::{
     build_forwarded_value, check_host_authority_consistency, check_protocol_headers,
     is_h2_websocket_connect, is_hbone_connect_request, is_valid_websocket_key,
@@ -855,6 +858,167 @@ fn websocket_origin_rejects_userinfo_smuggling() {
         &["https://user@good.example".to_string()],
         "https://good.example"
     ));
+}
+
+/// The pairwise matcher the compiled lookup replaced (issue #8294), kept as the
+/// reference for what must be accepted and refused.
+fn pairwise_websocket_origin_allowed(allowed_origins: &[String], origin: &str) -> bool {
+    allowed_origins.iter().any(|allowed| {
+        if allowed.trim().eq_ignore_ascii_case("null") {
+            return false;
+        }
+        if allowed.eq_ignore_ascii_case(origin) {
+            return true;
+        }
+        match (
+            normalized_websocket_origin(allowed),
+            normalized_websocket_origin(origin),
+        ) {
+            (Some(allowed), Some(origin)) => allowed.eq_ignore_ascii_case(&origin),
+            _ => false,
+        }
+    })
+}
+
+#[test]
+fn compiled_websocket_origins_decide_like_the_pairwise_matcher() {
+    let values = [
+        "https://good.example",
+        "https://good.example/",
+        "https://GOOD.example",
+        "HTTPS://good.example",
+        "https://good.example:443",
+        "https://good.example:0443",
+        "https://good.example:80",
+        "https://good.example:8443",
+        "https://good.example.",
+        " https://good.example ",
+        "https://good\t.example",
+        "https://good.example/path",
+        "https://good.example?x=1",
+        "https://good.example?",
+        "https://good.example#frag",
+        "https://user@good.example",
+        "https://user:secret@good.example",
+        "https://@good.example",
+        "http://good.example",
+        "http://good.example:80",
+        "http://good.example:443",
+        "ws://good.example",
+        "ws://good.example:80",
+        "wss://good.example",
+        "wss://good.example:443",
+        "ftp://good.example",
+        "https://[2001:DB8::1]",
+        "https://[2001:db8:0::1]:443",
+        "https://[2001:db8::1]:8443",
+        "https://127.0.0.1",
+        "https://127.1",
+        "https://b\u{fc}cher.example",
+        "https://xn--bcher-kva.example",
+        "https://good.example, https://evil.example",
+        "https://null",
+        "https://",
+        "good.example",
+        "chrome-extension://abcdef",
+        "null",
+        "NULL",
+        " null ",
+        "*",
+        "",
+    ];
+    let mut lists: Vec<Vec<String>> = values.iter().map(|v| vec![v.to_string()]).collect();
+    lists.push(Vec::new());
+    lists.push(values.iter().map(|v| v.to_string()).collect());
+    lists.push(vec![
+        "null".to_string(),
+        "https://other.example".to_string(),
+        "https://good.example".to_string(),
+    ]);
+
+    let mut accepted = 0;
+    for allowed in &lists {
+        let compiled = CompiledWebSocketOrigins::new(allowed);
+        for origin in values {
+            let expected = pairwise_websocket_origin_allowed(allowed, origin);
+            accepted += usize::from(expected);
+            assert_eq!(
+                websocket_origin_allowed_with(
+                    allowed,
+                    Some(&compiled),
+                    origin,
+                    normalized_websocket_origin,
+                ),
+                expected,
+                "compiled: allowed={allowed:?} origin={origin:?}"
+            );
+            assert_eq!(
+                websocket_origin_allowed(allowed, origin),
+                expected,
+                "uncompiled: allowed={allowed:?} origin={origin:?}"
+            );
+        }
+    }
+    assert!(accepted > values.len(), "the matrix must exercise matches");
+}
+
+#[test]
+fn compiled_websocket_origins_never_outlive_the_list_they_were_built_from() {
+    let compiled = CompiledWebSocketOrigins::new(&["https://old.example".to_string()]);
+    let live = vec!["https://new.example".to_string()];
+    let allowed = |origin: &str| {
+        websocket_origin_allowed_with(&live, Some(&compiled), origin, normalized_websocket_origin)
+    };
+
+    assert!(!allowed("https://old.example"));
+    assert!(!allowed("https://old.example:443"));
+    assert!(allowed("https://new.example"));
+    assert!(allowed("https://new.example:443"));
+}
+
+#[test]
+fn compiled_websocket_origins_parse_only_the_request_origin() {
+    for entries in [1_usize, 32, 1_000] {
+        let allowed: Vec<String> = (0..entries)
+            .map(|i| format!("https://host-{i}.example"))
+            .collect();
+        let compiled = CompiledWebSocketOrigins::new(&allowed);
+        let last = &allowed[entries - 1];
+        for (origin, expected, expected_parses) in [
+            (allowed[0].clone(), true, 0),
+            (last.clone(), true, 0),
+            (last.to_ascii_uppercase(), true, 0),
+            (format!("{last}:443"), true, 1),
+            ("https://absent.example".to_string(), false, 1),
+            ("null".to_string(), false, 1),
+            (String::new(), false, 1),
+        ] {
+            let mut parses = 0;
+            let decision =
+                websocket_origin_allowed_with(&allowed, Some(&compiled), &origin, |raw| {
+                    parses += 1;
+                    normalized_websocket_origin(raw)
+                });
+            assert_eq!(decision, expected, "{entries} entries, origin={origin:?}");
+            assert_eq!(
+                parses, expected_parses,
+                "{entries} entries, origin={origin:?}"
+            );
+        }
+    }
+}
+
+/// Both frontends must decide through the route table of the request's own
+/// configuration generation.
+#[test]
+fn websocket_origin_checks_use_the_compiled_route_table() {
+    let call = "if !epoch.route_table.websocket_origin_allowed(&proxy, origin) {";
+    for (name, src) in [
+        ("H1/H2", include_str!("../../../src/proxy/mod.rs")),
+        ("H3", include_str!("../../../src/http3/server.rs")),
+    ] {
+        assert_eq!(src.matches(call).count(), 1, "{name}");
+    }
 }
 
 // ============================================================================

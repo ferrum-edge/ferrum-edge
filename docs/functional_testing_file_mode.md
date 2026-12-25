@@ -194,8 +194,6 @@ proxies:
     strip_listen_path: true
     preserve_host_header: false
     auth_mode: single
-    plugins:
-      - plugin_config_id: "plugin-id"
 
 consumers:
   - id: "consumer-id"
@@ -212,11 +210,12 @@ consumers:
 plugin_configs:
   - id: "plugin-id"
     plugin_name: "stdout_logging"
-    config:
-      key: value
+    config: {}
     scope: global
     enabled: true
 ```
+
+A `global` plugin config applies to every proxy and must not be listed under a proxy's `plugins`. Only `proxy`- and `proxy_group`-scoped plugin configs are associated there, by `plugin_config_id`.
 
 ## Environment Variables for File Mode
 

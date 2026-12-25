@@ -770,8 +770,21 @@ pub(crate) fn client_upload_stalled_at_header_bound(
 /// it reads directly (issue #6776): part of [`UnpumpedUploadWait`], and of the
 /// native gRPC upload's own evidence. A pumped upload records it in the pump's
 /// own terminal instead. First record wins.
-#[derive(Debug, Default)]
-pub(crate) struct ClientUploadFaultLatch(AtomicU8);
+#[derive(Debug)]
+pub(crate) struct ClientUploadFaultLatch {
+    code: AtomicU8,
+    /// See [`RequestUploadFault`].
+    request: Option<RequestUploadFault>,
+}
+
+impl Default for ClientUploadFaultLatch {
+    fn default() -> Self {
+        Self {
+            code: AtomicU8::new(CLIENT_FAULT_NONE),
+            request: RequestUploadFault::current(),
+        }
+    }
+}
 
 impl ClientUploadFaultLatch {
     pub(crate) fn record(&self, fault: ClientUploadFault) {
@@ -779,9 +792,15 @@ impl ClientUploadFaultLatch {
             ClientUploadFault::Disconnected => CLIENT_FAULT_DISCONNECTED,
             ClientUploadFault::Malformed => CLIENT_FAULT_MALFORMED,
         };
-        let _ =
-            self.0
-                .compare_exchange(CLIENT_FAULT_NONE, code, Ordering::AcqRel, Ordering::Acquire);
+        let _ = self.code.compare_exchange(
+            CLIENT_FAULT_NONE,
+            code,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        if let Some(request) = &self.request {
+            request.record();
+        }
     }
 
     /// The client body failed with `error`: record its typed fault
@@ -803,11 +822,48 @@ impl ClientUploadFaultLatch {
     }
 
     pub(crate) fn observed(&self) -> Option<ClientUploadFault> {
-        match self.0.load(Ordering::Acquire) {
+        match self.code.load(Ordering::Acquire) {
             CLIENT_FAULT_DISCONNECTED => Some(ClientUploadFault::Disconnected),
             CLIENT_FAULT_MALFORMED => Some(ClientUploadFault::Malformed),
             _ => None,
         }
+    }
+}
+
+tokio::task_local! {
+    static REQUEST_UPLOAD_FAULT: RequestUploadFault;
+}
+
+/// Whether the client failed the upload of ONE request, for the owner of the
+/// request's connection (issue #8254).
+///
+/// The upload is often read by the backend transport's own task, which can
+/// outlive the dispatch, so the owner cannot ask the dispatcher. It runs the
+/// request inside [`Self::scope`] instead. Every object that records why a
+/// client upload failed (a pump, or an unpumped upload's
+/// [`ClientUploadFaultLatch`]) is created by the dispatch, so it finds the
+/// record then and keeps it, whichever task reads the upload later. Outside a
+/// scope nothing is recorded.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RequestUploadFault(Arc<AtomicBool>);
+
+impl RequestUploadFault {
+    /// Run `dispatch` so that a failure of its client upload is recorded here.
+    pub(crate) fn scope<F: Future>(self, dispatch: F) -> impl Future<Output = F::Output> {
+        REQUEST_UPLOAD_FAULT.scope(self, dispatch)
+    }
+
+    fn current() -> Option<Self> {
+        REQUEST_UPLOAD_FAULT.try_with(Clone::clone).ok()
+    }
+
+    pub(crate) fn record(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether the client's upload failed, and not a bound of the gateway's.
+    pub(crate) fn observed(&self) -> bool {
+        self.0.load(Ordering::Acquire)
     }
 }
 
@@ -1104,6 +1160,8 @@ struct PumpShared {
     /// [`UploadPumpJoin::client_upload_stalled`]: an HTTP/2 client can send
     /// exactly its `Content-Length` and withhold `END_STREAM`.
     released_awaiting_client: AtomicBool,
+    /// See [`RequestUploadFault`].
+    request_fault: Option<RequestUploadFault>,
 }
 
 impl PumpShared {
@@ -1120,6 +1178,7 @@ impl PumpShared {
             awaiting_client: AtomicBool::new(false),
             transport_waiting: AtomicBool::new(false),
             released_awaiting_client: AtomicBool::new(false),
+            request_fault: RequestUploadFault::current(),
         }
     }
 
@@ -2600,6 +2659,11 @@ where
         (false, true) => PUMP_SOURCE_DISCONNECTED,
         (false, false) => outcome_code(outcome),
     };
+    if code_client_fault(terminal_code).is_some()
+        && let Some(request) = &shared.request_fault
+    {
+        request.record();
+    }
     shared.terminal.store(terminal_code, Ordering::Release);
     drop(sender);
     // Explicit, and the whole point of this module: the gateway stops owning

@@ -2630,11 +2630,9 @@ pub mod _test_support {
         proxy_ids_to_rebuild: &HashSet<crate::config::db_backend::NamespacedResourceId>,
         rebuild_globals: bool,
     ) -> bool {
-        cache.ai_response_guard_descriptor_preload_required(
-            config,
-            proxy_ids_to_rebuild,
-            rebuild_globals,
-        )
+        cache
+            .plugin_file_preload_scope(config, proxy_ids_to_rebuild, rebuild_globals)
+            .ai_response_guard_descriptor
     }
 
     /// Whether an incremental rebuild would reconstruct an active
@@ -2645,11 +2643,33 @@ pub mod _test_support {
         proxy_ids_to_rebuild: &HashSet<crate::config::db_backend::NamespacedResourceId>,
         rebuild_globals: bool,
     ) -> bool {
-        cache.body_validator_descriptor_preload_required(
-            config,
-            proxy_ids_to_rebuild,
-            rebuild_globals,
-        )
+        cache
+            .plugin_file_preload_scope(config, proxy_ids_to_rebuild, rebuild_globals)
+            .body_validator_descriptor
+    }
+
+    /// The four file-preload decisions of an incremental rebuild, in the order
+    /// country MMDB, `body_validator`, `ai_response_guard`,
+    /// `ai_transcript_audit` (issue #8268).
+    pub fn plugin_file_preload_scope_for_test(
+        cache: &crate::PluginCache,
+        config: &crate::config::types::GatewayConfig,
+        proxy_ids_to_rebuild: &HashSet<crate::config::db_backend::NamespacedResourceId>,
+        rebuild_globals: bool,
+    ) -> [bool; 4] {
+        let scope = cache.plugin_file_preload_scope(config, proxy_ids_to_rebuild, rebuild_globals);
+        [
+            scope.country_mmdb,
+            scope.body_validator_descriptor,
+            scope.ai_response_guard_descriptor,
+            scope.ai_transcript_audit_descriptor,
+        ]
+    }
+
+    /// Adaptive-concurrency route definitions computed on the calling thread
+    /// so far (issue #8268).
+    pub fn adaptive_route_definition_computations_for_test() -> u64 {
+        crate::plugin_cache::adaptive_route_definition_computations_for_test()
     }
 
     /// Whether the composed gRPC-Web view built from `plugins` refuses the
@@ -4500,9 +4520,21 @@ pub mod _test_support {
             }
         }
 
-        /// Run the cap-reached eviction pass directly.
-        pub fn evict_completed(&self) {
-            self.harness.evict_completed();
+        /// Run the cap-reached eviction pass directly. Returns how many
+        /// completed records it examined.
+        pub fn evict_completed(&self) -> usize {
+            self.harness.evict_completed()
+        }
+
+        /// Run `body` while the completion index is locked. `body` may join only
+        /// keys with an unexpired flight; anything else needs the lock itself.
+        pub fn with_completion_index_held<R>(&self, body: impl FnOnce() -> R) -> R {
+            self.harness.with_completion_index_held(body)
+        }
+
+        /// Whether the completion index holds exactly the completed slots.
+        pub fn completion_index_matches(&self) -> bool {
+            self.harness.completion_index_matches()
         }
 
         pub fn flight_count(&self) -> usize {
@@ -4518,6 +4550,17 @@ pub mod _test_support {
         /// Publish a deferred outcome completed `age` ago and retain the slot.
         pub fn publish_completed_ago(self, age: Duration) -> Result<(), String> {
             self.leader.publish_completed_ago(age)
+        }
+
+        /// Publish a deferred outcome completed at `completed_at` and retain
+        /// the slot.
+        pub fn publish_completed_at(self, completed_at: std::time::Instant) {
+            self.leader.publish_completed_at(completed_at);
+        }
+
+        /// Drop the leader after the provider accepted its grant.
+        pub fn cancel_after_grant(self) {
+            self.leader.cancel_after_grant();
         }
     }
 
@@ -5276,6 +5319,32 @@ pub mod _test_support {
             local_inflight_owner_token,
             redis_lock_token,
         );
+    }
+
+    /// Whether the expiry index of the local cache names exactly the entries
+    /// the cache holds, with their current deadlines.
+    pub fn request_deduplication_expiry_index_matches_cache_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+    ) -> bool {
+        plugin.expiry_index_matches_cache_for_tests()
+    }
+
+    /// Local entries expiry cleanup has looked up since construction.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_cleanup_visits_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+    ) -> usize {
+        plugin.cleanup_visits_for_tests()
+    }
+
+    /// Run `hook` once in the next cleanup, after it copied its first batch of
+    /// expired keys and before it removes them.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_set_cleanup_hook_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+        hook: Box<dyn FnOnce() + Send>,
+    ) {
+        plugin.set_cleanup_hook_for_tests(hook);
     }
 
     pub fn request_deduplication_expire_completed_entries_for_test(
@@ -7849,6 +7918,14 @@ pub mod _test_support {
         plugin: &crate::plugins::response_caching::ResponseCaching,
     ) -> (usize, usize) {
         plugin.size_accounting_snapshot_for_tests()
+    }
+
+    /// The entry count `response_caching` checks capacity against, then the
+    /// entries its cache actually holds.
+    pub fn response_caching_entry_count_snapshot_for_test(
+        plugin: &crate::plugins::response_caching::ResponseCaching,
+    ) -> (usize, usize) {
+        plugin.entry_count_snapshot_for_tests()
     }
 
     pub fn response_caching_vary_index_snapshot_for_test(

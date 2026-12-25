@@ -2489,7 +2489,6 @@ fn prepare_normalized_gateway_config_for_mesh(
     materialize_fault_runtime_overlay(&mut config, &mesh_slice.runtime_overlay);
     materialize_transformer_runtime_overlay(&mut config, &mesh_slice.runtime_overlay);
     config.normalize_fields();
-    config.resolve_upstream_tls();
 
     Ok(config)
 }
@@ -18474,6 +18473,11 @@ fn apply_traffic_policy_tls_to_backend_config(
     ) {
         return Err(anyhow::anyhow!(error));
     }
+
+    // The overlay replaces the material below, so sharing derived pool-key
+    // components with the config it was cloned from would only make one of the
+    // two digest its material on every use.
+    slot.inline_key_components = Default::default();
 
     match tls.mode {
         MtlsMode::Disable => {

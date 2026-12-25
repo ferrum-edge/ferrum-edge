@@ -1365,7 +1365,8 @@ impl CircuitBreakerCache {
         });
     }
 
-    /// Remove circuit breakers for one proxy's targets that are no longer live.
+    /// Remove circuit breakers for the retired targets of every proxy attached
+    /// to one upstream, in one pass over the cache.
     ///
     /// Scoped counterpart to [`Self::prune_stale_targets`], called from the
     /// service-discovery publish path (`install_merged_targets`) so retired
@@ -1375,39 +1376,49 @@ impl CircuitBreakerCache {
     /// which `get_or_create` returns uncached transient breakers and circuit
     /// breaking stops working for every newly discovered target (issue #4516).
     ///
+    /// The attached proxies share the upstream's namespace and its published
+    /// target set, so both are given once and the cache, which also serves live
+    /// admission, is walked once whatever the number of proxies.
+    ///
     /// A key is removed only when ALL of the following hold:
     /// - it is a per-target key (contains `::`),
-    /// - it is inside exactly this proxy's `namespace|proxy_id::` scope, and
+    /// - it is inside the `namespace|proxy_id::` scope of one of `proxy_ids`, and
     /// - its `host:port` suffix is absent from `live_targets`.
     ///
-    /// Every key outside this proxy's scope is left untouched. That scoping is
+    /// Every key outside those scopes is left untouched. That scoping is
     /// what makes this safe where recomputing a global active-key set from a
     /// single upstream's publication would not be (the #4159 over-prune).
-    /// Resource ids cannot contain `:` (`validate_resource_id`), so the scope
-    /// prefix cannot straddle a neighbouring proxy's key.
-    ///
-    /// The scope prefix is built from the same key helper `scoped_cache_key`
-    /// uses, so the minting and reclaiming forms cannot drift.
-    pub fn prune_stale_targets_for_proxy(
+    /// Namespaces cannot contain `|` and resource ids cannot contain `:`
+    /// (`validate_namespace`, `validate_resource_id`), so the first `::` after
+    /// the namespace always ends the proxy id, also for an IPv6 target.
+    pub fn prune_stale_targets_for_proxies(
         &self,
         namespace: &str,
-        proxy_id: &str,
+        proxy_ids: &std::collections::HashSet<&str>,
         live_targets: &[crate::config::types::UpstreamTarget],
     ) {
-        let scope_prefix = format!(
-            "{}::",
-            crate::config::db_backend::namespaced_runtime_key(namespace, proxy_id)
-        );
+        if proxy_ids.is_empty() {
+            return;
+        }
+        // The key helper `scoped_cache_key` uses, so the minting and reclaiming
+        // forms cannot drift: an empty id leaves exactly `namespace|`.
+        let namespace_prefix = crate::config::db_backend::namespaced_runtime_key(namespace, "");
         let live: std::collections::HashSet<String> = live_targets
             .iter()
             .map(|target| target_key(&target.host, target.port))
             .collect();
         self.breakers.retain(|key, _| {
-            // Not this proxy's per-target scope: another proxy's keys and the
-            // proxy-scoped UDP/DTLS form (no "::") are never touched here.
-            let Some(host_port) = key.strip_prefix(&scope_prefix) else {
+            // Not a per-target scope of these proxies: other proxies' keys and
+            // the proxy-scoped UDP/DTLS form (no "::") are never touched here.
+            let Some((proxy_id, host_port)) = key
+                .strip_prefix(&namespace_prefix)
+                .and_then(|scoped| scoped.split_once("::"))
+            else {
                 return true;
             };
+            if !proxy_ids.contains(proxy_id) {
+                return true;
+            }
             let keep = live.contains(host_port);
             if !keep {
                 self.release_entry_slot();

@@ -2229,6 +2229,19 @@ impl BackendResponse {
             | ResponseBody::StreamingH3(_) => &[],
         }
     }
+
+    /// Drop the body, headers and trailers of an attempt a committed retry
+    /// replaces, so they are not held while the replacement is in flight. A
+    /// streaming body is dropped undrained, which ends its backend exchange.
+    ///
+    /// Call this only once nothing can serve this response any more: a circuit
+    /// breaker that refuses the retry falls back to it. The outcome fields
+    /// (status, error class, handoff state, resolved address) stay readable.
+    pub fn release_payload(&mut self) {
+        self.body = ResponseBody::Buffered(Bytes::new());
+        self.headers = HashMap::new();
+        self.buffered_trailers = None;
+    }
 }
 
 /// Determine if a request should be retried.

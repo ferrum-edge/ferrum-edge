@@ -464,6 +464,112 @@ fn http_retry_re_resolves_mesh_transport_before_each_dispatch() {
     );
 }
 
+/// A buffered body that counts when its bytes are freed.
+struct DropCountedBody(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl AsRef<[u8]> for DropCountedBody {
+    fn as_ref(&self) -> &[u8] {
+        b"unavailable"
+    }
+}
+
+impl Drop for DropCountedBody {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn releasing_a_replaced_response_frees_its_payload_and_keeps_its_outcome() {
+    let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut response = http_response(503);
+    response.body = ResponseBody::Buffered(bytes::Bytes::from_owner(DropCountedBody(
+        std::sync::Arc::clone(&drops),
+    )));
+    response
+        .headers
+        .insert("retry-after".to_string(), "1".to_string());
+    response.buffered_trailers = Some(Box::new(http::HeaderMap::new()));
+    response.error_class = Some(ErrorClass::ConnectionReset);
+    response.backend_resolved_ip = Some("192.0.2.1".to_string());
+
+    response.release_payload();
+
+    assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(response.body_bytes().is_empty());
+    assert!(response.headers.is_empty());
+    assert!(response.buffered_trailers.is_none());
+    assert_eq!(response.status_code, 503);
+    assert_eq!(response.error_class, Some(ErrorClass::ConnectionReset));
+    assert_eq!(response.backend_resolved_ip.as_deref(), Some("192.0.2.1"));
+    assert!(response.request_on_wire);
+    assert!(!response.connection_error);
+}
+
+/// Issue #8300: the previous response is the fallback while the breaker can
+/// still refuse the retry, and is dead weight once the attempt is admitted.
+/// Both buffering retry loops must release it in between, exactly once.
+#[test]
+fn retry_loops_release_the_previous_response_between_admission_and_dispatch() {
+    let release = "result.release_payload();";
+    for (name, src, start, end, breaker, admission, dispatches) in [
+        (
+            "H1/H2",
+            include_str!("../../../src/proxy/mod.rs"),
+            "while retry::should_retry(retry_config, &method, &result, attempt)",
+            "(result, current_cb_target_key, final_upstream_target)",
+            "circuit_breaker_cache.can_execute(",
+            "run_backend_admission_plugins(",
+            [
+                "proxy_to_backend_mesh_retry(",
+                "proxy_to_backend_http3_retry(",
+                "proxy_to_backend_retry(",
+            ],
+        ),
+        (
+            "H3",
+            include_str!("../../../src/http3/server.rs"),
+            "while crate::retry::should_retry(",
+            "} else if let Some(result) = refined_buffered_response {",
+            "crate::proxy::admit_retry_attempt(",
+            "run_h3_backend_admission_or_send_reject(",
+            [
+                "boxed_proxy_h3_plain_http_mesh_buffered(",
+                "proxy_to_backend_h3(",
+                "proxy_to_backend_retry(",
+            ],
+        ),
+    ] {
+        let (_, tail) = src
+            .split_once(start)
+            .unwrap_or_else(|| panic!("{name} retry loop not found"));
+        let (body, _) = tail
+            .split_once(end)
+            .unwrap_or_else(|| panic!("{name} retry loop end not found"));
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("{name}: `{needle}` not found in the retry loop"))
+        };
+
+        assert_eq!(body.matches(release).count(), 1, "{name}");
+        let released = at(release);
+        assert!(
+            at(breaker) < at(admission) && at(admission) < released,
+            "{name}: a refused retry must still be able to serve the previous response"
+        );
+        for dispatch in dispatches {
+            assert!(
+                released < at(dispatch),
+                "{name}: the previous response must not be held across `{dispatch}`"
+            );
+        }
+        assert!(
+            !body[released..].contains("break;"),
+            "{name}: nothing may leave the loop with a released response"
+        );
+    }
+}
+
 #[test]
 fn mesh_retry_replays_finalized_bytes_without_rerunning_body_hooks() {
     let src = include_str!("../../../src/proxy/mod.rs");

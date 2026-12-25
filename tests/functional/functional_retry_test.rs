@@ -1828,3 +1828,108 @@ async fn retry_rotation_logs_the_target_that_answered_as_backend_target() {
         );
     }
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// A committed retry releases the previous response before it waits for the
+// replacement (issue #8300).
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Read one `GET` request head. `false` on EOF, error, or anything else (the
+/// capability refresh's h2c preface).
+async fn read_get_head(socket: &mut tokio::net::TcpStream) -> bool {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    let mut chunk = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match socket.read(&mut chunk).await {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => head.extend_from_slice(&chunk[..n]),
+        }
+        if head.len() > 64 * 1024 {
+            return false;
+        }
+    }
+    head.starts_with(b"GET ")
+}
+
+/// The first request gets a `503` whose large body never completes, so its
+/// connection stays busy for as long as the gateway holds that response. The
+/// second is answered only once that connection closed, or after a bound, and
+/// its body says which.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn committed_retry_releases_the_previous_response_before_the_replacement_answers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const RELEASE_BOUND: Duration = Duration::from_secs(3);
+
+    let reservation = reserve_port().await.expect("reserve backend port");
+    let backend_port = reservation.port;
+    let listener = reservation.into_listener();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    let first_released = Arc::new(tokio::sync::Notify::new());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let counter = Arc::clone(&counter);
+            let first_released = Arc::clone(&first_released);
+            tokio::spawn(async move {
+                if !read_get_head(&mut socket).await {
+                    return;
+                }
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let mut partial = b"HTTP/1.1 503 Service Unavailable\r\n\
+                        Content-Length: 1048576\r\n\r\n"
+                        .to_vec();
+                    partial.extend_from_slice(&[b'x'; 1024]);
+                    let _ = socket.write_all(&partial).await;
+                    let mut rest = [0u8; 64];
+                    while !matches!(socket.read(&mut rest).await, Ok(0) | Err(_)) {}
+                    first_released.notify_one();
+                    return;
+                }
+                let body =
+                    match tokio::time::timeout(RELEASE_BOUND, first_released.notified()).await {
+                        Ok(()) => "released",
+                        Err(_) => "retained",
+                    };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let harness = GatewayHarness::builder()
+        .file_config(http_with_retry(
+            backend_port,
+            json!({
+                "max_retries": 1,
+                "retryable_status_codes": [503],
+                "retryable_methods": ["GET"],
+                "retry_on_connect_failure": false,
+            }),
+        ))
+        .pool_warmup_enabled(false)
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let client = harness.http_client().expect("client");
+    let response = client
+        .get(&harness.proxy_url("/api/large-failure"))
+        .await
+        .expect("gateway response");
+
+    assert_eq!(response.status.as_u16(), 200, "{response:?}");
+    assert_eq!(
+        &response.body_bytes[..],
+        b"released",
+        "the failed attempt's response must be released before its replacement answers"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}

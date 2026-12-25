@@ -22,8 +22,9 @@ use crate::tls::client_sessions::{
 };
 use crate::tls::san::ip_addr_from_san_bytes;
 use crate::tls::source::{
-    CertSource, CertSourceUri, MaterialError, MaterialKind, SourceScheme, TlsSourceAdmission,
-    TlsSourceExecutor, TlsSourcePermits, load_material_blocking,
+    CertSource, CertSourceUri, InlineKeyComponents, InlineKeySlot, MaterialError, MaterialKind,
+    SourceScheme, TlsSourceAdmission, TlsSourceExecutor, TlsSourcePermits, is_inline_pem,
+    load_material_blocking,
 };
 use crate::tls::{TlsPolicy, backend_client_config_builder, build_server_verifier_with_crls};
 
@@ -1134,18 +1135,19 @@ pub fn append_http2_max_concurrent_streams_pool_key(buf: &mut String, max_stream
     }
 }
 
+/// Append the TLS source that `slot` of `components` resolves to.
 fn append_optional_tls_source_pool_key_component(
     buf: &mut String,
-    component: Option<&str>,
-    kind: MaterialKind,
+    source: Option<&str>,
+    components: &InlineKeyComponents,
+    slot: InlineKeySlot,
 ) {
-    if let Some(component) = component {
-        if component.starts_with("-----BEGIN ") {
-            let source = CertSource::parse(component, kind);
-            append_pool_key_component(buf, &source.pool_key_component());
-        } else {
-            append_pool_key_component(buf, component);
+    match source {
+        Some(pem) if is_inline_pem(pem) => {
+            append_pool_key_component(buf, &components.component_of(slot, pem));
         }
+        Some(source) => append_pool_key_component(buf, source),
+        None => {}
     }
 }
 
@@ -1174,12 +1176,23 @@ pub fn append_backend_tls_pool_key_fields(
     append_optional_tls_source_pool_key_component(
         buf,
         tls.server_ca_cert_path.as_deref(),
-        MaterialKind::CaBundle,
+        &tls.inline_key_components,
+        InlineKeySlot::ServerCa,
     );
     buf.push('|');
-    append_optional_tls_source_pool_key_component(buf, client_cert_path, MaterialKind::Cert);
+    append_optional_tls_source_pool_key_component(
+        buf,
+        client_cert_path,
+        &tls.inline_key_components,
+        InlineKeySlot::ClientCert,
+    );
     buf.push('|');
-    append_optional_tls_source_pool_key_component(buf, client_key_path, MaterialKind::Key);
+    append_optional_tls_source_pool_key_component(
+        buf,
+        client_key_path,
+        &tls.inline_key_components,
+        InlineKeySlot::ClientKey,
+    );
     buf.push('|');
     append_optional_pool_key_component(buf, tls.sni.as_deref());
     buf.push('|');

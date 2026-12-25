@@ -146,8 +146,7 @@ pub struct RuntimeMetrics {
     reqwest_active_backend_requests: CachePadded<AtomicU64>,
     status_count_window_1m: DashMap<u16, AtomicU64>,
     status_count_window_5m: DashMap<u16, AtomicU64>,
-    status_current_1m: DashMap<u16, CachePadded<AtomicU64>>,
-    status_current_5m: DashMap<u16, CachePadded<AtomicU64>>,
+    status_current: DashMap<u16, StatusCodeCounters>,
     requests_current_1m: CachePadded<AtomicU64>,
     requests_current_5m: CachePadded<AtomicU64>,
     requests_window_1m: CachePadded<AtomicU64>,
@@ -193,8 +192,7 @@ impl RuntimeMetrics {
             reqwest_active_backend_requests: CachePadded::new(AtomicU64::new(0)),
             status_count_window_1m: DashMap::new(),
             status_count_window_5m: DashMap::new(),
-            status_current_1m: DashMap::new(),
-            status_current_5m: DashMap::new(),
+            status_current: DashMap::new(),
             requests_current_1m: CachePadded::new(AtomicU64::new(0)),
             requests_current_5m: CachePadded::new(AtomicU64::new(0)),
             requests_window_1m: CachePadded::new(AtomicU64::new(0)),
@@ -431,8 +429,11 @@ impl RuntimeMetrics {
     fn increment_status_current(&self, status: u16) {
         self.requests_current_1m.fetch_add(1, Ordering::Relaxed);
         self.requests_current_5m.fetch_add(1, Ordering::Relaxed);
-        increment_status_map(&self.status_current_1m, status);
-        increment_status_map(&self.status_current_5m, status);
+        if let Some(counters) = self.status_current.get(&status) {
+            counters.increment();
+        } else if self.status_current.len() < MAX_STATUS_CODE_ENTRIES {
+            self.status_current.entry(status).or_default().increment();
+        }
     }
 
     fn increment_error_map(&self, map: &ErrorCounterMap, proxy_id: &str, class: &'static str) {
@@ -498,7 +499,6 @@ impl RuntimeMetrics {
 
     fn rotate_status_window(&self, window: StatusWindow) {
         let (
-            current,
             published_rate,
             published_count,
             request_current,
@@ -507,7 +507,6 @@ impl RuntimeMetrics {
             seconds,
         ) = match window {
             StatusWindow::OneMinute(seconds) => (
-                &self.status_current_1m,
                 &self.status_window_1m,
                 &self.status_count_window_1m,
                 &self.requests_current_1m,
@@ -516,7 +515,6 @@ impl RuntimeMetrics {
                 seconds,
             ),
             StatusWindow::FiveMinutes(seconds) => (
-                &self.status_current_5m,
                 &self.status_window_5m,
                 &self.status_count_window_5m,
                 &self.requests_current_5m,
@@ -531,9 +529,13 @@ impl RuntimeMetrics {
         request_rate_published.store(rounding_div(request_delta, seconds), Ordering::Relaxed);
         request_count_published.store(request_delta, Ordering::Relaxed);
 
-        for entry in current.iter() {
+        for entry in self.status_current.iter() {
             let code = *entry.key();
-            let delta = entry.value().swap(0, Ordering::Relaxed);
+            let counter = match window {
+                StatusWindow::OneMinute(_) => &entry.value().one_minute,
+                StatusWindow::FiveMinutes(_) => &entry.value().five_minutes,
+            };
+            let delta = counter.swap(0, Ordering::Relaxed);
             let rate = rounding_div(delta, seconds);
             published_rate
                 .entry(code)
@@ -559,13 +561,23 @@ impl Drop for ReqwestBackendRequestGuard {
     }
 }
 
-fn increment_status_map(map: &DashMap<u16, CachePadded<AtomicU64>>, status: u16) {
-    if let Some(counter) = map.get(&status) {
-        counter.fetch_add(1, Ordering::Relaxed);
-    } else if map.len() < 256 {
-        map.entry(status)
-            .or_insert_with(|| CachePadded::new(AtomicU64::new(0)))
-            .fetch_add(1, Ordering::Relaxed);
+/// Distinct status codes tracked per window. A code first seen past this cap
+/// is left out of both windows' per-code counts.
+const MAX_STATUS_CODE_ENTRIES: usize = 256;
+
+/// One status code's unpublished counts. Both windows share the map slot, so a
+/// response takes one lookup; each counter keeps its own cache line because
+/// the windows rotate independently.
+#[derive(Default)]
+struct StatusCodeCounters {
+    one_minute: CachePadded<AtomicU64>,
+    five_minutes: CachePadded<AtomicU64>,
+}
+
+impl StatusCodeCounters {
+    fn increment(&self) {
+        self.one_minute.fetch_add(1, Ordering::Relaxed);
+        self.five_minutes.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1367,6 +1379,70 @@ mod tests {
             Some(1)
         );
         assert_eq!(metrics.requests_count_window_5m.load(Ordering::Relaxed), 2);
+    }
+
+    fn published(map: &DashMap<u16, AtomicU64>, code: u16) -> Option<u64> {
+        map.get(&code).map(|value| value.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn status_windows_rotate_independently_from_one_slot_per_code() {
+        let metrics = RuntimeMetrics::new();
+        metrics.record_http_status(200);
+        metrics.record_http_status(200);
+        assert_eq!(metrics.status_current.len(), 1);
+
+        metrics.rotate_status_window(StatusWindow::OneMinute(60));
+        assert_eq!(published(&metrics.status_count_window_1m, 200), Some(2));
+        assert_eq!(published(&metrics.status_count_window_5m, 200), None);
+
+        // A one-minute rotation must leave the five-minute count running.
+        metrics.record_http_status(200);
+        metrics.rotate_status_window(StatusWindow::FiveMinutes(300));
+        assert_eq!(published(&metrics.status_count_window_1m, 200), Some(2));
+        assert_eq!(published(&metrics.status_count_window_5m, 200), Some(3));
+
+        // And the reverse: only the count since the last one-minute rotation.
+        metrics.rotate_status_window(StatusWindow::OneMinute(60));
+        assert_eq!(published(&metrics.status_count_window_1m, 200), Some(1));
+
+        // An idle window publishes zero for a code it has already seen.
+        metrics.rotate_status_window(StatusWindow::OneMinute(60));
+        metrics.rotate_status_window(StatusWindow::FiveMinutes(300));
+        assert_eq!(published(&metrics.status_count_window_1m, 200), Some(0));
+        assert_eq!(published(&metrics.status_count_window_5m, 200), Some(0));
+    }
+
+    #[test]
+    fn status_code_cap_applies_to_both_windows_and_keeps_known_codes_counting() {
+        let metrics = RuntimeMetrics::new();
+        // Nonstandard values are counted like any other code.
+        for code in 0..MAX_STATUS_CODE_ENTRIES as u16 {
+            metrics.record_http_status(code);
+        }
+        metrics.record_http_status(999);
+        metrics.record_http_status(0);
+
+        metrics.rotate_status_window(StatusWindow::OneMinute(60));
+        metrics.rotate_status_window(StatusWindow::FiveMinutes(300));
+
+        for (counts, total) in [
+            (
+                &metrics.status_count_window_1m,
+                &metrics.requests_count_window_1m,
+            ),
+            (
+                &metrics.status_count_window_5m,
+                &metrics.requests_count_window_5m,
+            ),
+        ] {
+            assert_eq!(counts.len(), MAX_STATUS_CODE_ENTRIES);
+            assert_eq!(published(counts, 999), None);
+            assert_eq!(published(counts, 0), Some(2));
+            assert_eq!(published(counts, 255), Some(1));
+            // An over-cap code still counts toward the request total.
+            assert_eq!(total.load(Ordering::Relaxed), 258);
+        }
     }
 
     #[test]

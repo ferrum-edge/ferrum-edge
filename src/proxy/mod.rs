@@ -158,6 +158,7 @@ pub mod udp_proxy;
 pub mod unix_backend;
 pub mod unix_backend_pool;
 pub mod upload_pump;
+pub mod websocket_origin;
 pub mod ws_permessage_deflate;
 
 use crate::plugins::utils::log_sampling::warn_sampled;
@@ -260,6 +261,7 @@ use self::hbone_pool::{HboneConnectionPool, HbonePoolError};
 use self::http2_pool::Http2ConnectionPool;
 use self::mesh_egress_observability::{MeshAttempt, annotate_mesh_attempt};
 use self::response_buffer_budget::charge_covers;
+pub use self::websocket_origin::websocket_origin_allowed;
 
 /// Static empty HashMap used by rejection responses to avoid allocating a new
 /// HashMap on every error path. ~20+ rejection sites in the proxy handler pass
@@ -3913,72 +3915,6 @@ pub(crate) fn is_transient_capability_probe_failure(class: retry::ErrorClass) ->
 /// (documented in `openapi.yaml` / `docs/admin_api.md`).
 fn h3_probe_failure_error(previous: Option<ProtocolSupport>, message: String) -> Option<String> {
     matches!(previous, Some(ProtocolSupport::Supported)).then_some(message)
-}
-
-pub fn websocket_origin_allowed(allowed_origins: &[String], origin: &str) -> bool {
-    allowed_origins
-        .iter()
-        .any(|allowed| websocket_origin_matches(allowed, origin))
-}
-
-fn websocket_origin_matches(allowed: &str, origin: &str) -> bool {
-    // Opaque origins from unrelated sandboxed and local documents all serialize
-    // as `null`, so treating it as a trusted literal would defeat CSWSH isolation.
-    // Keep this runtime guard for configurations loaded through legacy paths that
-    // warn instead of applying admission validation.
-    if allowed.trim().eq_ignore_ascii_case("null") {
-        return false;
-    }
-
-    if allowed.eq_ignore_ascii_case(origin) {
-        return true;
-    }
-
-    match (
-        normalized_websocket_origin(allowed),
-        normalized_websocket_origin(origin),
-    ) {
-        (Some(allowed), Some(origin)) => allowed.eq_ignore_ascii_case(&origin),
-        _ => false,
-    }
-}
-
-fn normalized_websocket_origin(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
-    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
-        return None;
-    }
-    // RFC 6454 serialized origins are scheme://host[:port] and never carry
-    // userinfo. Fail closed on credentials so an Origin like
-    // `https://attacker@good.example` is not normalized down to the
-    // allow-listed `https://good.example` and waved through admission.
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let default_port = match parsed.scheme() {
-        "http" | "ws" => 80,
-        "https" | "wss" => 443,
-        _ => return None,
-    };
-    let host = parsed.host_str()?;
-
-    let mut normalized = String::with_capacity(raw.len());
-    normalized.push_str(&parsed.scheme().to_ascii_lowercase());
-    normalized.push_str("://");
-    if host.contains(':') && !host.starts_with('[') {
-        normalized.push('[');
-        normalized.push_str(&host.to_ascii_lowercase());
-        normalized.push(']');
-    } else {
-        normalized.push_str(&host.to_ascii_lowercase());
-    }
-    if let Some(port) = parsed.port()
-        && port != default_port
-    {
-        normalized.push(':');
-        normalized.push_str(&port.to_string());
-    }
-    Some(normalized)
 }
 
 /// Is this H3 backend response the kind that should downgrade the cached
@@ -14224,6 +14160,61 @@ impl ProxyState {
         }
     }
 
+    /// Whether publishing `new_config` over `old_config` provably leaves every
+    /// backend capability key, and so the set of probed targets, unchanged
+    /// (issue #8267).
+    ///
+    /// [`Self::collect_backend_capability_targets`] reads exactly
+    /// `GatewayConfig::{proxies, upstreams, plugin_configs, mesh}`; the rest of
+    /// its input (load-balancer targets, egress policy) does not come from the
+    /// change. A consumer-only [`ConfigDelta`](crate::config_delta::ConfigDelta)
+    /// alone is no proof, because a delta does not report projected dispatch
+    /// or TLS state, or an upstream edited under a reused `updated_at`: those
+    /// collections must also be equal. A mesh block always refreshes, since a
+    /// mesh-only publication schedules no refresh of its own and its new
+    /// destinations wait for the next change.
+    ///
+    /// This proves nothing about what a probe of an unchanged target finds:
+    /// see [`Self::backend_capability_outcomes_kept`].
+    fn change_keeps_backend_capability_targets(
+        delta: &crate::config_delta::ConfigDelta,
+        old_config: &GatewayConfig,
+        new_config: &GatewayConfig,
+    ) -> bool {
+        delta.changes_only_consumers()
+            && old_config.mesh.is_none()
+            && new_config.mesh.is_none()
+            && old_config.proxies == new_config.proxies
+            && old_config.upstreams == new_config.upstreams
+            && old_config.plugin_configs == new_config.plugin_configs
+    }
+
+    /// Whether a committed configuration publication can skip the capability
+    /// refresh, because it changed neither the probed targets nor anything it
+    /// publishes that decides a probe's outcome (issue #8267).
+    ///
+    /// `kept_at_trust` is the gateway trust generation the publication was
+    /// staged over, or `None` when
+    /// [`Self::change_keeps_backend_capability_targets`] did not hold. Call
+    /// this after the publication returned, so its trust commit is included.
+    ///
+    /// Besides the target, a publication can change one input of a probe: the
+    /// gateway trust an HBONE probe verifies its peer against. Every normalized
+    /// commit that changes live trust advances the trust generation, and an
+    /// equal generation therefore proves this publication installed or withdrew
+    /// none. A concurrent trust change only causes a refresh that was not
+    /// needed. While the database trust authority is unresolved, HBONE probes
+    /// are refused, and the accepted full reload that settles it may change
+    /// only consumers, so nothing is skipped then either.
+    ///
+    /// Inputs no publication carries are not covered: DNS answers, the content
+    /// of TLS files under an unchanged path, and the backend itself. The
+    /// periodic refresh picks those up.
+    fn backend_capability_outcomes_kept(&self, kept_at_trust: Option<u64>) -> bool {
+        kept_at_trust == Some(self.request_epoch.load().gateway_trust().generation())
+            && !self.gateway_trust_authority_is_unresolved()
+    }
+
     fn spawn_capability_refresh_runner(&self, guard: RefreshRunnerGuard) {
         let state = self.clone();
         // Detached from the caller future: aborting an admin/DP waiter
@@ -15805,9 +15796,9 @@ impl ProxyState {
         // `normalize_fields()` calls `resolve_dispatch_kind()` internally
         // (see `GatewayConfig::normalize_fields` rustdoc) so we don't need
         // a separate call here.
+        // It also resolves upstream TLS into each proxy's `resolved_tls`, and
+        // nothing below changes an upstream or a proxy's upstream reference.
         new_config.normalize_fields();
-        // Resolve upstream TLS into each proxy's resolved_tls before applying.
-        new_config.resolve_upstream_tls();
         // Full snapshots can arrive from sources that bypass the SQL/Mongo
         // loaders, notably CP-to-DP config sync and declarative files. Sort
         // deterministically by `(namespace, id)` so first-wins HMAC quarantine
@@ -16088,6 +16079,7 @@ impl ProxyState {
         let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let capabilities_kept_at_trust = std::cell::Cell::new(None);
         let projected_routes_changed_flag = std::cell::Cell::new(false);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
@@ -16242,6 +16234,14 @@ impl ProxyState {
                     &delta,
                     country_mmdb_load_mode,
                 )?;
+                capabilities_kept_at_trust.set(
+                    Self::change_keeps_backend_capability_targets(
+                        &delta,
+                        &current.config,
+                        new_config,
+                    )
+                    .then(|| current.gateway_trust().generation()),
+                );
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
@@ -16405,7 +16405,12 @@ impl ProxyState {
         }
 
         warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
-        self.spawn_backend_capability_refresh();
+        // A consumer-only change under unchanged gateway trust cannot change
+        // what a probe finds, and each run dials every backend whose HTTP/3
+        // support is not established.
+        if !self.backend_capability_outcomes_kept(capabilities_kept_at_trust.get()) {
+            self.spawn_backend_capability_refresh();
+        }
 
         // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
@@ -16719,10 +16724,9 @@ impl ProxyState {
         // Validate the patched config before applying. `validate_full_config`
         // is the shared validation pipeline used by both `update_config` and
         // `apply_incremental` so the two swap paths cannot drift in what they
-        // accept. Normalize + resolve must run first so the validators see
-        // canonicalized fields.
+        // accept. Normalization must run first so the validators see
+        // canonicalized fields and resolved upstream TLS.
         new_config.normalize_fields();
-        new_config.resolve_upstream_tls();
         // Fail-closed hmac_auth secret policy for point-loaded consumer rows:
         // full snapshots quarantine weak/duplicate HMAC secrets in
         // `update_config`, but deltas from non-database or older control-plane
@@ -16772,39 +16776,14 @@ impl ProxyState {
         let prospective_delta = crate::config_delta::ConfigDelta::compute(&old_config, &new_config);
         let prospective_proxy_rebuilds =
             prospective_delta.proxy_ids_needing_plugin_rebuild(&old_config, &new_config);
-        let country_mmdb_preload_required = self.plugin_cache.country_mmdb_preload_required(
+        let file_preload = self.plugin_cache.plugin_file_preload_scope(
             &new_config,
             &prospective_proxy_rebuilds,
             prospective_delta.global_plugin_configs_changed,
         );
-        let body_validator_descriptor_preload_required = self
-            .plugin_cache
-            .body_validator_descriptor_preload_required(
-                &new_config,
-                &prospective_proxy_rebuilds,
-                prospective_delta.global_plugin_configs_changed,
-            );
-        let ai_response_guard_descriptor_preload_required = self
-            .plugin_cache
-            .ai_response_guard_descriptor_preload_required(
-                &new_config,
-                &prospective_proxy_rebuilds,
-                prospective_delta.global_plugin_configs_changed,
-            );
-        let ai_transcript_audit_descriptor_preload_required = self
-            .plugin_cache
-            .ai_transcript_audit_descriptor_preload_required(
-                &new_config,
-                &prospective_proxy_rebuilds,
-                prospective_delta.global_plugin_configs_changed,
-            );
         // Bound together and not `mut`: the delta describes this candidate only
         // while nothing changes it. A replaced one gets its delta at publication.
-        let (new_config, prospective_delta) = if country_mmdb_preload_required
-            || body_validator_descriptor_preload_required
-            || ai_response_guard_descriptor_preload_required
-            || ai_transcript_audit_descriptor_preload_required
-        {
+        let (new_config, prospective_delta) = if file_preload.required() {
             match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
                 new_config,
                 crate::config::validation_pipeline::ValidationAction::Warn,
@@ -16845,6 +16824,7 @@ impl ProxyState {
         let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let capabilities_kept_at_trust = std::cell::Cell::new(None);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
         let mut projected_lb_upstreams_for_reconcile: Vec<Upstream> = Vec::new();
@@ -16984,6 +16964,14 @@ impl ProxyState {
                     &delta,
                     crate::plugin_cache::CountryMmdbLoadMode::PreloadedOnly,
                 )?;
+                capabilities_kept_at_trust.set(
+                    Self::change_keeps_backend_capability_targets(
+                        &delta,
+                        &current.config,
+                        new_config,
+                    )
+                    .then(|| current.gateway_trust().generation()),
+                );
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
@@ -17127,8 +17115,12 @@ impl ProxyState {
         // H3-only backend would otherwise keep 502-ing via reqwest until
         // the next periodic tick. The coalescer absorbs bursts so a DB
         // poll storm or rapid CP push sequence still fans out to at most
-        // one in-flight probe + one queued re-run.
-        self.spawn_backend_capability_refresh();
+        // one in-flight probe + one queued re-run. A consumer-only change
+        // under unchanged gateway trust cannot change what a probe finds, so
+        // it schedules none.
+        if !self.backend_capability_outcomes_kept(capabilities_kept_at_trust.get()) {
+            self.spawn_backend_capability_refresh();
+        }
 
         // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
@@ -17247,7 +17239,6 @@ impl ProxyState {
     pub fn canonicalize_snapshot_for_comparison(&self, config: &GatewayConfig) -> GatewayConfig {
         let mut candidate = config.clone();
         candidate.normalize_fields();
-        candidate.resolve_upstream_tls();
         candidate
             .consumers
             .sort_by(|a, b| (&a.namespace, &a.id).cmp(&(&b.namespace, &b.id)));
@@ -44743,7 +44734,7 @@ async fn handle_proxy_request_inner(
         // When allowed_ws_origins is non-empty, reject upgrades from unlisted origins.
         if !proxy.allowed_ws_origins.is_empty() {
             let origin = ctx.headers.get("origin").map(|s| s.as_str()).unwrap_or("");
-            if !websocket_origin_allowed(&proxy.allowed_ws_origins, origin) {
+            if !epoch.route_table.websocket_origin_allowed(&proxy, origin) {
                 warn!(
                     "WebSocket upgrade rejected: Origin '{}' not in allowed_ws_origins for proxy {}",
                     origin, proxy.id
@@ -50506,6 +50497,16 @@ async fn handle_proxy_request_inner(
                 "Retrying backend request"
             );
 
+            // Breaker and admission both let this attempt through, so nothing
+            // can fall back to the previous response any more. Release what it
+            // holds before the dispatch below: a direct-H1 streaming response's
+            // connection lease (with its deferred header-map flag, which the
+            // retry response must not inherit), then its body, headers and
+            // trailers. Its status and error class stay readable.
+            direct_pooled_backend_lease = None;
+            response_headers_deferred = false;
+            result.release_payload();
+
             // Replay the original request body on retry. On connection failures
             // the body was never sent, so replaying is correct and safe.
             //
@@ -50640,11 +50641,6 @@ async fn handle_proxy_request_inner(
             // the deadline. A total-deadline expiry then stops the retry
             // planner at the loop guard; a per-attempt budget expiry is an
             // ordinary backend-timeout `504` the retry policy may retry.
-            // Replacing `result` discards any previous direct-H1 streaming
-            // response: drop its connection lease and clear its deferred
-            // header-map flag so the retry response cannot inherit them.
-            direct_pooled_backend_lease = None;
-            response_headers_deferred = false;
             result = match attempt_result {
                 Ok(response) => response,
                 Err(expiry) => {
@@ -57629,15 +57625,17 @@ async fn proxy_to_backend(
         return backend_dispatch_response(resp, body_bytes, backend_admission_permits);
     }
 
-    // Set when a backend TLS SNI override could not take the direct-H2 pool and
-    // must instead be honored on the reqwest/HTTP-1.1 path. Carries the
-    // target-pinned, ALPN-restricted effective proxy the pool must key and build
-    // on, plus the backend URL whose authority is the overridden TLS server name.
-    // See `backend_tls_sni_reqwest_dial`.
+    // The target-effective connection proxy the HTTPS block below resolved, for
+    // the HTTP/1.1 dispatch it fell through to. A `Cow` handed over by value, so
+    // neither fallback clones a second `Proxy` per request.
     //
-    // A `Cow` so the direct-H2 block below can hand over the target-effective
-    // proxy it ALREADY owns instead of cloning a second one per request.
-    let mut sni_reqwest_dial: Option<(std::borrow::Cow<'_, Proxy>, String)> = None;
+    // `Some(url)` when a backend TLS SNI override could not take the direct-H2
+    // pool and must instead be honored on the reqwest/HTTP-1.1 path: the proxy
+    // is then the target-pinned, ALPN-restricted one the pool must key and build
+    // on, and the URL's authority is the overridden TLS server name (see
+    // `backend_tls_sni_reqwest_dial`). `None` leaves the proxy to the direct
+    // HTTP/1.1 pool alone; reqwest never dials on it.
+    let mut https_connection_proxy: Option<(std::borrow::Cow<'_, Proxy>, Option<String>)> = None;
     // Keep this request's ALPN result even when the registry has no entry to
     // downgrade yet. The reqwest fallback still needs explicit H1 framing.
     let mut reqwest_negotiated_http1 = false;
@@ -58043,13 +58041,16 @@ async fn proxy_to_backend(
         // it is owned (the load-balanced case), so the reqwest SNI fallback adds
         // no second full `Proxy` clone to the request path. Last statement in the
         // block so the `direct_h2_proxy` borrow has ended.
-        if let Some(dial) = sni_dial {
-            sni_reqwest_dial = Some(apply_backend_tls_sni_reqwest_dial(
-                direct_h2_effective_proxy,
-                dial,
-            ));
-        }
+        https_connection_proxy = Some(match sni_dial {
+            Some(dial) => {
+                let (sni_proxy, sni_url) =
+                    apply_backend_tls_sni_reqwest_dial(direct_h2_effective_proxy, dial);
+                (sni_proxy, Some(sni_url))
+            }
+            None => (direct_h2_effective_proxy, None),
+        });
     }
+    let sni_dial_required = matches!(&https_connection_proxy, Some((_, Some(_))));
 
     // hyper-util bypasses reqwest's custom resolver for URL-literal hosts. A
     // differing (or invalid) dns_override would therefore be reported in
@@ -58062,7 +58063,7 @@ async fn proxy_to_backend(
     // `validate_backend_tls_sni` guarantees is a DNS hostname and never an IP
     // literal, so the resolver IS consulted and the pinned address IS what the
     // socket dials.
-    if sni_reqwest_dial.is_none()
+    if !sni_dial_required
         && let Some(conflict) = reqwest_dns_override_literal_conflict(effective_host, proxy)
     {
         warn_reqwest_dns_override_literal_conflict(proxy, effective_host, conflict);
@@ -58084,7 +58085,7 @@ async fn proxy_to_backend(
     // the size-limited adapter rather than being replaced by an empty one.
     let direct_h1_has_body =
         dispatch_request_body_may_be_present(method, &headers, &client_request_body);
-    if sni_reqwest_dial.is_none()
+    if !sni_dial_required
         && direct_h1_dispatch_eligible(
             state,
             proxy,
@@ -58095,11 +58096,15 @@ async fn proxy_to_backend(
             request_body_prepared,
         )
     {
+        let resolved_connection_proxy = https_connection_proxy
+            .as_ref()
+            .map(|(connection_proxy, _)| connection_proxy.as_ref());
         let mut dispatch_slot = std::pin::pin!(None);
         return construct_proxy_future_in(dispatch_slot.as_mut(), || {
             proxy_to_backend_direct_h1(
                 state,
                 proxy,
+                resolved_connection_proxy,
                 upstream_target,
                 backend_url,
                 method,
@@ -58129,9 +58134,13 @@ async fn proxy_to_backend(
         })
         .await;
     }
-    let (dial_proxy, dial_url): (&Proxy, &str) = match sni_reqwest_dial.as_ref() {
-        Some((sni_proxy, sni_url)) => (sni_proxy.as_ref(), sni_url.as_str()),
-        None => (proxy, backend_url),
+    if !sni_dial_required {
+        // Only the direct HTTP/1.1 pool dials on it; free it before the send.
+        https_connection_proxy = None;
+    }
+    let (dial_proxy, dial_url): (&Proxy, &str) = match https_connection_proxy.as_ref() {
+        Some((sni_proxy, Some(sni_url))) => (sni_proxy.as_ref(), sni_url.as_str()),
+        _ => (proxy, backend_url),
     };
 
     // Get client from connection pool for HTTP/1.1 and HTTP/2.
@@ -58310,7 +58319,7 @@ async fn proxy_to_backend(
     // when preservation is disabled, `effective_host`. Hyper-util keeps that
     // value. The backend must never see the TLS server name merely because it
     // was used for SNI.
-    if sni_reqwest_dial.is_some() && !headers.contains_key("host") {
+    if sni_dial_required && !headers.contains_key("host") {
         let outbound_host = outbound_host_header_value(
             effective_host,
             effective_port,
@@ -60160,6 +60169,9 @@ async fn direct_h1_bounded_checkout<H: RequestHeaderLookup + ?Sized>(
 async fn proxy_to_backend_direct_h1(
     state: &ProxyState,
     proxy: &Proxy,
+    // `resolve_backend_connection_proxy_for_target(proxy, upstream_target)`
+    // when the caller already resolved it; `None` resolves it here.
+    resolved_connection_proxy: Option<&Proxy>,
     upstream_target: Option<&UpstreamTarget>,
     backend_url: &str,
     method: &str,
@@ -60581,7 +60593,11 @@ async fn proxy_to_backend_direct_h1(
     let mut unpumped_upload_release =
         upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     // ── Connection checkout ───────────────────────────────────────────────
-    let conn_effective_proxy = resolve_backend_connection_proxy_for_target(proxy, upstream_target);
+    // Dial identity only: request policy keeps reading `proxy`.
+    let conn_effective_proxy = match resolved_connection_proxy {
+        Some(resolved) => std::borrow::Cow::Borrowed(resolved),
+        None => resolve_backend_connection_proxy_for_target(proxy, upstream_target),
+    };
     let conn_proxy = conn_effective_proxy.as_ref();
     let tls = conn_proxy.dispatch_kind.is_tls_backend();
     // Same budgets as the reqwest send: the operator connect timeout bounds
@@ -78338,6 +78354,7 @@ mod tests {
             san_allow_list_key_digest: None,
             tls_refused: false,
             suppress_global_client_identity: false,
+            inline_key_components: Default::default(),
         };
 
         let sources = collect_backend_tls_watched_sources(&config, &env_config);
@@ -78383,6 +78400,7 @@ mod tests {
                 san_allow_list_key_digest: None,
                 tls_refused: false,
                 suppress_global_client_identity: false,
+                inline_key_components: Default::default(),
             })
         }
         let env_config = EnvConfig::default();
@@ -83588,6 +83606,7 @@ mod tests {
             san_allow_list_key_digest: None,
             tls_refused: false,
             suppress_global_client_identity: false,
+            inline_key_components: Default::default(),
         };
 
         let now = crate::time_compat::UtcTimestamp::now();

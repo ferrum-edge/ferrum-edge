@@ -3923,6 +3923,39 @@ fn ai_transcript_audit_descriptor_preload_required_for_scope(
     })
 }
 
+/// Whether `plugin_config` is an active plugin of any kind that
+/// [`PluginFilePreloadScope`] reports.
+fn plugin_file_dependency_is_active(config: &GatewayConfig, plugin_config: &PluginConfig) -> bool {
+    country_mmdb_plugin_is_active(config, plugin_config)
+        || body_validator_descriptor_is_active(config, plugin_config)
+        || ai_response_guard_descriptor_is_active(config, plugin_config)
+        || ai_transcript_audit_descriptor_is_active(config, plugin_config)
+}
+
+/// The plugin kinds with node-local files that one incremental cache build
+/// reconstructs. See [`PluginCache::plugin_file_preload_scope`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PluginFilePreloadScope {
+    /// An active geo plugin (country MMDB).
+    pub(crate) country_mmdb: bool,
+    /// An active `body_validator` with a `protobuf_descriptor_path`.
+    pub(crate) body_validator_descriptor: bool,
+    /// An active `ai_response_guard` with a `grpc.descriptor_path`.
+    pub(crate) ai_response_guard_descriptor: bool,
+    /// An active `ai_transcript_audit` with a `grpc.descriptor_path`.
+    pub(crate) ai_transcript_audit_descriptor: bool,
+}
+
+impl PluginFilePreloadScope {
+    /// Whether any file must be validated before the build.
+    pub(crate) fn required(self) -> bool {
+        self.country_mmdb
+            || self.body_validator_descriptor
+            || self.ai_response_guard_descriptor
+            || self.ai_transcript_audit_descriptor
+    }
+}
+
 fn country_mmdb_plugin_is_in_rebuild_scope(
     config: &GatewayConfig,
     plugin_config: &PluginConfig,
@@ -4435,18 +4468,38 @@ struct RouteOverrideFacts {
 struct RouteOverrideFactsMemo<'cfg> {
     config: &'cfg GatewayConfig,
     by_config_index: HashMap<usize, RouteOverrideFacts>,
+    upstreams: Option<Arc<UpstreamIndex<'cfg>>>,
 }
+
+/// One config's upstreams by `(namespace, id)`.
+type UpstreamIndex<'cfg> = HashMap<(&'cfg str, &'cfg str), &'cfg crate::config::types::Upstream>;
 
 impl<'cfg> RouteOverrideFactsMemo<'cfg> {
     fn new(config: &'cfg GatewayConfig) -> Self {
         Self {
             config,
             by_config_index: HashMap::new(),
+            upstreams: None,
         }
     }
 
     fn config(&self) -> &'cfg GatewayConfig {
         self.config
+    }
+
+    /// The config's upstream index, built on first use. The first of several
+    /// upstreams with one identity wins, as in a front-to-back search.
+    fn upstreams(&mut self) -> Arc<UpstreamIndex<'cfg>> {
+        let config = self.config;
+        Arc::clone(self.upstreams.get_or_insert_with(|| {
+            let mut index = UpstreamIndex::with_capacity(config.upstreams.len());
+            for upstream in &config.upstreams {
+                index
+                    .entry((upstream.namespace.as_str(), upstream.id.as_str()))
+                    .or_insert(upstream);
+            }
+            Arc::new(index)
+        }))
     }
 
     /// Facts for `pc`, which must be `self.config().plugin_configs[config_index]`.
@@ -4469,6 +4522,18 @@ thread_local! {
     /// a build resolves each config's plan once (issue #7018). Thread-local so
     /// a parallel cache build on another test thread cannot perturb the count.
     static AI_FEDERATION_ROUTE_PLAN_RESOLUTIONS: Cell<u64> = const { Cell::new(0) };
+
+    /// Adaptive-concurrency route definitions computed on this thread, so a
+    /// test can prove the file-preload prechecks share one expansion and skip
+    /// it when nothing needs a file (issue #8268).
+    static ADAPTIVE_ROUTE_DEFINITION_COMPUTATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Number of adaptive-concurrency route definitions computed on the calling
+/// thread since it started.
+#[doc(hidden)]
+pub fn adaptive_route_definition_computations_for_test() -> u64 {
+    ADAPTIVE_ROUTE_DEFINITION_COMPUTATIONS.with(Cell::get)
 }
 
 /// Number of `ai_federation` streaming route plans resolved on the calling
@@ -4818,7 +4883,7 @@ fn collect_route_override_destinations(
     facts: &RouteOverrideFacts,
     proxy: &crate::config::types::Proxy,
     key_by: AdaptiveConcurrencyKeyBy,
-    config: &GatewayConfig,
+    upstreams: &UpstreamIndex<'_>,
     keys: &mut Vec<AdaptiveConcurrencyRouteKey>,
     upstream_routes: &mut Vec<AdaptiveConcurrencyUpstreamRoute>,
 ) {
@@ -4852,9 +4917,9 @@ fn collect_route_override_destinations(
                     } else {
                         None
                     };
-                    let upstream = config.upstreams.iter().find(|upstream| {
-                        upstream.id == upstream_id && upstream.namespace == proxy.namespace
-                    });
+                    let upstream = upstreams
+                        .get(&(proxy.namespace.as_str(), upstream_id))
+                        .copied();
                     push_upstream_route(
                         keys,
                         upstream_routes,
@@ -4889,9 +4954,7 @@ fn collect_route_override_destinations(
                 .flatten()
                 .filter_map(|leg| leg.get("upstream_id").and_then(serde_json::Value::as_str))
             {
-                let upstream = config.upstreams.iter().find(|upstream| {
-                    upstream.id == leg_id && upstream.namespace == proxy.namespace
-                });
+                let upstream = upstreams.get(&(proxy.namespace.as_str(), leg_id)).copied();
                 push_upstream_route(
                     keys,
                     upstream_routes,
@@ -4979,7 +5042,9 @@ fn adaptive_concurrency_route_definition(
     key_by: AdaptiveConcurrencyKeyBy,
     route_override_memo: &mut RouteOverrideFactsMemo<'_>,
 ) -> AdaptiveConcurrencyRouteDefinition {
+    ADAPTIVE_ROUTE_DEFINITION_COMPUTATIONS.with(|count| count.set(count.get().saturating_add(1)));
     let config = route_override_memo.config();
+    let upstreams = route_override_memo.upstreams();
     let mut protected_proxy_keys = Vec::new();
     let mut keys = Vec::new();
     let mut overrides = Vec::new();
@@ -4997,7 +5062,7 @@ fn adaptive_concurrency_route_definition(
                 facts,
                 proxy,
                 key_by,
-                config,
+                &upstreams,
                 &mut keys,
                 &mut upstream_routes,
             );
@@ -5011,9 +5076,9 @@ fn adaptive_concurrency_route_definition(
         }
 
         if let Some(upstream_id) = proxy.upstream_id.as_deref() {
-            let upstream = config.upstreams.iter().find(|upstream| {
-                upstream.id == upstream_id && upstream.namespace == proxy.namespace
-            });
+            let upstream = upstreams
+                .get(&(proxy.namespace.as_str(), upstream_id))
+                .copied();
             push_upstream_route(
                 &mut keys,
                 &mut upstream_routes,
@@ -8918,89 +8983,64 @@ impl PluginCache {
         Ok(())
     }
 
-    fn expanded_file_dependency_rebuild_scope(
+    /// Which plugin kinds with node-local files an incremental build of
+    /// `proxy_ids_to_rebuild` / globals reconstructs, so the caller can
+    /// validate those files off the runtime worker first.
+    ///
+    /// All kinds are decided against the exact delta-build scope, including
+    /// adaptive-concurrency route-definition expansion. That expansion walks
+    /// every proxy each adaptive policy protects, so it runs once for all
+    /// kinds, and not at all when no active plugin has a file dependency
+    /// (issue #8268).
+    pub(crate) fn plugin_file_preload_scope(
         &self,
         config: &GatewayConfig,
         proxy_ids_to_rebuild: &HashSet<NamespacedResourceId>,
-    ) -> HashSet<NamespacedResourceId> {
+        rebuild_globals: bool,
+    ) -> PluginFilePreloadScope {
+        if !config
+            .plugin_configs
+            .iter()
+            .any(|plugin_config| plugin_file_dependency_is_active(config, plugin_config))
+        {
+            return PluginFilePreloadScope::default();
+        }
+
         let current = self.inner.load();
         let mut expanded_proxy_ids = proxy_ids_to_rebuild.clone();
         let mut rebuild_adaptive_globals = false;
-        // A preload-scope query, not a build: it owns its own memo.
+        // A preload-scope query, not a build: it owns its own memo. An
+        // adaptive-only global refresh keeps every other global instance, so
+        // `rebuild_adaptive_globals` never widens `rebuild_globals` here.
         include_adaptive_concurrency_route_rebuilds(
             &current.adaptive_concurrency_instances,
             &mut RouteOverrideFactsMemo::new(config),
             &mut expanded_proxy_ids,
             &mut rebuild_adaptive_globals,
         );
-        expanded_proxy_ids
-    }
-
-    /// Whether the exact delta-build scope, including adaptive-concurrency
-    /// route-definition expansion, reconstructs an active geo plugin.
-    pub(crate) fn country_mmdb_preload_required(
-        &self,
-        config: &GatewayConfig,
-        proxy_ids_to_rebuild: &HashSet<NamespacedResourceId>,
-        rebuild_globals: bool,
-    ) -> bool {
-        let expanded_proxy_ids =
-            self.expanded_file_dependency_rebuild_scope(config, proxy_ids_to_rebuild);
-        country_mmdb_preload_required_for_scope(config, &expanded_proxy_ids, rebuild_globals)
-    }
-
-    /// Whether the exact delta-build scope, including adaptive-concurrency
-    /// route-definition expansion, reconstructs an active body_validator with
-    /// a node-local protobuf descriptor dependency.
-    pub(crate) fn body_validator_descriptor_preload_required(
-        &self,
-        config: &GatewayConfig,
-        proxy_ids_to_rebuild: &HashSet<NamespacedResourceId>,
-        rebuild_globals: bool,
-    ) -> bool {
-        let expanded_proxy_ids =
-            self.expanded_file_dependency_rebuild_scope(config, proxy_ids_to_rebuild);
-        body_validator_descriptor_preload_required_for_scope(
-            config,
-            &expanded_proxy_ids,
-            rebuild_globals,
-        )
-    }
-
-    /// Whether the exact delta-build scope, including adaptive-concurrency
-    /// route-definition expansion, reconstructs an active `ai_response_guard`
-    /// with a node-local `grpc.descriptor_path` dependency.
-    pub(crate) fn ai_response_guard_descriptor_preload_required(
-        &self,
-        config: &GatewayConfig,
-        proxy_ids_to_rebuild: &HashSet<NamespacedResourceId>,
-        rebuild_globals: bool,
-    ) -> bool {
-        let expanded_proxy_ids =
-            self.expanded_file_dependency_rebuild_scope(config, proxy_ids_to_rebuild);
-        ai_response_guard_descriptor_preload_required_for_scope(
-            config,
-            &expanded_proxy_ids,
-            rebuild_globals,
-        )
-    }
-
-    /// Whether the exact delta-build scope reconstructs an active
-    /// `ai_transcript_audit` with a node-local `grpc.descriptor_path`
-    /// dependency.
-    pub(crate) fn ai_transcript_audit_descriptor_preload_required(
-        &self,
-        config: &GatewayConfig,
-        proxy_ids_to_rebuild: &HashSet<NamespacedResourceId>,
-        rebuild_globals: bool,
-    ) -> bool {
-        let expanded_proxy_ids =
-            self.expanded_file_dependency_rebuild_scope(config, proxy_ids_to_rebuild);
-        ai_transcript_audit_descriptor_preload_required_for_scope(
-            config,
-            &expanded_proxy_ids,
-            rebuild_globals,
-        )
+        PluginFilePreloadScope {
+            country_mmdb: country_mmdb_preload_required_for_scope(
+                config,
+                &expanded_proxy_ids,
+                rebuild_globals,
+            ),
+            body_validator_descriptor: body_validator_descriptor_preload_required_for_scope(
+                config,
+                &expanded_proxy_ids,
+                rebuild_globals,
+            ),
+            ai_response_guard_descriptor: ai_response_guard_descriptor_preload_required_for_scope(
+                config,
+                &expanded_proxy_ids,
+                rebuild_globals,
+            ),
+            ai_transcript_audit_descriptor:
+                ai_transcript_audit_descriptor_preload_required_for_scope(
+                    config,
+                    &expanded_proxy_ids,
+                    rebuild_globals,
+                ),
+        }
     }
 
     /// Incrementally update the plugin cache, only rebuilding plugins for

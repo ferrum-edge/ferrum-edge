@@ -13,7 +13,7 @@
 
 use arc_swap::ArcSwap;
 use futures_util::StreamExt;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -35,7 +35,10 @@ use crate::config::config_change_watch::{AdminWritePollPacer, ConfigChangeWakeSi
 use crate::config::db_backend::{self, DatabaseBackend, FullConfigLoadPurpose, IncrementalResult};
 use crate::config::db_loader::{DatabaseStore, DbPoolConfig};
 use crate::config::gateway_trust::{TrustPublicationScope, detect_gateway_trust_drift};
-use crate::config::incremental_apply::apply_incremental_to_config_snapshot as apply_incremental_to_config;
+use crate::config::incremental_apply::{
+    apply_incremental_partitions_to_config_snapshot,
+    apply_incremental_to_config_snapshot as apply_incremental_to_config,
+};
 use crate::config::types::GatewayConfig;
 use crate::config::validation_pipeline::{
     ConfigValidationRejection, collect_rejecting_runtime_config_errors,
@@ -597,22 +600,30 @@ fn cp_scope_for_log(scope: &CpScope) -> String {
 /// picks up new tenants without a restart. Returns at least one namespace
 /// — when `All` is configured but the database is empty, we still load the
 /// gateway's `FERRUM_NAMESPACE` so the admin API works on a fresh cluster.
+///
+/// `retain_from` is the published snapshot whose namespaces `All` keeps polling
+/// even when discovery shrinks. Reading them visits every resource, so an
+/// explicit scope, which has no use for them, never does (issue #8272).
 async fn resolve_polled_namespaces(
     db: &dyn DatabaseBackend,
     scope: &CpScope,
     fallback: &str,
-    retain_on_success: &[String],
+    retain_from: Option<&GatewayConfig>,
     previous_on_error: Option<&[String]>,
 ) -> Vec<String> {
     if let Some(explicit) = scope.explicit_namespaces() {
         return explicit;
     }
+    let retained = || {
+        retain_from
+            .map(retained_polled_namespaces)
+            .unwrap_or_default()
+    };
     // CpScope::All — discover dynamically.
     match db.list_namespaces_authoritative().await {
-        Ok(ns) => merge_discovered_namespaces(ns, retain_on_success, fallback),
+        Ok(ns) => merge_discovered_namespaces(ns, &retained(), fallback),
         Err(_error) => {
-            let retained = previous_on_error.unwrap_or(retain_on_success);
-            let ns = normalize_namespace_list(retained);
+            let ns = previous_on_error.map_or_else(retained, normalize_namespace_list);
             if !ns.is_empty() {
                 warn!(
                     "CP scope=All: authoritative namespace discovery failed; keeping previous {} namespace(s): [{}]",
@@ -660,23 +671,33 @@ fn normalize_namespace_list(namespaces: &[String]) -> Vec<String> {
     ns
 }
 
+/// Every namespace `config` names, trimmed, sorted and deduplicated.
 fn namespaces_referenced_by_config(config: &GatewayConfig) -> Vec<String> {
-    let mut namespaces = Vec::new();
-    namespaces.extend(config.known_namespaces.iter().cloned());
-    namespaces.extend(config.proxies.iter().map(|p| p.namespace.clone()));
-    namespaces.extend(config.consumers.iter().map(|c| c.namespace.clone()));
-    namespaces.extend(config.plugin_configs.iter().map(|pc| pc.namespace.clone()));
-    namespaces.extend(config.upstreams.iter().map(|u| u.namespace.clone()));
-    namespaces.extend(
-        config
-            .gateway_trust_bundles
-            .iter()
-            .map(|record| record.namespace.clone()),
-    );
-    normalize_namespace_list(&namespaces)
+    // Deduplicate borrowed names: a snapshot holds many resources in few
+    // namespaces, and only the distinct names are worth allocating.
+    let namespaces: BTreeSet<&str> = config
+        .known_namespaces
+        .iter()
+        .map(String::as_str)
+        .chain(config.proxies.iter().map(|p| p.namespace.as_str()))
+        .chain(config.consumers.iter().map(|c| c.namespace.as_str()))
+        .chain(config.plugin_configs.iter().map(|pc| pc.namespace.as_str()))
+        .chain(config.upstreams.iter().map(|u| u.namespace.as_str()))
+        .chain(
+            config
+                .gateway_trust_bundles
+                .iter()
+                .map(|record| record.namespace.as_str()),
+        )
+        .map(str::trim)
+        .filter(|namespace| !namespace.is_empty())
+        .collect();
+    namespaces.into_iter().map(ToOwned::to_owned).collect()
 }
 
 fn retained_polled_namespaces(config: &GatewayConfig) -> Vec<String> {
+    #[cfg(test)]
+    tests::RETAINED_NAMESPACE_SCANS.set(tests::RETAINED_NAMESPACE_SCANS.get() + 1);
     namespaces_referenced_by_config(config)
 }
 
@@ -1617,13 +1638,11 @@ fn try_compose_combined_incremental_partitions_with_cluster_domain(
     cluster_domain: &str,
 ) -> Option<PartitionComposeOutcome> {
     let mut candidate = base.clone();
-    for ns in namespaces {
-        if let Some(delta) = partitions.get(ns) {
-            apply_incremental_to_config(&mut candidate, delta.clone());
-        }
-    }
+    apply_incremental_partitions_to_config_snapshot(
+        &mut candidate,
+        namespaces.iter().filter_map(|ns| partitions.get(ns)),
+    );
     candidate.normalize_fields();
-    candidate.resolve_upstream_tls();
     collect_rejecting_cp_incremental_errors_with_cluster_domain(
         &candidate,
         namespaces,
@@ -1670,7 +1689,6 @@ pub(crate) fn compose_incremental_partitions_with_cluster_domain(
         let mut candidate = working.clone();
         apply_incremental_to_config(&mut candidate, delta.clone());
         candidate.normalize_fields();
-        candidate.resolve_upstream_tls();
         let namespace_view = CpGrpcServer::filter_config_to_namespace(&candidate, ns);
         let errors = collect_rejecting_runtime_config_errors_with_cluster_domain(
             &namespace_view,
@@ -2393,7 +2411,6 @@ fn stamp_mesh_revision(config: &mut GatewayConfig, authority: Option<&str>, sequ
 
 fn prepare_cp_full_snapshot(mut config: GatewayConfig) -> Result<GatewayConfig, anyhow::Error> {
     config.normalize_fields();
-    config.resolve_upstream_tls();
     reject_invalid_cp_full_snapshot(&config)?;
     Ok(config)
 }
@@ -2780,7 +2797,7 @@ pub async fn run(
     // explicit set; for `All` we query the DB and re-discover on every poll
     // cycle so newly created namespaces are picked up automatically.
     let polled_namespaces =
-        resolve_polled_namespaces(db.as_ref(), &cp_scope, &env_config.namespace, &[], None).await;
+        resolve_polled_namespaces(db.as_ref(), &cp_scope, &env_config.namespace, None, None).await;
     if matches!(cp_scope, CpScope::All) {
         info!(
             "CP scope=All: discovered {} namespace(s) at startup: [{}]",
@@ -3918,12 +3935,11 @@ pub async fn run(
                     // still present in the current snapshot if discovery
                     // temporarily shrinks.
                     let current_snapshot = config_poll.load_full();
-                    let retained_namespaces = retained_polled_namespaces(&current_snapshot);
                     let nslist = resolve_polled_namespaces(
                         db_poll.as_ref(),
                         &poll_scope,
                         &poll_fallback_namespace,
-                        &retained_namespaces,
+                        Some(current_snapshot.as_ref()),
                         Some(&last_polled_namespaces),
                     )
                     .await;
@@ -5096,6 +5112,73 @@ mod tests {
     };
     use std::time::Instant;
 
+    thread_local! {
+        /// Snapshot-wide namespace collections made on this thread.
+        pub(super) static RETAINED_NAMESPACE_SCANS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// Issue #8272: an explicit scope never reads the snapshot; `All` reads it
+    /// to keep polling a namespace that discovery no longer reports.
+    #[test]
+    fn only_wildcard_scope_collects_snapshot_namespaces() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = DatabaseStore::connect_offline_with_pool_config(
+                "sqlite",
+                "sqlite::memory:",
+                &[],
+                DbPoolConfig::default(),
+            )
+            .await
+            .unwrap();
+            // Discovery fails at once: no live database.
+            store.pool().close().await;
+            let mut consumer = make_consumer("c1");
+            consumer.namespace = " tenant-z ".to_string();
+            let snapshot = GatewayConfig {
+                proxies: vec![make_proxy("p1"), make_proxy("p2")],
+                consumers: vec![consumer],
+                ..Default::default()
+            };
+            let set = CpScope::Set(["b", "a"].map(String::from).into_iter().collect());
+
+            RETAINED_NAMESPACE_SCANS.set(0);
+            for (scope, expected) in [
+                (CpScope::Single("a".to_string()), vec!["a"]),
+                (set, vec!["a", "b"]),
+            ] {
+                let polled =
+                    resolve_polled_namespaces(&store, &scope, "ferrum", Some(&snapshot), None)
+                        .await;
+                assert_eq!(polled, expected);
+            }
+            assert_eq!(RETAINED_NAMESPACE_SCANS.get(), 0);
+
+            // Failed discovery keeps the previous list when there is one.
+            let previous = vec!["previous".to_string()];
+            let polled = resolve_polled_namespaces(
+                &store,
+                &CpScope::All,
+                "ferrum",
+                Some(&snapshot),
+                Some(&previous),
+            )
+            .await;
+            assert_eq!(polled, previous);
+            assert_eq!(RETAINED_NAMESPACE_SCANS.get(), 0);
+
+            let polled =
+                resolve_polled_namespaces(&store, &CpScope::All, "ferrum", Some(&snapshot), None)
+                    .await;
+            assert_eq!(polled, vec!["ferrum", "tenant-z"]);
+            assert_eq!(RETAINED_NAMESPACE_SCANS.get(), 1);
+        });
+    }
+
     #[test]
     fn namespace_discovery_failure_withholds_retained_and_fallback_values() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5117,7 +5200,7 @@ mod tests {
                 let fallback = "'fallback-canary\"\\\n";
                 let retained = vec!["'retained-canary\"\\\nvalue".to_string()];
                 assert_eq!(
-                    resolve_polled_namespaces(&store, &CpScope::All, fallback, &[], None).await,
+                    resolve_polled_namespaces(&store, &CpScope::All, fallback, None, None).await,
                     vec![fallback.to_string()]
                 );
                 assert_eq!(
@@ -5125,7 +5208,7 @@ mod tests {
                         &store,
                         &CpScope::All,
                         fallback,
-                        &[],
+                        None,
                         Some(&retained),
                     )
                     .await,
@@ -5996,6 +6079,222 @@ mod tests {
     }
 
     // apply_incremental_to_config
+
+    fn in_namespace<T: serde::de::DeserializeOwned>(
+        namespace: &str,
+        id: &str,
+        fields: serde_json::Value,
+    ) -> T {
+        let mut row = serde_json::json!({
+            "id": id,
+            "namespace": namespace,
+            "created_at": "2026-05-05T12:00:00Z",
+            "updated_at": "2026-05-05T12:00:00Z",
+        });
+        if let (Some(row), serde_json::Value::Object(fields)) = (row.as_object_mut(), fields) {
+            row.extend(fields);
+        }
+        serde_json::from_value(row).expect("fixture row should deserialize")
+    }
+
+    fn upstream_in(namespace: &str, id: &str, port: u16) -> Upstream {
+        in_namespace(
+            namespace,
+            id,
+            serde_json::json!({"targets": [{"host": "backend.test", "port": port}]}),
+        )
+    }
+
+    fn consumer_in(namespace: &str, id: &str, username: &str) -> Consumer {
+        in_namespace(namespace, id, serde_json::json!({"username": username}))
+    }
+
+    fn plugin_in(namespace: &str, id: &str) -> PluginConfig {
+        in_namespace(
+            namespace,
+            id,
+            serde_json::json!({
+                "plugin_name": "cors",
+                "config": {},
+                "scope": "proxy",
+                "proxy_id": "p",
+            }),
+        )
+    }
+
+    fn proxy_in(namespace: &str, id: &str, port: u16, plugins: &[&str]) -> Proxy {
+        let mut proxy = make_proxy(id);
+        proxy.namespace = namespace.to_string();
+        proxy.backend_port = port;
+        proxy.plugins = plugins
+            .iter()
+            .map(|plugin| PluginAssociation {
+                plugin_config_id: plugin.to_string(),
+            })
+            .collect();
+        proxy
+    }
+
+    /// Issue #8260: however many namespaces change, only a touched collection
+    /// is indexed, and only once.
+    #[test]
+    fn combined_incremental_indexes_each_touched_collection_once() {
+        use crate::config::incremental_apply::take_index_builds;
+
+        for namespace_count in [1, 10, 50] {
+            let namespaces: Vec<String> =
+                (0..namespace_count).map(|n| format!("ns-{n:02}")).collect();
+            let base = GatewayConfig {
+                upstreams: namespaces
+                    .iter()
+                    .map(|ns| upstream_in(ns, "up", 80))
+                    .collect(),
+                consumers: namespaces
+                    .iter()
+                    .map(|ns| consumer_in(ns, "c", "user"))
+                    .collect(),
+                ..Default::default()
+            };
+            let partitions: HashMap<String, IncrementalResult> = namespaces
+                .iter()
+                .map(|ns| {
+                    let mut delta = empty_incremental();
+                    delta.added_or_modified_upstreams = vec![upstream_in(ns, "up", 81)];
+                    (ns.clone(), delta)
+                })
+                .collect();
+
+            take_index_builds();
+            let outcome = compose_incremental_partitions(&base, &partitions);
+            let builds = take_index_builds();
+
+            assert!(outcome.rejected.is_empty(), "{:?}", outcome.rejected);
+            assert_eq!(outcome.accepted.len(), namespace_count);
+            assert_eq!(builds, [std::any::type_name::<Upstream>()]);
+            assert!(
+                outcome
+                    .config
+                    .upstreams
+                    .iter()
+                    .all(|upstream| upstream.targets[0].port == 81)
+            );
+        }
+    }
+
+    /// Issue #8260: applying every partition in one pass gives exactly what one
+    /// pass per namespace gives, row order included, and holds the same rows as
+    /// a snapshot built from scratch from the stored state after the change.
+    #[test]
+    fn combined_incremental_equals_sequential_apply_and_full_rebuild() {
+        let same_ids_in = |ns: &str| {
+            (
+                vec![
+                    proxy_in(ns, "p", 80, &["kept", "dropped"]),
+                    proxy_in(ns, "gone", 80, &[]),
+                ],
+                vec![consumer_in(ns, "c", "old"), consumer_in(ns, "gone", "gone")],
+                vec![plugin_in(ns, "kept"), plugin_in(ns, "dropped")],
+                vec![upstream_in(ns, "up", 80), upstream_in(ns, "gone", 80)],
+            )
+        };
+        let mut base = GatewayConfig::default();
+        // `idle` shares every id and must come through untouched.
+        for ns in ["b", "idle", "a"] {
+            let (proxies, consumers, plugins, upstreams) = same_ids_in(ns);
+            base.proxies.extend(proxies);
+            base.consumers.extend(consumers);
+            base.plugin_configs.extend(plugins);
+            base.upstreams.extend(upstreams);
+        }
+
+        // `a` updates and adds; its updated proxy still names the plugin that
+        // the same delta removes.
+        let mut delta_a = empty_incremental();
+        delta_a.added_or_modified_proxies = vec![
+            proxy_in("a", "p", 81, &["kept", "dropped"]),
+            proxy_in("a", "new", 81, &[]),
+        ];
+        delta_a.removed_plugin_config_ids = vec![NamespacedResourceId::new("a", "dropped")];
+        delta_a.added_or_modified_consumers =
+            vec![consumer_in("a", "c", "new"), consumer_in("a", "c2", "c2")];
+        delta_a.added_or_modified_upstreams = vec![upstream_in("a", "up", 81)];
+        // `b` removes ids that `a` and `idle` keep, and adds.
+        let mut delta_b = empty_incremental();
+        delta_b.poll_timestamp = delta_a.poll_timestamp;
+        delta_b.removed_proxy_ids = vec![NamespacedResourceId::new("b", "gone")];
+        delta_b.removed_consumer_ids = vec![
+            NamespacedResourceId::new("b", "c"),
+            NamespacedResourceId::new("b", "gone"),
+        ];
+        delta_b.removed_upstream_ids = vec![NamespacedResourceId::new("b", "gone")];
+        delta_b.added_or_modified_plugin_configs = vec![plugin_in("b", "new")];
+        let poll_timestamp = delta_a.poll_timestamp;
+
+        let mut sequential = base.clone();
+        apply_incremental_to_config(&mut sequential, delta_a.clone());
+        apply_incremental_to_config(&mut sequential, delta_b.clone());
+        let mut combined = base.clone();
+        apply_incremental_partitions_to_config_snapshot(&mut combined, [&delta_a, &delta_b]);
+        assert_eq!(
+            serde_json::to_value(&combined).expect("serialize combined"),
+            serde_json::to_value(&sequential).expect("serialize sequential")
+        );
+        assert_eq!(combined.loaded_at, poll_timestamp);
+
+        let (mut proxies, mut consumers, mut plugin_configs, mut upstreams) = same_ids_in("idle");
+        proxies.extend([
+            proxy_in("a", "p", 81, &["kept"]),
+            proxy_in("a", "gone", 80, &[]),
+            proxy_in("a", "new", 81, &[]),
+            proxy_in("b", "p", 80, &["kept", "dropped"]),
+        ]);
+        consumers.extend([
+            consumer_in("a", "c", "new"),
+            consumer_in("a", "gone", "gone"),
+            consumer_in("a", "c2", "c2"),
+        ]);
+        plugin_configs.extend([
+            plugin_in("a", "kept"),
+            plugin_in("b", "kept"),
+            plugin_in("b", "dropped"),
+            plugin_in("b", "new"),
+        ]);
+        upstreams.extend([
+            upstream_in("a", "up", 81),
+            upstream_in("a", "gone", 80),
+            upstream_in("b", "up", 80),
+        ]);
+        let rebuilt = GatewayConfig {
+            proxies,
+            consumers,
+            plugin_configs,
+            upstreams,
+            loaded_at: poll_timestamp,
+            ..Default::default()
+        };
+        // A full load has its own row order; the rows are what must agree.
+        let by_key = |mut config: GatewayConfig| {
+            let fixed: UtcTimestamp = "2026-05-05T12:00:00Z".parse().unwrap();
+            for proxy in &mut config.proxies {
+                proxy.created_at = fixed;
+                proxy.updated_at = fixed;
+            }
+            config
+                .proxies
+                .sort_by_key(|row| (row.namespace.clone(), row.id.clone()));
+            config
+                .consumers
+                .sort_by_key(|row| (row.namespace.clone(), row.id.clone()));
+            config
+                .plugin_configs
+                .sort_by_key(|row| (row.namespace.clone(), row.id.clone()));
+            config
+                .upstreams
+                .sort_by_key(|row| (row.namespace.clone(), row.id.clone()));
+            serde_json::to_value(&config).expect("serialize config")
+        };
+        assert_eq!(by_key(combined), by_key(rebuilt));
+    }
 
     #[test]
     fn apply_incremental_empty_is_noop() {

@@ -40,7 +40,12 @@ pub(super) struct CoreState {
     /// This keeps every claim, so an IP two namespaces' Pods report is never
     /// attributed to either one.
     pod_ip_namespaces: HashMap<IpAddr, BTreeSet<String>>,
+    /// Append-only through [`Self::push_endpoint_slice`], which keeps
+    /// `endpoint_slice_positions` in step.
     endpoint_slices: Vec<CoreEndpointSlice>,
+    /// Positions in `endpoint_slices` of each backend's slices, in collection
+    /// order, so resolving one backend never walks the whole snapshot.
+    endpoint_slice_positions: HashMap<K8sServiceKey, EndpointSlicePositions>,
     node_localities: HashMap<String, String>,
     node_uids: HashMap<String, String>,
     /// IPs observed Nodes report in `status.addresses`. A Service endpoint on
@@ -55,6 +60,55 @@ pub(super) struct CoreState {
     /// opt-in stays inactive (issue #6108).
     nodes_observed: bool,
     node_waypoints_by_node: HashMap<String, CoreNodeWaypointPod>,
+}
+
+/// Positions of the slices backing one namespaced name, by backend kind: a
+/// core Service and an MCS ServiceImport may share the name.
+#[derive(Debug, Default)]
+struct EndpointSlicePositions {
+    service: Vec<usize>,
+    service_import: Vec<usize>,
+}
+
+impl CoreState {
+    fn push_endpoint_slice(&mut self, slice: CoreEndpointSlice) {
+        let position = self.endpoint_slices.len();
+        let positions = self
+            .endpoint_slice_positions
+            .entry(slice.service_key.clone())
+            .or_default();
+        match slice.backend_kind {
+            EndpointSliceBackendKind::Service => positions.service.push(position),
+            EndpointSliceBackendKind::ServiceImport => positions.service_import.push(position),
+        }
+        self.endpoint_slices.push(slice);
+    }
+
+    /// Positions of the slices backing `key` as `kind`, in collection order.
+    fn endpoint_slice_positions(
+        &self,
+        key: &K8sServiceKey,
+        kind: EndpointSliceBackendKind,
+    ) -> &[usize] {
+        self.endpoint_slice_positions
+            .get(key)
+            .map(|positions| match kind {
+                EndpointSliceBackendKind::Service => positions.service.as_slice(),
+                EndpointSliceBackendKind::ServiceImport => positions.service_import.as_slice(),
+            })
+            .unwrap_or_default()
+    }
+
+    /// The slices backing `key` as `kind`, in collection order.
+    fn endpoint_slices_for<'a>(
+        &'a self,
+        key: &K8sServiceKey,
+        kind: EndpointSliceBackendKind,
+    ) -> impl Iterator<Item = &'a CoreEndpointSlice> + use<'a> {
+        self.endpoint_slice_positions(key, kind)
+            .iter()
+            .filter_map(move |&position| self.endpoint_slices.get(position))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -593,17 +647,6 @@ pub(super) fn finalize(acc: &mut K8sAccumulator, objects: &[&K8sObject]) -> Vec<
     let mut service_keys: Vec<K8sServiceKey> = acc.core.services.keys().cloned().collect();
     service_keys.sort();
 
-    let mut endpoint_slice_indices_by_service: HashMap<K8sServiceKey, Vec<usize>> = HashMap::new();
-    for (index, slice) in acc.core.endpoint_slices.iter().enumerate() {
-        if slice.backend_kind != EndpointSliceBackendKind::Service {
-            continue;
-        }
-        endpoint_slice_indices_by_service
-            .entry(slice.service_key.clone())
-            .or_default()
-            .push(index);
-    }
-
     let mut workload_refs_by_service: HashMap<K8sServiceKey, Vec<String>> = HashMap::new();
     for workload in &acc.mesh.workloads {
         if let Some(key) = K8sServiceKey::new(
@@ -639,10 +682,8 @@ pub(super) fn finalize(acc: &mut K8sAccumulator, objects: &[&K8sObject]) -> Vec<
             let auto_workloads = auto_workloads_for_service(
                 acc,
                 &key,
-                endpoint_slice_indices_by_service
-                    .get(&key)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
+                acc.core
+                    .endpoint_slice_positions(&key, EndpointSliceBackendKind::Service),
                 &mut refused,
                 &mut refused_pods,
             );
@@ -1139,7 +1180,7 @@ fn collect_endpoint_slice(acc: &mut K8sAccumulator, object: &K8sObject) {
         })
         .collect();
 
-    acc.core.endpoint_slices.push(CoreEndpointSlice {
+    acc.core.push_endpoint_slice(CoreEndpointSlice {
         service_key,
         backend_kind,
         guarded_service_key,
@@ -1467,9 +1508,10 @@ pub(super) fn service_endpoint_expansion(
     };
     let mut seen = BTreeSet::new();
     let mut backends = Vec::new();
-    for slice in acc.core.endpoint_slices.iter().filter(|slice| {
-        slice.service_key == service_key && slice.backend_kind == EndpointSliceBackendKind::Service
-    }) {
+    for slice in acc
+        .core
+        .endpoint_slices_for(&service_key, EndpointSliceBackendKind::Service)
+    {
         let target_port = if pinned_cluster_ip {
             controller_slice_endpoint_port(service_port_spec, slice, true)
         } else {
@@ -2134,12 +2176,7 @@ pub(super) fn service_dns_fallback_dial_port(
         .find(|candidate| candidate.port == service_port);
     if let Some(port) = acc
         .core
-        .endpoint_slices
-        .iter()
-        .filter(|slice| {
-            slice.service_key == service_key
-                && slice.backend_kind == EndpointSliceBackendKind::Service
-        })
+        .endpoint_slices_for(&service_key, EndpointSliceBackendKind::Service)
         .find_map(|slice| endpoint_backend_port(service_port_spec, service_port, slice))
     {
         return port;
@@ -2182,11 +2219,11 @@ pub(super) fn endpoint_route_backends_for_service_import(
 
     let mut seen = BTreeSet::new();
     let mut backends = Vec::new();
-    for slice in acc.core.endpoint_slices.iter().filter(|slice| {
-        slice.service_key == service_key
-            && slice.backend_kind == EndpointSliceBackendKind::ServiceImport
-            && slice.import_admitted
-    }) {
+    for slice in acc
+        .core
+        .endpoint_slices_for(&service_key, EndpointSliceBackendKind::ServiceImport)
+        .filter(|slice| slice.import_admitted)
+    {
         let Some(target_port) = service_import_endpoint_port(import_port_name, slice) else {
             continue;
         };
@@ -3323,6 +3360,83 @@ mod tests {
             "reviews".to_string(),
         );
         slice
+    }
+
+    /// Issue #8276: a backend visits its own slices only, and the index
+    /// selects and orders exactly what a walk of the snapshot would.
+    #[test]
+    fn endpoint_slice_index_matches_a_snapshot_walk() {
+        const SERVICES: usize = 50;
+        let mut acc = K8sAccumulator::new(options());
+        let mut collect = |namespace: &str, name: String, labels: &[(&str, String)]| {
+            let mut slice = object("EndpointSlice", namespace, &name, json!({"endpoints": []}));
+            for (label, value) in labels {
+                slice
+                    .metadata
+                    .labels
+                    .insert(label.to_string(), value.clone());
+            }
+            collect_endpoint_slice(&mut acc, &slice);
+        };
+        let service_label = "kubernetes.io/service-name";
+        let import_label = "multicluster.kubernetes.io/service-name";
+        // Two rounds, so each Service's slices are not adjacent.
+        for round in 0..2 {
+            for index in 0..SERVICES {
+                let service = format!("svc-{index}");
+                for namespace in ["default", "other"] {
+                    collect(
+                        namespace,
+                        format!("{service}-{round}"),
+                        &[(service_label, service.clone())],
+                    );
+                }
+                // Both labels: the slice backs the ServiceImport only.
+                collect(
+                    "default",
+                    format!("{service}-import-{round}"),
+                    &[(service_label, service.clone()), (import_label, service)],
+                );
+            }
+        }
+
+        let total = acc.core.endpoint_slices.len();
+        assert_eq!(total, 2 * SERVICES * 3);
+        let mut visited = 0;
+        for namespace in ["default", "other"] {
+            for index in 0..SERVICES {
+                let key = K8sServiceKey::new(namespace, format!("svc-{index}")).expect("key");
+                for kind in [
+                    EndpointSliceBackendKind::Service,
+                    EndpointSliceBackendKind::ServiceImport,
+                ] {
+                    let walked: Vec<&str> = acc
+                        .core
+                        .endpoint_slices
+                        .iter()
+                        .filter(|slice| slice.service_key == key && slice.backend_kind == kind)
+                        .map(|slice| slice.name.as_str())
+                        .collect();
+                    let indexed: Vec<&str> = acc
+                        .core
+                        .endpoint_slices_for(&key, kind)
+                        .map(|slice| slice.name.as_str())
+                        .collect();
+                    assert_eq!(indexed, walked, "{key:?} {kind:?}");
+                    visited += acc.core.endpoint_slice_positions(&key, kind).len();
+                }
+            }
+        }
+        assert_eq!(
+            visited, total,
+            "resolving every backend visits each slice once"
+        );
+        let unknown = K8sServiceKey::new("default", "absent").expect("key");
+        assert!(
+            acc.core
+                .endpoint_slice_positions(&unknown, EndpointSliceBackendKind::Service)
+                .is_empty()
+        );
     }
 
     #[test]

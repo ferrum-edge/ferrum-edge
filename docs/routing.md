@@ -50,7 +50,7 @@ On a cache miss, the router scans the pre-built route table. Routes are organize
 | Tier | Description | Lookup Cost |
 |------|-------------|-------------|
 | **Exact host** | Proxy's `hosts` list contains the request host verbatim | O(1) HashMap lookup |
-| **Wildcard host** | Proxy's `hosts` list contains `*.domain.tld` matching the request host | O(wildcard patterns) linear scan |
+| **Wildcard host** | Proxy's `hosts` list contains `*.domain.tld` matching the request host | For each path match type below: at most one HashMap lookup per distinct length of the wildcard patterns that have a route of that type, and only where the length fits a label boundary of the request host, longest pattern first. Each matching pattern is then searched for the path until one has a route |
 | **Catch-all** | Proxy has empty `hosts` (matches any host) | Direct access |
 
 Within **each** host tier, four path matching strategies are tried in order:
@@ -375,7 +375,7 @@ Both caches are bounded by `FERRUM_ROUTER_CACHE_MAX_ENTRIES` (default `0`, auto-
 | Cache hit (any route type) | O(1) DashMap lookup |
 | Prefix-only deployment (no regex routes) | Regex route-table scan is skipped by `has_regex_routes` |
 | Cache miss, exact path match found | O(1) HashMap lookup within the matched host tier |
-| Cache miss, prefix match found | O(path depth) segment-boundary HashMap walk within the matched host tier |
+| Cache miss, prefix match found | For each host searched (the exact host, each matching wildcard pattern, and the catch-all): at most one HashMap lookup per distinct prefix `listen_path` length configured there, and only where the length ends at a segment boundary of the request path, longest first |
 | Cache miss, regex match found | Prefix/exact checks plus one `RegexSet` pass for the matched host tier; captures run only for the winning regex |
 | Cache miss, no match (404) | O(all routes in all tiers) — negative entry cached for future O(1) |
 | Config reload | Route table, generation, and carried-forward listener admission published as one RequestEpoch; a matching reconcile decision that changes admission advances cache generation |
@@ -457,7 +457,7 @@ receive **403 Forbidden** with body `{"error":"WebSocket Origin not allowed"}` b
 backend dispatch. When `allowed_ws_origins` is **empty** (the default), no Origin check
 runs and any browser origin may upgrade. Entries are literal origins of the form
 `scheme://host[:port]`. The opaque origin `null` and `*` are rejected by Admin API
-create/update (POST/PUT/PATCH proxies, batch, restore), by file-mode loads (startup and
+create/update (`POST /proxies`, `PUT /proxies/{id}`, batch, restore), by file-mode loads (startup and
 SIGHUP reload), and by `ferrum-edge validate` because unrelated sandboxed and local
 documents can all produce `Origin: null`, while `*` is not a wildcard. The validation
 error states empty list = allow all origins. Existing database/CP rows that still
@@ -477,6 +477,7 @@ proxies:
     listen_path: /api
     backend_scheme: https
     backend_host: backend.internal
+    backend_port: 443
     allowed_ws_origins:
       - https://app.example.com
 plugin_configs:

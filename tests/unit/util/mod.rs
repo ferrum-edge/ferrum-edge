@@ -1,4 +1,5 @@
 mod atomic_log_rate_limiter_tests;
+mod bounded_selection_tests;
 mod deserialization_tests;
 mod endpointslice_tests;
 mod http_header_value_tests;

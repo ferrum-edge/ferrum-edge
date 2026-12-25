@@ -5918,6 +5918,97 @@ async fn approval_cache_cap_holds_under_concurrent_inserts() {
     );
 }
 
+/// Issue #8289: a full approval cache is purged only once an entry can have
+/// expired. Live decisions still stay, an existing key is still replaced, and
+/// the cache refills as soon as entries expire.
+#[test]
+fn approval_cache_purges_only_when_an_entry_can_have_expired() {
+    let plugin = make(json!({ "tools": { "deploy": { "action": "deny" } } }));
+    let max = AiToolGovernor::approval_cache_max_entries();
+    let long = std::time::Duration::from_secs(300);
+    let short = std::time::Duration::from_secs(2);
+
+    for index in 0..max - 2 {
+        plugin.cache_approval_for_tests(&format!("live-{index}"), true, long);
+    }
+    let short_lived_at = std::time::Instant::now();
+    plugin.cache_approval_for_tests("short-a", true, short);
+    plugin.cache_approval_for_tests("short-b", true, short);
+    assert_eq!(plugin.approval_cache_len(), max);
+
+    // Full of live decisions: nothing is visited, nothing new is cached.
+    let mut visited = 0;
+    for index in 0..128 {
+        visited += plugin.cache_approval_for_tests(&format!("extra-{index}"), true, long);
+    }
+    // An existing key is replaced, and a longer lifetime for one of the two
+    // short-lived keys must not postpone the purge the other one needs.
+    visited += plugin.cache_approval_for_tests("live-0", false, long);
+    visited += plugin.cache_approval_for_tests("short-b", true, long);
+    if short_lived_at.elapsed() < short {
+        assert_eq!(visited, 0);
+        assert_eq!(plugin.cached_approval_for_tests("extra-0"), None);
+    }
+    assert_eq!(plugin.cached_approval_for_tests("live-0"), Some(false));
+    assert!(plugin.approval_cache_len() <= max);
+
+    // The first insert after the expiry purges and takes the freed place.
+    std::thread::sleep(
+        (short + std::time::Duration::from_millis(50)).saturating_sub(short_lived_at.elapsed()),
+    );
+    plugin.cache_approval_for_tests("refill", true, long);
+    assert_eq!(plugin.cached_approval_for_tests("short-a"), None);
+    assert_eq!(plugin.cached_approval_for_tests("refill"), Some(true));
+    assert_eq!(plugin.approval_cache_len(), max);
+
+    // Every entry left is long-lived, so the next purge is far away again.
+    assert_eq!(plugin.cache_approval_for_tests("later", true, long), 0);
+    assert_eq!(plugin.cached_approval_for_tests("later"), None);
+}
+
+/// Issue #8289: a skipped purge never extends a decision. A cached approval is
+/// asked for again once it expires, though nothing purged it.
+#[tokio::test]
+async fn expired_approval_is_never_reused_without_a_purge() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/approve"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "decision": "allow" })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/approve"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "decision": "deny" })))
+        .mount(&server)
+        .await;
+    let plugin = make(json!({
+        "tools": { "deploy": { "action": "require_approval" } },
+        "approval": {
+            "endpoint_url": format!("{}/approve", server.uri()),
+            "cache_ttl_seconds": 1
+        },
+        "inspect": { "response_tool_calls": true }
+    }));
+    let body = response_with_tool_call("deploy", "{\"n\":1}");
+    let mut ctx = create_test_context();
+    assert_continue(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut json_headers(), &body)
+            .await,
+    );
+    assert_eq!(plugin.approval_cache_len(), 1);
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let mut ctx = create_test_context();
+    assert_reject(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut json_headers(), &body)
+            .await,
+        Some(403),
+    );
+}
+
 /// A buffered `tool_calls[]` whose entries ALL lack `function.name` must not
 /// slide past policy as "no calls": enforce mode fails closed even under
 /// `default_action: deny` with an empty extract.

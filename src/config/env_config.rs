@@ -2664,7 +2664,8 @@ pub struct EnvConfig {
     /// to subscribed Data Planes. When a DP lags behind by more than this many
     /// updates, it receives a full config snapshot instead of the missed deltas.
     /// Higher values trade memory for fewer full-snapshot recoveries under
-    /// high config churn. Default: 128.
+    /// high config churn. Also sizes the payload-free wake-up channel of each
+    /// namespace with an xDS ADS subscription. Default: 128.
     pub cp_broadcast_channel_capacity: usize,
     /// CP namespace scope. Accepts:
     /// - empty / unset — back-compat: CP serves only `FERRUM_NAMESPACE`.
@@ -3656,9 +3657,9 @@ pub struct EnvConfig {
     /// Legal range: [1024, http3_coalesce_max_bytes].
     pub http3_coalesce_min_bytes: usize,
     /// Maximum bytes for the HTTP/3 response streaming coalesce buffer
-    /// (default: 32_768). Used as the `BytesMut::with_capacity` initial
-    /// allocation and as the upper bound that clamps `coalesce_min_bytes`
-    /// at parse time. Higher values reduce reallocations for large-backend
+    /// (default: 32_768). Used as the initial allocation of the frontend
+    /// relay's buffer once chunks have to be merged, and as the upper bound
+    /// that clamps `coalesce_min_bytes` at parse time. Higher values reduce reallocations for large-backend
     /// responses at the cost of per-stream memory. Legal range:
     /// [1024, 1_048_576].
     pub http3_coalesce_max_bytes: usize,

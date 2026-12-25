@@ -404,6 +404,8 @@ struct Scenario {
     /// The waypoint's client write-stall timeout
     /// (`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`).
     http_client_write_timeout_seconds: Option<u64>,
+    /// The waypoint's response size limit (`FERRUM_MAX_RESPONSE_BODY_SIZE_BYTES`).
+    max_response_body_size_bytes: Option<usize>,
     /// Concurrent L7 tunnel semaphore limit (`FERRUM_MAX_CONNECTIONS`; `0` = unbounded).
     max_connections: usize,
     /// Optional second HTTP port on `ratings` (mapping to `backends.ratings.port()`).
@@ -732,13 +734,16 @@ impl Waypoint {
 
     /// Start a waypoint over caller-supplied backends.
     async fn start_with(backends: Backends, scenario: Scenario, client_spiffe: &str) -> Self {
-        let state = build_state_with_dns(
+        let mut state = build_state_with_dns(
             prepared(&backends, &scenario),
             &scenario.dns_overrides,
             scenario.tcp_idle_timeout_seconds,
             scenario.http_client_write_timeout_seconds,
             scenario.max_connections,
         );
+        if let Some(limit) = scenario.max_response_body_size_bytes {
+            state.max_response_body_size_bytes = limit;
+        }
         assert!(
             !state.router_cache.service_waypoint_l7_routes().is_empty(),
             "fixture: the waypoint builds bound-Service partitions"
@@ -2704,6 +2709,269 @@ async fn a_reset_tunnel_is_logged_with_what_ended_it() {
                 "case {index}: {line}"
             );
         }
+    }
+    waypoint.teardown().await;
+}
+
+/// A backend that reads a request head, answers with the first chunk of a
+/// chunked body, and never finishes the body. It closes the connection when
+/// `break_off` fires, or once the gateway has given the request up.
+async fn start_truncating_backend(
+    break_off: Arc<tokio::sync::Notify>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind truncating backend");
+    let addr = listener.local_addr().expect("truncating backend addr");
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let break_off = Arc::clone(&break_off);
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0_u8; 4096];
+                while !head.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    match stream.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\
+                                Content-Type: text/plain\r\n\r\n8\r\nreviews\n\r\n";
+                if stream.write_all(response.as_bytes()).await.is_err() {
+                    return;
+                }
+                let gateway_gave_up =
+                    async { while !matches!(stream.read(&mut buf).await, Ok(0) | Err(_)) {} };
+                tokio::select! {
+                    () = break_off.notified() => {}
+                    () = gateway_gave_up => {}
+                }
+            });
+        }
+    });
+    (addr, handle)
+}
+
+/// A backend that breaks a streamed response off is not the peer's fault: the
+/// tunnel is still reset, but counts as `response_failed`, and the log points
+/// at the backend. The test runs on one thread, so the tunnel's own task logs
+/// into the capture.
+#[tokio::test]
+async fn a_response_the_backend_breaks_off_is_not_an_inner_protocol_error() {
+    const RESET: &str = "ServiceWaypoint L7 HBONE tunnel reset";
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_target(false)
+        .without_time()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let break_off = Arc::new(tokio::sync::Notify::new());
+    let (backend_addr, backend_handle) = start_truncating_backend(Arc::clone(&break_off)).await;
+    let mut backends = start_backends().await;
+    backends.reviews = backend_addr;
+    backends.handles.push(backend_handle);
+    let mut waypoint = Waypoint::start_with(backends, Scenario::default(), CLIENT_SPIFFE).await;
+    let (response, mut send) = waypoint
+        .connect_with(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut recv = response.into_body();
+    let request = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", host("reviews"));
+    send.send_data(Bytes::from(request), false)
+        .expect("send inner request");
+    read_first_chunk_of_pausing_backend(&mut recv).await;
+
+    break_off.notify_one();
+    assert_reset_with_connect_error(&mut recv).await;
+    let metrics = Arc::clone(&waypoint.state.service_waypoint_l7_metrics);
+    wait_until(
+        || {
+            metrics.terminations(ServiceWaypointL7TunnelTermination::ResponseFailed) == 1
+                && waypoint.state.hbone_admission_fence.live_tunnels() == 0
+                && metrics.active_tunnels() == 0
+        },
+        "the response_failed termination and the fence and gauge release",
+    )
+    .await;
+    assert_eq!(
+        metrics.terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError),
+        0,
+        "the peer's inner HTTP was correct"
+    );
+    let lines = logs.lines(RESET);
+    assert!(!lines.is_empty(), "the reset is logged");
+    for line in lines {
+        assert!(line.contains("the backend broke off a response"), "{line}");
+        assert!(line.contains("termination=\"response_failed\""), "{line}");
+    }
+    waypoint.teardown().await;
+}
+
+/// What the peer does while the backend still answers does not take the blame
+/// from a backend that then breaks the response off: neither an upload that is
+/// still open, nor bytes after the request that are not HTTP.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backend_failure_is_not_blamed_on_what_the_peer_sent_meanwhile() {
+    let break_off = Arc::new(tokio::sync::Notify::new());
+    let (backend_addr, backend_handle) = start_truncating_backend(Arc::clone(&break_off)).await;
+    let mut backends = start_backends().await;
+    backends.reviews = backend_addr;
+    backends.handles.push(backend_handle);
+    let mut waypoint = Waypoint::start_with(backends, Scenario::default(), CLIENT_SPIFFE).await;
+    let metrics = Arc::clone(&waypoint.state.service_waypoint_l7_metrics);
+    let open_upload = format!(
+        "POST / HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n",
+        host("reviews")
+    );
+    let get = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", host("reviews"));
+    let cases = [(open_upload, None), (get, Some("\u{16}\u{3}\u{1}\r\n\r\n"))];
+    for (index, (request, pipelined)) in cases.into_iter().enumerate() {
+        let (response, mut send) = waypoint
+            .connect_with(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut recv = response.into_body();
+        send.send_data(Bytes::from(request), false)
+            .expect("send inner request");
+        read_first_chunk_of_pausing_backend(&mut recv).await;
+        if let Some(bytes) = pipelined {
+            send.send_data(Bytes::from(bytes), false)
+                .expect("send the malformed pipelined request");
+            // Let the inner server read it before the backend fails.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        break_off.notify_one();
+        assert_reset_with_connect_error(&mut recv).await;
+        wait_until(
+            || {
+                metrics.terminations(ServiceWaypointL7TunnelTermination::ResponseFailed)
+                    == index as u64 + 1
+            },
+            "the response_failed termination",
+        )
+        .await;
+        assert_eq!(
+            metrics.terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError),
+            0,
+            "case {index}: the backend failed, not the peer"
+        );
+    }
+    waypoint.teardown().await;
+}
+
+/// A response the gateway cuts at its size limit is logged as that. The test
+/// runs on one thread, so the tunnel's own task logs into the capture.
+#[tokio::test]
+async fn a_response_cut_at_the_size_limit_is_logged_as_too_large() {
+    let logs = CapturedLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_target(false)
+        .without_time()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // 8 bytes, then 6 more than the limit has room for.
+    let (pausing_addr, pausing_handle) = start_pausing_backend(Duration::from_millis(300)).await;
+    let mut backends = start_backends().await;
+    backends.reviews = pausing_addr;
+    backends.handles.push(pausing_handle);
+    let mut waypoint = Waypoint::start_with(
+        backends,
+        Scenario {
+            max_response_body_size_bytes: Some(10),
+            ..Scenario::default()
+        },
+        CLIENT_SPIFFE,
+    )
+    .await;
+    let (response, mut send) = waypoint
+        .connect_with(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut recv = response.into_body();
+    let request = format!("GET / HTTP/1.1\r\nHost: {}\r\n\r\n", host("reviews"));
+    send.send_data(Bytes::from(request), false)
+        .expect("send inner request");
+    assert_reset_with_connect_error(&mut recv).await;
+    let metrics = Arc::clone(&waypoint.state.service_waypoint_l7_metrics);
+    wait_until(
+        || metrics.terminations(ServiceWaypointL7TunnelTermination::ResponseFailed) == 1,
+        "the response_failed termination",
+    )
+    .await;
+    let lines = logs.lines("ServiceWaypoint L7 HBONE tunnel reset");
+    assert!(!lines.is_empty(), "the reset is logged");
+    for line in lines {
+        assert!(
+            line.contains("error_kind=\"response_body_too_large\""),
+            "{line}"
+        );
+    }
+    waypoint.teardown().await;
+}
+
+/// A peer that breaks its upload off while the response streams makes the
+/// backend request, and with it the response body, fail. hyper reports the
+/// same kind of error as for a broken backend, but the peer caused it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_the_peer_breaks_off_mid_response_stays_an_inner_protocol_error() {
+    // Never fired: the backend closes only after the gateway gave up.
+    let break_off = Arc::new(tokio::sync::Notify::new());
+    let (backend_addr, backend_handle) = start_truncating_backend(break_off).await;
+    let mut backends = start_backends().await;
+    backends.reviews = backend_addr;
+    backends.handles.push(backend_handle);
+    let mut waypoint = Waypoint::start_with(backends, Scenario::default(), CLIENT_SPIFFE).await;
+    let metrics = Arc::clone(&waypoint.state.service_waypoint_l7_metrics);
+    // The tunnel closes inside the chunked upload, the next chunk size is not
+    // a number, or a trailer line is not a field.
+    let endings = [None, Some("Z\r\n"), Some("0\r\nBadTrailer\r\n\r\n")];
+    for (index, bad_chunk) in endings.into_iter().enumerate() {
+        let (response, mut send) = waypoint
+            .connect_with(&format!("{}:{SERVICE_PORT}", host("reviews")), &[])
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut recv = response.into_body();
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nwiki\r\n",
+            host("reviews")
+        );
+        send.send_data(Bytes::from(request), false)
+            .expect("send the start of the upload");
+        read_first_chunk_of_pausing_backend(&mut recv).await;
+
+        match bad_chunk {
+            None => send.send_data(Bytes::new(), true),
+            Some(bytes) => send.send_data(Bytes::from(bytes), false),
+        }
+        .expect("break the upload off");
+        assert_reset_with_connect_error(&mut recv).await;
+        wait_until(
+            || {
+                metrics.terminations(ServiceWaypointL7TunnelTermination::InnerProtocolError)
+                    == index as u64 + 1
+            },
+            "the inner protocol error termination",
+        )
+        .await;
+        assert_eq!(
+            metrics.terminations(ServiceWaypointL7TunnelTermination::ResponseFailed),
+            0,
+            "case {index}: the backend did not fail"
+        );
     }
     waypoint.teardown().await;
 }

@@ -26,7 +26,8 @@
 
 use crate::config::db_backend::{
     ConditionalNamespaceRestore, ConditionalNamespaceSnapshot, GatewayTrustBundleRevisionConflict,
-    NamespacePreconditionFailed, PluginAssociationPreconditionFailed,
+    NamespacePreconditionFailed, PluginAssociationPreconditionFailed, RouteKey, UniqueValue,
+    route_key_groups,
 };
 use crate::config::db_backend::{
     ConsumerQuarantineTracker, consumer_change_requires_authoritative_reload,
@@ -488,6 +489,13 @@ fn demote_row_decode_rejection(error: anyhow::Error) -> anyhow::Error {
         Ok(rejection) => anyhow::Error::msg(rejection.reason),
         Err(error) => error,
     }
+}
+
+/// The JSON text columns of one `consumers` row.
+struct ConsumerJsonColumns {
+    labels: String,
+    credentials: String,
+    acl_groups: String,
 }
 
 struct PluginConfigRef {
@@ -2016,21 +2024,47 @@ impl DatabaseStore {
         Ok(())
     }
 
+    /// `INSERT INTO {target} VALUES (...), (...)` for `rows` rows of `columns`
+    /// placeholders. `target` is a table and column list from a literal.
+    fn multi_row_insert_sql(&self, target: &'static str, columns: usize, rows: usize) -> FerrumSql {
+        let row = format!("({})", vec!["?"; columns].join(", "));
+        self.q(&format!(
+            "INSERT INTO {target} VALUES {}",
+            vec![row.as_str(); rows].join(", ")
+        ))
+    }
+
+    /// Insert the credential index rows of `consumers`, in consumer order.
     async fn insert_consumer_credential_index_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-        consumer: &Consumer,
+        consumers: &[Consumer],
     ) -> Result<(), anyhow::Error> {
-        let sql = self.q("INSERT INTO consumer_credential_index \
-             (namespace, credential_type, credential_hash, consumer_id) VALUES (?, ?, ?, ?)");
-        for entry in consumer_credential_index_entries(consumer) {
-            sqlx::query(&sql)
-                .bind(&consumer.namespace)
-                .bind(entry.credential_type)
-                .bind(&entry.credential_hash)
-                .bind(&consumer.id)
-                .execute(&mut **tx)
-                .await?;
+        const COLUMNS: usize = 4;
+        let rows: Vec<_> = consumers
+            .iter()
+            .flat_map(|consumer| {
+                consumer_credential_index_entries(consumer)
+                    .into_iter()
+                    .map(move |entry| (consumer, entry))
+            })
+            .collect();
+        for chunk in rows.chunks(Self::MULTI_ROW_INSERT_MAX_BINDS / COLUMNS) {
+            let sql = self.multi_row_insert_sql(
+                "consumer_credential_index \
+                 (namespace, credential_type, credential_hash, consumer_id)",
+                COLUMNS,
+                chunk.len(),
+            );
+            let mut query = sqlx::query(&sql);
+            for (consumer, entry) in chunk {
+                query = query
+                    .bind(&consumer.namespace)
+                    .bind(entry.credential_type)
+                    .bind(&entry.credential_hash)
+                    .bind(&consumer.id);
+            }
+            query.execute(&mut **tx).await?;
         }
         Ok(())
     }
@@ -2051,7 +2085,7 @@ impl DatabaseStore {
         Ok(())
     }
 
-    /// Insert one `consumer_identity_index` row per identity value the
+    /// Insert one `consumer_identity_index` row per identity value each
     /// consumer claims (issue #2121). The table's composite
     /// `PRIMARY KEY (namespace, identity_value)` is the persistence-level
     /// cross-field collision guard: a violation here means another consumer in
@@ -2061,19 +2095,34 @@ impl DatabaseStore {
     async fn insert_consumer_identity_index_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
-        consumer: &Consumer,
+        consumers: &[Consumer],
     ) -> Result<(), anyhow::Error> {
-        let sql = self.q("INSERT INTO consumer_identity_index \
-             (namespace, identity_value, consumer_id, created_at) VALUES (?, ?, ?, ?)");
+        const COLUMNS: usize = 4;
         let created_at = crate::time_compat::UtcTimestamp::now().to_rfc3339();
-        for value in consumer_identity_values(consumer) {
-            sqlx::query(&sql)
-                .bind(&consumer.namespace)
-                .bind(value)
-                .bind(&consumer.id)
-                .bind(&created_at)
-                .execute(&mut **tx)
-                .await?;
+        let rows: Vec<_> = consumers
+            .iter()
+            .flat_map(|consumer| {
+                consumer_identity_values(consumer)
+                    .into_iter()
+                    .map(move |value| (consumer, value))
+            })
+            .collect();
+        for chunk in rows.chunks(Self::MULTI_ROW_INSERT_MAX_BINDS / COLUMNS) {
+            let sql = self.multi_row_insert_sql(
+                "consumer_identity_index \
+                 (namespace, identity_value, consumer_id, created_at)",
+                COLUMNS,
+                chunk.len(),
+            );
+            let mut query = sqlx::query(&sql);
+            for (consumer, value) in chunk {
+                query = query
+                    .bind(&consumer.namespace)
+                    .bind(*value)
+                    .bind(&consumer.id)
+                    .bind(&created_at);
+            }
+            query.execute(&mut **tx).await?;
         }
         Ok(())
     }
@@ -2979,7 +3028,6 @@ impl DatabaseStore {
             !quarantined.is_empty() || !hmac_quarantined.is_empty() || !jwt_quarantined.is_empty();
 
         ValidationPipeline::new(&mut config)
-            .resolve_upstream_tls()
             .validate_all_fields_with_ip_policy(
                 self.cert_expiry_warning_days,
                 &self.backend_allow_ips,
@@ -4988,12 +5036,12 @@ impl DatabaseStore {
         .bind(consumer.updated_at.to_rfc3339())
         .execute(&mut *tx)
         .await?;
-        self.insert_consumer_credential_index_tx(&mut tx, consumer)
+        self.insert_consumer_credential_index_tx(&mut tx, std::slice::from_ref(consumer))
             .await?;
         // Identity rows ride the same transaction as the consumer INSERT: a
         // cross-field identity collision aborts the whole create via the
         // consumer_identity_index PK (mapped to HTTP 409 by the admin layer).
-        self.insert_consumer_identity_index_tx(&mut tx, consumer)
+        self.insert_consumer_identity_index_tx(&mut tx, std::slice::from_ref(consumer))
             .await?;
         self.validate_mtls_dns_admission_tx(&mut tx, &consumer.namespace)
             .await?;
@@ -5083,9 +5131,9 @@ impl DatabaseStore {
         .bind(&consumer.namespace)
         .execute(&mut *tx)
         .await?;
-        self.insert_consumer_credential_index_tx(&mut tx, consumer)
+        self.insert_consumer_credential_index_tx(&mut tx, std::slice::from_ref(consumer))
             .await?;
-        self.insert_consumer_identity_index_tx(&mut tx, consumer)
+        self.insert_consumer_identity_index_tx(&mut tx, std::slice::from_ref(consumer))
             .await?;
         self.validate_mtls_dns_admission_tx(&mut tx, &consumer.namespace)
             .await?;
@@ -5619,6 +5667,20 @@ impl DatabaseStore {
         };
         self.check_slow_query("get_plugin_config", start);
         result
+    }
+
+    /// [`Self::get_plugin_config`] for a set of ids, on the same primary pool.
+    pub async fn get_plugin_configs_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<PluginConfig>, anyhow::Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.pool().acquire().await?;
+        self.load_plugin_configs_by_ids(&mut conn, namespace, ids)
+            .await
     }
 
     // ---- Upstream CRUD ----
@@ -7321,6 +7383,118 @@ impl DatabaseStore {
         result
     }
 
+    /// [`Self::get_upstream`] for a set of ids, on the same primary pool.
+    pub async fn get_upstreams_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<Upstream>, anyhow::Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.pool().acquire().await?;
+        let rows = self
+            .load_rows_by_ids(
+                &mut conn,
+                "upstreams",
+                namespace,
+                ids,
+                "get_upstreams_by_ids",
+            )
+            .await?;
+        rows.iter().map(row_to_upstream).collect()
+    }
+
+    /// See [`DatabaseBackend::any_value_stored`]. Reads the primary pool, like
+    /// the point checks.
+    pub async fn any_value_stored(
+        &self,
+        namespace: &str,
+        kind: UniqueValue,
+        values: &[String],
+    ) -> Result<bool, anyhow::Error> {
+        let start = Instant::now();
+        let (source, column) = match kind {
+            UniqueValue::ConsumerIdentity => ("consumer_identity_index WHERE", "identity_value"),
+            UniqueValue::KeyauthKey => (
+                "consumer_credential_index WHERE credential_type = 'keyauth' AND",
+                "credential_hash",
+            ),
+            UniqueValue::MtlsIdentity => (
+                "consumer_credential_index WHERE credential_type = 'mtls_auth' AND",
+                "credential_hash",
+            ),
+            UniqueValue::ProxyName => ("proxies WHERE", "name"),
+            UniqueValue::UpstreamName => ("upstreams WHERE", "name"),
+        };
+        for chunk in values.chunks(Self::ASSOCIATION_LOOKUP_CHUNK_SIZE) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = self.q(&format!(
+                "SELECT {column} FROM {source} namespace = ? \
+                 AND {column} IN ({placeholders}) LIMIT 1"
+            ));
+            let mut query = sqlx::query(&sql).bind(namespace);
+            for value in chunk {
+                query = query.bind(match kind {
+                    UniqueValue::KeyauthKey => credential_value_hash(value),
+                    UniqueValue::MtlsIdentity => {
+                        credential_value_hash(canonical_mtls_identity(value))
+                    }
+                    _ => value.clone(),
+                });
+            }
+            if query.fetch_optional(&self.pool()).await?.is_some() {
+                self.check_slow_query("any_value_stored", start);
+                return Ok(true);
+            }
+        }
+        self.check_slow_query("any_value_stored", start);
+        Ok(false)
+    }
+
+    /// See [`DatabaseBackend::stored_route_keys`]. The predicates are those of
+    /// `listen_path_candidate_sql`, with `IN` for `=`.
+    pub async fn stored_route_keys(
+        &self,
+        namespace: &str,
+        keys: &[RouteKey],
+    ) -> Result<HashSet<RouteKey>, anyhow::Error> {
+        let start = Instant::now();
+        let filter = |column: &str, values: usize| {
+            if values == 0 {
+                format!("{column} IS NULL")
+            } else {
+                format!("{column} IN ({})", vec!["?"; values].join(", "))
+            }
+        };
+        let mut stored = HashSet::new();
+        for (ports, paths) in route_key_groups(keys) {
+            let port_filter = filter("listen_port", ports.len());
+            let path_filter = filter("listen_path", paths.len());
+            let sql = self.q(&format!(
+                "SELECT DISTINCT listen_port, listen_path FROM proxies WHERE namespace = ? \
+                 AND backend_scheme NOT IN ('tcp', 'tcps', 'udp', 'dtls') \
+                 AND {port_filter} AND {path_filter}"
+            ));
+            let mut query = sqlx::query(&sql).bind(namespace);
+            for port in ports {
+                query = query.bind(i32::from(port));
+            }
+            for path in paths {
+                query = query.bind(path);
+            }
+            for row in &query.fetch_all(&self.pool()).await? {
+                let port = row
+                    .try_get::<Option<i32>, _>("listen_port")?
+                    .map(|port| port_from_column(port, "listen_port"))
+                    .transpose()?;
+                stored.insert((port, optional_utf8_text_column(row, "listen_path")?));
+            }
+        }
+        self.check_slow_query("stored_route_keys", start);
+        Ok(stored)
+    }
+
     /// Check if a proxy's (hosts, listen_path) combination is unique.
     ///
     /// See `DatabaseBackend::check_listen_path_unique` for the full conflict
@@ -8166,13 +8340,13 @@ impl DatabaseStore {
 
     async fn load_plugin_configs_by_ids(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        conn: &mut sqlx::AnyConnection,
         namespace: &str,
         ids: &[String],
     ) -> Result<Vec<PluginConfig>, anyhow::Error> {
         let rows = self
             .load_rows_by_ids(
-                tx,
+                conn,
                 "plugin_configs",
                 namespace,
                 ids,
@@ -8208,7 +8382,7 @@ impl DatabaseStore {
 
     async fn load_rows_by_ids(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        conn: &mut sqlx::AnyConnection,
         table: &'static str,
         namespace: &str,
         ids: &[String],
@@ -8231,7 +8405,7 @@ impl DatabaseStore {
             for id in chunk {
                 query = query.bind(id);
             }
-            rows.extend(query.fetch_all(&mut **tx).await?);
+            rows.extend(query.fetch_all(&mut *conn).await?);
         }
         self.check_slow_query(operation, start);
         Ok(rows)
@@ -8317,26 +8491,55 @@ impl DatabaseStore {
         resource_id: &str,
         operation: &str,
     ) -> Result<(), anyhow::Error> {
-        sqlx::query(self.q("INSERT INTO config_changes \
-             (namespace, resource_type, resource_id, operation, created_at) \
-             VALUES (?, ?, ?, ?, ?)"))
-        .bind(namespace)
-        .bind(resource_type)
-        .bind(resource_id)
-        .bind(operation)
-        .bind(crate::time_compat::UtcTimestamp::now().to_rfc3339())
-        .execute(&mut **tx)
-        .await?;
+        self.insert_config_change_rows_tx(tx, resource_type, operation, &[(namespace, resource_id)])
+            .await
+    }
+
+    /// [`Self::insert_config_change_row_tx`] for several `(namespace,
+    /// resource_id)` pairs, under the same lock requirement. Rows take their
+    /// sequence in slice order.
+    async fn insert_config_change_rows_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        resource_type: &str,
+        operation: &str,
+        resources: &[(&str, &str)],
+    ) -> Result<(), anyhow::Error> {
+        const COLUMNS: usize = 5;
+        let created_at = crate::time_compat::UtcTimestamp::now().to_rfc3339();
+        let mut rows_by_namespace: BTreeMap<&str, i64> = BTreeMap::new();
+        for chunk in resources.chunks(Self::MULTI_ROW_INSERT_MAX_BINDS / COLUMNS) {
+            let sql = self.multi_row_insert_sql(
+                "config_changes \
+                 (namespace, resource_type, resource_id, operation, created_at)",
+                COLUMNS,
+                chunk.len(),
+            );
+            let mut query = sqlx::query(&sql);
+            for (namespace, resource_id) in chunk {
+                query = query
+                    .bind(*namespace)
+                    .bind(resource_type)
+                    .bind(*resource_id)
+                    .bind(operation)
+                    .bind(&created_at);
+                *rows_by_namespace.entry(*namespace).or_default() += 1;
+            }
+            query.execute(&mut **tx).await?;
+        }
         // Track per-namespace change volume on the already-locked sequence
         // row so compaction cadence does not depend on global sequence
         // divisibility (which breaks under alternating namespaces, batches, or
         // multi-primary auto_increment_increment).
-        sqlx::query(self.q("UPDATE config_change_locks \
-             SET changes_since_compaction = changes_since_compaction + 1 \
-             WHERE lock_name = ?"))
-        .bind(namespace)
-        .execute(&mut **tx)
-        .await?;
+        for (namespace, rows) in rows_by_namespace {
+            sqlx::query(self.q("UPDATE config_change_locks \
+                 SET changes_since_compaction = changes_since_compaction + ? \
+                 WHERE lock_name = ?"))
+            .bind(rows)
+            .bind(namespace)
+            .execute(&mut **tx)
+            .await?;
+        }
         Ok(())
     }
 
@@ -8612,6 +8815,13 @@ impl DatabaseStore {
     /// Keeps transaction WAL/redo log size manageable and reduces lock hold time.
     const BATCH_CHUNK_SIZE: usize = 1000;
     const ASSOCIATION_LOOKUP_CHUNK_SIZE: usize = 500;
+    /// Bind parameters per multi-row `INSERT`. Below every supported engine's
+    /// limit, including the 999 of older SQLite builds.
+    const MULTI_ROW_INSERT_MAX_BINDS: usize = 900;
+    /// Bound bytes per multi-row consumer `INSERT`, so grouping rows stays well
+    /// below a small MySQL `max_allowed_packet`. A single larger consumer
+    /// still goes out alone, as it always has.
+    const MULTI_ROW_INSERT_MAX_BYTES: usize = 256 * 1024;
     /// Ids per ordered policy-neighborhood read. One statement orders the
     /// whole neighborhood by the database's collation, like the full load;
     /// beyond this many ids the chunks are each ordered. Stays under SQLite's
@@ -9015,39 +9225,86 @@ impl DatabaseStore {
         consumers: &[Consumer],
         touched_namespaces: &mut HashSet<String>,
     ) -> Result<(), anyhow::Error> {
-        let sql = self.q("INSERT INTO consumers (labels, id, namespace, username, custom_id, credentials, acl_groups, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        let mut remaining = consumers;
+        while !remaining.is_empty() {
+            let (rows, serialized) = Self::next_consumer_insert_group(remaining)?;
+            let (group, rest) = remaining.split_at(rows);
+            remaining = rest;
 
-        for consumer in consumers {
-            let creds_json = serde_json::to_string(&consumer.credentials)?;
-            let acl_groups_json = serde_json::to_string(&consumer.acl_groups)?;
-            sqlx::query(&sql)
-                .bind(serde_json::to_string(&consumer.labels)?)
-                .bind(&consumer.id)
-                .bind(&consumer.namespace)
-                .bind(&consumer.username)
-                .bind(&consumer.custom_id)
-                .bind(&creds_json)
-                .bind(&acl_groups_json)
-                .bind(consumer.created_at.to_rfc3339())
-                .bind(consumer.updated_at.to_rfc3339())
-                .execute(&mut **tx)
+            let sql = self.multi_row_insert_sql(
+                "consumers (labels, id, namespace, username, custom_id, credentials, acl_groups, created_at, updated_at)",
+                Self::CONSUMER_INSERT_COLUMNS,
+                rows,
+            );
+            let mut query = sqlx::query(&sql);
+            for (consumer, json) in group.iter().zip(&serialized) {
+                query = query
+                    .bind(&json.labels)
+                    .bind(&consumer.id)
+                    .bind(&consumer.namespace)
+                    .bind(&consumer.username)
+                    .bind(&consumer.custom_id)
+                    .bind(&json.credentials)
+                    .bind(&json.acl_groups)
+                    .bind(consumer.created_at.to_rfc3339())
+                    .bind(consumer.updated_at.to_rfc3339());
+            }
+            query.execute(&mut **tx).await?;
+            self.insert_consumer_credential_index_tx(&mut *tx, group)
                 .await?;
-            self.insert_consumer_credential_index_tx(&mut *tx, consumer)
+            self.insert_consumer_identity_index_tx(&mut *tx, group)
                 .await?;
-            self.insert_consumer_identity_index_tx(&mut *tx, consumer)
+            let changes: Vec<(&str, &str)> = group
+                .iter()
+                .map(|consumer| (consumer.namespace.as_str(), consumer.id.as_str()))
+                .collect();
+            self.insert_config_change_rows_tx(&mut *tx, "consumer", "upsert", &changes)
                 .await?;
-            self.insert_config_change_row_tx(
-                &mut *tx,
-                &consumer.namespace,
-                "consumer",
-                &consumer.id,
-                "upsert",
-            )
-            .await?;
-            touched_namespaces.insert(consumer.namespace.clone());
+            for consumer in group {
+                if !touched_namespaces.contains(&consumer.namespace) {
+                    touched_namespaces.insert(consumer.namespace.clone());
+                }
+            }
         }
 
         Ok(())
+    }
+
+    const CONSUMER_INSERT_COLUMNS: usize = 9;
+
+    /// How many consumers at the front of the non-empty `consumers` share the
+    /// next multi-row insert, with their serialized JSON columns. Every value
+    /// the row binds counts toward the byte limit.
+    fn next_consumer_insert_group(
+        consumers: &[Consumer],
+    ) -> Result<(usize, Vec<ConsumerJsonColumns>), anyhow::Error> {
+        /// Two RFC 3339 timestamps with nanoseconds and offset.
+        const TIMESTAMP_BYTES: usize = 2 * 35;
+        let mut serialized = Vec::new();
+        let mut bytes = 0usize;
+        for consumer in consumers
+            .iter()
+            .take(Self::MULTI_ROW_INSERT_MAX_BINDS / Self::CONSUMER_INSERT_COLUMNS)
+        {
+            let json = ConsumerJsonColumns {
+                labels: serde_json::to_string(&consumer.labels)?,
+                credentials: serde_json::to_string(&consumer.credentials)?,
+                acl_groups: serde_json::to_string(&consumer.acl_groups)?,
+            };
+            bytes += json.labels.len()
+                + json.credentials.len()
+                + json.acl_groups.len()
+                + consumer.id.len()
+                + consumer.namespace.len()
+                + consumer.username.len()
+                + consumer.custom_id.as_ref().map_or(0, String::len)
+                + TIMESTAMP_BYTES;
+            if !serialized.is_empty() && bytes > Self::MULTI_ROW_INSERT_MAX_BYTES {
+                break;
+            }
+            serialized.push(json);
+        }
+        Ok((serialized.len(), serialized))
     }
 
     /// Batch-create multiple plugin configs. Graph-aware batches stay in one
@@ -14291,6 +14548,14 @@ impl DatabaseBackend for DatabaseStore {
         DatabaseStore::get_plugin_config(self, namespace, id).await
     }
 
+    async fn get_plugin_configs_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<PluginConfig>, anyhow::Error> {
+        DatabaseStore::get_plugin_configs_by_ids(self, namespace, ids).await
+    }
+
     async fn list_plugin_configs_paginated(
         &self,
         namespace: &str,
@@ -14319,6 +14584,31 @@ impl DatabaseBackend for DatabaseStore {
         id: &str,
     ) -> Result<Option<Upstream>, anyhow::Error> {
         DatabaseStore::get_upstream(self, namespace, id).await
+    }
+
+    async fn get_upstreams_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<Upstream>, anyhow::Error> {
+        DatabaseStore::get_upstreams_by_ids(self, namespace, ids).await
+    }
+
+    async fn any_value_stored(
+        &self,
+        namespace: &str,
+        kind: UniqueValue,
+        values: &[String],
+    ) -> Result<bool, anyhow::Error> {
+        DatabaseStore::any_value_stored(self, namespace, kind, values).await
+    }
+
+    async fn stored_route_keys(
+        &self,
+        namespace: &str,
+        keys: &[RouteKey],
+    ) -> Result<HashSet<RouteKey>, anyhow::Error> {
+        DatabaseStore::stored_route_keys(self, namespace, keys).await
     }
 
     async fn cleanup_orphaned_upstream(

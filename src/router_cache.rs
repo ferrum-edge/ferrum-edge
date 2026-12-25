@@ -25,6 +25,7 @@ use tracing::{debug, warn};
 use crate::config::config_pattern;
 use crate::config::types::{GatewayConfig, Proxy, Upstream, wildcard_matches};
 use crate::proxy::gateway_listener::{GatewayListenerAdmissionBasis, GatewayListenerIdentity};
+use crate::proxy::websocket_origin::WebSocketOriginIndex;
 
 thread_local! {
     /// Thread-local buffer for router cache key construction.
@@ -257,17 +258,20 @@ struct IndexedExactPathRoutes {
     path_index: HashMap<String, Vec<PortScopedProxy>>,
 }
 
-/// A collection of prefix routes with both sorted Vec (for fallback) and
-/// HashMap index (for O(path_depth) lookup instead of O(n_routes) linear scan).
+/// A collection of prefix routes with a HashMap index, so a lookup never scans
+/// the routes linearly.
 ///
-/// The HashMap maps each listen_path to its candidate proxies, enabling rapid
-/// longest-prefix matching by walking the request path backwards through
-/// segment boundaries. Port-scoped siblings share a path key and are filtered
-/// at lookup time.
+/// The HashMap maps each listen_path to its candidate proxies. Longest-prefix
+/// matching probes it only with the request-path prefixes that end at a
+/// segment boundary and have the length of a configured listen_path.
+/// Port-scoped siblings share a path key and are filtered at lookup time.
 struct IndexedPrefixRoutes {
-    /// Maps listen_path → candidate proxies for O(1) exact-match and O(depth)
-    /// prefix lookups, with port-aware selection among siblings.
+    /// Maps listen_path → candidate proxies, with port-aware selection among
+    /// siblings.
     path_index: HashMap<String, Vec<PortScopedProxy>>,
+    /// The distinct byte lengths of the `path_index` keys, longest first.
+    /// Derived from the finished index in `from_entries`, the only constructor.
+    path_lengths: Vec<usize>,
 }
 
 /// A pre-compiled regex route entry.
@@ -317,11 +321,74 @@ impl IndexedRegexRoutes {
     }
 }
 
+/// Wildcard hosts of one path tier, indexed by the suffix below `*.`.
+///
+/// Selects exactly the patterns that [`wildcard_matches`] accepts, in
+/// descending pattern length. A host has only one suffix of a given length, so
+/// at most one pattern of each length can match and the order is total.
+struct WildcardHostIndex<T> {
+    /// `example.com` for the pattern `*.example.com` → the pattern's routes.
+    by_suffix: HashMap<String, T>,
+    /// The distinct byte lengths of the `by_suffix` keys, longest first. It
+    /// bounds the probes for one host, however many labels a client sends.
+    suffix_lengths: Vec<usize>,
+}
+
+impl<T> WildcardHostIndex<T> {
+    /// Build from `*.`-prefixed patterns. The route table builder puts only
+    /// such hosts in a wildcard tier.
+    fn new(patterns: impl IntoIterator<Item = (String, T)>) -> Self {
+        let by_suffix: HashMap<String, T> = patterns
+            .into_iter()
+            .filter_map(|(pattern, routes)| {
+                let suffix = pattern.strip_prefix("*.")?;
+                Some((suffix.to_string(), routes))
+            })
+            .collect();
+        let suffix_lengths = distinct_lengths_descending(by_suffix.keys());
+        Self {
+            by_suffix,
+            suffix_lengths,
+        }
+    }
+
+    /// The routes of every pattern that matches `host`, most specific first.
+    /// The caller moves on to the next one when a pattern has no route for the
+    /// request path, listener, or mesh direction.
+    fn matches<'a>(&'a self, host: &'a str) -> impl Iterator<Item = &'a T> {
+        self.suffix_lengths.iter().filter_map(move |&suffix_len| {
+            // The suffix must follow a dot that itself follows at least one
+            // byte: neither `example.com` nor `.example.com` is below
+            // `example.com`. The byte after an ASCII dot is always a
+            // character boundary.
+            let dot = host.len().checked_sub(suffix_len)?.checked_sub(1)?;
+            if dot == 0 || host.as_bytes()[dot] != b'.' {
+                return None;
+            }
+            self.by_suffix.get(host.get(dot + 1..)?)
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_suffix.is_empty()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &T> {
+        self.by_suffix.values()
+    }
+}
+
+/// The distinct byte lengths of `keys`, longest first.
+fn distinct_lengths_descending<'a>(keys: impl Iterator<Item = &'a String>) -> Vec<usize> {
+    let lengths: BTreeSet<usize> = keys.map(String::len).collect();
+    lengths.into_iter().rev().collect()
+}
+
 /// Pre-computed host-based route index.
 ///
 /// Routes are partitioned into three tiers searched in priority order:
 /// 1. Exact host match (HashMap O(1) lookup)
-/// 2. Wildcard host match (linear scan of wildcard patterns — typically very few)
+/// 2. Wildcard host match ([`WildcardHostIndex`], most specific pattern first)
 /// 3. Catch-all (proxies with empty `hosts`)
 ///
 /// Within each tier the order is:
@@ -338,10 +405,9 @@ pub(crate) struct HostRouteTable {
     /// Exact host → indexed prefix route entries (longest listen_path first + HashMap index).
     exact_hosts: HashMap<String, IndexedPrefixRoutes>,
     /// Wildcard host → literal exact-path route entries.
-    wildcard_hosts_exact_paths: Vec<(String, IndexedExactPathRoutes)>,
-    /// Wildcard suffix entries, e.g., ("*.example.com", routes).
-    /// Sorted by pattern length descending so more-specific wildcards match first.
-    wildcard_hosts: Vec<(String, IndexedPrefixRoutes)>,
+    wildcard_hosts_exact_paths: WildcardHostIndex<IndexedExactPathRoutes>,
+    /// Wildcard host → indexed prefix route entries.
+    wildcard_hosts: WildcardHostIndex<IndexedPrefixRoutes>,
     /// Catch-all literal exact-path routes (proxies with empty `hosts`).
     catch_all_exact_paths: IndexedExactPathRoutes,
     /// Catch-all prefix routes (proxies with empty `hosts`) with HashMap index.
@@ -349,15 +415,15 @@ pub(crate) struct HostRouteTable {
     /// Exact host → indexed regex route entries (RegexSet + individual patterns).
     exact_hosts_regex: HashMap<String, IndexedRegexRoutes>,
     /// Wildcard host → indexed regex route entries.
-    wildcard_hosts_regex: Vec<(String, IndexedRegexRoutes)>,
+    wildcard_hosts_regex: WildcardHostIndex<IndexedRegexRoutes>,
     /// Catch-all regex routes with RegexSet index.
     catch_all_regex: IndexedRegexRoutes,
     /// Exact host → host-only proxies (`listen_path.is_none()`). Fallback when
     /// no prefix or regex route matches the request path under `host`.
     /// Multiple entries share a host when port-scoped to distinct listeners.
     exact_hosts_host_only: HashMap<String, Vec<PortScopedProxy>>,
-    /// Wildcard host → host-only proxies. Sorted by pattern length descending.
-    wildcard_hosts_host_only: Vec<(String, Vec<PortScopedProxy>)>,
+    /// Wildcard host → host-only proxies.
+    wildcard_hosts_host_only: WildcardHostIndex<Vec<PortScopedProxy>>,
     /// Pre-computed flag: true if any exact-path routes exist.
     has_exact_path_routes: bool,
     /// Pre-computed flag: true if any regex routes exist (skip regex path entirely when false).
@@ -446,6 +512,9 @@ pub(crate) struct HostRouteTable {
     /// L7 routes it partitions are kept out of every tier above: they are
     /// reachable only through their bound Service's partition.
     service_waypoint_l7: Arc<crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes>,
+    /// Normalized `allowed_ws_origins` of every proxy that restricts WebSocket
+    /// origins, so an upgrade does not parse the configured list.
+    websocket_origins: WebSocketOriginIndex,
 }
 
 /// Gateway listener routing admission for one exact request/config generation.
@@ -881,6 +950,12 @@ pub(crate) enum MeshOutboundPortSelectError {
 }
 
 impl HostRouteTable {
+    /// The `allowed_ws_origins` check for a WebSocket upgrade on `proxy`, which
+    /// restricts origins (the caller skips an empty list).
+    pub(crate) fn websocket_origin_allowed(&self, proxy: &Proxy, origin: &str) -> bool {
+        self.websocket_origins.allows(proxy, origin)
+    }
+
     /// This generation's ServiceWaypoint L7 target index and per-bound-Service
     /// route partitions (issues #7500, #7501). Empty outside a
     /// ServiceWaypoint. Read from the request epoch, so the outer `CONNECT`
@@ -2264,38 +2339,33 @@ impl RouterCache {
 
             // 2. Wildcard host match — exact path, prefix, regex, then host-only
             if table.has_exact_path_routes {
-                for (pattern, routes) in &table.wildcard_hosts_exact_paths {
-                    if wildcard_matches(pattern, host)
-                        && let Some(route_match) =
-                            find_exact_path_match_indexed(routes, path, port_ctx)
-                                .filter(|rm| admit(rm))
+                for routes in table.wildcard_hosts_exact_paths.matches(host) {
+                    if let Some(route_match) =
+                        find_exact_path_match_indexed(routes, path, port_ctx).filter(|rm| admit(rm))
                     {
                         return Some(route_match);
                     }
                 }
             }
-            for (pattern, routes) in &table.wildcard_hosts {
-                if wildcard_matches(pattern, host)
-                    && let Some(route_match) =
-                        find_admitted_prefix_match_indexed(routes, path, port_ctx, admit)
+            for routes in table.wildcard_hosts.matches(host) {
+                if let Some(route_match) =
+                    find_admitted_prefix_match_indexed(routes, path, port_ctx, admit)
                 {
                     return Some(route_match);
                 }
             }
             if table.has_regex_routes {
-                for (pattern, routes) in &table.wildcard_hosts_regex {
-                    if wildcard_matches(pattern, host)
-                        && let Some(route_match) =
-                            find_regex_match_indexed(routes, path, port_ctx).filter(|rm| admit(rm))
+                for routes in table.wildcard_hosts_regex.matches(host) {
+                    if let Some(route_match) =
+                        find_regex_match_indexed(routes, path, port_ctx).filter(|rm| admit(rm))
                     {
                         return Some(route_match);
                     }
                 }
             }
             if table.has_host_only_routes {
-                for (pattern, candidates) in &table.wildcard_hosts_host_only {
-                    if wildcard_matches(pattern, host)
-                        && let Some(proxy) = select_port_aware_proxy(candidates, port_ctx)
+                for candidates in table.wildcard_hosts_host_only.matches(host) {
+                    if let Some(proxy) = select_port_aware_proxy(candidates, port_ctx)
                         && admit_id(&proxy.id)
                     {
                         return Some(RouteMatch {
@@ -2640,13 +2710,13 @@ impl RouterCache {
             .sum();
         let wildcard_count: usize = table
             .wildcard_hosts
-            .iter()
-            .map(|(_, v)| v.path_index.values().map(Vec::len).sum::<usize>())
+            .values()
+            .map(|v| v.path_index.values().map(Vec::len).sum::<usize>())
             .sum();
         let wildcard_exact_path_count: usize = table
             .wildcard_hosts_exact_paths
-            .iter()
-            .map(|(_, v)| v.path_index.values().map(Vec::len).sum::<usize>())
+            .values()
+            .map(|v| v.path_index.values().map(Vec::len).sum::<usize>())
             .sum();
         let exact_regex: usize = table
             .exact_hosts_regex
@@ -2655,8 +2725,8 @@ impl RouterCache {
             .sum();
         let wildcard_regex: usize = table
             .wildcard_hosts_regex
-            .iter()
-            .map(|(_, v)| v.entries.len())
+            .values()
+            .map(|v| v.entries.len())
             .sum();
         exact_count
             + exact_path_count
@@ -2684,8 +2754,8 @@ impl RouterCache {
                 .sum::<usize>()
             + table
                 .wildcard_hosts_host_only
-                .iter()
-                .map(|(_, v)| v.len())
+                .values()
+                .map(Vec::len)
                 .sum::<usize>()
     }
 
@@ -3643,21 +3713,16 @@ impl RouterCache {
                 .map(|(host, routes)| (host, IndexedExactPathRoutes::from_entries(routes)))
                 .collect();
 
-        let mut wildcard_vec: Vec<(String, Vec<RouteEntry>)> = wildcard_hosts.into_iter().collect();
-        // Sort wildcard patterns by length descending (more-specific wildcards first)
-        wildcard_vec.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
-        let wildcard_indexed: Vec<(String, IndexedPrefixRoutes)> = wildcard_vec
-            .into_iter()
-            .map(|(pattern, routes)| (pattern, IndexedPrefixRoutes::from_entries(routes)))
-            .collect();
-        let mut wildcard_exact_path_vec: Vec<(String, Vec<RouteEntry>)> =
-            wildcard_hosts_exact_paths.into_iter().collect();
-        wildcard_exact_path_vec.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
-        let wildcard_exact_path_indexed: Vec<(String, IndexedExactPathRoutes)> =
-            wildcard_exact_path_vec
+        let wildcard_indexed = WildcardHostIndex::new(
+            wildcard_hosts
                 .into_iter()
-                .map(|(pattern, routes)| (pattern, IndexedExactPathRoutes::from_entries(routes)))
-                .collect();
+                .map(|(pattern, routes)| (pattern, IndexedPrefixRoutes::from_entries(routes))),
+        );
+        let wildcard_exact_path_indexed = WildcardHostIndex::new(
+            wildcard_hosts_exact_paths
+                .into_iter()
+                .map(|(pattern, routes)| (pattern, IndexedExactPathRoutes::from_entries(routes))),
+        );
 
         let catch_all_indexed = IndexedPrefixRoutes::from_entries(catch_all);
         let catch_all_exact_path_indexed =
@@ -3669,14 +3734,11 @@ impl RouterCache {
             .map(|(host, entries)| (host, IndexedRegexRoutes::new(entries)))
             .collect();
 
-        // Sort wildcard regex hosts by pattern length descending (same ordering as prefix)
-        let mut wildcard_regex_vec: Vec<(String, Vec<RegexRouteEntry>)> =
-            wildcard_hosts_regex.into_iter().collect();
-        wildcard_regex_vec.sort_by_key(|b| std::cmp::Reverse(b.0.len()));
-        let wildcard_regex_indexed: Vec<(String, IndexedRegexRoutes)> = wildcard_regex_vec
-            .into_iter()
-            .map(|(pattern, entries)| (pattern, IndexedRegexRoutes::new(entries)))
-            .collect();
+        let wildcard_regex_indexed = WildcardHostIndex::new(
+            wildcard_hosts_regex
+                .into_iter()
+                .map(|(pattern, entries)| (pattern, IndexedRegexRoutes::new(entries))),
+        );
 
         let catch_all_regex_indexed = IndexedRegexRoutes::new(catch_all_regex);
 
@@ -3687,14 +3749,10 @@ impl RouterCache {
             || !wildcard_exact_path_indexed.is_empty()
             || !catch_all_exact_path_indexed.is_empty();
 
-        // Sort wildcard host-only entries by pattern length descending so
-        // more-specific wildcards match first (same ordering as wildcard_hosts).
-        let mut wildcard_host_only_vec: Vec<(String, Vec<PortScopedProxy>)> =
-            wildcard_hosts_host_only.into_iter().collect();
-        wildcard_host_only_vec.sort_by_key(|(host, _)| std::cmp::Reverse(host.len()));
+        let wildcard_host_only_indexed = WildcardHostIndex::new(wildcard_hosts_host_only);
 
         let has_host_only_routes =
-            !exact_hosts_host_only.is_empty() || !wildcard_host_only_vec.is_empty();
+            !exact_hosts_host_only.is_empty() || !wildcard_host_only_indexed.is_empty();
 
         // Protocol-class remap eligibility: only when the whole table declares
         // exactly one listen port of that class, so a remapped request can only
@@ -3742,7 +3800,7 @@ impl RouterCache {
             wildcard_hosts_regex: wildcard_regex_indexed,
             catch_all_regex: catch_all_regex_indexed,
             exact_hosts_host_only,
-            wildcard_hosts_host_only: wildcard_host_only_vec,
+            wildcard_hosts_host_only: wildcard_host_only_indexed,
             has_exact_path_routes,
             has_regex_routes,
             has_host_only_routes,
@@ -3759,6 +3817,7 @@ impl RouterCache {
             service_waypoint_l7: Arc::new(
                 crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes::build(config),
             ),
+            websocket_origins: WebSocketOriginIndex::build(&config.proxies),
         }
     }
 }
@@ -3805,9 +3864,9 @@ impl IndexedExactPathRoutes {
 }
 
 impl IndexedPrefixRoutes {
-    /// Group route entries by exact `listen_path`. Lookup walks the request
-    /// path's segment boundaries longest-first, so entry order across paths
-    /// is irrelevant; same-path candidates keep their input order.
+    /// Group route entries by exact `listen_path`. Lookup tries the
+    /// configured path lengths longest-first, so entry order across paths is
+    /// irrelevant; same-path candidates keep their input order.
     fn from_entries(entries: Vec<RouteEntry>) -> Self {
         let mut path_index: HashMap<String, Vec<PortScopedProxy>> = HashMap::new();
         for entry in entries {
@@ -3816,7 +3875,11 @@ impl IndexedPrefixRoutes {
                 .or_default()
                 .push(entry.candidate);
         }
-        Self { path_index }
+        let path_lengths = distinct_lengths_descending(path_index.keys());
+        Self {
+            path_index,
+            path_lengths,
+        }
     }
 }
 
@@ -3844,14 +3907,18 @@ fn find_exact_path_match_indexed(
 
 /// Find the longest-prefix-matching route using the HashMap index.
 ///
-/// Instead of scanning all N routes linearly (O(n)), this walks the request path
-/// backwards through "/" segment boundaries, doing O(1) HashMap lookups at each step.
-/// Total cost: O(path_depth) which is typically 2-5, independent of proxy count.
+/// Instead of scanning all N routes linearly (O(n)), this goes through the distinct
+/// lengths of the configured listen_paths, longest first, and hashes a prefix of the
+/// request path only when it has such a length and ends at a segment boundary. The
+/// number of HashMap probes is thus bounded by both the path depth and the number of
+/// distinct configured lengths, independent of proxy count (issue #8282). When the path
+/// has fewer segment boundaries than there are lengths to try, it goes through the
+/// boundaries instead.
 ///
 /// This is the key optimization that prevents throughput degradation as proxy count
 /// scales from tens to tens of thousands.
 ///
-/// A prefix whose selected route `admit` refuses is skipped and the walk keeps
+/// A prefix whose selected route `admit` refuses is skipped and the search keeps
 /// going to shorter prefixes (issue #7423). The mesh direction filter needs
 /// this: a carried VirtualService `/api` route refused on an inbound listener
 /// must not hide the local inbound `/` route of the same host. The cached
@@ -3882,50 +3949,63 @@ fn find_admitted_prefix_match_indexed(
             .filter(|route_match| admit(route_match))
     };
 
-    // 1. Exact match (most common case for the scale test pattern)
-    if let Some(candidates) = routes.path_index.get(match_path)
-        && let Some(route_match) = pick(candidates, match_path.len())
-    {
-        return Some(route_match);
-    }
-
-    // 2. Walk backwards through "/" boundaries for longest-prefix match.
-    //    At each "/" position, try both "with slash" (for listen_paths ending in "/")
-    //    and "without slash" (for listen_paths like "/api" matching "/api/users").
-    let mut search_end = match_path.len();
-    loop {
-        match match_path[..search_end].rfind('/') {
-            Some(0) => {
-                // Try "/" as a listen_path
-                if let Some(candidates) = routes.path_index.get("/")
-                    && let Some(route_match) = pick(candidates, 1)
-                {
-                    return Some(route_match);
-                }
-                break;
-            }
-            Some(slash_pos) => {
-                let with_slash = &match_path[..=slash_pos];
-                if let Some(candidates) = routes.path_index.get(with_slash)
-                    && let Some(route_match) = pick(candidates, with_slash.len())
-                {
-                    return Some(route_match);
-                }
-
-                let without_slash = &match_path[..slash_pos];
-                if let Some(candidates) = routes.path_index.get(without_slash)
-                    && let Some(route_match) = pick(candidates, without_slash.len())
-                {
-                    return Some(route_match);
-                }
-
-                search_end = slash_pos;
-            }
-            None => break,
+    // Decides whether the prefix of `len` bytes wins. Both walks below only
+    // propose lengths, longest first, and this one closure judges them.
+    let probe = |len: usize| {
+        if !is_segment_boundary(match_path.as_bytes(), len) {
+            return None;
         }
-    }
+        let candidates = routes.path_index.get(match_path.get(..len)?)?;
+        pick(candidates, len)
+    };
 
-    None
+    // No listen_path longer than the request path can match.
+    let longer = routes
+        .path_lengths
+        .partition_point(|&len| len > match_path.len());
+    let lengths = &routes.path_lengths[longer..];
+
+    // Many configured lengths and few segments: go through the boundaries of
+    // the path instead, of which there are at most two per slash plus the end.
+    if lengths.len() > SPARSE_PREFIX_LENGTHS
+        && lengths.len() > 2 * match_path.bytes().filter(|&byte| byte == b'/').count() + 1
+    {
+        return segment_boundaries_descending(match_path)
+            .filter(|len| lengths.binary_search_by(|known| len.cmp(known)).is_ok())
+            .find_map(probe);
+    }
+    lengths.iter().copied().find_map(probe)
+}
+
+/// Up to this many configured lengths, a prefix lookup tries them without
+/// counting the segments of the request path first.
+const SPARSE_PREFIX_LENGTHS: usize = 8;
+
+/// Whether a listen_path of `len` bytes can match `path`: it is the whole path,
+/// or a prefix that ends with a slash ("/api/") or right before one ("/api" for
+/// "/api/users"). An ASCII slash on either side also makes `len` a character
+/// boundary.
+fn is_segment_boundary(path: &[u8], len: usize) -> bool {
+    match path.get(len) {
+        Some(b'/') => len > 0,
+        Some(_) => len > 0 && path[len - 1] == b'/',
+        None => len == path.len(),
+    }
+}
+
+/// Every length [`is_segment_boundary`] accepts for `path`, longest first and
+/// without repeats. It may also yield 0, which that function refuses.
+fn segment_boundaries_descending(path: &str) -> impl Iterator<Item = usize> {
+    let slashes = path.rmatch_indices('/').flat_map(move |(slash, _)| {
+        // The end of the path and a following slash were yielded already.
+        let after = path
+            .as_bytes()
+            .get(slash + 1)
+            .is_some_and(|&next| next != b'/')
+            .then_some(slash + 1);
+        after.into_iter().chain(std::iter::once(slash))
+    });
+    std::iter::once(path.len()).chain(slashes)
 }
 
 /// Find the first regex-matching route using the RegexSet index.
