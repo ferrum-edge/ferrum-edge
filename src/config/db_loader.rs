@@ -8823,10 +8823,10 @@ impl DatabaseStore {
     /// Bind parameters per multi-row `INSERT`. Below every supported engine's
     /// limit, including the 999 of older SQLite builds.
     const MULTI_ROW_INSERT_MAX_BINDS: usize = 900;
-    /// Serialized consumer bytes per multi-row `INSERT`, so grouping rows does
-    /// not produce a statement far larger than one row needs. A single larger
-    /// consumer still goes out alone, as it always has.
-    const MULTI_ROW_INSERT_MAX_BYTES: usize = 1024 * 1024;
+    /// Bound bytes per multi-row consumer `INSERT`, so grouping rows stays well
+    /// below a small MySQL `max_allowed_packet`. A single larger consumer
+    /// still goes out alone, as it always has.
+    const MULTI_ROW_INSERT_MAX_BYTES: usize = 256 * 1024;
     /// Ids per ordered policy-neighborhood read. One statement orders the
     /// whole neighborhood by the database's collation, like the full load;
     /// beyond this many ids the chunks are each ordered. Stays under SQLite's
@@ -9278,10 +9278,13 @@ impl DatabaseStore {
     const CONSUMER_INSERT_COLUMNS: usize = 9;
 
     /// How many consumers at the front of the non-empty `consumers` share the
-    /// next multi-row insert, with their serialized JSON columns.
+    /// next multi-row insert, with their serialized JSON columns. Every value
+    /// the row binds counts toward the byte limit.
     fn next_consumer_insert_group(
         consumers: &[Consumer],
     ) -> Result<(usize, Vec<ConsumerJsonColumns>), anyhow::Error> {
+        /// Two RFC 3339 timestamps with nanoseconds and offset.
+        const TIMESTAMP_BYTES: usize = 2 * 35;
         let mut serialized = Vec::new();
         let mut bytes = 0usize;
         for consumer in consumers
@@ -9293,7 +9296,14 @@ impl DatabaseStore {
                 credentials: serde_json::to_string(&consumer.credentials)?,
                 acl_groups: serde_json::to_string(&consumer.acl_groups)?,
             };
-            bytes += json.labels.len() + json.credentials.len() + json.acl_groups.len();
+            bytes += json.labels.len()
+                + json.credentials.len()
+                + json.acl_groups.len()
+                + consumer.id.len()
+                + consumer.namespace.len()
+                + consumer.username.len()
+                + consumer.custom_id.as_ref().map_or(0, String::len)
+                + TIMESTAMP_BYTES;
             if !serialized.is_empty() && bytes > Self::MULTI_ROW_INSERT_MAX_BYTES {
                 break;
             }

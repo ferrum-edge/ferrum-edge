@@ -1205,6 +1205,21 @@ async fn multi_row_consumer_batch_keeps_collisions_and_namespaces_apart() {
         count_rows(&store, "SELECT COUNT(*) FROM counter_updates").await,
         9
     );
+    // Every bound value counts: 60 rows of about 10 KiB take groups of 25.
+    let medium: Vec<Consumer> = (0..60)
+        .map(|index| {
+            let username = format!("mu-{index:02}-{}", "x".repeat(10 * 1024));
+            stored_consumer("ns-medium", &format!("m-{index:02}"), &username)
+        })
+        .collect();
+    store
+        .batch_create_consumers(&medium, &mode)
+        .await
+        .expect("medium consumers");
+    assert_eq!(
+        count_rows(&store, "SELECT COUNT(*) FROM counter_updates").await,
+        12
+    );
     for consumer in &large {
         let stored = store
             .get_consumer("ns-large", &consumer.id)
