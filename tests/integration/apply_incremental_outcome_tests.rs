@@ -28,10 +28,12 @@ use ferrum_edge::config::types::{
     PluginConfig, PluginScope, Proxy, Upstream, UpstreamTarget,
 };
 use ferrum_edge::dns::{DnsCache, DnsConfig};
-use ferrum_edge::identity::TrustDomain;
+use ferrum_edge::identity::{
+    TrustBundle as RuntimeTrustBundle, TrustBundleSet as RuntimeTrustBundleSet, TrustDomain,
+};
 use ferrum_edge::modes::mesh::config::{TrustBundle, TrustBundleSet};
 use ferrum_edge::plugins::{PluginResult, ProxyProtocol, REQUEST_ID_METADATA_KEY, RequestContext};
-use ferrum_edge::proxy::{ConfigApplyOutcome, ProxyState};
+use ferrum_edge::proxy::{ConfigApplyOutcome, GatewayTrustCommit, ProxyState};
 use tempfile::TempDir;
 
 use crate::scaffolding::ports::{BIND_DROP_SPAWN_ATTEMPTS, reserve_port};
@@ -4382,6 +4384,90 @@ async fn incremental_apply_schedules_a_capability_refresh_unless_only_consumers_
         ConfigApplyOutcome::Applied
     );
     assert!(refresh.take_scheduled(), "proxy added");
+}
+
+fn replace_gateway_trust(authority: u8) -> GatewayTrustCommit {
+    GatewayTrustCommit::Replace(RuntimeTrustBundleSet {
+        local: RuntimeTrustBundle {
+            trust_domain: TrustDomain::new("cp.local").unwrap(),
+            x509_authorities: vec![vec![authority]],
+            jwt_authorities: Vec::new(),
+            refresh_hint_seconds: None,
+        },
+        federated: Default::default(),
+    })
+}
+
+/// Trust commits published beside a consumer change, with whether each must
+/// schedule a refresh: an HBONE probe verifies its peer against the live roots.
+fn trust_commits_and_expected_refresh() -> [(&'static str, GatewayTrustCommit, bool); 7] {
+    [
+        ("no trust decision", GatewayTrustCommit::Unchanged, false),
+        ("nothing to clear", GatewayTrustCommit::Clear, false),
+        ("roots installed", replace_gateway_trust(7), true),
+        ("same roots redelivered", replace_gateway_trust(7), false),
+        ("roots replaced", replace_gateway_trust(8), true),
+        ("roots withdrawn", GatewayTrustCommit::Clear, true),
+        ("trust unchanged", GatewayTrustCommit::Unchanged, false),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_reload_of_consumers_refreshes_capabilities_when_trust_changes() {
+    let state = proxy_state_with_config(capability_refresh_base());
+    let refresh = HeldCapabilityRefresh::new(&state);
+    let consumer_edit = || {
+        let mut candidate = (*state.current_config()).clone();
+        candidate.consumers[0].username.push('x');
+        candidate.consumers[0].updated_at = UtcTimestamp::now();
+        candidate
+    };
+    for (case, commit, expected) in trust_commits_and_expected_refresh() {
+        assert_eq!(
+            state.update_config_with_gateway_trust(consumer_edit(), commit),
+            ConfigApplyOutcome::Applied,
+            "{case}"
+        );
+        assert_eq!(refresh.take_scheduled(), expected, "{case}");
+    }
+
+    // HBONE probes are refused until the database settles trust, and the
+    // reload that settles it may change only consumers.
+    state.mark_gateway_trust_authority_unresolved();
+    assert_eq!(
+        state.update_config(consumer_edit()),
+        ConfigApplyOutcome::Applied
+    );
+    assert!(refresh.take_scheduled(), "trust authority unresolved");
+    assert!(state.resolve_gateway_trust_authority());
+    assert_eq!(
+        state.update_config(consumer_edit()),
+        ConfigApplyOutcome::Applied
+    );
+    assert!(!refresh.take_scheduled(), "trust authority settled");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_consumer_change_refreshes_capabilities_when_trust_changes() {
+    let state = proxy_state_with_config(capability_refresh_base());
+    let refresh = HeldCapabilityRefresh::new(&state);
+    for (index, (case, commit, expected)) in
+        trust_commits_and_expected_refresh().into_iter().enumerate()
+    {
+        let mut delta = empty_delta_at(UtcTimestamp::now());
+        delta.added_or_modified_consumers = vec![test_consumer(
+            &format!("added-{index}"),
+            &format!("user-{index}"),
+        )];
+        assert_eq!(
+            state
+                .apply_incremental_with_gateway_trust(delta, Some(commit))
+                .await,
+            ConfigApplyOutcome::Applied,
+            "{case}"
+        );
+        assert_eq!(refresh.take_scheduled(), expected, "{case}");
+    }
 }
 
 /// Issue #8277: normalization already projects upstream TLS, so one apply

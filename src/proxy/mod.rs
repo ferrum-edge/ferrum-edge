@@ -14237,6 +14237,9 @@ impl ProxyState {
     /// collections must also be equal. A mesh block always refreshes, since a
     /// mesh-only publication schedules no refresh of its own and its new
     /// destinations wait for the next change.
+    ///
+    /// This proves nothing about what a probe of an unchanged target finds:
+    /// see [`Self::backend_capability_outcomes_kept`].
     fn change_keeps_backend_capability_targets(
         delta: &crate::config_delta::ConfigDelta,
         old_config: &GatewayConfig,
@@ -14248,6 +14251,32 @@ impl ProxyState {
             && old_config.proxies == new_config.proxies
             && old_config.upstreams == new_config.upstreams
             && old_config.plugin_configs == new_config.plugin_configs
+    }
+
+    /// Whether a committed configuration publication can skip the capability
+    /// refresh, because it changed neither the probed targets nor anything it
+    /// publishes that decides a probe's outcome (issue #8267).
+    ///
+    /// `kept_at_trust` is the gateway trust generation the publication was
+    /// staged over, or `None` when
+    /// [`Self::change_keeps_backend_capability_targets`] did not hold. Call
+    /// this after the publication returned, so its trust commit is included.
+    ///
+    /// Besides the target, a publication can change one input of a probe: the
+    /// gateway trust an HBONE probe verifies its peer against. Every normalized
+    /// commit that changes live trust advances the trust generation, and an
+    /// equal generation therefore proves this publication installed or withdrew
+    /// none. A concurrent trust change only causes a refresh that was not
+    /// needed. While the database trust authority is unresolved, HBONE probes
+    /// are refused, and the accepted full reload that settles it may change
+    /// only consumers, so nothing is skipped then either.
+    ///
+    /// Inputs no publication carries are not covered: DNS answers, the content
+    /// of TLS files under an unchanged path, and the backend itself. The
+    /// periodic refresh picks those up.
+    fn backend_capability_outcomes_kept(&self, kept_at_trust: Option<u64>) -> bool {
+        kept_at_trust == Some(self.request_epoch.load().gateway_trust().generation())
+            && !self.gateway_trust_authority_is_unresolved()
     }
 
     fn spawn_capability_refresh_runner(&self, guard: RefreshRunnerGuard) {
@@ -16114,7 +16143,7 @@ impl ProxyState {
         let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
-        let capability_targets_kept = std::cell::Cell::new(false);
+        let capabilities_kept_at_trust = std::cell::Cell::new(None);
         let projected_routes_changed_flag = std::cell::Cell::new(false);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
@@ -16269,11 +16298,14 @@ impl ProxyState {
                     &delta,
                     country_mmdb_load_mode,
                 )?;
-                capability_targets_kept.set(Self::change_keeps_backend_capability_targets(
-                    &delta,
-                    &current.config,
-                    new_config,
-                ));
+                capabilities_kept_at_trust.set(
+                    Self::change_keeps_backend_capability_targets(
+                        &delta,
+                        &current.config,
+                        new_config,
+                    )
+                    .then(|| current.gateway_trust().generation()),
+                );
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
@@ -16437,9 +16469,10 @@ impl ProxyState {
         }
 
         warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
-        // A consumer-only change cannot add or change a probe target, and each
-        // run dials every backend whose HTTP/3 support is not established.
-        if !capability_targets_kept.get() {
+        // A consumer-only change under unchanged gateway trust cannot change
+        // what a probe finds, and each run dials every backend whose HTTP/3
+        // support is not established.
+        if !self.backend_capability_outcomes_kept(capabilities_kept_at_trust.get()) {
             self.spawn_backend_capability_refresh();
         }
 
@@ -16855,7 +16888,7 @@ impl ProxyState {
         let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
-        let capability_targets_kept = std::cell::Cell::new(false);
+        let capabilities_kept_at_trust = std::cell::Cell::new(None);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
         let mut projected_lb_upstreams_for_reconcile: Vec<Upstream> = Vec::new();
@@ -16995,11 +17028,14 @@ impl ProxyState {
                     &delta,
                     crate::plugin_cache::CountryMmdbLoadMode::PreloadedOnly,
                 )?;
-                capability_targets_kept.set(Self::change_keeps_backend_capability_targets(
-                    &delta,
-                    &current.config,
-                    new_config,
-                ));
+                capabilities_kept_at_trust.set(
+                    Self::change_keeps_backend_capability_targets(
+                        &delta,
+                        &current.config,
+                        new_config,
+                    )
+                    .then(|| current.gateway_trust().generation()),
+                );
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
@@ -17144,8 +17180,9 @@ impl ProxyState {
         // the next periodic tick. The coalescer absorbs bursts so a DB
         // poll storm or rapid CP push sequence still fans out to at most
         // one in-flight probe + one queued re-run. A consumer-only change
-        // cannot add or change a probe target, so it schedules none.
-        if !capability_targets_kept.get() {
+        // under unchanged gateway trust cannot change what a probe finds, so
+        // it schedules none.
+        if !self.backend_capability_outcomes_kept(capabilities_kept_at_trust.get()) {
             self.spawn_backend_capability_refresh();
         }
 
