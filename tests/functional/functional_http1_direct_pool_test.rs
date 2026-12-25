@@ -544,6 +544,84 @@ async fn direct_h1_isolates_tls_settings_and_never_negotiates_h2() {
     assert_transport(&harness, true).await;
 }
 
+/// A load-balanced HTTPS route dials the selected target, not the route's own
+/// template address, on the connection settings the HTTPS dispatch already
+/// resolved (issue #8285). Each target keeps its own pooled connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn direct_h1_pools_each_load_balanced_https_target_separately() {
+    let ca = crate::scaffolding::certs::TestCa::new("h1-direct-lb-root").expect("ca");
+    let (cert_pem, key_pem) = ca.valid().expect("leaf");
+    let template = reserve_port().await.expect("reserve template port");
+    let first = reserve_port().await.expect("reserve first target port");
+    let second = reserve_port().await.expect("reserve second target port");
+    let (template_port, first_port, second_port) = (template.port, first.port, second.port);
+    let template_conns =
+        spawn_tls_keepalive_backend(template.into_listener(), &cert_pem, &key_pem).await;
+    let first_conns = spawn_tls_keepalive_backend(first.into_listener(), &cert_pem, &key_pem).await;
+    let second_conns =
+        spawn_tls_keepalive_backend(second.into_listener(), &cert_pem, &key_pem).await;
+
+    let yaml = to_file_mode_yaml(&json!({
+        "version": "1",
+        "proxies": [{
+            "id": "h1-direct-lb",
+            "listen_path": "/api",
+            "backend_scheme": "https",
+            "backend_host": "localhost",
+            "backend_port": template_port,
+            "strip_listen_path": true,
+            "backend_connect_timeout_ms": 2000,
+            "backend_read_timeout_ms": 5000,
+            "backend_write_timeout_ms": 5000,
+            "pool_enable_http2": false,
+            "backend_tls_verify_server_cert": false,
+            "upstream_id": "h1-direct-lb-upstream",
+        }],
+        "consumers": [],
+        "upstreams": [{
+            "id": "h1-direct-lb-upstream",
+            "name": "h1-direct-lb-upstream",
+            "algorithm": "round_robin",
+            "targets": [
+                { "host": "localhost", "port": first_port, "weight": 1 },
+                { "host": "localhost", "port": second_port, "weight": 1 },
+            ],
+        }],
+        "plugin_configs": [],
+    }));
+    let harness = GatewayHarness::builder()
+        .file_config(yaml)
+        .pool_warmup_enabled(false)
+        .log_level("debug")
+        .capture_output()
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let client = harness.http_client().expect("client");
+    for i in 0..6 {
+        let resp = client
+            .get(&harness.proxy_url("/api/x"))
+            .await
+            .unwrap_or_else(|e| panic!("request {i} failed: {e}"));
+        assert_eq!(resp.status, 200, "request {i}");
+        assert_eq!(&resp.body_bytes[..], b"tls", "request {i}");
+    }
+
+    assert!(
+        template_conns.lock().expect("record").is_empty(),
+        "the route's template address must never be dialed for a selected target"
+    );
+    for (name, connections) in [("first", &first_conns), ("second", &second_conns)] {
+        let connections = connections.lock().expect("record");
+        assert_eq!(connections.len(), 1, "{name} target reuses one connection");
+        let (alpn, served) = &connections[0];
+        assert_eq!(alpn.as_deref(), Some(&b"http/1.1"[..]), "{name}");
+        assert_eq!(served.load(Ordering::SeqCst), 3, "{name}");
+    }
+    assert_transport(&harness, true).await;
+}
+
 /// A backend that answers before reading the whole upload leaves the gateway's
 /// connection still writing that upload. It must not be handed to another
 /// request until the upload finishes: the next request has to get a fresh
