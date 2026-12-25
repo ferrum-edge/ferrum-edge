@@ -125,7 +125,7 @@ fn batch_create_admission_uses_point_uniqueness_instead_of_namespace_snapshot() 
     );
     assert!(
         handler.contains("batch_existing_resource_conflict("),
-        "existing-resource uniqueness must run as point lookups"
+        "existing-resource uniqueness must run as indexed lookups"
     );
     assert!(
         handler.contains("check_listen_path_unique("),
@@ -134,6 +134,25 @@ fn batch_create_admission_uses_point_uniqueness_instead_of_namespace_snapshot() 
     assert!(
         handler.contains("check_consumer_identity_unique("),
         "consumer identity uniqueness must use the identity-index point query"
+    );
+    // Issue #8262: bulk reads decide which items need those point queries.
+    for prefilter in [
+        "claimed_consumer_identities(",
+        "claimed_keyauth_keys(",
+        "claimed_mtls_identities(",
+        ".persisted_routes(",
+        "used_proxy_names(",
+        "used_upstream_names(",
+        "get_upstreams_by_ids(",
+    ] {
+        assert!(
+            handler.contains(prefilter),
+            "batch admission must read {prefilter} in bulk"
+        );
+    }
+    assert!(
+        !handler.contains("db.get_upstream("),
+        "persisted upstream references must be read once per batch"
     );
 
     let crud = include_str!("../../../src/admin/crud.rs");

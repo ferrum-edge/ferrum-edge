@@ -65,10 +65,11 @@ mod inner {
         IncrementalResult, LIST_REVISION_READ_ATTEMPTS, MtlsDnsAdmissionUnavailable,
         MtlsDnsIdentityConflict, NamespaceConfigAdmissionLeaseBackend, NamespacePreconditionFailed,
         NamespaceResourceCounts, NamespaceSnapshotTooLarge, NamespacedResourceId,
-        PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, PluginAssociationPreconditionFailed,
-        ProxyDeleteAtomicityUnsupported, RevisionedListRead, SnapshotDataIntegrityError,
-        SnapshotDigest, SortOrder, TcpConnectionThrottleAttachmentConflict,
-        is_namespace_snapshot_too_large, store_revision_token,
+        PROXY_ROUTE_CONFLICT_ERROR, PaginatedResult, PersistedRoute,
+        PluginAssociationPreconditionFailed, ProxyDeleteAtomicityUnsupported, RevisionedListRead,
+        SnapshotDataIntegrityError, SnapshotDigest, SortOrder,
+        TcpConnectionThrottleAttachmentConflict, is_namespace_snapshot_too_large,
+        store_revision_token,
     };
     use crate::config::db_loader::{
         GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, credential_value_hash,
@@ -10574,6 +10575,91 @@ mod inner {
         Ok(found.is_some())
     }
 
+    /// Collect every string at a dotted `path`, descending into arrays the way
+    /// a MongoDB field path does.
+    fn collect_strings_at_path(value: &Bson, path: &[&str], found: &mut Vec<String>) {
+        match (value, path) {
+            (Bson::Array(items), _) => {
+                for item in items {
+                    collect_strings_at_path(item, path, found);
+                }
+            }
+            (Bson::Document(doc), [field, rest @ ..]) => {
+                if let Some(value) = doc.get(*field) {
+                    collect_strings_at_path(value, rest, found);
+                }
+            }
+            (Bson::String(value), []) => found.push(value.clone()),
+            _ => {}
+        }
+    }
+
+    /// The `values` that some document of `namespace` holds in the string
+    /// field `field` (a dotted path). The `$type` predicate matches the one in
+    /// [`partial_index_string_eq`], so the same partial index serves the read.
+    async fn stored_field_values(
+        collection: &Collection<Document>,
+        namespace: &str,
+        field: &str,
+        values: &[String],
+    ) -> Result<HashSet<String>, anyhow::Error> {
+        let path: Vec<&str> = field.split('.').collect();
+        let mut stored = HashSet::new();
+        for chunk in values.chunks(MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE) {
+            let requested: HashSet<&str> = chunk.iter().map(String::as_str).collect();
+            let mut cursor = collection
+                .find(doc! {
+                    "namespace": namespace,
+                    field: { "$in": chunk.to_vec(), "$type": "string" },
+                })
+                .projection(doc! { "_id": 0, field: 1 })
+                .await?;
+            while cursor.advance().await? {
+                let doc = Bson::Document(cursor.deserialize_current()?);
+                let mut held = Vec::new();
+                collect_strings_at_path(&doc, &path, &mut held);
+                held.retain(|value| requested.contains(value.as_str()));
+                if held.is_empty() {
+                    // The hit cannot be tied to one value: report them all and
+                    // let the point check decide.
+                    stored.extend(chunk.iter().cloned());
+                } else {
+                    stored.extend(held);
+                }
+            }
+        }
+        Ok(stored)
+    }
+
+    /// Decode one [`DatabaseBackend::persisted_routes`] document. `None` when
+    /// the stored port equals no port a candidate can carry.
+    fn doc_to_persisted_route(doc: &Document) -> Option<PersistedRoute> {
+        let listen_port = match doc.get("listen_port") {
+            None | Some(Bson::Null) => None,
+            Some(Bson::Int32(port)) => Some(u16::try_from(*port).ok()?),
+            Some(Bson::Int64(port)) => Some(u16::try_from(*port).ok()?),
+            Some(Bson::Double(port))
+                if port.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(port) =>
+            {
+                Some(*port as u16)
+            }
+            Some(_) => return None,
+        };
+        Some(PersistedRoute {
+            listen_port,
+            listen_path: doc.get_str("listen_path").ok().map(str::to_string),
+            hosts: doc
+                .get_array("hosts")
+                .map(|hosts| {
+                    hosts
+                        .iter()
+                        .filter_map(|host| host.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+
     /// Read the documents of `namespace` whose bare id is in `ids`, outside a
     /// session, with at most [`MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE`] ids
     /// per `find`. Absent ids are left out.
@@ -15087,6 +15173,125 @@ mod inner {
                 Some(doc) => Ok(Some(doc_to_upstream(doc)?)),
                 None => Ok(None),
             }
+        }
+
+        async fn get_upstreams_by_ids(
+            &self,
+            namespace: &str,
+            ids: &[String],
+        ) -> Result<Vec<Upstream>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            let docs = find_documents_by_ids(&self.upstreams(), namespace, ids).await?;
+            self.check_slow_query("get_upstreams_by_ids", start);
+            docs.into_iter().map(doc_to_upstream).collect()
+        }
+
+        async fn claimed_consumer_identities(
+            &self,
+            namespace: &str,
+            values: &[String],
+        ) -> Result<HashSet<String>, anyhow::Error> {
+            // Any document under the composite `_id` is a claim, whatever its
+            // other fields hold, exactly as in `check_consumer_identity_unique`.
+            let prefix = consumer_identity_doc_id(namespace, "");
+            let mut claimed = HashSet::new();
+            for chunk in values.chunks(MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE) {
+                let ids: Vec<String> = chunk
+                    .iter()
+                    .map(|value| consumer_identity_doc_id(namespace, value))
+                    .collect();
+                let mut cursor = self
+                    .consumer_identity_index()
+                    .find(doc! { "_id": { "$in": ids } })
+                    .projection(doc! { "_id": 1 })
+                    .await?;
+                while cursor.advance().await? {
+                    let doc = cursor.deserialize_current()?;
+                    if let Some(value) = doc.get_str("_id")?.strip_prefix(&prefix) {
+                        claimed.insert(value.to_string());
+                    }
+                }
+            }
+            Ok(claimed)
+        }
+
+        async fn claimed_keyauth_keys(
+            &self,
+            namespace: &str,
+            keys: &[String],
+        ) -> Result<HashSet<String>, anyhow::Error> {
+            stored_field_values(
+                &self.consumers(),
+                namespace,
+                "credentials.keyauth.key",
+                keys,
+            )
+            .await
+        }
+
+        async fn claimed_mtls_identities(
+            &self,
+            namespace: &str,
+            identities: &[String],
+        ) -> Result<HashSet<String>, anyhow::Error> {
+            stored_field_values(
+                &self.consumers(),
+                namespace,
+                "credentials.mtls_auth.identity",
+                identities,
+            )
+            .await
+        }
+
+        async fn used_proxy_names(
+            &self,
+            namespace: &str,
+            names: &[String],
+        ) -> Result<HashSet<String>, anyhow::Error> {
+            stored_field_values(&self.proxies(), namespace, "name", names).await
+        }
+
+        async fn used_upstream_names(
+            &self,
+            namespace: &str,
+            names: &[String],
+        ) -> Result<HashSet<String>, anyhow::Error> {
+            stored_field_values(&self.upstreams(), namespace, "name", names).await
+        }
+
+        async fn persisted_routes(
+            &self,
+            namespace: &str,
+            listen_paths: &[String],
+            host_only_ports: &[Option<u16>],
+        ) -> Result<Vec<PersistedRoute>, anyhow::Error> {
+            let mut filters: Vec<Document> = listen_paths
+                .chunks(MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE)
+                .map(|chunk| {
+                    doc! {
+                        "namespace": namespace,
+                        "listen_path": { "$in": chunk.to_vec() },
+                        "backend_scheme": { "$nin": ["tcp", "tcps", "udp", "dtls"] },
+                    }
+                })
+                .collect();
+            filters.extend(
+                host_only_ports
+                    .iter()
+                    .map(|listen_port| route_bucket_filter(namespace, *listen_port, None)),
+            );
+            let proxies = self.proxies();
+            let mut routes = Vec::new();
+            for filter in filters {
+                let mut cursor = proxies
+                    .find(filter)
+                    .projection(doc! { "_id": 0, "listen_port": 1, "listen_path": 1, "hosts": 1 })
+                    .await?;
+                while cursor.advance().await? {
+                    routes.extend(doc_to_persisted_route(&cursor.deserialize_current()?));
+                }
+            }
+            Ok(routes)
         }
 
         async fn cleanup_orphaned_upstream(

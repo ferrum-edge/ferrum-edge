@@ -653,6 +653,17 @@ async fn mysql_byte_exact_identity_accepts_unicode_and_space_variants() {
             .is_some(),
         "trailing-space username must collide with the spaced consumer only"
     );
+    // The bulk lookup of `POST /batch` compares the same way.
+    let held = [nfc_username, nfd_username, "alice", "alice "].map(str::to_string);
+    let mut values = held.to_vec();
+    values.extend(["ALICE", " alice", "bob"].map(str::to_string));
+    assert_eq!(
+        store
+            .claimed_consumer_identities("ferrum", &values)
+            .await
+            .expect("bulk identity probe"),
+        held.into_iter().collect()
+    );
 
     let count: i64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM consumers WHERE namespace = 'ferrum'",

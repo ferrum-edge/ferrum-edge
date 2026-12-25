@@ -2534,6 +2534,18 @@ impl std::fmt::Display for DbTlsReconnectError {
 // renders its own chain, and `Display` above includes it.
 impl std::error::Error for DbTlsReconnectError {}
 
+/// The route key of one stored HTTP-family proxy, as read by
+/// [`DatabaseBackend::persisted_routes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedRoute {
+    pub listen_port: Option<u16>,
+    pub listen_path: Option<String>,
+    /// Empty means catch-all. A stored value that cannot be decoded is also
+    /// reported as empty, so a caller treats the route as overlapping and the
+    /// exact check reports the decode error.
+    pub hosts: Vec<String>,
+}
+
 /// Unified database backend trait.
 ///
 /// This trait defines all operations needed by the admin API, operating modes,
@@ -3042,6 +3054,15 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
         namespace: &str,
         id: &str,
     ) -> Result<Option<Upstream>, anyhow::Error>;
+    /// Read the upstreams in `ids` that exist in `namespace`, with the same
+    /// authoritative source and decoding as [`Self::get_upstream`] but in
+    /// bounded batches. Ids with no row are absent from the result, and the
+    /// result order is unspecified.
+    async fn get_upstreams_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<Upstream>, anyhow::Error>;
     async fn cleanup_orphaned_upstream(
         &self,
         namespace: &str,
@@ -3310,6 +3331,63 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
     // -----------------------------------------------------------------------
     // Validation queries
     // -----------------------------------------------------------------------
+
+    // Bulk uniqueness prefilters for `POST /batch` (issue #8262). Each one
+    // reads the same authoritative source under the same namespace predicate
+    // as the point check it stands in for, in bounded batches, and returns the
+    // subset of its input that the point check could reject. It may name a
+    // value the point check then accepts, but never misses one it would
+    // reject, so a caller only point-checks what these return.
+
+    /// The `values` already claimed as a consumer id, username or custom_id
+    /// (see [`Self::check_consumer_identity_unique`]).
+    async fn claimed_consumer_identities(
+        &self,
+        namespace: &str,
+        values: &[String],
+    ) -> Result<HashSet<String>, anyhow::Error>;
+
+    /// The `keyauth` keys already held by a consumer (see
+    /// [`Self::check_keyauth_key_unique`]).
+    async fn claimed_keyauth_keys(
+        &self,
+        namespace: &str,
+        keys: &[String],
+    ) -> Result<HashSet<String>, anyhow::Error>;
+
+    /// The mTLS identities already held by a consumer (see
+    /// [`Self::check_mtls_identity_unique`]).
+    async fn claimed_mtls_identities(
+        &self,
+        namespace: &str,
+        identities: &[String],
+    ) -> Result<HashSet<String>, anyhow::Error>;
+
+    /// The `names` already used by a proxy (see
+    /// [`Self::check_proxy_name_unique`]).
+    async fn used_proxy_names(
+        &self,
+        namespace: &str,
+        names: &[String],
+    ) -> Result<HashSet<String>, anyhow::Error>;
+
+    /// The `names` already used by an upstream (see
+    /// [`Self::check_upstream_name_unique`]).
+    async fn used_upstream_names(
+        &self,
+        namespace: &str,
+        names: &[String],
+    ) -> Result<HashSet<String>, anyhow::Error>;
+
+    /// The stored HTTP-family routes that [`Self::check_listen_path_unique`]
+    /// would compare against candidates on any of `listen_paths` (on every
+    /// port), or against host-only candidates on any of `host_only_ports`.
+    async fn persisted_routes(
+        &self,
+        namespace: &str,
+        listen_paths: &[String],
+        host_only_ports: &[Option<u16>],
+    ) -> Result<Vec<PersistedRoute>, anyhow::Error>;
 
     /// Returns `true` when the `(listen_port, listen_path, hosts)` combination
     /// does not conflict with any existing proxy in `namespace`.

@@ -4844,6 +4844,33 @@ async fn assert_uniqueness_checks_use_partial_indexes(url: &str, replica_set: Op
                 "{collection}.{field} examined {examined} of {DOCUMENTS} documents"
             );
         }
+
+        // `POST /batch` asks the same question for many values at once and
+        // must stay on the same index.
+        start_profiling(&observer).await;
+        let values = ["free".to_string(), taken.to_string()];
+        let held = match (collection, field) {
+            ("consumers", "credentials.keyauth.key") => {
+                store.claimed_keyauth_keys("ferrum", &values).await
+            }
+            ("consumers", _) => store.claimed_mtls_identities("ferrum", &values).await,
+            ("proxies", _) => store.used_proxy_names("ferrum", &values).await,
+            _ => store.used_upstream_names("ferrum", &values).await,
+        }
+        .expect("bulk uniqueness read");
+        assert_eq!(
+            held.into_iter().collect::<Vec<_>>(),
+            [taken],
+            "{collection}.{field}"
+        );
+        let entries = stop_profiling(&observer, collection).await;
+        assert_eq!(entries.len(), 1, "one query for every value: {entries:?}");
+        let plan = entries[0].get_str("planSummary").expect("planSummary");
+        assert!(
+            plan.starts_with("IXSCAN") && plan.contains(field),
+            "{collection}.{field} bulk read must use its partial index, got {plan}"
+        );
+        assert!(profiled_count(&entries[0], "docsExamined") <= 1);
     }
     observer.drop().await.expect("drop per-run database");
 }
@@ -5595,6 +5622,30 @@ async fn assert_port_scoped_routes_use_partial_index(url: &str, replica_set: Opt
         }
     }
     assert_eq!((host_only, with_path), (5, 3), "every route check profiled");
+
+    // The bulk read of `POST /batch` returns the same candidates.
+    let mut routes = store
+        .persisted_routes(
+            "ferrum",
+            &["/free".to_string(), "/r2007".to_string()],
+            &[None, Some(20_099)],
+        )
+        .await
+        .expect("bulk route read");
+    let path_route = routes
+        .iter()
+        .position(|route| route.listen_path.is_some())
+        .expect("route with a path");
+    let path_route = routes.swap_remove(path_route);
+    assert_eq!(path_route.listen_port, Some(20_007));
+    assert_eq!(path_route.listen_path.as_deref(), Some("/r2007"));
+    assert_eq!(path_route.hosts, ["template.example"]);
+    assert_eq!(routes.len(), PROXIES / PORTS);
+    assert!(
+        routes
+            .iter()
+            .all(|route| route.listen_port == Some(20_099) && route.listen_path.is_none())
+    );
     observer.drop().await.expect("drop per-run database");
 }
 

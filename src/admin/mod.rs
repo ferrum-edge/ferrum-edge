@@ -39,7 +39,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -62,9 +62,9 @@ use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::config::db_backend::{
     AtomicBatchGraph, BatchConfigWriteMode, DatabaseBackend, FullConfigLoadPurpose,
     LiveApplyTopologyPins, MTLS_DNS_ADMISSION_UNAVAILABLE_MESSAGE, NamespaceResourceCounts,
-    PROXY_ROUTE_CONFLICT_ERROR, SnapshotDataIntegrityError, classify_atomic_clear_verification,
-    is_mtls_dns_admission_unavailable, mtls_dns_identity_conflict,
-    tcp_connection_throttle_attachment_conflict,
+    PROXY_ROUTE_CONFLICT_ERROR, PersistedRoute, SnapshotDataIntegrityError,
+    classify_atomic_clear_verification, is_mtls_dns_admission_unavailable,
+    mtls_dns_identity_conflict, tcp_connection_throttle_attachment_conflict,
 };
 use crate::config::gateway_trust::GatewayTrustBundleRecord;
 use crate::config::runtime_config_apply::{
@@ -11036,38 +11036,189 @@ fn batch_reference_lookup<T>(
         .map_err(|error| json_response(StatusCode::SERVICE_UNAVAILABLE, &db_error_response(&error)))
 }
 
-/// Point uniqueness checks against already-persisted resources.
+/// Items covered by one round of bulk uniqueness reads. A conflict found in
+/// one window ends the check without reading the windows after it.
+const BATCH_UNIQUENESS_WINDOW: usize = 500;
+
+/// The distinct `values`, owned for a bulk read.
+fn distinct_lookup_values<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
+    values
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// The string `field` of each `cred_type` credential entry of `consumer`.
+fn credential_field_values<'a>(
+    consumer: &'a Consumer,
+    cred_type: &str,
+    field: &str,
+) -> Vec<&'a str> {
+    consumer
+        .credential_entries(cred_type)
+        .into_iter()
+        .filter_map(|entry| entry.get(field).and_then(|value| value.as_str()))
+        .collect()
+}
+
+/// Whether a persisted route in the candidate's `(listen_port, listen_path)`
+/// bucket overlaps its hosts. A host-only candidate without hosts is always
+/// passed on, because the point check rejects it without reading anything.
+fn batch_route_may_conflict(
+    proxy: &Proxy,
+    routes: &HashMap<Option<String>, Vec<PersistedRoute>>,
+) -> bool {
+    if proxy.listen_path.is_none() && proxy.hosts.is_empty() {
+        return true;
+    }
+    routes.get(&proxy.listen_path).is_some_and(|routes| {
+        routes.iter().any(|route| {
+            route.listen_port == proxy.listen_port
+                && crate::config::types::hosts_overlap(&proxy.hosts, &route.hosts)
+        })
+    })
+}
+
+/// Uniqueness checks against already-persisted resources.
 ///
 /// Intra-batch collisions stay on `ValidationPipeline` (HTTP 400). Collisions
 /// with existing rows are the same typed 409s as single-resource admission.
 /// Every lookup carries the namespace predicate in the query (issue #4234).
+///
+/// Bulk reads find the items that could conflict, and only those run the point
+/// checks, in payload order (issue #8262). The point checks alone decide and
+/// word a conflict, so the first one reported is the one an item-by-item pass
+/// would report.
 async fn batch_existing_resource_conflict(
     db: &dyn DatabaseBackend,
     namespace: &str,
     batch: &RestorePayload,
 ) -> Result<Option<String>, anyhow::Error> {
-    for consumer in &batch.consumers {
-        if let Some(message) = db
-            .check_consumer_identity_unique(
-                namespace,
-                &consumer.id,
-                &consumer.username,
-                consumer.custom_id.as_deref(),
-                None,
-            )
-            .await?
-        {
-            return Ok(Some(message));
+    for window in batch.consumers.chunks(BATCH_UNIQUENESS_WINDOW) {
+        let identities = distinct_lookup_values(
+            window
+                .iter()
+                .flat_map(crate::config::store_policy::consumer_identity_values),
+        );
+        let keys = distinct_lookup_values(
+            window
+                .iter()
+                .flat_map(|consumer| credential_field_values(consumer, "keyauth", "key")),
+        );
+        let mtls_identities = distinct_lookup_values(
+            window
+                .iter()
+                .flat_map(|consumer| credential_field_values(consumer, "mtls_auth", "identity")),
+        );
+        let claimed_identities = db
+            .claimed_consumer_identities(namespace, &identities)
+            .await?;
+        let claimed_keys = db.claimed_keyauth_keys(namespace, &keys).await?;
+        let claimed_mtls = db
+            .claimed_mtls_identities(namespace, &mtls_identities)
+            .await?;
+        for consumer in window {
+            if crate::config::store_policy::consumer_identity_values(consumer)
+                .into_iter()
+                .any(|value| claimed_identities.contains(value))
+                && let Some(message) = db
+                    .check_consumer_identity_unique(
+                        namespace,
+                        &consumer.id,
+                        &consumer.username,
+                        consumer.custom_id.as_deref(),
+                        None,
+                    )
+                    .await?
+            {
+                return Ok(Some(message));
+            }
+            let credential_claimed = credential_field_values(consumer, "keyauth", "key")
+                .into_iter()
+                .any(|key| claimed_keys.contains(key))
+                || credential_field_values(consumer, "mtls_auth", "identity")
+                    .into_iter()
+                    .any(|identity| claimed_mtls.contains(identity));
+            if credential_claimed
+                && let Some(message) =
+                    crud::check_consumer_credential_uniqueness(db, namespace, consumer, None)
+                        .await?
+            {
+                return Ok(Some(message));
+            }
         }
-        if let Some(message) =
-            crud::check_consumer_credential_uniqueness(db, namespace, consumer, None).await?
-        {
+    }
+
+    for window in batch.proxies.chunks(BATCH_UNIQUENESS_WINDOW) {
+        if let Some(message) = batch_proxy_window_conflict(db, namespace, window).await? {
             return Ok(Some(message));
         }
     }
 
-    for proxy in &batch.proxies {
-        if !proxy.dispatch_kind.is_stream() {
+    for window in batch.upstreams.chunks(BATCH_UNIQUENESS_WINDOW) {
+        let names = distinct_lookup_values(
+            window
+                .iter()
+                .filter_map(|upstream| upstream.name.as_deref()),
+        );
+        let used_names = db.used_upstream_names(namespace, &names).await?;
+        for upstream in window {
+            if let Some(name) = upstream.name.as_deref()
+                && used_names.contains(name)
+            {
+                match db.check_upstream_name_unique(namespace, name, None).await? {
+                    true => {}
+                    false => {
+                        return Ok(Some(format!("Upstream name '{}' already exists", name)));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// The proxy part of [`batch_existing_resource_conflict`] for one window: each
+/// proxy's route, then its name.
+async fn batch_proxy_window_conflict(
+    db: &dyn DatabaseBackend,
+    namespace: &str,
+    window: &[Proxy],
+) -> Result<Option<String>, anyhow::Error> {
+    let listen_paths = distinct_lookup_values(
+        window
+            .iter()
+            .filter(|proxy| !proxy.dispatch_kind.is_stream())
+            .filter_map(|proxy| proxy.listen_path.as_deref()),
+    );
+    let host_only_ports: Vec<Option<u16>> = window
+        .iter()
+        .filter(|proxy| {
+            !proxy.dispatch_kind.is_stream()
+                && proxy.listen_path.is_none()
+                && !proxy.hosts.is_empty()
+        })
+        .map(|proxy| proxy.listen_port)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let names = distinct_lookup_values(window.iter().filter_map(|proxy| proxy.name.as_deref()));
+    let mut routes: HashMap<Option<String>, Vec<PersistedRoute>> = HashMap::new();
+    for route in db
+        .persisted_routes(namespace, &listen_paths, &host_only_ports)
+        .await?
+    {
+        routes
+            .entry(route.listen_path.clone())
+            .or_default()
+            .push(route);
+    }
+    let used_names = db.used_proxy_names(namespace, &names).await?;
+
+    for proxy in window {
+        if !proxy.dispatch_kind.is_stream() && batch_route_may_conflict(proxy, &routes) {
             match db
                 .check_listen_path_unique(
                     namespace,
@@ -11084,7 +11235,9 @@ async fn batch_existing_resource_conflict(
                 }
             }
         }
-        if let Some(name) = proxy.name.as_deref() {
+        if let Some(name) = proxy.name.as_deref()
+            && used_names.contains(name)
+        {
             match db.check_proxy_name_unique(namespace, name, None).await? {
                 true => {}
                 false => {
@@ -11092,17 +11245,8 @@ async fn batch_existing_resource_conflict(
                 }
             }
         }
-    }
-
-    for upstream in &batch.upstreams {
-        if let Some(name) = upstream.name.as_deref() {
-            match db.check_upstream_name_unique(namespace, name, None).await? {
-                true => {}
-                false => {
-                    return Ok(Some(format!("Upstream name '{}' already exists", name)));
-                }
-            }
-        }
+        // Comparing hosts against a large route bucket is CPU work.
+        tokio::task::yield_now().await;
     }
 
     Ok(None)
@@ -11627,17 +11771,39 @@ async fn handle_batch_create(
         .map(|plugin_config| (plugin_config.id.as_str(), plugin_config))
         .collect();
 
+    // One namespace-predicated bulk read of the persisted upstreams the batch
+    // references serves the existence, API-spec ownership and subset checks
+    // below for every proxy (issue #8262).
+    let persisted_upstream_ids = distinct_lookup_values(
+        batch
+            .proxies
+            .iter()
+            .filter_map(|proxy| proxy.upstream_id.as_deref())
+            .filter(|upstream_id| !batch_upstream_ids.contains(upstream_id)),
+    );
+    let persisted_upstreams: HashMap<String, crate::config::types::Upstream> =
+        if persisted_upstream_ids.is_empty() {
+            HashMap::new()
+        } else {
+            match batch_reference_lookup(
+                namespace,
+                db.get_upstreams_by_ids(namespace, &persisted_upstream_ids)
+                    .await,
+            ) {
+                Ok(upstreams) => upstreams
+                    .into_iter()
+                    .map(|upstream| (upstream.id.clone(), upstream))
+                    .collect(),
+                Err(response) => return Ok(response),
+            }
+        };
+
     for proxy in &batch.proxies {
-        // One namespace-predicated read of a persisted upstream serves the
-        // existence, API-spec ownership and subset checks below.
         let persisted_upstream = match proxy.upstream_id.as_deref() {
             Some(upstream_id) if !batch_upstream_ids.contains(upstream_id) => {
-                match batch_reference_lookup(
-                    namespace,
-                    db.get_upstream(namespace, upstream_id).await,
-                ) {
-                    Ok(Some(upstream)) => Some(upstream),
-                    Ok(None) => {
+                match persisted_upstreams.get(upstream_id) {
+                    Some(upstream) => Some(upstream),
+                    None => {
                         // Upstream reads are namespace-predicated (issue #2122
                         // DB-M1): an upstream in another namespace reports as
                         // missing, so cross-namespace references are rejected
@@ -11648,7 +11814,6 @@ async fn handle_batch_create(
                         ));
                         None
                     }
-                    Err(response) => return Ok(response),
                 }
             }
             _ => None,
@@ -11659,9 +11824,7 @@ async fn handle_batch_create(
         // a batch proxy is never spec-owned and batch upstreams never are.
         if let (Some(upstream_id), Some(owner_spec_id)) = (
             proxy.upstream_id.as_deref(),
-            persisted_upstream
-                .as_ref()
-                .and_then(|upstream| upstream.api_spec_id.as_deref()),
+            persisted_upstream.and_then(|upstream| upstream.api_spec_id.as_deref()),
         ) {
             validation_errors.push(format!(
                 "Proxy '{}' references upstream_id '{}' that is owned by api_spec '{}'; create a hand-managed upstream or update the owning API spec",
@@ -11675,7 +11838,7 @@ async fn handle_batch_create(
             let subset_exists = batch_upstreams
                 .get(upstream_id)
                 .copied()
-                .or(persisted_upstream.as_ref())
+                .or(persisted_upstream)
                 .is_some_and(|upstream| {
                     upstream
                         .subsets

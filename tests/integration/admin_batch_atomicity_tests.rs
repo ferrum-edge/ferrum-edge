@@ -516,3 +516,391 @@ async fn committed_graph_writes_one_audit_event_with_full_counts() {
     assert_eq!(event["diff"]["after"]["proxies"], 2);
     assert_eq!(event["diff"]["after"]["plugin_configs"], 2);
 }
+
+fn plain_consumers(count: usize, id_prefix: &str) -> Vec<Value> {
+    (0..count)
+        .map(|index| {
+            json!({
+                "id": format!("{id_prefix}-consumer-{index:04}"),
+                "username": format!("{id_prefix}-user-{index:04}"),
+            })
+        })
+        .collect()
+}
+
+fn plain_proxies(count: usize, id_prefix: &str) -> Vec<Value> {
+    (0..count)
+        .map(|index| {
+            json!({
+                "id": format!("{id_prefix}-proxy-{index:04}"),
+                "listen_path": format!("/{id_prefix}/{index:04}"),
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": 8080,
+            })
+        })
+        .collect()
+}
+
+fn named_upstream(id: &str, name: &str) -> Value {
+    json!({
+        "id": id,
+        "name": name,
+        "targets": [{"host": "10.0.0.10", "port": 8080, "weight": 100}],
+        "algorithm": "round_robin",
+    })
+}
+
+async fn conflict_message(base: &str, path: &str, namespace: &str, body: &Value) -> String {
+    let (status, response) = post_ns(base, path, namespace, body).await;
+    assert_eq!(status, 409, "{path} must conflict: {response:?}");
+    response["error"]
+        .as_str()
+        .expect("conflict message")
+        .to_string()
+}
+
+/// Conflicts with stored resources are found by bulk reads (issue #8262), but
+/// the item reported and its wording are the ones an item-by-item pass gives:
+/// the first conflicting item in payload order, consumers before proxies before
+/// upstreams, identity before credentials, and route before name. The payload
+/// is larger than one bulk read, and the conflicts sit on both sides of it.
+#[tokio::test]
+async fn batch_reports_the_first_stored_conflict_in_payload_order_across_bulk_reads() {
+    const COUNT: usize = 510;
+    let tmp = TempDir::new().unwrap();
+    let (base, _shutdown) = start_admin(admin_state(make_store(&tmp).await)).await;
+    let namespace = "bulk-conflicts";
+    let key = "seed-key-0123456789abcdef0123456789";
+    let seeds = [
+        (
+            "/consumers",
+            json!({
+                "id": "seed-consumer",
+                "username": "seed-user",
+                "custom_id": "seed-custom",
+                "credentials": {"keyauth": [{"key": key}]},
+            }),
+        ),
+        (
+            "/proxies",
+            json!({
+                "id": "seed-proxy",
+                "name": "seed-proxy-name",
+                "listen_path": "/seed",
+                "hosts": ["*.seed.test"],
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": 8080,
+            }),
+        ),
+        (
+            "/proxies",
+            json!({
+                "id": "seed-host-only-proxy",
+                "hosts": ["*.host-only.test"],
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": 8080,
+            }),
+        ),
+        (
+            "/upstreams",
+            named_upstream("seed-upstream", "seed-upstream-name"),
+        ),
+    ];
+    for (path, seed) in &seeds {
+        let (status, body) = post_ns(&base, path, namespace, seed).await;
+        assert_eq!(status, 201, "seed {path} failed: {body:?}");
+    }
+
+    let mut consumers = plain_consumers(COUNT, "bulk");
+    let mut proxies = plain_proxies(COUNT, "bulk");
+    let mut upstreams: Vec<Value> = (0..COUNT)
+        .map(|index| {
+            named_upstream(
+                &format!("bulk-upstream-{index:04}"),
+                &format!("bulk-upstream-name-{index:04}"),
+            )
+        })
+        .collect();
+
+    // Each step adds a conflict that the item-by-item order reaches earlier
+    // than every conflict already in the payload.
+    upstreams[505]["name"] = json!("seed-upstream-name");
+    proxies[505]["name"] = json!("seed-proxy-name");
+    let steps = [
+        ("/upstreams", 505),
+        ("/proxies", 505),
+        // Same item: its route is checked before its name.
+        ("/proxies-route", 505),
+        ("/proxies-host-only", 7),
+        ("/consumers-late", 505),
+        ("/consumers-key", 20),
+        // Same item: its identity is checked before its credentials.
+        ("/consumers-identity", 20),
+    ];
+
+    let mut seen = Vec::new();
+    for (step, index) in steps {
+        let (path, item) = match step {
+            "/upstreams" => ("/upstreams", upstreams[index].clone()),
+            "/proxies" => ("/proxies", proxies[index].clone()),
+            "/proxies-route" => {
+                proxies[index]["listen_path"] = json!("/seed");
+                proxies[index]["hosts"] = json!(["api.seed.test"]);
+                ("/proxies", proxies[index].clone())
+            }
+            "/proxies-host-only" => {
+                let proxy = proxies[index].as_object_mut().unwrap();
+                proxy.remove("listen_path");
+                proxy.insert("hosts".to_string(), json!(["api.host-only.test"]));
+                ("/proxies", proxies[index].clone())
+            }
+            "/consumers-late" => {
+                consumers[index]["username"] = json!("seed-custom");
+                ("/consumers", consumers[index].clone())
+            }
+            "/consumers-key" => {
+                consumers[index]["credentials"] = json!({"keyauth": [{"key": key}]});
+                ("/consumers", consumers[index].clone())
+            }
+            "/consumers-identity" => {
+                consumers[index]["custom_id"] = json!("seed-user");
+                ("/consumers", consumers[index].clone())
+            }
+            other => panic!("unknown step {other}"),
+        };
+        let expected = conflict_message(&base, path, namespace, &item).await;
+        let batch = json!({
+            "consumers": &consumers,
+            "proxies": &proxies,
+            "upstreams": &upstreams,
+        });
+        let reported = conflict_message(&base, "/batch", namespace, &batch).await;
+        assert_eq!(reported, expected, "step {step}");
+        seen.push(reported);
+    }
+    // The route conflicts share one message; every other step has its own.
+    seen.dedup();
+    assert_eq!(seen.len(), 6, "{seen:?}");
+
+    // The same names and routes are free in another namespace, and a stored
+    // route with other hosts does not conflict.
+    let (status, body) = post_ns(
+        &base,
+        "/batch",
+        "bulk-conflicts-other",
+        &json!({
+            "consumers": plain_consumers(COUNT, "other")
+                .into_iter()
+                .enumerate()
+                .map(|(index, mut consumer)| {
+                    if index == 505 {
+                        consumer["username"] = json!("seed-user");
+                    }
+                    consumer
+                })
+                .collect::<Vec<_>>(),
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body:?}");
+    let (status, body) = post_ns(
+        &base,
+        "/batch",
+        namespace,
+        &json!({
+            "proxies": [{
+                "id": "distinct-host-proxy",
+                "listen_path": "/seed",
+                "hosts": ["other.test"],
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": 8080,
+            }],
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{body:?}");
+}
+
+/// Persisted upstream references are read once for the whole batch; the errors
+/// still follow the proxies' payload order, one per proxy.
+#[tokio::test]
+async fn batch_reports_upstream_reference_errors_per_proxy_in_payload_order() {
+    let tmp = TempDir::new().unwrap();
+    let (base, _shutdown) = start_admin(admin_state(make_store(&tmp).await)).await;
+    let namespace = "bulk-references";
+    for (namespace, id) in [
+        (namespace, "stored-upstream"),
+        ("bulk-references-other", "foreign-upstream"),
+    ] {
+        let (status, body) = post_ns(&base, "/upstreams", namespace, &named_upstream(id, id)).await;
+        assert_eq!(status, 201, "{body:?}");
+    }
+    let mut proxies = plain_proxies(5, "refs");
+    for (proxy, upstream_id) in proxies.iter_mut().zip([
+        "stored-upstream",
+        "z-missing-upstream",
+        "stored-upstream",
+        "foreign-upstream",
+        "z-missing-upstream",
+    ]) {
+        proxy["upstream_id"] = json!(upstream_id);
+    }
+    proxies[2]["upstream_subset"] = json!("missing-subset");
+
+    let (status, body) = post_ns(&base, "/batch", namespace, &json!({"proxies": &proxies})).await;
+    assert_eq!(status, 400, "{body:?}");
+    let text = body.to_string();
+    let positions: Vec<usize> = [
+        "Proxy 'refs-proxy-0001' references upstream_id 'z-missing-upstream' that does not exist",
+        "Proxy 'refs-proxy-0002' references upstream_subset 'missing-subset' that is not defined on upstream_id 'stored-upstream'",
+        "Proxy 'refs-proxy-0003' references upstream_id 'foreign-upstream' that does not exist",
+        "Proxy 'refs-proxy-0004' references upstream_id 'z-missing-upstream' that does not exist",
+    ]
+    .iter()
+    .map(|message| {
+        text.find(message)
+            .unwrap_or_else(|| panic!("missing {message:?} in {text}"))
+    })
+    .collect();
+    assert!(positions.is_sorted(), "errors out of order: {text}");
+    assert!(!text.contains("refs-proxy-0000"), "{text}");
+}
+
+/// Every bulk prefilter names each value its point check would reject, in the
+/// requested namespace only, whichever read batch the value falls in.
+#[tokio::test]
+async fn bulk_uniqueness_prefilters_agree_with_the_point_checks() {
+    let tmp = TempDir::new().unwrap();
+    let store = make_store(&tmp).await;
+    let (base, _shutdown) = start_admin(admin_state(store.clone())).await;
+    let namespace = "bulk-prefilter";
+    let key = "prefilter-key-0123456789abcdef012345";
+    for (path, seed) in [
+        (
+            "/consumers",
+            json!({
+                "id": "held-id",
+                "username": "held-user",
+                "custom_id": "held-custom",
+                "credentials": {
+                    "keyauth": [{"key": key}],
+                    "mtls_auth": [{"identity": "held.example.test"}],
+                },
+            }),
+        ),
+        ("/upstreams", named_upstream("held-upstream", "held-name")),
+        (
+            "/proxies",
+            json!({
+                "id": "held-path",
+                "name": "held-name",
+                "listen_path": "/held",
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": 8080,
+            }),
+        ),
+        (
+            "/proxies",
+            json!({
+                "id": "held-host-only",
+                "hosts": ["held.test"],
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": 8080,
+            }),
+        ),
+    ] {
+        let (status, body) = post_ns(&base, path, namespace, &seed).await;
+        assert_eq!(status, 201, "seed {path} failed: {body:?}");
+    }
+
+    let free: Vec<String> = (0..501).map(|index| format!("free-{index:04}")).collect();
+    let with = |held: &[&str]| {
+        let mut values = free.clone();
+        values.extend(held.iter().map(|value| value.to_string()));
+        values
+    };
+    let set = |held: &[&str]| -> std::collections::HashSet<String> {
+        held.iter().map(|value| value.to_string()).collect()
+    };
+
+    let identities = ["held-id", "held-user", "held-custom"];
+    // The mTLS index stores the trimmed identity, and so does the point check.
+    let mtls = ["held.example.test", " held.example.test "];
+    let names = ["held-name"];
+    for (queried, held) in [(namespace, true), ("bulk-prefilter-other", false)] {
+        let expect = |values: &[&str]| if held { set(values) } else { set(&[]) };
+        assert_eq!(
+            store
+                .claimed_consumer_identities(queried, &with(&identities))
+                .await
+                .unwrap(),
+            expect(&identities)
+        );
+        assert_eq!(
+            store
+                .claimed_keyauth_keys(queried, &with(&[key]))
+                .await
+                .unwrap(),
+            expect(&[key])
+        );
+        assert_eq!(
+            store
+                .claimed_mtls_identities(queried, &with(&mtls))
+                .await
+                .unwrap(),
+            expect(&mtls)
+        );
+        assert_eq!(
+            store
+                .used_proxy_names(queried, &with(&names))
+                .await
+                .unwrap(),
+            expect(&names)
+        );
+        assert_eq!(
+            store
+                .used_upstream_names(queried, &with(&names))
+                .await
+                .unwrap(),
+            expect(&names)
+        );
+        let routes = store
+            .persisted_routes(queried, &with(&["/held"]), &[None, Some(8443)])
+            .await
+            .unwrap();
+        let mut keys: Vec<_> = routes
+            .iter()
+            .map(|route| (route.listen_path.as_deref(), route.hosts.join(",")))
+            .collect();
+        keys.sort();
+        let expected = if held {
+            vec![
+                (None, "held.test".to_string()),
+                (Some("/held"), String::new()),
+            ]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(keys, expected);
+        assert!(routes.iter().all(|route| route.listen_port.is_none()));
+    }
+
+    // Hosts that cannot be decoded are reported as catch-all, so the point
+    // check still runs and reports the corruption.
+    sqlx::query("UPDATE proxies SET hosts = 'not-json' WHERE id = 'held-host-only'")
+        .execute(&store.pool())
+        .await
+        .unwrap();
+    let routes = store
+        .persisted_routes(namespace, &[], &[None])
+        .await
+        .unwrap();
+    assert_eq!(routes.len(), 1);
+    assert!(routes[0].hosts.is_empty());
+}
