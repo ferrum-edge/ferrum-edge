@@ -155,6 +155,41 @@ impl ConfigDelta {
             && self.modified_upstreams.is_empty()
     }
 
+    /// True when the delta reports no change outside consumers.
+    ///
+    /// The destructure has no `..` on purpose: a new field does not compile
+    /// until it is listed here. Unless it can only describe consumers, require
+    /// it to be empty, so callers that skip work on `true` keep doing the work.
+    pub fn changes_only_consumers(&self) -> bool {
+        let Self {
+            added_consumers: _,
+            removed_consumer_ids: _,
+            modified_consumers: _,
+            added_proxies,
+            removed_proxy_ids,
+            modified_proxies,
+            added_plugin_configs,
+            removed_plugin_config_ids,
+            modified_plugin_configs,
+            plugin_association_changed_proxy_ids,
+            global_plugin_configs_changed,
+            added_upstreams,
+            removed_upstream_ids,
+            modified_upstreams,
+        } = self;
+        added_proxies.is_empty()
+            && removed_proxy_ids.is_empty()
+            && modified_proxies.is_empty()
+            && added_plugin_configs.is_empty()
+            && removed_plugin_config_ids.is_empty()
+            && modified_plugin_configs.is_empty()
+            && plugin_association_changed_proxy_ids.is_empty()
+            && !global_plugin_configs_changed
+            && added_upstreams.is_empty()
+            && removed_upstream_ids.is_empty()
+            && modified_upstreams.is_empty()
+    }
+
     /// Namespace-qualified keys of all proxies that need their plugin lists rebuilt.
     ///
     /// A proxy needs plugin rebuild if:

@@ -4238,3 +4238,148 @@ fn incremental_noop_never_overwrites_a_base_accepted_while_it_staged() {
     assert_eq!(stored.known_namespaces, vec!["concurrent-ns".to_string()]);
     assert_eq!(stored.loaded_at, concurrent_loaded_at);
 }
+
+/// Holds the capability-refresh runner role, so a refresh a config change
+/// schedules stays visible as the coalescer's pending flag and never probes.
+struct HeldCapabilityRefresh {
+    coalescer: ferrum_edge::proxy::backend_capabilities::SharedRefreshCoalescer,
+    _guard: ferrum_edge::proxy::backend_capabilities::RefreshRunnerGuard,
+}
+
+impl HeldCapabilityRefresh {
+    fn new(state: &ProxyState) -> Self {
+        use ferrum_edge::proxy::backend_capabilities::RefreshRole;
+
+        let coalescer = Arc::clone(&state.backend_capabilities_refresh);
+        let RefreshRole::Runner(guard) = coalescer.request() else {
+            panic!("no refresh may be running yet");
+        };
+        assert!(coalescer.take_pending());
+        Self {
+            coalescer,
+            _guard: guard,
+        }
+    }
+
+    /// Whether a refresh was requested since the last call.
+    fn take_scheduled(&self) -> bool {
+        self.coalescer.take_pending()
+    }
+}
+
+fn capability_refresh_base() -> GatewayConfig {
+    let mut routed = test_proxy("routed", "/routed");
+    routed.upstream_id = Some("u1".to_string());
+    GatewayConfig {
+        proxies: vec![test_proxy("direct", "/direct"), routed],
+        consumers: vec![test_consumer("c1", "alice")],
+        plugin_configs: vec![test_plugin_config("log", true)],
+        upstreams: vec![test_upstream("u1", "backend.test", 8443)],
+        ..Default::default()
+    }
+}
+
+/// Issue #8267: a consumer edit cannot change what the gateway probes, so it
+/// must not dial every backend again. Every other change still must.
+#[tokio::test(flavor = "multi_thread")]
+async fn full_reload_schedules_a_capability_refresh_unless_only_consumers_changed() {
+    let state = proxy_state_with_config(capability_refresh_base());
+    let refresh = HeldCapabilityRefresh::new(&state);
+    let reload = |edit: &dyn Fn(&mut GatewayConfig)| {
+        let mut candidate = (*state.current_config()).clone();
+        // Every reload carries a consumer change; `edit` adds the rest.
+        candidate.consumers[0].username.push('x');
+        candidate.consumers[0].updated_at = UtcTimestamp::now();
+        edit(&mut candidate);
+        assert_eq!(state.update_config(candidate), ConfigApplyOutcome::Applied);
+        refresh.take_scheduled()
+    };
+
+    assert!(!reload(&|_| {}), "consumer modified");
+    assert!(
+        !reload(&|config| config.consumers.push(test_consumer("c2", "bob"))),
+        "consumer added"
+    );
+    assert!(
+        !reload(&|config| config.consumers.truncate(1)),
+        "consumer removed"
+    );
+
+    assert!(
+        reload(&|config| config.proxies.push(test_proxy("new", "/new"))),
+        "proxy added"
+    );
+    assert!(
+        reload(&|config| config.proxies.retain(|proxy| proxy.id != "new")),
+        "proxy removed"
+    );
+    // Invisible to ConfigDelta: the upstream row keeps its `updated_at`.
+    assert!(
+        reload(&|config| config.upstreams[0].targets[0].host = "moved.test".to_string()),
+        "upstream retargeted under a reused timestamp"
+    );
+    assert!(
+        reload(&|config| config.upstreams[0].backend_tls_sni = Some("sni.test".to_string())),
+        "upstream TLS changed under a reused timestamp"
+    );
+    assert!(
+        reload(&|config| {
+            config.plugin_configs[0].enabled = false;
+            config.plugin_configs[0].updated_at = UtcTimestamp::now();
+        }),
+        "plugin config changed"
+    );
+    assert!(
+        reload(&|config| config.mesh = Some(Default::default())),
+        "a mesh block always refreshes"
+    );
+    assert!(reload(&|_| {}), "a mesh block always refreshes");
+    assert!(reload(&|config| config.mesh = None), "mesh block withdrawn");
+    assert!(!reload(&|_| {}), "consumer modified again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_apply_schedules_a_capability_refresh_unless_only_consumers_changed() {
+    let state = proxy_state_with_config(capability_refresh_base());
+    let refresh = HeldCapabilityRefresh::new(&state);
+
+    let mut consumer_only = empty_delta_at(UtcTimestamp::now());
+    consumer_only.added_or_modified_consumers = vec![test_consumer("c2", "bob")];
+    consumer_only.removed_consumer_ids = vec![NamespacedResourceId::new(
+        ferrum_edge::config::types::default_namespace(),
+        "c1",
+    )];
+    assert_eq!(
+        state.apply_incremental(consumer_only).await,
+        ConfigApplyOutcome::Applied
+    );
+    assert!(!refresh.take_scheduled(), "consumer-only delta");
+    assert_eq!(state.current_config().consumers.len(), 1);
+
+    // The upstream keeps its `updated_at`, so ConfigDelta reports only the
+    // consumer.
+    let mut hidden_upstream = empty_delta_at(UtcTimestamp::now());
+    let mut upstream = state.current_config().upstreams[0].clone();
+    upstream.targets[0].host = "moved.test".to_string();
+    hidden_upstream.added_or_modified_consumers = vec![test_consumer("c3", "carol")];
+    hidden_upstream.added_or_modified_upstreams = vec![upstream];
+    assert_eq!(
+        state.apply_incremental(hidden_upstream).await,
+        ConfigApplyOutcome::Applied
+    );
+    assert!(
+        refresh.take_scheduled(),
+        "upstream under a reused timestamp"
+    );
+
+    assert_eq!(
+        state
+            .apply_incremental(delta_with_proxy(
+                test_proxy("new", "/new"),
+                UtcTimestamp::now()
+            ))
+            .await,
+        ConfigApplyOutcome::Applied
+    );
+    assert!(refresh.take_scheduled(), "proxy added");
+}

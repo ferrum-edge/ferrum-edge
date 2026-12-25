@@ -14224,6 +14224,32 @@ impl ProxyState {
         }
     }
 
+    /// Whether publishing `new_config` over `old_config` provably leaves every
+    /// backend capability key, and so the set of probed targets, unchanged
+    /// (issue #8267).
+    ///
+    /// [`Self::collect_backend_capability_targets`] reads exactly
+    /// `GatewayConfig::{proxies, upstreams, plugin_configs, mesh}`; the rest of
+    /// its input (load-balancer targets, egress policy) does not come from the
+    /// change. A consumer-only [`ConfigDelta`](crate::config_delta::ConfigDelta)
+    /// alone is no proof, because a delta does not report projected dispatch
+    /// or TLS state, or an upstream edited under a reused `updated_at`: those
+    /// collections must also be equal. A mesh block always refreshes, since a
+    /// mesh-only publication schedules no refresh of its own and its new
+    /// destinations wait for the next change.
+    fn change_keeps_backend_capability_targets(
+        delta: &crate::config_delta::ConfigDelta,
+        old_config: &GatewayConfig,
+        new_config: &GatewayConfig,
+    ) -> bool {
+        delta.changes_only_consumers()
+            && old_config.mesh.is_none()
+            && new_config.mesh.is_none()
+            && old_config.proxies == new_config.proxies
+            && old_config.upstreams == new_config.upstreams
+            && old_config.plugin_configs == new_config.plugin_configs
+    }
+
     fn spawn_capability_refresh_runner(&self, guard: RefreshRunnerGuard) {
         let state = self.clone();
         // Detached from the caller future: aborting an admin/DP waiter
@@ -16088,6 +16114,7 @@ impl ProxyState {
         let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let capability_targets_kept = std::cell::Cell::new(false);
         let projected_routes_changed_flag = std::cell::Cell::new(false);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
@@ -16242,6 +16269,11 @@ impl ProxyState {
                     &delta,
                     country_mmdb_load_mode,
                 )?;
+                capability_targets_kept.set(Self::change_keeps_backend_capability_targets(
+                    &delta,
+                    &current.config,
+                    new_config,
+                ));
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
@@ -16405,7 +16437,11 @@ impl ProxyState {
         }
 
         warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
-        self.spawn_backend_capability_refresh();
+        // A consumer-only change cannot add or change a probe target, and each
+        // run dials every backend whose HTTP/3 support is not established.
+        if !capability_targets_kept.get() {
+            self.spawn_backend_capability_refresh();
+        }
 
         // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
@@ -16820,6 +16856,7 @@ impl ProxyState {
         let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let capability_targets_kept = std::cell::Cell::new(false);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
         let mut projected_lb_upstreams_for_reconcile: Vec<Upstream> = Vec::new();
@@ -16959,6 +16996,11 @@ impl ProxyState {
                     &delta,
                     crate::plugin_cache::CountryMmdbLoadMode::PreloadedOnly,
                 )?;
+                capability_targets_kept.set(Self::change_keeps_backend_capability_targets(
+                    &delta,
+                    &current.config,
+                    new_config,
+                ));
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
@@ -17102,8 +17144,11 @@ impl ProxyState {
         // H3-only backend would otherwise keep 502-ing via reqwest until
         // the next periodic tick. The coalescer absorbs bursts so a DB
         // poll storm or rapid CP push sequence still fans out to at most
-        // one in-flight probe + one queued re-run.
-        self.spawn_backend_capability_refresh();
+        // one in-flight probe + one queued re-run. A consumer-only change
+        // cannot add or change a probe target, so it schedules none.
+        if !capability_targets_kept.get() {
+            self.spawn_backend_capability_refresh();
+        }
 
         // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
