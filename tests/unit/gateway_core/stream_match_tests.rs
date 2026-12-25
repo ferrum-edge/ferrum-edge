@@ -1,13 +1,17 @@
 //! External tests for VirtualService L4 `Proxy.stream_match` predicates.
 
+use ferrum_edge::config::db_backend::NamespacedResourceId;
+use ferrum_edge::config::types::{Proxy, wildcard_matches};
 use ferrum_edge::proxy::stream_match::{
-    CompiledStreamMatch, OtherGatewayRouteLog, StreamMatchArm, StreamMatchCriteria,
-    StreamMatchEvidence, canonicalize_gateway_name, resolve_shared_stream_proxy_in_epoch,
+    CompiledStreamMatch, OtherGatewayRouteLog, SharedStreamCohort, StreamMatchArm,
+    StreamMatchCriteria, StreamMatchEvidence, canonicalize_gateway_name,
     source_namespace_from_spiffe, stream_route_applies_to_gateway, trustworthy_source_labels,
     validate_canonical_gateway_ref,
 };
+use ferrum_edge::request_epoch::RequestEpoch;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 fn workload(
     address: &str,
@@ -70,6 +74,76 @@ fn epoch_for(
         &consumer_index,
         &load_balancer,
     )
+}
+
+fn cohort_of(candidates: &[NamespacedResourceId]) -> SharedStreamCohort {
+    SharedStreamCohort::new(candidates[0].clone(), candidates.to_vec())
+}
+
+fn select_shared_stream_proxy<'e>(
+    sni: Option<&str>,
+    candidates: &[NamespacedResourceId],
+    evidence: &StreamMatchEvidence<'_>,
+    epoch: &'e RequestEpoch,
+) -> Option<&'e Proxy> {
+    cohort_of(candidates)
+        .for_epoch(epoch)
+        .select(sni, evidence, epoch)
+}
+
+/// The routing rule stated as one scan over the candidates: every candidate
+/// with a matcher makes the list ordered, otherwise exact beats wildcard beats
+/// catch-all, and the first candidate wins within a tier.
+fn scan_candidates<'e>(
+    sni: Option<&str>,
+    candidates: &[NamespacedResourceId],
+    evidence: &StreamMatchEvidence<'_>,
+    epoch: &'e RequestEpoch,
+) -> Option<&'e str> {
+    let find = |id: &NamespacedResourceId| {
+        epoch
+            .config()
+            .proxies
+            .iter()
+            .find(|proxy| proxy.namespace == id.namespace && proxy.id == id.id)
+    };
+    let constrained = |proxy: &Proxy| proxy.stream_match.as_ref().is_some_and(|m| !m.is_empty());
+    let present: Vec<&Proxy> = candidates.iter().filter_map(find).collect();
+    if present
+        .iter()
+        .any(|proxy| constrained(proxy) && proxy.compiled_stream_match.is_none())
+    {
+        return None;
+    }
+    let accepted: Vec<&Proxy> = present
+        .iter()
+        .copied()
+        .filter(|proxy| {
+            proxy
+                .compiled_stream_match
+                .as_ref()
+                .is_none_or(|matcher| matcher.matches(evidence))
+        })
+        .collect();
+    let exact = |proxy: &Proxy| sni.is_some_and(|name| proxy.hosts.iter().any(|h| h == name));
+    let wildcard = |proxy: &Proxy| {
+        sni.is_some_and(|name| proxy.hosts.iter().any(|h| wildcard_matches(h, name)))
+    };
+    let catch_all = |proxy: &Proxy| proxy.hosts.is_empty();
+    let first = |tier: &dyn Fn(&Proxy) -> bool| accepted.iter().copied().find(|proxy| tier(proxy));
+    let selected = if !present
+        .iter()
+        .any(|proxy| proxy.passthrough || !proxy.hosts.is_empty())
+    {
+        first(&|_| true)
+    } else if present.len() == candidates.len() && present.iter().all(|proxy| constrained(proxy)) {
+        first(&|proxy| exact(proxy) || wildcard(proxy) || catch_all(proxy))
+    } else {
+        first(&exact)
+            .or_else(|| first(&wildcard))
+            .or_else(|| first(&catch_all))
+    };
+    selected.map(|proxy| proxy.id.as_str())
 }
 
 #[test]
@@ -269,8 +343,6 @@ fn exact_node_waypoint_scope_overrides_shared_spiffe_ambiguity() {
 
 #[test]
 fn passthrough_same_sni_uses_semantic_candidate_order_with_double_digits() {
-    use ferrum_edge::config::db_backend::NamespacedResourceId;
-
     let match_two = StreamMatchCriteria {
         arms: vec![StreamMatchArm {
             source_subnets: vec!["127.0.0.0/8".to_string()],
@@ -296,21 +368,14 @@ fn passthrough_same_sni_uses_semantic_candidate_order_with_double_digits() {
         source_ip: Some("127.0.0.1".parse().unwrap()),
         ..Default::default()
     };
-    let selected = resolve_shared_stream_proxy_in_epoch(
-        Some("secure.example.com"),
-        &candidates,
-        &evidence,
-        &epoch,
-        true,
-    )
-    .unwrap();
+    let selected =
+        select_shared_stream_proxy(Some("secure.example.com"), &candidates, &evidence, &epoch)
+            .unwrap();
     assert_eq!(selected.id, "route-match-2");
 }
 
 #[test]
 fn virtual_service_tls_order_precedes_generic_sni_specificity() {
-    use ferrum_edge::config::db_backend::NamespacedResourceId;
-
     let criteria = || StreamMatchCriteria {
         arms: vec![StreamMatchArm {
             gateways: vec!["mesh".to_string()],
@@ -326,7 +391,7 @@ fn virtual_service_tls_order_precedes_generic_sni_specificity() {
         NamespacedResourceId::new("default".to_string(), "earlier-wildcard".to_string()),
         NamespacedResourceId::new("default".to_string(), "later-exact".to_string()),
     ];
-    let selected = resolve_shared_stream_proxy_in_epoch(
+    let selected = select_shared_stream_proxy(
         Some("secure.example.com"),
         &candidates,
         &StreamMatchEvidence {
@@ -334,7 +399,6 @@ fn virtual_service_tls_order_precedes_generic_sni_specificity() {
             ..Default::default()
         },
         &epoch,
-        true,
     )
     .unwrap();
     assert_eq!(selected.id, "earlier-wildcard");
@@ -369,8 +433,6 @@ fn source_namespace_requires_canonical_unambiguous_istio_spiffe_path() {
 
 #[test]
 fn configured_but_uncompiled_passthrough_matcher_fails_closed() {
-    use ferrum_edge::config::db_backend::NamespacedResourceId;
-
     let invalid = StreamMatchCriteria {
         arms: vec![StreamMatchArm {
             source_subnets: vec!["not-a-cidr".to_string()],
@@ -387,7 +449,7 @@ fn configured_but_uncompiled_passthrough_matcher_fails_closed() {
         NamespacedResourceId::new("default".to_string(), "fallback".to_string()),
     ];
     assert!(
-        resolve_shared_stream_proxy_in_epoch(
+        select_shared_stream_proxy(
             Some("secure.example.com"),
             &candidates,
             &StreamMatchEvidence {
@@ -395,10 +457,161 @@ fn configured_but_uncompiled_passthrough_matcher_fails_closed() {
                 ..Default::default()
             },
             &epoch,
-            true,
         )
         .is_none()
     );
+}
+
+/// Issue #8295: the precomputed host lookup selects what a scan over the
+/// candidates selects, for every candidate order.
+#[test]
+fn a_shared_cohort_selects_what_a_candidate_scan_selects() {
+    let from = |subnet: &str| StreamMatchCriteria {
+        arms: vec![StreamMatchArm {
+            source_subnets: vec![subnet.to_string()],
+            ..Default::default()
+        }],
+    };
+    let open = StreamMatchCriteria::default;
+    let route = passthrough_proxy_with_hosts;
+    let mut l4_a = route("l4-a", &[], from("192.0.2.0/24"));
+    let mut l4_b = route("l4-b", &[], from("127.0.0.0/8"));
+    l4_a.passthrough = false;
+    l4_b.passthrough = false;
+
+    let groups = [
+        // Host tiers, with exact names repeated and shadowed by wildcards.
+        vec![
+            route("catch-all", &[], open()),
+            route("wildcard", &["*.example.com"], open()),
+            route("wildcard-deep", &["*.a.example.com", "other.test"], open()),
+            route("exact", &["x.example.com", "y.a.example.com"], open()),
+            route("exact-again", &["x.example.com"], open()),
+        ],
+        // Some candidates constrained: tiers still decide, and a candidate the
+        // evidence refuses leaves its tier to the next one.
+        vec![
+            route("exact-refused", &["x.example.com"], from("192.0.2.0/24")),
+            route("exact-accepted", &["x.example.com"], from("127.0.0.0/8")),
+            route("wildcard-refused", &["*.example.com"], from("192.0.2.0/24")),
+            route("wildcard-open", &["*.example.com"], open()),
+        ],
+        // Every candidate constrained: the first rule wins.
+        vec![
+            route("rule-refused", &["x.example.com"], from("192.0.2.0/24")),
+            route("rule-wildcard", &["*.example.com"], from("127.0.0.0/8")),
+            route("rule-exact", &["x.example.com"], from("127.0.0.0/8")),
+            route("rule-any", &[], from("127.0.0.0/8")),
+        ],
+        // No SNI at all.
+        vec![l4_a, l4_b],
+        // One matcher that does not compile refuses the group.
+        vec![
+            route("invalid", &["y.example.com"], from("not-a-cidr")),
+            route("valid", &["x.example.com"], open()),
+        ],
+    ];
+    let names = [
+        None,
+        Some("x.example.com"),
+        Some("y.a.example.com"),
+        Some("z.a.example.com"),
+        Some("example.com"),
+        Some("other.test"),
+        Some("unknown.test"),
+    ];
+    for group in groups {
+        let mut candidates: Vec<NamespacedResourceId> = group
+            .iter()
+            .map(|proxy| NamespacedResourceId::new(proxy.namespace.clone(), proxy.id.clone()))
+            .collect();
+        let epoch_store = epoch_for(group);
+        let epoch = epoch_store.load();
+        for with_missing in [false, true] {
+            if with_missing {
+                // A candidate the configuration no longer holds is skipped.
+                candidates.push(NamespacedResourceId::new("default", "removed"));
+            }
+            for _ in 0..candidates.len() {
+                candidates.rotate_left(1);
+                for reversed in [false, true] {
+                    let mut order = candidates.clone();
+                    if reversed {
+                        order.reverse();
+                    }
+                    let cohort = cohort_of(&order);
+                    for source in ["127.0.0.1", "192.0.2.1", "198.51.100.1"] {
+                        let evidence = StreamMatchEvidence {
+                            source_ip: Some(source.parse().unwrap()),
+                            ..Default::default()
+                        };
+                        for sni in names {
+                            let selected = cohort
+                                .for_epoch(&epoch)
+                                .select(sni, &evidence, &epoch)
+                                .map(|proxy| proxy.id.as_str());
+                            assert_eq!(
+                                selected,
+                                scan_candidates(sni, &order, &evidence, &epoch),
+                                "sni {sni:?}, source {source}, order {order:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The facts are derived once per configuration, and a connection never gets
+/// another configuration's.
+#[test]
+fn a_shared_cohort_is_derived_once_per_configuration() {
+    let open = StreamMatchCriteria::default;
+    let candidates = [
+        NamespacedResourceId::new("default", "one"),
+        NamespacedResourceId::new("default", "two"),
+    ];
+    let before_store = epoch_for(vec![
+        passthrough_proxy_with_hosts("one", &["a.test"], open()),
+        passthrough_proxy_with_hosts("two", &["b.test"], open()),
+    ]);
+    // The reload swaps the names, reorders the proxies and makes one terminate.
+    let mut two = passthrough_proxy_with_hosts("two", &["a.test"], open());
+    two.passthrough = false;
+    two.frontend_tls = true;
+    let after_store = epoch_for(vec![
+        two,
+        passthrough_proxy_with_hosts("one", &["b.test"], open()),
+    ]);
+    let before = before_store.load();
+    let after = after_store.load();
+
+    let cohort = cohort_of(&candidates);
+    let evidence = StreamMatchEvidence::default();
+    let old = cohort.for_epoch(&before);
+    assert!(Arc::ptr_eq(&old, &cohort.for_epoch(&before)));
+    assert!(old.uses_sni());
+    assert!(!old.terminates_tls());
+
+    let new = cohort.for_epoch(&after);
+    assert!(!Arc::ptr_eq(&old, &new));
+    assert!(Arc::ptr_eq(&new, &cohort.for_epoch(&after)));
+    assert!(new.terminates_tls());
+
+    let id = |selected: Option<&Proxy>| selected.map(|proxy| proxy.id.clone());
+    let name = Some("a.test");
+    assert_eq!(
+        id(old.select(name, &evidence, &before)).as_deref(),
+        Some("one")
+    );
+    assert_eq!(
+        id(new.select(name, &evidence, &after)).as_deref(),
+        Some("two")
+    );
+    // Facts of one configuration select nothing in another.
+    assert!(old.select(name, &evidence, &after).is_none());
+    assert!(new.select(name, &evidence, &before).is_none());
 }
 
 #[test]

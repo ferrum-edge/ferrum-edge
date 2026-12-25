@@ -46,6 +46,7 @@ use crate::proxy::stream_error::{
     StreamSetupError, StreamSetupKind, TargetTransportRefusals, find_stream_setup_error,
     stream_dns_setup_error,
 };
+use crate::proxy::stream_match::SharedStreamCohort;
 use crate::proxy::{HalfOpenProbeGuard, LoadBalancerConnectionGuard, stream_lb_accounting_target};
 use crate::request_epoch::{RequestEpoch, RequestEpochStore};
 use crate::retry::ErrorClass;
@@ -2424,9 +2425,10 @@ struct TcpAcceptLoopState {
     tcp_half_close_max_wait_seconds: u64,
     frontend_tls_handshake_timeout_seconds: u64,
     circuit_breaker_cache: Arc<CircuitBreakerCache>,
-    /// Shared so the per-connection clone in the accept loop is a refcount
-    /// bump, not a copy of every candidate id.
-    sni_proxy_ids: Option<Arc<[NamespacedResourceId]>>,
+    /// The proxies sharing the port, when more than one does. Shared so the
+    /// per-connection clone in the accept loop is a refcount bump, and so every
+    /// accept loop uses the same derived routing facts.
+    shared_cohort: Option<Arc<SharedStreamCohort>>,
     adaptive_buffer: Arc<crate::adaptive_buffer::AdaptiveBufferTracker>,
     tcp_fastopen_enabled: bool,
     overload: Arc<crate::overload::OverloadState>,
@@ -2773,7 +2775,12 @@ pub async fn start_tcp_listener(cfg: TcpListenerConfig) -> Result<(), anyhow::Er
         tcp_half_close_max_wait_seconds,
         frontend_tls_handshake_timeout_seconds,
         circuit_breaker_cache,
-        sni_proxy_ids: sni_proxy_ids.map(Arc::from),
+        shared_cohort: sni_proxy_ids.map(|candidates| {
+            Arc::new(SharedStreamCohort::new(
+                NamespacedResourceId::new(proxy_namespace.to_string(), proxy_id.to_string()),
+                candidates,
+            ))
+        }),
         adaptive_buffer,
         tcp_fastopen_enabled,
         overload,
@@ -2941,7 +2948,7 @@ async fn run_tcp_accept_loop(
                 let metrics = state.metrics.clone();
                 let backend_tls = state.backend_tls_cache.clone();
                 let cb_cache = state.circuit_breaker_cache.clone();
-                let sni_proxy_ids = state.sni_proxy_ids.clone();
+                let shared_cohort = state.shared_cohort.clone();
                 let adaptive_buf = state.adaptive_buffer.clone();
                 let overload_for_conn = state.overload.clone();
                 let global_tcp_idle_timeout = state.global_tcp_idle_timeout;
@@ -3273,7 +3280,7 @@ async fn run_tcp_accept_loop(
                         frontend_tls_handshake_timeout_seconds,
                         &cb_cache,
                         &mut stream_ctx,
-                        sni_proxy_ids.as_deref(),
+                        shared_cohort.as_deref(),
                         &adaptive_buf,
                         tcp_fastopen_enabled,
                         ktls_enabled,
@@ -3690,7 +3697,7 @@ async fn handle_tcp_connection(
     frontend_tls_handshake_timeout_seconds: u64,
     circuit_breaker_cache: &CircuitBreakerCache,
     stream_ctx: &mut StreamConnectionContext,
-    sni_proxy_ids: Option<&[NamespacedResourceId]>,
+    shared_cohort: Option<&SharedStreamCohort>,
     adaptive_buffer: &crate::adaptive_buffer::AdaptiveBufferTracker,
     tcp_fastopen: bool,
     ktls_enabled: bool,
@@ -3736,7 +3743,7 @@ async fn handle_tcp_connection(
         start,
         &mut backend_info,
         stream_ctx,
-        sni_proxy_ids,
+        shared_cohort,
         adaptive_buffer,
         tcp_fastopen,
         ktls_enabled,
@@ -4047,18 +4054,6 @@ where
     buf
 }
 
-/// Whether this shared-port candidate makes its listener an opaque-TLS SNI
-/// group rather than an L4 `stream_match` group.
-///
-/// An `__l4_{port}` group is only built on a port that carries no passthrough
-/// candidate and no candidate declaring `hosts` — either would have promoted
-/// the port to `__sni_{port}` during reconcile — so this predicate recovers the
-/// grouping decision from the candidate set without extra listener plumbing.
-#[inline]
-fn proxy_uses_sni_routing(proxy: &crate::config::types::Proxy) -> bool {
-    proxy.passthrough || !proxy.hosts.is_empty()
-}
-
 /// Inner implementation of TCP connection handling that can use `?` for early returns
 /// while the caller always receives backend info for logging.
 #[allow(clippy::too_many_arguments, unused_variables)]
@@ -4079,7 +4074,7 @@ async fn handle_tcp_connection_inner(
     start: Instant,
     backend_info: &mut TcpBackendInfo,
     stream_ctx: &mut StreamConnectionContext,
-    sni_proxy_ids: Option<&[NamespacedResourceId]>,
+    shared_cohort: Option<&SharedStreamCohort>,
     adaptive_buffer: &crate::adaptive_buffer::AdaptiveBufferTracker,
     tcp_fastopen: bool,
     ktls_enabled: bool,
@@ -4109,7 +4104,7 @@ async fn handle_tcp_connection_inner(
 
     // --- Shared-port proxy resolution (SNI and/or L4 stream_match) ---
     // When multiple proxies share a listen_port, candidates arrive in
-    // `sni_proxy_ids`. Passthrough groups peek SNI then apply stream_match;
+    // `shared_cohort`. Passthrough groups peek SNI then apply stream_match;
     // non-passthrough L4 match groups resolve by stream_match alone.
     let listener_namespace = proxy_namespace;
     let source_ip = authoritative_stream_match_source_ip(stream_ctx);
@@ -4151,16 +4146,13 @@ async fn handle_tcp_connection_inner(
     // is passthrough or declares hosts" is exactly the SNI-group predicate.
     // Ordinary opaque `tcp` listeners therefore route by SNI on the same plane
     // as passthrough ones (issue #3264).
-    let shared_port_uses_sni = sni_proxy_ids.is_some_and(|candidate_ids| {
-        epoch
-            .proxy_by_namespaced_id(listener_namespace, proxy_id)
-            .is_some_and(proxy_uses_sni_routing)
-            || candidate_ids.iter().any(|id| {
-                epoch
-                    .proxy_by_namespaced_id(&id.namespace, &id.id)
-                    .is_some_and(proxy_uses_sni_routing)
-            })
-    });
+    //
+    // The cohort derives that and the other candidate facts once per
+    // configuration; `epoch` stays the one this connection was admitted under.
+    let shared_cohort = shared_cohort.map(|cohort| cohort.for_epoch(epoch));
+    let shared_port_uses_sni = shared_cohort
+        .as_ref()
+        .is_some_and(|cohort| cohort.uses_sni());
     let shared_port_sni = if shared_port_uses_sni {
         // One bounded, non-consuming ClientHello peek shared with passthrough,
         // mesh inbound, and the kTLS gate — `peek()` leaves every inspected
@@ -4173,16 +4165,9 @@ async fn handle_tcp_connection_inner(
         // `frontend_tls` posture so a live Passthrough->Terminate transition
         // never admits plaintext before reconcile restarts the listener.
         let any_candidate_terminates_tls = frontend_tls_config.is_some()
-            || epoch
-                .proxy_by_namespaced_id(listener_namespace, proxy_id)
-                .is_some_and(|p| p.frontend_tls && !p.passthrough)
-            || sni_proxy_ids.is_some_and(|candidate_ids| {
-                candidate_ids.iter().any(|id| {
-                    epoch
-                        .proxy_by_namespaced_id(&id.namespace, &id.id)
-                        .is_some_and(|p| p.frontend_tls && !p.passthrough)
-                })
-            });
+            || shared_cohort
+                .as_ref()
+                .is_some_and(|cohort| cohort.terminates_tls());
         let effective_plaintext_fallback =
             stream_sni_plaintext_fallback && !any_candidate_terminates_tls;
         match super::sni::admit_opaque_tls_sni(outcome, effective_plaintext_fallback) {
@@ -4212,29 +4197,25 @@ async fn handle_tcp_connection_inner(
                 .map(|labels| labels as &dyn super::stream_match::SourceLabelLookup),
             trusted_gateway_ref: stream_ctx.trusted_gateway_ref.as_deref(),
         };
-        if let Some(candidate_ids) = sni_proxy_ids {
-            let matched = super::stream_match::resolve_shared_stream_proxy_in_epoch(
-                shared_port_sni.as_deref(),
-                candidate_ids,
-                &evidence,
-                epoch,
-                shared_port_uses_sni,
-            )
-            .ok_or_else(|| {
-                if shared_port_uses_sni {
-                    // A hostname that no tier claims and no declared catch-all
-                    // absorbs is unroutable: close rather than pick a tenant.
-                    no_matching_sni_route_error(stream_ctx.listen_port)
-                } else {
-                    no_matching_l4_route_error(stream_ctx.listen_port)
-                }
-            })?;
+        if let Some(cohort) = shared_cohort.as_ref() {
+            let matched = cohort
+                .select(shared_port_sni.as_deref(), &evidence, epoch)
+                .ok_or_else(|| {
+                    if shared_port_uses_sni {
+                        // A hostname that no tier claims and no declared catch-all
+                        // absorbs is unroutable: close rather than pick a tenant.
+                        no_matching_sni_route_error(stream_ctx.listen_port)
+                    } else {
+                        no_matching_l4_route_error(stream_ctx.listen_port)
+                    }
+                })?;
             stream_ctx.proxy_namespace = matched.namespace.clone();
             stream_ctx.proxy_id = matched.id.clone();
-            stream_ctx.proxy_name = epoch
-                .proxy_by_namespaced_id(&matched.namespace, &matched.id)
-                .and_then(|p| p.name.clone());
-            Some(matched)
+            stream_ctx.proxy_name = matched.name.clone();
+            Some(NamespacedResourceId::new(
+                matched.namespace.clone(),
+                matched.id.clone(),
+            ))
         } else {
             None
         }

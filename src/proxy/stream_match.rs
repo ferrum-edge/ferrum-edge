@@ -13,14 +13,19 @@
 //! gateway binding). Missing evidence denies any predicate that requires it —
 //! never match by absence or client-controlled headers.
 
+use crate::config::db_backend::NamespacedResourceId;
+use crate::config::types::{GatewayConfig, Proxy};
 use crate::identity::spiffe::SpiffeId;
+use crate::request_epoch::RequestEpoch;
 use crate::startup::{sanitize_k8s_identifier, sanitize_resource_identifier};
 use crate::util::cidr::CidrSet;
+use arc_swap::ArcSwapOption;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use tracing::info;
 
 /// Reserved Istio gateway token meaning "apply on the mesh / sidecar".
@@ -314,136 +319,247 @@ impl CompiledStreamMatch {
     }
 }
 
-/// Pick the first candidate whose compiled stream_match accepts `evidence`.
-/// Candidates with no configured matcher are treated as unconstrained; a
-/// configured-but-uncompiled matcher fails the whole shared group closed.
-/// Order is the caller-supplied candidate order (Istio first-match-wins).
-pub fn resolve_proxy_by_stream_match_in_epoch(
-    candidates: &[crate::config::db_backend::NamespacedResourceId],
-    evidence: &StreamMatchEvidence<'_>,
-    epoch: &crate::request_epoch::RequestEpoch,
-) -> Option<crate::config::db_backend::NamespacedResourceId> {
-    if has_configured_but_uncompiled_candidate(candidates, epoch) {
-        return None;
-    }
-    for id in candidates {
-        let Some(proxy) = epoch.proxy_by_namespaced_id(&id.namespace, &id.id) else {
-            continue;
-        };
-        match proxy.compiled_stream_match.as_ref() {
-            // Unconstrained proxy (no stream_match configured).
-            None if proxy
-                .stream_match
-                .as_ref()
-                .map(|m| m.is_empty())
-                .unwrap_or(true) =>
-            {
-                return Some(id.clone());
-            }
-            // Configured but uncompiled = fail closed.
-            None => continue,
-            Some(matcher) if matcher.matches(evidence) => return Some(id.clone()),
-            Some(_) => continue,
-        }
-    }
-    None
+/// The candidates of one shared-port TCP listener, with the routing facts
+/// derived from them for the current configuration.
+///
+/// The facts depend only on the listener's fixed candidate list and on the
+/// configuration, so they are derived once per configuration rather than once
+/// per connection. Each connection still asks for the facts of the epoch it was
+/// admitted under and never sees another configuration's.
+pub struct SharedStreamCohort {
+    listener: NamespacedResourceId,
+    candidates: Vec<NamespacedResourceId>,
+    compiled: ArcSwapOption<CompiledStreamCohort>,
 }
 
-/// Resolve among shared-port candidates using SNI (when `use_sni`) and/or
-/// stream_match evidence. Preserves Istio first-match-wins ordering.
-pub fn resolve_shared_stream_proxy_in_epoch(
-    sni: Option<&str>,
-    candidates: &[crate::config::db_backend::NamespacedResourceId],
-    evidence: &StreamMatchEvidence<'_>,
-    epoch: &crate::request_epoch::RequestEpoch,
-    use_sni: bool,
-) -> Option<crate::config::db_backend::NamespacedResourceId> {
-    if use_sni {
-        if has_configured_but_uncompiled_candidate(candidates, epoch) {
-            return None;
+impl SharedStreamCohort {
+    /// `listener` is the proxy the listener was opened for. `candidates` are
+    /// the proxies that share its port, in rule order.
+    pub fn new(listener: NamespacedResourceId, candidates: Vec<NamespacedResourceId>) -> Self {
+        Self {
+            listener,
+            candidates,
+            compiled: ArcSwapOption::empty(),
         }
+    }
+
+    /// The facts for the configuration `epoch` publishes.
+    pub fn for_epoch(&self, epoch: &RequestEpoch) -> Arc<CompiledStreamCohort> {
+        let current = self.compiled.load();
+        if let Some(compiled) = current.as_ref().filter(|compiled| compiled.is_for(epoch)) {
+            return Arc::clone(compiled);
+        }
+        let compiled = Arc::new(CompiledStreamCohort::compile(
+            &self.listener,
+            &self.candidates,
+            epoch,
+        ));
+        // A connection admitted just before a reload must not displace the facts
+        // that every later connection uses.
+        if current
+            .as_ref()
+            .is_none_or(|current| current.config_generation <= compiled.config_generation)
+        {
+            self.compiled.store(Some(Arc::clone(&compiled)));
+        }
+        compiled
+    }
+}
+
+/// Routing facts of one [`SharedStreamCohort`] under one configuration.
+///
+/// Proxies are held as indexes into that configuration's proxy list, always in
+/// candidate order. A candidate the configuration no longer holds is absent.
+pub struct CompiledStreamCohort {
+    /// The configuration the indexes point into. `Weak`, so an idle listener
+    /// does not keep a replaced configuration alive, while the allocation it
+    /// still pins cannot be reused for another configuration.
+    config: Weak<GatewayConfig>,
+    config_generation: u64,
+    uses_sni: bool,
+    terminates_tls: bool,
+    /// A candidate has a matcher that did not compile. The whole group is
+    /// refused.
+    refuses_all: bool,
+    /// Every candidate carries a matcher, so the list itself is ordered.
+    ordered: bool,
+    proxies: Vec<usize>,
+    /// Filled only for SNI selection by host tier.
+    tiers: SniTiers,
+}
+
+/// Candidates by the tier their `hosts` can match an SNI name in.
+#[derive(Default)]
+struct SniTiers {
+    exact: HashMap<String, Vec<usize>>,
+    wildcard: Vec<usize>,
+    catch_all: Vec<usize>,
+}
+
+impl CompiledStreamCohort {
+    fn compile(
+        listener: &NamespacedResourceId,
+        candidates: &[NamespacedResourceId],
+        epoch: &RequestEpoch,
+    ) -> Self {
+        let config = &epoch.config;
+        let proxies: Vec<usize> = candidates
+            .iter()
+            .filter_map(|id| epoch.proxy_index_by_namespaced_id(&id.namespace, &id.id))
+            .collect();
+        let candidate_proxies: Vec<&Proxy> = proxies
+            .iter()
+            .map(|index| &config.proxies[*index])
+            .collect();
+        // The listener's own proxy speaks for its port too, also after an edit
+        // took it out of the group.
+        let listener_proxy = epoch.proxy_by_namespaced_id(&listener.namespace, &listener.id);
+
+        let uses_sni = listener_proxy
+            .into_iter()
+            .chain(candidate_proxies.iter().copied())
+            .any(uses_sni_routing);
+        let terminates_tls = listener_proxy
+            .into_iter()
+            .chain(candidate_proxies.iter().copied())
+            .any(|proxy| proxy.frontend_tls && !proxy.passthrough);
+        let refuses_all = candidate_proxies
+            .iter()
+            .any(|proxy| has_stream_match(proxy) && proxy.compiled_stream_match.is_none());
         // VirtualService TLS candidates always carry a non-empty matcher (at
         // minimum their effective gateway selector). For those candidates the
         // route list itself is ordered: the first rule whose SNI AND L4
         // predicates match wins. Generic passthrough proxies without an L4
         // matcher retain Ferrum's historical exact > wildcard > catch-all SNI
-        // tiers below.
-        let ordered_l4_candidates = candidates.iter().all(|id| {
-            epoch
-                .proxy_by_namespaced_id(&id.namespace, &id.id)
-                .is_some_and(|proxy| {
-                    proxy
-                        .stream_match
-                        .as_ref()
-                        .is_some_and(|criteria| !criteria.is_empty())
-                })
-        });
-        if ordered_l4_candidates {
-            return candidates.iter().find_map(|id| {
-                let proxy = epoch.proxy_by_namespaced_id(&id.namespace, &id.id)?;
-                let matcher = proxy.compiled_stream_match.as_ref()?;
-                (matcher.matches(evidence) && proxy_matches_sni(proxy, sni)).then(|| id.clone())
-            });
-        }
-        // Mirror SNI priority: exact, then wildcard, then catch-all — but only
-        // among candidates that also satisfy stream_match.
-        let mut exact: Option<crate::config::db_backend::NamespacedResourceId> = None;
-        let mut wildcard: Option<crate::config::db_backend::NamespacedResourceId> = None;
-        let mut catch_all: Option<crate::config::db_backend::NamespacedResourceId> = None;
-        for id in candidates {
-            let Some(proxy) = epoch.proxy_by_namespaced_id(&id.namespace, &id.id) else {
-                continue;
-            };
-            let configured = proxy.stream_match.as_ref().is_some_and(|c| !c.is_empty());
-            if configured {
-                match proxy.compiled_stream_match.as_ref() {
-                    Some(matcher) if matcher.matches(evidence) => {}
-                    // Missing compiled form or non-match → skip candidate.
-                    _ => continue,
+        // tiers.
+        let ordered = proxies.len() == candidates.len()
+            && candidate_proxies.iter().copied().all(has_stream_match);
+
+        let mut tiers = SniTiers::default();
+        if uses_sni && !ordered && !refuses_all {
+            for (index, proxy) in proxies.iter().zip(&candidate_proxies) {
+                let hosts = &proxy.hosts;
+                if hosts.is_empty() {
+                    tiers.catch_all.push(*index);
                 }
-            } else if proxy
+                if hosts.iter().any(|host| host.starts_with("*.")) {
+                    tiers.wildcard.push(*index);
+                }
+                for host in hosts {
+                    tiers.exact.entry(host.clone()).or_default().push(*index);
+                }
+            }
+        }
+        Self {
+            config: Arc::downgrade(config),
+            config_generation: epoch.config_generation,
+            uses_sni,
+            terminates_tls,
+            refuses_all,
+            ordered,
+            proxies,
+            tiers,
+        }
+    }
+
+    fn is_for(&self, epoch: &RequestEpoch) -> bool {
+        std::ptr::eq(self.config.as_ptr(), Arc::as_ptr(&epoch.config))
+    }
+
+    /// Whether the listener is an opaque-TLS SNI group rather than an L4
+    /// `stream_match` group.
+    #[inline]
+    pub fn uses_sni(&self) -> bool {
+        self.uses_sni
+    }
+
+    /// Whether any proxy on the port terminates frontend TLS.
+    #[inline]
+    pub fn terminates_tls(&self) -> bool {
+        self.terminates_tls
+    }
+
+    /// Select the proxy for one connection, by SNI when the group
+    /// [uses it](Self::uses_sni) and by stream_match evidence in any case.
+    ///
+    /// A candidate with no configured matcher is unconstrained; a
+    /// configured-but-uncompiled matcher fails the whole group closed.
+    /// `epoch` must be the one these facts were asked for; any other selects
+    /// nothing.
+    pub fn select<'e>(
+        &self,
+        sni: Option<&str>,
+        evidence: &StreamMatchEvidence<'_>,
+        epoch: &'e RequestEpoch,
+    ) -> Option<&'e Proxy> {
+        if self.refuses_all || !self.is_for(epoch) {
+            return None;
+        }
+        let matches_evidence = |proxy: &Proxy| {
+            proxy
                 .compiled_stream_match
                 .as_ref()
-                .is_some_and(|m| !m.matches(evidence))
-            {
-                continue;
-            }
-            if proxy.hosts.is_empty() {
-                if catch_all.is_none() {
-                    catch_all = Some(id.clone());
-                }
-                continue;
-            }
-            let Some(hostname) = sni else {
-                continue;
-            };
-            let mut matched_exact = false;
-            let mut matched_wild = false;
-            for host in &proxy.hosts {
-                if host == hostname {
-                    matched_exact = true;
-                    break;
-                }
-                if crate::config::types::wildcard_matches(host, hostname) {
-                    matched_wild = true;
-                }
-            }
-            if matched_exact {
-                exact = Some(id.clone());
-                break;
-            }
-            if matched_wild && wildcard.is_none() {
-                wildcard = Some(id.clone());
-            }
+                .is_none_or(|matcher| matcher.matches(evidence))
+        };
+        if !self.uses_sni {
+            // Istio first-match-wins.
+            return first_accepted(epoch, &self.proxies, matches_evidence);
         }
-        exact.or(wildcard).or(catch_all)
-    } else {
-        resolve_proxy_by_stream_match_in_epoch(candidates, evidence, epoch)
+        if self.ordered {
+            return first_accepted(epoch, &self.proxies, |proxy| {
+                matches_evidence(proxy) && proxy_matches_sni(proxy, sni)
+            });
+        }
+        // Exact, then wildcard, then catch-all, each among the candidates that
+        // also satisfy stream_match.
+        sni.and_then(|hostname| {
+            self.tiers
+                .exact
+                .get(hostname)
+                .and_then(|exact| first_accepted(epoch, exact, matches_evidence))
+                .or_else(|| {
+                    first_accepted(epoch, &self.tiers.wildcard, |proxy| {
+                        matches_evidence(proxy) && proxy_matches_sni(proxy, sni)
+                    })
+                })
+        })
+        .or_else(|| first_accepted(epoch, &self.tiers.catch_all, matches_evidence))
     }
 }
 
+/// The first of `indexes` into `epoch`'s proxies that `accepts` takes.
+fn first_accepted<'e>(
+    epoch: &'e RequestEpoch,
+    indexes: &[usize],
+    accepts: impl Fn(&Proxy) -> bool,
+) -> Option<&'e Proxy> {
+    indexes
+        .iter()
+        .filter_map(|index| epoch.config.proxies.get(*index))
+        .find(|proxy| accepts(proxy))
+}
+
+/// Whether this shared-port candidate makes its listener an opaque-TLS SNI
+/// group rather than an L4 `stream_match` group.
+///
+/// An `__l4_{port}` group is only built on a port that carries no passthrough
+/// candidate and no candidate declaring `hosts` — either would have promoted
+/// the port to `__sni_{port}` during reconcile — so this predicate recovers the
+/// grouping decision from the candidate set without extra listener plumbing.
 #[inline]
-fn proxy_matches_sni(proxy: &crate::config::types::Proxy, sni: Option<&str>) -> bool {
+fn uses_sni_routing(proxy: &Proxy) -> bool {
+    proxy.passthrough || !proxy.hosts.is_empty()
+}
+
+fn has_stream_match(proxy: &Proxy) -> bool {
+    proxy
+        .stream_match
+        .as_ref()
+        .is_some_and(|criteria| !criteria.is_empty())
+}
+
+#[inline]
+fn proxy_matches_sni(proxy: &Proxy, sni: Option<&str>) -> bool {
     if proxy.hosts.is_empty() {
         return true;
     }
@@ -454,23 +570,6 @@ fn proxy_matches_sni(proxy: &crate::config::types::Proxy, sni: Option<&str>) -> 
         .hosts
         .iter()
         .any(|host| host == hostname || crate::config::types::wildcard_matches(host, hostname))
-}
-
-fn has_configured_but_uncompiled_candidate(
-    candidates: &[crate::config::db_backend::NamespacedResourceId],
-    epoch: &crate::request_epoch::RequestEpoch,
-) -> bool {
-    candidates.iter().any(|id| {
-        epoch
-            .proxy_by_namespaced_id(&id.namespace, &id.id)
-            .is_some_and(|proxy| {
-                proxy
-                    .stream_match
-                    .as_ref()
-                    .is_some_and(|criteria| !criteria.is_empty())
-                    && proxy.compiled_stream_match.is_none()
-            })
-    })
 }
 
 impl CompiledStreamMatchArm {

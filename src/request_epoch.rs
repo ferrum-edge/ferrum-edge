@@ -248,6 +248,14 @@ impl RequestEpoch {
     /// reference borrows the published config snapshot, so the thread-local
     /// scratch borrow is released before the caller sees the result.
     pub(crate) fn proxy_by_namespaced_id(&self, namespace: &str, id: &str) -> Option<&Proxy> {
+        self.proxy_index_by_namespaced_id(namespace, id)
+            .map(|index| &self.config.proxies[index])
+    }
+
+    /// Position in this epoch's `config.proxies` of the proxy that
+    /// [`Self::proxy_by_namespaced_id`] returns. It means nothing in any other
+    /// configuration.
+    pub(crate) fn proxy_index_by_namespaced_id(&self, namespace: &str, id: &str) -> Option<usize> {
         let index = PROXY_KEY_BUF.with(|buf| {
             let mut key = buf.borrow_mut();
             crate::config::db_backend::write_namespaced_runtime_key(&mut key, namespace, id);
@@ -256,7 +264,8 @@ impl RequestEpoch {
         self.config
             .proxies
             .get(index)
-            .filter(|proxy| proxy.id == id && proxy.namespace == namespace)
+            .is_some_and(|proxy| proxy.id == id && proxy.namespace == namespace)
+            .then_some(index)
     }
 }
 
