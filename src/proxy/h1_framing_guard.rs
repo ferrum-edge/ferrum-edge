@@ -263,12 +263,6 @@ impl H1FramingSignals {
         self.observation_disabled.store(true, Ordering::Release);
     }
 
-    /// Whether the bytes read so far stopped framing as HTTP/1, for example in
-    /// the chunk framing of an upload whose head was well formed.
-    pub(super) fn saw_invalid_framing(&self) -> bool {
-        self.unknown.load(Ordering::Acquire)
-    }
-
     fn mark_overflowed(&self) {
         self.overflowed.store(true, Ordering::Release);
         self.observation_disabled.store(true, Ordering::Release);

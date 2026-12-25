@@ -345,6 +345,67 @@ fn relayed(chunk: impl Into<Bytes>, length: Option<u64>, ends: bool) -> Response
     })))
 }
 
+/// A response body whose backend read has failed.
+struct FailedBody(Option<Box<dyn std::error::Error + Send + Sync>>);
+
+impl Body for FailedBody {
+    type Data = Bytes;
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        Poll::Ready(self.0.take().map(Err))
+    }
+}
+
+/// Who failed a response is read from the error the body yields and from the
+/// upload of the same request, whichever of the two failed first.
+#[test]
+fn a_failed_response_is_the_peers_only_when_its_broken_upload_explains_it() {
+    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Case = (&'static str, fn() -> Error, bool, Option<&'static str>);
+    let truncated: fn() -> Error =
+        || Box::new(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    // What hyper's HTTP/1 client leaves of a response whose upload failed.
+    let unnamed: fn() -> Error = || "connection error".into();
+    let too_large: fn() -> Error = || "response body exceeds maximum size".into();
+    let kind = ferrum_edge::retry::error_class_log_kind;
+    let closed = Some(kind(ferrum_edge::retry::ErrorClass::ConnectionClosed));
+    let no_cause = Some(kind(ferrum_edge::retry::ErrorClass::RequestError));
+    let limit = Some(kind(ferrum_edge::retry::ErrorClass::ResponseBodyTooLarge));
+    let cases: [Case; 6] = [
+        ("truncated by the backend", truncated, false, closed),
+        ("truncated, upload broken too", truncated, true, closed),
+        ("no cause, upload intact", unnamed, false, no_cause),
+        (
+            "no cause, upload broken",
+            unnamed,
+            true,
+            Some("broken_upload"),
+        ),
+        ("size limit", too_large, false, limit),
+        ("size limit, upload broken too", too_large, true, limit),
+    ];
+    for (case, error, upload_broken, expected) in cases {
+        let (_outer, upgraded) = OuterTunnel::open();
+        let (_transport, accounting) = tunnel_transport_for_tests(upgraded);
+        if upload_broken {
+            accounting.break_upload();
+        }
+        let response = Response::new(proxy_body_streaming_for_test(Box::pin(FailedBody(Some(
+            error(),
+        )))));
+        let mut body = Box::pin(accounting.clone().http1_response(response).into_body());
+        let polled = body
+            .as_mut()
+            .poll_frame(&mut Context::from_waker(Waker::noop()));
+        assert!(matches!(polled, Poll::Ready(Some(Err(_)))), "{case}");
+        assert_eq!(accounting.response_failure(), expected, "{case}");
+    }
+}
+
 fn large_body() -> Vec<u8> {
     vec![b'x'; INNER_BUFFER + INNER_BUFFER / 2]
 }

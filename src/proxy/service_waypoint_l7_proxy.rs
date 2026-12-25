@@ -42,8 +42,8 @@
 
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -59,11 +59,13 @@ use super::hbone_admission_fence::{
     AdmittedHboneTunnel, HboneAdmissionSnapshot, HboneConnectCredential, HbonePeerCredential,
     HboneRelayDestinationGate,
 };
+use super::upload_pump::{RequestUploadFault, response_read_error_names_the_backend};
 use super::{ProxyBody, ProxyState, RequestConnectionMetadata, build_response, record_request};
 use crate::modes::mesh::service_waypoint_l7::{ServiceWaypointL7Context, ServiceWaypointL7Target};
 use crate::plugins::utils::log_sampling::warn_sampled;
 use crate::plugins::{HboneReuseContext, ProxyProtocol, RequestContext};
 use crate::request_epoch::RequestEpoch;
+use crate::retry::ErrorClass;
 
 // ── Metrics ────────────────────────────────────────────────────────────────
 
@@ -835,8 +837,37 @@ struct TunnelActivity {
     /// yields to `ClientWriteStallIo` and any forced teardown resets the outer
     /// stream rather than abandoning undrained output without a permit/fence.
     output_pending: AtomicBool,
-    /// The inner server has read the end of the peer's stream, or its failure.
-    peer_ended: AtomicBool,
+    /// Why an inner HTTP/1 response body failed, recorded where it failed. The
+    /// first one ends the inner connection.
+    response_failure: OnceLock<ResponseFailure>,
+}
+
+/// What made an inner HTTP/1 response body fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResponseFailure {
+    /// The peer broke off the upload of the same request. That ends the
+    /// backend request, and the response with it.
+    BrokenUpload,
+    /// The backend, or a bound of the gateway's.
+    Response(ErrorClass),
+}
+
+impl ResponseFailure {
+    /// Judge the error the response body itself yielded. An error typed as the
+    /// backend's is the backend's, whatever the peer did meanwhile, and so is
+    /// a size-limit cut the gateway's. Only an error that names no cause can be
+    /// the echo of a failed upload.
+    fn judge(error: &(dyn std::error::Error + 'static), upload: &RequestUploadFault) -> Self {
+        let class = crate::retry::classify_body_error(error).0;
+        if upload.observed()
+            && class != ErrorClass::ResponseBodyTooLarge
+            && !response_read_error_names_the_backend(error)
+        {
+            Self::BrokenUpload
+        } else {
+            Self::Response(class)
+        }
+    }
 }
 
 impl TunnelActivity {
@@ -878,11 +909,7 @@ impl AsyncRead for TunnelIo {
                 // This read registered no waker: schedule the next one here.
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
-            } else if buf.remaining() > 0 {
-                self.activity.peer_ended.store(true, Ordering::Release);
             }
-        } else if polled.is_ready() {
-            self.activity.peer_ended.store(true, Ordering::Release);
         }
         polled
     }
@@ -1094,18 +1121,21 @@ struct TunnelResponseBody {
     /// buffer, although nothing can follow that chunk. `None` for an unknown
     /// length, and for HTTP/2, where trailers can still follow the data.
     http1_bytes_owed: Option<u64>,
+    /// Whether the peer failed this request's upload. `None` for HTTP/2, where
+    /// a failed response ends only its own stream.
+    http1_upload: Option<RequestUploadFault>,
 }
 
 /// Keep `response`'s request counted in flight on the tunnel until its body
-/// ends.
+/// ends. `http1_upload` is the request's upload record, for HTTP/1 only.
 fn track_response(
     response: Response<ProxyBody>,
     in_flight: InFlightRequest,
-    http1: bool,
+    http1_upload: Option<RequestUploadFault>,
 ) -> Response<TunnelResponseBody> {
     // The length hyper frames the response with: the header, else the body's
     // exact size.
-    let http1_bytes_owed = if http1 {
+    let http1_bytes_owed = if http1_upload.is_some() {
         response
             .headers()
             .get(hyper::header::CONTENT_LENGTH)
@@ -1119,6 +1149,7 @@ fn track_response(
         inner,
         in_flight,
         http1_bytes_owed,
+        http1_upload,
     })
 }
 
@@ -1168,7 +1199,13 @@ impl hyper::body::Body for TunnelResponseBody {
                 };
                 Poll::Ready(Some(Ok(mapped)))
             }
-            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(Some(Err(err))) => {
+                if let Some(upload) = &this.http1_upload {
+                    let failure = ResponseFailure::judge(err.as_ref(), upload);
+                    let _ = this.in_flight.activity.response_failure.set(failure);
+                }
+                Poll::Ready(Some(Err(err)))
+            }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
@@ -1195,13 +1232,20 @@ pub fn tunnel_transport_for_tests(
     let activity = Arc::new(TunnelActivity::default());
     let send_progress = upgraded.send_progress();
     let io = TunnelIo::new(upgraded, send_progress, Arc::clone(&activity));
-    (io, TunnelAccountingForTests(activity))
+    let accounting = TunnelAccountingForTests {
+        activity,
+        upload: RequestUploadFault::default(),
+    };
+    (io, accounting)
 }
 
 /// See [`tunnel_transport_for_tests`].
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct TunnelAccountingForTests(Arc<TunnelActivity>);
+pub struct TunnelAccountingForTests {
+    activity: Arc<TunnelActivity>,
+    upload: RequestUploadFault,
+}
 
 impl TunnelAccountingForTests {
     /// `response` as the inner server sends it for one HTTP/1 request.
@@ -1215,13 +1259,34 @@ impl TunnelAccountingForTests {
         > + Send
         + 'static,
     > {
-        track_response(response, InFlightRequest::new(&self.0), true)
+        track_response(
+            response,
+            InFlightRequest::new(&self.activity),
+            Some(self.upload),
+        )
     }
 
     /// Whether a tunnel that ended now would reset the outer stream because
     /// response bytes may not have left the gateway.
     pub fn output_undelivered(&self) -> bool {
-        self.0.output_undelivered()
+        self.activity.output_undelivered()
+    }
+
+    /// The peer fails the upload of the request being answered.
+    pub fn break_upload(&self) {
+        self.upload.record();
+    }
+
+    /// Why a response body failed: `broken_upload` when the peer's upload made
+    /// it fail, else the logged `error_kind`. `None` while none has failed.
+    pub fn response_failure(&self) -> Option<&'static str> {
+        self.activity
+            .response_failure
+            .get()
+            .map(|failure| match failure {
+                ResponseFailure::BrokenUpload => "broken_upload",
+                ResponseFailure::Response(class) => crate::retry::error_class_log_kind(*class),
+            })
     }
 }
 
@@ -1322,7 +1387,9 @@ async fn serve_tunnel(
             hyper::Version::HTTP_10 | hyper::Version::HTTP_11
         )
         .then(|| Arc::clone(&service_signals));
-        let http1 = response_h1_framing_signals.is_some();
+        let http1_upload = response_h1_framing_signals
+            .is_some()
+            .then(RequestUploadFault::default);
         let connection_metadata = RequestConnectionMetadata {
             frontend_listen_port: facts.frontend_listen_port,
             http1_framing_result,
@@ -1352,7 +1419,7 @@ async fn serve_tunnel(
                     r#"{"error":"Method not allowed"}"#,
                 ))
             } else {
-                super::construct_frontend_proxy_request(
+                let dispatch = super::construct_frontend_proxy_request(
                     req,
                     state,
                     facts.remote_addr,
@@ -1361,8 +1428,11 @@ async fn serve_tunnel(
                     facts.tls_client_cert_chain_der.clone(),
                     facts.mtls_auth_connection_cache.clone(),
                     connection_metadata,
-                )
-                .await
+                );
+                match http1_upload.clone() {
+                    Some(upload) => upload.scope(dispatch).await,
+                    None => dispatch.await,
+                }
             };
             super::apply_h1_framing_connection_close(&mut response, http1_framing_result);
             if let Some(signals) = response_h1_framing_signals.as_ref()
@@ -1374,7 +1444,7 @@ async fn serve_tunnel(
             // BODY ends (or is dropped), not when the head is produced: a
             // streaming body that pauses longer than the idle timeout is
             // still an active request, and the idle timer must not cut it.
-            response.map(|response| track_response(response, in_flight, http1))
+            response.map(|response| track_response(response, in_flight, http1_upload))
         }
     });
 
@@ -1388,8 +1458,10 @@ async fn serve_tunnel(
     let revocation = tunnel.revocation_token();
 
     // Whether the inner server failed because the tunnel ended before a
-    // request or a response was complete. Only the log tells it apart.
+    // request head or a response was complete, or because the peer broke off
+    // an upload. Only the log tells them apart.
     let mut ended_mid_message = false;
+    let mut upload_broken = false;
     // What broke a response off, for the log.
     let mut response_error_kind = "";
     let mut classify_conn_result = |result: Result<
@@ -1408,21 +1480,31 @@ async fn serve_tunnel(
                     ServiceWaypointL7TunnelTermination::Overload
                 } else {
                     let error = err.downcast_ref::<hyper::Error>();
-                    // hyper reports a response it could not take from the
-                    // gateway as a "user" error. That alone does not clear the
-                    // peer: hyper hands a broken upload to the request body,
-                    // the backend request fails on it, and the response body
-                    // then fails in turn. So the peer's half must be intact.
-                    let response_failed = error.is_some_and(hyper::Error::is_user);
-                    let peer_ended = activity.peer_ended.load(Ordering::Acquire);
-                    if response_failed && !peer_ended && !h1_framing_signals.saw_invalid_framing() {
-                        response_error_kind = crate::retry::error_class_log_kind(
-                            crate::retry::classify_body_error(err.as_ref()).0,
-                        );
-                        ServiceWaypointL7TunnelTermination::ResponseFailed
+                    if let Some(error) = error.filter(|error| error.is_user()) {
+                        // hyper could not take a whole response from the
+                        // gateway. It says so too when the peer broke off its
+                        // own upload and the response failed with it, so the
+                        // body recorded which of the two it was.
+                        match activity.response_failure.get() {
+                            Some(ResponseFailure::BrokenUpload) => {
+                                upload_broken = true;
+                                ServiceWaypointL7TunnelTermination::InnerProtocolError
+                            }
+                            failure => {
+                                let class = match failure {
+                                    Some(ResponseFailure::Response(class)) => *class,
+                                    // It ended short of its `Content-Length`.
+                                    _ if error.is_body_write_aborted() => {
+                                        ErrorClass::ConnectionClosed
+                                    }
+                                    _ => ErrorClass::RequestError,
+                                };
+                                response_error_kind = crate::retry::error_class_log_kind(class);
+                                ServiceWaypointL7TunnelTermination::ResponseFailed
+                            }
+                        }
                     } else {
-                        ended_mid_message = (response_failed && peer_ended)
-                            || error.is_some_and(hyper::Error::is_incomplete_message);
+                        ended_mid_message = error.is_some_and(hyper::Error::is_incomplete_message);
                         ServiceWaypointL7TunnelTermination::InnerProtocolError
                     }
                 }
@@ -1515,6 +1597,11 @@ async fn serve_tunnel(
                 "ServiceWaypoint L7 HBONE tunnel reset: the peer closed it before a request head or a response was complete"
             )
         }
+        ServiceWaypointL7TunnelTermination::InnerProtocolError if upload_broken => warn_sampled!(
+            service_port = facts.context.target.service_port,
+            termination = ending.as_str(),
+            "ServiceWaypoint L7 HBONE tunnel reset: the peer broke off a request body while it was being answered"
+        ),
         ServiceWaypointL7TunnelTermination::InnerProtocolError => warn_sampled!(
             service_port = facts.context.target.service_port,
             termination = ending.as_str(),
