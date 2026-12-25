@@ -12,7 +12,8 @@ use ferrum_edge::_test_support::{
 use ferrum_edge::config::types::{BackendScheme, BackendTlsConfig};
 use ferrum_edge::plugins::{
     HTTP_ONLY_PROTOCOLS, Plugin, PluginHttpClient, PluginResult, ai_tool_governor::AiToolGovernor,
-    create_plugin, mcp_aggregate_sse::AggregateSseBody, priority, waf::Waf,
+    create_plugin, mcp_aggregate_sse::AggregateSseBody, mcp_gateway::McpGateway, priority,
+    waf::Waf,
 };
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
@@ -3216,6 +3217,71 @@ async fn aggregate_tools_list_reads_an_upstream_sse_response_split_across_chunks
         aggregate_tool_names(&plugin, &session_id, 32).await,
         vec!["github.chunked_tool"]
     );
+}
+
+/// Issue #8291: complete events are skipped with an offset and the buffer is
+/// compacted once per chunk, so the bytes moved do not grow with the number of
+/// events in a chunk.
+#[test]
+fn upstream_sse_reader_compacts_once_per_chunk() {
+    let response = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+    for events in [128usize, 256, 512, 1024] {
+        let comments = b": ping\n\n".repeat(events);
+        let (result, shifted) =
+            McpGateway::read_upstream_sse_for_tests(&[comments.as_slice(), response]);
+        assert_eq!(result.unwrap().unwrap()["id"], json!(1), "{events} events");
+        assert_eq!(shifted, 0, "{events} complete events leave no tail to move");
+
+        // An incomplete tail is moved once, whatever preceded it.
+        let mut with_tail = comments.clone();
+        with_tail.extend_from_slice(&response[..10]);
+        let (result, shifted) =
+            McpGateway::read_upstream_sse_for_tests(&[with_tail.as_slice(), &response[10..]]);
+        assert_eq!(result.unwrap().unwrap()["id"], json!(1), "{events} events");
+        assert_eq!(shifted, 10, "{events} events");
+    }
+}
+
+/// Issue #8291: every delimiter form, split at every byte, keeps the first
+/// response, and malformed input and an unterminated tail read as before.
+#[test]
+fn upstream_sse_reader_keeps_framing_first_result_and_end_of_stream() {
+    let read = |chunks: &[&[u8]]| McpGateway::read_upstream_sse_for_tests(chunks).0;
+    for delimiter in ["\n\n", "\r\n\r\n", "\r\r"] {
+        let body = format!(
+            ": hi{delimiter}data: not json{delimiter}\
+             data: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}}{delimiter}\
+             data: {{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{}}}}{delimiter}\
+             data: {{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{}}}}{delimiter}"
+        );
+        let body = body.as_bytes();
+        for split in 0..=body.len() {
+            let value = read(&[&body[..split], &body[split..]]).unwrap().unwrap();
+            assert_eq!(value["id"], json!(1), "{delimiter:?} split at {split}");
+        }
+        let bytes: Vec<&[u8]> = body.chunks(1).collect();
+        assert_eq!(read(&bytes).unwrap().unwrap()["id"], json!(1));
+    }
+
+    // The unterminated tail is read at the end of the body.
+    let tail = b": hi\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{}}";
+    assert_eq!(read(&[tail]).unwrap().unwrap()["id"], json!(3));
+    assert_eq!(read(&[b": hi\n\n: bye"]), Ok(None));
+    assert_eq!(read(&[]), Ok(None));
+
+    // Invalid UTF-8 fails the event that holds it, terminated or not, but only
+    // when no earlier event answered.
+    assert_eq!(read(&[b": hi\n\n\xff\n\n"]), Err("not_utf8"));
+    assert_eq!(read(&[b": hi\n\n\xff"]), Err("not_utf8"));
+    let answered = b"data: {\"id\":4,\"result\":1}\n\n\xff\n\n";
+    assert_eq!(read(&[answered]).unwrap().unwrap()["id"], json!(4));
+
+    // The size limit covers the unread tail plus the new chunk, not events
+    // already read.
+    let half = [b": ".as_slice(), &b"a".repeat(700 * 1024), b"\n\n"].concat();
+    let (first, second) = (half.as_slice(), &half[..half.len() - 2]);
+    assert_eq!(read(&[first, first, first]), Ok(None));
+    assert_eq!(read(&[second, second]), Err("too_large"));
 }
 
 #[tokio::test]

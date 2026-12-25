@@ -7731,6 +7731,30 @@ fn admin_group_names(set: &McpGroupSet, group_names: &[&str]) -> Vec<String> {
     names
 }
 
+/// Test-only observability; nothing here is on a request path.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[allow(dead_code)] // used only by tests/
+impl McpGateway {
+    /// Read `chunks` as an upstream SSE body. Returns the JSON-RPC response (or
+    /// a fixed error token) and how many buffered bytes compaction moved.
+    pub fn read_upstream_sse_for_tests(
+        chunks: &[&[u8]],
+    ) -> (Result<Option<Value>, &'static str>, usize) {
+        let mut events = UpstreamSseEvents::default();
+        for chunk in chunks {
+            match events.push(chunk) {
+                Ok(None) => {}
+                Ok(Some(value)) => return (Ok(Some(value)), events.shifted),
+                Err(UpstreamSseError::TooLarge) => return (Err("too_large"), events.shifted),
+                Err(UpstreamSseError::NotUtf8(_)) => return (Err("not_utf8"), events.shifted),
+            }
+        }
+        let end = events.finish().map_err(|_| "not_utf8");
+        (end, events.shifted)
+    }
+}
+
 #[async_trait]
 impl Plugin for McpGateway {
     fn name(&self) -> &str {
@@ -9728,12 +9752,17 @@ async fn upstream_sse_json_rpc_response(
     server_id: &str,
     method: &str,
 ) -> Result<Value, String> {
+    let not_utf8 = |error: std::str::Utf8Error| {
+        warn!(
+            server_id,
+            method,
+            error = %error,
+            "MCP upstream SSE event was not UTF-8"
+        );
+        format!("upstream MCP SSE event was not UTF-8: {error}")
+    };
     let mut stream = response.bytes_stream();
-    let mut buffer = Vec::new();
-    // Bytes of `buffer` already searched without finding an event delimiter.
-    // Each chunk resumes the search just before this point instead of
-    // rescanning the whole buffer.
-    let mut scanned = 0usize;
+    let mut events = UpstreamSseEvents::default();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
             warn!(
@@ -9744,50 +9773,26 @@ async fn upstream_sse_json_rpc_response(
             );
             format!("upstream MCP SSE response body could not be read: {error}")
         })?;
-        buffer.extend_from_slice(&chunk);
-        if buffer.len() > MAX_UPSTREAM_SSE_EVENT_BYTES {
-            warn!(
-                server_id,
-                method,
-                max_bytes = MAX_UPSTREAM_SSE_EVENT_BYTES,
-                "MCP upstream SSE event exceeded size limit"
-            );
-            return Err(format!(
-                "upstream MCP SSE event exceeded {MAX_UPSTREAM_SSE_EVENT_BYTES} bytes"
-            ));
-        }
-        while let Some((event_end, delimiter_len)) = find_sse_event_delimiter(&buffer, scanned) {
-            let event = std::str::from_utf8(&buffer[..event_end]).map_err(|error| {
+        match events.push(&chunk) {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => {}
+            Err(UpstreamSseError::TooLarge) => {
                 warn!(
                     server_id,
                     method,
-                    error = %error,
-                    "MCP upstream SSE event was not UTF-8"
+                    max_bytes = MAX_UPSTREAM_SSE_EVENT_BYTES,
+                    "MCP upstream SSE event exceeded size limit"
                 );
-                format!("upstream MCP SSE event was not UTF-8: {error}")
-            })?;
-            if let Some(value) = parse_sse_json_rpc_response(event) {
-                return Ok(value);
+                return Err(format!(
+                    "upstream MCP SSE event exceeded {MAX_UPSTREAM_SSE_EVENT_BYTES} bytes"
+                ));
             }
-            buffer.drain(..event_end + delimiter_len);
-            scanned = 0;
+            Err(UpstreamSseError::NotUtf8(error)) => return Err(not_utf8(error)),
         }
-        scanned = buffer.len();
     }
 
-    if !buffer.is_empty() {
-        let event = std::str::from_utf8(&buffer).map_err(|error| {
-            warn!(
-                server_id,
-                method,
-                error = %error,
-                "MCP upstream SSE event was not UTF-8"
-            );
-            format!("upstream MCP SSE event was not UTF-8: {error}")
-        })?;
-        if let Some(value) = parse_sse_json_rpc_response(event) {
-            return Ok(value);
-        }
+    if let Some(value) = events.finish().map_err(not_utf8)? {
+        return Ok(value);
     }
 
     warn!(
@@ -9797,29 +9802,90 @@ async fn upstream_sse_json_rpc_response(
     Err("upstream MCP SSE response did not contain a JSON-RPC response".to_string())
 }
 
+/// Why [`UpstreamSseEvents::push`] refused a chunk.
+enum UpstreamSseError {
+    /// The unread tail plus the chunk passed [`MAX_UPSTREAM_SSE_EVENT_BYTES`].
+    TooLarge,
+    NotUtf8(std::str::Utf8Error),
+}
+
+/// Incremental reader for the JSON-RPC response in an upstream SSE body.
+#[derive(Default)]
+struct UpstreamSseEvents {
+    /// Bytes not yet part of a complete event.
+    buffer: Vec<u8>,
+    /// Bytes of `buffer` already searched without finding an event delimiter.
+    /// Each chunk resumes the search just before this point instead of
+    /// rescanning the whole buffer.
+    scanned: usize,
+    /// Bytes moved to the front of `buffer` by compaction.
+    #[cfg(feature = "test-support")]
+    shifted: usize,
+}
+
+impl UpstreamSseEvents {
+    /// Append one chunk and read every event it completes, returning the first
+    /// JSON-RPC response. Read events are skipped with an offset and removed
+    /// once per chunk, so many small events in one chunk do not each move the
+    /// bytes behind them.
+    fn push(&mut self, chunk: &[u8]) -> Result<Option<Value>, UpstreamSseError> {
+        self.buffer.extend_from_slice(chunk);
+        if self.buffer.len() > MAX_UPSTREAM_SSE_EVENT_BYTES {
+            return Err(UpstreamSseError::TooLarge);
+        }
+        let mut consumed = 0usize;
+        while let Some((event_end, delimiter_len)) =
+            find_sse_event_delimiter(&self.buffer[consumed..], self.scanned)
+        {
+            let event = std::str::from_utf8(&self.buffer[consumed..consumed + event_end])
+                .map_err(UpstreamSseError::NotUtf8)?;
+            if let Some(value) = parse_sse_json_rpc_response(event) {
+                return Ok(Some(value));
+            }
+            consumed += event_end + delimiter_len;
+            self.scanned = 0;
+        }
+        if consumed > 0 {
+            self.buffer.drain(..consumed);
+            #[cfg(feature = "test-support")]
+            {
+                self.shifted += self.buffer.len();
+            }
+        }
+        self.scanned = self.buffer.len();
+        Ok(None)
+    }
+
+    /// Read the unterminated tail at the end of the body.
+    fn finish(&self) -> Result<Option<Value>, std::str::Utf8Error> {
+        if self.buffer.is_empty() {
+            return Ok(None);
+        }
+        std::str::from_utf8(&self.buffer).map(parse_sse_json_rpc_response)
+    }
+}
+
 /// Earliest SSE event delimiter in `buffer`, searching from just before
 /// `scanned` (the prefix a previous call already searched). Backing up by one
 /// byte less than the longest delimiter finds a delimiter that straddles the
 /// previous end; one wholly inside the searched prefix would have been found
-/// then, so the earliest delimiter is never missed.
+/// then, so the earliest delimiter is never missed. The search stops at the
+/// first delimiter of any form, so it never reads past the event it returns.
 fn find_sse_event_delimiter(buffer: &[u8], scanned: usize) -> Option<(usize, usize)> {
+    const DELIMITERS: [&[u8]; 3] = [b"\n\n", b"\r\n\r\n", b"\r\r"];
     const LONGEST_DELIMITER: usize = 4;
     let start = scanned
         .saturating_sub(LONGEST_DELIMITER - 1)
         .min(buffer.len());
-    let tail = &buffer[start..];
-    [
-        b"\n\n".as_slice(),
-        b"\r\n\r\n".as_slice(),
-        b"\r\r".as_slice(),
-    ]
-    .into_iter()
-    .filter_map(|delimiter| {
-        tail.windows(delimiter.len())
-            .position(|window| window == delimiter)
-            .map(|position| (start + position, delimiter.len()))
+    (start..buffer.len()).find_map(|position| {
+        if !matches!(buffer[position], b'\n' | b'\r') {
+            return None;
+        }
+        DELIMITERS
+            .iter()
+            .find(|delimiter| buffer[position..].starts_with(delimiter))
+            .map(|delimiter| (position, delimiter.len()))
     })
-    .min_by_key(|(position, _)| *position)
 }
 
 fn parse_sse_json_rpc_response(body: &str) -> Option<Value> {
