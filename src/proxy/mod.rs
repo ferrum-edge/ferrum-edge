@@ -16772,39 +16772,14 @@ impl ProxyState {
         let prospective_delta = crate::config_delta::ConfigDelta::compute(&old_config, &new_config);
         let prospective_proxy_rebuilds =
             prospective_delta.proxy_ids_needing_plugin_rebuild(&old_config, &new_config);
-        let country_mmdb_preload_required = self.plugin_cache.country_mmdb_preload_required(
+        let file_preload = self.plugin_cache.plugin_file_preload_scope(
             &new_config,
             &prospective_proxy_rebuilds,
             prospective_delta.global_plugin_configs_changed,
         );
-        let body_validator_descriptor_preload_required = self
-            .plugin_cache
-            .body_validator_descriptor_preload_required(
-                &new_config,
-                &prospective_proxy_rebuilds,
-                prospective_delta.global_plugin_configs_changed,
-            );
-        let ai_response_guard_descriptor_preload_required = self
-            .plugin_cache
-            .ai_response_guard_descriptor_preload_required(
-                &new_config,
-                &prospective_proxy_rebuilds,
-                prospective_delta.global_plugin_configs_changed,
-            );
-        let ai_transcript_audit_descriptor_preload_required = self
-            .plugin_cache
-            .ai_transcript_audit_descriptor_preload_required(
-                &new_config,
-                &prospective_proxy_rebuilds,
-                prospective_delta.global_plugin_configs_changed,
-            );
         // Bound together and not `mut`: the delta describes this candidate only
         // while nothing changes it. A replaced one gets its delta at publication.
-        let (new_config, prospective_delta) = if country_mmdb_preload_required
-            || body_validator_descriptor_preload_required
-            || ai_response_guard_descriptor_preload_required
-            || ai_transcript_audit_descriptor_preload_required
-        {
+        let (new_config, prospective_delta) = if file_preload.required() {
             match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
                 new_config,
                 crate::config::validation_pipeline::ValidationAction::Warn,

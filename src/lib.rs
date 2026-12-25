@@ -2630,11 +2630,9 @@ pub mod _test_support {
         proxy_ids_to_rebuild: &HashSet<crate::config::db_backend::NamespacedResourceId>,
         rebuild_globals: bool,
     ) -> bool {
-        cache.ai_response_guard_descriptor_preload_required(
-            config,
-            proxy_ids_to_rebuild,
-            rebuild_globals,
-        )
+        cache
+            .plugin_file_preload_scope(config, proxy_ids_to_rebuild, rebuild_globals)
+            .ai_response_guard_descriptor
     }
 
     /// Whether an incremental rebuild would reconstruct an active
@@ -2645,11 +2643,33 @@ pub mod _test_support {
         proxy_ids_to_rebuild: &HashSet<crate::config::db_backend::NamespacedResourceId>,
         rebuild_globals: bool,
     ) -> bool {
-        cache.body_validator_descriptor_preload_required(
-            config,
-            proxy_ids_to_rebuild,
-            rebuild_globals,
-        )
+        cache
+            .plugin_file_preload_scope(config, proxy_ids_to_rebuild, rebuild_globals)
+            .body_validator_descriptor
+    }
+
+    /// The four file-preload decisions of an incremental rebuild, in the order
+    /// country MMDB, `body_validator`, `ai_response_guard`,
+    /// `ai_transcript_audit` (issue #8268).
+    pub fn plugin_file_preload_scope_for_test(
+        cache: &crate::PluginCache,
+        config: &crate::config::types::GatewayConfig,
+        proxy_ids_to_rebuild: &HashSet<crate::config::db_backend::NamespacedResourceId>,
+        rebuild_globals: bool,
+    ) -> [bool; 4] {
+        let scope = cache.plugin_file_preload_scope(config, proxy_ids_to_rebuild, rebuild_globals);
+        [
+            scope.country_mmdb,
+            scope.body_validator_descriptor,
+            scope.ai_response_guard_descriptor,
+            scope.ai_transcript_audit_descriptor,
+        ]
+    }
+
+    /// Adaptive-concurrency route definitions computed on the calling thread
+    /// so far (issue #8268).
+    pub fn adaptive_route_definition_computations_for_test() -> u64 {
+        crate::plugin_cache::adaptive_route_definition_computations_for_test()
     }
 
     /// Whether the composed gRPC-Web view built from `plugins` refuses the
