@@ -43,7 +43,9 @@ use crate::load_balancer::{
 use crate::tls::backend::SanAllowListVerifier;
 use crate::tls::client_sessions::{OutboundClientIdentityBuilder, SessionReuse};
 use crate::tls::source::{CertSource, MaterialKind, load_material_blocking};
-use crate::tls::{SharedCrlList, backend_client_config_builder, build_server_verifier_with_crls};
+use crate::tls::{
+    CrlList, SharedCrlList, backend_client_config_builder, build_server_verifier_with_crls,
+};
 use dashmap::DashMap;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -1564,6 +1566,69 @@ enum ProbeServerVerifier {
     SanAllowList(Arc<SanAllowListVerifier>),
 }
 
+impl ProbeServerVerifier {
+    fn into_dyn(self) -> Arc<dyn rustls::client::danger::ServerCertVerifier> {
+        match self {
+            Self::WebPki(verifier) => verifier,
+            Self::SanAllowList(verifier) => verifier,
+        }
+    }
+}
+
+/// TLS material shared by the verified HTTP clients of one probe set.
+///
+/// A `backend_tls_sni` probe set needs one client per target, but every client
+/// verifies the same way and presents the same identity, so the sources are
+/// read and parsed for the first client only. A failed read is not kept: the
+/// next target reads again, exactly as if it were alone.
+///
+/// It lives for one spawn of a probe set under one CRL generation. A TLS or CRL
+/// rotation restarts the probes, and the new set reads its material again.
+struct ProbeTlsMaterial {
+    crls: CrlList,
+    verified: std::cell::OnceCell<VerifiedProbeTls>,
+}
+
+struct VerifiedProbeTls {
+    verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    client_identity: Arc<dyn rustls::client::ResolvesClientCert>,
+}
+
+impl ProbeTlsMaterial {
+    fn new(crls: CrlList) -> Self {
+        Self {
+            crls,
+            verified: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// A client config over this material. Each config keeps its own session
+    /// store, so targets that share a server name never resume one another's
+    /// sessions.
+    fn client_config(
+        &self,
+        tls_config: &BackendTlsConfig,
+        global_ca_path: Option<&str>,
+        global_identity: HealthCheckClientIdentityPaths<'_>,
+    ) -> Result<rustls::ClientConfig, HealthCheckClientError> {
+        if let Some(verified) = self.verified.get() {
+            return Ok(
+                probe_client_config_builder(Arc::clone(&verified.verifier), &self.crls)?
+                    .with_client_cert_resolver(Arc::clone(&verified.client_identity)),
+            );
+        }
+        let verifier =
+            build_probe_server_verifier(tls_config, global_ca_path, &self.crls)?.into_dyn();
+        let client_auth = load_probe_rustls_client_auth(tls_config, global_identity)?;
+        let config = probe_rustls_client_config(Arc::clone(&verifier), client_auth, &self.crls)?;
+        self.verified.get_or_init(|| VerifiedProbeTls {
+            verifier,
+            client_identity: Arc::clone(&config.client_auth_cert_resolver),
+        });
+        Ok(config)
+    }
+}
+
 fn empty_shared_crl_list() -> SharedCrlList {
     crate::tls::shared_crl_list(Arc::new(Vec::new()))
 }
@@ -2170,7 +2235,8 @@ impl HealthChecker {
         let upstream_client = if probe_pins_dial_host {
             None
         } else {
-            self.build_upstream_health_client(tls, active.use_tls, None)
+            let material = ProbeTlsMaterial::new(self.shared_crls.load_full());
+            self.build_upstream_health_client(tls, active.use_tls, None, &material)
         };
         // gRPC probes share one TLS client configuration across ticks and
         // targets, built here next to the HTTP probe client (issue #7205).
@@ -2183,9 +2249,23 @@ impl HealthChecker {
 
         let mut new_handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(targets.len());
         let mut new_aborts: Vec<AbortHandle> = Vec::with_capacity(targets.len());
+        // The pinned clients differ only in the target they may dial, so they
+        // share one reading of the TLS material (issue #8298).
+        let mut pinned_material: Option<ProbeTlsMaterial> = None;
         for target in targets {
             let target_client = if probe_pins_dial_host {
-                self.build_upstream_health_client(tls, active.use_tls, Some(target.host.as_str()))
+                let crls = self.shared_crls.load_full();
+                // A CRL generation admitted meanwhile gets its own material.
+                let material = match pinned_material.take() {
+                    Some(material) if Arc::ptr_eq(&material.crls, &crls) => material,
+                    _ => ProbeTlsMaterial::new(crls),
+                };
+                self.build_upstream_health_client(
+                    tls,
+                    active.use_tls,
+                    Some(target.host.as_str()),
+                    pinned_material.insert(material),
+                )
             } else {
                 upstream_client.clone()
             };
@@ -3304,6 +3384,7 @@ impl HealthChecker {
         tls_config: &BackendTlsConfig,
         use_tls: bool,
         dial_host_pin: Option<&str>,
+        material: &ProbeTlsMaterial,
     ) -> Option<Arc<reqwest::Client>> {
         // A refused destination carries no material but must still reach the
         // TLS-aware builder, which refuses it, instead of the default client.
@@ -3343,7 +3424,7 @@ impl HealthChecker {
                 },
                 self.global_tls_no_verify,
                 dial_host_pin,
-                self.shared_crls.load_full().as_slice(),
+                material,
             ),
             "upstream TLS health-check HTTP client",
         )
@@ -4302,7 +4383,7 @@ fn build_grpc_probe_client_config(
             .map_err(|error| error.to_string())?;
         let client_auth = load_probe_rustls_client_auth(tls_config, global_identity)
             .map_err(|error| error.to_string())?;
-        let mut client_config = probe_rustls_client_config(verifier, client_auth, crls)
+        let mut client_config = probe_rustls_client_config(verifier.into_dyn(), client_auth, crls)
             .map_err(|error| error.to_string())?;
         client_config.alpn_protocols = vec![b"h2".to_vec()];
         return Ok(client_config);
@@ -4783,20 +4864,21 @@ fn finish_probe_client_auth(
 /// as the data path does: until the target's certificate chain expires, and
 /// never while `crls` are enforced.
 fn probe_rustls_client_config(
-    verifier: ProbeServerVerifier,
+    verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
     client_auth: ProbeRustlsClientAuth,
     crls: &[rustls::pki_types::CertificateRevocationListDer<'static>],
 ) -> Result<rustls::ClientConfig, HealthCheckClientError> {
+    finish_probe_client_auth(probe_client_config_builder(verifier, crls)?, client_auth)
+}
+
+/// [`probe_rustls_client_config`] before the client identity is chosen.
+fn probe_client_config_builder(
+    verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    crls: &[rustls::pki_types::CertificateRevocationListDer<'static>],
+) -> Result<OutboundClientIdentityBuilder, HealthCheckClientError> {
     let builder = backend_client_config_builder(None)
         .map_err(|e| HealthCheckClientError::VerifierUnavailable(e.to_string()))?;
-    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match verifier {
-        ProbeServerVerifier::WebPki(verifier) => verifier,
-        ProbeServerVerifier::SanAllowList(verifier) => verifier,
-    };
-    finish_probe_client_auth(
-        builder.with_server_verifier(verifier, SessionReuse::for_crls(crls)),
-        client_auth,
-    )
+    Ok(builder.with_server_verifier(verifier, SessionReuse::for_crls(crls)))
 }
 
 fn load_probe_rustls_client_auth(
@@ -4861,11 +4943,10 @@ fn build_health_check_client_with_rustls_verifier(
     global_ca_path: &Option<String>,
     global_identity: HealthCheckClientIdentityPaths<'_>,
     dial_host_pin: Option<&str>,
-    crls: &[rustls::pki_types::CertificateRevocationListDer<'static>],
+    material: &ProbeTlsMaterial,
 ) -> Result<reqwest::Client, HealthCheckClientError> {
-    let verifier = build_probe_server_verifier(tls_config, global_ca_path.as_deref(), crls)?;
-    let client_auth = load_probe_rustls_client_auth(tls_config, global_identity)?;
-    let mut rustls_config = probe_rustls_client_config(verifier, client_auth, crls)?;
+    let mut rustls_config =
+        material.client_config(tls_config, global_ca_path.as_deref(), global_identity)?;
     if dial_host_pin.is_some() || !pool_config.enable_http2 {
         rustls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     } else {
@@ -4927,6 +5008,9 @@ fn build_health_check_client_with_rustls_verifier(
 ///
 /// The resolver + ALPN half of that contract lives in
 /// [`apply_probe_dial_identity`] so it can be asserted directly.
+///
+/// `material` supplies the CRLs and, across the clients of one pinned set, the
+/// verified path's trust anchors and client identity.
 #[allow(clippy::too_many_arguments)]
 fn build_health_check_client_with_tls(
     pool_config: &PoolConfig,
@@ -4936,7 +5020,7 @@ fn build_health_check_client_with_tls(
     global_identity: HealthCheckClientIdentityPaths<'_>,
     global_no_verify: bool,
     dial_host_pin: Option<&str>,
-    crls: &[rustls::pki_types::CertificateRevocationListDer<'static>],
+    material: &ProbeTlsMaterial,
 ) -> Result<reqwest::Client, HealthCheckClientError> {
     refuse_probe_tls_if_refused(tls_config)?;
     let skip_verify = !tls_config.verify_server_cert
@@ -4957,7 +5041,7 @@ fn build_health_check_client_with_tls(
             global_ca_path,
             global_identity,
             dial_host_pin,
-            crls,
+            material,
         );
     }
 
@@ -6180,7 +6264,7 @@ mod tests {
                 },
                 false,
                 None,
-                &[],
+                &ProbeTlsMaterial::new(CrlList::default()),
             )
             .expect("TLS health-check client should build")
         };
@@ -6492,7 +6576,7 @@ mod tests {
             },
             global_no_verify,
             None,
-            &[],
+            &ProbeTlsMaterial::new(CrlList::default()),
         )
     }
 
@@ -6514,13 +6598,82 @@ mod tests {
             },
             false,
             Some("pod-a.internal"),
-            &[],
+            &ProbeTlsMaterial::new(CrlList::default()),
         );
         let pin_missing = matches!(built, Err(HealthCheckClientError::DialPinUnavailable));
         assert!(
             pin_missing,
             "an unpinnable SNI probe must not build a client that resolves the server name"
         );
+    }
+
+    /// Issue #8298: the clients of one SNI-pinned set share one reading of the
+    /// TLS material, and the next set reads it again.
+    #[test]
+    fn pinned_probe_clients_read_the_tls_material_once_per_set() {
+        ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let write_material = || {
+            let key_pair =
+                KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("generate key");
+            let params =
+                CertificateParams::new(vec!["backend.example.com".to_string()]).expect("params");
+            let pem = params.self_signed(&key_pair).expect("self-sign").pem();
+            std::fs::write(path("ca.pem"), &pem).expect("write CA");
+            std::fs::write(path("client.pem"), &pem).expect("write client certificate");
+            std::fs::write(path("client.key"), key_pair.serialize_pem()).expect("write key");
+        };
+
+        let mut tls = BackendTlsConfig::default_verify();
+        tls.sni = Some("backend.example.com".to_string());
+        tls.server_ca_cert_path = Some(path("ca.pem"));
+        tls.client_cert_path = Some(path("client.pem"));
+        tls.client_key_path = Some(path("client.key"));
+        let build = |material: &ProbeTlsMaterial, target: &str| {
+            build_health_check_client_with_tls(
+                &PoolConfig::default(),
+                Some(DnsCache::new(DnsConfig::default())),
+                &tls,
+                &None,
+                HealthCheckClientIdentityPaths {
+                    cert: &None,
+                    key: &None,
+                },
+                false,
+                Some(target),
+                material,
+            )
+        };
+
+        // A failed read fails that target closed and is not remembered.
+        let material = ProbeTlsMaterial::new(CrlList::default());
+        assert!(matches!(
+            build(&material, "pod-a.internal"),
+            Err(HealthCheckClientError::ExclusiveTrustUnavailable(_))
+        ));
+        write_material();
+        build(&material, "pod-a.internal").expect("the next target reads again");
+
+        // The sources are gone, so only shared material can build these.
+        for name in ["ca.pem", "client.pem", "client.key"] {
+            std::fs::remove_file(path(name)).expect("remove material");
+        }
+        for target in ["pod-b.internal", "pod-c.internal"] {
+            build(&material, target).expect("later targets reuse the material");
+        }
+        let shared = material.verified.get().expect("prepared material");
+        assert!(
+            shared.client_identity.has_certs(),
+            "the shared identity must still present the client certificate"
+        );
+
+        // A replacement set never sees the previous set's material.
+        let replacement = ProbeTlsMaterial::new(CrlList::default());
+        assert!(matches!(
+            build(&replacement, "pod-b.internal"),
+            Err(HealthCheckClientError::ExclusiveTrustUnavailable(_))
+        ));
     }
 
     /// A pinned (SNI-override) probe client must be HTTP/1.1-only.
