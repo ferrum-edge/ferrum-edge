@@ -614,6 +614,71 @@ fn a_shared_cohort_is_derived_once_per_configuration() {
     assert!(new.select(name, &evidence, &before).is_none());
 }
 
+/// A connection admitted before a reload neither displaces the newer facts nor
+/// derives its own again, and simultaneous connections share one derivation.
+#[test]
+fn late_and_concurrent_connections_share_one_derivation() {
+    use ferrum_edge::config::types::GatewayConfig;
+    use ferrum_edge::consumer_index::ConsumerIndex;
+    use ferrum_edge::load_balancer::LoadBalancerCache;
+    use ferrum_edge::plugin_cache::PluginCache;
+
+    let group = |host: &str| {
+        vec![
+            passthrough_proxy_with_hosts("one", &[host], StreamMatchCriteria::default()),
+            passthrough_proxy_with_hosts("two", &["other.test"], StreamMatchCriteria::default()),
+        ]
+    };
+    let store = epoch_for(group("a.test"));
+    let old = store.load();
+    let config = GatewayConfig {
+        proxies: group("b.test"),
+        ..Default::default()
+    };
+    store
+        .republish_from_runtime_parts_for_test(
+            config.clone(),
+            &PluginCache::new(&config).unwrap(),
+            &ConsumerIndex::new(&config.consumers),
+            &LoadBalancerCache::new(&config),
+        )
+        .unwrap();
+    let new = store.load();
+    assert!(new.config_generation() > old.config_generation());
+
+    let candidates = [
+        NamespacedResourceId::new("default", "one"),
+        NamespacedResourceId::new("default", "two"),
+    ];
+    let cohort = cohort_of(&candidates);
+    let barrier = std::sync::Barrier::new(8);
+    let first: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    cohort.for_epoch(&new)
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    assert!(first.iter().all(|facts| Arc::ptr_eq(facts, &first[0])));
+
+    // Dropped after each selection, as a connection does, and still shared.
+    let late = Arc::downgrade(&cohort.for_epoch(&old));
+    for _ in 0..3 {
+        let again = cohort.for_epoch(&old);
+        assert!(std::ptr::eq(late.as_ptr(), Arc::as_ptr(&again)));
+        let selected = again.select(Some("a.test"), &StreamMatchEvidence::default(), &old);
+        assert_eq!(selected.map(|proxy| proxy.id.as_str()), Some("one"));
+        assert!(Arc::ptr_eq(&first[0], &cohort.for_epoch(&new)));
+    }
+}
+
 #[test]
 fn a_stream_route_applies_only_where_an_arm_can_match_the_binding() {
     let arm = |gateways: &[&str]| StreamMatchArm {

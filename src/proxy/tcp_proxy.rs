@@ -4197,7 +4197,8 @@ async fn handle_tcp_connection_inner(
                 .map(|labels| labels as &dyn super::stream_match::SourceLabelLookup),
             trusted_gateway_ref: stream_ctx.trusted_gateway_ref.as_deref(),
         };
-        if let Some(cohort) = shared_cohort.as_ref() {
+        // Taken by value: the relay below must not keep the derived facts alive.
+        if let Some(cohort) = shared_cohort {
             let matched = cohort
                 .select(shared_port_sni.as_deref(), &evidence, epoch)
                 .ok_or_else(|| {

@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use tracing::info;
 
 /// Reserved Istio gateway token meaning "apply on the mesh / sidecar".
@@ -329,8 +329,18 @@ impl CompiledStreamMatch {
 pub struct SharedStreamCohort {
     listener: NamespacedResourceId,
     candidates: Vec<NamespacedResourceId>,
-    compiled: ArcSwapOption<CompiledStreamCohort>,
+    /// Facts of the newest configuration asked for.
+    newest: ArcSwapOption<CompiledStreamCohort>,
+    /// Serializes derivation, and holds the facts of replaced configurations
+    /// for connections that were admitted under one and select only now, for
+    /// example after a slow PROXY header.
+    replaced: Mutex<Vec<Arc<CompiledStreamCohort>>>,
 }
+
+/// Replaced configurations a [`SharedStreamCohort`] keeps facts for. The wait
+/// between admission and selection is short, so only a burst of reloads can
+/// exceed this; connections of a still older configuration derive their own.
+const MAX_REPLACED_COHORTS: usize = 4;
 
 impl SharedStreamCohort {
     /// `listener` is the proxy the listener was opened for. `candidates` are
@@ -339,30 +349,60 @@ impl SharedStreamCohort {
         Self {
             listener,
             candidates,
-            compiled: ArcSwapOption::empty(),
+            newest: ArcSwapOption::empty(),
+            replaced: Mutex::new(Vec::new()),
         }
     }
 
     /// The facts for the configuration `epoch` publishes.
+    ///
+    /// Drop them once the proxy is selected: a relay can outlive many
+    /// configurations.
     pub fn for_epoch(&self, epoch: &RequestEpoch) -> Arc<CompiledStreamCohort> {
-        let current = self.compiled.load();
-        if let Some(compiled) = current.as_ref().filter(|compiled| compiled.is_for(epoch)) {
-            return Arc::clone(compiled);
+        if let Some(newest) = self.newest_for(epoch) {
+            return newest;
+        }
+        let mut replaced = match self.replaced.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // Another connection may have derived them while this one waited.
+        if let Some(newest) = self.newest_for(epoch) {
+            return newest;
+        }
+        if let Some(older) = replaced.iter().find(|compiled| compiled.is_for(epoch)) {
+            return Arc::clone(older);
         }
         let compiled = Arc::new(CompiledStreamCohort::compile(
             &self.listener,
             &self.candidates,
             epoch,
         ));
-        // A connection admitted just before a reload must not displace the facts
-        // that every later connection uses.
-        if current
-            .as_ref()
-            .is_none_or(|current| current.config_generation <= compiled.config_generation)
-        {
-            self.compiled.store(Some(Arc::clone(&compiled)));
-        }
+        // `newest` is stored only here, under the lock, so it never goes back
+        // to an older configuration.
+        let newest = self.newest.load_full();
+        let retired = match newest {
+            Some(newest) if newest.config_generation > compiled.config_generation => {
+                Some(Arc::clone(&compiled))
+            }
+            newest => {
+                self.newest.store(Some(Arc::clone(&compiled)));
+                newest
+            }
+        };
+        replaced.extend(retired);
+        replaced.retain(|compiled| compiled.config.strong_count() > 0);
+        replaced.sort_by_key(|compiled| std::cmp::Reverse(compiled.config_generation));
+        replaced.truncate(MAX_REPLACED_COHORTS);
         compiled
+    }
+
+    fn newest_for(&self, epoch: &RequestEpoch) -> Option<Arc<CompiledStreamCohort>> {
+        let newest = self.newest.load();
+        newest
+            .as_ref()
+            .filter(|compiled| compiled.is_for(epoch))
+            .cloned()
     }
 }
 
