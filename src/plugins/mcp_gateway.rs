@@ -1463,7 +1463,7 @@ impl McpAdmittedTarget {
 /// private discovery catalog and the mediated upstream sessions reached through
 /// it. Binding the session to the principal that created it keeps the session id
 /// from being a pure bearer capability that any caller who learns it can reuse.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum McpSessionPrincipal {
     /// Gateway-mapped `Consumer`, keyed by namespace plus the stable record id
     /// (falling back to the username when the record carries no id).
@@ -1541,10 +1541,105 @@ impl McpSessionPrincipal {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum McpSessionQuotaKey {
     Principal(McpSessionPrincipal),
     Anonymous(String),
+}
+
+/// Which sessions each quota key owns, and when each session may next expire,
+/// so an `initialize` does not walk the whole session store under the
+/// admission lock.
+///
+/// Every session in the store is also here: a session is added here BEFORE it
+/// is inserted into the store and removed here AFTER it left the store. The
+/// index can therefore name a session that is already gone, never miss one
+/// that is live. It only narrows the search: every decision reads the session
+/// itself from the store.
+///
+/// The lock around it is a plain leaf lock, held for map updates only and never
+/// together with a store shard. Requests that only touch a session do not take
+/// it: `last_seen` never moves back, so the time recorded here is a lower
+/// bound, corrected when it comes due.
+#[derive(Default)]
+struct McpSessionIndex {
+    sessions: HashMap<Arc<str>, McpIndexedSession>,
+    by_quota_key: HashMap<McpSessionQuotaKey, HashSet<Arc<str>>>,
+    /// Ordered by `McpIndexedSession::seen`; one entry per session.
+    by_seen: BTreeSet<(Instant, Arc<str>)>,
+}
+
+struct McpIndexedSession {
+    quota_key: McpSessionQuotaKey,
+    /// The session's `last_seen` when it was last read from the store.
+    seen: Instant,
+}
+
+impl McpSessionIndex {
+    fn insert(&mut self, id: &str, quota_key: McpSessionQuotaKey, seen: Instant) {
+        self.remove(id);
+        let id: Arc<str> = Arc::from(id);
+        self.by_quota_key
+            .entry(quota_key.clone())
+            .or_default()
+            .insert(Arc::clone(&id));
+        self.by_seen.insert((seen, Arc::clone(&id)));
+        self.sessions
+            .insert(id, McpIndexedSession { quota_key, seen });
+    }
+
+    fn remove(&mut self, id: &str) {
+        let Some((id, session)) = self.sessions.remove_entry(id) else {
+            return;
+        };
+        if let Some(owned) = self.by_quota_key.get_mut(&session.quota_key) {
+            owned.remove(&id);
+            if owned.is_empty() {
+                self.by_quota_key.remove(&session.quota_key);
+            }
+        }
+        self.by_seen.remove(&(session.seen, id));
+    }
+
+    /// Record a later `last_seen` for a session that is still indexed.
+    fn reschedule(&mut self, id: &Arc<str>, seen: Instant) {
+        let Some(session) = self.sessions.get_mut(id) else {
+            return;
+        };
+        self.by_seen.remove(&(session.seen, Arc::clone(id)));
+        session.seen = seen;
+        self.by_seen.insert((seen, Arc::clone(id)));
+    }
+
+    /// The session recorded as idle longest, if it may have expired by `now`.
+    fn first_due(&self, now: Instant, session_ttl: Duration) -> Option<Arc<str>> {
+        self.by_seen
+            .first()
+            .filter(|(seen, _)| now.saturating_duration_since(*seen) >= session_ttl)
+            .map(|(_, id)| Arc::clone(id))
+    }
+
+    /// At least the number of sessions `quota_key` has in the store.
+    fn owned_count(&self, quota_key: &McpSessionQuotaKey) -> usize {
+        self.by_quota_key.get(quota_key).map_or(0, HashSet::len)
+    }
+
+    fn owned(&self, quota_key: &McpSessionQuotaKey) -> Vec<Arc<str>> {
+        self.by_quota_key
+            .get(quota_key)
+            .map(|owned| owned.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Every index update completes without panicking midway, so a poisoned lock
+/// still guards a consistent index.
+fn lock_session_index(
+    index: &std::sync::Mutex<McpSessionIndex>,
+) -> std::sync::MutexGuard<'_, McpSessionIndex> {
+    index
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A session's catalog and its refresh lock, projected together so callers can
@@ -1627,6 +1722,10 @@ pub struct McpGateway {
     // discovery or initialization across unrelated client sessions.
     session_admission_lock: Arc<Mutex<()>>,
     session_store: Arc<DashMap<String, DownstreamMcpSession>>,
+    session_index: Arc<std::sync::Mutex<McpSessionIndex>>,
+    /// Stored sessions read to admit new ones.
+    #[cfg(feature = "test-support")]
+    session_admission_visits: AtomicU64,
     // Response transforms only retain the already-observable hash of the
     // downstream session in request metadata. This secondary index gives them
     // O(1) access to the same per-session catalog used for request routing
@@ -1939,6 +2038,9 @@ impl McpGateway {
             primary_server_id,
             session_admission_lock: Arc::new(Mutex::new(())),
             session_store,
+            session_index: Arc::default(),
+            #[cfg(feature = "test-support")]
+            session_admission_visits: AtomicU64::new(0),
             session_catalogs_by_hash,
             sse_broker,
             policy,
@@ -2947,50 +3049,16 @@ impl McpGateway {
 
         // Enforce the cap and reclaim sessions atomically, but keep upstream
         // DELETE I/O *out* of the critical section. Under the admission lock we do
-        // only the in-memory work — a single scan that partitions sessions into
-        // expired (always reclaimed) and live (cap-eviction candidates), the
-        // store removals, and the insert — so concurrent `initialize` calls can't
-        // exceed `max_sessions` yet don't serialize behind each other's network
-        // cleanup. The evicted sessions' upstream DELETEs are issued concurrently
+        // only the in-memory work — reclaiming every expired session, evicting the
+        // caller's oldest one at a cap, and the insert — so concurrent `initialize`
+        // calls can't exceed `max_sessions` yet don't serialize behind each other's
+        // network cleanup. The evicted sessions' upstream DELETEs are issued concurrently
         // after the lock is released.
         let mut sse_admission_error: Option<AggregateSseError> = None;
         let evicted = {
             let _admission_guard = self.session_admission_lock.lock().await;
 
-            let mut expired_keys: Vec<String> = Vec::new();
-            for entry in self.session_store.iter() {
-                if self.session_is_expired(entry.value()) {
-                    expired_keys.push(entry.key().clone());
-                }
-            }
-
-            let mut evicted: Vec<DownstreamMcpSession> = Vec::new();
-            for key in expired_keys {
-                if let Some(session) = self.take_downstream_session(&key) {
-                    evicted.push(session);
-                }
-            }
-
-            // Reclaim only this quota key's oldest session at its own quota.
-            // A full aggregate store never sacrifices another principal's
-            // live session; when this caller has no session to replace, refuse.
-            let mut owned_live: Vec<(Instant, String)> = self
-                .session_store
-                .iter()
-                .filter(|entry| {
-                    !self.session_is_expired(entry.value()) && entry.value().quota_key == quota_key
-                })
-                .map(|entry| (entry.value().last_seen, entry.key().clone()))
-                .collect();
-            let global_cap_reached = self.session_store.len() >= self.sessions.max_sessions;
-            if owned_live.len() >= self.sessions.max_sessions_per_principal || global_cap_reached {
-                owned_live.sort_unstable_by_key(|(last_seen, _)| *last_seen);
-                if let Some((_, key)) = owned_live.first()
-                    && let Some(session) = self.take_downstream_session(key)
-                {
-                    evicted.push(session);
-                }
-            }
+            let evicted = self.make_room_for_session(&quota_key);
 
             if self.session_store.len() >= self.sessions.max_sessions {
                 sse_admission_error = Some(AggregateSseError::SessionCapacityRefused);
@@ -3014,6 +3082,15 @@ impl McpGateway {
                     })
                     .collect();
                 let catalog = Arc::new(RwLock::new(McpCatalog::default()));
+                let last_seen = Instant::now();
+                // Indexed first: a stored session is never missing from the
+                // index. Nothing here awaits, so no cancellation separates the
+                // two.
+                lock_session_index(&self.session_index).insert(
+                    &downstream_session_id,
+                    quota_key.clone(),
+                    last_seen,
+                );
                 self.session_store.insert(
                     downstream_session_id.clone(),
                     DownstreamMcpSession {
@@ -3025,7 +3102,7 @@ impl McpGateway {
                         upstream_sessions,
                         catalog: Arc::clone(&catalog),
                         catalog_refresh_lock: Arc::new(Mutex::new(())),
-                        last_seen: Instant::now(),
+                        last_seen,
                     },
                 );
                 self.session_catalogs_by_hash
@@ -3060,6 +3137,80 @@ impl McpGateway {
             None => Ok(downstream_session_id),
         }
     }
+
+    /// Reclaim every expired session, then this quota key's oldest session when
+    /// the key is at its own quota or the store is full. Runs under the
+    /// admission lock and returns the removed sessions for upstream teardown.
+    fn make_room_for_session(&self, quota_key: &McpSessionQuotaKey) -> Vec<DownstreamMcpSession> {
+        let mut evicted = Vec::new();
+        let now = Instant::now();
+        loop {
+            let due =
+                lock_session_index(&self.session_index).first_due(now, self.sessions.session_ttl);
+            let Some(id) = due else { break };
+            self.note_admission_visit();
+            // Each pass drops this entry or moves it past `now`, so the loop
+            // ends.
+            let last_seen = self.session_store.get(&*id).map(|entry| entry.last_seen);
+            match last_seen {
+                // Touched since it was indexed.
+                Some(seen) if now.saturating_duration_since(seen) < self.sessions.session_ttl => {
+                    lock_session_index(&self.session_index).reschedule(&id, seen);
+                }
+                Some(_) => evicted.extend(self.take_downstream_session(&id)),
+                // Another path took it from the store and is about to drop, or
+                // just dropped, its index entry.
+                None => lock_session_index(&self.session_index).remove(&id),
+            }
+        }
+
+        // Reclaim only this quota key's oldest session at its own quota.
+        // A full aggregate store never sacrifices another principal's
+        // live session; when this caller has no session to replace, refuse.
+        let quota = self.sessions.max_sessions_per_principal;
+        let global_cap_reached = self.session_store.len() >= self.sessions.max_sessions;
+        let owned = {
+            let index = lock_session_index(&self.session_index);
+            // The indexed count is never below the stored one, so a key under
+            // its quota here is under it in the store.
+            if index.owned_count(quota_key) < quota && !global_cap_reached {
+                return evicted;
+            }
+            index.owned(quota_key)
+        };
+        let mut live = 0usize;
+        let mut oldest: Option<(Instant, Arc<str>)> = None;
+        for id in owned {
+            self.note_admission_visit();
+            let Some(last_seen) = self
+                .session_store
+                .get(&*id)
+                .filter(|entry| !self.session_is_expired(entry.value()))
+                .map(|entry| entry.last_seen)
+            else {
+                continue;
+            };
+            live += 1;
+            if oldest.as_ref().is_none_or(|(seen, _)| last_seen < *seen) {
+                oldest = Some((last_seen, id));
+            }
+        }
+        if (live >= quota || self.session_store.len() >= self.sessions.max_sessions)
+            && let Some((_, id)) = oldest
+        {
+            evicted.extend(self.take_downstream_session(&id));
+        }
+        evicted
+    }
+
+    #[cfg(feature = "test-support")]
+    fn note_admission_visit(&self) {
+        self.session_admission_visits
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(not(feature = "test-support"))]
+    fn note_admission_visit(&self) {}
 
     async fn ensure_upstream_initialized(
         &self,
@@ -3395,6 +3546,7 @@ impl McpGateway {
             .remove(downstream_session_id)
             .map(|(_, session)| session);
         if session.is_some() {
+            lock_session_index(&self.session_index).remove(downstream_session_id);
             self.session_catalogs_by_hash
                 .remove(&hash_str(downstream_session_id));
             // Single funnel for DELETE, TTL expiry and cap eviction, so broker
@@ -7736,6 +7888,50 @@ fn admin_group_names(set: &McpGroupSet, group_names: &[&str]) -> Vec<String> {
 #[doc(hidden)]
 #[allow(dead_code)] // used only by tests/
 impl McpGateway {
+    /// Stored sessions read so far to admit new ones.
+    pub fn session_admission_visits_for_tests(&self) -> u64 {
+        self.session_admission_visits.load(Ordering::Relaxed)
+    }
+
+    /// Retire the aggregate SSE broker, so pairing a new session with it fails.
+    pub fn retire_sse_broker_for_tests(&self) {
+        self.sse_broker.retire_generation();
+    }
+
+    /// Compare the admission index with the session store and return the number
+    /// of stored sessions. Meaningful only while no request is in flight.
+    pub fn check_session_index_for_tests(&self) -> Result<usize, String> {
+        let index = lock_session_index(&self.session_index);
+        let stored = self.session_store.len();
+        let owned: usize = index.by_quota_key.values().map(HashSet::len).sum();
+        if [index.sessions.len(), index.by_seen.len(), owned] != [stored; 3] {
+            return Err(format!(
+                "{stored} stored, {} indexed, {} scheduled, {owned} owned",
+                index.sessions.len(),
+                index.by_seen.len()
+            ));
+        }
+        for entry in self.session_store.iter() {
+            let id: Arc<str> = Arc::from(entry.key().as_str());
+            let indexed = index
+                .sessions
+                .get(&id)
+                .ok_or("a stored session is not indexed")?;
+            if indexed.quota_key != entry.quota_key
+                || !index
+                    .by_quota_key
+                    .get(&entry.quota_key)
+                    .is_some_and(|owned| owned.contains(&id))
+            {
+                return Err("a session is indexed under another quota key".to_string());
+            }
+            if indexed.seen > entry.last_seen || !index.by_seen.contains(&(indexed.seen, id)) {
+                return Err("a session is scheduled after its real expiry".to_string());
+            }
+        }
+        Ok(stored)
+    }
+
     /// Read `chunks` as an upstream SSE body. Returns the JSON-RPC response (or
     /// a fixed error token) and how many buffered bytes compaction moved.
     pub fn read_upstream_sse_for_tests(
@@ -7776,15 +7972,7 @@ impl Plugin for McpGateway {
         {
             return;
         }
-        if let Some(reaper) = spawn_session_reaper(
-            &self.session_store,
-            &self.session_catalogs_by_hash,
-            &self.sse_broker,
-            self.sessions.session_ttl,
-            self.servers.clone(),
-            self.sessions.upstream_session_header.clone(),
-            self.http_client.clone(),
-        ) {
+        if let Some(reaper) = spawn_session_reaper(self) {
             let _ = self.session_reaper.set(reaper);
         }
     }
@@ -9149,7 +9337,7 @@ impl Drop for McpSessionReaperGuard {
 ///
 /// Without it a session whose client vanished without `DELETE` is reclaimed
 /// only when that session id is presented again or a later `initialize`
-/// scans the store, so `sessions.session_ttl_seconds` would not bound how long
+/// reclaims it, so `sessions.session_ttl_seconds` would not bound how long
 /// its catalog, SSE broker slot, and upstream MCP sessions are retained. The
 /// sweep holds only WEAK references to the instance's session state, so it
 /// never extends the generation's lifetime (in particular the SSE broker's
@@ -9166,19 +9354,16 @@ impl Drop for McpSessionReaperGuard {
 /// slow upstream therefore delays only its own cleanup, never the next expiry
 /// sweep. These calls are not request-scoped
 /// and carry no hop count. `None` when no Tokio runtime is current.
-fn spawn_session_reaper(
-    session_store: &Arc<DashMap<String, DownstreamMcpSession>>,
-    session_catalogs_by_hash: &Arc<DashMap<String, Arc<RwLock<McpCatalog>>>>,
-    sse_broker: &Arc<AggregateSseBroker>,
-    session_ttl: Duration,
-    servers: HashMap<String, McpServerConfig>,
-    upstream_session_header: String,
-    http_client: PluginHttpClient,
-) -> Option<McpSessionReaperGuard> {
+fn spawn_session_reaper(gateway: &McpGateway) -> Option<McpSessionReaperGuard> {
     let runtime = tokio::runtime::Handle::try_current().ok()?;
-    let store = Arc::downgrade(session_store);
-    let catalogs = Arc::downgrade(session_catalogs_by_hash);
-    let broker = Arc::downgrade(sse_broker);
+    let store = Arc::downgrade(&gateway.session_store);
+    let index = Arc::downgrade(&gateway.session_index);
+    let catalogs = Arc::downgrade(&gateway.session_catalogs_by_hash);
+    let broker = Arc::downgrade(&gateway.sse_broker);
+    let session_ttl = gateway.sessions.session_ttl;
+    let servers = gateway.servers.clone();
+    let upstream_session_header = gateway.sessions.upstream_session_header.clone();
+    let http_client = gateway.http_client.clone();
     let interval = (session_ttl / 2).clamp(MIN_SESSION_REAP_INTERVAL, MAX_SESSION_REAP_INTERVAL);
     let (sender, mut receiver) =
         tokio::sync::mpsc::channel::<UpstreamSessionTeardown>(MAX_PENDING_REAPER_TEARDOWNS);
@@ -9186,12 +9371,15 @@ fn spawn_session_reaper(
         loop {
             tokio::time::sleep(interval).await;
             let reaped = {
-                let (Some(store), Some(catalogs), Some(broker)) =
-                    (store.upgrade(), catalogs.upgrade(), broker.upgrade())
-                else {
+                let (Some(store), Some(index), Some(catalogs), Some(broker)) = (
+                    store.upgrade(),
+                    index.upgrade(),
+                    catalogs.upgrade(),
+                    broker.upgrade(),
+                ) else {
                     return;
                 };
-                reap_expired_sessions(&store, &catalogs, &broker, session_ttl)
+                reap_expired_sessions(&store, &index, &catalogs, &broker, session_ttl)
             };
             for session in reaped {
                 for teardown in upstream_session_teardowns(session) {
@@ -9252,11 +9440,12 @@ fn spawn_session_reaper(
 }
 
 /// Remove every downstream session idle for at least `session_ttl`, with its
-/// catalog index entry and SSE broker session, returning the removed sessions
+/// admission index entry, catalog index entry and SSE broker session, returning the removed sessions
 /// for upstream teardown. Expiry is re-checked atomically per entry, so a
 /// session touched after the scan is kept.
 fn reap_expired_sessions(
     session_store: &DashMap<String, DownstreamMcpSession>,
+    session_index: &std::sync::Mutex<McpSessionIndex>,
     session_catalogs_by_hash: &DashMap<String, Arc<RwLock<McpCatalog>>>,
     sse_broker: &AggregateSseBroker,
     session_ttl: Duration,
@@ -9271,6 +9460,7 @@ fn reap_expired_sessions(
         if let Some((_, session)) = session_store.remove_if(&key, |_, session| {
             session.last_seen.elapsed() >= session_ttl
         }) {
+            lock_session_index(session_index).remove(&key);
             session_catalogs_by_hash.remove(&hash_str(&key));
             sse_broker.remove_session(&key);
             reaped.push(session);

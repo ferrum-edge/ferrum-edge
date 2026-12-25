@@ -12979,6 +12979,164 @@ async fn principal_at_its_session_cap_replaces_only_its_own_oldest_session() {
     assert_tools_listed(reuse_session_as(&plugin, &bob, bob_caller).await);
 }
 
+/// One gateway as its own type, for the admission-index checks, and as the
+/// trait object the request helpers take.
+fn session_quota_gateway(
+    upstream_url: &str,
+    sessions: Value,
+) -> (Arc<McpGateway>, Arc<dyn Plugin>) {
+    let mut config = aggregate_config(upstream_url);
+    config["sessions"] = sessions;
+    let gateway = Arc::new(McpGateway::new(&config, PluginHttpClient::default()).unwrap());
+    let plugin: Arc<dyn Plugin> = gateway.clone();
+    (gateway, plugin)
+}
+
+fn consumer_initialize(owner: &str) -> McpCaller {
+    caller_as_consumer(initialize_request_body(), owner, owner)
+}
+
+/// Issue #8274: an `initialize` below both caps reads no stored session, and
+/// one at the caller's own quota reads only that caller's sessions.
+#[tokio::test]
+async fn initialize_reads_only_the_callers_sessions_and_only_at_a_cap() {
+    const QUOTA: usize = 8;
+    const OWNERS: usize = 16;
+    let (gateway, plugin) = session_quota_gateway(
+        "http://127.0.0.1:9/mcp",
+        json!({
+            "max_sessions": QUOTA * OWNERS,
+            "max_sessions_per_principal": QUOTA,
+            "session_ttl_seconds": 3600
+        }),
+    );
+    for _ in 0..QUOTA {
+        for owner in 0..OWNERS {
+            initialize_as(&plugin, consumer_initialize(&format!("owner-{owner}"))).await;
+        }
+    }
+    assert_eq!(gateway.session_admission_visits_for_tests(), 0);
+    assert_eq!(gateway.check_session_index_for_tests(), Ok(QUOTA * OWNERS));
+
+    // The store is now full and every owner is at its quota.
+    initialize_as(&plugin, consumer_initialize("owner-0")).await;
+    assert_eq!(gateway.session_admission_visits_for_tests(), QUOTA as u64);
+    assert_eq!(gateway.check_session_index_for_tests(), Ok(QUOTA * OWNERS));
+
+    // A caller with nothing to replace is refused without reading any.
+    let (mut ctx, mut headers) = consumer_initialize("newcomer");
+    let (_, body, _) = reject_json(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_eq!(body["error"]["code"], -32013);
+    assert_eq!(gateway.session_admission_visits_for_tests(), QUOTA as u64);
+    assert_eq!(gateway.check_session_index_for_tests(), Ok(QUOTA * OWNERS));
+}
+
+/// Issue #8274: use, `DELETE`, and quota eviction keep the admission index equal
+/// to the store, and "oldest" follows the last use rather than the creation.
+#[tokio::test]
+async fn session_index_follows_use_delete_and_quota_eviction() {
+    let server = start_mcp_catalog_server().await;
+    let (gateway, plugin) = session_quota_gateway(
+        &format!("{}/mcp", server.uri()),
+        json!({
+            "max_sessions": 3,
+            "max_sessions_per_principal": 2,
+            "session_ttl_seconds": 3600
+        }),
+    );
+    let list = |request_id| caller_as_consumer(tools_list_body(request_id), "alice", "alice");
+
+    let first = initialize_as(&plugin, consumer_initialize("alice")).await;
+    let second = initialize_as(&plugin, consumer_initialize("alice")).await;
+    assert_tools_listed(reuse_session_as(&plugin, &first, list(2)).await);
+    let third = initialize_as(&plugin, consumer_initialize("alice")).await;
+    assert_session_refused(reuse_session_as(&plugin, &second, list(3)).await);
+    assert_tools_listed(reuse_session_as(&plugin, &first, list(4)).await);
+    assert_tools_listed(reuse_session_as(&plugin, &third, list(5)).await);
+    assert_eq!(gateway.check_session_index_for_tests(), Ok(2));
+
+    // A deleted session frees its owner's quota: the next one evicts nothing.
+    let (mut ctx, mut headers) = caller_as_consumer(json!({}), "alice", "alice");
+    ctx.method = "DELETE".to_string();
+    headers.insert("mcp-session-id".to_string(), first);
+    let (status, _, _) = reject_json(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_eq!(status, 200);
+    assert_eq!(gateway.check_session_index_for_tests(), Ok(1));
+    initialize_as(&plugin, consumer_initialize("alice")).await;
+    assert_tools_listed(reuse_session_as(&plugin, &third, list(6)).await);
+    assert_eq!(gateway.check_session_index_for_tests(), Ok(2));
+}
+
+/// Issue #8274: a session used after it was indexed outlives its first
+/// deadline; an idle one is reclaimed by any caller's `initialize`.
+#[tokio::test]
+async fn initialize_reclaims_idle_sessions_and_keeps_used_ones() {
+    let server = start_mcp_catalog_server().await;
+    let (gateway, plugin) = session_quota_gateway(
+        &format!("{}/mcp", server.uri()),
+        json!({
+            "max_sessions": 2,
+            "max_sessions_per_principal": 2,
+            "session_ttl_seconds": 3
+        }),
+    );
+    let used = initialize_as(&plugin, consumer_initialize("alice")).await;
+    initialize_as(&plugin, consumer_initialize("bob")).await;
+    let list = |request_id| caller_as_consumer(tools_list_body(request_id), "alice", "alice");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1700)).await;
+    assert_tools_listed(reuse_session_as(&plugin, &used, list(2)).await);
+    tokio::time::sleep(std::time::Duration::from_millis(1700)).await;
+
+    // The full store has room again only because bob's idle session expired.
+    initialize_as(&plugin, consumer_initialize("carol")).await;
+    assert_eq!(gateway.check_session_index_for_tests(), Ok(2));
+    assert_tools_listed(reuse_session_as(&plugin, &used, list(3)).await);
+}
+
+/// Issue #8274: a session rolled back because its broker slot was refused
+/// leaves nothing behind in the admission index.
+#[tokio::test]
+async fn refused_broker_pairing_leaves_no_indexed_session() {
+    let (gateway, plugin) = session_quota_gateway(
+        "http://127.0.0.1:9/mcp",
+        json!({ "sse_multiplexing": true }),
+    );
+    initialize_as(&plugin, consumer_initialize("alice")).await;
+    gateway.retire_sse_broker_for_tests();
+    let (mut ctx, mut headers) = consumer_initialize("alice");
+    let (_, body, _) = reject_json(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert!(body["error"].is_object());
+    assert_eq!(gateway.check_session_index_for_tests(), Ok(1));
+}
+
+/// Issue #8274: concurrent admissions never pass either cap, and the index
+/// matches the store once they finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_initializes_hold_both_session_caps() {
+    let (gateway, plugin) = session_quota_gateway(
+        "http://127.0.0.1:9/mcp",
+        json!({
+            "max_sessions": 6,
+            "max_sessions_per_principal": 2,
+            "session_ttl_seconds": 3600
+        }),
+    );
+    let mut tasks = Vec::new();
+    for attempt in 0..32 {
+        let plugin = Arc::clone(&plugin);
+        tasks.push(tokio::spawn(async move {
+            let (mut ctx, mut headers) = consumer_initialize(&format!("owner-{}", attempt % 4));
+            let _ = plugin.before_proxy(&mut ctx, &mut headers).await;
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    // Four owners want eight sessions between them, so the store fills up.
+    assert_eq!(gateway.check_session_index_for_tests(), Ok(6));
+}
+
 #[tokio::test]
 async fn aggregate_session_is_bound_to_an_external_identity_without_a_consumer() {
     let server = start_mcp_catalog_server().await;
