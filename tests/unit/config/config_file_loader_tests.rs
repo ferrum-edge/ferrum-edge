@@ -405,6 +405,113 @@ fn documented_backend_mtls_mixed_configuration_loads_and_validates() {
     assert!(secure.backend_tls_client_key_path.is_some());
 }
 
+/// First YAML block after `anchor` in `docs`, completed with the required
+/// top-level file-mode keys the snippet leaves out.
+fn documented_yaml_example(docs: &str, anchor: &str) -> String {
+    let yaml = docs
+        .split_once(anchor)
+        .and_then(|(_, section)| section.split_once("```yaml"))
+        .and_then(|(_, tail)| tail.split_once("```"))
+        .map(|(yaml, _)| yaml)
+        .unwrap_or_else(|| panic!("a YAML example follows {anchor:?}"));
+    let mut document = yaml.to_string();
+    for (key, line) in [
+        ("version", "version: \"1\"\n"),
+        ("proxies", "proxies: []\n"),
+        ("plugin_configs", "plugin_configs: []\n"),
+    ] {
+        if !yaml.contains(&format!("\n{key}:")) {
+            document.push_str(line);
+        }
+    }
+    document
+}
+
+fn load_documented_yaml_example(
+    docs: &str,
+    anchor: &str,
+) -> ferrum_edge::config::types::GatewayConfig {
+    let mut file = NamedTempFile::with_suffix(".yaml").unwrap();
+    write!(file, "{}", documented_yaml_example(docs, anchor)).unwrap();
+    load_config_from_file(
+        file.path().to_str().unwrap(),
+        30,
+        &ferrum_edge::config::BackendEgressPolicy::unrestricted(),
+        "ferrum",
+    )
+    .unwrap_or_else(|error| panic!("the example after {anchor:?} must load: {error:#}"))
+}
+
+#[test]
+fn documented_websocket_origin_example_loads_and_validates() {
+    let config = load_documented_yaml_example(
+        include_str!("../../../docs/routing.md"),
+        "\n## WebSocket Origin admission\n",
+    );
+    assert_eq!(config.proxies.len(), 1);
+    assert_eq!(config.proxies[0].backend_port, 443);
+    assert_eq!(
+        config.proxies[0].allowed_ws_origins,
+        ["https://app.example.com"]
+    );
+    assert_eq!(config.plugin_configs.len(), 1);
+}
+
+#[test]
+fn documented_functional_testing_basic_structure_loads_and_validates() {
+    let config = load_documented_yaml_example(
+        include_str!("../../../docs/functional_testing_file_mode.md"),
+        "\n### Basic YAML Structure\n",
+    );
+    assert_eq!(config.proxies.len(), 1);
+    assert_eq!(config.consumers.len(), 1);
+    assert_eq!(config.plugin_configs.len(), 1);
+}
+
+#[test]
+fn documented_mesh_service_discovery_examples_load_and_validate() {
+    for (docs, anchor, upstream_id) in [
+        (
+            include_str!("../../../docs/configuration.md"),
+            "\n**Ferrum Mesh**:\n",
+            "mesh-payments",
+        ),
+        (
+            include_str!("../../../docs/mesh.md"),
+            "\n### Gateway Mesh Service Discovery\n",
+            "reviews-mesh",
+        ),
+    ] {
+        let config = load_documented_yaml_example(docs, anchor);
+        assert_eq!(config.upstreams.len(), 1);
+        assert_eq!(config.upstreams[0].id, upstream_id);
+        assert!(config.upstreams[0].targets.is_empty());
+        assert!(config.upstreams[0].service_discovery.is_some());
+    }
+}
+
+#[test]
+fn documented_custom_plugin_examples_have_valid_scopes() {
+    // `my_plugin` is a placeholder that no build registers, so this checks
+    // everything except plugin construction.
+    let guide = include_str!("../../../CUSTOM_PLUGINS.md");
+    for (anchor, scope) in [
+        ("\n## Plugin Configuration\n", PluginScope::Global),
+        (
+            "\nTo run the plugin for one proxy only,",
+            PluginScope::Proxy,
+        ),
+    ] {
+        let config: ferrum_edge::config::types::GatewayConfig =
+            serde_yaml::from_str(&documented_yaml_example(guide, anchor))
+                .unwrap_or_else(|error| panic!("the example after {anchor:?} parses: {error}"));
+        assert_eq!(config.plugin_configs.len(), 1);
+        assert_eq!(config.plugin_configs[0].scope, scope);
+        assert_eq!(config.validate_all_fields(30), Ok(()));
+        assert_eq!(config.validate_plugin_references(), Ok(()));
+    }
+}
+
 #[test]
 fn test_load_yaml_config() {
     let yaml = r#"
