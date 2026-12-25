@@ -35,7 +35,10 @@ use crate::config::config_change_watch::{AdminWritePollPacer, ConfigChangeWakeSi
 use crate::config::db_backend::{self, DatabaseBackend, FullConfigLoadPurpose, IncrementalResult};
 use crate::config::db_loader::{DatabaseStore, DbPoolConfig};
 use crate::config::gateway_trust::{TrustPublicationScope, detect_gateway_trust_drift};
-use crate::config::incremental_apply::apply_incremental_to_config_snapshot as apply_incremental_to_config;
+use crate::config::incremental_apply::{
+    apply_incremental_partitions_to_config_snapshot,
+    apply_incremental_to_config_snapshot as apply_incremental_to_config,
+};
 use crate::config::types::GatewayConfig;
 use crate::config::validation_pipeline::{
     ConfigValidationRejection, collect_rejecting_runtime_config_errors,
@@ -1617,11 +1620,10 @@ fn try_compose_combined_incremental_partitions_with_cluster_domain(
     cluster_domain: &str,
 ) -> Option<PartitionComposeOutcome> {
     let mut candidate = base.clone();
-    for ns in namespaces {
-        if let Some(delta) = partitions.get(ns) {
-            apply_incremental_to_config(&mut candidate, delta.clone());
-        }
-    }
+    apply_incremental_partitions_to_config_snapshot(
+        &mut candidate,
+        namespaces.iter().filter_map(|ns| partitions.get(ns)),
+    );
     candidate.normalize_fields();
     candidate.resolve_upstream_tls();
     collect_rejecting_cp_incremental_errors_with_cluster_domain(
@@ -5996,6 +5998,222 @@ mod tests {
     }
 
     // apply_incremental_to_config
+
+    fn in_namespace<T: serde::de::DeserializeOwned>(
+        namespace: &str,
+        id: &str,
+        fields: serde_json::Value,
+    ) -> T {
+        let mut row = serde_json::json!({
+            "id": id,
+            "namespace": namespace,
+            "created_at": "2026-05-05T12:00:00Z",
+            "updated_at": "2026-05-05T12:00:00Z",
+        });
+        if let (Some(row), serde_json::Value::Object(fields)) = (row.as_object_mut(), fields) {
+            row.extend(fields);
+        }
+        serde_json::from_value(row).expect("fixture row should deserialize")
+    }
+
+    fn upstream_in(namespace: &str, id: &str, port: u16) -> Upstream {
+        in_namespace(
+            namespace,
+            id,
+            serde_json::json!({"targets": [{"host": "backend.test", "port": port}]}),
+        )
+    }
+
+    fn consumer_in(namespace: &str, id: &str, username: &str) -> Consumer {
+        in_namespace(namespace, id, serde_json::json!({"username": username}))
+    }
+
+    fn plugin_in(namespace: &str, id: &str) -> PluginConfig {
+        in_namespace(
+            namespace,
+            id,
+            serde_json::json!({
+                "plugin_name": "cors",
+                "config": {},
+                "scope": "proxy",
+                "proxy_id": "p",
+            }),
+        )
+    }
+
+    fn proxy_in(namespace: &str, id: &str, port: u16, plugins: &[&str]) -> Proxy {
+        let mut proxy = make_proxy(id);
+        proxy.namespace = namespace.to_string();
+        proxy.backend_port = port;
+        proxy.plugins = plugins
+            .iter()
+            .map(|plugin| PluginAssociation {
+                plugin_config_id: plugin.to_string(),
+            })
+            .collect();
+        proxy
+    }
+
+    /// Issue #8260: however many namespaces change, only a touched collection
+    /// is indexed, and only once.
+    #[test]
+    fn combined_incremental_indexes_each_touched_collection_once() {
+        use crate::config::incremental_apply::take_index_builds;
+
+        for namespace_count in [1, 10, 50] {
+            let namespaces: Vec<String> =
+                (0..namespace_count).map(|n| format!("ns-{n:02}")).collect();
+            let base = GatewayConfig {
+                upstreams: namespaces
+                    .iter()
+                    .map(|ns| upstream_in(ns, "up", 80))
+                    .collect(),
+                consumers: namespaces
+                    .iter()
+                    .map(|ns| consumer_in(ns, "c", "user"))
+                    .collect(),
+                ..Default::default()
+            };
+            let partitions: HashMap<String, IncrementalResult> = namespaces
+                .iter()
+                .map(|ns| {
+                    let mut delta = empty_incremental();
+                    delta.added_or_modified_upstreams = vec![upstream_in(ns, "up", 81)];
+                    (ns.clone(), delta)
+                })
+                .collect();
+
+            take_index_builds();
+            let outcome = compose_incremental_partitions(&base, &partitions);
+            let builds = take_index_builds();
+
+            assert!(outcome.rejected.is_empty(), "{:?}", outcome.rejected);
+            assert_eq!(outcome.accepted.len(), namespace_count);
+            assert_eq!(builds, [std::any::type_name::<Upstream>()]);
+            assert!(
+                outcome
+                    .config
+                    .upstreams
+                    .iter()
+                    .all(|upstream| upstream.targets[0].port == 81)
+            );
+        }
+    }
+
+    /// Issue #8260: applying every partition in one pass gives exactly what one
+    /// pass per namespace gives, row order included, and holds the same rows as
+    /// a snapshot built from scratch from the stored state after the change.
+    #[test]
+    fn combined_incremental_equals_sequential_apply_and_full_rebuild() {
+        let same_ids_in = |ns: &str| {
+            (
+                vec![
+                    proxy_in(ns, "p", 80, &["kept", "dropped"]),
+                    proxy_in(ns, "gone", 80, &[]),
+                ],
+                vec![consumer_in(ns, "c", "old"), consumer_in(ns, "gone", "gone")],
+                vec![plugin_in(ns, "kept"), plugin_in(ns, "dropped")],
+                vec![upstream_in(ns, "up", 80), upstream_in(ns, "gone", 80)],
+            )
+        };
+        let mut base = GatewayConfig::default();
+        // `idle` shares every id and must come through untouched.
+        for ns in ["b", "idle", "a"] {
+            let (proxies, consumers, plugins, upstreams) = same_ids_in(ns);
+            base.proxies.extend(proxies);
+            base.consumers.extend(consumers);
+            base.plugin_configs.extend(plugins);
+            base.upstreams.extend(upstreams);
+        }
+
+        // `a` updates and adds; its updated proxy still names the plugin that
+        // the same delta removes.
+        let mut delta_a = empty_incremental();
+        delta_a.added_or_modified_proxies = vec![
+            proxy_in("a", "p", 81, &["kept", "dropped"]),
+            proxy_in("a", "new", 81, &[]),
+        ];
+        delta_a.removed_plugin_config_ids = vec![NamespacedResourceId::new("a", "dropped")];
+        delta_a.added_or_modified_consumers =
+            vec![consumer_in("a", "c", "new"), consumer_in("a", "c2", "c2")];
+        delta_a.added_or_modified_upstreams = vec![upstream_in("a", "up", 81)];
+        // `b` removes ids that `a` and `idle` keep, and adds.
+        let mut delta_b = empty_incremental();
+        delta_b.poll_timestamp = delta_a.poll_timestamp;
+        delta_b.removed_proxy_ids = vec![NamespacedResourceId::new("b", "gone")];
+        delta_b.removed_consumer_ids = vec![
+            NamespacedResourceId::new("b", "c"),
+            NamespacedResourceId::new("b", "gone"),
+        ];
+        delta_b.removed_upstream_ids = vec![NamespacedResourceId::new("b", "gone")];
+        delta_b.added_or_modified_plugin_configs = vec![plugin_in("b", "new")];
+        let poll_timestamp = delta_a.poll_timestamp;
+
+        let mut sequential = base.clone();
+        apply_incremental_to_config(&mut sequential, delta_a.clone());
+        apply_incremental_to_config(&mut sequential, delta_b.clone());
+        let mut combined = base.clone();
+        apply_incremental_partitions_to_config_snapshot(&mut combined, [&delta_a, &delta_b]);
+        assert_eq!(
+            serde_json::to_value(&combined).expect("serialize combined"),
+            serde_json::to_value(&sequential).expect("serialize sequential")
+        );
+        assert_eq!(combined.loaded_at, poll_timestamp);
+
+        let (mut proxies, mut consumers, mut plugin_configs, mut upstreams) = same_ids_in("idle");
+        proxies.extend([
+            proxy_in("a", "p", 81, &["kept"]),
+            proxy_in("a", "gone", 80, &[]),
+            proxy_in("a", "new", 81, &[]),
+            proxy_in("b", "p", 80, &["kept", "dropped"]),
+        ]);
+        consumers.extend([
+            consumer_in("a", "c", "new"),
+            consumer_in("a", "gone", "gone"),
+            consumer_in("a", "c2", "c2"),
+        ]);
+        plugin_configs.extend([
+            plugin_in("a", "kept"),
+            plugin_in("b", "kept"),
+            plugin_in("b", "dropped"),
+            plugin_in("b", "new"),
+        ]);
+        upstreams.extend([
+            upstream_in("a", "up", 81),
+            upstream_in("a", "gone", 80),
+            upstream_in("b", "up", 80),
+        ]);
+        let rebuilt = GatewayConfig {
+            proxies,
+            consumers,
+            plugin_configs,
+            upstreams,
+            loaded_at: poll_timestamp,
+            ..Default::default()
+        };
+        // A full load has its own row order; the rows are what must agree.
+        let by_key = |mut config: GatewayConfig| {
+            let fixed: UtcTimestamp = "2026-05-05T12:00:00Z".parse().unwrap();
+            for proxy in &mut config.proxies {
+                proxy.created_at = fixed;
+                proxy.updated_at = fixed;
+            }
+            config
+                .proxies
+                .sort_by_key(|row| (row.namespace.clone(), row.id.clone()));
+            config
+                .consumers
+                .sort_by_key(|row| (row.namespace.clone(), row.id.clone()));
+            config
+                .plugin_configs
+                .sort_by_key(|row| (row.namespace.clone(), row.id.clone()));
+            config
+                .upstreams
+                .sort_by_key(|row| (row.namespace.clone(), row.id.clone()));
+            serde_json::to_value(&config).expect("serialize config")
+        };
+        assert_eq!(by_key(combined), by_key(rebuilt));
+    }
 
     #[test]
     fn apply_incremental_empty_is_noop() {
