@@ -20,6 +20,7 @@ use ferrum_edge::_test_support::{
     request_deduplication_redis_requires_no_eviction_for_test,
     request_deduplication_replay_stored_response_for_test,
     request_deduplication_request_identity_for_test,
+    request_deduplication_set_cleanup_hook_for_test,
     request_deduplication_set_request_state_for_test,
     request_deduplication_with_instance_id_for_test,
     request_deduplication_with_policy_identity_for_test, set_request_headers_to_redact_for_test,
@@ -5754,6 +5755,126 @@ async fn cleanup_visits_only_expired_entries_and_removes_them_all() {
         1
     );
     assert_completed_size_exact(&plugin);
+}
+
+/// Enough markers that index stripes hold more than one batch each: one cleanup
+/// still removes them all, and visits each once.
+#[tokio::test]
+async fn cleanup_removes_a_burst_larger_than_one_batch() {
+    const BURST: usize = 6_400;
+    let plugin = make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_inflight_entries": BURST
+    }));
+    for index in 0..BURST {
+        admit_fresh(&plugin, &format!("burst-{index}")).await;
+    }
+    request_deduplication_expire_inflight_entries_for_test(&plugin);
+
+    admit_fresh(&plugin, "after-burst").await;
+    assert_eq!(
+        request_deduplication_cleanup_visits_for_test(&plugin),
+        BURST
+    );
+    assert_eq!(plugin.tracked_keys_count(), Some(1));
+    assert_eq!(
+        request_deduplication_live_inflight_count_snapshot_for_test(&plugin),
+        1
+    );
+    assert_completed_size_exact(&plugin);
+}
+
+/// While a cleanup is stopped between copying a batch and removing it, new keys
+/// are still admitted, whatever index stripe or cache shard they fall in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_keys_are_admitted_while_a_cleanup_runs() {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+    let plugin = Arc::new(make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_inflight_entries": 4_096
+    })));
+    for index in 0..300 {
+        admit_fresh(&plugin, &format!("stale-{index}")).await;
+    }
+    request_deduplication_expire_inflight_entries_for_test(&plugin);
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let (resumed_tx, resumed_rx) = tokio::sync::oneshot::channel();
+    request_deduplication_set_cleanup_hook_for_test(
+        &plugin,
+        Box::new(move || {
+            let _ = paused_tx.send(());
+            // Gives up in the end, so that a regression fails instead of hanging.
+            let _ = resumed_tx.send(resume_rx.recv_timeout(WAIT).is_ok());
+        }),
+    );
+    let cleaner = {
+        let plugin = Arc::clone(&plugin);
+        tokio::spawn(async move {
+            admit_fresh(&plugin, "cleaner").await;
+        })
+    };
+    paused_rx.await.expect("the cleanup must reach the hook");
+
+    for index in 0..1_000 {
+        admit_fresh(&plugin, &format!("meanwhile-{index}")).await;
+    }
+    // The receiver is gone when the hook already gave up.
+    let _ = resume_tx.send(());
+    assert!(
+        resumed_rx.await.expect("the hook must finish"),
+        "admissions waited for the running cleanup"
+    );
+    cleaner.await.expect("cleanup task");
+
+    assert_eq!(plugin.tracked_keys_count(), Some(1_001));
+    assert_completed_size_exact(&plugin);
+}
+
+/// Workers inserting, replacing and removing the same few keys leave the index
+/// equal to the cache.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn contended_insert_replace_and_remove_keep_the_index_exact() {
+    let _policy = pinned_policy_guard();
+    let plugin = Arc::new(make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_entries": 4,
+        "max_inflight_entries": 64
+    })));
+    let barrier = Arc::new(Barrier::new(8));
+    let mut tasks = Vec::new();
+    for worker in 0..8 {
+        let plugin = Arc::clone(&plugin);
+        let barrier = Arc::clone(&barrier);
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            for index in 0..200 {
+                // Eight shared keys and a target of four entries keep eviction,
+                // completion and release busy on the same slots.
+                let (mut ctx, result) =
+                    admit_keyed(&plugin, &format!("shared-{}", index % 8)).await;
+                if !matches!(result, PluginResult::Continue) {
+                    continue;
+                }
+                if (index + worker) % 3 == 0 {
+                    release_marker(&plugin, &mut ctx).await;
+                } else {
+                    complete_response(&plugin, &mut ctx).await;
+                }
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("worker task");
+    }
+
+    assert_completed_size_exact(&plugin);
+    assert_eq!(
+        request_deduplication_live_inflight_count_snapshot_for_test(&plugin),
+        0
+    );
 }
 
 /// After an expiry burst, concurrent completions that fit the byte budget

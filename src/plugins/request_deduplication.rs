@@ -119,8 +119,10 @@ use http::{HeaderName, Method};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::hash::BuildHasher;
 use std::io::Read;
 use std::mem;
+use std::ops::Bound;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -714,10 +716,18 @@ impl DeduplicationEntry {
     }
 }
 
-/// Every local entry's key ordered by deadline, so cleanup finds the expired
-/// entries without visiting live ones.
+/// Number of independently locked parts of the expiry index. The key's hash
+/// picks the part, so admissions of unrelated keys rarely share a lock.
+const EXPIRY_INDEX_STRIPES: usize = 64;
+
+/// Most expired keys cleanup copies while it holds one index lock.
+const EXPIRY_BATCH: usize = 64;
+
+/// One stripe of the local entries' keys ordered by deadline, so cleanup finds
+/// the expired entries without visiting live ones.
 ///
-/// Each `local_cache` entry with a deadline has exactly one slot here and no
+/// Each `local_cache` entry with a deadline has exactly one slot, in the stripe
+/// its key hashes to (`RequestDeduplicationLocalState::expiry_index`), and no
 /// slot outlives its entry, because every insertion, replacement and removal
 /// updates both while it holds that key's shard lock (`insert_indexed`,
 /// `replace_indexed`, `remove_indexed` and the two `remove_if` predicates).
@@ -737,13 +747,28 @@ impl ExpiryIndex {
         }
     }
 
-    fn expired_keys(&self, now: Instant) -> Vec<String> {
+    /// The next slots after `after`, at most `EXPIRY_BATCH`, that expired by `now`.
+    fn expired_batch(
+        &self,
+        after: Option<&(Instant, String)>,
+        now: Instant,
+    ) -> Vec<(Instant, String)> {
         self.0
-            .iter()
+            .range::<(Instant, String), _>((
+                after.map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+            ))
             .take_while(|(deadline, _)| *deadline <= now)
-            .map(|(_, key)| key.clone())
+            .take(EXPIRY_BATCH)
+            .cloned()
             .collect()
     }
+}
+
+fn lock_expiry_stripe(stripe: &Mutex<ExpiryIndex>) -> MutexGuard<'_, ExpiryIndex> {
+    stripe
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 enum LocalDeduplicationAction {
@@ -1091,9 +1116,10 @@ pub(crate) struct RequestDeduplicationLocalState {
     completed_sequence: AtomicU64,
     next_completed_evict_sequence: AtomicU64,
     completed_order: Arc<DashMap<u64, CompletedOrderEntry>>,
-    /// Leaf lock: taken while holding a `local_cache` shard, held only for the
-    /// index operation itself, and never while acquiring any other lock.
-    expiry_index: Mutex<ExpiryIndex>,
+    /// Leaf locks: taken while holding a `local_cache` shard, or by cleanup
+    /// without one to copy a batch. Each is held only for the index operation
+    /// itself, and never while acquiring any other lock.
+    expiry_index: [Mutex<ExpiryIndex>; EXPIRY_INDEX_STRIPES],
     accounting_lock: Mutex<()>,
     eviction_lock: Mutex<()>,
     /// Monotonic-seconds timestamp (relative to `PROCESS_START`) of the last
@@ -1104,6 +1130,9 @@ pub(crate) struct RequestDeduplicationLocalState {
     /// Local entries cleanup has looked up since construction.
     #[cfg(feature = "test-support")]
     cleanup_visits: AtomicUsize,
+    /// Run once by the next cleanup, between copying a batch and removing it.
+    #[cfg(feature = "test-support")]
+    cleanup_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl RequestDeduplicationLocalState {
@@ -1121,13 +1150,21 @@ impl RequestDeduplicationLocalState {
             completed_sequence: AtomicU64::new(0),
             next_completed_evict_sequence: AtomicU64::new(0),
             completed_order: Arc::new(DashMap::with_shard_amount(shard_amount)),
-            expiry_index: Mutex::new(ExpiryIndex::default()),
+            expiry_index: std::array::from_fn(|_| Mutex::new(ExpiryIndex::default())),
             accounting_lock: Mutex::new(()),
             eviction_lock: Mutex::new(()),
             last_cleanup: AtomicU64::new(CLEANUP_NEVER),
             #[cfg(feature = "test-support")]
             cleanup_visits: AtomicUsize::new(0),
+            #[cfg(feature = "test-support")]
+            cleanup_hook: Mutex::new(None),
         })
+    }
+
+    /// The expiry index stripe that holds `key`.
+    fn expiry_index(&self, key: &str) -> &Mutex<ExpiryIndex> {
+        let hash = self.local_cache.hasher().hash_one(key);
+        &self.expiry_index[(hash % EXPIRY_INDEX_STRIPES as u64) as usize]
     }
 
     /// Next completed-entry sequence number the bounded eviction sweep will
@@ -1560,11 +1597,8 @@ impl RequestDeduplication {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn expiry_index(&self) -> MutexGuard<'_, ExpiryIndex> {
-        self.local
-            .expiry_index
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn expiry_index(&self, key: &str) -> MutexGuard<'_, ExpiryIndex> {
+        lock_expiry_stripe(self.local.expiry_index(key))
     }
 
     fn insert_indexed(
@@ -1572,7 +1606,7 @@ impl RequestDeduplication {
         slot: VacantEntry<'_, String, DeduplicationEntry>,
         value: DeduplicationEntry,
     ) {
-        self.expiry_index().insert(slot.key(), &value);
+        self.expiry_index(slot.key()).insert(slot.key(), &value);
         slot.insert(value);
     }
 
@@ -1582,7 +1616,7 @@ impl RequestDeduplication {
         value: DeduplicationEntry,
     ) {
         {
-            let mut index = self.expiry_index();
+            let mut index = self.expiry_index(slot.key());
             index.remove(slot.key(), slot.get());
             index.insert(slot.key(), &value);
         }
@@ -1590,7 +1624,7 @@ impl RequestDeduplication {
     }
 
     fn remove_indexed(&self, slot: OccupiedEntry<'_, String, DeduplicationEntry>) {
-        self.expiry_index().remove(slot.key(), slot.get());
+        self.expiry_index(slot.key()).remove(slot.key(), slot.get());
         slot.remove();
     }
 
@@ -1671,27 +1705,49 @@ impl RequestDeduplication {
     /// Re-derive the expiry index after a test moved entry timestamps in place,
     /// and make the next applicable request run a cleanup.
     fn make_cleanup_due_for_tests(&self) {
-        let mut index = ExpiryIndex::default();
-        for entry in self.local.local_cache.iter() {
-            index.insert(entry.key(), entry.value());
+        for stripe in &self.local.expiry_index {
+            *lock_expiry_stripe(stripe) = ExpiryIndex::default();
         }
-        *self.expiry_index() = index;
+        for entry in self.local.local_cache.iter() {
+            self.expiry_index(entry.key())
+                .insert(entry.key(), entry.value());
+        }
         self.local
             .last_cleanup
             .store(CLEANUP_NEVER, Ordering::Relaxed);
     }
 
     /// Whether the expiry index holds exactly the deadline and key of every
-    /// local entry, and nothing else. Only meaningful while no request runs.
+    /// local entry, each in its key's stripe, and nothing else. Only meaningful
+    /// while no request runs.
     pub(crate) fn expiry_index_matches_cache_for_tests(&self) -> bool {
         let _guard = self.accounting_guard();
-        let held: BTreeSet<(Instant, String)> = self
+        let mut held = 0;
+        for entry in self.local.local_cache.iter() {
+            if let Some(deadline) = entry.value().deadline() {
+                held += 1;
+                let slot = (deadline, entry.key().clone());
+                if !self.expiry_index(entry.key()).0.contains(&slot) {
+                    return false;
+                }
+            }
+        }
+        let indexed: usize = self
             .local
-            .local_cache
+            .expiry_index
             .iter()
-            .filter_map(|entry| Some((entry.value().deadline()?, entry.key().clone())))
-            .collect();
-        self.expiry_index().0 == held
+            .map(|stripe| lock_expiry_stripe(stripe).0.len())
+            .sum();
+        indexed == held
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_cleanup_hook_for_tests(&self, hook: Box<dyn FnOnce() + Send>) {
+        *self
+            .local
+            .cleanup_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
     }
 
     #[cfg(feature = "test-support")]
@@ -2808,7 +2864,7 @@ impl RequestDeduplication {
                     } if current == fingerprint && current_owner_token == owner_token
                 );
                 if owned {
-                    self.expiry_index().remove(key, entry);
+                    self.expiry_index(key).remove(key, entry);
                 }
                 owned
             })
@@ -2841,7 +2897,7 @@ impl RequestDeduplication {
                     } if current == fingerprint && current_owner_token == owner_token
                 );
                 if owned {
-                    self.expiry_index().remove(key, entry);
+                    self.expiry_index(key).remove(key, entry);
                 }
                 owned
             })
@@ -3133,6 +3189,10 @@ impl RequestDeduplication {
     /// removes every expired entry in a single critical section. The expiry index
     /// names them, so the work grows with the entries that expired and never with
     /// the live cache size; an expiry burst is still charged to that request.
+    /// It cannot stop early: every entry and byte limit counts an expired entry
+    /// until it is removed. Admission of another new key does not wait for it,
+    /// because it takes no accounting lock and cleanup holds an index stripe only
+    /// to copy one batch or drop one slot.
     ///
     /// The throttle is unconditional: it is NOT bypassed by over-capacity. A
     /// cache saturated with active (non-stale) `InFlight` markers — which are
@@ -3168,41 +3228,23 @@ impl RequestDeduplication {
         // Decrement counters for entries actually removed instead of storing a
         // snapshot, so concurrent inserts cannot be overwritten by stale counts
         // from this cleanup pass.
-        let expired = self.expiry_index().expired_keys(now);
-        for key in expired {
-            #[cfg(feature = "test-support")]
-            self.local.cleanup_visits.fetch_add(1, Ordering::Relaxed);
-            // The key may have been released or taken over since the index was
-            // read; a live successor stays.
-            let Entry::Occupied(entry) = self.local.local_cache.entry(key) else {
-                continue;
-            };
-            if entry.get().deadline().is_none_or(|deadline| deadline > now) {
-                continue;
-            }
-            match entry.get() {
-                DeduplicationEntry::Completed {
-                    cached, sequence, ..
-                } => {
-                    self.mark_completed_sequence_pruned(*sequence);
-                    self.sub_completed_size_locked(cached.retained_size());
-                    decrement_atomic(&self.local.completed_count);
+        for stripe in &self.local.expiry_index {
+            let mut last = None;
+            loop {
+                let batch = lock_expiry_stripe(stripe).expired_batch(last.as_ref(), now);
+                #[cfg(feature = "test-support")]
+                if !batch.is_empty() {
+                    self.run_cleanup_hook_for_tests();
                 }
-                DeduplicationEntry::ExecutionBarrier { .. } => {
-                    self.release_execution_barrier();
-                    decrement_atomic(&self.local.inflight_count);
+                last = batch.last().cloned();
+                let finished = batch.len() < EXPIRY_BATCH;
+                for (_, key) in batch {
+                    self.remove_expired_locked(key, now);
                 }
-                // Drop in-flight markers that have exceeded inflight_ttl — the
-                // originating request must have died (timeout, downstream reject,
-                // connection drop) without ever reaching `on_final_response_body`.
-                // Without this, duplicate requests would receive 409 Conflict
-                // forever.
-                DeduplicationEntry::InFlight { .. } => {
-                    self.release_live_inflight_slot();
-                    decrement_atomic(&self.local.inflight_count);
+                if finished {
+                    break;
                 }
             }
-            self.remove_indexed(entry);
         }
 
         self.evict_completed_over_capacity_locked(
@@ -3211,6 +3253,56 @@ impl RequestDeduplication {
             false,
         );
         self.advance_completed_evict_cursor_locked();
+    }
+
+    /// Remove `key` and release what it was charged, if it expired by `now`.
+    fn remove_expired_locked(&self, key: String, now: Instant) {
+        #[cfg(feature = "test-support")]
+        self.local.cleanup_visits.fetch_add(1, Ordering::Relaxed);
+        // The key may have been released or taken over since the index was
+        // read; a live successor stays.
+        let Entry::Occupied(entry) = self.local.local_cache.entry(key) else {
+            return;
+        };
+        if entry.get().deadline().is_none_or(|deadline| deadline > now) {
+            return;
+        }
+        match entry.get() {
+            DeduplicationEntry::Completed {
+                cached, sequence, ..
+            } => {
+                self.mark_completed_sequence_pruned(*sequence);
+                self.sub_completed_size_locked(cached.retained_size());
+                decrement_atomic(&self.local.completed_count);
+            }
+            DeduplicationEntry::ExecutionBarrier { .. } => {
+                self.release_execution_barrier();
+                decrement_atomic(&self.local.inflight_count);
+            }
+            // Drop in-flight markers that have exceeded inflight_ttl — the
+            // originating request must have died (timeout, downstream reject,
+            // connection drop) without ever reaching `on_final_response_body`.
+            // Without this, duplicate requests would receive 409 Conflict
+            // forever.
+            DeduplicationEntry::InFlight { .. } => {
+                self.release_live_inflight_slot();
+                decrement_atomic(&self.local.inflight_count);
+            }
+        }
+        self.remove_indexed(entry);
+    }
+
+    #[cfg(feature = "test-support")]
+    fn run_cleanup_hook_for_tests(&self) {
+        let hook = self
+            .local
+            .cleanup_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     fn evict_completed_over_capacity(

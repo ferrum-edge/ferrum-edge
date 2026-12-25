@@ -5337,6 +5337,16 @@ pub mod _test_support {
         plugin.cleanup_visits_for_tests()
     }
 
+    /// Run `hook` once in the next cleanup, after it copied its first batch of
+    /// expired keys and before it removes them.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_set_cleanup_hook_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+        hook: Box<dyn FnOnce() + Send>,
+    ) {
+        plugin.set_cleanup_hook_for_tests(hook);
+    }
+
     pub fn request_deduplication_expire_completed_entries_for_test(
         plugin: &crate::plugins::request_deduplication::RequestDeduplication,
     ) {
