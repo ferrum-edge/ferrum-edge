@@ -33,6 +33,32 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Unreleased changes
+
+These changes are on `main` and move into the section of the next minor release.
+
+### Custom plugins: `BackendTlsConfig` has a new field (issue #8297)
+
+`ferrum_edge::config::types::BackendTlsConfig` has a new public field,
+`inline_key_components`. It caches values that the gateway derives from inline
+PEM material. A custom plugin that builds the struct with every field written
+out no longer compiles (`missing field inline_key_components`). Plugins that
+only read the struct, or start from one of its constructors, are not affected.
+
+**Operator action:** none, unless you build such a custom plugin. Then take the
+remaining fields from a constructor, which also covers fields added later:
+
+```rust
+let tls = BackendTlsConfig {
+    server_ca_cert_path: Some(ca),
+    sni: Some(server_name),
+    ..BackendTlsConfig::default_verify()
+};
+```
+
+In a full literal, add `inline_key_components: Default::default()`. The value
+never needs an update when you change the material.
+
 ## Upgrading to 1.3.0
 
 1.3.0 is a minor release on the 1.x line. The frozen `V001` core database schema

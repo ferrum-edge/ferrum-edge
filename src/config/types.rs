@@ -2103,9 +2103,10 @@ pub struct BackendTlsConfig {
     /// Never accepted from or emitted to config.
     #[serde(skip)]
     pub suppress_global_client_identity: bool,
-    /// Runtime-only pool-key components of this config's own inline PEM
-    /// material. Derived from the three source fields above on first use; never
-    /// part of the configuration's identity.
+    /// Runtime-only cache of the pool-key components of inline PEM material.
+    /// It checks the material on every use, so it never needs a reset; set it
+    /// to `Default::default()` in a full literal. Not part of the
+    /// configuration's identity.
     #[serde(skip)]
     pub inline_key_components: crate::tls::source::InlineKeyComponents,
 }

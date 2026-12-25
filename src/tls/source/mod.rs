@@ -667,60 +667,54 @@ pub(crate) fn inline_pem_pool_key_component(pem: &str) -> String {
     )
 }
 
-/// Lazily derived pool-key component of one inline PEM value.
+/// The source fields of a backend TLS config that enter its pool keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineKeySlot {
+    ServerCa,
+    ClientCert,
+    ClientKey,
+}
+
+/// Pool-key components of the inline PEM a backend TLS config resolves to, each
+/// derived on first use.
 ///
-/// The component stands for the material in connection-pool keys, so a stale one
-/// would let two trust or client identities share a connection. It therefore
-/// answers only for the very string it was derived from and is never carried
-/// over: a clone starts empty, and a value stored somewhere else is digested
-/// again. The remaining rule for callers is that a config that already produced
-/// a key is replaced or cloned, not edited in place; debug builds check it.
+/// The component stands for the material in connection-pool keys, so a wrong one
+/// would let two trust or client identities share a connection. Every component
+/// is therefore kept with the PEM it was derived from and answers only for equal
+/// text; any other text is digested. Callers may edit, move or swap the source
+/// fields freely.
 ///
-/// Holds a digest only, never PEM.
+/// Because the match is by content, clones share the components, whichever of
+/// them derives one first.
 #[derive(Default)]
-pub struct InlineKeyComponent(OnceLock<Box<DerivedKeyComponent>>);
+pub struct InlineKeyComponents(OnceLock<Arc<[OnceLock<DerivedKeyComponent>; 3]>>);
 
 struct DerivedKeyComponent {
-    address: usize,
-    len: usize,
+    pem: SecretString,
     component: String,
 }
 
-impl InlineKeyComponent {
-    /// The component of `pem`, which must be the value this cache sits beside.
-    pub fn component_of(&self, pem: &str) -> Cow<'_, str> {
-        let address = pem.as_ptr() as usize;
-        let derived = self.0.get_or_init(|| {
-            Box::new(DerivedKeyComponent {
-                address,
-                len: pem.len(),
-                component: inline_pem_pool_key_component(pem),
-            })
+impl InlineKeyComponents {
+    /// The component of `pem`, the value `slot` resolves to now.
+    pub fn component_of(&self, slot: InlineKeySlot, pem: &str) -> Cow<'_, str> {
+        let slots = self.0.get_or_init(Default::default);
+        let derived = slots[slot as usize].get_or_init(|| DerivedKeyComponent {
+            pem: SecretString::new(pem.to_string()),
+            component: inline_pem_pool_key_component(pem),
         });
-        if derived.address != address || derived.len != pem.len() {
-            return Cow::Owned(inline_pem_pool_key_component(pem));
+        if derived.pem.expose_secret() == pem {
+            Cow::Borrowed(&derived.component)
+        } else {
+            Cow::Owned(inline_pem_pool_key_component(pem))
         }
-        debug_assert_eq!(
-            derived.component,
-            inline_pem_pool_key_component(pem),
-            "inline TLS material was edited in place after a pool key was derived from it"
-        );
-        Cow::Borrowed(&derived.component)
     }
 }
 
-/// [`InlineKeyComponent`]s of a resolved backend TLS config's own sources.
-#[derive(Default)]
-pub struct InlineKeyComponents {
-    pub(crate) server_ca: InlineKeyComponent,
-    pub(crate) client_cert: InlineKeyComponent,
-    pub(crate) client_key: InlineKeyComponent,
-}
-
-/// A clone may be edited before its first use, so it derives its own.
 impl Clone for InlineKeyComponents {
     fn clone(&self) -> Self {
-        Self::default()
+        Self(OnceLock::from(Arc::clone(
+            self.0.get_or_init(Default::default),
+        )))
     }
 }
 
