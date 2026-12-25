@@ -398,6 +398,24 @@ fn the_shared_receive_loop_never_awaits_a_backend_send() {
     );
 }
 
+/// Every new session gets a handle on the shared-port candidates. The list may
+/// be long, so handing it over must not copy it.
+#[test]
+fn a_new_session_shares_the_sni_candidate_list() {
+    let process = body_of("\nfn process_datagram(")
+        .split("\nfn spawn_new_session_datagram(")
+        .next()
+        .expect("process_datagram body before spawn_new_session_datagram");
+    assert!(
+        process.contains("sni_proxy_ids: Option<&Arc<[NamespacedResourceId]>>"),
+        "the receive loop must hold the candidates behind one shared allocation"
+    );
+    assert!(
+        process.contains("sni_proxy_ids.cloned()") && !process.contains("ids.to_vec()"),
+        "a new session must share the candidate list, not copy it"
+    );
+}
+
 /// The fast path stays borrowed and ordered, and every fail-closed gate keeps
 /// its place ahead of the amplification-budget publish and the send.
 #[test]
