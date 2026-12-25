@@ -14,7 +14,7 @@ use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::{Request, Response, StatusCode};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use tokio::sync::Semaphore;
@@ -5444,11 +5444,22 @@ pub async fn handle_delete_api_spec(
         .collect::<Vec<_>>();
     let additional_plugin_id_set: HashSet<&str> =
         additional_plugin_ids.iter().map(String::as_str).collect();
+    // One authoritative read covers the plugins to restore and the remaining
+    // associations; both loops below still check them in their own order.
+    let mut lookup_ids: BTreeSet<&str> = additional_plugin_id_set.iter().copied().collect();
+    lookup_ids.extend(proxy_plugin_ids.difference(&owned_plugin_ids).copied());
+    let mut current_plugins =
+        match crate::admin::crud::load_plugin_configs_by_id(db.as_ref(), namespace, lookup_ids)
+            .await
+        {
+            Ok(plugins) => plugins,
+            Err(error) => return Ok(error_response(classify_db_error(error))),
+        };
     let mut additional_plugins = Vec::with_capacity(additional_plugin_ids.len());
     for plugin_id in &additional_plugin_ids {
-        match db.get_plugin_config(namespace, plugin_id).await {
-            Ok(Some(plugin)) if plugin.api_spec_id.is_none() => additional_plugins.push(plugin),
-            Ok(Some(plugin)) => {
+        match current_plugins.remove(plugin_id) {
+            Some(plugin) if plugin.api_spec_id.is_none() => additional_plugins.push(plugin),
+            Some(plugin) => {
                 let error = format!(
                     "API spec '{}' cannot delete proxy '{}': plugin '{}' is owned by API spec '{}'",
                     existing.id,
@@ -5460,13 +5471,12 @@ pub async fn handle_delete_api_spec(
                     &existing, plugin.id, error,
                 )));
             }
-            Ok(None) => {
+            None => {
                 return Ok(error_response(ApiSpecError::Internal(format!(
                     "API spec '{}' delete snapshot lost plugin '{}' before persistence",
                     existing.id, plugin_id
                 ))));
             }
-            Err(error) => return Ok(error_response(classify_db_error(error))),
         }
     }
     for association in &existing_proxy.plugins {
@@ -5474,19 +5484,19 @@ pub async fn handle_delete_api_spec(
         if owned_plugin_ids.contains(plugin_id) || additional_plugin_id_set.contains(plugin_id) {
             continue;
         }
-        match db.get_plugin_config(namespace, plugin_id).await {
-            Ok(Some(plugin)) if plugin.api_spec_id.is_none() => {
+        match current_plugins.get(plugin_id) {
+            Some(plugin) if plugin.api_spec_id.is_none() => {
                 if let Err(error) =
-                    validate_api_spec_proxy_plugin_association(&plugin, &existing.proxy_id)
+                    validate_api_spec_proxy_plugin_association(plugin, &existing.proxy_id)
                 {
                     return Ok(error_response(restore_snapshot_validation_failure(
                         &existing,
-                        plugin.id,
+                        plugin.id.clone(),
                         error.to_string(),
                     )));
                 }
             }
-            Ok(Some(plugin)) => {
+            Some(plugin) => {
                 let error = format!(
                     "API spec '{}' cannot delete proxy '{}': associated plugin '{}' is owned by API spec '{}'",
                     existing.id,
@@ -5495,10 +5505,12 @@ pub async fn handle_delete_api_spec(
                     plugin.api_spec_id.as_deref().unwrap_or("<unknown>")
                 );
                 return Ok(error_response(restore_snapshot_validation_failure(
-                    &existing, plugin.id, error,
+                    &existing,
+                    plugin.id.clone(),
+                    error,
                 )));
             }
-            Ok(None) => {
+            None => {
                 return Ok(error_response(ApiSpecError::ValidationFailures {
                     spec_version: existing.spec_version.clone(),
                     failures: vec![ValidationFailure {
@@ -5510,7 +5522,6 @@ pub async fn handle_delete_api_spec(
                     }],
                 }));
             }
-            Err(error) => return Ok(error_response(classify_db_error(error))),
         }
     }
     let previous_bundle = ExtractedBundle {

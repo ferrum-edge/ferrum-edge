@@ -435,7 +435,9 @@ fn direct_api_spec_proxy_delete_rereads_ownership_and_uses_atomic_restore() {
 
     assert!(ownership_snapshot.contains("db.get_upstream(namespace, current_upstream_id)"));
     assert!(ownership_snapshot.contains("current.api_spec_id.is_none()"));
-    assert!(ownership_snapshot.contains(".get_plugin_config(namespace, plugin_id)"));
+    // One batched authoritative read, never one read per plugin (issue #8278).
+    assert!(ownership_snapshot.contains("load_plugin_configs_by_id(db, namespace, lookup_ids)"));
+    assert!(!ownership_snapshot.contains(".get_plugin_config("));
     assert!(ownership_snapshot.contains("if let Some(owner) = plugin.api_spec_id.as_deref()"));
     assert!(ownership_snapshot.contains("validate_api_spec_proxy_plugin_association("));
     assert!(ownership_snapshot.contains("validate_api_spec_restore_inputs("));
@@ -446,7 +448,8 @@ fn direct_api_spec_proxy_delete_rereads_ownership_and_uses_atomic_restore() {
         .find("async fn validate_direct_api_spec_proxy_delete_restore_ownership(")
         .expect("direct proxy DELETE must validate authoritative restore ownership");
     let ownership_validation = &source[ownership_validation..proxy_impl];
-    assert!(ownership_validation.contains(".get_plugin_config(namespace, &snapshot_plugin.id)"));
+    assert!(ownership_validation.contains("load_plugin_configs_by_id("));
+    assert!(!ownership_validation.contains(".get_plugin_config("));
     assert!(ownership_validation.contains(".get_upstream(namespace, upstream_id)"));
     assert!(ownership_validation.contains("owner != spec.id"));
     assert!(source[proxy_impl..].contains(
@@ -492,6 +495,11 @@ fn api_spec_delete_snapshots_current_hand_upstream_for_atomic_restore() {
     assert!(delete.contains("existing_proxy.upstream_id.as_deref()"));
     assert!(delete.contains("db.get_upstream(namespace, upstream_id)"));
     assert!(delete.contains("upstream.api_spec_id.is_none()"));
+    assert!(delete.contains("crate::admin::crud::load_plugin_configs_by_id("));
+    assert!(
+        !delete.contains(".get_plugin_config("),
+        "plugin ownership must be read in one batch, not one read per id (issue #8278)"
+    );
     let validation = delete
         .find("validate_api_spec_restore_inputs(")
         .expect("API-spec DELETE must validate its restore snapshot");

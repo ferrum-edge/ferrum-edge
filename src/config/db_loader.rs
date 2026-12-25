@@ -5621,6 +5621,20 @@ impl DatabaseStore {
         result
     }
 
+    /// [`Self::get_plugin_config`] for a set of ids, on the same primary pool.
+    pub async fn get_plugin_configs_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<PluginConfig>, anyhow::Error> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut conn = self.pool().acquire().await?;
+        self.load_plugin_configs_by_ids(&mut conn, namespace, ids)
+            .await
+    }
+
     // ---- Upstream CRUD ----
 
     async fn load_upstreams_tx(
@@ -8166,13 +8180,13 @@ impl DatabaseStore {
 
     async fn load_plugin_configs_by_ids(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        conn: &mut sqlx::AnyConnection,
         namespace: &str,
         ids: &[String],
     ) -> Result<Vec<PluginConfig>, anyhow::Error> {
         let rows = self
             .load_rows_by_ids(
-                tx,
+                conn,
                 "plugin_configs",
                 namespace,
                 ids,
@@ -8208,7 +8222,7 @@ impl DatabaseStore {
 
     async fn load_rows_by_ids(
         &self,
-        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        conn: &mut sqlx::AnyConnection,
         table: &'static str,
         namespace: &str,
         ids: &[String],
@@ -8231,7 +8245,7 @@ impl DatabaseStore {
             for id in chunk {
                 query = query.bind(id);
             }
-            rows.extend(query.fetch_all(&mut **tx).await?);
+            rows.extend(query.fetch_all(&mut *conn).await?);
         }
         self.check_slow_query(operation, start);
         Ok(rows)
@@ -14289,6 +14303,14 @@ impl DatabaseBackend for DatabaseStore {
         id: &str,
     ) -> Result<Option<PluginConfig>, anyhow::Error> {
         DatabaseStore::get_plugin_config(self, namespace, id).await
+    }
+
+    async fn get_plugin_configs_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<PluginConfig>, anyhow::Error> {
+        DatabaseStore::get_plugin_configs_by_ids(self, namespace, ids).await
     }
 
     async fn list_plugin_configs_paginated(

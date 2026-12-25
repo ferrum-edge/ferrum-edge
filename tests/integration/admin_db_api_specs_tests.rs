@@ -2194,6 +2194,79 @@ async fn list_api_specs_does_not_hydrate_spec_content_blob() {
 // delete_api_spec — cascade behaviour
 // ---------------------------------------------------------------------------
 
+/// The bulk ownership read returns what one `get_plugin_config` per id returns:
+/// only rows of the namespace, with their stored `api_spec_id`, for any number
+/// of ids (issue #8278).
+#[tokio::test]
+async fn get_plugin_configs_by_ids_matches_point_reads() {
+    let dir = TempDir::new().unwrap();
+    let store = make_store(&dir).await;
+    let ns = "ferrum";
+    let proxy_id = uid("proxy");
+    store
+        .create_proxy(&make_proxy(&proxy_id, ns))
+        .await
+        .expect("create proxy");
+    let plugins: Vec<PluginConfig> = (0..501)
+        .map(|index| make_plugin(&format!("plugin-{index:04}"), &proxy_id, ns, None))
+        .collect();
+    store
+        .batch_create_plugin_configs(
+            &plugins,
+            &ferrum_edge::config::db_backend::BatchConfigWriteMode::Admission,
+        )
+        .await
+        .expect("create plugins");
+    let mut foreign = make_plugin("other-namespace-plugin", &proxy_id, "other-ns", None);
+    foreign.scope = PluginScope::Global;
+    foreign.proxy_id = None;
+    store
+        .create_plugin_config(&foreign)
+        .await
+        .expect("create other namespace plugin");
+    sqlx::query("UPDATE plugin_configs SET api_spec_id = 'some-spec' WHERE id = 'plugin-0500'")
+        .execute(&store.pool())
+        .await
+        .expect("reassign one plugin");
+
+    for wanted in [0, 1, 32, 501] {
+        let mut ids: Vec<String> = plugins[501 - wanted..]
+            .iter()
+            .map(|plugin| plugin.id.clone())
+            .collect();
+        ids.push("missing-plugin".to_string());
+        ids.push("other-namespace-plugin".to_string());
+        let mut loaded = store
+            .get_plugin_configs_by_ids(ns, &ids)
+            .await
+            .expect("bulk read");
+        loaded.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(loaded.len(), wanted);
+        for (loaded, id) in loaded.iter().zip(&ids) {
+            let point = store
+                .get_plugin_config(ns, id)
+                .await
+                .expect("point read")
+                .expect("plugin exists");
+            assert_eq!(
+                serde_json::to_value(loaded).unwrap(),
+                serde_json::to_value(&point).unwrap()
+            );
+            assert_eq!(
+                loaded.api_spec_id.as_deref(),
+                (loaded.id == "plugin-0500").then_some("some-spec")
+            );
+        }
+    }
+    assert!(
+        store
+            .get_plugin_configs_by_ids(ns, &[])
+            .await
+            .expect("empty read")
+            .is_empty()
+    );
+}
+
 /// delete_api_spec removes the proxy, spec-owned plugins, spec-owned upstream,
 /// and the spec row itself. A non-spec-owned upstream (hand-created, no
 /// api_spec_id) is NOT removed.

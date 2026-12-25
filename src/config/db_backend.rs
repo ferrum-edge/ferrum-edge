@@ -3009,6 +3009,15 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
         namespace: &str,
         id: &str,
     ) -> Result<Option<PluginConfig>, anyhow::Error>;
+    /// Read the plugin configs in `ids` that exist in `namespace`, with the
+    /// same authoritative source and decoding as [`Self::get_plugin_config`]
+    /// but in bounded batches instead of one read per id. Ids with no row are
+    /// absent from the result, and the result order is unspecified.
+    async fn get_plugin_configs_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<PluginConfig>, anyhow::Error>;
     /// Return a stable, backend-paginated plugin-config page and namespace
     /// total, optionally narrowed to a single `proxy_id`. Callers must pass a
     /// positive bounded `limit` and an `offset` in `0..=i64::MAX`; admin

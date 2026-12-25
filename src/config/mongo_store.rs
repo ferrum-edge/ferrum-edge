@@ -10574,6 +10574,29 @@ mod inner {
         Ok(found.is_some())
     }
 
+    /// Read the documents of `namespace` whose bare id is in `ids`, outside a
+    /// session, with at most [`MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE`] ids
+    /// per `find`. Absent ids are left out.
+    async fn find_documents_by_ids(
+        collection: &Collection<Document>,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<Document>, anyhow::Error> {
+        let mut docs = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE) {
+            let mut cursor = collection
+                .find(doc! {
+                    "_id": { "$in": namespaced_doc_ids(namespace, chunk) },
+                    "namespace": namespace,
+                })
+                .await?;
+            while cursor.advance().await? {
+                docs.push(cursor.deserialize_current()?);
+            }
+        }
+        Ok(docs)
+    }
+
     /// Composite MongoDB `_id` for consumer documents.
     ///
     /// Retained as a named alias for [`namespaced_doc_id`] because the
@@ -14584,6 +14607,17 @@ mod inner {
                 Some(doc) => Ok(Some(doc_to_plugin_config(doc)?)),
                 None => Ok(None),
             }
+        }
+
+        async fn get_plugin_configs_by_ids(
+            &self,
+            namespace: &str,
+            ids: &[String],
+        ) -> Result<Vec<PluginConfig>, anyhow::Error> {
+            let start = std::time::Instant::now();
+            let docs = find_documents_by_ids(&self.plugin_configs(), namespace, ids).await?;
+            self.check_slow_query("get_plugin_configs_by_ids", start);
+            docs.into_iter().map(doc_to_plugin_config).collect()
         }
 
         async fn list_plugin_configs_paginated(

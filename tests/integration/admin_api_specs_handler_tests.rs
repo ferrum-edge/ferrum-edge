@@ -20,6 +20,7 @@ use ferrum_edge::{
         serve_admin_on_listener,
     },
     config::{
+        db_backend::BatchConfigWriteMode,
         db_loader::{DatabaseStore, DbPoolConfig},
         types::{Consumer, PluginAssociation, PluginConfig, PluginScope, Proxy, Upstream},
     },
@@ -2751,7 +2752,8 @@ fn api_spec_delete_maps_missing_embedded_plugin_association_to_422() {
         .expect("association validation must precede the restore snapshot");
     let association_check = &source[association_check..restore_snapshot];
 
-    assert!(association_check.contains("Ok(None) =>"));
+    assert!(association_check.contains("current_plugins.get(plugin_id)"));
+    assert!(association_check.contains("None =>"));
     assert!(association_check.contains("ApiSpecError::ValidationFailures"));
     assert!(association_check.contains("resource_type: \"plugin_graph\""));
     assert!(association_check.contains("proxy association references missing plugin"));
@@ -2900,6 +2902,102 @@ async fn direct_proxy_delete_rejects_foreign_owned_cascade_plugin_without_retagg
         preserved_plugin.api_spec_id.as_deref(),
         Some(foreign_spec_id.as_str())
     );
+}
+
+/// Issue #8278: both delete entry points read the current owners of every
+/// hand-added plugin in bounded batches. A foreign owner is still found in any
+/// batch, the first one in id order is still the one reported, and a graph
+/// larger than one batch still deletes completely.
+#[tokio::test]
+async fn deletes_check_plugin_ownership_across_read_batches_in_order() {
+    const PLUGINS: usize = 501;
+    let foreign_owner = "foreign-owner-spec";
+    for direct in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let store = make_store(&dir).await;
+        let (base, _shutdown) = start_admin(make_admin_state(store.clone(), 25)).await;
+        let client = AdminClient::new(base);
+        let proxy_id = uid("batched-ownership-proxy");
+        let (post_status, post_body) = client
+            .post_json("/api-specs", &minimal_json_spec(&proxy_id))
+            .await;
+        assert_eq!(post_status, reqwest::StatusCode::CREATED, "{post_body}");
+        let spec_id = post_body["id"].as_str().expect("spec id").to_string();
+
+        let plugins: Vec<PluginConfig> = (0..PLUGINS)
+            .map(|index| {
+                let mut plugin = manual_proxy_plugin(
+                    &format!("hand-plugin-{index:04}"),
+                    &proxy_id,
+                    "stdout_logging",
+                    json!({}),
+                );
+                plugin.enabled = false;
+                plugin
+            })
+            .collect();
+        store
+            .batch_create_plugin_configs(&plugins, &BatchConfigWriteMode::Admission)
+            .await
+            .expect("create hand-added plugins");
+
+        let set_owner = |plugin_id: &'static str, owner: Option<&'static str>| {
+            let pool = store.pool();
+            async move {
+                sqlx::query(
+                    "UPDATE plugin_configs SET api_spec_id = ? WHERE namespace = ? AND id = ?",
+                )
+                .bind(owner)
+                .bind("ferrum")
+                .bind(plugin_id)
+                .execute(&pool)
+                .await
+                .expect("set plugin owner");
+            }
+        };
+        let path = if direct {
+            format!("/proxies/{proxy_id}")
+        } else {
+            format!("/api-specs/{spec_id}")
+        };
+
+        let first = "hand-plugin-0003";
+        let last = "hand-plugin-0500";
+        set_owner(last, Some(foreign_owner)).await;
+        set_owner(first, Some(foreign_owner)).await;
+        for (reported, other) in [(first, last), (last, first)] {
+            let (status, body) = client.delete_json(&path).await;
+            let expected_status = if direct {
+                reqwest::StatusCode::BAD_REQUEST
+            } else {
+                reqwest::StatusCode::UNPROCESSABLE_ENTITY
+            };
+            assert_eq!(status, expected_status, "direct={direct}: {body}");
+            let body = body.to_string();
+            assert!(
+                body.contains(reported) && body.contains(foreign_owner) && !body.contains(other),
+                "direct={direct}: the first foreign-owned plugin must be reported: {body}"
+            );
+            set_owner(reported, None).await;
+        }
+
+        let (status, body) = client.delete_json(&path).await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::NO_CONTENT,
+            "direct={direct}: {body}"
+        );
+        for plugin_id in ["hand-plugin-0000", first, last] {
+            assert!(
+                store
+                    .get_plugin_config("ferrum", plugin_id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "direct={direct}: {plugin_id} must be removed with its proxy"
+            );
+        }
+    }
 }
 
 #[tokio::test]
