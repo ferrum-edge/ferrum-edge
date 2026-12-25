@@ -779,7 +779,13 @@ struct GovernorEngine {
     /// guards the approval-webhook resolution path (an outbound HTTP call just
     /// completed), NOT the per-request proxy hot path, so the hot-path
     /// no-locks invariant does not apply.
-    approval_cache_insert_lock: std::sync::Mutex<()>,
+    ///
+    /// Holds the earliest expiry any cached decision may have, or `None` while
+    /// nothing was cached. It is lowered before every insert and raised only by
+    /// a full purge, so it is never later than a real expiry: a purge before it
+    /// would remove nothing. It only decides whether to purge; a read always
+    /// checks the entry's own expiry.
+    approval_cache_insert_lock: std::sync::Mutex<Option<Instant>>,
     /// Test-only monotonic offset applied to approval-batch deadline arithmetic.
     /// Production construction leaves this at zero so the ceiling stays exactly
     /// [`MAX_APPROVAL_BATCH_DEADLINE`]. Cache TTLs continue to use wall time.
@@ -1984,36 +1990,58 @@ impl GovernorEngine {
         let (allowed, approval_id) = self.call_approval(approval, input, timeout).await?;
 
         if approval.cache_ttl > Duration::ZERO {
-            // Serialize capacity check + eviction + insert behind a mutex:
-            // check-then-insert on the bare DashMap is racy (N concurrent
-            // resolutions can each observe `len() < MAX` and push the map past
-            // the cap). This is the approval-webhook path — an outbound HTTP
-            // call just completed — not the per-request proxy hot path, so a
-            // mutex on the insert side is acceptable; cache READS above remain
-            // lock-free. A poisoned lock (a panic while held) just falls
-            // through to the same bounded insert logic.
-            let _insert_guard = self
-                .approval_cache_insert_lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if self.approval_cache.len() >= MAX_APPROVAL_CACHE_ENTRIES {
-                // At capacity: purge expired entries. Argument-varying clients
-                // cannot grow this map for the process lifetime.
-                let now = Instant::now();
-                self.approval_cache.retain(|_, (_, expiry)| *expiry > now);
-            }
-            // Replacing an existing key never grows the map, so allow it even
-            // at capacity; only NEW keys are capped.
-            if (self.approval_cache.len() < MAX_APPROVAL_CACHE_ENTRIES
-                || self.approval_cache.contains_key(&cache_key))
-                && let Some(expiry) = Instant::now().checked_add(approval.cache_ttl)
-            {
-                self.approval_cache.insert(cache_key, (allowed, expiry));
-            }
-            // Still full of live decisions: skip caching (fail safe — only
-            // costs an extra webhook call later) rather than grow unbounded.
+            self.cache_approval(cache_key, allowed, approval.cache_ttl);
         }
         Ok((allowed, approval_id))
+    }
+
+    /// Cache a fresh approval decision for `cache_ttl`, unless the cache is
+    /// full of live ones. Returns how many entries a purge visited.
+    fn cache_approval(&self, cache_key: String, allowed: bool, cache_ttl: Duration) -> usize {
+        // Serialize capacity check + eviction + insert behind a mutex:
+        // check-then-insert on the bare DashMap is racy (N concurrent
+        // resolutions can each observe `len() < MAX` and push the map past
+        // the cap). This is the approval-webhook path — an outbound HTTP
+        // call just completed — not the per-request proxy hot path, so a
+        // mutex on the insert side is acceptable; cache READS remain
+        // lock-free. A poisoned lock (a panic while held) just falls
+        // through to the same bounded insert logic.
+        let mut earliest_expiry = self
+            .approval_cache_insert_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut visited = 0usize;
+        if self.approval_cache.len() >= MAX_APPROVAL_CACHE_ENTRIES {
+            // At capacity: purge expired entries, unless none can have expired
+            // yet. Argument-varying clients cannot grow this map for the
+            // process lifetime.
+            let now = Instant::now();
+            if earliest_expiry.is_none_or(|expiry| expiry <= now) {
+                let mut earliest_kept: Option<Instant> = None;
+                self.approval_cache.retain(|_, (_, expiry)| {
+                    visited += 1;
+                    let live = *expiry > now;
+                    if live {
+                        earliest_kept =
+                            Some(earliest_kept.map_or(*expiry, |kept| kept.min(*expiry)));
+                    }
+                    live
+                });
+                *earliest_expiry = earliest_kept;
+            }
+        }
+        // Replacing an existing key never grows the map, so allow it even
+        // at capacity; only NEW keys are capped.
+        if (self.approval_cache.len() < MAX_APPROVAL_CACHE_ENTRIES
+            || self.approval_cache.contains_key(&cache_key))
+            && let Some(expiry) = Instant::now().checked_add(cache_ttl)
+        {
+            *earliest_expiry = Some(earliest_expiry.map_or(expiry, |known| known.min(expiry)));
+            self.approval_cache.insert(cache_key, (allowed, expiry));
+        }
+        // Still full of live decisions: skip caching (fail safe — only
+        // costs an extra webhook call later) rather than grow unbounded.
+        visited
     }
 
     /// POST the approval request and parse the decision.
@@ -2182,7 +2210,7 @@ impl AiToolGovernor {
                 },
                 http_client,
                 approval_cache: DashMap::with_shard_amount(approval_cache_shard_amount),
-                approval_cache_insert_lock: std::sync::Mutex::new(()),
+                approval_cache_insert_lock: std::sync::Mutex::new(None),
                 approval_clock_offset_ms: AtomicU64::new(0),
             };
             return Ok(Self {
@@ -2362,7 +2390,7 @@ impl AiToolGovernor {
             observability,
             http_client,
             approval_cache: DashMap::with_shard_amount(approval_cache_shard_amount),
-            approval_cache_insert_lock: std::sync::Mutex::new(()),
+            approval_cache_insert_lock: std::sync::Mutex::new(None),
             approval_clock_offset_ms: AtomicU64::new(0),
         };
 
@@ -5250,6 +5278,19 @@ impl AiToolGovernor {
 
     pub fn approval_cache_max_entries() -> usize {
         MAX_APPROVAL_CACHE_ENTRIES
+    }
+
+    /// Cache a decision exactly as a returned approval webhook does. Returns
+    /// how many entries the capacity purge visited.
+    #[cfg(feature = "test-support")]
+    pub fn cache_approval_for_tests(&self, key: &str, allowed: bool, ttl: Duration) -> usize {
+        self.engine.cache_approval(key.to_string(), allowed, ttl)
+    }
+
+    /// The cached decision under `key`, expired or not.
+    #[cfg(feature = "test-support")]
+    pub fn cached_approval_for_tests(&self, key: &str) -> Option<bool> {
+        self.engine.approval_cache.get(key).map(|entry| entry.0)
     }
 
     /// Maximum distinct values one `ai_tool_governor.*` observation ledger

@@ -4930,6 +4930,65 @@ struct HeldEvent {
     frame_bytes: usize,
 }
 
+/// The complete events awaiting release, oldest first, with running totals of
+/// the bytes they stand for, so a budget check never walks them.
+///
+/// Events enter and leave only through the methods here, and nothing that
+/// feeds a total changes while an event is held (the slice it dereferences to
+/// is read-only), so each total is always the sum over the held events.
+#[derive(Default)]
+struct HeldEvents {
+    events: Vec<HeldEvent>,
+    /// Sum of `HeldEvent::raw_len`.
+    wire_bytes: usize,
+    /// Sum of [`HeldEvent::retained_bytes`].
+    retained_bytes: usize,
+}
+
+impl HeldEvent {
+    /// Bytes this event charges to the retained-state budget.
+    fn retained_bytes(&self) -> usize {
+        self.raw.len().saturating_add(self.frame_bytes)
+    }
+}
+
+impl HeldEvents {
+    fn push(&mut self, event: HeldEvent) {
+        self.wire_bytes = self.wire_bytes.saturating_add(event.raw_len);
+        self.retained_bytes = self.retained_bytes.saturating_add(event.retained_bytes());
+        self.events.push(event);
+    }
+
+    /// Remove and return the oldest `count` events.
+    fn drain_oldest(&mut self, count: usize) -> std::vec::Drain<'_, HeldEvent> {
+        for event in &self.events[..count] {
+            self.wire_bytes = self.wire_bytes.saturating_sub(event.raw_len);
+            self.retained_bytes = self.retained_bytes.saturating_sub(event.retained_bytes());
+        }
+        self.events.drain(..count)
+    }
+
+    /// Rebase the content offsets after `dropped` leading bytes of prose went.
+    fn rebase_content(&mut self, dropped: usize) {
+        for event in &mut self.events {
+            event.content_len_after = event.content_len_after.saturating_sub(dropped);
+        }
+    }
+
+    /// Drop every event and free the storage.
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl std::ops::Deref for HeldEvents {
+    type Target = [HeldEvent];
+
+    fn deref(&self) -> &[HeldEvent] {
+        &self.events
+    }
+}
+
 /// How [`StreamWindowEngine::absorb_event`] reads the bytes of one event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EventParse {
@@ -5005,7 +5064,7 @@ struct StreamWindowEngine {
     /// absorbed as uninspectable instead of being read as a fresh event.
     carry_continues_forced: bool,
     /// Complete, reassembled events not yet released — oldest first.
-    held: Vec<HeldEvent>,
+    held: HeldEvents,
     /// Assistant-content length already inspected-clean and released, in the
     /// reassembler's CURRENT coordinates (which shrink as cleared prose is
     /// drained, so this is rebased on every release).
@@ -5044,7 +5103,7 @@ impl StreamWindowEngine {
             carry: Vec::new(),
             carry_context: 0,
             carry_continues_forced: false,
-            held: Vec::new(),
+            held: HeldEvents::default(),
             cleared_len: 0,
             pending_clears_to: None,
             passthrough_to_event_end: false,
@@ -5221,7 +5280,7 @@ impl StreamWindowEngine {
 
     fn input_window_bytes(&self) -> usize {
         self.carry_window_bytes()
-            .saturating_add(self.held.iter().map(|event| event.raw_len).sum::<usize>())
+            .saturating_add(self.held.wire_bytes)
     }
 
     /// The saved framing byte of a forced event's rest: the final byte of the
@@ -5243,8 +5302,7 @@ impl StreamWindowEngine {
     /// held event.
     fn held_wire_bytes(&self) -> usize {
         let carry = self.carry.len().saturating_sub(self.carry_context);
-        let held: usize = self.held.iter().map(|event| event.raw_len).sum();
-        carry.saturating_add(held)
+        carry.saturating_add(self.held.wire_bytes)
     }
 
     /// Take the first `end` bytes of `carry` (one event, or the whole carry)
@@ -5302,12 +5360,7 @@ impl StreamWindowEngine {
 
     fn retained_bytes(&self) -> usize {
         self.carry_window_bytes()
-            .saturating_add(
-                self.held
-                    .iter()
-                    .map(|event| event.raw.len().saturating_add(event.frame_bytes))
-                    .sum::<usize>(),
-            )
+            .saturating_add(self.held.retained_bytes)
             .saturating_add(self.reassembler.retained_text_len())
     }
 
@@ -5521,7 +5574,7 @@ impl StreamWindowEngine {
 
     fn window_ready(&mut self, at_end: bool, force: bool) -> bool {
         let content_len = self.reassembler.assistant_content_len();
-        let held_bytes: usize = self.held.iter().map(|e| e.raw_len).sum();
+        let held_bytes = self.held.wire_bytes;
         let new_content = content_len > self.cleared_len;
 
         let clears_to = if at_end {
@@ -5552,6 +5605,13 @@ impl StreamWindowEngine {
             } else {
                 content_len
             }
+        } else if new_content && matches!(self.config.window, StreamWindowKind::Bytes) {
+            // A byte window has no boundary to search for, so do not join the
+            // prose at all.
+            if held_bytes < self.config.max_window_bytes {
+                return false;
+            }
+            content_len
         } else if new_content {
             // Allocate the joined prose only when there is new content and a
             // boundary search is actually needed (not per event).
@@ -5650,7 +5710,7 @@ impl StreamWindowEngine {
             .take_while(|e| e.content_len_after <= clears_to)
             .count();
         let mut out = Vec::new();
-        for ev in self.held.drain(..release_count) {
+        for ev in self.held.drain_oldest(release_count) {
             if !ev.raw.is_empty() {
                 out.extend_from_slice(&ev.raw);
             }
@@ -5737,9 +5797,7 @@ impl StreamWindowEngine {
         }
         if dropped > 0 {
             self.cleared_len = self.cleared_len.saturating_sub(dropped);
-            for e in &mut self.held {
-                e.content_len_after = e.content_len_after.saturating_sub(dropped);
-            }
+            self.held.rebase_content(dropped);
         }
         // Bound retained tool-call names/arguments the same way: the window just
         // inspected them clean, so prose and every attacker-selected tool index
@@ -5872,7 +5930,6 @@ impl StreamWindowEngine {
     fn discard_held(&mut self) {
         self.discard_pending();
         self.held.clear();
-        self.held.shrink_to_fit();
         self.clear_carry();
         self.carry.shrink_to_fit();
         self.passthrough_to_event_end = false;
@@ -6505,8 +6562,7 @@ impl StreamInspector {
         if self.config.enforcement == StreamEnforcement::Detect {
             return;
         }
-        // The historic unbounded path pays only this Option check; do not walk
-        // the held-event vector unless a deadline is configured.
+        // The historic unbounded path pays only this Option check.
         let Some(hold) = self.hold.as_mut() else {
             return;
         };
@@ -10821,10 +10877,33 @@ mod stream_window_tests {
             .collect()
     }
 
+    /// Recompute the held-byte totals from the held events themselves
+    /// (issue #8287). An undercount would let a window grow past its budget.
+    fn assert_held_totals(eng: &StreamWindowEngine) {
+        let wire: usize = eng.held.iter().map(|event| event.raw_len).sum();
+        let retained: usize = eng
+            .held
+            .iter()
+            .map(|event| event.raw.len() + event.frame_bytes)
+            .sum();
+        assert_eq!(eng.held.wire_bytes, wire, "held wire bytes");
+        assert_eq!(eng.held.retained_bytes, retained, "held retained bytes");
+        assert_eq!(eng.input_window_bytes(), eng.carry_window_bytes() + wire);
+        assert_eq!(
+            eng.held_wire_bytes(),
+            eng.carry.len().saturating_sub(eng.carry_context) + wire
+        );
+        assert_eq!(
+            eng.retained_bytes(),
+            eng.carry_window_bytes() + retained + eng.reassembler.retained_text_len()
+        );
+    }
+
     fn ingest(eng: &mut StreamWindowEngine, chunk: &[u8]) -> bool {
         let mut consumed = 0usize;
         loop {
             let step = eng.ingest_step(&chunk[consumed..]);
+            assert_held_totals(eng);
             consumed = consumed.saturating_add(step.consumed);
             if step.window_ready {
                 return true;
@@ -10838,6 +10917,7 @@ mod stream_window_tests {
     fn finish(eng: &mut StreamWindowEngine) -> bool {
         loop {
             let step = eng.finish_step();
+            assert_held_totals(eng);
             if step.window_ready {
                 return true;
             }
@@ -11067,9 +11147,11 @@ mod stream_window_tests {
             loop {
                 let step = eng.ingest_step(&event[consumed..]);
                 consumed += step.consumed;
+                assert_held_totals(eng);
                 if step.window_ready {
                     on_window(eng);
                     released.extend(eng.release());
+                    assert_held_totals(eng);
                 } else if !step.progressed {
                     break;
                 }
@@ -11078,8 +11160,103 @@ mod stream_window_tests {
         while finish(eng) {
             on_window(eng);
             released.extend(eng.release());
+            assert_held_totals(eng);
         }
         released
+    }
+
+    #[test]
+    fn held_byte_totals_match_a_recount_through_every_release_path() {
+        let tool = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"shell\",\"arguments\":\"{}\"}}]}}]}\n\n".to_vec();
+        let mut events = Vec::new();
+        for turn in 0..12 {
+            events.push(content_event("One. Two \u{e9}"));
+            events.push(reasoning_event("think. more "));
+            events.push(b": keep-alive\r\n\r\n".to_vec());
+            events.push(tool.clone());
+            events.push(b"data: not-json\n\n".to_vec());
+            if turn % 6 == 5 {
+                // Outgrows the window, so it is force-flushed in pieces.
+                events.push(content_event(&"x".repeat(1500)));
+            }
+        }
+        let mut stream = events.concat();
+        stream.extend_from_slice(b"data: {\"unterminated\":");
+
+        for enforcement in [StreamEnforcement::Block, StreamEnforcement::Detect] {
+            for window in [
+                StreamWindowKind::Sentence,
+                StreamWindowKind::Paragraph,
+                StreamWindowKind::Bytes,
+                StreamWindowKind::Tokens(TokenWindowConfig {
+                    tokenizer: StreamTokenizer::Whitespace,
+                    max_tokens: 3,
+                    overlap_tokens: 1,
+                }),
+            ] {
+                for store_frames in [true, false] {
+                    for size in [7, 37, stream.len()] {
+                        let chunks: Vec<Vec<u8>> =
+                            stream.chunks(size).map(<[u8]>::to_vec).collect();
+
+                        // Clean releases to the end of the stream.
+                        let mut eng =
+                            StreamWindowEngine::new(cfg_with(window, 1024, 32, enforcement));
+                        eng.store_frames = store_frames;
+                        let released = release_all(&mut eng, &chunks, |_| {});
+                        if enforcement == StreamEnforcement::Block {
+                            assert_eq!(released, stream, "{window:?} by {size}");
+                        }
+
+                        // A hold deadline that expires now and then, and a cut.
+                        let mut eng =
+                            StreamWindowEngine::new(cfg_with(window, 1024, 32, enforcement));
+                        eng.store_frames = store_frames;
+                        for (index, chunk) in chunks.iter().enumerate() {
+                            if ingest(&mut eng, chunk) {
+                                let _ = eng.release();
+                                assert_held_totals(&eng);
+                            }
+                            if index % 5 == 4 {
+                                let _ = eng.force_release_held();
+                                assert_held_totals(&eng);
+                                assert!(eng.held.is_empty());
+                                assert_eq!(eng.held.wire_bytes, 0);
+                            }
+                        }
+                        let _ = ingest(&mut eng, &content_event("held"));
+                        eng.discard_held();
+                        assert_held_totals(&eng);
+                        assert_eq!(eng.held_wire_bytes(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_byte_window_waits_for_the_cap_and_ignores_boundaries() {
+        let event = content_event("One. Two.\n\n");
+        // Room for four events by wire size; frames are not retained.
+        let mut eng = StreamWindowEngine::new(cfg_with(
+            StreamWindowKind::Bytes,
+            event.len() * 4,
+            0,
+            StreamEnforcement::Detect,
+        ));
+        eng.store_frames = false;
+        for _ in 0..3 {
+            assert!(!ingest(&mut eng, &event), "below the cap");
+        }
+        // The fourth fills the cap while still in the carry, so the three
+        // before it are inspected first.
+        assert!(ingest(&mut eng, &event), "at the cap");
+        assert_eq!(window_prose(&eng), "One. Two.\n\n".repeat(3));
+        let _ = eng.release();
+        assert_held_totals(&eng);
+        assert!(eng.held.is_empty());
+        assert!(!ingest(&mut eng, b""), "below the cap again");
+        assert_eq!(eng.held.wire_bytes, event.len());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::fips::approved::Sha256;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -728,6 +728,9 @@ enum RefreshFlightWait {
     TimedOut,
 }
 
+/// Completed slots by completion time, then flight key.
+type CompletedRefreshFlights = BTreeMap<(Instant, [u8; 32]), Arc<RefreshFlightSlot>>;
+
 /// Per-instance single-flight registry for refresh-token grants.
 ///
 /// Reached only on the refresh-due branch, so its cost never lands on requests
@@ -737,6 +740,16 @@ enum RefreshFlightWait {
 /// leader's sender is dropped.
 struct RefreshFlightMap {
     flights: DashMap<[u8; 32], Arc<RefreshFlightSlot>>,
+    /// Completed slots, oldest completion first, so making room never walks
+    /// `flights`. A record becomes visible and enters this index under one hold
+    /// of the lock, so no eviction pass can find the cap reached by a record it
+    /// cannot see. An entry only names an eviction candidate: a record is never
+    /// served from here, and a slot leaves `flights` only while it is still the
+    /// one the entry holds.
+    ///
+    /// Lock order: this lock, then a `flights` shard. Never take this lock while
+    /// holding a shard guard.
+    completed: Mutex<CompletedRefreshFlights>,
     /// How long a completed record stays adoptable (`REFRESH_FLIGHT_RETENTION`).
     retention: Duration,
     /// Retained-flight cap (`MAX_RETAINED_REFRESH_FLIGHTS`).
@@ -759,6 +772,7 @@ impl RefreshFlightMap {
     fn with_limits(shard_amount: usize, retention: Duration, max_retained: usize) -> Self {
         Self {
             flights: DashMap::with_shard_amount(shard_amount),
+            completed: Mutex::new(BTreeMap::new()),
             retention,
             max_retained,
         }
@@ -773,21 +787,24 @@ impl RefreshFlightMap {
         if !self.flights.contains_key(&key) && self.flights.len() >= self.max_retained {
             self.evict_completed();
         }
-        match self.flights.entry(key) {
+        let (role, replaced) = match self.flights.entry(key) {
             dashmap::mapref::entry::Entry::Occupied(mut occupied) => {
                 // Clone out of the `watch` borrow before touching the entry so
                 // no guard is alive across the replacement below.
                 let latest = occupied.get().rx.borrow().clone();
                 match latest {
-                    None => RefreshFlightRole::Follower(occupied.get().rx.clone()),
+                    None => (RefreshFlightRole::Follower(occupied.get().rx.clone()), None),
                     Some(record) if record.completed_at.elapsed() < self.retention => {
-                        RefreshFlightRole::Completed(record)
+                        (RefreshFlightRole::Completed(record), None)
                     }
-                    Some(_) => {
+                    Some(record) => {
                         let (tx, rx) = watch::channel::<RefreshFlightValue>(None);
                         let slot = Arc::new(RefreshFlightSlot { rx });
                         occupied.insert(Arc::clone(&slot));
-                        RefreshFlightRole::Leader { tx, slot }
+                        (
+                            RefreshFlightRole::Leader { tx, slot },
+                            Some(record.completed_at),
+                        )
                     }
                 }
             }
@@ -795,36 +812,72 @@ impl RefreshFlightMap {
                 let (tx, rx) = watch::channel::<RefreshFlightValue>(None);
                 let slot = Arc::new(RefreshFlightSlot { rx });
                 vacant.insert(Arc::clone(&slot));
-                RefreshFlightRole::Leader { tx, slot }
+                (RefreshFlightRole::Leader { tx, slot }, None)
             }
+        };
+        // The shard guard is gone, as the lock order of `completed` requires.
+        // Until this removal the entry is only stale: eviction compares slots.
+        if let Some(completed_at) = replaced {
+            self.completed_index().remove(&(completed_at, key));
         }
+        role
+    }
+
+    fn completed_index(&self) -> std::sync::MutexGuard<'_, CompletedRefreshFlights> {
+        self.completed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Publish a leader's outcome to its followers and make the slot an
+    /// eviction candidate, as one step under the index lock.
+    fn publish(
+        &self,
+        key: [u8; 32],
+        slot: &Arc<RefreshFlightSlot>,
+        tx: &watch::Sender<RefreshFlightValue>,
+        record: RefreshFlightRecord,
+    ) {
+        let mut completed = self.completed_index();
+        let completed_at = record.completed_at;
+        let _ = tx.send(Some(Arc::new(record)));
+        completed.insert((completed_at, key), Arc::clone(slot));
     }
 
     /// Drop expired completed records, then the oldest completed record if the
     /// cap is still reached. Live flights are never evicted: removing one would
-    /// let a second leader submit the same token.
-    fn evict_completed(&self) {
+    /// let a second leader submit the same token. Returns how many completed
+    /// records it examined.
+    fn evict_completed(&self) -> usize {
+        // Held for the whole pass, so a concurrent pass sees either none or all
+        // of this one's removals when it decides on an unexpired record.
+        let mut completed = self.completed_index();
         let now = Instant::now();
-        let retention = self.retention;
-        self.flights
-            .retain(|_, slot| match slot.rx.borrow().as_ref() {
-                Some(record) => now.saturating_duration_since(record.completed_at) < retention,
-                None => true,
-            });
-        if self.flights.len() < self.max_retained {
-            return;
-        }
-        let mut oldest: Option<([u8; 32], Instant)> = None;
-        for entry in self.flights.iter() {
-            if let Some(record) = entry.value().rx.borrow().as_ref()
-                && oldest.is_none_or(|(_, at)| record.completed_at < at)
-            {
-                oldest = Some((*entry.key(), record.completed_at));
+        let mut examined = 0usize;
+        let mut cap_reached = false;
+        while let Some(oldest) = completed.first_entry() {
+            examined += 1;
+            let (completed_at, _) = *oldest.key();
+            let expired = now.saturating_duration_since(completed_at) >= self.retention;
+            if !expired && !cap_reached {
+                // Every expired record is gone. `len` locks each shard, so it
+                // is read here once and not per record.
+                if self.flights.len() < self.max_retained {
+                    break;
+                }
+                cap_reached = true;
+            }
+            let ((_, key), slot) = oldest.remove_entry();
+            // A replaced slot belongs to a newer flight, which stays.
+            let removed = self
+                .flights
+                .remove_if(&key, |_, existing| Arc::ptr_eq(existing, &slot))
+                .is_some();
+            if removed && !expired {
+                break;
             }
         }
-        if let Some((key, _)) = oldest {
-            self.flights.remove(&key);
-        }
+        examined
     }
 }
 
@@ -858,16 +911,19 @@ impl Drop for RefreshFlightCleanup<'_> {
             // The leader's sender is gone, so publish through a fresh,
             // already-completed slot. Followers waiting on the old one see
             // `LeaderGone`, re-join, and adopt this record.
+            let completed_at = Instant::now();
             let (_completed_tx, rx) =
                 watch::channel::<RefreshFlightValue>(Some(Arc::new(RefreshFlightRecord {
-                    completed_at: Instant::now(),
+                    completed_at,
                     result,
                 })));
             let replacement = Arc::new(RefreshFlightSlot { rx });
+            let mut completed = self.map.completed_index();
             if let Some(mut entry) = self.map.flights.get_mut(&self.key)
                 && Arc::ptr_eq(entry.value(), &self.slot)
             {
-                *entry.value_mut() = replacement;
+                *entry.value_mut() = Arc::clone(&replacement);
+                completed.insert((completed_at, self.key), replacement);
             }
             return;
         }
@@ -2377,10 +2433,15 @@ impl OidcRelyingParty {
                     };
                     // Publish before retaining so a follower observing the
                     // record can never find the slot missing.
-                    let _ = tx.send(Some(Arc::new(RefreshFlightRecord {
-                        completed_at: Instant::now(),
-                        result: published,
-                    })));
+                    flights.publish(
+                        flight_key,
+                        &cleanup.slot,
+                        &tx,
+                        RefreshFlightRecord {
+                            completed_at: Instant::now(),
+                            result: published,
+                        },
+                    );
                     cleanup.retain = true;
                     return outcome;
                 }
@@ -5786,8 +5847,37 @@ pub(crate) mod refresh_flight_test_seams {
             }
         }
 
-        pub(crate) fn evict_completed(&self) {
-            self.map.evict_completed();
+        pub(crate) fn evict_completed(&self) -> usize {
+            self.map.evict_completed()
+        }
+
+        /// Run `body` while the completion index is locked. `body` may join only
+        /// keys with an unexpired flight; anything else needs the lock itself.
+        pub(crate) fn with_completion_index_held<R>(&self, body: impl FnOnce() -> R) -> R {
+            let _completed = self.map.completed_index();
+            body()
+        }
+
+        /// Whether the completion index holds exactly the completed slots.
+        pub(crate) fn completion_index_matches(&self) -> bool {
+            let completed = self.map.completed_index();
+            let indexed = completed.iter().all(|((completed_at, key), slot)| {
+                self.map.flights.get(key).is_some_and(|flight| {
+                    Arc::ptr_eq(flight.value(), slot)
+                        && slot
+                            .rx
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|record| record.completed_at == *completed_at)
+                })
+            });
+            let completed_slots = self
+                .map
+                .flights
+                .iter()
+                .filter(|flight| flight.value().rx.borrow().is_some())
+                .count();
+            indexed && completed.len() == completed_slots
         }
 
         pub(crate) fn flight_count(&self) -> usize {
@@ -5803,16 +5893,31 @@ pub(crate) mod refresh_flight_test_seams {
         /// Publish a deferred outcome whose `completed_at` lies `age` in the
         /// past, then retain the slot as a published leader does. Fails only
         /// when the monotonic clock cannot represent that instant.
-        pub(crate) fn publish_completed_ago(mut self, age: Duration) -> Result<(), String> {
+        pub(crate) fn publish_completed_ago(self, age: Duration) -> Result<(), String> {
             let completed_at = Instant::now()
                 .checked_sub(age)
                 .ok_or_else(|| "monotonic clock cannot represent the requested age".to_string())?;
-            let _ = self.tx.send(Some(Arc::new(RefreshFlightRecord {
-                completed_at,
-                result: RefreshFlightResult::Deferred,
-            })));
-            self.cleanup.retain = true;
+            self.publish_completed_at(completed_at);
             Ok(())
+        }
+
+        /// As [`Self::publish_completed_ago`], completed at a given instant.
+        pub(crate) fn publish_completed_at(mut self, completed_at: Instant) {
+            self.cleanup.map.publish(
+                self.cleanup.key,
+                &self.cleanup.slot,
+                &self.tx,
+                RefreshFlightRecord {
+                    completed_at,
+                    result: RefreshFlightResult::Deferred,
+                },
+            );
+            self.cleanup.retain = true;
+        }
+
+        /// Cancel a leader whose grant the provider already accepted.
+        pub(crate) fn cancel_after_grant(mut self) {
+            self.cleanup.consumed_fallback = Some(RefreshFlightResult::SpentCredential);
         }
     }
 
