@@ -1,5 +1,7 @@
 use ferrum_edge::RouterCache;
-use ferrum_edge::config::types::{AuthMode, BackendScheme, DispatchKind, GatewayConfig, Proxy};
+use ferrum_edge::config::types::{
+    AuthMode, BackendScheme, DispatchKind, GatewayConfig, Proxy, wildcard_matches,
+};
 use ferrum_edge::modes::mesh::MeshTrafficDirection;
 use ferrum_edge::modes::mesh::config::{AppProtocol, MeshConfig, MeshService, ServicePort};
 use ferrum_edge::policy_path::strip_path_parameters;
@@ -3044,4 +3046,379 @@ fn sidecar_ingress_multi_listener_maps_each_service_port_to_its_listener() {
     assert_eq!(routed_ingress_id(&cache, Some(8080), Some(90)), l8080);
     assert_eq!(routed_ingress_id(&cache, None, Some(91)), None);
     assert_eq!(routed_ingress_id(&cache, None, None), None);
+}
+
+// ============================================================
+// Indexed host and path lookup against a linear reference
+// (issues #8282 and #8283)
+// ============================================================
+
+/// A small deterministic generator (xorshift64), so a failure reproduces.
+struct Generator(u64);
+
+impl Generator {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % bound as u64) as usize
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+
+    fn pick<'a>(&mut self, items: &[&'a str]) -> &'a str {
+        items[self.below(items.len())]
+    }
+
+    fn labels(&mut self, alphabet: &[&str], max: usize) -> String {
+        let count = 1 + self.below(max);
+        let labels: Vec<&str> = (0..count).map(|_| self.pick(alphabet)).collect();
+        labels.join(".")
+    }
+
+    fn path(&mut self, alphabet: &[&str], max_segments: usize) -> String {
+        let mut path = String::new();
+        for _ in 0..self.below(max_segments + 1) {
+            path.push('/');
+            path.push_str(self.pick(alphabet));
+        }
+        if path.is_empty() || self.one_in(4) {
+            path.push('/');
+        }
+        path
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReferenceTier {
+    ExactHost,
+    WildcardHost,
+    CatchAll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReferenceKind {
+    ExactPath,
+    Prefix,
+    Regex,
+    HostOnly,
+}
+
+/// The only regex route the generator emits: `/a/` followed by anything.
+const REFERENCE_REGEX: &str = "~/a/.*";
+
+/// Port selection with at least two listener ports in the table, so the
+/// single-listener remap is off: the exact port wins, then a port-agnostic
+/// route, and config order breaks ties.
+fn reference_port_pick<'a>(candidates: &[&'a Proxy], port: u16) -> Option<&'a Proxy> {
+    candidates
+        .iter()
+        .find(|proxy| proxy.listen_port == Some(port))
+        .or_else(|| candidates.iter().find(|proxy| proxy.listen_port.is_none()))
+        .copied()
+}
+
+/// Match one path kind among the proxies that share one host key.
+fn reference_kind_match<'a>(
+    kind: ReferenceKind,
+    members: &[&'a Proxy],
+    path: &str,
+    port: u16,
+) -> Option<(&'a Proxy, usize)> {
+    let without_query = path.split('?').next().unwrap_or_default();
+    match kind {
+        ReferenceKind::ExactPath => {
+            let candidates: Vec<&Proxy> = members
+                .iter()
+                .filter(|proxy| {
+                    proxy
+                        .listen_path
+                        .as_deref()
+                        .and_then(|p| p.strip_prefix('='))
+                        == Some(without_query)
+                })
+                .copied()
+                .collect();
+            reference_port_pick(&candidates, port).map(|proxy| (proxy, without_query.len()))
+        }
+        ReferenceKind::Prefix => {
+            let mut prefixes: Vec<&str> = members
+                .iter()
+                .filter_map(|proxy| proxy.listen_path.as_deref())
+                .filter(|prefix| !prefix.starts_with(['=', '~']))
+                .filter(|prefix| {
+                    without_query.strip_prefix(prefix).is_some_and(|rest| {
+                        rest.is_empty() || prefix.ends_with('/') || rest.starts_with('/')
+                    })
+                })
+                .collect();
+            prefixes.sort_by_key(|prefix| std::cmp::Reverse(prefix.len()));
+            prefixes.dedup();
+            prefixes.into_iter().find_map(|prefix| {
+                let candidates: Vec<&Proxy> = members
+                    .iter()
+                    .filter(|proxy| proxy.listen_path.as_deref() == Some(prefix))
+                    .copied()
+                    .collect();
+                reference_port_pick(&candidates, port).map(|proxy| (proxy, prefix.len()))
+            })
+        }
+        ReferenceKind::Regex => {
+            if !path.starts_with("/a/") {
+                return None;
+            }
+            let candidates: Vec<&Proxy> = members
+                .iter()
+                .filter(|proxy| proxy.listen_path.as_deref() == Some(REFERENCE_REGEX))
+                .copied()
+                .collect();
+            reference_port_pick(&candidates, port).map(|proxy| (proxy, path.len()))
+        }
+        ReferenceKind::HostOnly => {
+            let candidates: Vec<&Proxy> = members
+                .iter()
+                .filter(|proxy| proxy.listen_path.is_none())
+                .copied()
+                .collect();
+            reference_port_pick(&candidates, port).map(|proxy| (proxy, 0))
+        }
+    }
+}
+
+/// The documented route order as plain linear scans over the proxy list.
+fn reference_lookup<'a>(
+    proxies: &'a [Proxy],
+    host: Option<&str>,
+    path: &str,
+    port: u16,
+) -> Option<(ReferenceTier, ReferenceKind, &'a Proxy, usize)> {
+    let with_host = |wanted: &str| -> Vec<&'a Proxy> {
+        proxies
+            .iter()
+            .filter(|proxy| proxy.hosts.iter().any(|host| host == wanted))
+            .collect()
+    };
+    let mut tiers: Vec<(ReferenceTier, Vec<Vec<&'a Proxy>>)> = Vec::new();
+    if let Some(host) = host {
+        if !host.starts_with("*.") {
+            tiers.push((ReferenceTier::ExactHost, vec![with_host(host)]));
+        }
+        let mut patterns: Vec<&str> = proxies
+            .iter()
+            .flat_map(|proxy| proxy.hosts.iter().map(String::as_str))
+            .filter(|pattern| pattern.starts_with("*.") && wildcard_matches(pattern, host))
+            .collect();
+        patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.len()));
+        patterns.dedup();
+        tiers.push((
+            ReferenceTier::WildcardHost,
+            patterns.into_iter().map(with_host).collect(),
+        ));
+    }
+    tiers.push((
+        ReferenceTier::CatchAll,
+        vec![proxies.iter().filter(|p| p.hosts.is_empty()).collect()],
+    ));
+
+    for (tier, groups) in &tiers {
+        for kind in [
+            ReferenceKind::ExactPath,
+            ReferenceKind::Prefix,
+            ReferenceKind::Regex,
+            ReferenceKind::HostOnly,
+        ] {
+            for members in groups {
+                if let Some((proxy, matched)) = reference_kind_match(kind, members, path, port) {
+                    return Some((*tier, kind, proxy, matched));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn generated_proxies(generator: &mut Generator) -> Vec<Proxy> {
+    // Two listener ports are always declared, on a host no lookup asks for.
+    let mut proxies: Vec<Proxy> = [9001, 9002]
+        .into_iter()
+        .map(|port| {
+            let mut proxy =
+                test_proxy_with_hosts(&format!("port-{port}"), "/", vec!["ports.invalid"]);
+            proxy.listen_port = Some(port);
+            proxy
+        })
+        .collect();
+    for index in 0..24 {
+        let mut hosts: Vec<String> = Vec::new();
+        for _ in 0..generator.below(3) {
+            let name = generator.labels(&["a", "b", "com", "com", "é", ""], 3);
+            let host = if generator.one_in(3) {
+                name
+            } else {
+                format!("*.{name}")
+            };
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+        let path = generator.path(&["a", "b", "ab", "é", "%41", ""], 3);
+        let listen_path = match generator.below(8) {
+            0 if !hosts.is_empty() => None,
+            1 => Some(REFERENCE_REGEX.to_string()),
+            2 | 3 => Some(format!("={path}")),
+            _ => Some(path),
+        };
+        let mut proxy = test_proxy(&format!("proxy-{index}"), "/");
+        proxy.hosts = hosts;
+        proxy.listen_path = listen_path;
+        proxy.listen_port = match generator.below(5) {
+            0 => Some(9001),
+            1 => Some(9002),
+            _ => None,
+        };
+        proxies.push(proxy);
+    }
+    proxies
+}
+
+/// The indexed lookup must select the same proxy, and report the same matched
+/// length, as linear scans in the documented order. The inputs include nested
+/// and absent suffixes, bare apexes, trailing and doubled dots, mixed case,
+/// multi-byte names and paths, encoded separators, empty segments, queries,
+/// paths with no leading slash, and listener ports that refuse a candidate.
+#[test]
+fn indexed_lookup_agrees_with_a_linear_reference() {
+    let mut generator = Generator(0x9E37_79B9_7F4A_7C15);
+    let mut winners = std::collections::BTreeSet::new();
+    let mut misses = 0usize;
+
+    for round in 0..60 {
+        let proxies = generated_proxies(&mut generator);
+        let cache = RouterCache::new(&test_config(proxies.clone()), 10_000);
+
+        for _ in 0..400 {
+            let host = (!generator.one_in(12))
+                .then(|| generator.labels(&["a", "b", "com", "com", "é", "A", "*", ""], 4));
+            let mut path = generator.path(&["a", "b", "ab", "é", "éa", "%41", "a%2Fb", ""], 5);
+            if generator.one_in(10) {
+                path.remove(0);
+            }
+            if generator.one_in(6) {
+                path.push_str("?next=/a/b");
+            }
+            let port = [9001, 9002, 9003][generator.below(3)];
+
+            let folded = path.replace("%2F", "/");
+            let expected = reference_lookup(&proxies, host.as_deref(), &folded, port);
+            match &expected {
+                Some((tier, kind, _, _)) => {
+                    winners.insert((*tier, *kind));
+                }
+                None => misses += 1,
+            }
+            let expected = expected.map(|(_, _, proxy, matched)| (proxy.id.clone(), matched));
+
+            // The first lookup searches the table unless an equal request came
+            // before it; the second one reads the cached result.
+            for attempt in ["first", "repeated"] {
+                let found = cache
+                    .find_proxy_on_frontend(host.as_deref(), &path, Some(port), false)
+                    .map(|found| (found.proxy.id.clone(), found.matched_prefix_len));
+                assert_eq!(
+                    found, expected,
+                    "round {round}, {attempt} lookup: host {host:?}, path {path:?}, port {port}"
+                );
+            }
+        }
+    }
+
+    // Guard against a generator that stops reaching part of the lookup. The
+    // catch-all tier has no host-only routes, so 11 combinations exist.
+    assert_eq!(winners.len(), 11, "reached only {winners:?}");
+    assert!(misses > 0, "no lookup missed");
+}
+
+#[test]
+fn wildcard_index_keeps_the_host_match_rules() {
+    let config = test_config(vec![test_proxy_with_hosts(
+        "wildcard",
+        "/",
+        vec!["*.example.com"],
+    )]);
+    let cache = RouterCache::new(&config, 100);
+
+    for (host, matches) in [
+        ("a.example.com", true),
+        ("a.b.example.com", true),
+        ("é.example.com", true),
+        ("..example.com", true),
+        ("example.com", false),
+        (".example.com", false),
+        ("badexample.com", false),
+        ("a.example.com.", false),
+        ("a.Example.com", false),
+        ("a.example.org", false),
+        ("com", false),
+        ("", false),
+    ] {
+        assert_eq!(wildcard_matches("*.example.com", host), matches, "{host:?}");
+        assert_eq!(
+            cache.find_proxy(Some(host), "/").is_some(),
+            matches,
+            "{host:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_wildcards_fall_through_when_the_specific_one_has_no_route() {
+    let mut scoped = test_proxy_with_hosts("scoped", "/shared", vec!["*.b.example.com"]);
+    scoped.listen_port = Some(9001);
+    let mut other_port = test_proxy_with_hosts("other-port", "/", vec!["ports.invalid"]);
+    other_port.listen_port = Some(9002);
+    let config = test_config(vec![
+        test_proxy_with_hosts("broad", "/", vec!["*.example.com"]),
+        test_proxy_with_hosts("middle", "/orders", vec!["*.b.example.com"]),
+        test_proxy_with_hosts("specific", "/users", vec!["*.a.b.example.com"]),
+        scoped,
+        other_port,
+    ]);
+    let cache = RouterCache::new(&config, 100);
+    let host = Some("x.a.b.example.com");
+    let id = |path: &str, port: u16| {
+        cache
+            .find_proxy_on_frontend(host, path, Some(port), false)
+            .map(|found| found.proxy.id.clone())
+    };
+
+    assert_eq!(id("/users/1", 9001).as_deref(), Some("specific"));
+    assert_eq!(id("/orders/1", 9001).as_deref(), Some("middle"));
+    assert_eq!(id("/other", 9001).as_deref(), Some("broad"));
+    assert_eq!(id("/shared", 9001).as_deref(), Some("scoped"));
+    // The more specific pattern has the path, but only on another listener.
+    assert_eq!(id("/shared", 9002).as_deref(), Some("broad"));
+}
+
+#[test]
+fn every_wildcard_of_a_large_table_stays_reachable() {
+    let proxies: Vec<Proxy> = (0..2_000)
+        .map(|index| {
+            let pattern = format!("*.tenant-{index}.example.com");
+            test_proxy_with_hosts(&format!("tenant-{index}"), "/", vec![pattern.as_str()])
+        })
+        .collect();
+    let cache = RouterCache::new(&test_config(proxies), 10_000);
+    assert_eq!(cache.route_count(), 2_000);
+
+    for index in 0..2_000 {
+        let found = cache.find_proxy(Some(&format!("api.tenant-{index}.example.com")), "/items");
+        assert_eq!(
+            found.map(|found| found.proxy.id.clone()),
+            Some(format!("tenant-{index}"))
+        );
+    }
+    let absent = cache.find_proxy(Some("api.tenant-2000.example.com"), "/items");
+    assert!(absent.is_none());
 }

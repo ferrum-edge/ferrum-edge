@@ -50,7 +50,7 @@ On a cache miss, the router scans the pre-built route table. Routes are organize
 | Tier | Description | Lookup Cost |
 |------|-------------|-------------|
 | **Exact host** | Proxy's `hosts` list contains the request host verbatim | O(1) HashMap lookup |
-| **Wildcard host** | Proxy's `hosts` list contains `*.domain.tld` matching the request host | O(wildcard patterns) linear scan |
+| **Wildcard host** | Proxy's `hosts` list contains `*.domain.tld` matching the request host | One HashMap lookup per distinct configured pattern length that fits a label boundary of the request host, longest pattern first; independent of the number of patterns |
 | **Catch-all** | Proxy has empty `hosts` (matches any host) | Direct access |
 
 Within **each** host tier, four path matching strategies are tried in order:
