@@ -257,17 +257,20 @@ struct IndexedExactPathRoutes {
     path_index: HashMap<String, Vec<PortScopedProxy>>,
 }
 
-/// A collection of prefix routes with both sorted Vec (for fallback) and
-/// HashMap index (for O(path_depth) lookup instead of O(n_routes) linear scan).
+/// A collection of prefix routes with a HashMap index, so a lookup never scans
+/// the routes linearly.
 ///
-/// The HashMap maps each listen_path to its candidate proxies, enabling rapid
-/// longest-prefix matching by walking the request path backwards through
-/// segment boundaries. Port-scoped siblings share a path key and are filtered
-/// at lookup time.
+/// The HashMap maps each listen_path to its candidate proxies. Longest-prefix
+/// matching probes it only with the request-path prefixes that end at a
+/// segment boundary and have the length of a configured listen_path.
+/// Port-scoped siblings share a path key and are filtered at lookup time.
 struct IndexedPrefixRoutes {
-    /// Maps listen_path → candidate proxies for O(1) exact-match and O(depth)
-    /// prefix lookups, with port-aware selection among siblings.
+    /// Maps listen_path → candidate proxies, with port-aware selection among
+    /// siblings.
     path_index: HashMap<String, Vec<PortScopedProxy>>,
+    /// The distinct byte lengths of the `path_index` keys, longest first.
+    /// Derived from the finished index in `from_entries`, the only constructor.
+    path_lengths: Vec<usize>,
 }
 
 /// A pre-compiled regex route entry.
@@ -3850,9 +3853,9 @@ impl IndexedExactPathRoutes {
 }
 
 impl IndexedPrefixRoutes {
-    /// Group route entries by exact `listen_path`. Lookup walks the request
-    /// path's segment boundaries longest-first, so entry order across paths
-    /// is irrelevant; same-path candidates keep their input order.
+    /// Group route entries by exact `listen_path`. Lookup tries the
+    /// configured path lengths longest-first, so entry order across paths is
+    /// irrelevant; same-path candidates keep their input order.
     fn from_entries(entries: Vec<RouteEntry>) -> Self {
         let mut path_index: HashMap<String, Vec<PortScopedProxy>> = HashMap::new();
         for entry in entries {
@@ -3861,7 +3864,11 @@ impl IndexedPrefixRoutes {
                 .or_default()
                 .push(entry.candidate);
         }
-        Self { path_index }
+        let path_lengths = distinct_lengths_descending(path_index.keys());
+        Self {
+            path_index,
+            path_lengths,
+        }
     }
 }
 
@@ -3889,14 +3896,16 @@ fn find_exact_path_match_indexed(
 
 /// Find the longest-prefix-matching route using the HashMap index.
 ///
-/// Instead of scanning all N routes linearly (O(n)), this walks the request path
-/// backwards through "/" segment boundaries, doing O(1) HashMap lookups at each step.
-/// Total cost: O(path_depth) which is typically 2-5, independent of proxy count.
+/// Instead of scanning all N routes linearly (O(n)), this goes through the distinct
+/// lengths of the configured listen_paths, longest first, and hashes a prefix of the
+/// request path only when it has such a length and ends at a segment boundary. The
+/// number of HashMap probes is thus bounded by both the path depth and the number of
+/// distinct configured lengths, independent of proxy count (issue #8282).
 ///
 /// This is the key optimization that prevents throughput degradation as proxy count
 /// scales from tens to tens of thousands.
 ///
-/// A prefix whose selected route `admit` refuses is skipped and the walk keeps
+/// A prefix whose selected route `admit` refuses is skipped and the search keeps
 /// going to shorter prefixes (issue #7423). The mesh direction filter needs
 /// this: a carried VirtualService `/api` route refused on an inbound listener
 /// must not hide the local inbound `/` route of the same host. The cached
@@ -3927,46 +3936,22 @@ fn find_admitted_prefix_match_indexed(
             .filter(|route_match| admit(route_match))
     };
 
-    // 1. Exact match (most common case for the scale test pattern)
-    if let Some(candidates) = routes.path_index.get(match_path)
-        && let Some(route_match) = pick(candidates, match_path.len())
-    {
-        return Some(route_match);
-    }
-
-    // 2. Walk backwards through "/" boundaries for longest-prefix match.
-    //    At each "/" position, try both "with slash" (for listen_paths ending in "/")
-    //    and "without slash" (for listen_paths like "/api" matching "/api/users").
-    let mut search_end = match_path.len();
-    loop {
-        match match_path[..search_end].rfind('/') {
-            Some(0) => {
-                // Try "/" as a listen_path
-                if let Some(candidates) = routes.path_index.get("/")
-                    && let Some(route_match) = pick(candidates, 1)
-                {
-                    return Some(route_match);
-                }
-                break;
-            }
-            Some(slash_pos) => {
-                let with_slash = &match_path[..=slash_pos];
-                if let Some(candidates) = routes.path_index.get(with_slash)
-                    && let Some(route_match) = pick(candidates, with_slash.len())
-                {
-                    return Some(route_match);
-                }
-
-                let without_slash = &match_path[..slash_pos];
-                if let Some(candidates) = routes.path_index.get(without_slash)
-                    && let Some(route_match) = pick(candidates, without_slash.len())
-                {
-                    return Some(route_match);
-                }
-
-                search_end = slash_pos;
-            }
-            None => break,
+    let bytes = match_path.as_bytes();
+    for &len in &routes.path_lengths {
+        // A listen_path matches the whole path, or a prefix of it that ends
+        // with a slash ("/api/") or right before one ("/api" for "/api/users").
+        // An ASCII slash on either side also makes `len` a character boundary.
+        let at_boundary = match bytes.get(len) {
+            Some(b'/') => len > 0,
+            Some(_) => len > 0 && bytes[len - 1] == b'/',
+            None => len == bytes.len(),
+        };
+        if at_boundary
+            && let Some(prefix) = match_path.get(..len)
+            && let Some(candidates) = routes.path_index.get(prefix)
+            && let Some(route_match) = pick(candidates, len)
+        {
+            return Some(route_match);
         }
     }
 

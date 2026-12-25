@@ -3422,3 +3422,65 @@ fn every_wildcard_of_a_large_table_stays_reachable() {
     let absent = cache.find_proxy(Some("api.tenant-2000.example.com"), "/items");
     assert!(absent.is_none());
 }
+
+#[test]
+fn prefix_lengths_match_only_at_segment_boundaries() {
+    let config = test_config(vec![
+        test_proxy("root", "/"),
+        test_proxy("api", "/api"),
+        test_proxy("slash", "/api/v1/"),
+        test_proxy("accent", "/é"),
+        test_proxy("encoded", "/caf%C3%A9"),
+    ]);
+    let cache = RouterCache::new(&config, 100);
+
+    for (path, id, matched) in [
+        ("/", "root", 1),
+        ("/api", "api", 4),
+        ("/api/", "api", 4),
+        ("/api//v1", "api", 4),
+        ("/apis", "root", 1),
+        ("/api/v1", "api", 4),
+        ("/api/v1/", "slash", 8),
+        ("/api/v1/users", "slash", 8),
+        ("/api/v12", "api", 4),
+        ("/api%2Fv1%2Fusers", "slash", 8),
+        ("/api?next=/api/v1/", "api", 4),
+        ("/é", "accent", 3),
+        ("/é/x", "accent", 3),
+        // A configured length falls inside a multi-byte character here.
+        ("/aé/x", "root", 1),
+        ("/日本語/x", "root", 1),
+        ("/caf%C3%A9/menu", "encoded", 10),
+        ("/caf%C3%A9s", "root", 1),
+    ] {
+        let found = cache.find_proxy(None, path).expect(path);
+        assert_eq!(
+            (found.proxy.id.as_str(), found.matched_prefix_len),
+            (id, matched),
+            "{path}"
+        );
+    }
+    // The root route needs a leading slash.
+    assert!(cache.find_proxy(None, "api").is_none());
+    assert!(cache.find_proxy(None, "").is_none());
+}
+
+#[test]
+fn deep_path_reaches_a_short_prefix_past_a_refused_longer_one() {
+    let mut scoped = test_proxy("scoped", "/a/a/a");
+    scoped.listen_port = Some(9001);
+    let mut other_port = test_proxy_with_hosts("other-port", "/", vec!["ports.invalid"]);
+    other_port.listen_port = Some(9002);
+    let config = test_config(vec![test_proxy("root", "/"), scoped, other_port]);
+    let cache = RouterCache::new(&config, 100);
+    let path = "/a".repeat(512);
+    let id = |port: u16| {
+        cache
+            .find_proxy_on_frontend(None, &path, Some(port), false)
+            .map(|found| found.proxy.id.clone())
+    };
+
+    assert_eq!(id(9001).as_deref(), Some("scoped"));
+    assert_eq!(id(9002).as_deref(), Some("root"));
+}

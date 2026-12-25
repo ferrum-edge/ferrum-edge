@@ -375,7 +375,7 @@ Both caches are bounded by `FERRUM_ROUTER_CACHE_MAX_ENTRIES` (default `0`, auto-
 | Cache hit (any route type) | O(1) DashMap lookup |
 | Prefix-only deployment (no regex routes) | Regex route-table scan is skipped by `has_regex_routes` |
 | Cache miss, exact path match found | O(1) HashMap lookup within the matched host tier |
-| Cache miss, prefix match found | O(path depth) segment-boundary HashMap walk within the matched host tier |
+| Cache miss, prefix match found | At most one HashMap lookup per distinct configured `listen_path` length that ends at a segment boundary of the request path, longest first, within the matched host tier |
 | Cache miss, regex match found | Prefix/exact checks plus one `RegexSet` pass for the matched host tier; captures run only for the winning regex |
 | Cache miss, no match (404) | O(all routes in all tiers) — negative entry cached for future O(1) |
 | Config reload | Route table, generation, and carried-forward listener admission published as one RequestEpoch; a matching reconcile decision that changes admission advances cache generation |
