@@ -30,7 +30,11 @@ use ferrum_edge::{
         jwt_auth::{JwtConfig, JwtManager},
         serve_admin_on_listener,
     },
-    config::db_loader::{DatabaseStore, DbPoolConfig},
+    config::{
+        db_backend::BatchConfigWriteMode,
+        db_loader::{DatabaseStore, DbPoolConfig},
+        types::Consumer,
+    },
 };
 use jsonwebtoken::{EncodingKey, Header, encode};
 use serde_json::{Value, json};
@@ -903,4 +907,246 @@ async fn bulk_uniqueness_prefilters_agree_with_the_point_checks() {
         .unwrap();
     assert_eq!(routes.len(), 1);
     assert!(routes[0].hosts.is_empty());
+}
+
+async fn count_rows(store: &DatabaseStore, sql: &'static str) -> i64 {
+    sqlx::query_scalar(sql)
+        .fetch_one(&store.pool())
+        .await
+        .unwrap_or_else(|error| panic!("{sql}: {error}"))
+}
+
+fn stored_consumer(namespace: &str, id: &str, username: &str) -> Consumer {
+    serde_json::from_value(json!({
+        "id": id,
+        "namespace": namespace,
+        "username": username,
+    }))
+    .expect("consumer fixture")
+}
+
+/// Record every raise of the per-namespace change counter, which each group of
+/// inserted rows does once.
+async fn record_change_counter_updates(store: &DatabaseStore) {
+    for sql in [
+        "CREATE TABLE counter_updates (added INTEGER NOT NULL)",
+        "CREATE TRIGGER record_counter_updates \
+         AFTER UPDATE OF changes_since_compaction ON config_change_locks \
+         WHEN NEW.changes_since_compaction > OLD.changes_since_compaction \
+         BEGIN INSERT INTO counter_updates VALUES \
+         (NEW.changes_since_compaction - OLD.changes_since_compaction); END",
+    ] {
+        sqlx::query(sql)
+            .execute(&store.pool())
+            .await
+            .expect("record counter updates");
+    }
+}
+
+/// Consumers are written with multi-row statements (issue #8263). A graph that
+/// spans both a persistence chunk and many statements must leave the rows,
+/// index entries, change log and change counter a row-by-row write left.
+#[tokio::test]
+async fn multi_row_consumer_batch_writes_every_row_index_and_change_in_order() {
+    const COUNT: usize = 1_200;
+    let tmp = TempDir::new().unwrap();
+    let store = make_store(&tmp).await;
+    record_change_counter_updates(&store).await;
+    let (base, _shutdown) = start_admin(admin_state(store.clone())).await;
+    let namespace = "multi-row";
+    // Descending ids, so the change log order cannot come from sorted keys.
+    let consumers: Vec<Value> = (0..COUNT)
+        .rev()
+        .map(|index| {
+            let mut consumer = json!({
+                "id": format!("consumer-{index:04}"),
+                "username": format!("user-{index:04}"),
+            });
+            if index % 3 == 0 {
+                // One value in two fields is one identity.
+                consumer["custom_id"] = json!(format!("user-{index:04}"));
+            } else if index % 3 == 1 {
+                consumer["custom_id"] = json!(format!("custom-{index:04}"));
+                consumer["credentials"] = json!({
+                    "keyauth": [
+                        {"key": format!("first-key-0123456789abcdef-{index:04}")},
+                        {"key": format!("second-key-0123456789abcdef-{index:04}")},
+                    ],
+                });
+            }
+            consumer
+        })
+        .collect();
+    let (status, body) = post_ns(
+        &base,
+        "/batch",
+        namespace,
+        &json!({"consumers": &consumers}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body:?}");
+    assert_eq!(body["created"]["consumers"], COUNT);
+
+    let with_custom_id = (COUNT / 3) as i64;
+    assert_eq!(
+        count_rows(&store, "SELECT COUNT(*) FROM consumers").await,
+        COUNT as i64
+    );
+    assert_eq!(
+        count_rows(&store, "SELECT COUNT(*) FROM consumer_identity_index").await,
+        2 * COUNT as i64 + with_custom_id
+    );
+    assert_eq!(
+        count_rows(&store, "SELECT COUNT(*) FROM consumer_credential_index").await,
+        2 * with_custom_id
+    );
+    for index in [0, 1, 99, 100, 101, 999, 1_000, 1_199] {
+        let expected = &consumers[index];
+        let stored = store
+            .get_consumer(namespace, expected["id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .expect("stored consumer");
+        assert_eq!(stored.username, expected["username"].as_str().unwrap());
+        assert_eq!(stored.custom_id.as_deref(), expected["custom_id"].as_str());
+        assert_eq!(
+            stored.credential_entries("keyauth").len(),
+            expected["credentials"]["keyauth"]
+                .as_array()
+                .map_or(0, Vec::len)
+        );
+    }
+
+    let changes: Vec<String> = sqlx::query_scalar(
+        "SELECT resource_id FROM config_changes \
+         WHERE namespace = 'multi-row' AND resource_type = 'consumer' AND operation = 'upsert' \
+         ORDER BY sequence",
+    )
+    .fetch_all(&store.pool())
+    .await
+    .unwrap();
+    let expected: Vec<&str> = consumers
+        .iter()
+        .map(|consumer| consumer["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(changes, expected, "one change row per consumer, in order");
+
+    // The counter still rises by one per change, in far fewer statements.
+    assert_eq!(
+        count_rows(&store, "SELECT SUM(added) FROM counter_updates").await,
+        COUNT as i64
+    );
+    assert_eq!(
+        count_rows(&store, "SELECT COUNT(*) FROM counter_updates").await,
+        12,
+        "1,200 consumers take twelve groups of 100"
+    );
+}
+
+/// A collision between consumers of different statements still fails on the
+/// identity index and leaves nothing behind; the same values in different
+/// namespaces do not collide, and each namespace counts its own changes.
+#[tokio::test]
+async fn multi_row_consumer_batch_keeps_collisions_and_namespaces_apart() {
+    let tmp = TempDir::new().unwrap();
+    let store = make_store(&tmp).await;
+    let mode = BatchConfigWriteMode::Admission;
+
+    for (first, second) in [(3, 7), (3, 950), (949, 950)] {
+        let mut consumers: Vec<Consumer> = (0..1_000)
+            .map(|index| {
+                stored_consumer(
+                    "collide",
+                    &format!("c-{index:04}"),
+                    &format!("u-{index:04}"),
+                )
+            })
+            .collect();
+        // A cross-field collision: only the identity index can see it.
+        consumers[second].custom_id = Some(consumers[first].id.clone());
+        let error = store
+            .batch_create_consumers(&consumers, &mode)
+            .await
+            .expect_err("cross-field identity collision");
+        assert!(
+            format!("{error:#}").contains("consumer_identity_index"),
+            "{first}/{second}: {error:#}"
+        );
+        for sql in [
+            "SELECT COUNT(*) FROM consumers",
+            "SELECT COUNT(*) FROM consumer_identity_index",
+            "SELECT COUNT(*) FROM config_changes",
+        ] {
+            assert_eq!(count_rows(&store, sql).await, 0, "{first}/{second}: {sql}");
+        }
+    }
+
+    record_change_counter_updates(&store).await;
+    // Interleaved namespaces that reuse every id and username.
+    let consumers: Vec<Consumer> = (0..300)
+        .map(|index| {
+            let namespace = if index % 3 == 0 { "ns-a" } else { "ns-b" };
+            let id = if index % 3 == 0 { index } else { index + 1_000 };
+            let shared = if index % 3 == 1 { index - 1 } else { id };
+            stored_consumer(
+                namespace,
+                &format!("c-{shared:04}"),
+                &format!("u-{shared:04}"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        store
+            .batch_create_consumers(&consumers, &mode)
+            .await
+            .expect("ids are unique per namespace only"),
+        300
+    );
+    for (sql, expected) in [
+        (
+            "SELECT changes_since_compaction FROM config_change_locks WHERE lock_name = 'ns-a'",
+            100,
+        ),
+        (
+            "SELECT changes_since_compaction FROM config_change_locks WHERE lock_name = 'ns-b'",
+            200,
+        ),
+        (
+            "SELECT COUNT(*) FROM config_changes WHERE namespace = 'ns-a'",
+            100,
+        ),
+        (
+            "SELECT COUNT(*) FROM config_changes WHERE namespace = 'ns-b'",
+            200,
+        ),
+        ("SELECT COUNT(*) FROM counter_updates", 6),
+    ] {
+        assert_eq!(count_rows(&store, sql).await, expected, "{sql}");
+    }
+
+    // Rows too large to share one statement are written one at a time.
+    let large: Vec<Consumer> = (0..3)
+        .map(|index| {
+            let mut consumer =
+                stored_consumer("ns-large", &format!("l-{index}"), &format!("lu-{index}"));
+            consumer.acl_groups = vec!["g".repeat(700 * 1024)];
+            consumer
+        })
+        .collect();
+    store
+        .batch_create_consumers(&large, &mode)
+        .await
+        .expect("large consumers");
+    assert_eq!(
+        count_rows(&store, "SELECT COUNT(*) FROM counter_updates").await,
+        9
+    );
+    for consumer in &large {
+        let stored = store
+            .get_consumer("ns-large", &consumer.id)
+            .await
+            .unwrap()
+            .expect("large consumer");
+        assert_eq!(stored.acl_groups, consumer.acl_groups);
+    }
 }

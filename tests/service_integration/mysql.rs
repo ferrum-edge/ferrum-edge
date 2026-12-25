@@ -662,7 +662,7 @@ async fn mysql_byte_exact_identity_accepts_unicode_and_space_variants() {
             .claimed_consumer_identities("ferrum", &values)
             .await
             .expect("bulk identity probe"),
-        held.into_iter().collect()
+        held.into_iter().collect::<std::collections::HashSet<_>>()
     );
 
     let count: i64 = sqlx::query_scalar(
