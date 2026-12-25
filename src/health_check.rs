@@ -1582,8 +1582,10 @@ impl ProbeServerVerifier {
 /// read and parsed for the first client only. A failed read is not kept: the
 /// next target reads again, exactly as if it were alone.
 ///
-/// It lives for one spawn of a probe set under one CRL generation. A TLS or CRL
-/// rotation restarts the probes, and the new set reads its material again.
+/// It lives for one spawn of a probe set under one CRL generation, and a set is
+/// used only when its sources did not change meanwhile
+/// ([`HealthChecker::build_pinned_probe_clients`]). A TLS or CRL rotation
+/// restarts the probes, and the new set reads its material again.
 struct ProbeTlsMaterial {
     crls: CrlList,
     verified: std::cell::OnceCell<VerifiedProbeTls>,
@@ -1627,6 +1629,26 @@ impl ProbeTlsMaterial {
         });
         Ok(config)
     }
+}
+
+/// Run `build` between two equal results of `read`, so that what it read from
+/// the same sources is what they hold afterwards too. `None` when they changed
+/// during every attempt.
+fn build_while_unchanged<S: PartialEq, T>(
+    read: impl Fn() -> S,
+    build: impl Fn() -> T,
+) -> Option<T> {
+    const ATTEMPTS: usize = 2;
+    let mut before = read();
+    for _ in 0..ATTEMPTS {
+        let built = build();
+        let after = read();
+        if before == after {
+            return Some(built);
+        }
+        before = after;
+    }
+    None
 }
 
 fn empty_shared_crl_list() -> SharedCrlList {
@@ -2232,11 +2254,14 @@ impl HealthChecker {
         let probe_pins_dial_host = active.use_tls
             && tls.sni.is_some()
             && matches!(active.probe_type, HealthProbeType::Http);
-        let upstream_client = if probe_pins_dial_host {
-            None
+        let target_clients = if probe_pins_dial_host {
+            self.build_pinned_probe_clients(tls, targets)
         } else {
             let material = ProbeTlsMaterial::new(self.shared_crls.load_full());
-            self.build_upstream_health_client(tls, active.use_tls, None, &material)
+            vec![
+                self.build_upstream_health_client(tls, active.use_tls, None, &material);
+                targets.len()
+            ]
         };
         // gRPC probes share one TLS client configuration across ticks and
         // targets, built here next to the HTTP probe client (issue #7205).
@@ -2249,26 +2274,7 @@ impl HealthChecker {
 
         let mut new_handles: Vec<tokio::task::JoinHandle<()>> = Vec::with_capacity(targets.len());
         let mut new_aborts: Vec<AbortHandle> = Vec::with_capacity(targets.len());
-        // The pinned clients differ only in the target they may dial, so they
-        // share one reading of the TLS material (issue #8298).
-        let mut pinned_material: Option<ProbeTlsMaterial> = None;
-        for target in targets {
-            let target_client = if probe_pins_dial_host {
-                let crls = self.shared_crls.load_full();
-                // A CRL generation admitted meanwhile gets its own material.
-                let material = match pinned_material.take() {
-                    Some(material) if Arc::ptr_eq(&material.crls, &crls) => material,
-                    _ => ProbeTlsMaterial::new(crls),
-                };
-                self.build_upstream_health_client(
-                    tls,
-                    active.use_tls,
-                    Some(target.host.as_str()),
-                    pinned_material.insert(material),
-                )
-            } else {
-                upstream_client.clone()
-            };
+        for (target, target_client) in targets.iter().zip(&target_clients) {
             let start = ActiveCheckStartParams {
                 target,
                 upstream_namespace: namespace,
@@ -3427,6 +3433,84 @@ impl HealthChecker {
                 material,
             ),
             "upstream TLS health-check HTTP client",
+        )
+    }
+
+    /// Build one HTTPS probe client per target of a `backend_tls_sni` upstream.
+    ///
+    /// The clients differ only in the target they may dial, so they share one
+    /// reading of the TLS material (issue #8298). A rotation during the build
+    /// must not leave later targets on what the first one read: the TLS reload
+    /// watcher may take the rotated material as its starting point and never
+    /// report it. The sources are therefore compared before and after, and
+    /// while they keep changing every target reads for itself.
+    fn build_pinned_probe_clients(
+        &self,
+        tls_config: &BackendTlsConfig,
+        targets: &[UpstreamTarget],
+    ) -> Vec<Option<Arc<reqwest::Client>>> {
+        let client = |target: &UpstreamTarget, material: &ProbeTlsMaterial| {
+            self.build_upstream_health_client(
+                tls_config,
+                true,
+                Some(target.host.as_str()),
+                material,
+            )
+        };
+        let shared: Option<Vec<_>> = if targets.len() > 1 {
+            build_while_unchanged(
+                || self.pinned_probe_sources(tls_config),
+                || {
+                    let material = ProbeTlsMaterial::new(self.shared_crls.load_full());
+                    targets
+                        .iter()
+                        .map(|target| client(target, &material))
+                        .collect()
+                },
+            )
+        } else {
+            None
+        };
+        shared.unwrap_or_else(|| {
+            targets
+                .iter()
+                .map(|target| {
+                    let material = ProbeTlsMaterial::new(self.shared_crls.load_full());
+                    client(target, &material)
+                })
+                .collect()
+        })
+    }
+
+    /// What the TLS sources of a pinned probe client hold now: the admitted
+    /// CRLs, and a fingerprint per source, `None` for an absent or unreadable
+    /// one.
+    fn pinned_probe_sources(
+        &self,
+        tls_config: &BackendTlsConfig,
+    ) -> (CrlList, [Option<[u8; 32]>; 3]) {
+        let fingerprint = |source: Option<&str>, kind: MaterialKind| {
+            let source = CertSource::parse(source?, kind);
+            load_material_blocking(&source, kind)
+                .ok()
+                .map(|material| material.fingerprint)
+        };
+        let ca = tls_config.effective_ca_source(self.global_tls_ca_bundle_path.as_deref());
+        let cert = tls_config
+            .client_cert_path
+            .as_deref()
+            .or(self.global_backend_tls_client_cert_path.as_deref());
+        let key = tls_config
+            .client_key_path
+            .as_deref()
+            .or(self.global_backend_tls_client_key_path.as_deref());
+        (
+            self.shared_crls.load_full(),
+            [
+                fingerprint(ca, MaterialKind::CaBundle),
+                fingerprint(cert, MaterialKind::Cert),
+                fingerprint(key, MaterialKind::Key),
+            ],
         )
     }
 
@@ -6674,6 +6758,79 @@ mod tests {
             build(&replacement, "pod-b.internal"),
             Err(HealthCheckClientError::ExclusiveTrustUnavailable(_))
         ));
+    }
+
+    /// A rotation between two targets of a set must not leave the later one on
+    /// what the first one read.
+    #[test]
+    fn a_probe_set_is_rebuilt_when_its_sources_change_during_the_build() {
+        let source = std::cell::Cell::new(1);
+        let builds = std::cell::Cell::new(0);
+        // Each build reads once and uses that for all its targets.
+        let build = |rotations: usize| {
+            builds.set(builds.get() + 1);
+            let first_read = source.get();
+            if builds.get() <= rotations {
+                source.set(source.get() + 1);
+            }
+            first_read
+        };
+
+        assert_eq!(build_while_unchanged(|| source.get(), || build(0)), Some(1));
+        assert_eq!(builds.replace(0), 1, "stable sources are built from once");
+
+        let built = build_while_unchanged(|| source.get(), || build(1));
+        assert_eq!(built, Some(2), "the set must hold the rotated material");
+        assert_eq!(builds.replace(0), 2);
+
+        let built = build_while_unchanged(|| source.get(), || build(usize::MAX));
+        assert_eq!(built, None, "sources that keep changing are never shared");
+    }
+
+    #[test]
+    fn a_pinned_set_has_a_client_per_target_and_sees_its_sources_change() {
+        ensure_crypto_provider();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ca_path = dir.path().join("ca.pem");
+        let write_ca = || {
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
+            let params = CertificateParams::new(vec!["ca.example".to_string()]).expect("params");
+            let pem = params.self_signed(&key).expect("self-sign").pem();
+            std::fs::write(&ca_path, pem).expect("write CA");
+        };
+        write_ca();
+        let mut tls = BackendTlsConfig::default_verify();
+        tls.sni = Some("backend.example.com".to_string());
+        tls.server_ca_cert_path = Some(ca_path.to_string_lossy().into_owned());
+        let targets: Vec<UpstreamTarget> = ["pod-a.internal", "pod-b.internal", "pod-c.internal"]
+            .iter()
+            .map(|host| {
+                serde_json::from_value(serde_json::json!({ "host": host, "port": 8443 }))
+                    .expect("target")
+            })
+            .collect();
+        let checker = HealthChecker::with_pool_config(
+            &PoolConfig::default(),
+            DnsCache::new(DnsConfig::default()),
+        );
+
+        let before = checker.pinned_probe_sources(&tls);
+        assert!(before.1[0].is_some());
+        assert!(before == checker.pinned_probe_sources(&tls));
+        for count in [1, targets.len()] {
+            let clients = checker.build_pinned_probe_clients(&tls, &targets[..count]);
+            assert_eq!(clients.iter().flatten().count(), count);
+        }
+
+        write_ca();
+        let rotated = checker.pinned_probe_sources(&tls);
+        assert!(rotated.1[0].is_some() && before != rotated);
+
+        std::fs::remove_file(&ca_path).expect("remove CA");
+        assert!(rotated != checker.pinned_probe_sources(&tls));
+        let clients = checker.build_pinned_probe_clients(&tls, &targets);
+        assert_eq!(clients.len(), targets.len());
+        assert!(clients.iter().all(Option::is_none), "fails closed");
     }
 
     /// A pinned (SNI-override) probe client must be HTTP/1.1-only.
