@@ -161,9 +161,11 @@ paths:
   (`SHARED_STATES`, `SHARED_LOCAL_STATES`) whose entries are pruned on insert,
   so retention is bounded by the currently configured policies plus in-flight
   holders. Every `local_cache` mutation in `request_deduplication` must update
-  its `ExpiryIndex` under the same shard lock (`insert_indexed` /
+  the key's `ExpiryIndex` stripe under the same shard lock (`insert_indexed` /
   `replace_indexed` / `remove_indexed`): cleanup finds expired entries only
-  through it. The six local rate limiters (`rate_limiting`, `ai_rate_limiter`,
+  through it. Lock order is accounting, cache shard, index stripe; never take
+  another lock while holding a stripe. The six local rate limiters
+  (`rate_limiting`, `ai_rate_limiter`,
   `graphql`, `grpc_method_router`, `ws_rate_limiting`, `udp_rate_limiting`) use
   the same weak-registry pattern inside `RateLimitBackend`
   (`SharedLocalLimiterState` / `LocalLimiterRegistry` in
