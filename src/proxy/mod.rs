@@ -57629,15 +57629,17 @@ async fn proxy_to_backend(
         return backend_dispatch_response(resp, body_bytes, backend_admission_permits);
     }
 
-    // Set when a backend TLS SNI override could not take the direct-H2 pool and
-    // must instead be honored on the reqwest/HTTP-1.1 path. Carries the
-    // target-pinned, ALPN-restricted effective proxy the pool must key and build
-    // on, plus the backend URL whose authority is the overridden TLS server name.
-    // See `backend_tls_sni_reqwest_dial`.
+    // The target-effective connection proxy the HTTPS block below resolved, for
+    // the HTTP/1.1 dispatch it fell through to. A `Cow` handed over by value, so
+    // neither fallback clones a second `Proxy` per request.
     //
-    // A `Cow` so the direct-H2 block below can hand over the target-effective
-    // proxy it ALREADY owns instead of cloning a second one per request.
-    let mut sni_reqwest_dial: Option<(std::borrow::Cow<'_, Proxy>, String)> = None;
+    // `Some(url)` when a backend TLS SNI override could not take the direct-H2
+    // pool and must instead be honored on the reqwest/HTTP-1.1 path: the proxy
+    // is then the target-pinned, ALPN-restricted one the pool must key and build
+    // on, and the URL's authority is the overridden TLS server name (see
+    // `backend_tls_sni_reqwest_dial`). `None` leaves the proxy to the direct
+    // HTTP/1.1 pool alone; reqwest never dials on it.
+    let mut https_connection_proxy: Option<(std::borrow::Cow<'_, Proxy>, Option<String>)> = None;
     // Keep this request's ALPN result even when the registry has no entry to
     // downgrade yet. The reqwest fallback still needs explicit H1 framing.
     let mut reqwest_negotiated_http1 = false;
@@ -58043,13 +58045,16 @@ async fn proxy_to_backend(
         // it is owned (the load-balanced case), so the reqwest SNI fallback adds
         // no second full `Proxy` clone to the request path. Last statement in the
         // block so the `direct_h2_proxy` borrow has ended.
-        if let Some(dial) = sni_dial {
-            sni_reqwest_dial = Some(apply_backend_tls_sni_reqwest_dial(
-                direct_h2_effective_proxy,
-                dial,
-            ));
-        }
+        https_connection_proxy = Some(match sni_dial {
+            Some(dial) => {
+                let (sni_proxy, sni_url) =
+                    apply_backend_tls_sni_reqwest_dial(direct_h2_effective_proxy, dial);
+                (sni_proxy, Some(sni_url))
+            }
+            None => (direct_h2_effective_proxy, None),
+        });
     }
+    let sni_dial_required = matches!(&https_connection_proxy, Some((_, Some(_))));
 
     // hyper-util bypasses reqwest's custom resolver for URL-literal hosts. A
     // differing (or invalid) dns_override would therefore be reported in
@@ -58062,7 +58067,7 @@ async fn proxy_to_backend(
     // `validate_backend_tls_sni` guarantees is a DNS hostname and never an IP
     // literal, so the resolver IS consulted and the pinned address IS what the
     // socket dials.
-    if sni_reqwest_dial.is_none()
+    if !sni_dial_required
         && let Some(conflict) = reqwest_dns_override_literal_conflict(effective_host, proxy)
     {
         warn_reqwest_dns_override_literal_conflict(proxy, effective_host, conflict);
@@ -58084,7 +58089,7 @@ async fn proxy_to_backend(
     // the size-limited adapter rather than being replaced by an empty one.
     let direct_h1_has_body =
         dispatch_request_body_may_be_present(method, &headers, &client_request_body);
-    if sni_reqwest_dial.is_none()
+    if !sni_dial_required
         && direct_h1_dispatch_eligible(
             state,
             proxy,
@@ -58095,11 +58100,15 @@ async fn proxy_to_backend(
             request_body_prepared,
         )
     {
+        let resolved_connection_proxy = https_connection_proxy
+            .as_ref()
+            .map(|(connection_proxy, _)| connection_proxy.as_ref());
         let mut dispatch_slot = std::pin::pin!(None);
         return construct_proxy_future_in(dispatch_slot.as_mut(), || {
             proxy_to_backend_direct_h1(
                 state,
                 proxy,
+                resolved_connection_proxy,
                 upstream_target,
                 backend_url,
                 method,
@@ -58129,9 +58138,13 @@ async fn proxy_to_backend(
         })
         .await;
     }
-    let (dial_proxy, dial_url): (&Proxy, &str) = match sni_reqwest_dial.as_ref() {
-        Some((sni_proxy, sni_url)) => (sni_proxy.as_ref(), sni_url.as_str()),
-        None => (proxy, backend_url),
+    if !sni_dial_required {
+        // Only the direct HTTP/1.1 pool dials on it; free it before the send.
+        https_connection_proxy = None;
+    }
+    let (dial_proxy, dial_url): (&Proxy, &str) = match https_connection_proxy.as_ref() {
+        Some((sni_proxy, Some(sni_url))) => (sni_proxy.as_ref(), sni_url.as_str()),
+        _ => (proxy, backend_url),
     };
 
     // Get client from connection pool for HTTP/1.1 and HTTP/2.
@@ -58310,7 +58323,7 @@ async fn proxy_to_backend(
     // when preservation is disabled, `effective_host`. Hyper-util keeps that
     // value. The backend must never see the TLS server name merely because it
     // was used for SNI.
-    if sni_reqwest_dial.is_some() && !headers.contains_key("host") {
+    if sni_dial_required && !headers.contains_key("host") {
         let outbound_host = outbound_host_header_value(
             effective_host,
             effective_port,
@@ -60160,6 +60173,9 @@ async fn direct_h1_bounded_checkout<H: RequestHeaderLookup + ?Sized>(
 async fn proxy_to_backend_direct_h1(
     state: &ProxyState,
     proxy: &Proxy,
+    // `resolve_backend_connection_proxy_for_target(proxy, upstream_target)`
+    // when the caller already resolved it; `None` resolves it here.
+    resolved_connection_proxy: Option<&Proxy>,
     upstream_target: Option<&UpstreamTarget>,
     backend_url: &str,
     method: &str,
@@ -60581,7 +60597,11 @@ async fn proxy_to_backend_direct_h1(
     let mut unpumped_upload_release =
         upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     // ── Connection checkout ───────────────────────────────────────────────
-    let conn_effective_proxy = resolve_backend_connection_proxy_for_target(proxy, upstream_target);
+    // Dial identity only: request policy keeps reading `proxy`.
+    let conn_effective_proxy = match resolved_connection_proxy {
+        Some(resolved) => std::borrow::Cow::Borrowed(resolved),
+        None => resolve_backend_connection_proxy_for_target(proxy, upstream_target),
+    };
     let conn_proxy = conn_effective_proxy.as_ref();
     let tls = conn_proxy.dispatch_kind.is_tls_backend();
     // Same budgets as the reqwest send: the operator connect timeout bounds
