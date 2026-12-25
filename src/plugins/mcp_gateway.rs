@@ -1544,6 +1544,8 @@ impl McpSessionPrincipal {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum McpSessionQuotaKey {
     Principal(McpSessionPrincipal),
+    /// Anonymous sessions are isolated for quota accounting by their /64
+    /// source prefix. This key never participates in session reuse checks.
     Anonymous(String),
 }
 
@@ -1564,7 +1566,9 @@ enum McpSessionQuotaKey {
 #[derive(Default)]
 struct McpSessionIndex {
     sessions: HashMap<Arc<str>, McpIndexedSession>,
-    by_quota_key: HashMap<McpSessionQuotaKey, HashSet<Arc<str>>>,
+    /// Ordered sets, not hash sets, so a key that filled its quota and shrank
+    /// again does not keep the memory of its largest size.
+    by_quota_key: HashMap<McpSessionQuotaKey, BTreeSet<Arc<str>>>,
     /// Ordered by `McpIndexedSession::seen`; one entry per session.
     by_seen: BTreeSet<(Instant, Arc<str>)>,
 }
@@ -1621,7 +1625,7 @@ impl McpSessionIndex {
 
     /// At least the number of sessions `quota_key` has in the store.
     fn owned_count(&self, quota_key: &McpSessionQuotaKey) -> usize {
-        self.by_quota_key.get(quota_key).map_or(0, HashSet::len)
+        self.by_quota_key.get(quota_key).map_or(0, BTreeSet::len)
     }
 
     fn owned(&self, quota_key: &McpSessionQuotaKey) -> Vec<Arc<str>> {
@@ -1654,9 +1658,6 @@ struct DownstreamMcpSession {
     /// Principal that created this session, or `None` when the request carried
     /// no authenticated principal (deployments with no authentication plugin).
     principal: Option<McpSessionPrincipal>,
-    /// Anonymous sessions are isolated for quota accounting by their /64
-    /// source prefix. This key never participates in session reuse checks.
-    quota_key: McpSessionQuotaKey,
     upstream_sessions: HashMap<String, UpstreamMcpSession>,
     catalog: Arc<RwLock<McpCatalog>>,
     // Per-session catalog refresh lock: serializes discovery for *this* session's
@@ -3088,7 +3089,7 @@ impl McpGateway {
                 // two.
                 lock_session_index(&self.session_index).insert(
                     &downstream_session_id,
-                    quota_key.clone(),
+                    quota_key,
                     last_seen,
                 );
                 self.session_store.insert(
@@ -3098,7 +3099,6 @@ impl McpGateway {
                         client_info,
                         client_capabilities,
                         principal,
-                        quota_key,
                         upstream_sessions,
                         catalog: Arc::clone(&catalog),
                         catalog_refresh_lock: Arc::new(Mutex::new(())),
@@ -7903,7 +7903,7 @@ impl McpGateway {
     pub fn check_session_index_for_tests(&self) -> Result<usize, String> {
         let index = lock_session_index(&self.session_index);
         let stored = self.session_store.len();
-        let owned: usize = index.by_quota_key.values().map(HashSet::len).sum();
+        let owned: usize = index.by_quota_key.values().map(BTreeSet::len).sum();
         if [index.sessions.len(), index.by_seen.len(), owned] != [stored; 3] {
             return Err(format!(
                 "{stored} stored, {} indexed, {} scheduled, {owned} owned",
@@ -7917,10 +7917,15 @@ impl McpGateway {
                 .sessions
                 .get(&id)
                 .ok_or("a stored session is not indexed")?;
-            if indexed.quota_key != entry.quota_key
+            let same_owner = match (&indexed.quota_key, &entry.principal) {
+                (McpSessionQuotaKey::Principal(owner), Some(principal)) => owner == principal,
+                (McpSessionQuotaKey::Anonymous(_), None) => true,
+                _ => false,
+            };
+            if !same_owner
                 || !index
                     .by_quota_key
-                    .get(&entry.quota_key)
+                    .get(&indexed.quota_key)
                     .is_some_and(|owned| owned.contains(&id))
             {
                 return Err("a session is indexed under another quota key".to_string());
