@@ -2104,6 +2104,12 @@ pub struct BackendTlsConfig {
     /// Never accepted from or emitted to config.
     #[serde(skip)]
     pub suppress_global_client_identity: bool,
+    /// Runtime-only cache of the pool-key components of inline PEM material.
+    /// It checks the material on every use, so it never needs a reset; set it
+    /// to `Default::default()` in a full literal. Not part of the
+    /// configuration's identity.
+    #[serde(skip)]
+    pub inline_key_components: crate::tls::source::InlineKeyComponents,
 }
 
 impl BackendTlsConfig {
@@ -2119,6 +2125,7 @@ impl BackendTlsConfig {
             san_allow_list_key_digest: None,
             tls_refused: false,
             suppress_global_client_identity: false,
+            inline_key_components: Default::default(),
         }
     }
 
@@ -2188,6 +2195,7 @@ impl BackendTlsConfig {
             san_allow_list_key_digest: digest,
             tls_refused: upstream.backend_tls_refused,
             suppress_global_client_identity: false,
+            inline_key_components: Default::default(),
         }
     }
 
@@ -2203,6 +2211,7 @@ impl BackendTlsConfig {
             san_allow_list_key_digest: None,
             tls_refused: false,
             suppress_global_client_identity: false,
+            inline_key_components: Default::default(),
         }
     }
 

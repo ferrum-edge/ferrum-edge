@@ -78354,6 +78354,7 @@ mod tests {
             san_allow_list_key_digest: None,
             tls_refused: false,
             suppress_global_client_identity: false,
+            inline_key_components: Default::default(),
         };
 
         let sources = collect_backend_tls_watched_sources(&config, &env_config);
@@ -78399,6 +78400,7 @@ mod tests {
                 san_allow_list_key_digest: None,
                 tls_refused: false,
                 suppress_global_client_identity: false,
+                inline_key_components: Default::default(),
             })
         }
         let env_config = EnvConfig::default();
@@ -83604,6 +83606,7 @@ mod tests {
             san_allow_list_key_digest: None,
             tls_refused: false,
             suppress_global_client_identity: false,
+            inline_key_components: Default::default(),
         };
 
         let now = crate::time_compat::UtcTimestamp::now();
