@@ -8586,7 +8586,7 @@ async fn handle_h3_request(
                 .get("origin")
                 .map(String::as_str)
                 .unwrap_or("");
-            if !crate::proxy::websocket_origin_allowed(&proxy.allowed_ws_origins, origin) {
+            if !epoch.route_table.websocket_origin_allowed(&proxy, origin) {
                 warn!(
                     "H3 WebSocket upgrade rejected: Origin '{}' not in allowed_ws_origins for proxy {}",
                     origin, proxy.id

@@ -158,6 +158,7 @@ pub mod udp_proxy;
 pub mod unix_backend;
 pub mod unix_backend_pool;
 pub mod upload_pump;
+pub mod websocket_origin;
 pub mod ws_permessage_deflate;
 
 use crate::plugins::utils::log_sampling::warn_sampled;
@@ -260,6 +261,7 @@ use self::hbone_pool::{HboneConnectionPool, HbonePoolError};
 use self::http2_pool::Http2ConnectionPool;
 use self::mesh_egress_observability::{MeshAttempt, annotate_mesh_attempt};
 use self::response_buffer_budget::charge_covers;
+pub use self::websocket_origin::websocket_origin_allowed;
 
 /// Static empty HashMap used by rejection responses to avoid allocating a new
 /// HashMap on every error path. ~20+ rejection sites in the proxy handler pass
@@ -3913,72 +3915,6 @@ pub(crate) fn is_transient_capability_probe_failure(class: retry::ErrorClass) ->
 /// (documented in `openapi.yaml` / `docs/admin_api.md`).
 fn h3_probe_failure_error(previous: Option<ProtocolSupport>, message: String) -> Option<String> {
     matches!(previous, Some(ProtocolSupport::Supported)).then_some(message)
-}
-
-pub fn websocket_origin_allowed(allowed_origins: &[String], origin: &str) -> bool {
-    allowed_origins
-        .iter()
-        .any(|allowed| websocket_origin_matches(allowed, origin))
-}
-
-fn websocket_origin_matches(allowed: &str, origin: &str) -> bool {
-    // Opaque origins from unrelated sandboxed and local documents all serialize
-    // as `null`, so treating it as a trusted literal would defeat CSWSH isolation.
-    // Keep this runtime guard for configurations loaded through legacy paths that
-    // warn instead of applying admission validation.
-    if allowed.trim().eq_ignore_ascii_case("null") {
-        return false;
-    }
-
-    if allowed.eq_ignore_ascii_case(origin) {
-        return true;
-    }
-
-    match (
-        normalized_websocket_origin(allowed),
-        normalized_websocket_origin(origin),
-    ) {
-        (Some(allowed), Some(origin)) => allowed.eq_ignore_ascii_case(&origin),
-        _ => false,
-    }
-}
-
-fn normalized_websocket_origin(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
-    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
-        return None;
-    }
-    // RFC 6454 serialized origins are scheme://host[:port] and never carry
-    // userinfo. Fail closed on credentials so an Origin like
-    // `https://attacker@good.example` is not normalized down to the
-    // allow-listed `https://good.example` and waved through admission.
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let default_port = match parsed.scheme() {
-        "http" | "ws" => 80,
-        "https" | "wss" => 443,
-        _ => return None,
-    };
-    let host = parsed.host_str()?;
-
-    let mut normalized = String::with_capacity(raw.len());
-    normalized.push_str(&parsed.scheme().to_ascii_lowercase());
-    normalized.push_str("://");
-    if host.contains(':') && !host.starts_with('[') {
-        normalized.push('[');
-        normalized.push_str(&host.to_ascii_lowercase());
-        normalized.push(']');
-    } else {
-        normalized.push_str(&host.to_ascii_lowercase());
-    }
-    if let Some(port) = parsed.port()
-        && port != default_port
-    {
-        normalized.push(':');
-        normalized.push_str(&port.to_string());
-    }
-    Some(normalized)
 }
 
 /// Is this H3 backend response the kind that should downgrade the cached
@@ -44743,7 +44679,7 @@ async fn handle_proxy_request_inner(
         // When allowed_ws_origins is non-empty, reject upgrades from unlisted origins.
         if !proxy.allowed_ws_origins.is_empty() {
             let origin = ctx.headers.get("origin").map(|s| s.as_str()).unwrap_or("");
-            if !websocket_origin_allowed(&proxy.allowed_ws_origins, origin) {
+            if !epoch.route_table.websocket_origin_allowed(&proxy, origin) {
                 warn!(
                     "WebSocket upgrade rejected: Origin '{}' not in allowed_ws_origins for proxy {}",
                     origin, proxy.id
