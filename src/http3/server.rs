@@ -11956,6 +11956,11 @@ async fn handle_h3_request(
                     "Retrying backend request (HTTP/3 frontend)"
                 );
 
+                // Breaker and admission both let this attempt through, so
+                // nothing can fall back to the previous response any more:
+                // release its buffered bytes before awaiting the replacement.
+                result.release_payload();
+
                 // Count this attempt against the target it dials. The new
                 // lease is taken before the previous attempt's drops, so a
                 // rotation moves the count to the new target without a gap.
@@ -20084,6 +20089,17 @@ struct H3BufferedDispatchResult {
     /// spent before dispatch is neither a possibly-executed request nor a
     /// connection failure.
     handoff: H3AttemptHandoff,
+}
+
+impl H3BufferedDispatchResult {
+    /// Drop the body, headers and trailers of an attempt a committed retry
+    /// replaces. The outcome fields stay readable. The H3 counterpart of
+    /// [`crate::retry::BackendResponse::release_payload`].
+    fn release_payload(&mut self) {
+        self.body = Bytes::new();
+        self.headers = HashMap::new();
+        self.trailers = None;
+    }
 }
 
 /// The buffered result for a backend attempt that a matched route rule's

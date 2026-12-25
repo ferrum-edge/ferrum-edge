@@ -50506,6 +50506,16 @@ async fn handle_proxy_request_inner(
                 "Retrying backend request"
             );
 
+            // Breaker and admission both let this attempt through, so nothing
+            // can fall back to the previous response any more. Release what it
+            // holds before the dispatch below: a direct-H1 streaming response's
+            // connection lease (with its deferred header-map flag, which the
+            // retry response must not inherit), then its body, headers and
+            // trailers. Its status and error class stay readable.
+            direct_pooled_backend_lease = None;
+            response_headers_deferred = false;
+            result.release_payload();
+
             // Replay the original request body on retry. On connection failures
             // the body was never sent, so replaying is correct and safe.
             //
@@ -50640,11 +50650,6 @@ async fn handle_proxy_request_inner(
             // the deadline. A total-deadline expiry then stops the retry
             // planner at the loop guard; a per-attempt budget expiry is an
             // ordinary backend-timeout `504` the retry policy may retry.
-            // Replacing `result` discards any previous direct-H1 streaming
-            // response: drop its connection lease and clear its deferred
-            // header-map flag so the retry response cannot inherit them.
-            direct_pooled_backend_lease = None;
-            response_headers_deferred = false;
             result = match attempt_result {
                 Ok(response) => response,
                 Err(expiry) => {
