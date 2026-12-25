@@ -1120,11 +1120,15 @@ where
 /// pair, keyed by stable policy identity.
 ///
 /// Entries are `Weak`, so a limiter survives only while a plugin instance still
-/// owns it. Every resolution prunes dead entries first, which bounds retention
-/// to the currently configured policies plus any retired semantic generation
-/// whose instance is still installed in a live plugin-cache generation. A
-/// removed policy therefore becomes reclaimable as soon as its last instance is
-/// dropped — nothing here keeps a strong reference.
+/// owns it. A removed policy's counters are therefore freed as soon as its last
+/// instance is dropped — nothing here keeps a strong reference.
+///
+/// What outlives a dropped limiter is only its dead `Weak` entry. A resolution
+/// always prunes the identity it resolves, and one resolution in every
+/// `live + 1` sweeps every identity, where `live` is what the previous sweep
+/// retained. Dead entries of identities nobody resolves again are thus bounded
+/// by that count and always reclaimed by later resolutions, while a reload of N
+/// policies does O(N) liveness checks rather than N sweeps of N entries.
 ///
 /// The lock is taken at plugin construction/reload only. The request path holds
 /// the resolved `Arc` and never touches this map.
@@ -1136,11 +1140,77 @@ where
     K: Eq + Hash,
     A: RateLimitAlgorithm,
 {
-    /// Policy identity -> every still-live semantic generation for it, as
+    generations: OnceLock<Mutex<RegisteredGenerations<K, A>>>,
+}
+
+/// The state behind [`LocalLimiterRegistry`]'s lock.
+struct RegisteredGenerations<K, A>
+where
+    K: Eq + Hash,
+    A: RateLimitAlgorithm,
+{
+    /// Policy identity -> every retained semantic generation for it, as
     /// `(compatibility fingerprint, weak limiter)`.
     #[allow(clippy::type_complexity)]
     // the shape is the contract; naming it needs a bounded alias
-    generations: OnceLock<Mutex<HashMap<String, Vec<(String, Weak<LocalLimiter<K, A>>)>>>>,
+    by_identity: HashMap<String, Vec<(String, Weak<LocalLimiter<K, A>>)>>,
+    /// Resolutions left that prune only their own identity before the next one
+    /// sweeps them all.
+    resolutions_until_sweep: usize,
+    /// `Weak` liveness checks performed while pruning.
+    #[cfg(test)]
+    liveness_checks: usize,
+}
+
+impl<K, A> RegisteredGenerations<K, A>
+where
+    K: Eq + Hash,
+    A: RateLimitAlgorithm,
+{
+    fn new() -> Self {
+        Self {
+            by_identity: HashMap::new(),
+            resolutions_until_sweep: 0,
+            #[cfg(test)]
+            liveness_checks: 0,
+        }
+    }
+
+    /// Prune ahead of resolving `identity`. That identity never holds a dead
+    /// generation afterwards; the others are swept once the budget runs out.
+    fn prune_for_resolution(&mut self, identity: &str) {
+        if self.resolutions_until_sweep == 0 {
+            self.sweep();
+            return;
+        }
+        self.resolutions_until_sweep -= 1;
+        if let Some(entries) = self.by_identity.get_mut(identity) {
+            #[cfg(test)]
+            {
+                self.liveness_checks += entries.len();
+            }
+            entries.retain(|(_, weak)| weak.strong_count() > 0);
+            if entries.is_empty() {
+                self.by_identity.remove(identity);
+            }
+        }
+    }
+
+    /// Drop every generation whose limiter has no live owner, and every
+    /// identity left with none.
+    fn sweep(&mut self) {
+        #[cfg(test)]
+        {
+            self.liveness_checks += self.by_identity.values().map(Vec::len).sum::<usize>();
+        }
+        let mut live = 0;
+        self.by_identity.retain(|_, entries| {
+            entries.retain(|(_, weak)| weak.strong_count() > 0);
+            live += entries.len();
+            !entries.is_empty()
+        });
+        self.resolutions_until_sweep = live;
+    }
 }
 
 impl<K, A> LocalLimiterRegistry<K, A>
@@ -1154,12 +1224,9 @@ where
         }
     }
 
-    #[allow(clippy::type_complexity)] // mirrors the `generations` field shape
-    fn locked(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, Vec<(String, Weak<LocalLimiter<K, A>>)>>> {
+    fn locked(&self) -> std::sync::MutexGuard<'_, RegisteredGenerations<K, A>> {
         self.generations
-            .get_or_init(|| Mutex::new(HashMap::new()))
+            .get_or_init(|| Mutex::new(RegisteredGenerations::new()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -1184,8 +1251,8 @@ where
     ) -> Arc<LocalLimiter<K, A>> {
         let identity = local_limiter_policy_identity(namespace, plugin_name, config_id);
         let mut guard = self.locked();
-        prune_dead_generations(&mut guard);
-        if let Some(existing) = guard.get(&identity).and_then(|generations| {
+        guard.prune_for_resolution(&identity);
+        if let Some(existing) = guard.by_identity.get(&identity).and_then(|generations| {
             generations
                 .iter()
                 .find(|(known, _)| *known == fingerprint)
@@ -1194,6 +1261,7 @@ where
             return existing;
         }
         let resets_live_budget = guard
+            .by_identity
             .get(&identity)
             .is_some_and(|generations| !generations.is_empty());
         let limiter = Arc::new(build());
@@ -1206,6 +1274,7 @@ where
             );
         }
         guard
+            .by_identity
             .entry(identity)
             .or_default()
             .push((fingerprint, Arc::downgrade(&limiter)));
@@ -1215,27 +1284,13 @@ where
     /// Number of still-live semantic generations retained for `identity`.
     fn live_generations(&self, identity: &str) -> usize {
         let mut guard = self.locked();
-        prune_dead_generations(&mut guard);
+        guard.sweep();
         guard
+            .by_identity
             .get(identity)
             .map(|generations| generations.len())
             .unwrap_or(0)
     }
-}
-
-/// Drop every generation whose limiter has no live owner, and every identity
-/// left with none.
-#[allow(clippy::type_complexity)] // mirrors the `LocalLimiterRegistry` field shape
-fn prune_dead_generations<K, A>(
-    generations: &mut HashMap<String, Vec<(String, Weak<LocalLimiter<K, A>>)>>,
-) where
-    K: Eq + Hash,
-    A: RateLimitAlgorithm,
-{
-    generations.retain(|_, entries| {
-        entries.retain(|(_, weak)| weak.strong_count() > 0);
-        !entries.is_empty()
-    });
 }
 
 /// A rate-limit algorithm whose local enforcement state can be inherited by a
@@ -5978,5 +6033,117 @@ mod tests {
             "Redis-mode local fallback capacity reads must not scan all shards"
         );
         assert_eq!(backend.tracked_keys_count(), backend.map_len_for_test());
+    }
+
+    type TestRegistry = LocalLimiterRegistry<String, TestAlgorithm>;
+
+    fn resolve_policy(
+        registry: &TestRegistry,
+        config_id: &str,
+        fingerprint: &str,
+    ) -> Arc<LocalLimiter<String, TestAlgorithm>> {
+        registry.resolve(
+            "ferrum",
+            "rate_limiting",
+            config_id,
+            fingerprint.to_string(),
+            || {
+                LocalLimiter::new(
+                    TestAlgorithm {
+                        redis_ok: Arc::new(AtomicBool::new(true)),
+                    },
+                    4,
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn registry_liveness_checks_grow_linearly_with_distinct_policies() {
+        for policies in [256_usize, 1024] {
+            let registry = TestRegistry::new();
+            let resolve_all = || {
+                (0..policies)
+                    .map(|idx| resolve_policy(&registry, &format!("policy-{idx}"), "a"))
+                    .collect::<Vec<_>>()
+            };
+
+            let cold = resolve_all();
+            let cold_checks = registry.locked().liveness_checks;
+            assert!(
+                cold_checks <= 4 * policies,
+                "cold build of {policies} policies made {cold_checks} liveness checks"
+            );
+
+            let rebuilt = resolve_all();
+            let rebuild_checks = registry.locked().liveness_checks - cold_checks;
+            assert!(
+                rebuild_checks <= 4 * policies,
+                "rebuild of {policies} policies made {rebuild_checks} liveness checks"
+            );
+            assert!(
+                cold.iter()
+                    .zip(&rebuilt)
+                    .all(|(old, new)| Arc::ptr_eq(old, new)),
+                "a compatible rebuild must inherit every live limiter"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_bounds_and_reclaims_generations_of_identities_never_resolved_again() {
+        const LIVE: usize = 8;
+        let registry = TestRegistry::new();
+        let live: Vec<_> = (0..LIVE)
+            .map(|idx| resolve_policy(&registry, &format!("live-{idx}"), "a"))
+            .collect();
+
+        // One-off validation candidates: each identity appears once and is
+        // dropped at once.
+        for idx in 0..1_000 {
+            drop(resolve_policy(&registry, &format!("one-off-{idx}"), "a"));
+            let retained = registry.locked().by_identity.len();
+            assert!(
+                retained <= 2 * LIVE + 1,
+                "{retained} identities retained for {LIVE} live policies"
+            );
+        }
+
+        // Every policy but one disappears from the configuration.
+        let survivor = Arc::clone(&live[0]);
+        drop(live);
+        for _ in 0..=(2 * LIVE + 1) {
+            assert!(Arc::ptr_eq(
+                &survivor,
+                &resolve_policy(&registry, "live-0", "a")
+            ));
+        }
+        assert_eq!(
+            registry.locked().by_identity.len(),
+            1,
+            "identities nobody resolves again must still be released"
+        );
+    }
+
+    #[test]
+    fn registry_prunes_the_resolved_identity_without_waiting_for_a_sweep() {
+        let registry = TestRegistry::new();
+        let _others: Vec<_> = (0..64)
+            .map(|idx| resolve_policy(&registry, &format!("other-{idx}"), "a"))
+            .collect();
+        registry.locked().sweep();
+
+        for generation in 0..32 {
+            let limiter = resolve_policy(&registry, "churned", &format!("g{generation}"));
+            let guard = registry.locked();
+            let identity = local_limiter_policy_identity("ferrum", "rate_limiting", "churned");
+            assert_eq!(
+                guard.by_identity.get(&identity).map(Vec::len),
+                Some(1),
+                "a discarded generation must not outlive the next resolution of its identity"
+            );
+            drop(guard);
+            drop(limiter);
+        }
     }
 }
