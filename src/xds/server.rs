@@ -24,7 +24,7 @@ use super::proto::{
     ControlPlane, DeltaDiscoveryRequest, DeltaDiscoveryResponse, DiscoveryRequest,
     DiscoveryResponse,
 };
-use super::snapshot::{XdsConfigFingerprint, XdsSnapshot, XdsSnapshotCache};
+use super::snapshot::{XdsConfigFingerprint, XdsResource, XdsSnapshot, XdsSnapshotCache};
 use super::translator::{translate_mesh_slice_to_snapshot, xds_type_url_log_label};
 use crate::FERRUM_VERSION;
 use crate::config::incremental_apply::apply_incremental_to_config_snapshot;
@@ -180,6 +180,38 @@ fn xds_snapshot_cache_key(state_key: &str, metadata: &XdsStreamNodeMetadata) -> 
         u8::from(*egress_admitted_workload_import),
     ]);
     hex::encode(hasher.finalize())
+}
+
+/// One event that may change an ADS stream's config.
+enum XdsStreamUpdate {
+    /// The stream's namespace was published: rebuild from the shared config.
+    Wake,
+    /// The change itself, for a server without per-namespace broadcasts.
+    Payload(ConfigUpdate),
+}
+
+/// Where one ADS stream learns of config changes.
+enum XdsUpdateReceiver {
+    /// Payload-free wake-ups of the stream's own namespace (issue #8280).
+    Wakes(broadcast::Receiver<()>),
+    Payloads(broadcast::Receiver<ConfigUpdate>),
+}
+
+impl XdsUpdateReceiver {
+    /// Cancel-safe, like [`broadcast::Receiver::recv`].
+    async fn recv(&mut self) -> Result<XdsStreamUpdate, broadcast::error::RecvError> {
+        match self {
+            Self::Wakes(wakes) => wakes.recv().await.map(|()| XdsStreamUpdate::Wake),
+            Self::Payloads(updates) => updates.recv().await.map(XdsStreamUpdate::Payload),
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<XdsStreamUpdate, broadcast::error::TryRecvError> {
+        match self {
+            Self::Wakes(wakes) => wakes.try_recv().map(|()| XdsStreamUpdate::Wake),
+            Self::Payloads(updates) => updates.try_recv().map(XdsStreamUpdate::Payload),
+        }
+    }
 }
 
 /// Envoy ADS implementation for Phase B.
@@ -573,22 +605,25 @@ impl XdsAdsServer {
     fn apply_xds_update_to_stream_config(
         &self,
         stream_config: &mut XdsStreamConfig,
-        update: &ConfigUpdate,
+        update: &XdsStreamUpdate,
         namespace: &str,
         waypoint_name: Option<String>,
         scoping: XdsNodeScoping,
     ) -> bool {
-        if self.namespace_broadcasts.is_some() {
+        let update = match update {
             // Multi-namespace broadcast payloads are ConfigSync-strict on purpose.
-            // xDS needs the mesh request view, so treat the per-namespace event as
-            // a wake-up and rebuild from the current shared config before serializing.
-            return self.refresh_stream_config_from_current(
-                stream_config,
-                namespace,
-                waypoint_name,
-                scoping,
-            );
-        }
+            // xDS needs the mesh request view, so the per-namespace event is only
+            // a wake-up: rebuild from the current shared config before serializing.
+            XdsStreamUpdate::Wake => {
+                return self.refresh_stream_config_from_current(
+                    stream_config,
+                    namespace,
+                    waypoint_name,
+                    scoping,
+                );
+            }
+            XdsStreamUpdate::Payload(update) => update,
+        };
         let previous_fingerprint = stream_config.fingerprint.clone();
         if !stream_config.apply_update(update) {
             return false;
@@ -606,7 +641,7 @@ impl XdsAdsServer {
     fn apply_pre_node_xds_update_to_stream_config(
         &self,
         stream_config: &mut XdsStreamConfig,
-        update: &ConfigUpdate,
+        update: &XdsStreamUpdate,
         namespace: &str,
     ) {
         let _ = self.apply_xds_update_to_stream_config(
@@ -618,11 +653,11 @@ impl XdsAdsServer {
         );
     }
 
-    fn updates_for_namespace(&self, namespace: &str) -> broadcast::Receiver<ConfigUpdate> {
-        self.namespace_broadcasts
-            .as_ref()
-            .map(|broadcasts| broadcasts.sender_for(namespace).subscribe())
-            .unwrap_or_else(|| self.update_tx.subscribe())
+    fn updates_for_namespace(&self, namespace: &str) -> XdsUpdateReceiver {
+        match &self.namespace_broadcasts {
+            Some(broadcasts) => XdsUpdateReceiver::Wakes(broadcasts.subscribe_wakes(namespace)),
+            None => XdsUpdateReceiver::Payloads(self.update_tx.subscribe()),
+        }
     }
 
     fn snapshot_namespace_for_config(&self, config: &GatewayConfig) -> String {
@@ -814,7 +849,6 @@ impl XdsAdsServer {
                     &subscription.resource_names,
                     subscription.wildcard,
                 )
-                .into_iter()
                 .map(|resource| resource.to_any())
                 .collect(),
             canary: false,
@@ -901,7 +935,6 @@ impl XdsAdsServer {
         let previous_resources_by_name =
             previous_resources_indexed(previous, &subscription.type_url);
         let resources: Vec<_> = candidates
-            .into_iter()
             .filter(|resource| {
                 if explicit_wildcard_subscribe
                     || explicit_subscribe_set.contains(resource.name.as_str())
@@ -1435,7 +1468,7 @@ impl XdsAdsServer {
 
     fn catch_up_pending_updates(
         &self,
-        updates: &mut broadcast::Receiver<ConfigUpdate>,
+        updates: &mut XdsUpdateReceiver,
         stream_config: &mut XdsStreamConfig,
         namespace: &str,
         waypoint_name: Option<String>,
@@ -2516,7 +2549,7 @@ fn remember_delta_accepted_snapshot(
 fn previous_resources_indexed<'a>(
     previous: Option<&'a XdsSnapshot>,
     type_url: &str,
-) -> HashMap<&'a str, &'a super::snapshot::XdsResource> {
+) -> HashMap<&'a str, &'a XdsResource> {
     previous
         .map(|prev| {
             prev.resources(type_url)
@@ -2587,7 +2620,7 @@ fn subscription_resources_changed(
         &subscription.resource_names,
         subscription.wildcard,
     );
-    !resources_equal_ignoring_version(&previous_resources, &next_resources)
+    !resources_equal_ignoring_version(previous_resources, next_resources)
 }
 
 fn subscription_change_affects_resources(
@@ -2605,17 +2638,23 @@ fn subscription_change_affects_resources(
     );
     let next_resources =
         snapshot.filtered_resources(&next.type_url, &next.resource_names, next.wildcard);
-    !resources_equal_ignoring_version(&previous_resources, &next_resources)
+    !resources_equal_ignoring_version(previous_resources, next_resources)
 }
 
-fn resources_equal_ignoring_version(
-    left: &[super::snapshot::XdsResource],
-    right: &[super::snapshot::XdsResource],
+fn resources_equal_ignoring_version<'a>(
+    left: impl IntoIterator<Item = &'a XdsResource>,
+    right: impl IntoIterator<Item = &'a XdsResource>,
 ) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| {
-            left.name == right.name && left.type_url == right.type_url && left.value == right.value
-        })
+    fn content(resource: &XdsResource) -> (&str, &str, &[u8]) {
+        (
+            resource.name.as_str(),
+            resource.type_url.as_str(),
+            resource.value.as_slice(),
+        )
+    }
+    left.into_iter()
+        .map(content)
+        .eq(right.into_iter().map(content))
 }
 
 fn build_sotw_subscription(
@@ -3570,24 +3609,183 @@ mod tests {
             .with_namespace_broadcasts(broadcasts.clone());
         let mut tenant_a_updates = server.updates_for_namespace("tenant-a");
         let mut tenant_b_updates = server.updates_for_namespace("tenant-b");
-        let update = full_config_update(&gateway_config_with_service(false, 1));
 
-        broadcasts
-            .sender_for("tenant-b")
-            .send(update.clone())
-            .expect("tenant-b update should broadcast");
+        publish_namespace(&broadcasts, "tenant-b");
 
         assert!(matches!(
             tenant_a_updates.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
-        assert_eq!(
-            tenant_b_updates
-                .try_recv()
-                .expect("tenant-b update should arrive")
-                .version,
-            update.version
+        assert!(matches!(
+            tenant_b_updates.try_recv(),
+            Ok(XdsStreamUpdate::Wake)
+        ));
+        assert!(matches!(
+            tenant_b_updates.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    fn publish_namespace(broadcasts: &NamespaceBroadcasts, namespace: &str) {
+        CpGrpcServer::broadcast_namespace_update(
+            broadcasts,
+            namespace,
+            &gateway_config_with_service(false, 1),
+            &crate::grpc::cp_server::DpNodeRegistry::new(),
+            &CpScope::All,
         );
+    }
+
+    /// Issue #8280: ADS streams never hold a receiver of the serialized
+    /// payload, whatever kind of update is published, while a ConfigSync
+    /// subscriber of the namespace still gets every payload.
+    #[test]
+    fn xds_streams_wake_without_receiving_the_configsync_payload() {
+        let broadcasts = Arc::new(NamespaceBroadcasts::new(4));
+        let server = test_server(gateway_config_with_service(true, 0))
+            .with_namespace_broadcasts(broadcasts.clone());
+        let mut ads: Vec<_> = (0..100)
+            .map(|_| server.updates_for_namespace("tenant-a"))
+            .collect();
+        let payloads = broadcasts.sender_for("tenant-a");
+        assert_eq!(payloads.receiver_count(), 0);
+        let mut dp = payloads.subscribe();
+
+        publish_namespace(&broadcasts, "tenant-a");
+        CpGrpcServer::broadcast_namespace_delta(
+            &broadcasts,
+            "tenant-a",
+            &empty_delta(2),
+            "v2",
+            &crate::grpc::cp_server::DpNodeRegistry::new(),
+            // A trust-only change wakes ADS like any other publication.
+            crate::config::gateway_trust::GatewayTrustPublication::Clear,
+            &CpScope::All,
+        );
+
+        for updates in &mut ads {
+            assert!(matches!(updates.try_recv(), Ok(XdsStreamUpdate::Wake)));
+            assert!(matches!(updates.try_recv(), Ok(XdsStreamUpdate::Wake)));
+            assert!(matches!(
+                updates.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+        }
+        assert_eq!(dp.try_recv().expect("full snapshot").update_type, 0);
+        assert_eq!(dp.try_recv().expect("delta").update_type, 1);
+    }
+
+    /// A stream that fell behind the wake-ups is told so, and catching up
+    /// leaves it on the current shared config.
+    #[test]
+    fn xds_lagged_wakes_recover_the_current_config() {
+        let broadcasts = Arc::new(NamespaceBroadcasts::new(2));
+        let server = test_server(gateway_config_with_named_service("old", 0))
+            .with_namespace_broadcasts(broadcasts.clone());
+        let mut updates = server.updates_for_namespace("default");
+        let mut stream_config = XdsStreamConfig::new(server.filter_config_for_xds_request(
+            &server.config.load_full(),
+            "default",
+            None,
+            XdsNodeScoping::default(),
+        ));
+        server
+            .config
+            .store(Arc::new(gateway_config_with_named_service("new", 1)));
+        for _ in 0..5 {
+            publish_namespace(&broadcasts, "default");
+        }
+
+        server.catch_up_pending_updates(
+            &mut updates,
+            &mut stream_config,
+            "default",
+            None,
+            XdsNodeScoping::default(),
+        );
+
+        let snapshot = server.snapshot_for_stream_config("node-a", &stream_config);
+        assert_eq!(
+            snapshot_cluster_names(&snapshot),
+            vec!["cluster/default/new/8080".to_string()]
+        );
+        assert!(matches!(
+            updates.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+
+    /// Issue #8275: the change checks read borrowed resources, compare name,
+    /// type and bytes in order, and ignore a version-only change.
+    #[test]
+    fn xds_change_checks_compare_borrowed_content() {
+        const TYPE_URL: &str = "type.googleapis.com/test";
+        let snapshot = |version: &str, resources: &[(&str, &[u8])]| {
+            XdsSnapshot::new(
+                "node-a".to_string(),
+                version.to_string(),
+                resources
+                    .iter()
+                    .map(|(name, value)| XdsResource {
+                        name: name.to_string(),
+                        type_url: TYPE_URL.to_string(),
+                        version: version.to_string(),
+                        value: value.to_vec(),
+                    })
+                    .collect(),
+            )
+        };
+        let subscription = |names: &[&str], wildcard: bool| XdsSubscription {
+            node_id: "node-a".to_string(),
+            type_url: TYPE_URL.to_string(),
+            resource_names: names.iter().map(|name| name.to_string()).collect(),
+            wildcard,
+        };
+        let base = snapshot("v1", &[("a", b"1"), ("b", b"2"), ("c", b"3")]);
+
+        // Selection keeps snapshot order and hands out the snapshot's own bytes.
+        let names = ["c".to_string(), "a".to_string()];
+        let selected: Vec<_> = base.filtered_resources(TYPE_URL, &names, false).collect();
+        let stored = base.resources(TYPE_URL);
+        assert_eq!(selected.len(), 2);
+        assert!(std::ptr::eq(selected[0], &stored[0]));
+        assert!(std::ptr::eq(selected[1], &stored[2]));
+        // An empty selection has nothing left to scan, not just no match.
+        let empty = base.filtered_resources(TYPE_URL, &[], false);
+        assert_eq!(empty.size_hint(), (0, Some(0)));
+        assert_eq!(empty.count(), 0);
+        assert_eq!(base.filtered_resources(TYPE_URL, &[], true).count(), 3);
+
+        let changed = |next: &XdsSnapshot, names: &[&str], wildcard: bool| {
+            subscription_resources_changed(Some(&base), next, &subscription(names, wildcard))
+        };
+        let version_only = snapshot("v2", &[("a", b"1"), ("b", b"2"), ("c", b"3")]);
+        assert!(!changed(&version_only, &[], true));
+        let one_changed = snapshot("v2", &[("a", b"1"), ("b", b"x"), ("c", b"3")]);
+        assert!(changed(&one_changed, &[], true));
+        assert!(changed(&one_changed, &["b"], false));
+        assert!(!changed(&one_changed, &["a", "c"], false));
+        // A removal at the end leaves every remaining pair equal.
+        let removed = snapshot("v2", &[("a", b"1"), ("b", b"2")]);
+        assert!(changed(&removed, &[], true));
+        assert!(changed(&removed, &["c"], false));
+        assert!(!changed(&removed, &["a"], false));
+        assert!(subscription_resources_changed(
+            None,
+            &base,
+            &subscription(&[], true)
+        ));
+
+        assert!(!subscription_change_affects_resources(
+            &base,
+            Some(&subscription(&["a", "b", "c"], false)),
+            &subscription(&[], true),
+        ));
+        assert!(subscription_change_affects_resources(
+            &base,
+            Some(&subscription(&["a"], false)),
+            &subscription(&["a", "b"], false),
+        ));
     }
 
     #[test]
@@ -3792,12 +3990,11 @@ mod tests {
         let server = test_server(config.clone())
             .with_namespace_broadcasts(Arc::new(NamespaceBroadcasts::new(4)));
         let strict_payload = CpGrpcServer::filter_config_to_namespace(&config, "infra");
-        let mut stream_config = XdsStreamConfig::new(strict_payload.clone());
-        let update = full_config_update(&strict_payload);
+        let mut stream_config = XdsStreamConfig::new(strict_payload);
 
         assert!(server.apply_xds_update_to_stream_config(
             &mut stream_config,
-            &update,
+            &XdsStreamUpdate::Wake,
             "infra",
             Some("waypoint".to_string()),
             XdsNodeScoping::default(),
@@ -4034,7 +4231,7 @@ mod tests {
     fn pending_update_before_first_sotw_request_updates_stream_config() {
         let old_config = gateway_config_with_named_service("old", 0);
         let server = test_server(old_config.clone());
-        let mut updates = server.update_tx.subscribe();
+        let mut updates = server.updates_for_namespace("default");
         let new_config = gateway_config_with_named_service("new", 1);
         server
             .update_tx
@@ -4075,7 +4272,7 @@ mod tests {
         let old_config = gateway_config_with_named_service("old", 0);
         let server = test_server(old_config.clone());
         let new_config = gateway_config_with_named_service("new", 1);
-        let update = full_config_update(&new_config);
+        let update = XdsStreamUpdate::Payload(full_config_update(&new_config));
         let mut stream_config = XdsStreamConfig::new(old_config);
 
         server.apply_pre_node_xds_update_to_stream_config(&mut stream_config, &update, "default");
@@ -4105,7 +4302,7 @@ mod tests {
     fn pending_update_before_first_delta_request_updates_stream_config() {
         let old_config = gateway_config_with_named_service("old", 0);
         let server = test_server(old_config.clone());
-        let mut updates = server.update_tx.subscribe();
+        let mut updates = server.updates_for_namespace("default");
         let new_config = gateway_config_with_named_service("new", 1);
         server
             .update_tx

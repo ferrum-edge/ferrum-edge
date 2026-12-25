@@ -125,6 +125,11 @@ A per-namespace broadcast channel is created the first time a DP subscribes
 to that namespace. Each channel has `FERRUM_CP_BROADCAST_CHANNEL_CAPACITY`
 slots (default 128; tokio rounds the value up to a power of two).
 
+xDS ADS streams do not read that channel's payload. The first ADS subscription
+to a namespace creates a second channel with the same number of slots that only
+wakes them. Its slots hold no configuration, so it does not change the payload
+sizing below. Without ADS subscriptions it does not exist.
+
 Size memory by retained payload bytes, not by `sizeof(ConfigUpdate)`. Each
 retained `ConfigUpdate` owns its heap payload: `config_json` (the serialized
 namespace snapshot or delta), `trust_bundles_json`, and short version
