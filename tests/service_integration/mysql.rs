@@ -654,16 +654,28 @@ async fn mysql_byte_exact_identity_accepts_unicode_and_space_variants() {
         "trailing-space username must collide with the spaced consumer only"
     );
     // The bulk lookup of `POST /batch` compares the same way.
-    let held = [nfc_username, nfd_username, "alice", "alice "].map(str::to_string);
-    let mut values = held.to_vec();
-    values.extend(["ALICE", " alice", "bob"].map(str::to_string));
-    assert_eq!(
-        store
-            .claimed_consumer_identities("ferrum", &values)
-            .await
-            .expect("bulk identity probe"),
-        held.into_iter().collect::<std::collections::HashSet<_>>()
-    );
+    for (value, stored) in [
+        (nfc_username, true),
+        (nfd_username, true),
+        ("alice", true),
+        ("alice ", true),
+        ("ALICE", false),
+        (" alice", false),
+        ("bob", false),
+    ] {
+        assert_eq!(
+            store
+                .any_value_stored(
+                    "ferrum",
+                    ferrum_edge::config::db_backend::UniqueValue::ConsumerIdentity,
+                    &["free".to_string(), value.to_string()],
+                )
+                .await
+                .expect("bulk identity probe"),
+            stored,
+            "{value:?}"
+        );
+    }
 
     let count: i64 = sqlx::query_scalar(
         "SELECT CAST(COUNT(*) AS SIGNED) FROM consumers WHERE namespace = 'ferrum'",

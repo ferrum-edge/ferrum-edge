@@ -62,7 +62,7 @@ use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::config::db_backend::{
     AtomicBatchGraph, BatchConfigWriteMode, DatabaseBackend, FullConfigLoadPurpose,
     LiveApplyTopologyPins, MTLS_DNS_ADMISSION_UNAVAILABLE_MESSAGE, NamespaceResourceCounts,
-    PROXY_ROUTE_CONFLICT_ERROR, PersistedRoute, SnapshotDataIntegrityError,
+    PROXY_ROUTE_CONFLICT_ERROR, RouteKey, SnapshotDataIntegrityError, UniqueValue,
     classify_atomic_clear_verification, is_mtls_dns_admission_unavailable,
     mtls_dns_identity_conflict, tcp_connection_throttle_attachment_conflict,
 };
@@ -11040,6 +11040,16 @@ fn batch_reference_lookup<T>(
 /// one window ends the check without reading the windows after it.
 const BATCH_UNIQUENESS_WINDOW: usize = 500;
 
+/// Persisted upstreams read at once while checking batch proxy references.
+const BATCH_UPSTREAM_READ_SIZE: usize = 20;
+
+/// What batch admission checks on a persisted upstream that a proxy names.
+struct PersistedUpstreamReference {
+    api_spec_id: Option<String>,
+    /// Only the subset names that some batch proxy asks for.
+    subsets: HashSet<String>,
+}
+
 /// The distinct `values`, owned for a bulk read.
 fn distinct_lookup_values<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
     values
@@ -11062,88 +11072,44 @@ fn credential_field_values<'a>(
         .collect()
 }
 
-/// Whether a persisted route in the candidate's `(listen_port, listen_path)`
-/// bucket overlaps its hosts. A host-only candidate without hosts is always
-/// passed on, because the point check rejects it without reading anything.
-fn batch_route_may_conflict(
-    proxy: &Proxy,
-    routes: &HashMap<Option<String>, Vec<PersistedRoute>>,
-) -> bool {
-    if proxy.listen_path.is_none() && proxy.hosts.is_empty() {
-        return true;
-    }
-    routes.get(&proxy.listen_path).is_some_and(|routes| {
-        routes.iter().any(|route| {
-            route.listen_port == proxy.listen_port
-                && crate::config::types::hosts_overlap(&proxy.hosts, &route.hosts)
-        })
-    })
-}
-
 /// Uniqueness checks against already-persisted resources.
 ///
 /// Intra-batch collisions stay on `ValidationPipeline` (HTTP 400). Collisions
 /// with existing rows are the same typed 409s as single-resource admission.
 /// Every lookup carries the namespace predicate in the query (issue #4234).
 ///
-/// Bulk reads find the items that could conflict, and only those run the point
-/// checks, in payload order (issue #8262). The point checks alone decide and
-/// word a conflict, so the first one reported is the one an item-by-item pass
-/// would report.
+/// Items are checked in windows (issue #8262). One round of bulk reads usually
+/// shows that nothing in the window is stored yet. Otherwise, or when such a
+/// read fails, the window runs the point checks in payload order, which alone
+/// decide, word and order the outcome.
 async fn batch_existing_resource_conflict(
     db: &dyn DatabaseBackend,
     namespace: &str,
     batch: &RestorePayload,
 ) -> Result<Option<String>, anyhow::Error> {
     for window in batch.consumers.chunks(BATCH_UNIQUENESS_WINDOW) {
-        let identities = distinct_lookup_values(
-            window
-                .iter()
-                .flat_map(crate::config::store_policy::consumer_identity_values),
-        );
-        let keys = distinct_lookup_values(
-            window
-                .iter()
-                .flat_map(|consumer| credential_field_values(consumer, "keyauth", "key")),
-        );
-        let mtls_identities = distinct_lookup_values(
-            window
-                .iter()
-                .flat_map(|consumer| credential_field_values(consumer, "mtls_auth", "identity")),
-        );
-        let claimed_identities = db
-            .claimed_consumer_identities(namespace, &identities)
-            .await?;
-        let claimed_keys = db.claimed_keyauth_keys(namespace, &keys).await?;
-        let claimed_mtls = db
-            .claimed_mtls_identities(namespace, &mtls_identities)
-            .await?;
+        // A failed bulk read is not an answer: the point checks give it.
+        if !batch_consumers_may_conflict(db, namespace, window)
+            .await
+            .unwrap_or(true)
+        {
+            continue;
+        }
         for consumer in window {
-            if crate::config::store_policy::consumer_identity_values(consumer)
-                .into_iter()
-                .any(|value| claimed_identities.contains(value))
-                && let Some(message) = db
-                    .check_consumer_identity_unique(
-                        namespace,
-                        &consumer.id,
-                        &consumer.username,
-                        consumer.custom_id.as_deref(),
-                        None,
-                    )
-                    .await?
+            if let Some(message) = db
+                .check_consumer_identity_unique(
+                    namespace,
+                    &consumer.id,
+                    &consumer.username,
+                    consumer.custom_id.as_deref(),
+                    None,
+                )
+                .await?
             {
                 return Ok(Some(message));
             }
-            let credential_claimed = credential_field_values(consumer, "keyauth", "key")
-                .into_iter()
-                .any(|key| claimed_keys.contains(key))
-                || credential_field_values(consumer, "mtls_auth", "identity")
-                    .into_iter()
-                    .any(|identity| claimed_mtls.contains(identity));
-            if credential_claimed
-                && let Some(message) =
-                    crud::check_consumer_credential_uniqueness(db, namespace, consumer, None)
-                        .await?
+            if let Some(message) =
+                crud::check_consumer_credential_uniqueness(db, namespace, consumer, None).await?
             {
                 return Ok(Some(message));
             }
@@ -11151,8 +11117,44 @@ async fn batch_existing_resource_conflict(
     }
 
     for window in batch.proxies.chunks(BATCH_UNIQUENESS_WINDOW) {
-        if let Some(message) = batch_proxy_window_conflict(db, namespace, window).await? {
-            return Ok(Some(message));
+        let scope = batch_proxy_check_scope(db, namespace, window).await;
+        for proxy in window {
+            let check_route = !proxy.dispatch_kind.is_stream()
+                && match &scope {
+                    ProxyCheckScope::Window => true,
+                    // A route without path and hosts is refused without a read.
+                    ProxyCheckScope::Routes(stored) => {
+                        (proxy.listen_path.is_none() && proxy.hosts.is_empty())
+                            || stored.contains(&(proxy.listen_port, proxy.listen_path.clone()))
+                    }
+                };
+            if check_route {
+                match db
+                    .check_listen_path_unique(
+                        namespace,
+                        proxy.listen_port,
+                        proxy.listen_path.as_deref(),
+                        &proxy.hosts,
+                        None,
+                    )
+                    .await?
+                {
+                    true => {}
+                    false => {
+                        return Ok(Some(PROXY_ROUTE_CONFLICT_ERROR.to_string()));
+                    }
+                }
+            }
+            if matches!(scope, ProxyCheckScope::Window)
+                && let Some(name) = proxy.name.as_deref()
+            {
+                match db.check_proxy_name_unique(namespace, name, None).await? {
+                    true => {}
+                    false => {
+                        return Ok(Some(format!("Proxy name '{}' already exists", name)));
+                    }
+                }
+            }
         }
     }
 
@@ -11162,11 +11164,15 @@ async fn batch_existing_resource_conflict(
                 .iter()
                 .filter_map(|upstream| upstream.name.as_deref()),
         );
-        let used_names = db.used_upstream_names(namespace, &names).await?;
+        if !db
+            .any_value_stored(namespace, UniqueValue::UpstreamName, &names)
+            .await
+            .unwrap_or(true)
+        {
+            continue;
+        }
         for upstream in window {
-            if let Some(name) = upstream.name.as_deref()
-                && used_names.contains(name)
-            {
+            if let Some(name) = upstream.name.as_deref() {
                 match db.check_upstream_name_unique(namespace, name, None).await? {
                     true => {}
                     false => {
@@ -11180,118 +11186,74 @@ async fn batch_existing_resource_conflict(
     Ok(None)
 }
 
-/// The proxy part of [`batch_existing_resource_conflict`] for one window: each
-/// proxy's route, then its name.
-async fn batch_proxy_window_conflict(
+/// Whether any identity or credential of `window` is already stored.
+async fn batch_consumers_may_conflict(
+    db: &dyn DatabaseBackend,
+    namespace: &str,
+    window: &[Consumer],
+) -> Result<bool, anyhow::Error> {
+    let identities = distinct_lookup_values(
+        window
+            .iter()
+            .flat_map(crate::config::store_policy::consumer_identity_values),
+    );
+    let keys = distinct_lookup_values(
+        window
+            .iter()
+            .flat_map(|consumer| credential_field_values(consumer, "keyauth", "key")),
+    );
+    let mtls_identities = distinct_lookup_values(
+        window
+            .iter()
+            .flat_map(|consumer| credential_field_values(consumer, "mtls_auth", "identity")),
+    );
+    for (kind, values) in [
+        (UniqueValue::ConsumerIdentity, identities),
+        (UniqueValue::KeyauthKey, keys),
+        (UniqueValue::MtlsIdentity, mtls_identities),
+    ] {
+        if db.any_value_stored(namespace, kind, &values).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Which point checks one window of batch proxies needs.
+enum ProxyCheckScope {
+    /// Every route and name.
+    Window,
+    /// Only the routes in these stored buckets: routes may share a bucket when
+    /// their hosts differ. No name is stored yet.
+    Routes(HashSet<RouteKey>),
+}
+
+async fn batch_proxy_check_scope(
     db: &dyn DatabaseBackend,
     namespace: &str,
     window: &[Proxy],
-) -> Result<Option<String>, anyhow::Error> {
-    let listen_paths = distinct_lookup_values(
-        window
-            .iter()
-            .filter(|proxy| !proxy.dispatch_kind.is_stream())
-            .filter_map(|proxy| proxy.listen_path.as_deref()),
-    );
-    let host_only_ports: Vec<Option<u16>> = window
+) -> ProxyCheckScope {
+    let names = distinct_lookup_values(window.iter().filter_map(|proxy| proxy.name.as_deref()));
+    if db
+        .any_value_stored(namespace, UniqueValue::ProxyName, &names)
+        .await
+        .unwrap_or(true)
+    {
+        return ProxyCheckScope::Window;
+    }
+    let submitted: HashSet<RouteKey> = window
         .iter()
         .filter(|proxy| {
             !proxy.dispatch_kind.is_stream()
-                && proxy.listen_path.is_none()
-                && !proxy.hosts.is_empty()
+                && (proxy.listen_path.is_some() || !proxy.hosts.is_empty())
         })
-        .map(|proxy| proxy.listen_port)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
+        .map(|proxy| (proxy.listen_port, proxy.listen_path.clone()))
         .collect();
-    let names = distinct_lookup_values(window.iter().filter_map(|proxy| proxy.name.as_deref()));
-    let mut routes: HashMap<Option<String>, Vec<PersistedRoute>> = HashMap::new();
-    for route in db
-        .persisted_routes(namespace, &listen_paths, &host_only_ports)
-        .await?
-    {
-        routes
-            .entry(route.listen_path.clone())
-            .or_default()
-            .push(route);
+    let keys: Vec<RouteKey> = submitted.iter().cloned().collect();
+    match db.stored_route_keys(namespace, &keys).await {
+        Ok(stored) if stored.is_subset(&submitted) => ProxyCheckScope::Routes(stored),
+        _ => ProxyCheckScope::Window,
     }
-    let used_names = db.used_proxy_names(namespace, &names).await?;
-
-    for proxy in window {
-        if !proxy.dispatch_kind.is_stream() && batch_route_may_conflict(proxy, &routes) {
-            match db
-                .check_listen_path_unique(
-                    namespace,
-                    proxy.listen_port,
-                    proxy.listen_path.as_deref(),
-                    &proxy.hosts,
-                    None,
-                )
-                .await?
-            {
-                true => {}
-                false => {
-                    return Ok(Some(PROXY_ROUTE_CONFLICT_ERROR.to_string()));
-                }
-            }
-        }
-        if let Some(name) = proxy.name.as_deref()
-            && used_names.contains(name)
-        {
-            match db.check_proxy_name_unique(namespace, name, None).await? {
-                true => {}
-                false => {
-                    return Ok(Some(format!("Proxy name '{}' already exists", name)));
-                }
-            }
-        }
-        // Comparing hosts against a large route bucket is CPU work.
-        tokio::task::yield_now().await;
-    }
-
-    Ok(None)
-}
-
-fn batch_needs_consumer_snapshot(batch: &RestorePayload) -> bool {
-    batch.consumers.iter().any(|consumer| {
-        consumer.has_credential("mtls_auth")
-            || !consumer.credential_entries("hmac_auth").is_empty()
-            || !consumer.credential_entries("jwt").is_empty()
-    }) || batch
-        .plugin_configs
-        .iter()
-        .any(|plugin| plugin.plugin_name == "mtls_auth")
-}
-
-fn batch_needs_mtls_plugin_compat(batch: &RestorePayload) -> bool {
-    // A scoped `spiffe_identity` row shares `mtls_auth`'s stream
-    // TLS-termination requirement, so it is screened against the persisted
-    // stream proxies it can attach to even when the batch carries none.
-    batch
-        .proxies
-        .iter()
-        .any(|proxy| proxy.dispatch_kind.is_stream())
-        || batch
-            .plugin_configs
-            .iter()
-            .any(|plugin| plugin.plugin_name == "spiffe_identity")
-}
-
-fn batch_submits_plugin_graph(batch: &RestorePayload) -> bool {
-    // A regex route draws on the same per-namespace pattern budget the graph
-    // check enforces for plugins.
-    !batch.plugin_configs.is_empty()
-        || batch.proxies.iter().any(|proxy| {
-            !proxy.plugins.is_empty()
-                || proxy
-                    .listen_path
-                    .as_deref()
-                    .is_some_and(|path| path.starts_with('~'))
-        })
-}
-
-fn overlay_batch_consumers(candidate: &mut GatewayConfig, consumers: &[Consumer]) {
-    crud::overlay_resources_by_id(&mut candidate.consumers, consumers, |item| item.id.as_str());
 }
 
 /// Assemble the stream-listener port buckets a batch touches from the merged
@@ -11771,9 +11733,10 @@ async fn handle_batch_create(
         .map(|plugin_config| (plugin_config.id.as_str(), plugin_config))
         .collect();
 
-    // One namespace-predicated bulk read of the persisted upstreams the batch
-    // references serves the existence, API-spec ownership and subset checks
-    // below for every proxy (issue #8262).
+    // Namespace-predicated bulk reads of the persisted upstreams the batch
+    // references serve the existence, API-spec ownership and subset checks
+    // below for every proxy (issue #8262). Upstreams can be large, so read a
+    // few at a time and keep only what those checks need.
     let persisted_upstream_ids = distinct_lookup_values(
         batch
             .proxies
@@ -11781,22 +11744,35 @@ async fn handle_batch_create(
             .filter_map(|proxy| proxy.upstream_id.as_deref())
             .filter(|upstream_id| !batch_upstream_ids.contains(upstream_id)),
     );
-    let persisted_upstreams: HashMap<String, crate::config::types::Upstream> =
-        if persisted_upstream_ids.is_empty() {
-            HashMap::new()
-        } else {
-            match batch_reference_lookup(
-                namespace,
-                db.get_upstreams_by_ids(namespace, &persisted_upstream_ids)
-                    .await,
-            ) {
-                Ok(upstreams) => upstreams
-                    .into_iter()
-                    .map(|upstream| (upstream.id.clone(), upstream))
-                    .collect(),
-                Err(response) => return Ok(response),
+    let requested_subsets: HashSet<&str> = batch
+        .proxies
+        .iter()
+        .filter_map(|proxy| proxy.upstream_subset.as_deref())
+        .collect();
+    let mut persisted_upstreams: HashMap<String, PersistedUpstreamReference> = HashMap::new();
+    for ids in persisted_upstream_ids.chunks(BATCH_UPSTREAM_READ_SIZE) {
+        match batch_reference_lookup(namespace, db.get_upstreams_by_ids(namespace, ids).await) {
+            Ok(upstreams) => {
+                persisted_upstreams.extend(upstreams.into_iter().map(|upstream| {
+                    let subsets = upstream
+                        .subsets
+                        .into_iter()
+                        .flatten()
+                        .map(|subset| subset.name)
+                        .filter(|name| requested_subsets.contains(name.as_str()))
+                        .collect();
+                    (
+                        upstream.id,
+                        PersistedUpstreamReference {
+                            api_spec_id: upstream.api_spec_id,
+                            subsets,
+                        },
+                    )
+                }));
             }
-        };
+            Err(response) => return Ok(response),
+        }
+    }
 
     for proxy in &batch.proxies {
         let persisted_upstream = match proxy.upstream_id.as_deref() {
@@ -11835,16 +11811,14 @@ async fn handle_batch_create(
             proxy.upstream_id.as_deref(),
             proxy.upstream_subset.as_deref(),
         ) {
-            let subset_exists = batch_upstreams
-                .get(upstream_id)
-                .copied()
-                .or(persisted_upstream)
-                .is_some_and(|upstream| {
-                    upstream
-                        .subsets
-                        .as_ref()
-                        .is_some_and(|subsets| subsets.iter().any(|s| s.name == subset_name))
-                });
+            let subset_exists = match batch_upstreams.get(upstream_id) {
+                Some(upstream) => upstream
+                    .subsets
+                    .as_ref()
+                    .is_some_and(|subsets| subsets.iter().any(|s| s.name == subset_name)),
+                None => persisted_upstream
+                    .is_some_and(|upstream| upstream.subsets.contains(subset_name)),
+            };
             if !subset_exists {
                 validation_errors.push(format!(
                     "Proxy '{}' references upstream_subset '{}' that is not defined on upstream_id '{}'",

@@ -4746,7 +4746,7 @@ fn profiled_count(entry: &Document, field: &str) -> i64 {
 }
 
 async fn assert_uniqueness_checks_use_partial_indexes(url: &str, replica_set: Option<&str>) {
-    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::db_backend::{DatabaseBackend, UniqueValue};
 
     const DOCUMENTS: usize = 2_000;
     let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
@@ -4848,21 +4848,17 @@ async fn assert_uniqueness_checks_use_partial_indexes(url: &str, replica_set: Op
         // `POST /batch` asks the same question for many values at once and
         // must stay on the same index.
         start_profiling(&observer).await;
-        let values = ["free".to_string(), taken.to_string()];
-        let held = match (collection, field) {
-            ("consumers", "credentials.keyauth.key") => {
-                store.claimed_keyauth_keys("ferrum", &values).await
-            }
-            ("consumers", _) => store.claimed_mtls_identities("ferrum", &values).await,
-            ("proxies", _) => store.used_proxy_names("ferrum", &values).await,
-            _ => store.used_upstream_names("ferrum", &values).await,
-        }
-        .expect("bulk uniqueness read");
-        assert_eq!(
-            held.into_iter().collect::<Vec<_>>(),
-            [taken],
-            "{collection}.{field}"
-        );
+        let kind = match (collection, field) {
+            ("consumers", "credentials.keyauth.key") => UniqueValue::KeyauthKey,
+            ("consumers", _) => UniqueValue::MtlsIdentity,
+            ("proxies", _) => UniqueValue::ProxyName,
+            _ => UniqueValue::UpstreamName,
+        };
+        let stored = store
+            .any_value_stored("ferrum", kind, &["free".to_string(), taken.to_string()])
+            .await
+            .expect("bulk uniqueness read");
+        assert!(stored, "{collection}.{field}");
         let entries = stop_profiling(&observer, collection).await;
         assert_eq!(entries.len(), 1, "one query for every value: {entries:?}");
         let plan = entries[0].get_str("planSummary").expect("planSummary");
@@ -5623,28 +5619,64 @@ async fn assert_port_scoped_routes_use_partial_index(url: &str, replica_set: Opt
     }
     assert_eq!((host_only, with_path), (5, 3), "every route check profiled");
 
-    // The bulk read of `POST /batch` returns the same candidates.
-    let mut routes = store
-        .persisted_routes(
-            "ferrum",
-            &["/free".to_string(), "/r2007".to_string()],
-            &[None, Some(20_099)],
-        )
+    // The bulk read of `POST /batch` finds the same buckets, with one query
+    // for all host-only ports.
+    let path_key = (Some(20_007), Some("/r2007".to_string()));
+    let keys = [
+        (Some(20_007), Some("/free".to_string())),
+        path_key.clone(),
+        (None, None),
+        (Some(20_099), None),
+        (Some(20_098), None),
+        (Some(40_000), None),
+    ];
+    start_profiling(&observer).await;
+    let stored = store
+        .stored_route_keys("ferrum", &keys)
         .await
         .expect("bulk route read");
-    let path_route = routes
+    let expected = [path_key, (Some(20_099), None), (Some(20_098), None)];
+    assert_eq!(
+        stored,
+        expected
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+    );
+    let entries = stop_profiling(&observer, "proxies").await;
+    let finds = entries
         .iter()
-        .position(|route| route.listen_path.is_some())
-        .expect("route with a path");
-    let path_route = routes.swap_remove(path_route);
-    assert_eq!(path_route.listen_port, Some(20_007));
-    assert_eq!(path_route.listen_path.as_deref(), Some("/r2007"));
-    assert_eq!(path_route.hosts, ["template.example"]);
-    assert_eq!(routes.len(), PROXIES / PORTS);
+        .filter(|entry| {
+            entry
+                .get_document("command")
+                .is_ok_and(|command| command.contains_key("find"))
+        })
+        .count();
+    assert_eq!(finds, 3, "path, port-agnostic and port reads: {entries:?}");
+
+    // MongoDB matches a decimal port to an integer one. The bulk read must not
+    // drop such a document: it fails, and the caller runs the point checks.
+    proxies
+        .update_one(
+            doc! { "id": "r99" },
+            doc! { "$set": { "listen_port": Bson::Decimal128("20099".parse().expect("decimal")) } },
+        )
+        .await
+        .expect("store a decimal port");
+    store
+        .stored_route_keys("ferrum", &keys)
+        .await
+        .expect_err("a port that is not an exact integer");
     assert!(
-        routes
-            .iter()
-            .all(|route| route.listen_port == Some(20_099) && route.listen_path.is_none())
+        !store
+            .check_listen_path_unique(
+                "ferrum",
+                Some(20_099),
+                None,
+                &["h99.example".to_string()],
+                None,
+            )
+            .await
+            .expect("point route check")
     );
     observer.drop().await.expect("drop per-run database");
 }

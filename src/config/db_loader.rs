@@ -26,7 +26,8 @@
 
 use crate::config::db_backend::{
     ConditionalNamespaceRestore, ConditionalNamespaceSnapshot, GatewayTrustBundleRevisionConflict,
-    NamespacePreconditionFailed, PersistedRoute, PluginAssociationPreconditionFailed,
+    NamespacePreconditionFailed, PluginAssociationPreconditionFailed, RouteKey, UniqueValue,
+    route_key_groups,
 };
 use crate::config::db_backend::{
     ConsumerQuarantineTracker, consumer_change_requires_authoritative_reload,
@@ -7409,173 +7410,94 @@ impl DatabaseStore {
         rows.iter().map(row_to_upstream).collect()
     }
 
-    /// The distinct values of `column` among `values` that `table` holds in
-    /// `namespace`, on the primary pool.
-    async fn stored_values(
+    /// See [`DatabaseBackend::any_value_stored`]. Reads the primary pool, like
+    /// the point checks.
+    pub async fn any_value_stored(
         &self,
-        table: &'static str,
-        column: &'static str,
-        filter: Option<(&'static str, &str)>,
         namespace: &str,
+        kind: UniqueValue,
         values: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
+    ) -> Result<bool, anyhow::Error> {
         let start = Instant::now();
-        let mut stored = HashSet::new();
+        let (source, column) = match kind {
+            UniqueValue::ConsumerIdentity => ("consumer_identity_index WHERE", "identity_value"),
+            UniqueValue::KeyauthKey => (
+                "consumer_credential_index WHERE credential_type = 'keyauth' AND",
+                "credential_hash",
+            ),
+            UniqueValue::MtlsIdentity => (
+                "consumer_credential_index WHERE credential_type = 'mtls_auth' AND",
+                "credential_hash",
+            ),
+            UniqueValue::ProxyName => ("proxies WHERE", "name"),
+            UniqueValue::UpstreamName => ("upstreams WHERE", "name"),
+        };
         for chunk in values.chunks(Self::ASSOCIATION_LOOKUP_CHUNK_SIZE) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
-            let filter_sql = filter
-                .map(|(filter_column, _)| format!("{filter_column} = ? AND "))
-                .unwrap_or_default();
             let sql = self.q(&format!(
-                "SELECT {column} FROM {table} \
-                 WHERE namespace = ? AND {filter_sql}{column} IN ({placeholders})"
+                "SELECT {column} FROM {source} namespace = ? \
+                 AND {column} IN ({placeholders}) LIMIT 1"
             ));
             let mut query = sqlx::query(&sql).bind(namespace);
-            if let Some((_, filter_value)) = filter {
-                query = query.bind(filter_value);
-            }
             for value in chunk {
-                query = query.bind(value);
+                query = query.bind(match kind {
+                    UniqueValue::KeyauthKey => credential_value_hash(value),
+                    UniqueValue::MtlsIdentity => {
+                        credential_value_hash(canonical_mtls_identity(value))
+                    }
+                    _ => value.clone(),
+                });
             }
-            let mut found = HashSet::new();
-            for row in &query.fetch_all(&self.pool()).await? {
-                found.insert(required_utf8_text_column(row, column)?);
+            if query.fetch_optional(&self.pool()).await?.is_some() {
+                self.check_slow_query("any_value_stored", start);
+                return Ok(true);
             }
-            // The index columns compare byte-exactly. If a database compared
-            // more loosely, a hit could not be tied to its input, so treat the
-            // whole chunk as stored and let the point check decide.
-            if found.iter().any(|value| !chunk.contains(value)) {
-                stored.extend(chunk.iter().cloned());
-            }
-            stored.extend(found);
         }
-        self.check_slow_query("stored_values", start);
-        Ok(stored)
+        self.check_slow_query("any_value_stored", start);
+        Ok(false)
     }
 
-    pub async fn claimed_consumer_identities(
+    /// See [`DatabaseBackend::stored_route_keys`]. The predicates are those of
+    /// `listen_path_candidate_sql`, with `IN` for `=`.
+    pub async fn stored_route_keys(
         &self,
         namespace: &str,
-        values: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        self.stored_values(
-            "consumer_identity_index",
-            "identity_value",
-            None,
-            namespace,
-            values,
-        )
-        .await
-    }
-
-    pub async fn claimed_keyauth_keys(
-        &self,
-        namespace: &str,
-        keys: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        self.claimed_credentials(namespace, "keyauth", keys, |key| key)
-            .await
-    }
-
-    pub async fn claimed_mtls_identities(
-        &self,
-        namespace: &str,
-        identities: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        self.claimed_credentials(namespace, "mtls_auth", identities, canonical_mtls_identity)
-            .await
-    }
-
-    /// `consumer_credential_index` holds only hashes, so look the candidates
-    /// up by hash and report the candidates whose hash is stored.
-    async fn claimed_credentials(
-        &self,
-        namespace: &str,
-        credential_type: &'static str,
-        values: &[String],
-        canonical: fn(&str) -> &str,
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        let hashes: Vec<String> = values
-            .iter()
-            .map(|value| credential_value_hash(canonical(value)))
-            .collect();
-        let stored = self
-            .stored_values(
-                "consumer_credential_index",
-                "credential_hash",
-                Some(("credential_type", credential_type)),
-                namespace,
-                &hashes,
-            )
-            .await?;
-        Ok(values
-            .iter()
-            .zip(&hashes)
-            .filter(|(_, hash)| stored.contains(*hash))
-            .map(|(value, _)| value.clone())
-            .collect())
-    }
-
-    pub async fn used_proxy_names(
-        &self,
-        namespace: &str,
-        names: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        self.stored_values("proxies", "name", None, namespace, names)
-            .await
-    }
-
-    pub async fn used_upstream_names(
-        &self,
-        namespace: &str,
-        names: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        self.stored_values("upstreams", "name", None, namespace, names)
-            .await
-    }
-
-    pub async fn persisted_routes(
-        &self,
-        namespace: &str,
-        listen_paths: &[String],
-        host_only_ports: &[Option<u16>],
-    ) -> Result<Vec<PersistedRoute>, anyhow::Error> {
-        const ROUTE_COLUMNS: &str = "SELECT listen_port, listen_path, hosts FROM proxies \
-             WHERE namespace = ? AND backend_scheme NOT IN ('tcp', 'tcps', 'udp', 'dtls')";
+        keys: &[RouteKey],
+    ) -> Result<HashSet<RouteKey>, anyhow::Error> {
         let start = Instant::now();
-        let mut routes = Vec::new();
-        for chunk in listen_paths.chunks(Self::ASSOCIATION_LOOKUP_CHUNK_SIZE) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
+        let filter = |column: &str, values: usize| {
+            if values == 0 {
+                format!("{column} IS NULL")
+            } else {
+                format!("{column} IN ({})", vec!["?"; values].join(", "))
+            }
+        };
+        let mut stored = HashSet::new();
+        for (ports, paths) in route_key_groups(keys) {
+            let port_filter = filter("listen_port", ports.len());
+            let path_filter = filter("listen_path", paths.len());
             let sql = self.q(&format!(
-                "{ROUTE_COLUMNS} AND listen_path IN ({placeholders})"
+                "SELECT listen_port, listen_path FROM proxies WHERE namespace = ? \
+                 AND backend_scheme NOT IN ('tcp', 'tcps', 'udp', 'dtls') \
+                 AND {port_filter} AND {path_filter}"
             ));
             let mut query = sqlx::query(&sql).bind(namespace);
-            for path in chunk {
+            for port in ports {
+                query = query.bind(i32::from(port));
+            }
+            for path in paths {
                 query = query.bind(path);
             }
             for row in &query.fetch_all(&self.pool()).await? {
-                routes.extend(row_to_persisted_route(row)?);
+                let port = row
+                    .try_get::<Option<i32>, _>("listen_port")?
+                    .map(|port| port_from_column(port, "listen_port"))
+                    .transpose()?;
+                stored.insert((port, optional_utf8_text_column(row, "listen_path")?));
             }
         }
-        for listen_port in host_only_ports {
-            let port_filter = if listen_port.is_some() {
-                "listen_port = ?"
-            } else {
-                "listen_port IS NULL"
-            };
-            let sql = self.q(&format!(
-                "{ROUTE_COLUMNS} AND {port_filter} AND listen_path IS NULL"
-            ));
-            let mut query = sqlx::query(&sql).bind(namespace);
-            if let Some(port) = listen_port {
-                query = query.bind(i32::from(*port));
-            }
-            for row in &query.fetch_all(&self.pool()).await? {
-                routes.extend(row_to_persisted_route(row)?);
-            }
-        }
-        self.check_slow_query("persisted_routes", start);
-        Ok(routes)
+        self.check_slow_query("stored_route_keys", start);
+        Ok(stored)
     }
 
     /// Check if a proxy's (hosts, listen_path) combination is unique.
@@ -14667,53 +14589,21 @@ impl DatabaseBackend for DatabaseStore {
         DatabaseStore::get_upstreams_by_ids(self, namespace, ids).await
     }
 
-    async fn claimed_consumer_identities(
+    async fn any_value_stored(
         &self,
         namespace: &str,
+        kind: UniqueValue,
         values: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        DatabaseStore::claimed_consumer_identities(self, namespace, values).await
+    ) -> Result<bool, anyhow::Error> {
+        DatabaseStore::any_value_stored(self, namespace, kind, values).await
     }
 
-    async fn claimed_keyauth_keys(
+    async fn stored_route_keys(
         &self,
         namespace: &str,
-        keys: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        DatabaseStore::claimed_keyauth_keys(self, namespace, keys).await
-    }
-
-    async fn claimed_mtls_identities(
-        &self,
-        namespace: &str,
-        identities: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        DatabaseStore::claimed_mtls_identities(self, namespace, identities).await
-    }
-
-    async fn used_proxy_names(
-        &self,
-        namespace: &str,
-        names: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        DatabaseStore::used_proxy_names(self, namespace, names).await
-    }
-
-    async fn used_upstream_names(
-        &self,
-        namespace: &str,
-        names: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error> {
-        DatabaseStore::used_upstream_names(self, namespace, names).await
-    }
-
-    async fn persisted_routes(
-        &self,
-        namespace: &str,
-        listen_paths: &[String],
-        host_only_ports: &[Option<u16>],
-    ) -> Result<Vec<PersistedRoute>, anyhow::Error> {
-        DatabaseStore::persisted_routes(self, namespace, listen_paths, host_only_ports).await
+        keys: &[RouteKey],
+    ) -> Result<HashSet<RouteKey>, anyhow::Error> {
+        DatabaseStore::stored_route_keys(self, namespace, keys).await
     }
 
     async fn cleanup_orphaned_upstream(
@@ -15479,28 +15369,6 @@ fn optional_i64_column(row: &AnyRow, column: &str) -> Result<Option<i64>, anyhow
 /// clamping it to a different port (issue #7192).
 fn port_from_column(value: i32, column: &str) -> Result<u16, anyhow::Error> {
     u16::try_from(value).map_err(|_| anyhow::anyhow!("{column} is out of range"))
-}
-
-/// Decode one [`DatabaseStore::persisted_routes`] row. `None` for a port that
-/// no candidate can carry: the point check compares ports in SQL, so such a
-/// row never conflicts there either.
-fn row_to_persisted_route(row: &AnyRow) -> Result<Option<PersistedRoute>, anyhow::Error> {
-    let listen_port = match row.try_get::<Option<i32>, _>("listen_port")? {
-        Some(port) => match u16::try_from(port) {
-            Ok(port) => Some(port),
-            Err(_) => return Ok(None),
-        },
-        None => None,
-    };
-    let hosts = required_utf8_text_column(row, "hosts")
-        .ok()
-        .and_then(|raw| config_decode::from_json_str::<Vec<String>>(&raw).ok())
-        .unwrap_or_default();
-    Ok(Some(PersistedRoute {
-        listen_port,
-        listen_path: optional_utf8_text_column(row, "listen_path")?,
-        hosts,
-    }))
 }
 
 fn serialize_stream_match(proxy: &Proxy) -> Result<Option<String>, anyhow::Error> {

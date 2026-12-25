@@ -31,7 +31,7 @@ use ferrum_edge::{
         serve_admin_on_listener,
     },
     config::{
-        db_backend::BatchConfigWriteMode,
+        db_backend::{BatchConfigWriteMode, UniqueValue},
         db_loader::{DatabaseStore, DbPoolConfig},
         types::Consumer,
     },
@@ -774,10 +774,10 @@ async fn batch_reports_upstream_reference_errors_per_proxy_in_payload_order() {
     assert!(!text.contains("refs-proxy-0000"), "{text}");
 }
 
-/// Every bulk prefilter names each value its point check would reject, in the
-/// requested namespace only, whichever read batch the value falls in.
+/// Every bulk read finds a value its point check would reject, in the requested
+/// namespace only, whichever read batch the value falls in.
 #[tokio::test]
-async fn bulk_uniqueness_prefilters_agree_with_the_point_checks() {
+async fn bulk_uniqueness_reads_agree_with_the_point_checks() {
     let tmp = TempDir::new().unwrap();
     let store = make_store(&tmp).await;
     let (base, _shutdown) = start_admin(admin_state(store.clone())).await;
@@ -824,89 +824,153 @@ async fn bulk_uniqueness_prefilters_agree_with_the_point_checks() {
     }
 
     let free: Vec<String> = (0..501).map(|index| format!("free-{index:04}")).collect();
-    let with = |held: &[&str]| {
+    for (kind, held) in [
+        (UniqueValue::ConsumerIdentity, "held-id"),
+        (UniqueValue::ConsumerIdentity, "held-user"),
+        (UniqueValue::ConsumerIdentity, "held-custom"),
+        (UniqueValue::KeyauthKey, key),
+        (UniqueValue::MtlsIdentity, "held.example.test"),
+        // The mTLS index stores the trimmed identity, and so does the point
+        // check.
+        (UniqueValue::MtlsIdentity, " held.example.test "),
+        (UniqueValue::ProxyName, "held-name"),
+        (UniqueValue::UpstreamName, "held-name"),
+    ] {
         let mut values = free.clone();
-        values.extend(held.iter().map(|value| value.to_string()));
-        values
-    };
-    let set = |held: &[&str]| -> std::collections::HashSet<String> {
-        held.iter().map(|value| value.to_string()).collect()
-    };
-
-    let identities = ["held-id", "held-user", "held-custom"];
-    // The mTLS index stores the trimmed identity, and so does the point check.
-    let mtls = ["held.example.test", " held.example.test "];
-    let names = ["held-name"];
-    for (queried, held) in [(namespace, true), ("bulk-prefilter-other", false)] {
-        let expect = |values: &[&str]| if held { set(values) } else { set(&[]) };
-        assert_eq!(
-            store
-                .claimed_consumer_identities(queried, &with(&identities))
+        assert!(
+            !store
+                .any_value_stored(namespace, kind, &values)
                 .await
                 .unwrap(),
-            expect(&identities)
+            "{kind:?}"
         );
-        assert_eq!(
-            store
-                .claimed_keyauth_keys(queried, &with(&[key]))
-                .await
-                .unwrap(),
-            expect(&[key])
-        );
-        assert_eq!(
-            store
-                .claimed_mtls_identities(queried, &with(&mtls))
-                .await
-                .unwrap(),
-            expect(&mtls)
-        );
-        assert_eq!(
-            store
-                .used_proxy_names(queried, &with(&names))
-                .await
-                .unwrap(),
-            expect(&names)
-        );
-        assert_eq!(
-            store
-                .used_upstream_names(queried, &with(&names))
-                .await
-                .unwrap(),
-            expect(&names)
-        );
-        let routes = store
-            .persisted_routes(queried, &with(&["/held"]), &[None, Some(8443)])
-            .await
-            .unwrap();
-        let mut keys: Vec<_> = routes
-            .iter()
-            .map(|route| (route.listen_path.as_deref(), route.hosts.join(",")))
-            .collect();
-        keys.sort();
-        let expected = if held {
-            vec![
-                (None, "held.test".to_string()),
-                (Some("/held"), String::new()),
-            ]
-        } else {
-            Vec::new()
-        };
-        assert_eq!(keys, expected);
-        assert!(routes.iter().all(|route| route.listen_port.is_none()));
+        values.push(held.to_string());
+        for (queried, expected) in [(namespace, true), ("bulk-prefilter-other", false)] {
+            assert_eq!(
+                store
+                    .any_value_stored(queried, kind, &values)
+                    .await
+                    .unwrap(),
+                expected,
+                "{kind:?} {held:?} in {queried}"
+            );
+        }
     }
 
-    // Hosts that cannot be decoded are reported as catch-all, so the point
-    // check still runs and reports the corruption.
-    sqlx::query("UPDATE proxies SET hosts = 'not-json' WHERE id = 'held-host-only'")
+    let mut keys: Vec<_> = free
+        .iter()
+        .map(|path| (None, Some(format!("/{path}"))))
+        .collect();
+    keys.extend([
+        (Some(8443), Some("/held".to_string())),
+        (Some(8443), None),
+        (Some(9443), None),
+    ]);
+    assert!(
+        store
+            .stored_route_keys(namespace, &keys)
+            .await
+            .unwrap()
+            .is_empty(),
+        "the stored routes have no port"
+    );
+    let held = [(None, Some("/held".to_string())), (None, None)];
+    keys.extend(held.clone());
+    assert_eq!(
+        store.stored_route_keys(namespace, &keys).await.unwrap(),
+        held.into_iter().collect::<std::collections::HashSet<_>>()
+    );
+    assert!(
+        store
+            .stored_route_keys("bulk-prefilter-other", &keys)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// A bulk read that fails must not hide the conflict of an earlier item. With
+/// no conflict before it, the failure is still a retryable 503.
+#[tokio::test]
+async fn batch_reports_a_conflict_before_a_later_failed_read() {
+    let tmp = TempDir::new().unwrap();
+    let store = make_store(&tmp).await;
+    let (base, _shutdown) = start_admin(admin_state(store.clone())).await;
+    let namespace = "bulk-read-failure";
+    let seed = json!({"id": "seed", "username": "seed-user"});
+    let (status, body) = post_ns(&base, "/consumers", namespace, &seed).await;
+    assert_eq!(status, 201, "{body:?}");
+    sqlx::query("DROP TABLE consumer_credential_index")
         .execute(&store.pool())
         .await
         .unwrap();
-    let routes = store
-        .persisted_routes(namespace, &[], &[None])
-        .await
-        .unwrap();
-    assert_eq!(routes.len(), 1);
-    assert!(routes[0].hosts.is_empty());
+
+    let conflicting = json!({"id": "first", "username": "seed-user"});
+    let with_key = json!({
+        "id": "second",
+        "username": "second-user",
+        "credentials": {"keyauth": [{"key": "failure-key-0123456789abcdef0123456"}]},
+    });
+    let message = conflict_message(
+        &base,
+        "/batch",
+        namespace,
+        &json!({"consumers": [&conflicting, &with_key]}),
+    )
+    .await;
+    assert!(message.contains("seed-user"), "{message}");
+    let (status, body) = post_ns(
+        &base,
+        "/batch",
+        namespace,
+        &json!({"consumers": [&with_key, &conflicting]}),
+    )
+    .await;
+    assert_eq!(status, 503, "{body:?}");
+}
+
+/// Persisted upstreams are read a few at a time; a reference in any read must
+/// resolve, with its subsets.
+#[tokio::test]
+async fn batch_resolves_upstream_references_across_bounded_reads() {
+    const COUNT: usize = 45;
+    let tmp = TempDir::new().unwrap();
+    let (base, _shutdown) = start_admin(admin_state(make_store(&tmp).await)).await;
+    let namespace = "bounded-references";
+    let upstreams: Vec<Value> = (0..COUNT)
+        .map(|index| {
+            let mut upstream =
+                named_upstream(&format!("up-{index:02}"), &format!("up-name-{index:02}"));
+            upstream["targets"][0]["tags"] = json!({"version": "v1"});
+            upstream["subsets"] = json!([{"name": "v1", "labels": {"version": "v1"}}]);
+            upstream
+        })
+        .collect();
+    let (status, body) =
+        post_ns(&base, "/batch", namespace, &json!({"upstreams": upstreams})).await;
+    assert_eq!(status, 201, "{body:?}");
+
+    let mut proxies = plain_proxies(COUNT, "bounded");
+    for (index, proxy) in proxies.iter_mut().enumerate() {
+        proxy["upstream_id"] = json!(format!("up-{index:02}"));
+        proxy["upstream_subset"] = json!("v1");
+    }
+    proxies[30]["upstream_id"] = json!("up-missing");
+    proxies[44]["upstream_subset"] = json!("v2");
+    let (status, body) = post_ns(&base, "/batch", namespace, &json!({"proxies": &proxies})).await;
+    assert_eq!(status, 400, "{body:?}");
+    let text = body.to_string();
+    assert_eq!(text.matches("that does not exist").count(), 1, "{text}");
+    assert!(text.contains("upstream_subset 'v2'"), "{text}");
+    for index in (0..COUNT).filter(|index| ![30, 44].contains(index)) {
+        let id = format!("bounded-proxy-{index:04}");
+        assert!(!text.contains(&id), "{id}: {text}");
+    }
+
+    proxies[30]["upstream_id"] = json!("up-30");
+    proxies[44]["upstream_subset"] = json!("v1");
+    let (status, body) = post_ns(&base, "/batch", namespace, &json!({"proxies": &proxies})).await;
+    assert_eq!(status, 201, "{body:?}");
 }
 
 async fn count_rows(store: &DatabaseStore, sql: &'static str) -> i64 {

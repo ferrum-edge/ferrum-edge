@@ -135,14 +135,14 @@ fn batch_create_admission_uses_point_uniqueness_instead_of_namespace_snapshot() 
         handler.contains("check_consumer_identity_unique("),
         "consumer identity uniqueness must use the identity-index point query"
     );
-    // Issue #8262: bulk reads decide which items need those point queries.
+    // Issue #8262: bulk reads decide whether those point queries are needed.
     for prefilter in [
-        "claimed_consumer_identities(",
-        "claimed_keyauth_keys(",
-        "claimed_mtls_identities(",
-        ".persisted_routes(",
-        "used_proxy_names(",
-        "used_upstream_names(",
+        "UniqueValue::ConsumerIdentity",
+        "UniqueValue::KeyauthKey",
+        "UniqueValue::MtlsIdentity",
+        "UniqueValue::ProxyName",
+        "UniqueValue::UpstreamName",
+        ".stored_route_keys(",
         "get_upstreams_by_ids(",
     ] {
         assert!(
@@ -152,7 +152,7 @@ fn batch_create_admission_uses_point_uniqueness_instead_of_namespace_snapshot() 
     }
     assert!(
         !handler.contains("db.get_upstream("),
-        "persisted upstream references must be read once per batch"
+        "persisted upstream references must be read in bulk"
     );
 
     let crud = include_str!("../../../src/admin/crud.rs");

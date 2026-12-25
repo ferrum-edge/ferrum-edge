@@ -2534,16 +2534,48 @@ impl std::fmt::Display for DbTlsReconnectError {
 // renders its own chain, and `Display` above includes it.
 impl std::error::Error for DbTlsReconnectError {}
 
-/// The route key of one stored HTTP-family proxy, as read by
-/// [`DatabaseBackend::persisted_routes`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PersistedRoute {
-    pub listen_port: Option<u16>,
-    pub listen_path: Option<String>,
-    /// Empty means catch-all. A stored value that cannot be decoded is also
-    /// reported as empty, so a caller treats the route as overlapping and the
-    /// exact check reports the decode error.
-    pub hosts: Vec<String>,
+/// The values [`DatabaseBackend::any_value_stored`] can look for. Each one
+/// names the point check whose comparison it repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniqueValue {
+    /// [`DatabaseBackend::check_consumer_identity_unique`]
+    ConsumerIdentity,
+    /// [`DatabaseBackend::check_keyauth_key_unique`]
+    KeyauthKey,
+    /// [`DatabaseBackend::check_mtls_identity_unique`]
+    MtlsIdentity,
+    /// [`DatabaseBackend::check_proxy_name_unique`]
+    ProxyName,
+    /// [`DatabaseBackend::check_upstream_name_unique`]
+    UpstreamName,
+}
+
+/// The `(listen_port, listen_path)` bucket of an HTTP-family route.
+pub type RouteKey = (Option<u16>, Option<String>);
+
+/// Split `keys` into the port and path lists of bounded bulk reads, at most
+/// 500 values each. An empty list stands for a missing port or path.
+pub(crate) fn route_key_groups(keys: &[RouteKey]) -> Vec<(BTreeSet<u16>, BTreeSet<&str>)> {
+    let mut groups = Vec::new();
+    for chunk in keys.chunks(250) {
+        for (has_port, has_path) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut group = chunk
+                .iter()
+                .filter(|(port, path)| port.is_some() == has_port && path.is_some() == has_path)
+                .peekable();
+            if group.peek().is_none() {
+                continue;
+            }
+            let mut ports = BTreeSet::new();
+            let mut paths = BTreeSet::new();
+            for (port, path) in group {
+                ports.extend(*port);
+                paths.extend(path.as_deref());
+            }
+            groups.push((ports, paths));
+        }
+    }
+    groups
 }
 
 /// Unified database backend trait.
@@ -3332,62 +3364,26 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
     // Validation queries
     // -----------------------------------------------------------------------
 
-    // Bulk uniqueness prefilters for `POST /batch` (issue #8262). Each one
-    // reads the same authoritative source under the same namespace predicate
-    // as the point check it stands in for, in bounded batches, and returns the
-    // subset of its input that the point check could reject. It may name a
-    // value the point check then accepts, but never misses one it would
-    // reject, so a caller only point-checks what these return.
-
-    /// The `values` already claimed as a consumer id, username or custom_id
-    /// (see [`Self::check_consumer_identity_unique`]).
-    async fn claimed_consumer_identities(
+    /// Whether any of `values` is already stored in `namespace`, read in
+    /// bounded batches with the comparison of the point check `kind` names.
+    /// `false` means that check would accept every value.
+    async fn any_value_stored(
         &self,
         namespace: &str,
+        kind: UniqueValue,
         values: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error>;
+    ) -> Result<bool, anyhow::Error>;
 
-    /// The `keyauth` keys already held by a consumer (see
-    /// [`Self::check_keyauth_key_unique`]).
-    async fn claimed_keyauth_keys(
+    /// The buckets of the stored HTTP-family routes that
+    /// [`Self::check_listen_path_unique`] would compare with a candidate in
+    /// one of `keys`, read in bounded batches. The result can hold buckets
+    /// that are not in `keys`. A stored port or path that is not an exact
+    /// [`RouteKey`] is an error.
+    async fn stored_route_keys(
         &self,
         namespace: &str,
-        keys: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error>;
-
-    /// The mTLS identities already held by a consumer (see
-    /// [`Self::check_mtls_identity_unique`]).
-    async fn claimed_mtls_identities(
-        &self,
-        namespace: &str,
-        identities: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error>;
-
-    /// The `names` already used by a proxy (see
-    /// [`Self::check_proxy_name_unique`]).
-    async fn used_proxy_names(
-        &self,
-        namespace: &str,
-        names: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error>;
-
-    /// The `names` already used by an upstream (see
-    /// [`Self::check_upstream_name_unique`]).
-    async fn used_upstream_names(
-        &self,
-        namespace: &str,
-        names: &[String],
-    ) -> Result<HashSet<String>, anyhow::Error>;
-
-    /// The stored HTTP-family routes that [`Self::check_listen_path_unique`]
-    /// would compare against candidates on any of `listen_paths` (on every
-    /// port), or against host-only candidates on any of `host_only_ports`.
-    async fn persisted_routes(
-        &self,
-        namespace: &str,
-        listen_paths: &[String],
-        host_only_ports: &[Option<u16>],
-    ) -> Result<Vec<PersistedRoute>, anyhow::Error>;
+        keys: &[RouteKey],
+    ) -> Result<HashSet<RouteKey>, anyhow::Error>;
 
     /// Returns `true` when the `(listen_port, listen_path, hosts)` combination
     /// does not conflict with any existing proxy in `namespace`.
