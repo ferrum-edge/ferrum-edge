@@ -397,7 +397,7 @@ fn a_failed_response_is_the_peers_only_when_its_broken_upload_explains_it() {
         let response = Response::new(proxy_body_streaming_for_test(Box::pin(FailedBody(Some(
             error(),
         )))));
-        let mut body = Box::pin(accounting.clone().http1_response(response).into_body());
+        let mut body = std::pin::pin!(accounting.clone().http1_response(response).into_body());
         let polled = body
             .as_mut()
             .poll_frame(&mut Context::from_waker(Waker::noop()));

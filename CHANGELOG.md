@@ -92,6 +92,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **A failed attempt gives up its response before the retry waits (#8300).** Large
   error bodies and their connections were held until the replacement request had
   its response.
+- **Large admin writes need far fewer database round trips (#8262, #8263, #8278).**
+  `POST /batch` checks conflicts and upstream references with bulk reads, so a
+  large batch blocks other writers for less time. Batch and restore write
+  consumers with multi-row inserts on SQL. Deleting an API spec, or a proxy that
+  one owns, reads its plugins in bulk. Errors and their order are unchanged.
+- **Creating or replacing an API spec no longer keeps a second copy of it in
+  memory** for undoing a late write (#8279).
 
 ### Fixed
 
