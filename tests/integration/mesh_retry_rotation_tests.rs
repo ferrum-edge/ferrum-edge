@@ -22,6 +22,13 @@ use ferrum_edge::config::types::{GatewayConfig, UpstreamTarget};
 use ferrum_edge::plugins::RequestContext;
 use http::HeaderMap;
 use std::sync::Arc;
+use std::time::Duration;
+
+use crate::scaffolding::Http2Client;
+use crate::scaffolding::backends::{HttpStep, RequestMatcher, ScriptedHttp1Backend};
+use crate::scaffolding::harness::GatewayHarness;
+use crate::scaffolding::ports::{reserve_port, reserve_refused_tcp_port};
+use crate::scaffolding::to_file_mode_yaml;
 
 /// Returns the `Arc<UpstreamTarget>` the production load balancer hands the
 /// retry planner — the LB shares targets by `Arc` rather than cloning them, so
@@ -239,4 +246,158 @@ fn declared_body_with_a_retained_copy_still_replays() {
         retry_replay_preserves_request_body_for_test(declares, true),
         "the ordinary post-buffering retry path must be unaffected by the gate"
     );
+}
+
+/// Sends the same HTTP/2 request twice through a gateway whose first target
+/// fails and whose second one answers, with one retry. Round robin starts the
+/// first request on the failing target. Returns the statuses the client got and
+/// the bodies the answering target received.
+async fn send_twice_past_a_failing_target(
+    failing_target: serde_json::Value,
+    method: reqwest::Method,
+    upload: Option<&'static [u8]>,
+) -> (Vec<u16>, Vec<Vec<u8>>) {
+    let reservation = reserve_port().await.expect("reserve backend port");
+    let backend_port = reservation.port;
+    let backend = ScriptedHttp1Backend::builder(reservation.into_listener())
+        .steps([
+            HttpStep::ExpectRequest(RequestMatcher::any()),
+            HttpStep::RespondStatus {
+                status: 200,
+                reason: "OK".into(),
+            },
+            HttpStep::RespondHeader {
+                name: "Content-Length".into(),
+                value: "0".into(),
+            },
+            HttpStep::RespondBodyEnd,
+        ])
+        .spawn()
+        .expect("spawn backend");
+    let config = serde_json::json!({
+        "version": "1",
+        "proxies": [{
+            "id": "undeclared-body",
+            "listen_path": "/api",
+            "backend_scheme": "http",
+            "backend_host": "127.0.0.1",
+            "backend_port": backend_port,
+            "upstream_id": "undeclared-body",
+            "retry": {
+                "max_retries": 1,
+                "retry_on_connect_failure": true,
+                "backoff": { "fixed": { "delay_ms": 1 } }
+            }
+        }],
+        "consumers": [],
+        "upstreams": [{
+            "id": "undeclared-body",
+            "name": "undeclared-body",
+            "algorithm": "round_robin",
+            "targets": [
+                failing_target,
+                { "host": "127.0.0.1", "port": backend_port, "weight": 1 }
+            ]
+        }],
+        "plugin_configs": []
+    });
+    let harness = GatewayHarness::builder()
+        .mode_in_process()
+        .file_config(to_file_mode_yaml(&config))
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let client = Http2Client::h2c_prior_knowledge().expect("h2c client");
+
+    let mut statuses = Vec::new();
+    for _ in 0..2 {
+        let mut request = client
+            .as_reqwest()
+            .request(method.clone(), harness.proxy_url("/api/thing"));
+        if let Some(upload) = upload {
+            // A streamed body has no `Content-Length`. The pause keeps the
+            // stream open while the gateway reads the request head.
+            request = request.body(reqwest::Body::wrap_stream(futures_util::stream::once(
+                async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(upload))
+                },
+            )));
+        }
+        let response = request.send().await.expect("gateway response");
+        statuses.push(response.status().as_u16());
+    }
+    let bodies = backend
+        .received_requests()
+        .await
+        .into_iter()
+        .map(|request| {
+            assert!(!request.body_truncated, "{request:?}");
+            request.body
+        })
+        .collect();
+    (statuses, bodies)
+}
+
+/// An HTTP/2 client may send a body without declaring it. When the name of the
+/// first target does not resolve, the gateway has not read that body and cannot
+/// send it again, so the second target must not get the request without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_undeclared_upload_is_never_sent_again_without_its_body() {
+    let unresolvable =
+        serde_json::json!({ "host": "first-attempt.invalid", "port": 80, "weight": 1 });
+    let (statuses, bodies) =
+        send_twice_past_a_failing_target(unresolvable, reqwest::Method::POST, Some(b"payload"))
+            .await;
+
+    assert!(
+        bodies.iter().all(|body| body == b"payload"),
+        "the target got a request without its body: {bodies:?}, statuses {statuses:?}"
+    );
+    let answered = statuses.iter().filter(|status| **status == 200).count();
+    assert_eq!(bodies.len(), answered, "{statuses:?}");
+    assert!(
+        statuses.contains(&502),
+        "a request that started on the unresolvable target must fail: {statuses:?}"
+    );
+}
+
+/// Nothing is lost when the request has no body, or when the first attempt
+/// failed after the gateway had read all of it, also when it was empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http2_request_is_sent_again_when_no_body_is_lost() {
+    let unresolvable =
+        serde_json::json!({ "host": "first-attempt.invalid", "port": 80, "weight": 1 });
+    let refused_port = reserve_refused_tcp_port().expect("reserve refused port");
+    let refusing = serde_json::json!({
+        "host": "127.0.0.1",
+        "port": refused_port.local_addr().port(),
+        "weight": 1
+    });
+    for (case, failing_target, method, upload) in [
+        (
+            "no body, unresolvable target",
+            unresolvable,
+            reqwest::Method::GET,
+            None,
+        ),
+        (
+            "body, refusing target",
+            refusing.clone(),
+            reqwest::Method::POST,
+            Some(&b"payload"[..]),
+        ),
+        (
+            "empty body, refusing target",
+            refusing,
+            reqwest::Method::POST,
+            Some(&b""[..]),
+        ),
+    ] {
+        let (statuses, bodies) =
+            send_twice_past_a_failing_target(failing_target, method, upload).await;
+        assert_eq!(statuses, [200, 200], "{case}");
+        let expected = upload.unwrap_or_default().to_vec();
+        assert_eq!(bodies, [expected.clone(), expected], "{case}");
+    }
 }
