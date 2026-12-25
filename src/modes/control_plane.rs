@@ -1689,7 +1689,6 @@ pub(crate) fn compose_incremental_partitions_with_cluster_domain(
         let mut candidate = working.clone();
         apply_incremental_to_config(&mut candidate, delta.clone());
         candidate.normalize_fields();
-        candidate.resolve_upstream_tls();
         let namespace_view = CpGrpcServer::filter_config_to_namespace(&candidate, ns);
         let errors = collect_rejecting_runtime_config_errors_with_cluster_domain(
             &namespace_view,
@@ -2412,7 +2411,6 @@ fn stamp_mesh_revision(config: &mut GatewayConfig, authority: Option<&str>, sequ
 
 fn prepare_cp_full_snapshot(mut config: GatewayConfig) -> Result<GatewayConfig, anyhow::Error> {
     config.normalize_fields();
-    config.resolve_upstream_tls();
     reject_invalid_cp_full_snapshot(&config)?;
     Ok(config)
 }
