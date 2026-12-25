@@ -4506,6 +4506,12 @@ pub mod _test_support {
             self.harness.evict_completed()
         }
 
+        /// Run `body` while the completion index is locked. `body` may join only
+        /// keys with an unexpired flight; anything else needs the lock itself.
+        pub fn with_completion_index_held<R>(&self, body: impl FnOnce() -> R) -> R {
+            self.harness.with_completion_index_held(body)
+        }
+
         /// Whether the completion index holds exactly the completed slots.
         pub fn completion_index_matches(&self) -> bool {
             self.harness.completion_index_matches()
@@ -4524,6 +4530,12 @@ pub mod _test_support {
         /// Publish a deferred outcome completed `age` ago and retain the slot.
         pub fn publish_completed_ago(self, age: Duration) -> Result<(), String> {
             self.leader.publish_completed_ago(age)
+        }
+
+        /// Publish a deferred outcome completed at `completed_at` and retain
+        /// the slot.
+        pub fn publish_completed_at(self, completed_at: std::time::Instant) {
+            self.leader.publish_completed_at(completed_at);
         }
 
         /// Drop the leader after the provider accepted its grant.
