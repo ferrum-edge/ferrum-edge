@@ -1335,6 +1335,53 @@ fn late_api_spec_post_compensation_preserves_intervening_proxy_plugins() {
     );
 }
 
+/// Issue #8279: one owned copy of the incoming document and bundle serves both
+/// persistence and the late-write compensation, which only borrow it. PUT keeps
+/// the previous graph as its own owned snapshot.
+#[test]
+fn api_spec_writes_share_the_incoming_graph_with_late_compensation() {
+    let source = include_str!("../../../src/admin/api_specs/handlers.rs");
+    for (handler, next, compensation) in [
+        (
+            "pub async fn handle_post_api_spec(",
+            "pub async fn handle_put_api_spec(",
+            "compensate_late_api_spec_create(",
+        ),
+        (
+            "pub async fn handle_put_api_spec(",
+            "pub async fn handle_get_api_spec(",
+            "compensate_late_api_spec_replace(",
+        ),
+    ] {
+        let body = source
+            .split_once(handler)
+            .and_then(|(_, rest)| rest.split_once(next))
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("{handler} body"));
+        let settlement = body
+            .find("let settlement_db = db.clone();")
+            .unwrap_or_else(|| panic!("{handler} settlement"));
+        let settlement: String = body[settlement..]
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        assert!(settlement.contains("letpersistence_bundle=bundle;"));
+        assert!(settlement.contains("letpersistence_spec=spec;"));
+        for copy in ["bundle.clone()", "spec.clone()"] {
+            assert!(
+                !settlement.contains(copy),
+                "{handler} must not copy the incoming graph: {copy}"
+            );
+        }
+        assert!(
+            settlement.contains(&format!(
+                "{compensation}compensation_db,&persistence_bundle,&persistence_spec,"
+            )),
+            "{handler} compensation must borrow the written graph"
+        );
+    }
+}
+
 #[test]
 fn late_api_spec_put_reconciles_the_current_schema_graph() {
     let api_spec_source = include_str!("../../../src/admin/api_specs/handlers.rs");

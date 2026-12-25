@@ -304,8 +304,8 @@ async fn stored_api_spec_bundle_matches(
 
 async fn compensate_late_api_spec_create(
     db: Arc<dyn DatabaseBackend>,
-    bundle: ExtractedBundle,
-    spec: ApiSpec,
+    bundle: &ExtractedBundle,
+    spec: &ApiSpec,
     state: &AdminState,
 ) -> Result<ApiSpecLateWriteRecovery, anyhow::Error> {
     if crate::admin::crud::current_transaction_log_schema_graph_is_valid(
@@ -315,7 +315,7 @@ async fn compensate_late_api_spec_create(
     )
     .await?
     {
-        return if stored_api_spec_bundle_matches(db.as_ref(), &bundle, &spec).await? {
+        return if stored_api_spec_bundle_matches(db.as_ref(), bundle, spec).await? {
             Ok(ApiSpecLateWriteRecovery::Retained)
         } else {
             Ok(ApiSpecLateWriteRecovery::NotRetained)
@@ -325,7 +325,7 @@ async fn compensate_late_api_spec_create(
         db.as_ref(),
         state,
         &spec.namespace,
-        &spec,
+        spec,
     )
     .await
     {
@@ -340,7 +340,7 @@ async fn compensate_late_api_spec_create(
             anyhow::bail!("late API-spec create compensation validation returned an HTTP response")
         }
     }
-    if !late_api_spec_create_compensation_safe(db.as_ref(), &bundle, &spec).await? {
+    if !late_api_spec_create_compensation_safe(db.as_ref(), bundle, spec).await? {
         anyhow::bail!(
             "late API-spec create compensation found intervening resources attached to its proxy"
         );
@@ -396,8 +396,8 @@ async fn late_api_spec_create_compensation_safe(
 
 async fn compensate_late_api_spec_replace(
     db: Arc<dyn DatabaseBackend>,
-    written_bundle: ExtractedBundle,
-    written_spec: ApiSpec,
+    written_bundle: &ExtractedBundle,
+    written_spec: &ApiSpec,
     previous_bundle: ExtractedBundle,
     previous_spec: ApiSpec,
     state: &AdminState,
@@ -409,9 +409,7 @@ async fn compensate_late_api_spec_replace(
     )
     .await?
     {
-        return if stored_api_spec_bundle_matches(db.as_ref(), &written_bundle, &written_spec)
-            .await?
-        {
+        return if stored_api_spec_bundle_matches(db.as_ref(), written_bundle, written_spec).await? {
             Ok(ApiSpecLateWriteRecovery::Retained)
         } else {
             Ok(ApiSpecLateWriteRecovery::NotRetained)
@@ -421,7 +419,7 @@ async fn compensate_late_api_spec_replace(
         db.as_ref(),
         state,
         &written_spec.namespace,
-        &written_spec,
+        written_spec,
         &previous_bundle.plugins,
     )
     .await
@@ -437,7 +435,7 @@ async fn compensate_late_api_spec_replace(
             "late API-spec replacement compensation validation returned an HTTP response"
         ),
     }
-    if !stored_api_spec_bundle_matches(db.as_ref(), &written_bundle, &written_spec).await? {
+    if !stored_api_spec_bundle_matches(db.as_ref(), written_bundle, written_spec).await? {
         anyhow::bail!("late API-spec replacement no longer matches the written bundle");
     }
     db.replace_api_spec_bundle(&previous_bundle, &previous_spec)
@@ -4611,19 +4609,17 @@ pub async fn handle_post_api_spec(
     let persistence_db = db.clone();
     let compensation_db = db.clone();
     let settlement_namespace = namespace.to_string();
-    let persistence_bundle = bundle.clone();
-    let persistence_spec = spec.clone();
-    let compensation_bundle = bundle;
-    let compensation_spec = spec.clone();
+    let resp_content_hash = spec.content_hash.clone();
+    let resp_spec_version = spec.spec_version.clone();
+    // The task owns the only copy of the incoming graph. Persistence and
+    // late-write compensation borrow it, so the compressed document is not
+    // duplicated for a recovery path that almost never runs (issue #8279).
+    let persistence_bundle = bundle;
+    let persistence_spec = spec;
     let settlement_state = state.clone();
     let audit_db = db.clone();
     let audit_enabled = state.admin_audit_enabled;
     let audit_actor = actor.clone();
-    let audit_spec_id = spec.id.clone();
-    let audit_spec_namespace = spec.namespace.clone();
-    let audit_spec_proxy_id = spec.proxy_id.clone();
-    let audit_spec_content_hash = spec.content_hash.clone();
-    let audit_spec_version = spec.spec_version.clone();
     // This settlement captures the complete extracted bundle and compensation
     // graph. Keep its future frame on the heap before the task-local audit
     // wrapper moves it, so small-stack test/worker threads cannot overflow.
@@ -4635,8 +4631,8 @@ pub async fn handle_post_api_spec(
             persistence_db.submit_api_spec_bundle(&persistence_bundle, &persistence_spec),
             compensate_late_api_spec_create(
                 compensation_db,
-                compensation_bundle,
-                compensation_spec,
+                &persistence_bundle,
+                &persistence_spec,
                 &settlement_state,
             ),
             true,
@@ -4647,13 +4643,13 @@ pub async fn handle_post_api_spec(
                 &audit_actor,
                 "create",
                 "api_spec",
-                &audit_spec_id,
-                &audit_spec_namespace,
+                &persistence_spec.id,
+                &persistence_spec.namespace,
                 audit::create_diff(json!({
-                    "id": audit_spec_id,
-                    "proxy_id": audit_spec_proxy_id,
-                    "content_hash": audit_spec_content_hash,
-                    "spec_version": audit_spec_version,
+                    "id": persistence_spec.id,
+                    "proxy_id": persistence_spec.proxy_id,
+                    "content_hash": persistence_spec.content_hash,
+                    "spec_version": persistence_spec.spec_version,
                 })),
             );
             if let Err(error) = audit::record(audit_enabled, audit_db, event).await {
@@ -4675,8 +4671,8 @@ pub async fn handle_post_api_spec(
     let resp_body = json!({
         "id": spec_id,
         "proxy_id": proxy_id,
-        "content_hash": spec.content_hash,
-        "spec_version": spec.spec_version,
+        "content_hash": resp_content_hash,
+        "spec_version": resp_spec_version,
     });
 
     // Build the body + standard headers via the shared `json_resp` helper, then
@@ -4988,15 +4984,10 @@ pub async fn handle_put_api_spec(
     let persistence_db = db.clone();
     let compensation_db = db.clone();
     let settlement_namespace = namespace.to_string();
-    let persistence_bundle = bundle.clone();
-    let persistence_spec = spec.clone();
-    let compensation_bundle = bundle;
-    let compensation_spec = spec;
-    let audit_spec_id = persistence_spec.id.clone();
-    let audit_spec_namespace = persistence_spec.namespace.clone();
-    let audit_spec_proxy_id = persistence_spec.proxy_id.clone();
-    let audit_spec_content_hash = persistence_spec.content_hash.clone();
-    let audit_spec_version = persistence_spec.spec_version.clone();
+    // One owned copy of the incoming graph, borrowed by both persistence and
+    // compensation; the previous graph stays a separate snapshot (issue #8279).
+    let persistence_bundle = bundle;
+    let persistence_spec = spec;
     let audit_prev_id = existing_spec.id.clone();
     let audit_prev_proxy_id = existing_spec.proxy_id.clone();
     let audit_prev_content_hash = existing_spec.content_hash.clone();
@@ -5014,8 +5005,8 @@ pub async fn handle_put_api_spec(
             persistence_db.replace_api_spec_bundle(&persistence_bundle, &persistence_spec),
             compensate_late_api_spec_replace(
                 compensation_db,
-                compensation_bundle,
-                compensation_spec,
+                &persistence_bundle,
+                &persistence_spec,
                 previous_bundle,
                 compensation_previous_spec,
                 &settlement_state,
@@ -5028,8 +5019,8 @@ pub async fn handle_put_api_spec(
                 &audit_actor,
                 "update",
                 "api_spec",
-                &audit_spec_id,
-                &audit_spec_namespace,
+                &persistence_spec.id,
+                &persistence_spec.namespace,
                 audit::update_diff(
                     json!({
                         "id": audit_prev_id,
@@ -5038,10 +5029,10 @@ pub async fn handle_put_api_spec(
                         "spec_version": audit_prev_version,
                     }),
                     json!({
-                        "id": audit_spec_id,
-                        "proxy_id": audit_spec_proxy_id,
-                        "content_hash": audit_spec_content_hash,
-                        "spec_version": audit_spec_version,
+                        "id": persistence_spec.id,
+                        "proxy_id": persistence_spec.proxy_id,
+                        "content_hash": persistence_spec.content_hash,
+                        "spec_version": persistence_spec.spec_version,
                     }),
                 ),
             );
