@@ -561,6 +561,9 @@ async fn direct_h1_pools_each_load_balanced_https_target_separately() {
     let first_conns = spawn_tls_keepalive_backend(first.into_listener(), &cert_pem, &key_pem).await;
     let second_conns =
         spawn_tls_keepalive_backend(second.into_listener(), &cert_pem, &key_pem).await;
+    let ca_dir = tempfile::tempdir().expect("tempdir");
+    let ca_path = ca_dir.path().join("backend-ca.pem");
+    std::fs::write(&ca_path, &ca.cert_pem).expect("write ca");
 
     let yaml = to_file_mode_yaml(&json!({
         "version": "1",
@@ -575,7 +578,6 @@ async fn direct_h1_pools_each_load_balanced_https_target_separately() {
             "backend_read_timeout_ms": 5000,
             "backend_write_timeout_ms": 5000,
             "pool_enable_http2": false,
-            "backend_tls_verify_server_cert": false,
             "upstream_id": "h1-direct-lb-upstream",
         }],
         "consumers": [],
@@ -583,6 +585,8 @@ async fn direct_h1_pools_each_load_balanced_https_target_separately() {
             "id": "h1-direct-lb-upstream",
             "name": "h1-direct-lb-upstream",
             "algorithm": "round_robin",
+            // An upstream-backed route takes its backend TLS from the upstream.
+            "backend_tls_server_ca_cert_path": ca_path.to_string_lossy(),
             "targets": [
                 { "host": "localhost", "port": first_port, "weight": 1 },
                 { "host": "localhost", "port": second_port, "weight": 1 },
@@ -593,6 +597,9 @@ async fn direct_h1_pools_each_load_balanced_https_target_separately() {
     let harness = GatewayHarness::builder()
         .file_config(yaml)
         .pool_warmup_enabled(false)
+        // Round-robin counters are sharded by worker thread; one worker makes
+        // the per-target request counts exact.
+        .env("FERRUM_WORKER_THREADS", "1")
         .log_level("debug")
         .capture_output()
         .spawn()
