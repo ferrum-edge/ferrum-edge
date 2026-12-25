@@ -3240,7 +3240,10 @@ fn reference_lookup<'a>(
     None
 }
 
-fn generated_proxies(generator: &mut Generator) -> Vec<Proxy> {
+/// `dense` adds a prefix route of every length from 2 to 21 bytes to the
+/// catch-all tier and to one wildcard host, so that paths with few segments have
+/// fewer boundaries than the table has prefix lengths.
+fn generated_proxies(generator: &mut Generator, dense: bool) -> Vec<Proxy> {
     // Two listener ports are always declared, on a host no lookup asks for.
     let mut proxies: Vec<Proxy> = [9001, 9002]
         .into_iter()
@@ -3284,6 +3287,17 @@ fn generated_proxies(generator: &mut Generator) -> Vec<Proxy> {
         };
         proxies.push(proxy);
     }
+    if dense {
+        for length in 1..=20 {
+            let path = format!("/{}", "a".repeat(length));
+            proxies.push(test_proxy(&format!("dense-{length}"), &path));
+            proxies.push(test_proxy_with_hosts(
+                &format!("dense-com-{length}"),
+                &path,
+                vec!["*.com"],
+            ));
+        }
+    }
     proxies
 }
 
@@ -3292,6 +3306,8 @@ fn generated_proxies(generator: &mut Generator) -> Vec<Proxy> {
 /// and absent suffixes, bare apexes, trailing and doubled dots, mixed case,
 /// multi-byte names and paths, encoded separators, empty segments, queries,
 /// paths with no leading slash, and listener ports that refuse a candidate.
+/// Every second table is dense in prefix lengths, so both ways to enumerate the
+/// candidate lengths run.
 #[test]
 fn indexed_lookup_agrees_with_a_linear_reference() {
     let mut generator = Generator(0x9E37_79B9_7F4A_7C15);
@@ -3299,13 +3315,26 @@ fn indexed_lookup_agrees_with_a_linear_reference() {
     let mut misses = 0usize;
 
     for round in 0..60 {
-        let proxies = generated_proxies(&mut generator);
+        let proxies = generated_proxies(&mut generator, round % 2 == 1);
         let cache = RouterCache::new(&test_config(proxies.clone()), 10_000);
 
         for _ in 0..400 {
             let host = (!generator.one_in(12))
                 .then(|| generator.labels(&["a", "b", "com", "com", "b-1", "é", "A", "*", ""], 4));
-            let mut path = generator.path(&["a", "b", "ab", "é", "éa", "%41", "a%2Fb", ""], 5);
+            let mut path = generator.path(
+                &[
+                    "a",
+                    "b",
+                    "ab",
+                    "é",
+                    "éa",
+                    "%41",
+                    "a%2Fb",
+                    "",
+                    "aaaaaaaaaaaa",
+                ],
+                5,
+            );
             if generator.one_in(10) {
                 path.remove(0);
             }
@@ -3487,4 +3516,48 @@ fn deep_path_reaches_a_short_prefix_past_a_refused_longer_one() {
 
     assert_eq!(id(9001).as_deref(), Some("scoped"));
     assert_eq!(id(9002).as_deref(), Some("root"));
+}
+
+#[test]
+fn dense_prefix_lengths_keep_the_longest_segment_match() {
+    // 40 distinct lengths, more than any path below has segment boundaries.
+    let mut proxies: Vec<Proxy> = (1..=40)
+        .map(|length| test_proxy(&format!("x{length}"), &format!("/{}", "x".repeat(length))))
+        .collect();
+    proxies.push(test_proxy("root", "/"));
+    proxies.push(test_proxy("slash", "/x/y/"));
+    proxies.push(test_proxy("accent", "/é"));
+    let mut scoped = test_proxy("scoped", "/xx/y");
+    scoped.listen_port = Some(9001);
+    proxies.push(scoped);
+    let mut other_port = test_proxy_with_hosts("other-port", "/", vec!["ports.invalid"]);
+    other_port.listen_port = Some(9002);
+    proxies.push(other_port);
+    let cache = RouterCache::new(&test_config(proxies), 100);
+
+    let tail = "z".repeat(60);
+    for (path, port, id, matched) in [
+        (format!("/x/y/{tail}"), 9001, "slash", 5),
+        (format!("/x/y//{tail}"), 9001, "slash", 5),
+        (format!("/x//{tail}/"), 9001, "x1", 2),
+        (format!("/xx/y/{tail}"), 9001, "scoped", 5),
+        (format!("/xx/y/{tail}"), 9002, "x2", 3),
+        (format!("/é/{tail}"), 9001, "accent", 3),
+        (format!("/{tail}"), 9001, "root", 1),
+        (format!("//{tail}"), 9001, "root", 1),
+        (format!("/{}", "x".repeat(40)), 9001, "x40", 41),
+        (format!("/{}", "x".repeat(41)), 9001, "root", 1),
+        ("/x".to_string(), 9001, "x1", 2),
+    ] {
+        let found = cache
+            .find_proxy_on_frontend(None, &path, Some(port), false)
+            .expect(&path);
+        assert_eq!(
+            (found.proxy.id.as_str(), found.matched_prefix_len),
+            (id, matched),
+            "{path} on {port}"
+        );
+    }
+    let rootless = cache.find_proxy_on_frontend(None, &tail, Some(9001), false);
+    assert!(rootless.is_none());
 }

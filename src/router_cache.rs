@@ -3900,7 +3900,9 @@ fn find_exact_path_match_indexed(
 /// lengths of the configured listen_paths, longest first, and hashes a prefix of the
 /// request path only when it has such a length and ends at a segment boundary. The
 /// number of HashMap probes is thus bounded by both the path depth and the number of
-/// distinct configured lengths, independent of proxy count (issue #8282).
+/// distinct configured lengths, independent of proxy count (issue #8282). When the path
+/// has fewer segment boundaries than there are lengths to try, it goes through the
+/// boundaries instead.
 ///
 /// This is the key optimization that prevents throughput degradation as proxy count
 /// scales from tens to tens of thousands.
@@ -3936,26 +3938,63 @@ fn find_admitted_prefix_match_indexed(
             .filter(|route_match| admit(route_match))
     };
 
-    let bytes = match_path.as_bytes();
-    for &len in &routes.path_lengths {
-        // A listen_path matches the whole path, or a prefix of it that ends
-        // with a slash ("/api/") or right before one ("/api" for "/api/users").
-        // An ASCII slash on either side also makes `len` a character boundary.
-        let at_boundary = match bytes.get(len) {
-            Some(b'/') => len > 0,
-            Some(_) => len > 0 && bytes[len - 1] == b'/',
-            None => len == bytes.len(),
-        };
-        if at_boundary
-            && let Some(prefix) = match_path.get(..len)
-            && let Some(candidates) = routes.path_index.get(prefix)
-            && let Some(route_match) = pick(candidates, len)
-        {
-            return Some(route_match);
+    // Decides whether the prefix of `len` bytes wins. Both walks below only
+    // propose lengths, longest first, and this one closure judges them.
+    let probe = |len: usize| {
+        if !is_segment_boundary(match_path.as_bytes(), len) {
+            return None;
         }
-    }
+        let candidates = routes.path_index.get(match_path.get(..len)?)?;
+        pick(candidates, len)
+    };
 
-    None
+    // No listen_path longer than the request path can match.
+    let longer = routes
+        .path_lengths
+        .partition_point(|&len| len > match_path.len());
+    let lengths = &routes.path_lengths[longer..];
+
+    // Many configured lengths and few segments: go through the boundaries of
+    // the path instead, of which there are at most two per slash plus the end.
+    if lengths.len() > SPARSE_PREFIX_LENGTHS
+        && lengths.len() > 2 * match_path.bytes().filter(|&byte| byte == b'/').count() + 1
+    {
+        return segment_boundaries_descending(match_path)
+            .filter(|len| lengths.binary_search_by(|known| len.cmp(known)).is_ok())
+            .find_map(probe);
+    }
+    lengths.iter().copied().find_map(probe)
+}
+
+/// Up to this many configured lengths, a prefix lookup tries them without
+/// counting the segments of the request path first.
+const SPARSE_PREFIX_LENGTHS: usize = 8;
+
+/// Whether a listen_path of `len` bytes can match `path`: it is the whole path,
+/// or a prefix that ends with a slash ("/api/") or right before one ("/api" for
+/// "/api/users"). An ASCII slash on either side also makes `len` a character
+/// boundary.
+fn is_segment_boundary(path: &[u8], len: usize) -> bool {
+    match path.get(len) {
+        Some(b'/') => len > 0,
+        Some(_) => len > 0 && path[len - 1] == b'/',
+        None => len == path.len(),
+    }
+}
+
+/// Every length [`is_segment_boundary`] accepts for `path`, longest first and
+/// without repeats. It may also yield 0, which that function refuses.
+fn segment_boundaries_descending(path: &str) -> impl Iterator<Item = usize> {
+    let slashes = path.rmatch_indices('/').flat_map(move |(slash, _)| {
+        // The end of the path and a following slash were yielded already.
+        let after = path
+            .as_bytes()
+            .get(slash + 1)
+            .is_some_and(|&next| next != b'/')
+            .then_some(slash + 1);
+        after.into_iter().chain(std::iter::once(slash))
+    });
+    std::iter::once(path.len()).chain(slashes)
 }
 
 /// Find the first regex-matching route using the RegexSet index.
