@@ -9,6 +9,7 @@ mod windows_file;
 
 use crate::fips::approved::Sha256;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
@@ -543,6 +544,8 @@ fn parse_options(query: &str) -> BTreeMap<String, String> {
         .collect()
 }
 
+const INLINE_PEM_PREFIX: &str = "-----BEGIN ";
+
 /// Configured source of TLS material.
 #[derive(Clone, PartialEq, Eq)]
 pub enum CertSource {
@@ -554,7 +557,7 @@ pub enum CertSource {
 impl CertSource {
     pub fn parse(raw: impl Into<String>, kind: MaterialKind) -> Self {
         let raw = raw.into();
-        if raw.starts_with("-----BEGIN ") {
+        if is_inline_pem(&raw) {
             return Self::InlinePem(SecretString::new(raw));
         }
         if let Some(uri) = CertSourceUri::parse(&raw, kind) {
@@ -598,10 +601,7 @@ impl CertSource {
     pub fn pool_key_component(&self) -> String {
         match self {
             Self::Path(path) => path.display().to_string(),
-            Self::InlinePem(secret) => {
-                let digest = Sha256::digest(secret.expose_secret().as_bytes());
-                format!("inline-pem:sha256:{}", hex::encode(digest))
-            }
+            Self::InlinePem(secret) => inline_pem_pool_key_component(secret.expose_secret()),
             Self::Uri(_) => self.to_config_value(),
         }
     }
@@ -649,6 +649,93 @@ impl CertSource {
                 }
             }
         }
+    }
+}
+
+/// True when a configured TLS material value is inline PEM, by the rule
+/// [`CertSource::parse`] applies first.
+#[inline]
+pub(crate) fn is_inline_pem(value: &str) -> bool {
+    value.starts_with(INLINE_PEM_PREFIX)
+}
+
+/// [`CertSource::pool_key_component`] of inline PEM, without copying it.
+pub(crate) fn inline_pem_pool_key_component(pem: &str) -> String {
+    format!(
+        "inline-pem:sha256:{}",
+        hex::encode(Sha256::digest(pem.as_bytes()))
+    )
+}
+
+/// Lazily derived pool-key component of one inline PEM value.
+///
+/// The component stands for the material in connection-pool keys, so a stale one
+/// would let two trust or client identities share a connection. It therefore
+/// answers only for the very string it was derived from and is never carried
+/// over: a clone starts empty, and a value stored somewhere else is digested
+/// again. The remaining rule for callers is that a config that already produced
+/// a key is replaced or cloned, not edited in place; debug builds check it.
+///
+/// Holds a digest only, never PEM.
+#[derive(Default)]
+pub struct InlineKeyComponent(OnceLock<Box<DerivedKeyComponent>>);
+
+struct DerivedKeyComponent {
+    address: usize,
+    len: usize,
+    component: String,
+}
+
+impl InlineKeyComponent {
+    /// The component of `pem`, which must be the value this cache sits beside.
+    pub fn component_of(&self, pem: &str) -> Cow<'_, str> {
+        let address = pem.as_ptr() as usize;
+        let derived = self.0.get_or_init(|| {
+            Box::new(DerivedKeyComponent {
+                address,
+                len: pem.len(),
+                component: inline_pem_pool_key_component(pem),
+            })
+        });
+        if derived.address != address || derived.len != pem.len() {
+            return Cow::Owned(inline_pem_pool_key_component(pem));
+        }
+        debug_assert_eq!(
+            derived.component,
+            inline_pem_pool_key_component(pem),
+            "inline TLS material was edited in place after a pool key was derived from it"
+        );
+        Cow::Borrowed(&derived.component)
+    }
+}
+
+/// [`InlineKeyComponent`]s of a resolved backend TLS config's own sources.
+#[derive(Default)]
+pub struct InlineKeyComponents {
+    pub(crate) server_ca: InlineKeyComponent,
+    pub(crate) client_cert: InlineKeyComponent,
+    pub(crate) client_key: InlineKeyComponent,
+}
+
+/// A clone may be edited before its first use, so it derives its own.
+impl Clone for InlineKeyComponents {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// Derived state: two configs are equal by their sources alone.
+impl PartialEq for InlineKeyComponents {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for InlineKeyComponents {}
+
+impl fmt::Debug for InlineKeyComponents {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("InlineKeyComponents")
     }
 }
 

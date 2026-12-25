@@ -80,6 +80,7 @@ fn tls_for_port(tag: &str) -> BackendTlsConfig {
         san_allow_list_key_digest: None,
         tls_refused: false,
         suppress_global_client_identity: false,
+        inline_key_components: Default::default(),
     }
 }
 

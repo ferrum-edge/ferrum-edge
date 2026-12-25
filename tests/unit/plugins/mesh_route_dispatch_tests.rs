@@ -937,6 +937,7 @@ fn upstream_override_without_snapshot_resets_source_tls() {
         san_allow_list_key_digest: None,
         tls_refused: false,
         suppress_global_client_identity: false,
+        inline_key_components: Default::default(),
     };
     proxy_template.dispatch_port_overrides = Some(HashMap::from([(
         8080,
@@ -1008,6 +1009,7 @@ fn direct_backend_override_clears_existing_upstream_id() {
         san_allow_list_key_digest: None,
         tls_refused: false,
         suppress_global_client_identity: false,
+        inline_key_components: Default::default(),
     };
     let proxy = Arc::new(proxy_template);
     let mut ctx = ctx();
@@ -1112,6 +1114,7 @@ fn explicit_tls_override_applies_to_clone() {
         san_allow_list_key_digest: None,
         tls_refused: false,
         suppress_global_client_identity: false,
+        inline_key_components: Default::default(),
     }));
 
     let result = ctx.apply_route_overrides(Arc::clone(&proxy));
