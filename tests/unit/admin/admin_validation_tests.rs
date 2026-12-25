@@ -466,7 +466,10 @@ fn direct_api_spec_proxy_delete_rereads_ownership_and_uses_atomic_restore() {
     let ownership_validation = source
         .find("async fn validate_direct_api_spec_proxy_delete_restore_ownership(")
         .expect("direct proxy DELETE must validate authoritative restore ownership");
-    let ownership_validation = &source[ownership_validation..proxy_impl];
+    let ownership_validation = source[ownership_validation..]
+        .split_once("async fn validate_transaction_log_schema_candidates(")
+        .map(|(body, _)| body)
+        .expect("ownership validation must have a bounded source region");
     assert!(ownership_validation.contains("load_plugin_configs_by_id("));
     assert!(!ownership_validation.contains(".get_plugin_config("));
     assert!(ownership_validation.contains(".get_upstream(namespace, upstream_id)"));
