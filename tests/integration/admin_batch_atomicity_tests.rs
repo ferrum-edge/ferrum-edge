@@ -631,8 +631,6 @@ async fn batch_reports_the_first_stored_conflict_in_payload_order_across_bulk_re
 
     // Each step adds a conflict that the item-by-item order reaches earlier
     // than every conflict already in the payload.
-    upstreams[505]["name"] = json!("seed-upstream-name");
-    proxies[505]["name"] = json!("seed-proxy-name");
     let steps = [
         ("/upstreams", 505),
         ("/proxies", 505),
@@ -648,8 +646,14 @@ async fn batch_reports_the_first_stored_conflict_in_payload_order_across_bulk_re
     let mut seen = Vec::new();
     for (step, index) in steps {
         let (path, item) = match step {
-            "/upstreams" => ("/upstreams", upstreams[index].clone()),
-            "/proxies" => ("/proxies", proxies[index].clone()),
+            "/upstreams" => {
+                upstreams[index]["name"] = json!("seed-upstream-name");
+                ("/upstreams", upstreams[index].clone())
+            }
+            "/proxies" => {
+                proxies[index]["name"] = json!("seed-proxy-name");
+                ("/proxies", proxies[index].clone())
+            }
             "/proxies-route" => {
                 proxies[index]["listen_path"] = json!("/seed");
                 proxies[index]["hosts"] = json!(["api.seed.test"]);
