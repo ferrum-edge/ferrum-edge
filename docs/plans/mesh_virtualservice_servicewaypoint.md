@@ -591,7 +591,7 @@ PR that introduces them.
   - `ferrum_mesh_service_waypoint_l7_tunnels_active{namespace}` (gauge):
     concurrent L7-terminated HBONE `CONNECT` tunnels.
   - `ferrum_mesh_service_waypoint_l7_tunnel_terminations_total{reason,namespace}`
-    (counter): `reason` ∈ `{clean_close, idle_timeout, fence_revoked, inner_protocol_error, overload}`.
+    (counter): `reason` ∈ `{clean_close, idle_timeout, fence_revoked, inner_protocol_error, overload, response_failed}`.
   - `ferrum_mesh_service_waypoint_route_refusals_total{reason,namespace}`
     (counter): `reason` ∈ `{host_mismatch, cross_namespace_refused, unmodeled_service, authority_rewrite_refused, unrepresentable_split, binding_absent}`.
 
