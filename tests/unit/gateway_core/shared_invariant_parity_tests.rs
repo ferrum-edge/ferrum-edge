@@ -1703,9 +1703,9 @@ fn active_probing_resolves_targets_through_the_load_balancer_cache() {
 // ---------------------------------------------------------------------------
 // (d) RFC 9113 protocol-NACK classification is ONE predicate
 //
-// #4772 / #4074: reqwest, the H3 plain bridge and native gRPC each need to know
-// whether a backend refused a request before processing it. All three must ask
-// the same typed predicate — a second implementation is how one of them missed
+// #4772 / #4074: reqwest, the H3 plain bridge, native gRPC and the sidecar mTLS
+// dispatch each need to know whether a backend refused a request before
+// processing it. All of them must ask the same typed predicate — a second implementation is how one of them missed
 // the replay.
 // ---------------------------------------------------------------------------
 
@@ -1726,6 +1726,11 @@ const PROTOCOL_NACK_CONSUMERS: &[(&str, &str, &str)] = &[
         "native gRPC dispatch",
         "src/proxy/grpc_proxy.rs",
         "crate::retry::error_chain_is_protocol_nack",
+    ),
+    (
+        "sidecar mTLS dispatch",
+        "src/proxy/mod.rs",
+        "retry::error_chain_is_protocol_nack",
     ),
 ];
 

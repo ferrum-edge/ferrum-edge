@@ -17,6 +17,7 @@ use ferrum_edge::http3::server::{Http3ListenerOptions, start_http3_listener_with
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 const DEADLINE: Duration = Duration::from_secs(20);
@@ -514,10 +515,39 @@ enum StreamFate {
     Hold,
     /// Refuse it before processing it, so that the gateway may retry the call.
     Refuse,
+    /// Refuse the first one, and answer every later one after its upload.
+    RefuseFirst,
     /// End it with `INTERNAL_ERROR` instead of an answer.
     Break,
     /// End it with `INTERNAL_ERROR` in the middle of a `200` answer.
     BreakMidBody,
+}
+
+/// Read the whole upload and answer `200`. The `grpc-status` is `0` only when
+/// the upload is the message that every gRPC call in this file sends.
+async fn answer_after_upload(
+    request: Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+) {
+    let mut answer = Response::builder().status(StatusCode::OK);
+    if let Some(content_type) = request.headers().get("content-type") {
+        answer = answer.header("content-type", content_type);
+    }
+    let mut upload = request.into_body();
+    let mut received = Vec::new();
+    while let Some(Ok(chunk)) = upload.data().await {
+        let _ = upload.flow_control().release_capacity(chunk.len());
+        received.extend_from_slice(&chunk);
+    }
+    let answer = answer.body(()).expect("answer");
+    let Ok(mut body) = respond.send_response(answer, false) else {
+        return;
+    };
+    let _ = body.send_data(Bytes::from_static(EMPTY_MESSAGE), false);
+    let status = if received == EMPTY_MESSAGE { "0" } else { "13" };
+    let mut trailers = HeaderMap::new();
+    trailers.insert("grpc-status", status.parse().expect("grpc-status value"));
+    let _ = body.send_trailers(trailers);
 }
 
 /// A verified Sidecar peer that treats every stream as `fate` says, and a
@@ -531,6 +561,7 @@ async fn start_scripted_sidecar_peer(
         .expect("bind scripted Sidecar peer");
     let addr = listener.local_addr().expect("listener addr");
     let (seen, streams) = tokio::sync::mpsc::unbounded_channel();
+    let refused = Arc::new(AtomicUsize::new(0));
     tokio::spawn(async move {
         let inbound = build_spiffe_inbound_config(server_slot, true, Arc::new(Vec::new()))
             .expect("server config");
@@ -538,6 +569,7 @@ async fn start_scripted_sidecar_peer(
         while let Ok((tcp, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
             let seen = seen.clone();
+            let refused = Arc::clone(&refused);
             tokio::spawn(async move {
                 let Ok(tls) = acceptor.accept(tcp).await else {
                     return;
@@ -552,6 +584,13 @@ async fn start_scripted_sidecar_peer(
                     match fate {
                         StreamFate::Hold => held.push((request, respond)),
                         StreamFate::Refuse => respond.send_reset(h2::Reason::REFUSED_STREAM),
+                        StreamFate::RefuseFirst => {
+                            if refused.fetch_add(1, Ordering::SeqCst) == 0 {
+                                respond.send_reset(h2::Reason::REFUSED_STREAM);
+                            } else {
+                                tokio::spawn(answer_after_upload(request, respond));
+                            }
+                        }
                         StreamFate::Break => respond.send_reset(h2::Reason::INTERNAL_ERROR),
                         StreamFate::BreakMidBody => {
                             tokio::spawn(async move {
@@ -967,16 +1006,87 @@ async fn a_grpc_deadline_in_retry_backoff_names_nobody_inner() {
 
     // It speaks no TLS, so the dial of the first attempt fails.
     let nobody = start_refusing_app().await;
-    let sidecar = Caller::start(
-        "caller-backoff-grpc-sidecar",
-        &files,
-        vec![target(APP_PORT, sidecar_tags(nobody, peer_id))],
-        Some(retry),
-    )
-    .await;
-    let fields = sidecar.grpc_within(Some("2S")).await;
-    assert_eq!(fields.get("grpc-status").expect("grpc-status"), "4");
-    assert_none_named(&sidecar.series_for(1).await);
+    for (service, peer) in [
+        ("caller-backoff-grpc-sidecar", nobody),
+        ("caller-backoff-grpc-sidecar-refused", peer),
+    ] {
+        let sidecar = Caller::start(
+            service,
+            &files,
+            vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+            Some(retry.clone()),
+        )
+        .await;
+        let fields = sidecar.grpc_within(Some("2S")).await;
+        assert_eq!(fields.get("grpc-status").expect("grpc-status"), "4");
+        assert_none_named(&sidecar.series_for(1).await);
+    }
+}
+
+/// A peer that refuses a stream did not process the request (RFC 9113 §8.7), so
+/// the gateway sends it again, a gRPC POST too, within the retry budget and only
+/// when `retry_on_connect_failure` allows it. A peer that breaks a stream off for
+/// another reason may have processed the request.
+#[test]
+fn a_sidecar_request_is_sent_again_only_when_the_peer_refused_it() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        a_sidecar_request_is_sent_again_only_when_the_peer_refused_it_inner,
+    );
+}
+
+async fn a_sidecar_request_is_sent_again_only_when_the_peer_refused_it_inner() {
+    let files = mesh_identities_on_disk();
+    let peer_id = files.identities.peer_id.as_str();
+    for (service, fate, retry_on_connect_failure, expected_streams, answered) in [
+        (
+            "caller-refused-first",
+            StreamFate::RefuseFirst,
+            true,
+            2,
+            true,
+        ),
+        (
+            "caller-refused-no-retry",
+            StreamFate::RefuseFirst,
+            false,
+            1,
+            false,
+        ),
+        ("caller-refused-always", StreamFate::Refuse, true, 2, false),
+        ("caller-reset-once", StreamFate::Break, true, 1, false),
+    ] {
+        for plain in [false, true] {
+            let (peer, mut streams) =
+                start_scripted_sidecar_peer(Arc::clone(&files.identities.server_slot), fate).await;
+            let caller = Caller::start(
+                service,
+                &files,
+                vec![target(APP_PORT, sidecar_tags(peer, peer_id))],
+                Some(json!({
+                    "max_retries": 1,
+                    "retryable_methods": ["GET"],
+                    "retryable_status_codes": [],
+                    "retry_on_connect_failure": retry_on_connect_failure,
+                    "backoff": { "fixed": { "delay_ms": 1 } }
+                })),
+            )
+            .await;
+
+            if plain {
+                let status = caller.get().await;
+                assert_eq!(status == StatusCode::OK, answered, "{service}: {status}");
+            } else {
+                let fields = caller.grpc().await;
+                let status = fields.get("grpc-status").expect("grpc-status");
+                assert_eq!(status, if answered { "0" } else { "14" }, "{service}");
+            }
+            let mut seen = 0;
+            while streams.try_recv().is_ok() {
+                seen += 1;
+            }
+            assert_eq!(seen, expected_streams, "{service}, plain={plain}");
+        }
+    }
 }
 
 /// The peer had the request and then broke the stream off. The call failed, but

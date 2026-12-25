@@ -63301,14 +63301,13 @@ fn mesh_mtls_pool_error_response(
 }
 
 /// Post-establishment hyper failure on a mesh transport. `transport` selects
-/// only the fixed public noun and log message (issue #3927); the replayability
-/// boundary and `ErrorClass` are transport-identical.
+/// only the fixed public noun and log message (issue #3927).
 fn mesh_transport_hyper_error_response(
     proxy: &Proxy,
     transport: hbone_pool::MeshTransportLabel,
     err: hyper::Error,
     resolved_ip: Option<String>,
-    request_body_replayable: bool,
+    error_class: retry::ErrorClass,
 ) -> retry::BackendResponse {
     error!(
         proxy_id = %proxy.id,
@@ -63316,15 +63315,6 @@ fn mesh_transport_hyper_error_response(
         "{}",
         transport.tunneled_failure_log_message()
     );
-    // A canceled hyper dispatch with an immutable body proves the request was
-    // rejected by the client connection before it reached the peer stream
-    // (the same pooled-GOAWAY boundary used by direct H2 and gRPC). Other H2/H1
-    // errors may be post-wire and remain conservative protocol failures.
-    let error_class = if request_body_replayable && err.is_canceled() {
-        retry::ErrorClass::ConnectionPoolError
-    } else {
-        retry::ErrorClass::ProtocolError
-    };
     let error_body = transport.unavailable_body();
     retry::BackendResponse {
         status_code: 502,
@@ -63701,12 +63691,23 @@ fn hbone_hyper_error_response(
     resolved_ip: Option<String>,
     request_body_replayable: bool,
 ) -> retry::BackendResponse {
+    // A canceled hyper dispatch with an immutable body proves the request was
+    // rejected by the client connection before it reached the peer stream
+    // (the same pooled-GOAWAY boundary used by direct H2 and gRPC). Other
+    // errors may be post-wire and remain conservative protocol failures. An
+    // HTTP/2 error below this one is the tunnel's, which already carried the
+    // request, so it is never read as a protocol NACK.
+    let error_class = if request_body_replayable && err.is_canceled() {
+        retry::ErrorClass::ConnectionPoolError
+    } else {
+        retry::ErrorClass::ProtocolError
+    };
     mesh_transport_hyper_error_response(
         proxy,
         hbone_pool::MeshTransportLabel::Hbone,
         err,
         resolved_ip,
-        request_body_replayable,
+        error_class,
     )
 }
 
@@ -63739,6 +63740,22 @@ fn hbone_inner_h1_send_error_response(
     response
 }
 
+/// The class of a failed send on the sidecar's own HTTP/2 connection. A body the
+/// gateway still holds may be sent again, whatever the method, when the request
+/// never left hyper or the peer proved that it did not process it: it refused the
+/// stream, or excluded it from a graceful GOAWAY (RFC 9113 §8.7, §6.8). Native
+/// gRPC on the direct pool draws the same line (`GrpcBackendUnavailableKind`).
+fn mesh_mtls_send_error_class(
+    err: &hyper::Error,
+    request_body_replayable: bool,
+) -> retry::ErrorClass {
+    if request_body_replayable && (err.is_canceled() || retry::error_chain_is_protocol_nack(err)) {
+        retry::ErrorClass::ConnectionPoolError
+    } else {
+        retry::ErrorClass::ProtocolError
+    }
+}
+
 /// Sidecar SVID-mTLS counterpart of [`hbone_hyper_error_response`] (issue
 /// #3927). Also serves the Sidecar `ingress[]` h2c Unix transport, which shares
 /// this dispatch body and already reports itself as the sidecar path on the
@@ -63749,12 +63766,13 @@ fn mesh_mtls_hyper_error_response(
     resolved_ip: Option<String>,
     request_body_replayable: bool,
 ) -> retry::BackendResponse {
+    let error_class = mesh_mtls_send_error_class(&err, request_body_replayable);
     mesh_transport_hyper_error_response(
         proxy,
         hbone_pool::MeshTransportLabel::SidecarMtls,
         err,
         resolved_ip,
-        request_body_replayable,
+        error_class,
     )
 }
 
@@ -71168,17 +71186,12 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                     );
                 }
             }
-            let error_class = if request_body_replayable && err.is_canceled() {
-                retry::ErrorClass::ConnectionPoolError
-            } else {
-                retry::ErrorClass::ProtocolError
-            };
             return (
                 if is_grpc_flavored {
                     mesh_grpc_unavailable_response(
                         resolved_ip,
                         "sidecar mTLS backend unavailable",
-                        error_class,
+                        mesh_mtls_send_error_class(&err, request_body_replayable),
                     )
                 } else {
                     mesh_mtls_hyper_error_response(proxy, err, resolved_ip, request_body_replayable)
