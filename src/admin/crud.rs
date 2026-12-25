@@ -4,7 +4,7 @@ use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet, hash_map::DefaultHasher};
+use std::collections::{BTreeSet, HashMap, HashSet, hash_map::DefaultHasher};
 use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2359,6 +2359,27 @@ pub(crate) async fn validate_plugin_graph_proxy_deletion_candidate(
     validate_candidate_plugin_graph_off_thread(candidate, http_client).await
 }
 
+/// Authoritative plugin configs for `ids`, keyed by id; an id with no row is
+/// absent. Callers walk their own ordered id list
+/// against the map, so which failure is reported first does not depend on the
+/// read order.
+pub(crate) async fn load_plugin_configs_by_id(
+    db: &dyn DatabaseBackend,
+    namespace: &str,
+    ids: BTreeSet<&str>,
+) -> DbResult<HashMap<String, PluginConfig>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids: Vec<String> = ids.into_iter().map(str::to_string).collect();
+    Ok(db
+        .get_plugin_configs_by_ids(namespace, &ids)
+        .await?
+        .into_iter()
+        .map(|plugin| (plugin.id.clone(), plugin))
+        .collect())
+}
+
 /// A direct proxy delete can cascade resources that the runtime snapshot
 /// deliberately exposes without API-spec ownership metadata. Re-read every
 /// resource that compensation would classify as hand-owned before persistence,
@@ -2407,20 +2428,26 @@ async fn validate_direct_api_spec_proxy_delete_restore_ownership(
         .map(|association| association.plugin_config_id.as_str())
         .collect::<HashSet<_>>();
 
-    for snapshot_plugin in snapshot.plugin_configs.iter().filter(|plugin| {
-        plugin.proxy_id.as_deref() == Some(proxy.id.as_str())
-            || (plugin.scope == PluginScope::ProxyGroup
-                && associated_ids.contains(plugin.id.as_str())
-                && !other_associated_ids.contains(plugin.id.as_str()))
-    }) {
-        let Some(plugin) = db
-            .get_plugin_config(namespace, &snapshot_plugin.id)
+    let cascade_plugin_ids = snapshot
+        .plugin_configs
+        .iter()
+        .filter(|plugin| {
+            plugin.proxy_id.as_deref() == Some(proxy.id.as_str())
+                || (plugin.scope == PluginScope::ProxyGroup
+                    && associated_ids.contains(plugin.id.as_str())
+                    && !other_associated_ids.contains(plugin.id.as_str()))
+        })
+        .map(|plugin| plugin.id.as_str())
+        .collect::<Vec<_>>();
+    let current_plugins =
+        load_plugin_configs_by_id(db, namespace, cascade_plugin_ids.iter().copied().collect())
             .await
-            .map_err(AfterValidateError::Db)?
-        else {
+            .map_err(AfterValidateError::Db)?;
+    for plugin_id in cascade_plugin_ids {
+        let Some(plugin) = current_plugins.get(plugin_id) else {
             return Err(AfterValidateError::BadRequest(vec![format!(
                 "proxy '{}' cascade plugin '{}' disappeared before API-spec restore ownership validation",
-                proxy.id, snapshot_plugin.id
+                proxy.id, plugin_id
             )]));
         };
         if let Some(owner) = plugin.api_spec_id.as_deref()
@@ -5890,11 +5917,16 @@ impl AdminResource for Proxy {
             })
             .map(|plugin| plugin.id.clone())
             .collect::<Vec<_>>();
+        // One authoritative read covers the plugins to restore and the
+        // remaining associations; both loops below check them in order.
+        let mut lookup_ids: BTreeSet<&str> =
+            additional_plugin_ids.iter().map(String::as_str).collect();
+        lookup_ids.extend(associated_ids.difference(&owned_plugin_ids).copied());
+        let mut current_plugins = load_plugin_configs_by_id(db, namespace, lookup_ids).await?;
         let mut additional_plugins = Vec::with_capacity(additional_plugin_ids.len());
         for plugin_id in &additional_plugin_ids {
-            let plugin = db
-                .get_plugin_config(namespace, plugin_id)
-                .await?
+            let plugin = current_plugins
+                .remove(plugin_id)
                 .ok_or_else(|| {
                     api_spec_restore_snapshot_validation(format!(
                         "API spec '{}' direct proxy delete snapshot lost plugin '{}' before persistence",
@@ -5920,22 +5952,19 @@ impl AdminResource for Proxy {
             {
                 continue;
             }
-            let plugin = db
-                .get_plugin_config(namespace, plugin_id)
-                .await?
-                .ok_or_else(|| {
-                    api_spec_restore_snapshot_validation(format!(
-                        "API spec '{}' proxy association references missing plugin '{}'",
-                        spec.id, plugin_id
-                    ))
-                })?;
+            let plugin = current_plugins.get(plugin_id).ok_or_else(|| {
+                api_spec_restore_snapshot_validation(format!(
+                    "API spec '{}' proxy association references missing plugin '{}'",
+                    spec.id, plugin_id
+                ))
+            })?;
             if let Some(owner) = plugin.api_spec_id.as_deref() {
                 return Err(api_spec_restore_snapshot_validation(format!(
                     "API spec '{}' cannot delete proxy '{}': associated plugin '{}' is owned by API spec '{}'",
                     spec.id, previous.id, plugin.id, owner
                 )));
             }
-            validate_api_spec_proxy_plugin_association(&plugin, &previous.id)
+            validate_api_spec_proxy_plugin_association(plugin, &previous.id)
                 .map_err(|error| api_spec_restore_snapshot_validation(error.to_string()))?;
         }
 

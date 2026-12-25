@@ -4746,7 +4746,7 @@ fn profiled_count(entry: &Document, field: &str) -> i64 {
 }
 
 async fn assert_uniqueness_checks_use_partial_indexes(url: &str, replica_set: Option<&str>) {
-    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::db_backend::{DatabaseBackend, UniqueValue};
 
     const DOCUMENTS: usize = 2_000;
     let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
@@ -4844,6 +4844,29 @@ async fn assert_uniqueness_checks_use_partial_indexes(url: &str, replica_set: Op
                 "{collection}.{field} examined {examined} of {DOCUMENTS} documents"
             );
         }
+
+        // `POST /batch` asks the same question for many values at once and
+        // must stay on the same index.
+        start_profiling(&observer).await;
+        let kind = match (collection, field) {
+            ("consumers", "credentials.keyauth.key") => UniqueValue::KeyauthKey,
+            ("consumers", _) => UniqueValue::MtlsIdentity,
+            ("proxies", _) => UniqueValue::ProxyName,
+            _ => UniqueValue::UpstreamName,
+        };
+        let stored = store
+            .any_value_stored("ferrum", kind, &["free".to_string(), taken.to_string()])
+            .await
+            .expect("bulk uniqueness read");
+        assert!(stored, "{collection}.{field}");
+        let entries = stop_profiling(&observer, collection).await;
+        assert_eq!(entries.len(), 1, "one query for every value: {entries:?}");
+        let plan = entries[0].get_str("planSummary").expect("planSummary");
+        assert!(
+            plan.starts_with("IXSCAN") && plan.contains(field),
+            "{collection}.{field} bulk read must use its partial index, got {plan}"
+        );
+        assert!(profiled_count(&entries[0], "docsExamined") <= 1);
     }
     observer.drop().await.expect("drop per-run database");
 }
@@ -5595,6 +5618,66 @@ async fn assert_port_scoped_routes_use_partial_index(url: &str, replica_set: Opt
         }
     }
     assert_eq!((host_only, with_path), (5, 3), "every route check profiled");
+
+    // The bulk read of `POST /batch` finds the same buckets, with one query
+    // for all host-only ports.
+    let path_key = (Some(20_007), Some("/r2007".to_string()));
+    let keys = [
+        (Some(20_007), Some("/free".to_string())),
+        path_key.clone(),
+        (None, None),
+        (Some(20_099), None),
+        (Some(20_098), None),
+        (Some(40_000), None),
+    ];
+    start_profiling(&observer).await;
+    let stored = store
+        .stored_route_keys("ferrum", &keys)
+        .await
+        .expect("bulk route read");
+    let expected = [path_key, (Some(20_099), None), (Some(20_098), None)];
+    assert_eq!(
+        stored,
+        expected
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>()
+    );
+    let entries = stop_profiling(&observer, "proxies").await;
+    let finds = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .get_document("command")
+                .is_ok_and(|command| command.contains_key("find"))
+        })
+        .count();
+    assert_eq!(finds, 3, "path, port-agnostic and port reads: {entries:?}");
+
+    // MongoDB matches a decimal port to an integer one. The bulk read must not
+    // drop such a document: it fails, and the caller runs the point checks.
+    proxies
+        .update_one(
+            doc! { "id": "r99" },
+            doc! { "$set": { "listen_port": Bson::Decimal128("20099".parse().expect("decimal")) } },
+        )
+        .await
+        .expect("store a decimal port");
+    store
+        .stored_route_keys("ferrum", &keys)
+        .await
+        .expect_err("a port that is not an exact integer");
+    assert!(
+        !store
+            .check_listen_path_unique(
+                "ferrum",
+                Some(20_099),
+                None,
+                &["h99.example".to_string()],
+                None,
+            )
+            .await
+            .expect("point route check")
+    );
     observer.drop().await.expect("drop per-run database");
 }
 

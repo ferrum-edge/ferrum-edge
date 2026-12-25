@@ -2534,6 +2534,50 @@ impl std::fmt::Display for DbTlsReconnectError {
 // renders its own chain, and `Display` above includes it.
 impl std::error::Error for DbTlsReconnectError {}
 
+/// The values [`DatabaseBackend::any_value_stored`] can look for. Each one
+/// names the point check whose comparison it repeats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UniqueValue {
+    /// [`DatabaseBackend::check_consumer_identity_unique`]
+    ConsumerIdentity,
+    /// [`DatabaseBackend::check_keyauth_key_unique`]
+    KeyauthKey,
+    /// [`DatabaseBackend::check_mtls_identity_unique`]
+    MtlsIdentity,
+    /// [`DatabaseBackend::check_proxy_name_unique`]
+    ProxyName,
+    /// [`DatabaseBackend::check_upstream_name_unique`]
+    UpstreamName,
+}
+
+/// The `(listen_port, listen_path)` bucket of an HTTP-family route.
+pub type RouteKey = (Option<u16>, Option<String>);
+
+/// Split `keys` into the port and path lists of bounded bulk reads, at most
+/// 500 values each. An empty list stands for a missing port or path.
+pub(crate) fn route_key_groups(keys: &[RouteKey]) -> Vec<(BTreeSet<u16>, BTreeSet<&str>)> {
+    let mut groups = Vec::new();
+    for chunk in keys.chunks(250) {
+        for (has_port, has_path) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut group = chunk
+                .iter()
+                .filter(|(port, path)| port.is_some() == has_port && path.is_some() == has_path)
+                .peekable();
+            if group.peek().is_none() {
+                continue;
+            }
+            let mut ports = BTreeSet::new();
+            let mut paths = BTreeSet::new();
+            for (port, path) in group {
+                ports.extend(*port);
+                paths.extend(path.as_deref());
+            }
+            groups.push((ports, paths));
+        }
+    }
+    groups
+}
+
 /// Unified database backend trait.
 ///
 /// This trait defines all operations needed by the admin API, operating modes,
@@ -3009,6 +3053,15 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
         namespace: &str,
         id: &str,
     ) -> Result<Option<PluginConfig>, anyhow::Error>;
+    /// Read the plugin configs in `ids` that exist in `namespace`, with the
+    /// same authoritative source and decoding as [`Self::get_plugin_config`]
+    /// but in bounded batches instead of one read per id. Ids with no row are
+    /// absent from the result, and the result order is unspecified.
+    async fn get_plugin_configs_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<PluginConfig>, anyhow::Error>;
     /// Return a stable, backend-paginated plugin-config page and namespace
     /// total, optionally narrowed to a single `proxy_id`. Callers must pass a
     /// positive bounded `limit` and an `offset` in `0..=i64::MAX`; admin
@@ -3033,6 +3086,15 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
         namespace: &str,
         id: &str,
     ) -> Result<Option<Upstream>, anyhow::Error>;
+    /// Read the upstreams in `ids` that exist in `namespace`, with the same
+    /// authoritative source and decoding as [`Self::get_upstream`] but in
+    /// bounded batches. Ids with no row are absent from the result, and the
+    /// result order is unspecified.
+    async fn get_upstreams_by_ids(
+        &self,
+        namespace: &str,
+        ids: &[String],
+    ) -> Result<Vec<Upstream>, anyhow::Error>;
     async fn cleanup_orphaned_upstream(
         &self,
         namespace: &str,
@@ -3301,6 +3363,27 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
     // -----------------------------------------------------------------------
     // Validation queries
     // -----------------------------------------------------------------------
+
+    /// Whether any of `values` is already stored in `namespace`, read in
+    /// bounded batches with the comparison of the point check `kind` names.
+    /// `false` means that check would accept every value.
+    async fn any_value_stored(
+        &self,
+        namespace: &str,
+        kind: UniqueValue,
+        values: &[String],
+    ) -> Result<bool, anyhow::Error>;
+
+    /// The buckets of the stored HTTP-family routes that
+    /// [`Self::check_listen_path_unique`] would compare with a candidate in
+    /// one of `keys`, read in bounded batches. The result can hold buckets
+    /// that are not in `keys`. A stored port or path that is not an exact
+    /// [`RouteKey`] is an error.
+    async fn stored_route_keys(
+        &self,
+        namespace: &str,
+        keys: &[RouteKey],
+    ) -> Result<HashSet<RouteKey>, anyhow::Error>;
 
     /// Returns `true` when the `(listen_port, listen_path, hosts)` combination
     /// does not conflict with any existing proxy in `namespace`.
