@@ -1,6 +1,7 @@
 use ferrum_edge::RouterCache;
 use ferrum_edge::config::types::{
-    AuthMode, BackendScheme, DispatchKind, GatewayConfig, Proxy, wildcard_matches,
+    AuthMode, BackendScheme, DispatchKind, GatewayConfig, Proxy, validate_host_entry,
+    wildcard_matches,
 };
 use ferrum_edge::modes::mesh::MeshTrafficDirection;
 use ferrum_edge::modes::mesh::config::{AppProtocol, MeshConfig, MeshService, ServicePort};
@@ -3253,12 +3254,15 @@ fn generated_proxies(generator: &mut Generator) -> Vec<Proxy> {
     for index in 0..24 {
         let mut hosts: Vec<String> = Vec::new();
         for _ in 0..generator.below(3) {
-            let name = generator.labels(&["a", "b", "com", "com", "é", ""], 3);
+            let name = generator.labels(&["a", "b", "com", "com", "b-1"], 3);
             let host = if generator.one_in(3) {
                 name
             } else {
                 format!("*.{name}")
             };
+            // Only hosts that a configuration can hold. An empty one would also
+            // share its cache key with a request that has no host.
+            assert_eq!(validate_host_entry(&host), Ok(()));
             if !hosts.contains(&host) {
                 hosts.push(host);
             }
@@ -3300,7 +3304,7 @@ fn indexed_lookup_agrees_with_a_linear_reference() {
 
         for _ in 0..400 {
             let host = (!generator.one_in(12))
-                .then(|| generator.labels(&["a", "b", "com", "com", "é", "A", "*", ""], 4));
+                .then(|| generator.labels(&["a", "b", "com", "com", "b-1", "é", "A", "*", ""], 4));
             let mut path = generator.path(&["a", "b", "ab", "é", "éa", "%41", "a%2Fb", ""], 5);
             if generator.one_in(10) {
                 path.remove(0);
