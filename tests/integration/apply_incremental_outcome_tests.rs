@@ -4383,3 +4383,39 @@ async fn incremental_apply_schedules_a_capability_refresh_unless_only_consumers_
     );
     assert!(refresh.take_scheduled(), "proxy added");
 }
+
+/// Issue #8277: normalization already projects upstream TLS, so one apply
+/// projects once, and the published proxies carry the replaced upstream's TLS.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_config_apply_projects_upstream_tls_once() {
+    use ferrum_edge::config::types::upstream_tls_projections_for_test;
+
+    let published_sni = |state: &ProxyState| {
+        state
+            .current_config()
+            .proxies
+            .iter()
+            .find(|proxy| proxy.id == "routed")
+            .and_then(|proxy| proxy.resolved_tls.sni.clone())
+    };
+    let state = proxy_state_with_config(capability_refresh_base());
+
+    let mut candidate = (*state.current_config()).clone();
+    candidate.upstreams[0].backend_tls_sni = Some("full.test".to_string());
+    candidate.upstreams[0].updated_at = UtcTimestamp::now();
+    let before = upstream_tls_projections_for_test();
+    assert_eq!(state.update_config(candidate), ConfigApplyOutcome::Applied);
+    assert_eq!(upstream_tls_projections_for_test() - before, 1);
+    assert_eq!(published_sni(&state).as_deref(), Some("full.test"));
+
+    let mut upstream = state.current_config().upstreams[0].clone();
+    upstream.backend_tls_sni = Some("delta.test".to_string());
+    upstream.updated_at = UtcTimestamp::now();
+    let before = upstream_tls_projections_for_test();
+    assert_eq!(
+        apply_upstream_upsert_at(&state, upstream, UtcTimestamp::now()).await,
+        ConfigApplyOutcome::Applied
+    );
+    assert_eq!(upstream_tls_projections_for_test() - before, 1);
+    assert_eq!(published_sni(&state).as_deref(), Some("delta.test"));
+}

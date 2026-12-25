@@ -11979,7 +11979,6 @@ mod inner {
             // atomic swap and broadcast ahead of it. See
             // `record_trust_generation_published`.
             config.normalize_fields();
-            config.resolve_upstream_tls();
 
             // Fail-closed Consumer `jwt` secret policy, parity with the SQL
             // loader: strip weak, malformed, or cross-Consumer shared JWT

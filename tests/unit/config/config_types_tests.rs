@@ -3,7 +3,7 @@ use ferrum_edge::config::types::{
     H2UpgradePolicy, LocalityPreference, MeshSdConfig, PluginAssociation, PluginConfig,
     PluginScope, Proxy, ResolvedPortOverride, ResolvedSubsetTrafficPolicy, RetryConfig, SdProvider,
     ServiceDiscoveryConfig, Upstream, UpstreamPortOverride, UpstreamTarget, hosts_overlap,
-    route_conflict_pair_checks_for_test, validate_host_entry,
+    route_conflict_pair_checks_for_test, upstream_tls_projections_for_test, validate_host_entry,
     validate_resource_id, wildcard_matches,
 };
 use ferrum_edge::modes::mesh::config::{
@@ -8254,4 +8254,38 @@ fn route_conflict_validation_does_not_compare_distinct_hosts_pairwise() {
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(route_conflict_pair_checks_for_test() - before, 1);
     }
+}
+
+#[test]
+fn normalize_fields_projects_upstream_tls_once_and_completely() {
+    // Loads and reloads no longer project a second time after normalization
+    // (issue #8277), so its own projection must already be the final one.
+    let mut config = empty_config();
+    let mut upstream = make_upstream("u1");
+    upstream.backend_tls_server_ca_cert_path = Some("/first/ca.pem".into());
+    config.upstreams = vec![upstream];
+    config.proxies = (0..3)
+        .map(|index| {
+            let mut proxy = make_proxy(&format!("p{index}"), &format!("/{index}"));
+            proxy.upstream_id = Some("u1".to_string());
+            proxy
+        })
+        .collect();
+
+    let before = upstream_tls_projections_for_test();
+    config.normalize_fields();
+    assert_eq!(upstream_tls_projections_for_test() - before, 1);
+
+    config.upstreams[0].backend_tls_server_ca_cert_path = Some("/second/ca.pem".into());
+    config.normalize_fields();
+    let normalized = config.proxies.clone();
+    config.resolve_upstream_tls();
+    assert_eq!(config.proxies, normalized);
+    assert_eq!(
+        config.proxies[2]
+            .resolved_tls
+            .server_ca_cert_path
+            .as_deref(),
+        Some("/second/ca.pem")
+    );
 }

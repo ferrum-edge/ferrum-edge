@@ -15831,9 +15831,9 @@ impl ProxyState {
         // `normalize_fields()` calls `resolve_dispatch_kind()` internally
         // (see `GatewayConfig::normalize_fields` rustdoc) so we don't need
         // a separate call here.
+        // It also resolves upstream TLS into each proxy's `resolved_tls`, and
+        // nothing below changes an upstream or a proxy's upstream reference.
         new_config.normalize_fields();
-        // Resolve upstream TLS into each proxy's resolved_tls before applying.
-        new_config.resolve_upstream_tls();
         // Full snapshots can arrive from sources that bypass the SQL/Mongo
         // loaders, notably CP-to-DP config sync and declarative files. Sort
         // deterministically by `(namespace, id)` so first-wins HMAC quarantine
@@ -16755,10 +16755,9 @@ impl ProxyState {
         // Validate the patched config before applying. `validate_full_config`
         // is the shared validation pipeline used by both `update_config` and
         // `apply_incremental` so the two swap paths cannot drift in what they
-        // accept. Normalize + resolve must run first so the validators see
-        // canonicalized fields.
+        // accept. Normalization must run first so the validators see
+        // canonicalized fields and resolved upstream TLS.
         new_config.normalize_fields();
-        new_config.resolve_upstream_tls();
         // Fail-closed hmac_auth secret policy for point-loaded consumer rows:
         // full snapshots quarantine weak/duplicate HMAC secrets in
         // `update_config`, but deltas from non-database or older control-plane
@@ -17267,7 +17266,6 @@ impl ProxyState {
     pub fn canonicalize_snapshot_for_comparison(&self, config: &GatewayConfig) -> GatewayConfig {
         let mut candidate = config.clone();
         candidate.normalize_fields();
-        candidate.resolve_upstream_tls();
         candidate
             .consumers
             .sort_by(|a, b| (&a.namespace, &a.id).cmp(&(&b.namespace, &b.id)));

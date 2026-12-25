@@ -5427,6 +5427,7 @@ impl GatewayConfig {
     /// the upstream-level TLS — same behaviour as a proxy with no
     /// `upstream_subset` at all.
     pub fn resolve_upstream_tls(&mut self) {
+        UPSTREAM_TLS_PROJECTIONS.with(|count| count.set(count.get().saturating_add(1)));
         // Build a map of (namespace, upstream_id) → TLS config for O(1)
         // lookups. Bare-id maps would last-win across tenants that share an
         // upstream id and project the wrong TLS onto every referencing proxy.
@@ -7389,6 +7390,10 @@ thread_local! {
     /// test can prove distinct hosts are not compared pairwise (issue #8264).
     /// Thread-local so parallel tests cannot perturb the count.
     static ROUTE_CONFLICT_PAIR_CHECKS: Cell<u64> = const { Cell::new(0) };
+
+    /// Upstream TLS projections run on this thread, so a test can prove one
+    /// configuration apply projects once (issue #8277).
+    static UPSTREAM_TLS_PROJECTIONS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Number of proxy pairs route-conflict validation examined on the calling
@@ -7396,6 +7401,13 @@ thread_local! {
 #[doc(hidden)]
 pub fn route_conflict_pair_checks_for_test() -> u64 {
     ROUTE_CONFLICT_PAIR_CHECKS.with(Cell::get)
+}
+
+/// Number of [`GatewayConfig::resolve_upstream_tls`] runs on the calling
+/// thread since it started.
+#[doc(hidden)]
+pub fn upstream_tls_projections_for_test() -> u64 {
+    UPSTREAM_TLS_PROJECTIONS.with(Cell::get)
 }
 
 /// Which host-overlap predicate a [`RouteHostIndex`] proposes pairs for.

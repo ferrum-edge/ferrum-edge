@@ -1737,7 +1737,6 @@ fn build_normalized_namespace_view(
         ..GatewayConfig::default()
     };
     view.normalize_fields();
-    view.resolve_upstream_tls();
     view
 }
 
@@ -1898,7 +1897,6 @@ fn run_naive_reference_admission(
             ..GatewayConfig::default()
         };
         view.normalize_fields();
-        view.resolve_upstream_tls();
         let mut errors = Vec::new();
         if let Err(found) = view.validate_all_fields_without_node_local_checks() {
             errors.extend(found);
