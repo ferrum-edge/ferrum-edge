@@ -10614,6 +10614,38 @@ async fn coalesced_clean_sse_events_are_inspected_and_delivered() {
     }
 }
 
+/// Issue #8287: thousands of tiny deltas fit in one large byte window. They are
+/// held whole, inspected once at the end, and delivered unchanged.
+#[tokio::test]
+async fn a_large_byte_window_holds_many_small_deltas_until_the_end() {
+    let server = MockServer::start().await;
+    mount_orthogonal_embedding_mock(&server).await;
+    let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
+    config["streaming_response"] = json!("inspect");
+    config["streaming"] = json!({"window": "bytes", "max_window_bytes": 1_048_576});
+    let plugin = plugin(&config);
+
+    let delta = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n";
+    let body = delta.repeat(4096);
+    let ctx = inspect_marked_ctx();
+    let mut inspector = plugin
+        .response_stream_inspector(&ctx, 200, Some("text/event-stream"))
+        .expect("inspector for event stream");
+    for chunk in body.chunks(delta.len()) {
+        match inspector
+            .on_chunk(&bytes::Bytes::copy_from_slice(chunk))
+            .await
+        {
+            ResponseStreamAction::Forward(bytes) => assert!(bytes.is_empty(), "still held"),
+            ResponseStreamAction::Terminate(_) => panic!("a clean stream was cut"),
+        }
+    }
+    match inspector.on_end().await {
+        ResponseStreamAction::Forward(bytes) => assert_eq!(bytes, body),
+        ResponseStreamAction::Terminate(_) => panic!("a clean stream was cut"),
+    }
+}
+
 #[tokio::test]
 async fn dry_run_stream_inspection_never_cuts_on_a_provider_error() {
     // `dry_run` never rejects or cuts traffic. The buffered path already honors
