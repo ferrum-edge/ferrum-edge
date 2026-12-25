@@ -91,23 +91,29 @@ pub enum ServiceWaypointL7TunnelTermination {
     /// or bound-Service withdrawal). `RST_STREAM(CONNECT_ERROR)`.
     FenceRevoked,
     /// The inner HTTP framing failed: malformed or non-HTTP bytes, an HTTP/2
-    /// protocol error, or a peer that closed the tunnel before a request head
-    /// or a response was complete. `RST_STREAM(CONNECT_ERROR)`; never an L4
-    /// relay.
+    /// protocol error, or a peer that closed the tunnel before a request or a
+    /// response was complete. `RST_STREAM(CONNECT_ERROR)`; never an L4 relay.
     InnerProtocolError,
     /// The gateway tore the tunnel down: the shutdown drain wait ended with
     /// requests still in flight, or an authorization-lifetime transport close.
     /// `RST_STREAM(CONNECT_ERROR)`.
     Overload,
+    /// The response to an inner HTTP/1 request failed after its head was
+    /// handed to the inner server, while the peer's inner HTTP was correct:
+    /// the backend broke the body off, or the gateway cut it.
+    /// `RST_STREAM(CONNECT_ERROR)`, because the response is incomplete. An
+    /// inner HTTP/2 server resets only the one inner stream instead.
+    ResponseFailed,
 }
 
 impl ServiceWaypointL7TunnelTermination {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::CleanClose,
         Self::IdleTimeout,
         Self::FenceRevoked,
         Self::InnerProtocolError,
         Self::Overload,
+        Self::ResponseFailed,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -117,6 +123,7 @@ impl ServiceWaypointL7TunnelTermination {
             Self::FenceRevoked => "fence_revoked",
             Self::InnerProtocolError => "inner_protocol_error",
             Self::Overload => "overload",
+            Self::ResponseFailed => "response_failed",
         }
     }
 
@@ -127,6 +134,7 @@ impl ServiceWaypointL7TunnelTermination {
             Self::FenceRevoked => 2,
             Self::InnerProtocolError => 3,
             Self::Overload => 4,
+            Self::ResponseFailed => 5,
         }
     }
 
@@ -827,6 +835,8 @@ struct TunnelActivity {
     /// yields to `ClientWriteStallIo` and any forced teardown resets the outer
     /// stream rather than abandoning undrained output without a permit/fence.
     output_pending: AtomicBool,
+    /// The inner server has read the end of the peer's stream, or its failure.
+    peer_ended: AtomicBool,
 }
 
 impl TunnelActivity {
@@ -868,7 +878,11 @@ impl AsyncRead for TunnelIo {
                 // This read registered no waker: schedule the next one here.
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
+            } else if buf.remaining() > 0 {
+                self.activity.peer_ended.store(true, Ordering::Release);
             }
+        } else if polled.is_ready() {
+            self.activity.peer_ended.store(true, Ordering::Release);
         }
         polled
     }
@@ -1374,8 +1388,10 @@ async fn serve_tunnel(
     let revocation = tunnel.revocation_token();
 
     // Whether the inner server failed because the tunnel ended before a
-    // request head or a response was complete. Only the log tells it apart.
+    // request or a response was complete. Only the log tells it apart.
     let mut ended_mid_message = false;
+    // What broke a response off, for the log.
+    let mut response_error_kind = "";
     let mut classify_conn_result = |result: Result<
         (),
         Box<dyn std::error::Error + Send + Sync>,
@@ -1391,10 +1407,24 @@ async fn serve_tunnel(
                     );
                     ServiceWaypointL7TunnelTermination::Overload
                 } else {
-                    ended_mid_message = err
-                        .downcast_ref::<hyper::Error>()
-                        .is_some_and(hyper::Error::is_incomplete_message);
-                    ServiceWaypointL7TunnelTermination::InnerProtocolError
+                    let error = err.downcast_ref::<hyper::Error>();
+                    // hyper reports a response it could not take from the
+                    // gateway as a "user" error. That alone does not clear the
+                    // peer: hyper hands a broken upload to the request body,
+                    // the backend request fails on it, and the response body
+                    // then fails in turn. So the peer's half must be intact.
+                    let response_failed = error.is_some_and(hyper::Error::is_user);
+                    let peer_ended = activity.peer_ended.load(Ordering::Acquire);
+                    if response_failed && !peer_ended && !h1_framing_signals.saw_invalid_framing() {
+                        response_error_kind = crate::retry::error_class_log_kind(
+                            crate::retry::classify_body_error(err.as_ref()).0,
+                        );
+                        ServiceWaypointL7TunnelTermination::ResponseFailed
+                    } else {
+                        ended_mid_message = (response_failed && peer_ended)
+                            || error.is_some_and(hyper::Error::is_incomplete_message);
+                        ServiceWaypointL7TunnelTermination::InnerProtocolError
+                    }
                 }
             }
         }
@@ -1489,6 +1519,13 @@ async fn serve_tunnel(
             service_port = facts.context.target.service_port,
             termination = ending.as_str(),
             "ServiceWaypoint L7 HBONE tunnel reset: the inner bytes are not valid HTTP, or the inner connection failed"
+        ),
+        ServiceWaypointL7TunnelTermination::ResponseFailed => warn_sampled!(
+            namespace = %namespace,
+            service_port = facts.context.target.service_port,
+            termination = ending.as_str(),
+            error_kind = response_error_kind,
+            "ServiceWaypoint L7 HBONE tunnel reset: the backend broke off a response, or the gateway cut it, before its body was complete"
         ),
         _ => debug!(
             namespace = %namespace,
