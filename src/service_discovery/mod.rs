@@ -31,6 +31,7 @@ use dashmap::DashMap;
 use health::{
     DiscoveryFailureReason, DiscoveryStaleness, FencedPublish, FencedWithdrawal, WithdrawalAttempt,
 };
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -2291,6 +2292,7 @@ fn install_merged_targets(
     health_checker.restart_upstream_probes_for_discovered(upstream_namespace, upstream_id, merged);
     if let Some(epoch_store) = request_epoch {
         let epoch = epoch_store.load();
+        let mut attached_proxy_ids: HashSet<&str> = HashSet::new();
         for proxy in epoch.config.proxies.iter().filter(|proxy| {
             proxy_targets_discovered_upstream(proxy, upstream_namespace, upstream_id)
         }) {
@@ -2299,16 +2301,18 @@ fn install_merged_targets(
                 &proxy.id,
                 merged,
             );
-            // Same iteration, same merged slice: the breaker layer and the
-            // passive-health layer can never disagree about which proxies
-            // target this upstream, and retired targets release their breaker
-            // admission slots without waiting for a config delta (#4516).
-            circuit_breaker_cache.prune_stale_targets_for_proxy(
-                &proxy.namespace,
-                &proxy.id,
-                merged,
-            );
+            attached_proxy_ids.insert(proxy.id.as_str());
         }
+        // The proxies the loop above visited, same merged slice: the breaker
+        // layer and the passive-health layer can never disagree about which
+        // proxies target this upstream, and retired targets release their
+        // breaker admission slots without waiting for a config delta (#4516).
+        // An attached proxy is always in the upstream's own namespace.
+        circuit_breaker_cache.prune_stale_targets_for_proxies(
+            upstream_namespace,
+            &attached_proxy_ids,
+            merged,
+        );
     }
     if let Some(registry) = backend_capabilities {
         let published = lb_cache.load_inner();

@@ -1676,7 +1676,7 @@ fn discovery_publication_prunes_both_layers_together() {
     let discovery = source("src/service_discovery/mod.rs");
     for layer in [
         "remove_stale_passive_targets_for_proxy(",
-        "prune_stale_targets_for_proxy(",
+        "prune_stale_targets_for_proxies(",
     ] {
         assert!(
             discovery.contains(layer),
