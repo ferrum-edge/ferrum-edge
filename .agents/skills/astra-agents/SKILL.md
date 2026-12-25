@@ -139,8 +139,7 @@ temporary prompt after the worker exits.
 Start each worker in its own long-lived execution session and retain its exact session handle or
 PID. One worker per tool call keeps completion and failure attributable. Use `pgrep -x codex` only
 as a fleet-wide cross-check because it can include unrelated Codex sessions. Never kill processes
-by name. Cap this workflow at seven concurrent workers unless the user explicitly sets a different
-cap.
+by name.
 
 ## Pin the worker role
 
