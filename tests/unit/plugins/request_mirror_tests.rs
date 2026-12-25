@@ -584,6 +584,63 @@ fn test_mirror_summary_uses_its_own_terminal_outcome() {
     );
 }
 
+/// The detached collector owns its summary copy, so the mirror record must reuse
+/// that copy's allocations and still equal what the borrowing form builds.
+#[test]
+fn consuming_mirror_entry_reuses_the_owned_summary_and_matches_the_borrowing_form() {
+    let mut primary = TransactionSummary {
+        client_ip: "203.0.113.7".to_string(),
+        http_method: "POST".to_string(),
+        request_path: "/api/users".to_string(),
+        response_status_code: 200,
+        bytes_sent: 10,
+        bytes_received: 20,
+        body_completed: true,
+        ..TransactionSummary::default()
+    };
+    for (key, value) in [
+        ("request_protocol", "grpc"),
+        ("grpc_status", "14"),
+        ("rejection_phase", "primary"),
+        ("tenant", "blue"),
+    ] {
+        primary.metadata.insert(key.to_string(), value.to_string());
+    }
+    let result = || MirrorResponseMeta {
+        mirror_plugin_id: Some("mirror-a".to_string()),
+        mirror_target_url: "http://mirror.local:8080/api/users".to_string(),
+        mirror_response_status_code: Some(204),
+        mirror_response_size_bytes: Some(3),
+        mirror_response_advertised_size_bytes: Some(4),
+        mirror_latency_ms: 10.0,
+        mirror_error: Some("truncated".to_string()),
+    };
+
+    let borrowed = primary.as_mirror_entry(result());
+    assert!(
+        !primary.mirror,
+        "the borrowing form leaves the primary alone"
+    );
+    assert_eq!(
+        primary.metadata.get("grpc_status").map(String::as_str),
+        Some("14")
+    );
+
+    let path_allocation = primary.request_path.as_ptr();
+    let tenant_allocation = primary.metadata.get("tenant").map(|value| value.as_ptr());
+    let consumed = primary.into_mirror_entry(result());
+    assert_eq!(consumed.request_path.as_ptr(), path_allocation);
+    assert_eq!(
+        consumed.metadata.get("tenant").map(|value| value.as_ptr()),
+        tenant_allocation
+    );
+    assert!(consumed.mirror);
+    assert_eq!(
+        serde_json::to_value(&consumed).unwrap(),
+        serde_json::to_value(&borrowed).unwrap()
+    );
+}
+
 #[tokio::test]
 async fn expired_grpc_deadline_does_not_suppress_transaction_logging() {
     let deadline_plugin = create_plugin("grpc_deadline", &json!({ "default_deadline_ms": 1 }))

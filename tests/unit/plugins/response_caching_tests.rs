@@ -10,8 +10,9 @@ use ferrum_edge::_test_support::{
     advance_response_caching_clock_for_test, clone_log_metadata,
     is_gateway_generated_correlation_header_for_test, record_backend_dispatch_outcome_for_test,
     refine_stream_response_for_content_type_for_test, response_caching_cache_keys_for_test,
-    response_caching_current_total_size_for_test, response_caching_instance_id_for_test,
-    response_caching_shard_amount_for_test, response_caching_size_accounting_snapshot_for_test,
+    response_caching_current_total_size_for_test, response_caching_entry_count_snapshot_for_test,
+    response_caching_instance_id_for_test, response_caching_shard_amount_for_test,
+    response_caching_size_accounting_snapshot_for_test,
     response_caching_staging_metadata_key_for_test, response_caching_vary_index_snapshot_for_test,
     retry_response_decision_context_for_test, run_after_proxy_hooks_for_test,
     run_after_proxy_hooks_reject_for_test, set_replay_request_body_empty_proven_for_test,
@@ -130,6 +131,11 @@ fn assert_size_accounting_exact(plugin: &ResponseCaching) -> usize {
     assert_eq!(
         tracked, actual,
         "tracked response-cache size must match actual retained entry size"
+    );
+    let (counted, held) = response_caching_entry_count_snapshot_for_test(plugin);
+    assert_eq!(
+        counted, held,
+        "the entry count capacity checks read must match the entries held"
     );
     tracked
 }

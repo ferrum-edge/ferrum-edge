@@ -5321,6 +5321,22 @@ pub mod _test_support {
         );
     }
 
+    /// Whether the expiry index of the local cache names exactly the entries
+    /// the cache holds, with their current deadlines.
+    pub fn request_deduplication_expiry_index_matches_cache_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+    ) -> bool {
+        plugin.expiry_index_matches_cache_for_tests()
+    }
+
+    /// Local entries expiry cleanup has looked up since construction.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_cleanup_visits_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+    ) -> usize {
+        plugin.cleanup_visits_for_tests()
+    }
+
     pub fn request_deduplication_expire_completed_entries_for_test(
         plugin: &crate::plugins::request_deduplication::RequestDeduplication,
     ) {
@@ -7892,6 +7908,14 @@ pub mod _test_support {
         plugin: &crate::plugins::response_caching::ResponseCaching,
     ) -> (usize, usize) {
         plugin.size_accounting_snapshot_for_tests()
+    }
+
+    /// The entry count `response_caching` checks capacity against, then the
+    /// entries its cache actually holds.
+    pub fn response_caching_entry_count_snapshot_for_test(
+        plugin: &crate::plugins::response_caching::ResponseCaching,
+    ) -> (usize, usize) {
+        plugin.entry_count_snapshot_for_tests()
     }
 
     pub fn response_caching_vary_index_snapshot_for_test(
