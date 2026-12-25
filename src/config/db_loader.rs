@@ -5985,31 +5985,27 @@ impl DatabaseStore {
         resource_types: &[&str],
         pool: &AnyPool,
     ) -> Result<u64, anyhow::Error> {
-        // One `ORDER BY sequence DESC LIMIT 1` seek per type on the
-        // `(namespace, resource_type, sequence)` index. A single `IN` over
-        // several types has no index order to stop early on: the engine would
-        // sort every retained change of those types, or walk back over newer
-        // changes of the others. One statement keeps the types on one snapshot.
-        let mut newest: Option<i64> = None;
-        if !resource_types.is_empty() {
-            let seeks: Vec<String> = (0..resource_types.len())
-                .map(|index| {
-                    format!(
-                        "SELECT sequence FROM (SELECT sequence FROM config_changes \
-                         WHERE namespace = ? AND resource_type = ? \
-                         ORDER BY sequence DESC LIMIT 1) AS newest_{index}"
-                    )
-                })
-                .collect();
-            let sql = self.q(&seeks.join(" UNION ALL "));
-            let mut query = sqlx::query(&sql);
+        // Single-row `ORDER BY sequence ... LIMIT 1` seeks on the
+        // `(namespace, sequence)` index rather than `MAX()` with an extra
+        // predicate, which MySQL cannot stop early on.
+        let newest = if resource_types.is_empty() {
+            None
+        } else {
+            let placeholders = vec!["?"; resource_types.len()].join(", ");
+            let sql = self.q(&format!(
+                "SELECT sequence FROM config_changes WHERE namespace = ? \
+                 AND resource_type IN ({placeholders}) ORDER BY sequence DESC LIMIT 1"
+            ));
+            let mut query = sqlx::query(&sql).bind(namespace);
             for resource_type in resource_types {
-                query = query.bind(namespace).bind(*resource_type);
+                query = query.bind(*resource_type);
             }
-            for row in query.fetch_all(pool).await? {
-                newest = newest.max(Some(row.try_get::<i64, _>("sequence")?));
-            }
-        }
+            query
+                .fetch_optional(pool)
+                .await?
+                .map(|row| row.try_get::<i64, _>("sequence"))
+                .transpose()?
+        };
         let oldest = if newest.is_some() {
             None
         } else {

@@ -956,7 +956,7 @@ async fn combined_core_and_plugin_apply_remains_clean_and_idempotent() {
     )];
 
     let (core, plugin) = runner.run_all_pending(&plugins).await.unwrap();
-    assert_eq!(core.len(), 2);
+    assert_eq!(core.len(), 1);
     assert_eq!(plugin.len(), 1);
 
     let (core_again, plugin_again) = runner.run_all_pending(&plugins).await.unwrap();
@@ -973,7 +973,7 @@ async fn combined_core_and_plugin_apply_remains_clean_and_idempotent() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(core_rows.try_get::<i64, _>("row_count").unwrap(), 2);
+    assert_eq!(core_rows.try_get::<i64, _>("row_count").unwrap(), 1);
     assert_eq!(plugin_rows.try_get::<i64, _>("row_count").unwrap(), 1);
 }
 

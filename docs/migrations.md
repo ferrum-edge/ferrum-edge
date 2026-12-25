@@ -114,13 +114,8 @@ ConfigSync build-identity gate rejects any other build at `Subscribe` (see
 The runner, its integrity checks, and the `migrate status` / `up` reports
 already handle `V002`+: the forward path is exercised against SQLite,
 PostgreSQL, and MySQL by `tests/service_integration/forward_migrations_sqlite_postgres_mysql.rs`
-with the shipped `V002` and a test-only `V003`.
-
-The forward migrations shipped so far:
-
-| Version | Name | Change |
-|---|---|---|
-| `V002` | `config_changes_type_index` | Adds the index `idx_config_changes_ns_type_sequence` on `config_changes (namespace, resource_type, sequence)`, which the revision of the admin list endpoints reads. No column or row changes. |
+with a test-only `V002`. No shipped `V002` exists until the first schema change
+after 1.0.0 needs one.
 
 ### How breaking changes are announced
 
@@ -514,7 +509,6 @@ Example output:
 
 Applied migrations:
   V1: initial_schema (applied: 2025-01-15T10:30:00Z, checksum: sha256:<64 hex characters>)
-  V2: config_changes_type_index (applied: 2025-01-15T10:30:00Z, checksum: sha256:<64 hex characters>)
 
 Pending migrations: (none — schema is up to date)
 
@@ -587,8 +581,8 @@ From 1.0.0 onward, a core SQL schema change never edits `sql_dialect.rs`'s
    shipped entry; the next change is another migration.
 
    ```rust
-   const V003_ADD_EXAMPLE: SqlMigration = SqlMigration {
-       version: 3,
+   const V002_ADD_EXAMPLE: SqlMigration = SqlMigration {
+       version: 2,
        name: "add_example",
        postgres: &["CREATE TABLE IF NOT EXISTS example (id TEXT PRIMARY KEY)"],
        mysql: &[
@@ -602,8 +596,7 @@ From 1.0.0 onward, a core SQL schema change never edits `sql_dialect.rs`'s
    fn shipped_migrations() -> Vec<Box<dyn MigrationEntry>> {
        vec![
            Box::new(MigrationEntryV001(v001_initial_schema::V001InitialSchema)),
-           sql_migration_entry(v002_config_changes_type_index::V002_CONFIG_CHANGES_TYPE_INDEX),
-           sql_migration_entry(V003_ADD_EXAMPLE),
+           sql_migration_entry(V002_ADD_EXAMPLE),
        ]
    }
    ```

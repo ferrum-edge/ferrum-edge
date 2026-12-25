@@ -171,8 +171,8 @@ pub mod _test_support {
     }
 
     /// Build a core SQL migration runner whose declarations are the shipped
-    /// list followed by `migrations`. Tests drive an extra forward
-    /// migration through the production runner with it; no fake migration ships.
+    /// list followed by `migrations`. Tests drive a real forward migration
+    /// (`V002`+) through the production runner with it; no fake migration ships.
     #[cfg(feature = "test-support")]
     pub fn migration_runner_with_test_migrations_for_test(
         pool: sqlx::AnyPool,
