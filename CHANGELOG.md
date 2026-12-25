@@ -181,7 +181,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `retry_on_connect_failure` alone decides, whatever the method and the
   `retryable_status_codes`: a policy that turns it off and lists `502` no longer
   replays such a request. Logs and metrics now report it as
-  `connection_pool_error` instead of `protocol_error`.
+  `connection_pool_error` instead of `protocol_error`. A request without a body
+  whose connection closed before it was sent is treated in the same way.
 
 ## [1.3.0] - 2026-12-24
 

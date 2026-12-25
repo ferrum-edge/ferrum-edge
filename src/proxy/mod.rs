@@ -63740,16 +63740,22 @@ fn hbone_inner_h1_send_error_response(
     response
 }
 
-/// The class of a failed send on the sidecar's own HTTP/2 connection. A body the
-/// gateway still holds may be sent again, whatever the method, when the request
-/// never left hyper or the peer proved that it did not process it: it refused the
-/// stream, or excluded it from a graceful GOAWAY (RFC 9113 §8.7, §6.8). Native
-/// gRPC on the direct pool draws the same line (`GrpcBackendUnavailableKind`).
+/// The class of a failed send on the sidecar's own HTTP/2 connection. A request
+/// that loses no body may be sent again, whatever the method, when it never left
+/// hyper or the peer proved that it did not process it: it refused the stream, or
+/// excluded it from a graceful GOAWAY (RFC 9113 §8.7, §6.8). Native gRPC on the
+/// direct pool draws the same line (`GrpcBackendUnavailableKind`).
+///
+/// `to_unix_socket`: the retry loop has no attempt for a Unix socket, so what the
+/// application behind it refused stays its failure.
 fn mesh_mtls_send_error_class(
     err: &hyper::Error,
-    request_body_replayable: bool,
+    replay_loses_no_body: bool,
+    to_unix_socket: bool,
 ) -> retry::ErrorClass {
-    if request_body_replayable && (err.is_canceled() || retry::error_chain_is_protocol_nack(err)) {
+    let unprocessed =
+        err.is_canceled() || (!to_unix_socket && retry::error_chain_is_protocol_nack(err));
+    if replay_loses_no_body && unprocessed {
         retry::ErrorClass::ConnectionPoolError
     } else {
         retry::ErrorClass::ProtocolError
@@ -63764,9 +63770,8 @@ fn mesh_mtls_hyper_error_response(
     proxy: &Proxy,
     err: hyper::Error,
     resolved_ip: Option<String>,
-    request_body_replayable: bool,
+    error_class: retry::ErrorClass,
 ) -> retry::BackendResponse {
-    let error_class = mesh_mtls_send_error_class(&err, request_body_replayable);
     mesh_transport_hyper_error_response(
         proxy,
         hbone_pool::MeshTransportLabel::SidecarMtls,
@@ -70213,7 +70218,12 @@ async fn proxy_to_backend_mesh_mtls(
                     None,
                 );
             }
-            let mut response = mesh_mtls_hyper_error_response(proxy, err, resolved_ip, false);
+            let mut response = mesh_mtls_hyper_error_response(
+                proxy,
+                err,
+                resolved_ip,
+                retry::ErrorClass::ProtocolError,
+            );
             response.request_on_wire = false;
             return (response, None, None);
         }
@@ -70536,6 +70546,14 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         &client_request_body,
         MeshClientRequestBody::Replayable { .. }
     );
+    // Most GETs: the client's request ended with its headers. It is not collected,
+    // but a replay loses nothing of it either.
+    let request_has_no_body = unix_socket_path.is_none()
+        && matches!(
+            &client_request_body,
+            MeshClientRequestBody::Streaming(request)
+                if http_body::Body::is_end_stream(request.body())
+        );
     // A streaming upload with NO pump records its client-upload stall
     // evidence here instead; see `attach_unpumped_upload_wait`.
     let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
@@ -71186,15 +71204,20 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                     );
                 }
             }
+            let error_class = mesh_mtls_send_error_class(
+                &err,
+                request_body_replayable || request_has_no_body,
+                unix_socket_path.is_some(),
+            );
             return (
                 if is_grpc_flavored {
                     mesh_grpc_unavailable_response(
                         resolved_ip,
                         "sidecar mTLS backend unavailable",
-                        mesh_mtls_send_error_class(&err, request_body_replayable),
+                        error_class,
                     )
                 } else {
-                    mesh_mtls_hyper_error_response(proxy, err, resolved_ip, request_body_replayable)
+                    mesh_mtls_hyper_error_response(proxy, err, resolved_ip, error_class)
                 },
                 None,
                 None,
@@ -71456,7 +71479,12 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                             retry::ErrorClass::ProtocolError,
                         )
                     } else {
-                        mesh_mtls_hyper_error_response(proxy, err, resolved_ip, false)
+                        mesh_mtls_hyper_error_response(
+                            proxy,
+                            err,
+                            resolved_ip,
+                            retry::ErrorClass::ProtocolError,
+                        )
                     },
                     None,
                     None,

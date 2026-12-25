@@ -129,13 +129,14 @@ DATA was accepted do not qualify for this pre-wire exception.
 
 ### Sidecar mTLS Protocol NACKs
 
-A request to a mesh peer over the sidecar's own HTTP/2 connection (`mesh.mtls`,
-or an `ingress[]` h2c Unix socket) follows the same rule, plain HTTP as well as
-gRPC: when the peer refuses its stream, or excludes it from a graceful `GOAWAY`,
-and the gateway still holds the whole body, the failure is the pre-wire
-`connection_pool_error` class. `retry_on_connect_failure` alone then decides on a
-replay, whatever the method. This is what a VirtualService asks for with
-`retryOn: refused-stream`.
+A request to a mesh peer over the sidecar's own HTTP/2 connection (`mesh.mtls`)
+follows the same rule, plain HTTP as well as gRPC: when the peer refuses its
+stream, or excludes it from a graceful `GOAWAY`, and the request has no body or the
+gateway still holds all of it, the failure is the pre-wire `connection_pool_error`
+class. `retry_on_connect_failure` alone then decides on a replay, whatever the
+method. This is what a VirtualService asks for with `retryOn: refused-stream`. An
+`ingress[]` Unix socket is not included, because the retry loop does not dispatch
+to one.
 
 ### HTTP/3 Rejected Requests
 
