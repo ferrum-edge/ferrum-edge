@@ -1244,7 +1244,7 @@ plugin_configs:
       setting_a: "value"
 ```
 
-`my_plugin` is a placeholder. `ferrum-edge validate` constructs each enabled plugin, so it accepts these examples only when the binary was built with a custom plugin registered under that name.
+`my_plugin` is a placeholder. `ferrum-edge validate` constructs each enabled custom plugin, so it accepts these examples only when the binary was built with a custom plugin registered under that name.
 
 ### Scopes
 
