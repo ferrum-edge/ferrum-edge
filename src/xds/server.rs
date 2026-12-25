@@ -3750,7 +3750,10 @@ mod tests {
         assert_eq!(selected.len(), 2);
         assert!(std::ptr::eq(selected[0], &stored[0]));
         assert!(std::ptr::eq(selected[1], &stored[2]));
-        assert_eq!(base.filtered_resources(TYPE_URL, &[], false).count(), 0);
+        // An empty selection has nothing left to scan, not just no match.
+        let empty = base.filtered_resources(TYPE_URL, &[], false);
+        assert_eq!(empty.size_hint(), (0, Some(0)));
+        assert_eq!(empty.count(), 0);
         assert_eq!(base.filtered_resources(TYPE_URL, &[], true).count(), 3);
 
         let changed = |next: &XdsSnapshot, names: &[&str], wildcard: bool| {

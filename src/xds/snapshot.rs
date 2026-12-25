@@ -88,9 +88,15 @@ impl XdsSnapshot {
         names: &'a [String],
         wildcard: bool,
     ) -> impl Iterator<Item = &'a XdsResource> + use<'a> {
+        // A subscription to nothing must not scan the snapshot.
+        let resources: &'a [XdsResource] = if !wildcard && names.is_empty() {
+            &[]
+        } else {
+            self.resources(type_url)
+        };
         let wanted: Option<HashSet<&str>> =
             (!wildcard).then(|| names.iter().map(String::as_str).collect());
-        self.resources(type_url).iter().filter(move |resource| {
+        resources.iter().filter(move |resource| {
             wanted
                 .as_ref()
                 .is_none_or(|wanted| wanted.contains(resource.name.as_str()))
