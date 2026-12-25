@@ -80,25 +80,21 @@ impl XdsSnapshot {
             .unwrap_or(&[])
     }
 
-    pub fn filtered_resources(
-        &self,
+    /// The resources of `type_url` a subscription selects, in snapshot order.
+    /// Borrowed: a payload is copied only when it is put on the wire.
+    pub fn filtered_resources<'a>(
+        &'a self,
         type_url: &str,
-        names: &[String],
+        names: &'a [String],
         wildcard: bool,
-    ) -> Vec<XdsResource> {
-        let resources = self.resources(type_url);
-        if wildcard {
-            return resources.to_vec();
-        }
-        if names.is_empty() {
-            return Vec::new();
-        }
-        let wanted: HashSet<&str> = names.iter().map(String::as_str).collect();
-        resources
-            .iter()
-            .filter(|resource| wanted.contains(resource.name.as_str()))
-            .cloned()
-            .collect()
+    ) -> impl Iterator<Item = &'a XdsResource> + use<'a> {
+        let wanted: Option<HashSet<&str>> =
+            (!wildcard).then(|| names.iter().map(String::as_str).collect());
+        self.resources(type_url).iter().filter(move |resource| {
+            wanted
+                .as_ref()
+                .is_none_or(|wanted| wanted.contains(resource.name.as_str()))
+        })
     }
 
     pub fn removed_resource_names(&self, next: &Self, type_url: &str) -> Vec<String> {

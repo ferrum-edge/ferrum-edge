@@ -335,9 +335,22 @@ pub(crate) fn sum_namespace_change_sequences(sequences: &HashMap<String, u64>) -
 /// Channels are created lazily on first use (first subscriber or first
 /// broadcast). Each channel is sized at `channel_capacity`, so per-namespace
 /// memory usage is bounded by `channel_capacity * |namespaces|`.
+///
+/// xDS ADS streams rebuild from the shared config and never read the payload,
+/// so they subscribe to a payload-free wake-up channel beside it instead of
+/// cloning the serialized config on every receive (issue #8280). It is keyed
+/// by namespace and sized exactly like the payload channel, and one wake-up is
+/// sent for every published [`ConfigUpdate`], so an ADS stream wakes, lags and
+/// closes as it would on the payload channel.
 pub struct NamespaceBroadcasts {
-    channels: DashMap<String, broadcast::Sender<ConfigUpdate>>,
+    channels: DashMap<String, NamespaceChannel>,
     channel_capacity: usize,
+}
+
+#[derive(Clone)]
+struct NamespaceChannel {
+    updates: broadcast::Sender<ConfigUpdate>,
+    wakes: broadcast::Sender<()>,
 }
 
 impl NamespaceBroadcasts {
@@ -349,7 +362,20 @@ impl NamespaceBroadcasts {
     }
 
     /// Return the existing sender for `namespace`, creating one lazily.
+    ///
+    /// Sending on it directly reaches ConfigSync streams only; production
+    /// publishes through [`CpGrpcServer::broadcast_namespace_update`] and
+    /// [`CpGrpcServer::broadcast_namespace_delta`], which also wake ADS.
     pub fn sender_for(&self, namespace: &str) -> broadcast::Sender<ConfigUpdate> {
+        self.channel_for(namespace).updates
+    }
+
+    /// Subscribe to the wake-ups of `namespace`, one per published update.
+    pub fn subscribe_wakes(&self, namespace: &str) -> broadcast::Receiver<()> {
+        self.channel_for(namespace).wakes.subscribe()
+    }
+
+    fn channel_for(&self, namespace: &str) -> NamespaceChannel {
         if let Some(existing) = self.channels.get(namespace) {
             return existing.value().clone();
         }
@@ -358,7 +384,10 @@ impl NamespaceBroadcasts {
         // one-time cost per namespace, off the request hot path.
         self.channels
             .entry(namespace.to_string())
-            .or_insert_with(|| broadcast::channel(self.channel_capacity).0)
+            .or_insert_with(|| NamespaceChannel {
+                updates: broadcast::channel(self.channel_capacity).0,
+                wakes: broadcast::channel(self.channel_capacity).0,
+            })
             .value()
             .clone()
     }
@@ -367,6 +396,11 @@ impl NamespaceBroadcasts {
     /// it doesn't exist. Used by `broadcast_*` helpers so they no-op when
     /// no subscriber has registered for the namespace yet.
     pub fn try_sender_for(&self, namespace: &str) -> Option<broadcast::Sender<ConfigUpdate>> {
+        self.try_channel_for(namespace)
+            .map(|channel| channel.updates)
+    }
+
+    fn try_channel_for(&self, namespace: &str) -> Option<NamespaceChannel> {
         self.channels.get(namespace).map(|e| e.value().clone())
     }
 
@@ -2489,7 +2523,7 @@ impl CpGrpcServer {
         registry: &DpNodeRegistry,
         scope: &CpScope,
     ) {
-        let Some(tx) = broadcasts.try_sender_for(namespace) else {
+        let Some(channel) = broadcasts.try_channel_for(namespace) else {
             return;
         };
         let (filtered, trust_json) = match Self::filter_config_and_trust_for_scope(
@@ -2508,7 +2542,13 @@ impl CpGrpcServer {
                 return;
             }
         };
-        if Self::broadcast_update_with_trust_json(&tx, filtered, trust_json, namespace) {
+        if Self::broadcast_update_with_trust_json(
+            &channel.updates,
+            Some(&channel.wakes),
+            filtered,
+            trust_json,
+            namespace,
+        ) {
             registry.touch_namespace(namespace);
         }
     }
@@ -2525,7 +2565,7 @@ impl CpGrpcServer {
         trust: GatewayTrustPublication<'_>,
         scope: &CpScope,
     ) {
-        let Some(tx) = broadcasts.try_sender_for(namespace) else {
+        let Some(channel) = broadcasts.try_channel_for(namespace) else {
             return;
         };
         if let GatewayTrustPublication::Replace(bundle) = &trust
@@ -2555,7 +2595,14 @@ impl CpGrpcServer {
         } else {
             trust
         };
-        if Self::broadcast_scoped_delta_with_trust_bundles(&tx, result, version, trust, namespace) {
+        if Self::broadcast_scoped_delta_with_trust_bundles(
+            &channel.updates,
+            Some(&channel.wakes),
+            result,
+            version,
+            trust,
+            namespace,
+        ) {
             registry.touch_namespace(namespace);
         }
     }
@@ -2653,6 +2700,7 @@ impl CpGrpcServer {
         };
         Self::broadcast_update_with_trust_json(
             tx,
+            None,
             config.clone(),
             trust_bundles_json,
             "unpartitioned",
@@ -2669,6 +2717,7 @@ impl CpGrpcServer {
     /// absent slot would otherwise produce (issue #3727).
     fn broadcast_update_with_trust_json(
         tx: &broadcast::Sender<ConfigUpdate>,
+        wakes: Option<&broadcast::Sender<()>>,
         config: GatewayConfig,
         trust_bundles_json: String,
         namespace: &str,
@@ -2698,7 +2747,7 @@ impl CpGrpcServer {
             config_sync_build: config_sync_build_identity().to_string(),
             config_source_stale_ms: 0,
         };
-        Self::send_bounded_update(tx, update, namespace)
+        Self::send_bounded_update(tx, wakes, update, namespace)
     }
 
     /// Broadcast an incremental delta to all connected DPs.
@@ -2712,6 +2761,7 @@ impl CpGrpcServer {
     ) {
         Self::broadcast_delta_with_trust_bundles_json(
             tx,
+            None,
             result,
             version,
             String::new(),
@@ -2734,11 +2784,19 @@ impl CpGrpcServer {
         version: &str,
         trust: GatewayTrustPublication<'_>,
     ) -> bool {
-        Self::broadcast_scoped_delta_with_trust_bundles(tx, result, version, trust, "unpartitioned")
+        Self::broadcast_scoped_delta_with_trust_bundles(
+            tx,
+            None,
+            result,
+            version,
+            trust,
+            "unpartitioned",
+        )
     }
 
     fn broadcast_scoped_delta_with_trust_bundles(
         tx: &broadcast::Sender<ConfigUpdate>,
+        wakes: Option<&broadcast::Sender<()>>,
         result: &crate::config::db_loader::IncrementalResult,
         version: &str,
         trust: GatewayTrustPublication<'_>,
@@ -2763,6 +2821,7 @@ impl CpGrpcServer {
         };
         Self::broadcast_delta_with_trust_bundles_json(
             tx,
+            wakes,
             result,
             version,
             trust_bundles_json,
@@ -2772,6 +2831,7 @@ impl CpGrpcServer {
 
     fn broadcast_delta_with_trust_bundles_json(
         tx: &broadcast::Sender<ConfigUpdate>,
+        wakes: Option<&broadcast::Sender<()>>,
         result: &crate::config::db_loader::IncrementalResult,
         version: &str,
         trust_bundles_json: String,
@@ -2801,7 +2861,7 @@ impl CpGrpcServer {
             config_sync_build: config_sync_build_identity().to_string(),
             config_source_stale_ms: 0,
         };
-        Self::send_bounded_update(tx, update, namespace)
+        Self::send_bounded_update(tx, wakes, update, namespace)
     }
 
     /// Check the complete protobuf body, including trust and metadata. The
@@ -2823,6 +2883,7 @@ impl CpGrpcServer {
 
     fn send_bounded_update(
         tx: &broadcast::Sender<ConfigUpdate>,
+        wakes: Option<&broadcast::Sender<()>>,
         update: ConfigUpdate,
         namespace: &str,
     ) -> bool {
@@ -2833,7 +2894,10 @@ impl CpGrpcServer {
         // Still report the publication as rejected so registry freshness is
         // not advanced.
         let delivered = tx.send(update).is_ok();
-        within_limit && delivered
+        // ADS streams are subscribers of this publication too: wake them for
+        // every update sent, and count them as having received it.
+        let woken = wakes.is_some_and(|wakes| wakes.send(()).is_ok());
+        within_limit && (delivered || woken)
     }
 
     /// Encode a [`GatewayTrustPublication`] for the side channel.
