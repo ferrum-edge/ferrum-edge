@@ -5278,12 +5278,20 @@ pub mod _test_support {
         );
     }
 
-    /// `(indexed, held)` completed, execution-barrier and in-flight entries of
-    /// the local cache. The pairs are equal while the expiry index is exact.
-    pub fn request_deduplication_expiry_index_snapshot_for_test(
+    /// Whether the expiry index of the local cache names exactly the entries
+    /// the cache holds, with their current deadlines.
+    pub fn request_deduplication_expiry_index_matches_cache_for_test(
         plugin: &crate::plugins::request_deduplication::RequestDeduplication,
-    ) -> [(usize, usize); 3] {
-        plugin.expiry_index_snapshot_for_tests()
+    ) -> bool {
+        plugin.expiry_index_matches_cache_for_tests()
+    }
+
+    /// Local entries expiry cleanup has looked up since construction.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_cleanup_visits_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+    ) -> usize {
+        plugin.cleanup_visits_for_tests()
     }
 
     pub fn request_deduplication_expire_completed_entries_for_test(
