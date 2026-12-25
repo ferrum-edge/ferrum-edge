@@ -141,8 +141,7 @@ explicit rolling-latest request. Delete the temporary prompt after the worker fi
 Start every worker in its own long-lived execution session and retain the exact session handle
 or PID. Prefer one tool call per worker so completions and failures remain attributable. Never
 wrap the fleet in a single shell command, use `killall claude`, or use `pkill claude`; the user may
-have unrelated Claude sessions. Cap this workflow at seven concurrent Claude workers unless the
-user sets a lower limit.
+have unrelated Claude sessions.
 
 ## Pin the worker role
 

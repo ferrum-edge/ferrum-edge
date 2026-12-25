@@ -133,8 +133,7 @@ exits.
 Start each worker in its own long-lived execution session and retain its exact session handle or
 PID. Prefer one tool call per worker so completions and failures remain attributable. Never wrap
 the fleet in a single shell command or broadly kill `muse` processes; the user may have unrelated
-Muse sessions. Cap this workflow at seven concurrent Muse workers unless the user sets a lower
-limit.
+Muse sessions.
 
 ## Pin the worker role
 
