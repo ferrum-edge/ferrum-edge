@@ -823,7 +823,7 @@ Both the native H3 path and the cross-protocol bridge use the same response-side
 | Env var | Default | Purpose |
 |---|---|---|
 | `FERRUM_HTTP3_COALESCE_MIN_BYTES` | 32,768 | Flush target — buffer reaches this size on chunk arrival, flush |
-| `FERRUM_HTTP3_COALESCE_MAX_BYTES` | 32,768 | Buffer `with_capacity` + clamp for `min_bytes` |
+| `FERRUM_HTTP3_COALESCE_MAX_BYTES` | 32,768 | Buffer capacity, reserved when a second chunk has to be merged + clamp for `min_bytes` |
 | `FERRUM_HTTP3_FLUSH_INTERVAL_MICROS` | 200 | Time-based flush when the buffer has data but isn't full |
 
 The coalesce loop is identical across the two paths — source of bytes differs (`RequestStream::recv_data()` for native H3 vs `reqwest::Response::chunk()` or hyper `Incoming::frame()` for cross-protocol), but the output QUIC DATA frame cadence is identical. Operators running mixed workloads see the same per-stream write pattern regardless of dispatch kind.
