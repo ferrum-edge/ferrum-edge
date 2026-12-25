@@ -75,8 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Large configurations load and route faster (#8264, #8268, #8277, #8282,
   #8283).** The check for route conflicts indexes hosts instead of comparing every
   pair of proxies. A request that misses the route cache no longer tests every
-  wildcard host and every prefix of its path. Upstream TLS settings are resolved
-  once per load. Matching and precedence are unchanged.
+  wildcard host and every prefix of its path. Upstream TLS settings are no longer
+  resolved twice in a row. Matching and precedence are unchanged.
 - **Requests and connections repeat less work (#8284, #8285, #8286, #8293, #8294,
   #8295, #8296, #8297, #8298, #8299).** This covers shared-port TCP routing, UDP
   session setup, DNS refresh, circuit breakers after service discovery, connection
@@ -89,13 +89,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `response_caching`, body rules on absent fields, reloads with many local
   rate-limit policies, and mirror transaction records. Limits, eviction order and
   expiry are unchanged.
-- **A failed attempt gives up its response before the retry waits (#8300).** Large
-  error bodies and their connections were held until the replacement request had
-  its response.
+- **A failed attempt gives up its response before the replacement request is sent
+  (#8300).** Large error bodies and their connections were held until the
+  replacement request had its response.
 - **Large admin writes need far fewer database round trips (#8262, #8263, #8278).**
   `POST /batch` checks conflicts and upstream references with bulk reads, so a
   large batch blocks other writers for less time. Batch and restore write
-  consumers with multi-row inserts on SQL. Deleting an API spec, or a proxy that
+  consumers with multi-row inserts on SQL. A proxy whose port and path are already
+  in use still needs its own check. Deleting an API spec, or a proxy that
   one owns, reads its plugins in bulk. Errors and their order are unchanged.
 - **Creating or replacing an API spec no longer keeps a second copy of it in
   memory** for undoing a late write (#8279).
