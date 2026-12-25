@@ -6,6 +6,7 @@ pub mod accept_backoff;
 pub mod atomic_log_rate_limiter;
 pub mod backoff;
 pub mod body_limit;
+pub mod bounded_selection;
 pub mod cidr;
 pub mod client_identity;
 pub mod conn_limit;

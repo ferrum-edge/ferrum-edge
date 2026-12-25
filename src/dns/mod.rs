@@ -37,6 +37,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
+use crate::util::bounded_selection::BoundedSelection;
+
 /// Wait for a shutdown signal on a watch channel.
 async fn wait_for_shutdown(mut rx: tokio::sync::watch::Receiver<bool>) {
     while !*rx.borrow() {
@@ -661,7 +663,6 @@ struct ProactiveRefreshCandidate {
     hostname: String,
     per_proxy_ttl: Option<u64>,
     generation: SuccessRefreshGeneration,
-    expires_at: Instant,
     consecutive_failures: u32,
 }
 
@@ -2117,7 +2118,7 @@ impl DnsCache {
     fn select_failed_retry_candidates(&self, now: Instant) -> Vec<FailedRetryCandidate> {
         let error_max_age = self.failed_entry_lifetime_cap();
         let mut aged_out: Vec<String> = Vec::new();
-        let mut candidates: Vec<FailedRetryCandidate> = Vec::new();
+        let mut candidates = BoundedSelection::new(self.max_concurrent_refreshes);
 
         for entry in self.cache.iter() {
             if !entry.is_error {
@@ -2129,7 +2130,7 @@ impl DnsCache {
             }
             if entry.error_expires_at() <= now {
                 let first_failed_at = entry.first_failed_at.unwrap_or(entry.error_expires_at());
-                candidates.push(FailedRetryCandidate {
+                candidates.offer(first_failed_at, || FailedRetryCandidate {
                     hostname: entry.key().clone(),
                     per_proxy_ttl: entry.load_shortest_per_proxy_ttl(),
                     generation: FailedRetryGeneration {
@@ -2146,9 +2147,7 @@ impl DnsCache {
             self.remove_aged_out_failed_retry_candidate(&hostname, now, error_max_age);
         }
 
-        candidates.sort_by_key(|c| c.generation.first_failed_at);
-        candidates.truncate(self.max_concurrent_refreshes);
-        candidates
+        candidates.into_sorted_vec()
     }
 
     /// Whether `entry` is still the exact error generation selected for retry.
@@ -2517,7 +2516,7 @@ impl DnsCache {
     /// task and are never selected. DashMap guards are dropped before return.
     fn select_proactive_refresh_candidates(&self, now: Instant) -> Vec<ProactiveRefreshCandidate> {
         let refresh_remaining_pct = (100 - self.refresh_threshold_percent as u32).max(1);
-        let mut candidates: Vec<ProactiveRefreshCandidate> = Vec::new();
+        let mut candidates = BoundedSelection::new(self.max_concurrent_refreshes);
 
         for entry in self.cache.iter() {
             if entry.is_error {
@@ -2528,22 +2527,19 @@ impl DnsCache {
             let remaining = expires_at.saturating_duration_since(now);
             let threshold = refresh_ttl * refresh_remaining_pct / 100;
             if remaining < threshold && remaining > Duration::ZERO {
-                candidates.push(ProactiveRefreshCandidate {
+                candidates.offer(expires_at, || ProactiveRefreshCandidate {
                     hostname: entry.key().clone(),
                     per_proxy_ttl: entry.load_shortest_per_proxy_ttl(),
                     generation: SuccessRefreshGeneration {
                         next_start: entry.next_start.clone(),
                         resolved_at: entry.resolved_at,
                     },
-                    expires_at,
                     consecutive_failures: entry.consecutive_failures,
                 });
             }
         }
 
-        candidates.sort_by_key(|c| c.expires_at);
-        candidates.truncate(self.max_concurrent_refreshes);
-        candidates
+        candidates.into_sorted_vec()
     }
 
     /// Publish a background-refresh success only if the selected generation is
