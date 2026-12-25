@@ -8,6 +8,7 @@ use ferrum_edge::_test_support::{
     request_deduplication_expire_completed_entries_for_test,
     request_deduplication_expire_execution_barriers_for_test,
     request_deduplication_expire_inflight_entries_for_test,
+    request_deduplication_expiry_index_snapshot_for_test,
     request_deduplication_inflight_count_snapshot_for_test,
     request_deduplication_live_inflight_count_snapshot_for_test,
     request_deduplication_logical_keys_from_context_for_test,
@@ -457,6 +458,12 @@ fn assert_completed_size_exact(plugin: &RequestDeduplication) -> usize {
         tracked, actual,
         "tracked completed-response bytes must match retained completed entries"
     );
+    for (indexed, held) in request_deduplication_expiry_index_snapshot_for_test(plugin) {
+        assert_eq!(
+            indexed, held,
+            "the expiry index must hold exactly one slot per retained entry"
+        );
+    }
     tracked
 }
 
@@ -5646,6 +5653,193 @@ async fn test_expired_completed_entries_release_retained_bytes() {
         .await;
     assert!(matches!(result, PluginResult::Continue));
     assert_eq!(assert_completed_size_exact(&plugin), 0);
+}
+
+async fn admit_keyed(plugin: &RequestDeduplication, key: &str) -> (RequestContext, PluginResult) {
+    let mut ctx = new_ctx("POST", "/api");
+    let mut headers = HashMap::from([("idempotency-key".to_string(), key.to_string())]);
+    let result = plugin.before_proxy(&mut ctx, &mut headers).await;
+    (ctx, result)
+}
+
+async fn admit_fresh(plugin: &RequestDeduplication, key: &str) -> RequestContext {
+    let (ctx, result) = admit_keyed(plugin, key).await;
+    assert!(
+        matches!(result, PluginResult::Continue),
+        "{key} must be admitted, got {result:?}"
+    );
+    ctx
+}
+
+/// An expiry burst is charged to the requests that follow it in fixed batches,
+/// and every expired entry is still removed.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn an_expiry_burst_is_reclaimed_in_bounded_batches() {
+    const BATCH: usize = 64;
+    const BURST: usize = 200;
+    let _policy = pinned_policy_guard();
+    let plugin = make_plugin(json!({ "ttl_seconds": 300 }));
+    for index in 0..BURST {
+        let mut ctx = admit_fresh(&plugin, &format!("burst-{index}")).await;
+        complete_response(&plugin, &mut ctx).await;
+    }
+    request_deduplication_expire_completed_entries_for_test(&plugin);
+
+    let mut expired = BURST;
+    for request in 1..=4 {
+        admit_fresh(&plugin, &format!("after-burst-{request}")).await;
+        expired = expired.saturating_sub(BATCH);
+        assert_eq!(
+            plugin.tracked_keys_count(),
+            Some(expired + request),
+            "request {request} must remove one batch and no more"
+        );
+        assert_completed_size_exact(&plugin);
+    }
+    assert_eq!(expired, 0);
+    assert_eq!(assert_completed_size_exact(&plugin), 0);
+
+    // The live markers admitted while the backlog drained are untouched.
+    for request in 1..=4 {
+        let (_, result) = admit_keyed(&plugin, &format!("after-burst-{request}")).await;
+        assert!(matches!(
+            result,
+            PluginResult::Reject {
+                status_code: 409,
+                ..
+            }
+        ));
+    }
+}
+
+/// Entries cleanup has not reached yet still count toward `max_entries`. They
+/// must be the ones that go, never a live completion that answers retries.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn an_unfinished_cleanup_never_evicts_a_live_completion() {
+    const MAX_ENTRIES: usize = 80;
+    let _policy = pinned_policy_guard();
+    let plugin = make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_entries": MAX_ENTRIES,
+        "max_inflight_entries": 200
+    }));
+    let mut live_ctx = admit_fresh(&plugin, "live-completion").await;
+    complete_response(&plugin, &mut live_ctx).await;
+    for index in 0..150 {
+        admit_fresh(&plugin, &format!("abandoned-{index}")).await;
+    }
+    request_deduplication_expire_inflight_entries_for_test(&plugin);
+
+    // The cleanup this request runs stops with expired markers left over.
+    let mut trigger_ctx = admit_fresh(&plugin, "trigger").await;
+    assert!(plugin.tracked_keys_count() > Some(MAX_ENTRIES));
+    complete_response(&plugin, &mut trigger_ctx).await;
+
+    assert!(plugin.tracked_keys_count() <= Some(MAX_ENTRIES));
+    assert_completed_size_exact(&plugin);
+    for key in ["live-completion", "trigger"] {
+        let (_, result) = admit_keyed(&plugin, key).await;
+        assert_replayed(result);
+    }
+}
+
+/// Expired bytes cleanup has not reached yet must not make a completion skip
+/// retention, which would release its marker and let a retry execute again.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn an_unfinished_cleanup_never_costs_a_completion_its_replay() {
+    const MAX_TOTAL: usize = 100_000;
+    let _policy = pinned_policy_guard();
+    let plugin = make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_total_size_bytes": MAX_TOTAL
+    }));
+    for index in 0..200 {
+        let mut ctx = admit_fresh(&plugin, &format!("small-{index}")).await;
+        complete_response_with_body(&plugin, &mut ctx, &[b's'; 500]).await;
+    }
+    request_deduplication_expire_completed_entries_for_test(&plugin);
+
+    let large = vec![b'l'; 90_000];
+    let mut ctx = admit_fresh(&plugin, "large").await;
+    assert!(
+        assert_completed_size_exact(&plugin) + large.len() > MAX_TOTAL,
+        "setup must leave too many expired bytes behind for the large completion"
+    );
+    complete_response_with_body(&plugin, &mut ctx, &large).await;
+
+    assert!(assert_completed_size_exact(&plugin) <= MAX_TOTAL);
+    match admit_keyed(&plugin, "large").await.1 {
+        PluginResult::RejectBinary {
+            status_code, body, ..
+        } => {
+            assert_eq!(status_code, 200);
+            assert_eq!(body.len(), large.len());
+        }
+        other => panic!("expected a replay of the large completion, got {other:?}"),
+    }
+}
+
+/// Admissions, completions, abandoned markers and cleanup batches racing on
+/// separate workers keep the expiry index and every counter exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn concurrent_cleanup_keeps_the_expiry_index_and_counters_exact() {
+    let _policy = pinned_policy_guard();
+    let plugin = Arc::new(make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_entries": 64,
+        "max_inflight_entries": 1024
+    })));
+    for index in 0..300 {
+        admit_fresh(&plugin, &format!("stale-{index}")).await;
+    }
+    request_deduplication_expire_inflight_entries_for_test(&plugin);
+
+    let mut tasks = Vec::new();
+    for worker in 0..8 {
+        let plugin = Arc::clone(&plugin);
+        tasks.push(tokio::spawn(async move {
+            for index in 0..40 {
+                // Half of the keys take over a stale marker as it is reclaimed.
+                let key = if index % 2 == 0 {
+                    format!("stale-{}", worker * 20 + index / 2)
+                } else {
+                    format!("fresh-{worker}-{index}")
+                };
+                let mut ctx = admit_fresh(&plugin, &key).await;
+                if index % 4 < 2 {
+                    complete_response(&plugin, &mut ctx).await;
+                }
+            }
+        }));
+    }
+    for task in tasks {
+        task.await.expect("worker task");
+    }
+    // Enough further requests to finish the drain however the workers raced.
+    for _ in 0..6 {
+        admit_keyed(&plugin, "drain").await;
+    }
+
+    assert_completed_size_exact(&plugin);
+    let [_, (_, barriers), (_, inflight)] =
+        request_deduplication_expiry_index_snapshot_for_test(&plugin);
+    assert_eq!(barriers, 0);
+    assert_eq!(
+        inflight, 161,
+        "every abandoned live marker stays and every stale one goes"
+    );
+    assert_eq!(
+        request_deduplication_live_inflight_count_snapshot_for_test(&plugin),
+        inflight
+    );
+    assert_eq!(
+        request_deduplication_inflight_count_snapshot_for_test(&plugin),
+        inflight
+    );
 }
 
 #[tokio::test]
