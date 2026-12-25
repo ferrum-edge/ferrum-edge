@@ -33,12 +33,132 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
-## Unreleased changes
+## Upgrading to 1.4.0
 
-These changes are on `main` and move into the section of the next minor release.
+1.4.0 is a minor release on the 1.x line. The frozen `V001` core database schema
+is unchanged and 1.4.0 adds no forward migrations, so a 1.3.0 database is used as
+is. ConfigSync revision `12` is unchanged; the build identity is now
+`1.4.0+configsync.r12`. The matching `contracts-edge-1.4.0` release is cut from
+the verified `v1.4.0` release commit after the Edge release is published; move
+downstream contract pins when each consumer adopts 1.4.0.
+
+**There are no new settings, and no default changes.** A file-mode configuration
+that 1.3.0 accepts still loads. The changes marked **Breaking.** below refuse
+restore payloads, database writes, requests or backend responses that 1.3.0
+accepted, or stop a custom plugin from compiling.
+
+- **Upgrading from 1.3.0:** In-place binary/image replacement on the same
+  database. First run the 1.4.0 `ferrum-edge validate` with the production
+  settings. For a database or control-plane deployment, also run
+  `validate --backup` on a `GET /backup` export of every namespace, and keep the
+  exports for a rollback. Rebuild and test custom plugins against 1.4.0. Upgrade
+  every CP first, then every DP immediately afterwards, in one maintenance window
+  ([support policy](support_policy.md#control-plane--data-plane-version-skew),
+  [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build
+  identity match (`1.4.0+configsync.r12`): an upgraded CP refuses a 1.3.0 DP,
+  which keeps serving its last applied configuration while it has no
+  authoritative CP (bounded by `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and
+  `FERRUM_DP_CONFIG_STALE_ACTION`; see
+  [Bounded last-known-good configuration age](cp_dp_mode.md#bounded-last-known-good-configuration-age)),
+  so replace the DPs right after the CPs, behind a load balancer that honours
+  readiness. Native mesh data planes are upgraded in the same order:
+  `MeshSubscribe` refuses a peer on another major.minor version, so a 1.3.0 mesh
+  data plane does not accept a 1.4.0 control plane's slices (it keeps serving
+  its last accepted slice) until it is upgraded too.
+- **Upgrading from 1.2.x:** Follow these steps with the 1.4.0 artifacts, and
+  review the [1.3.0](#upgrading-to-130) notes as well. From 1.2.0, also review
+  the [1.2.1](#upgrading-to-121) notes.
+- **Upgrading from an earlier release:** Follow
+  [Upgrading to 1.2.0](#upgrading-to-120) with the 1.4.0 artifacts. Read every
+  `1.2.0`, `v1.2.0`, `1.2.0+configsync.r12` and `contracts-edge-1.2.0` in its
+  steps as the 1.4.0 one. Then review the [1.2.1](#upgrading-to-121) and
+  [1.3.0](#upgrading-to-130) notes and the changes below.
+- **After the upgrade:** Check that every DP and mesh data plane is connected
+  again. Update alerts that use the error classes and tunnel termination reasons
+  in the table below.
+- **Rolling back to 1.3.0:** The database needs no change, and 1.4.0 adds no
+  configuration keys. One spelling must be changed first: 1.3.0 refuses
+  `redis_local_copy_max_bytes` of `ai_semantic_cache` when it is written with a
+  decimal point or an exponent, such as `1024.0`. Write it as a plain integer.
+  Roll back every CP and DP together. A custom plugin that sets
+  `inline_key_components` by name does not compile against 1.3.0; one that takes
+  the remaining fields from a constructor compiles against both.
+
+### At a glance: 1.4.0
+
+Each row names one change that can need an action. Linked rows have a section
+below; the other rows are described in the [changelog](../CHANGELOG.md#140---2026-12-25).
+Of these cases, `validate --backup` finds only the plugin attachments. The others
+depend on traffic, on the database server, or on how you use the gateway.
+
+| Change | You are affected if | What to do |
+|---|---|---|
+| [A restore refuses a proxy-scoped plugin on a proxy that does not support it](#restore-refuses-plugins-on-proxies-that-do-not-support-them) **Breaking.** | a backup has, for example, `tcp_connection_throttle` on a UDP proxy | Run `validate --backup`. Remove the plugin, or attach it to a proxy that supports it |
+| [MySQL refuses values that are too long](#mysql-refuses-values-that-are-too-long) **Breaking.** | your MySQL server does not set strict mode | Shorten the value if a write fails |
+| [A custom plugin that writes out every field of `BackendTlsConfig` does not compile](#custom-plugins-backendtlsconfig-has-a-new-field-issue-8297) **Breaking.** | you build such a plugin | Take the remaining fields from a constructor |
+| An HTTP/3 backend response whose body is shorter or longer than its `Content-Length` is reset for HTTP/3 clients **Breaking.** 1.3.0 passed it on as complete. | an HTTP/3 backend declares a wrong length | Fix the backend. The warning "HTTP/3 backend response body does not match its Content-Length" names the proxy |
+| `openapi_validator` validates an uploaded file by its metadata, such as `size`, also when the part has an `encoding` **Breaking.** 1.3.0 applied the schema to the content of the file. A part whose schema names other members is read as a value, also when it has a file name. | a multipart schema describes a file part as an object | Check the uploads against the schema with `enforcement_mode: log_only` first |
+| `waf` finds a multipart `_charset_` field in more forms, and no longer matches some fields that only look like one | rule `FE-ENCODING-001` is on for routes with form uploads | Check the matches of this rule after the upgrade |
+| `ai_semantic_firewall` and `ai_response_guard` read the `message` of the `error` event in a Responses API stream | you inspect streamed responses | Nothing if your rules should apply to this text. Otherwise try `mode: dry_run` or `action: warn` first |
+| [A sidecar sends a request again when the peer refused its stream](#sidecars-retry-requests-that-the-peer-refused) | mesh sidecars use a `retry` block or VirtualService retries | Set `retry_on_connect_failure` as you want it; expect `connection_pool_error` instead of `protocol_error` |
+| An HTTP/2 upload without a `Content-Length` is not sent again when the name of its first target did not resolve. 1.3.0 sent it to the next target without its body. | you use retries on routes with such uploads | Expect the `502` of the first attempt; let the client send the upload again |
+| A buffered gRPC response that the backend cuts off with `RST_STREAM` or `GOAWAY` has the class `protocol_error`, no longer `connection_reset` | you alert on `connection_reset` | Add `protocol_error` to the alerts |
+| `ferrum_mesh_service_waypoint_l7_tunnel_terminations_total` has the new `reason` `response_failed` (#8254). 1.3.0 counted these tunnels as `inner_protocol_error`. | you alert on `inner_protocol_error` to notice backend failures, or match the text of the tunnel warnings | Add `response_failed`; update the text match |
+| Mesh telemetry names the destination `unknown` for a request that never reached it, and names the target for one that it already had | dashboards or alerts group failed mesh requests by destination | Expect some failed requests under another destination |
+| Gateways, ListenerSets and VirtualServices report `NamespaceHeld` in more cases in which their last change is not served | automation waits for `Programmed=True` or `FerrumAccepted=True` | Read the control plane's log for the refused configuration and fix it |
+| `ai_semantic_cache` entries in Redis are not used again | you use `sync_mode: redis` | Expect more provider calls until the cache is warm. Old entries expire by their TTL. Gateways on 1.3.0 and 1.4.0 do not share entries |
+
+### Restore refuses plugins on proxies that do not support them
+
+**Breaking.** A plugin config with `scope: proxy` is attached to the proxy that
+its `proxy_id` names, also when the `plugins` list of that proxy does not contain
+it. In 1.3.0 the first check of `POST /restore` did not see this attachment. A
+conditional restore (with `If-Match`) of a payload with, for example,
+`tcp_connection_throttle` on a UDP proxy was therefore stored on MongoDB, and
+answered `503` on PostgreSQL, MySQL and SQLite.
+
+In 1.4.0 every restore refuses such a payload with `400` and lists the attachment
+in `validation_errors`. `ferrum-edge validate --backup` reports the same.
+
+**What to do.** Run the 1.4.0 `validate --backup` on an export of every namespace
+before the upgrade. If it names an attachment, remove the plugin config or point
+it to a proxy that supports the plugin, and take a new backup: the old one can no
+longer be restored unchanged.
+
+### MySQL refuses values that are too long
+
+**Breaking.** Without strict mode, MySQL cuts a value that does not fit its column
+and only warns. A cut JSON column cannot be read back, and then the whole
+namespace no longer loads. 1.4.0 adds `STRICT_TRANS_TABLES` to the SQL mode of
+its own sessions, so such a write fails and stores nothing.
+
+**What to do.** Nothing if `SELECT @@GLOBAL.sql_mode` contains
+`STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`, which is the default of MySQL 8.
+Otherwise a write that seemed to work in 1.3.0 can now fail: shorten the value.
+The server setting itself does not change. PostgreSQL, SQLite and MongoDB are not
+affected.
+
+### Sidecars retry requests that the peer refused
+
+A mesh sidecar sends requests to a peer over HTTP/2 with mutual TLS. The peer can
+refuse a stream with `REFUSED_STREAM`, or exclude it from a graceful `GOAWAY`. It
+has then not processed the request. For requests that arrived over HTTP/1.1 or
+HTTP/2, 1.3.0 did not treat this as a failure before the request was sent. 1.4.0
+does:
+
+- `retry_on_connect_failure` alone decides whether the request is sent again,
+  whatever its method, `POST` included. The request must have no body, or the
+  gateway must still hold all of it.
+- A policy that turns `retry_on_connect_failure` off and lists `502` in
+  `retryable_status_codes` no longer repeats such a request.
+- Logs and metrics report `connection_pool_error` instead of `protocol_error`.
+
+`retryOn: refused-stream` of a VirtualService asks for this retry. See
+[retry.md](retry.md#sidecar-mtls-protocol-nacks).
 
 ### Custom plugins: `BackendTlsConfig` has a new field (issue #8297)
 
+**Breaking** for some custom plugins.
 `ferrum_edge::config::types::BackendTlsConfig` has a new public field,
 `inline_key_components`. It caches values that the gateway derives from inline
 PEM material. A custom plugin that builds the struct with every field written
