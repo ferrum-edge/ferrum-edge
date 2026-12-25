@@ -47,7 +47,7 @@ use serde::Serialize;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
@@ -333,15 +333,19 @@ pub(crate) fn sum_namespace_change_sequences(sequences: &HashMap<String, u64>) -
 /// pre-T2-A cross-namespace fan-out.
 ///
 /// Channels are created lazily on first use (first subscriber or first
-/// broadcast). Each channel is sized at `channel_capacity`, so per-namespace
-/// memory usage is bounded by `channel_capacity * |namespaces|`.
+/// broadcast). Each channel is sized at `channel_capacity`, so the retained
+/// payloads are bounded by `channel_capacity * |namespaces|`.
 ///
 /// xDS ADS streams rebuild from the shared config and never read the payload,
 /// so they subscribe to a payload-free wake-up channel beside it instead of
 /// cloning the serialized config on every receive (issue #8280). It is keyed
-/// by namespace and sized exactly like the payload channel, and one wake-up is
-/// sent for every published [`ConfigUpdate`], so an ADS stream wakes, lags and
-/// closes as it would on the payload channel.
+/// by namespace and sized exactly like the payload channel, and from its
+/// creation on one wake-up is sent for every published [`ConfigUpdate`], so an
+/// ADS stream wakes, lags and closes as it would on the payload channel.
+///
+/// The first ADS subscription of a namespace creates its wake-up channel, which
+/// then lives as long as the payload channel. Only those namespaces hold a
+/// second ring of `channel_capacity` slots, and its slots carry no payload.
 pub struct NamespaceBroadcasts {
     channels: DashMap<String, NamespaceChannel>,
     channel_capacity: usize,
@@ -350,7 +354,40 @@ pub struct NamespaceBroadcasts {
 #[derive(Clone)]
 struct NamespaceChannel {
     updates: broadcast::Sender<ConfigUpdate>,
-    wakes: broadcast::Sender<()>,
+    wakes: Arc<WakeChannel>,
+}
+
+/// The wake-up channel of one namespace, absent until the first ADS
+/// subscription.
+///
+/// The lock orders that first subscription against a concurrent publication: a
+/// publisher that finds no channel releases the lock before the subscriber
+/// takes it, so the subscriber's following config load sees what the publisher
+/// had already committed.
+#[derive(Default)]
+struct WakeChannel(Mutex<Option<broadcast::Sender<()>>>);
+
+impl WakeChannel {
+    fn subscribe(&self, capacity: usize) -> broadcast::Receiver<()> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| broadcast::channel(capacity).0)
+            .subscribe()
+    }
+
+    /// The channel, if any ADS stream has ever subscribed.
+    fn sender(&self) -> Option<broadcast::Sender<()>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Wake every subscribed ADS stream. False if there is none.
+    fn wake(&self) -> bool {
+        self.sender().is_some_and(|wakes| wakes.send(()).is_ok())
+    }
 }
 
 impl NamespaceBroadcasts {
@@ -370,9 +407,16 @@ impl NamespaceBroadcasts {
         self.channel_for(namespace).updates
     }
 
-    /// Subscribe to the wake-ups of `namespace`, one per published update.
+    /// Subscribe to the wake-ups of `namespace`, one per published update,
+    /// creating its wake-up channel if this is the first subscription.
+    ///
+    /// Every update published after this returns wakes the receiver. One whose
+    /// publication overlaps the call may not, so load the shared config after
+    /// subscribing: a publisher commits it before it broadcasts.
     pub fn subscribe_wakes(&self, namespace: &str) -> broadcast::Receiver<()> {
-        self.channel_for(namespace).wakes.subscribe()
+        self.channel_for(namespace)
+            .wakes
+            .subscribe(self.channel_capacity)
     }
 
     fn channel_for(&self, namespace: &str) -> NamespaceChannel {
@@ -386,7 +430,7 @@ impl NamespaceBroadcasts {
             .entry(namespace.to_string())
             .or_insert_with(|| NamespaceChannel {
                 updates: broadcast::channel(self.channel_capacity).0,
-                wakes: broadcast::channel(self.channel_capacity).0,
+                wakes: Arc::default(),
             })
             .value()
             .clone()
@@ -2717,7 +2761,7 @@ impl CpGrpcServer {
     /// absent slot would otherwise produce (issue #3727).
     fn broadcast_update_with_trust_json(
         tx: &broadcast::Sender<ConfigUpdate>,
-        wakes: Option<&broadcast::Sender<()>>,
+        wakes: Option<&WakeChannel>,
         config: GatewayConfig,
         trust_bundles_json: String,
         namespace: &str,
@@ -2796,7 +2840,7 @@ impl CpGrpcServer {
 
     fn broadcast_scoped_delta_with_trust_bundles(
         tx: &broadcast::Sender<ConfigUpdate>,
-        wakes: Option<&broadcast::Sender<()>>,
+        wakes: Option<&WakeChannel>,
         result: &crate::config::db_loader::IncrementalResult,
         version: &str,
         trust: GatewayTrustPublication<'_>,
@@ -2831,7 +2875,7 @@ impl CpGrpcServer {
 
     fn broadcast_delta_with_trust_bundles_json(
         tx: &broadcast::Sender<ConfigUpdate>,
-        wakes: Option<&broadcast::Sender<()>>,
+        wakes: Option<&WakeChannel>,
         result: &crate::config::db_loader::IncrementalResult,
         version: &str,
         trust_bundles_json: String,
@@ -2883,7 +2927,7 @@ impl CpGrpcServer {
 
     fn send_bounded_update(
         tx: &broadcast::Sender<ConfigUpdate>,
-        wakes: Option<&broadcast::Sender<()>>,
+        wakes: Option<&WakeChannel>,
         update: ConfigUpdate,
         namespace: &str,
     ) -> bool {
@@ -2895,8 +2939,10 @@ impl CpGrpcServer {
         // not advanced.
         let delivered = tx.send(update).is_ok();
         // ADS streams are subscribers of this publication too: wake them for
-        // every update sent, and count them as having received it.
-        let woken = wakes.is_some_and(|wakes| wakes.send(()).is_ok());
+        // every update sent, and count them as having received it. Look the
+        // channel up only now, so a subscription made while this update was
+        // being serialized is woken as well.
+        let woken = wakes.is_some_and(WakeChannel::wake);
         within_limit && (delivered || woken)
     }
 
@@ -4328,6 +4374,101 @@ mod tests {
             ),
             "ns-b subscriber must NOT receive ns-a's update"
         );
+    }
+
+    fn publish_to(broadcasts: &NamespaceBroadcasts, namespace: &str) {
+        CpGrpcServer::broadcast_namespace_update(
+            broadcasts,
+            namespace,
+            &GatewayConfig::default(),
+            &DpNodeRegistry::new(),
+            &CpScope::All,
+        );
+    }
+
+    #[test]
+    fn wake_channel_exists_only_after_an_ads_subscription() {
+        let b = NamespaceBroadcasts::new(16);
+        let mut dp = b.sender_for("ns-a").subscribe();
+        publish_to(&b, "ns-a");
+        assert!(dp.try_recv().is_ok());
+        assert!(b.channel_for("ns-a").wakes.sender().is_none());
+
+        let _ads = b.subscribe_wakes("ns-b");
+        assert!(b.channel_for("ns-b").wakes.sender().is_some());
+        assert!(
+            b.channel_for("ns-a").wakes.sender().is_none(),
+            "ADS in one namespace must not create another namespace's channel"
+        );
+    }
+
+    /// Concurrent first subscribers share one channel, and each is woken by an
+    /// update it publishes after its own subscription returned.
+    #[test]
+    fn concurrent_first_ads_subscribers_share_one_wake_channel() {
+        for _ in 0..64 {
+            let b = NamespaceBroadcasts::new(16);
+            let start = std::sync::Barrier::new(2);
+            let subscribe_then_publish = || {
+                start.wait();
+                let mut wakes = b.subscribe_wakes("ns-a");
+                publish_to(&b, "ns-a");
+                assert!(wakes.try_recv().is_ok(), "a later update must wake");
+                wakes
+            };
+            let receivers = std::thread::scope(|scope| {
+                let first = scope.spawn(subscribe_then_publish);
+                let second = scope.spawn(subscribe_then_publish);
+                [first.join().unwrap(), second.join().unwrap()]
+            });
+            let channel = b.channel_for("ns-a");
+            let wakes = channel.wakes.sender().expect("wake channel");
+            assert_eq!(wakes.receiver_count(), receivers.len());
+        }
+    }
+
+    /// Side by side in one namespace, an ADS receiver lags by the same count,
+    /// keeps the same number of queued updates and closes like a ConfigSync
+    /// receiver of the payload channel.
+    #[test]
+    fn ads_wakes_lag_and_close_like_configsync_payloads() {
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        fn drain<T>(rx: &mut broadcast::Receiver<T>) -> Vec<Result<(), TryRecvError>>
+        where
+            T: Clone,
+        {
+            let mut seen = Vec::new();
+            loop {
+                let next = rx.try_recv().map(|_| ());
+                let end = matches!(next, Err(TryRecvError::Empty | TryRecvError::Closed));
+                seen.push(next);
+                if end {
+                    return seen;
+                }
+            }
+        }
+
+        let b = NamespaceBroadcasts::new(2);
+        let mut dp = b.sender_for("ns-a").subscribe();
+        let mut ads = b.subscribe_wakes("ns-a");
+        for _ in 0..5 {
+            publish_to(&b, "ns-a");
+        }
+        let lagged = vec![
+            Err(TryRecvError::Lagged(3)),
+            Ok(()),
+            Ok(()),
+            Err(TryRecvError::Empty),
+        ];
+        assert_eq!(drain(&mut dp), lagged);
+        assert_eq!(drain(&mut ads), lagged);
+
+        publish_to(&b, "ns-a");
+        drop(b);
+        let closed = vec![Ok(()), Err(TryRecvError::Closed)];
+        assert_eq!(drain(&mut dp), closed);
+        assert_eq!(drain(&mut ads), closed);
     }
 
     #[test]

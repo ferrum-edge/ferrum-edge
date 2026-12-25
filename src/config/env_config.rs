@@ -2664,7 +2664,8 @@ pub struct EnvConfig {
     /// to subscribed Data Planes. When a DP lags behind by more than this many
     /// updates, it receives a full config snapshot instead of the missed deltas.
     /// Higher values trade memory for fewer full-snapshot recoveries under
-    /// high config churn. Default: 128.
+    /// high config churn. Also sizes the payload-free wake-up channel of each
+    /// namespace with an xDS ADS subscription. Default: 128.
     pub cp_broadcast_channel_capacity: usize,
     /// CP namespace scope. Accepts:
     /// - empty / unset — back-compat: CP serves only `FERRUM_NAMESPACE`.

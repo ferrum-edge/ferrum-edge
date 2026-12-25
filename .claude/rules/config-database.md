@@ -46,7 +46,7 @@ paths:
 - `src/grpc/cp_server.rs::NamespaceBroadcasts` partitions broadcasts by namespace so DPs receive only their namespace slice.
 - DP still runs `dp_client::filter_config_to_namespace` as defense in depth.
 - `FERRUM_CP_REQUIRE_NAMESPACE_CLAIM=true` requires DP `ConfigSync.Subscribe` JWTs to carry an `ns` claim, string or array, authorizing the subscribe namespace.
-- xDS ADS consumes the payload-free wake-ups of the per-namespace `NamespaceBroadcasts` (`with_namespace_broadcasts`; one per published update, never the serialized payload) and rebuilds from the shared config; the K8s controller publishes per namespace through `NamespaceBroadcasts` + `CpScope`. MeshConfigSync uses one `MeshConfigBroadcast` channel and applies scope/`ns`-claim filtering per subscriber.
+- xDS ADS consumes the payload-free wake-ups of the per-namespace `NamespaceBroadcasts` (`with_namespace_broadcasts`; one per published update, never the serialized payload; the channel is created by a namespace's first ADS subscription) and rebuilds from the shared config; the K8s controller publishes per namespace through `NamespaceBroadcasts` + `CpScope`. MeshConfigSync uses one `MeshConfigBroadcast` channel and applies scope/`ns`-claim filtering per subscriber.
 - CP and DP must run the same build. ConfigSync enforces it with `configsync_lifecycle::config_sync_build_identity()` (`<crate version>+configsync.r<CONFIG_SYNC_PROTOCOL_REVISION>`) on `SubscribeRequest`/`FullConfigRequest` and on every `ConfigUpdate`/`FullConfigResponse`. Bump `CONFIG_SYNC_PROTOCOL_REVISION` on any ConfigSync wire or snapshot/delta JSON change; never reuse the reserved proto field numbers.
 
 ## Config Admission And Schemas
