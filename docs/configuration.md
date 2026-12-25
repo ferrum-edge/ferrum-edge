@@ -1314,7 +1314,7 @@ unauthenticated probe still returns just `status` and `ready`.
 ### Detecting an unserved write
 
 When this process is both Admin and data plane, an **accepted** mutation
-(`2xx` on `POST`/`PUT`/`PATCH`/`DELETE`) to a namespace-scoped route under any
+(`2xx` on `POST`/`PUT`/`DELETE`) to a namespace-scoped route under any
 other namespace carries the response header `X-Ferrum-Namespace-Unserved: true`,
 and the gateway logs one `WARN` per `(namespace, resource kind)` — deduplicated,
 bounded to 256 pairs, then rate limited to one line per five seconds. Routing,
@@ -1893,11 +1893,12 @@ upstreams:
       provider: mesh
       mesh:
         service_name: "payments"
-        namespace: "backend"   # optional; defaults to the upstream namespace
         port: 8080             # optional; defaults to the first mesh service port
         poll_interval_seconds: 5
         topology: sidecar      # optional; `ambient` (default, HBONE) or `sidecar` (SVID-mTLS)
 ```
+
+`targets` is required even when every target is discovered; use `targets: []`. The provider looks up `service_name` in the upstream's own namespace. `mesh.namespace` is optional, and an explicit value must equal the upstream's `namespace` (default `ferrum`); any other value fails validation.
 
 The mesh provider reads the CP-delivered `mesh.services` and `mesh.workloads` snapshot already present in gateway DP config. It converts matching workload addresses into upstream targets tagged with `mesh.spiffe_id`, `mesh.namespace`, and the destination topology's mesh transport tag — `mesh.hbone=true` for `topology: ambient` (HBONE HTTP/2 CONNECT to the peer's `:15008` listener) or `mesh.mtls=true` for `topology: sidecar` (plain SVID-mTLS HTTP/2 to the peer sidecar's `:15006` inbound listener) — so the gateway-to-mesh bridge dispatches over the transport the destination actually serves (see `docs/mesh.md` → Gateway Mesh Service Discovery). Set `topology` to match the destination mesh; a mismatch fails closed at dispatch rather than silently downgrading.
 

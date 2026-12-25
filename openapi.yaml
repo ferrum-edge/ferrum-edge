@@ -10149,7 +10149,7 @@ components:
     X-Ferrum-Namespace-Unserved:
       description: |
         Present with value `true` when an **accepted** mutation (`2xx` on
-        `POST`/`PUT`/`PATCH`/`DELETE`) targeted a namespace-scoped resource in a
+        `POST`/`PUT`/`DELETE`) targeted a namespace-scoped resource in a
         namespace this process's data plane does not route (issue #5447).
 
         The Admin API is deliberately multi-namespace, but a proxy data plane
@@ -12697,7 +12697,7 @@ components:
             one of these values (case-insensitive comparison).
             Empty array (default) allows all origins. Entries are literal origins of the
             form `scheme://host[:port]`; `*` is not a wildcard and is rejected at Admin API
-            create/update (POST/PUT/PATCH proxies, batch, restore), file-mode loads, and
+            create/update (`POST /proxies`, `PUT /proxies/{id}`, batch, restore), file-mode loads, and
             `ferrum-edge validate`. Existing database/CP rows containing `*` still load,
             with a warning naming the proxy. Protects against Cross-Site WebSocket Hijacking (CSWSH).
 

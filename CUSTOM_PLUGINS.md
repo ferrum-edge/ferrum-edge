@@ -1214,14 +1214,37 @@ plugin_configs:
   - id: "my-plugin-1"
     plugin_name: "my_plugin"
     enabled: true
-    scope: "global"              # or "proxy"
-    proxy_id: "proxy-1"          # only if scope is "proxy"
+    scope: "global"              # runs for all proxies; must not set proxy_id
     config:                      # <-- this is what your plugin receives
       setting_a: "value"
       setting_b: 42
       nested:
         key: "value"
 ```
+
+To run the plugin for one proxy only, set `scope: "proxy"` and `proxy_id`, and list the plugin config under that proxy's `plugins`:
+
+```yaml
+proxies:
+  - id: "proxy-1"
+    listen_path: "/api"
+    backend_scheme: http
+    backend_host: "backend.example.com"
+    backend_port: 3000
+    plugins:
+      - plugin_config_id: "my-plugin-1"
+
+plugin_configs:
+  - id: "my-plugin-1"
+    plugin_name: "my_plugin"
+    enabled: true
+    scope: "proxy"
+    proxy_id: "proxy-1"          # must match the proxy above
+    config:
+      setting_a: "value"
+```
+
+`my_plugin` is a placeholder. `ferrum-edge validate` constructs each enabled custom plugin, so it accepts these examples only when the binary was built with a custom plugin registered under that name.
 
 ### Scopes
 

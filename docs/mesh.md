@@ -4817,6 +4817,7 @@ The two transports are **not interchangeable**: mesh transports are per-topology
 ```yaml
 upstreams:
   - id: reviews-mesh
+    targets: []           # required, even when every target is discovered
     service_discovery:
       provider: mesh
       mesh:
@@ -4824,6 +4825,8 @@ upstreams:
         port: 9080
         topology: sidecar   # destination mesh runs the Sidecar topology
 ```
+
+The service is looked up in the upstream's own namespace. An explicit `service_discovery.mesh.namespace` must equal the upstream's `namespace`; any other value fails validation.
 
 This keeps the north-south gateway on the same discovery model as mesh mode while dispatching over the same per-topology transport contract the mesh-mode materializer emits.
 

@@ -405,6 +405,137 @@ fn documented_backend_mtls_mixed_configuration_loads_and_validates() {
     assert!(secure.backend_tls_client_key_path.is_some());
 }
 
+/// First YAML block after `anchor` in `docs`, unchanged.
+fn documented_yaml_example<'a>(docs: &'a str, anchor: &str) -> &'a str {
+    docs.split_once(anchor)
+        .and_then(|(_, section)| section.split_once("```yaml"))
+        .and_then(|(_, tail)| tail.split_once("```"))
+        .map(|(yaml, _)| yaml)
+        .unwrap_or_else(|| panic!("a YAML example follows {anchor:?}"))
+}
+
+/// A partial example completed with the required top-level file-mode keys it
+/// leaves out. Complete examples must be loaded without this.
+fn complete_partial_example(yaml: &str) -> String {
+    let mut document = yaml.to_string();
+    for (key, line) in [
+        ("version", "version: \"1\"\n"),
+        ("proxies", "proxies: []\n"),
+        ("plugin_configs", "plugin_configs: []\n"),
+    ] {
+        if !yaml.contains(&format!("\n{key}:")) {
+            document.push_str(line);
+        }
+    }
+    document
+}
+
+fn load_documented_yaml(yaml: &str) -> ferrum_edge::config::types::GatewayConfig {
+    // The loader reads the compression admission policy from the process
+    // environment, which parallel tests set to invalid values.
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    let mut file = NamedTempFile::with_suffix(".yaml").unwrap();
+    write!(file, "{yaml}").unwrap();
+    load_config_from_file(
+        file.path().to_str().unwrap(),
+        30,
+        &ferrum_edge::config::BackendEgressPolicy::unrestricted(),
+        "ferrum",
+    )
+    .unwrap_or_else(|error| panic!("the documented example must load: {error:#}\n{yaml}"))
+}
+
+#[test]
+fn documented_websocket_origin_example_loads_and_validates() {
+    let config = load_documented_yaml(&complete_partial_example(documented_yaml_example(
+        include_str!("../../../docs/routing.md"),
+        "\n## WebSocket Origin admission\n",
+    )));
+    assert_eq!(config.proxies.len(), 1);
+    assert_eq!(config.proxies[0].backend_port, 443);
+    assert_eq!(
+        config.proxies[0].allowed_ws_origins,
+        ["https://app.example.com"]
+    );
+    assert_eq!(config.plugin_configs.len(), 1);
+}
+
+#[test]
+fn documented_functional_testing_basic_structure_loads_and_validates() {
+    // This is a complete document, so it must load exactly as written.
+    let config = load_documented_yaml(documented_yaml_example(
+        include_str!("../../../docs/functional_testing_file_mode.md"),
+        "\n### Basic YAML Structure\n",
+    ));
+    assert_eq!(config.proxies.len(), 1);
+    assert_eq!(config.consumers.len(), 1);
+    assert_eq!(config.plugin_configs.len(), 1);
+}
+
+#[test]
+fn documented_mesh_service_discovery_examples_load_and_validate() {
+    for (docs, anchor, upstream_id) in [
+        (
+            include_str!("../../../docs/configuration.md"),
+            "\n**Ferrum Mesh**:\n",
+            "mesh-payments",
+        ),
+        (
+            include_str!("../../../docs/mesh.md"),
+            "\n### Gateway Mesh Service Discovery\n",
+            "reviews-mesh",
+        ),
+    ] {
+        let config = load_documented_yaml(&complete_partial_example(documented_yaml_example(
+            docs, anchor,
+        )));
+        assert_eq!(config.upstreams.len(), 1);
+        assert_eq!(config.upstreams[0].id, upstream_id);
+        assert!(config.upstreams[0].targets.is_empty());
+        assert!(config.upstreams[0].service_discovery.is_some());
+    }
+}
+
+#[test]
+fn documented_custom_plugin_examples_have_valid_scopes() {
+    // `my_plugin` is a placeholder that no build registers, so this checks
+    // everything except plugin construction.
+    let guide = include_str!("../../../CUSTOM_PLUGINS.md");
+    for (anchor, scope) in [
+        ("\n## Plugin Configuration\n", PluginScope::Global),
+        (
+            "\nTo run the plugin for one proxy only,",
+            PluginScope::Proxy,
+        ),
+    ] {
+        let config: ferrum_edge::config::types::GatewayConfig = serde_yaml::from_str(
+            &complete_partial_example(documented_yaml_example(guide, anchor)),
+        )
+        .unwrap_or_else(|error| panic!("the example after {anchor:?} parses: {error}"));
+        assert_eq!(config.plugin_configs.len(), 1);
+        assert_eq!(config.plugin_configs[0].scope, scope);
+        assert_eq!(config.validate_all_fields(30), Ok(()));
+        assert_eq!(config.validate_plugin_references(), Ok(()));
+        if scope == PluginScope::Proxy {
+            // Validation permits an unattached config, but the plugin only
+            // runs when its target proxy lists it.
+            let plugin = &config.plugin_configs[0];
+            let proxy = config
+                .proxies
+                .iter()
+                .find(|proxy| Some(&proxy.id) == plugin.proxy_id.as_ref())
+                .expect("the example contains the target proxy");
+            assert!(
+                proxy
+                    .plugins
+                    .iter()
+                    .any(|association| association.plugin_config_id == plugin.id),
+                "the target proxy must list the proxy-scoped plugin config"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_load_yaml_config() {
     let yaml = r#"
