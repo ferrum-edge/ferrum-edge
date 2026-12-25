@@ -1314,7 +1314,7 @@ unauthenticated probe still returns just `status` and `ready`.
 ### Detecting an unserved write
 
 When this process is both Admin and data plane, an **accepted** mutation
-(`2xx` on `POST`/`PUT`/`PATCH`/`DELETE`) to a namespace-scoped route under any
+(`2xx` on `POST`/`PUT`/`DELETE`) to a namespace-scoped route under any
 other namespace carries the response header `X-Ferrum-Namespace-Unserved: true`,
 and the gateway logs one `WARN` per `(namespace, resource kind)` — deduplicated,
 bounded to 256 pairs, then rate limited to one line per five seconds. Routing,
