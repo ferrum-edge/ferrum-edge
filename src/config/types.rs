@@ -16,6 +16,7 @@ use crate::startup::sanitize_startup_cause;
 use crate::time_compat::UtcTimestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
@@ -4845,12 +4846,17 @@ impl GatewayConfig {
             }
         }
 
+        // Only pairs the host index proposes are examined, in the same
+        // `(earlier, later)` order as a scan of every pair (issue #8264).
+        let mut later = Vec::new();
         for ((_, listen_port, path), group) in &by_path {
             if group.len() < 2 {
                 continue;
             }
+            let mut index = RouteHostIndex::new(group, HostOverlapRule::SamePath);
             for (i, proxy_a) in group.iter().enumerate() {
-                for proxy_b in group.iter().skip(i + 1) {
+                index.later_candidates(i, &mut later);
+                for proxy_b in later.iter().map(|&j| &group[j]) {
                     if let (Some(owner_a), Some(owner_b)) = (
                         mesh_sibling_owner
                             .get(proxy_a.namespace.as_str())
@@ -4927,8 +4933,13 @@ impl GatewayConfig {
         }
 
         for group in host_only.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            let mut index = RouteHostIndex::new(group, HostOverlapRule::HostOnly);
             for (i, proxy_a) in group.iter().enumerate() {
-                for proxy_b in group.iter().skip(i + 1) {
+                index.later_candidates(i, &mut later);
+                for proxy_b in later.iter().map(|&j| &group[j]) {
                     if hosts_overlap(&proxy_a.hosts, &proxy_b.hosts) {
                         errors.push(format!(
                             "Overlapping host-only proxies {:?} and {:?} — each host can route to \
@@ -7371,6 +7382,155 @@ pub(crate) fn ambiguous_path_host_overlap(a: &[String], b: &[String]) -> bool {
     }
 
     false
+}
+
+thread_local! {
+    /// Proxy pairs route-conflict validation examined on this thread, so a
+    /// test can prove distinct hosts are not compared pairwise (issue #8264).
+    /// Thread-local so parallel tests cannot perturb the count.
+    static ROUTE_CONFLICT_PAIR_CHECKS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Number of proxy pairs route-conflict validation examined on the calling
+/// thread since it started.
+#[doc(hidden)]
+pub fn route_conflict_pair_checks_for_test() -> u64 {
+    ROUTE_CONFLICT_PAIR_CHECKS.with(Cell::get)
+}
+
+/// Which host-overlap predicate a [`RouteHostIndex`] proposes pairs for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostOverlapRule {
+    /// [`ambiguous_path_host_overlap`]: a wildcard never conflicts with an
+    /// exact host.
+    SamePath,
+    /// [`hosts_overlap`]: a wildcard conflicts with every host it covers.
+    HostOnly,
+}
+
+/// Host index over one route-conflict bucket (issue #8264).
+///
+/// Proposes, for each proxy, the later proxies in the bucket whose host lists
+/// can overlap its own, so a bucket of distinct hosts costs its host count and
+/// not its pair count. A proposed pair is a candidate only: the caller still
+/// applies the exemptions and the overlap predicate. What must hold is the
+/// other direction, that every pair the predicate accepts is proposed:
+///
+/// - an empty host list overlaps everything (`catch_all`);
+/// - equal host strings overlap (`owners`), compared byte for byte as the
+///   predicates do;
+/// - `*.suffix` overlaps the hosts [`wildcard_matches`] accepts, which are
+///   exactly those [`wildcard_suffixes`] yields `suffix` for. `wildcards` finds
+///   the patterns covering a host and `covered` the hosts under a pattern.
+///
+/// Proxies are positions in the bucket and every list is ascending.
+struct RouteHostIndex<'a> {
+    hosts: Vec<&'a [String]>,
+    rule: HostOverlapRule,
+    catch_all: Vec<usize>,
+    owners: HashMap<&'a str, Vec<usize>>,
+    wildcards: HashMap<&'a str, Vec<usize>>,
+    covered: HashMap<&'a str, Vec<usize>>,
+    /// The proxy each position was last proposed for, to propose it once.
+    proposed_for: Vec<Option<usize>>,
+}
+
+impl<'a> RouteHostIndex<'a> {
+    fn new(group: &[&'a Proxy], rule: HostOverlapRule) -> Self {
+        let mut index = Self {
+            hosts: group.iter().map(|proxy| proxy.hosts.as_slice()).collect(),
+            rule,
+            catch_all: Vec::new(),
+            owners: HashMap::new(),
+            wildcards: HashMap::new(),
+            covered: HashMap::new(),
+            proposed_for: vec![None; group.len()],
+        };
+        for (position, hosts) in index.hosts.iter().copied().enumerate() {
+            if hosts.is_empty() {
+                index.catch_all.push(position);
+            }
+            for host in hosts {
+                index.owners.entry(host).or_default().push(position);
+                if let Some(suffix) = host.strip_prefix("*.") {
+                    index.wildcards.entry(suffix).or_default().push(position);
+                }
+            }
+        }
+        if !index.wildcards.is_empty() {
+            for (position, hosts) in index.hosts.iter().copied().enumerate() {
+                for host in hosts {
+                    if !rule.wildcards_apply_to(host) {
+                        continue;
+                    }
+                    for suffix in wildcard_suffixes(host) {
+                        if index.wildcards.contains_key(suffix) {
+                            index.covered.entry(suffix).or_default().push(position);
+                        }
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// Replace `later` with the ascending positions after `position` whose
+    /// hosts can overlap those of `position`, each at most once.
+    fn later_candidates(&mut self, position: usize, later: &mut Vec<usize>) {
+        later.clear();
+        let hosts = self.hosts[position];
+        if hosts.is_empty() {
+            later.extend(position + 1..self.hosts.len());
+        } else {
+            let proposed_for = &mut self.proposed_for;
+            let mut propose = |positions: Option<&Vec<usize>>| {
+                let Some(positions) = positions else {
+                    return;
+                };
+                let first_later = positions.partition_point(|&other| other <= position);
+                for &other in &positions[first_later..] {
+                    if proposed_for[other] != Some(position) {
+                        proposed_for[other] = Some(position);
+                        later.push(other);
+                    }
+                }
+            };
+            propose(Some(&self.catch_all));
+            for host in hosts {
+                propose(self.owners.get(host.as_str()));
+                if self.wildcards.is_empty() || !self.rule.wildcards_apply_to(host) {
+                    continue;
+                }
+                for suffix in wildcard_suffixes(host) {
+                    propose(self.wildcards.get(suffix));
+                }
+                if let Some(suffix) = host.strip_prefix("*.") {
+                    propose(self.covered.get(suffix));
+                }
+            }
+            later.sort_unstable();
+        }
+        ROUTE_CONFLICT_PAIR_CHECKS
+            .with(|count| count.set(count.get().saturating_add(later.len() as u64)));
+    }
+}
+
+impl HostOverlapRule {
+    /// Whether a wildcard pattern can conflict with `host` under this rule.
+    fn wildcards_apply_to(self, host: &str) -> bool {
+        match self {
+            Self::SamePath => host.starts_with("*."),
+            Self::HostOnly => true,
+        }
+    }
+}
+
+/// Every `suffix` for which [`wildcard_matches`]`("*.{suffix}", host)` holds:
+/// what follows each `.` of `host` that has at least one byte before it.
+fn wildcard_suffixes(host: &str) -> impl Iterator<Item = &str> {
+    host.match_indices('.')
+        .filter(|(dot, _)| *dot > 0)
+        .map(move |(dot, _)| &host[dot + 1..])
 }
 
 // ---- Field-level validation ----

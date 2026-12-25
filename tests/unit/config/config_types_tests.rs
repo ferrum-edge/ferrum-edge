@@ -3,7 +3,8 @@ use ferrum_edge::config::types::{
     H2UpgradePolicy, LocalityPreference, MeshSdConfig, PluginAssociation, PluginConfig,
     PluginScope, Proxy, ResolvedPortOverride, ResolvedSubsetTrafficPolicy, RetryConfig, SdProvider,
     ServiceDiscoveryConfig, Upstream, UpstreamPortOverride, UpstreamTarget, hosts_overlap,
-    validate_host_entry, validate_resource_id, wildcard_matches,
+    route_conflict_pair_checks_for_test, validate_host_entry,
+    validate_resource_id, wildcard_matches,
 };
 use ferrum_edge::modes::mesh::config::{
     AppProtocol, MeshConfig, MeshService, MeshTracingConfig, ServicePort, TracingProvider,
@@ -8094,4 +8095,163 @@ fn enabled_global_plugin_configs_are_grouped_by_name_in_config_order() {
     assert_eq!(ids("request_deduplication"), ["dedup-b", "dedup-a"]);
     assert_eq!(ids("cors"), ["cors"]);
     assert!(ids("soap_ws_security").is_empty());
+}
+
+// ---- Indexed route-conflict validation (issue #8264) ----
+
+/// The same-path overlap rule, stated directly.
+fn reference_path_overlap(a: &[String], b: &[String]) -> bool {
+    a.is_empty()
+        || b.is_empty()
+        || a.iter().any(|host_a| {
+            b.iter().any(|host_b| {
+                host_a == host_b
+                    || (host_a.starts_with("*.") == host_b.starts_with("*.")
+                        && (wildcard_matches(host_a, host_b) || wildcard_matches(host_b, host_a)))
+            })
+        })
+}
+
+/// The diagnostics a scan of every pair of one bucket produces, in order.
+fn reference_route_conflicts(proxies: &[Proxy]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (i, a) in proxies.iter().enumerate() {
+        for b in &proxies[i + 1..] {
+            match a.listen_path.as_deref() {
+                Some(path) if reference_path_overlap(&a.hosts, &b.hosts) => {
+                    errors.push(if a.hosts.is_empty() && b.hosts.is_empty() {
+                        format!(
+                            "Duplicate `listen_path` {:?} found in proxy {:?} (conflicts with {:?})",
+                            path, b.id, a.id
+                        )
+                    } else {
+                        format!(
+                            "Overlapping host+listen_path for {:?} in proxy {:?} (conflicts with \
+                             {:?})",
+                            path, b.id, a.id
+                        )
+                    });
+                }
+                None if hosts_overlap(&a.hosts, &b.hosts) => errors.push(format!(
+                    "Overlapping host-only proxies {:?} and {:?} — each host can route to at most \
+                     one host-only proxy",
+                    b.id, a.id
+                )),
+                _ => {}
+            }
+        }
+    }
+    errors
+}
+
+#[test]
+fn route_conflict_index_reports_the_same_conflicts_as_a_full_pair_scan() {
+    // Includes mixed case and malformed entries: validation runs on whatever
+    // it is given, and comparison is byte for byte.
+    const HOSTS: &[&str] = &[
+        "a.example.com",
+        "b.example.com",
+        "A.example.com",
+        "x.a.example.com",
+        "y.x.a.example.com",
+        "example.com",
+        "other.test",
+        "sub.other.test",
+        "localhost",
+        "notexample.com",
+        "*.example.com",
+        "*.Example.com",
+        "*.a.example.com",
+        "*.x.a.example.com",
+        "*.com",
+        "*.test",
+        "*.unrelated.org",
+        "*.",
+        "trailing.",
+        ".com",
+        ".example.com",
+        "a..com",
+        "",
+    ];
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % bound as u64) as usize
+    };
+    let mut conflicts = 0;
+    let mut clean = 0;
+    for round in 0..600 {
+        let group_size = 2 + next(12);
+        let host_only = round % 2 == 0;
+        let proxies: Vec<Proxy> = (0..group_size)
+            .map(|index| {
+                // Mostly short lists; one round in ten also has a long list,
+                // which takes the set-based branch of the path predicate.
+                let host_count = match next(20) {
+                    0 => 0,
+                    1 if round % 10 < 2 => 12,
+                    n => 1 + n % 3,
+                };
+                let hosts = (0..host_count).map(|_| HOSTS[next(HOSTS.len())]).collect();
+                let mut proxy = make_proxy_with_hosts(&format!("p{index}"), "/", hosts);
+                if host_only {
+                    proxy.listen_path = None;
+                }
+                proxy
+            })
+            .collect();
+        let expected = reference_route_conflicts(&proxies);
+        let mut config = empty_config();
+        config.proxies = proxies;
+        let actual = config
+            .validate_unique_listen_paths()
+            .err()
+            .unwrap_or_default();
+        assert_eq!(actual, expected, "round {round}: {:?}", {
+            config.proxies.iter().map(|p| &p.hosts).collect::<Vec<_>>()
+        });
+        if expected.is_empty() {
+            clean += 1;
+        } else {
+            conflicts += 1;
+        }
+    }
+    assert!(conflicts > 0 && clean > 0, "{conflicts} / {clean}");
+}
+
+#[test]
+fn route_conflict_validation_does_not_compare_distinct_hosts_pairwise() {
+    for host_only in [false, true] {
+        let mut config = empty_config();
+        config.proxies = (0..1_000)
+            .map(|index| {
+                let host = format!("h{index}.example.com");
+                let mut proxy =
+                    make_proxy_with_hosts(&format!("p{index}"), "/", vec![host.as_str()]);
+                if host_only {
+                    proxy.listen_path = None;
+                }
+                proxy
+            })
+            .collect();
+        let before = route_conflict_pair_checks_for_test();
+        assert!(config.validate_unique_listen_paths().is_ok());
+        assert_eq!(
+            route_conflict_pair_checks_for_test() - before,
+            0,
+            "distinct exact hosts must propose no pair (host_only={host_only})"
+        );
+
+        // One duplicate costs one pair, reported once although two hosts match.
+        config.proxies[10].hosts = vec!["dup-a.test".to_string(), "dup-b.test".to_string()];
+        config.proxies[900].hosts = config.proxies[10].hosts.clone();
+        let before = route_conflict_pair_checks_for_test();
+        let errors = config
+            .validate_unique_listen_paths()
+            .expect_err("duplicate hosts conflict");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(route_conflict_pair_checks_for_test() - before, 1);
+    }
 }
