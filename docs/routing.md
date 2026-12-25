@@ -50,7 +50,7 @@ On a cache miss, the router scans the pre-built route table. Routes are organize
 | Tier | Description | Lookup Cost |
 |------|-------------|-------------|
 | **Exact host** | Proxy's `hosts` list contains the request host verbatim | O(1) HashMap lookup |
-| **Wildcard host** | Proxy's `hosts` list contains `*.domain.tld` matching the request host | One HashMap lookup per distinct configured pattern length that fits a label boundary of the request host, longest pattern first; independent of the number of patterns |
+| **Wildcard host** | Proxy's `hosts` list contains `*.domain.tld` matching the request host | For each path match type below: at most one HashMap lookup per distinct length of the wildcard patterns that have a route of that type, and only where the length fits a label boundary of the request host, longest pattern first. Each matching pattern is then searched for the path until one has a route |
 | **Catch-all** | Proxy has empty `hosts` (matches any host) | Direct access |
 
 Within **each** host tier, four path matching strategies are tried in order:
@@ -375,7 +375,7 @@ Both caches are bounded by `FERRUM_ROUTER_CACHE_MAX_ENTRIES` (default `0`, auto-
 | Cache hit (any route type) | O(1) DashMap lookup |
 | Prefix-only deployment (no regex routes) | Regex route-table scan is skipped by `has_regex_routes` |
 | Cache miss, exact path match found | O(1) HashMap lookup within the matched host tier |
-| Cache miss, prefix match found | At most one HashMap lookup per distinct configured `listen_path` length that ends at a segment boundary of the request path, longest first, within the matched host tier |
+| Cache miss, prefix match found | For each host searched (the exact host, each matching wildcard pattern, and the catch-all): at most one HashMap lookup per distinct prefix `listen_path` length configured there, and only where the length ends at a segment boundary of the request path, longest first |
 | Cache miss, regex match found | Prefix/exact checks plus one `RegexSet` pass for the matched host tier; captures run only for the winning regex |
 | Cache miss, no match (404) | O(all routes in all tiers) — negative entry cached for future O(1) |
 | Config reload | Route table, generation, and carried-forward listener admission published as one RequestEpoch; a matching reconcile decision that changes admission advances cache generation |
