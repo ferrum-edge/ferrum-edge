@@ -14224,6 +14224,61 @@ impl ProxyState {
         }
     }
 
+    /// Whether publishing `new_config` over `old_config` provably leaves every
+    /// backend capability key, and so the set of probed targets, unchanged
+    /// (issue #8267).
+    ///
+    /// [`Self::collect_backend_capability_targets`] reads exactly
+    /// `GatewayConfig::{proxies, upstreams, plugin_configs, mesh}`; the rest of
+    /// its input (load-balancer targets, egress policy) does not come from the
+    /// change. A consumer-only [`ConfigDelta`](crate::config_delta::ConfigDelta)
+    /// alone is no proof, because a delta does not report projected dispatch
+    /// or TLS state, or an upstream edited under a reused `updated_at`: those
+    /// collections must also be equal. A mesh block always refreshes, since a
+    /// mesh-only publication schedules no refresh of its own and its new
+    /// destinations wait for the next change.
+    ///
+    /// This proves nothing about what a probe of an unchanged target finds:
+    /// see [`Self::backend_capability_outcomes_kept`].
+    fn change_keeps_backend_capability_targets(
+        delta: &crate::config_delta::ConfigDelta,
+        old_config: &GatewayConfig,
+        new_config: &GatewayConfig,
+    ) -> bool {
+        delta.changes_only_consumers()
+            && old_config.mesh.is_none()
+            && new_config.mesh.is_none()
+            && old_config.proxies == new_config.proxies
+            && old_config.upstreams == new_config.upstreams
+            && old_config.plugin_configs == new_config.plugin_configs
+    }
+
+    /// Whether a committed configuration publication can skip the capability
+    /// refresh, because it changed neither the probed targets nor anything it
+    /// publishes that decides a probe's outcome (issue #8267).
+    ///
+    /// `kept_at_trust` is the gateway trust generation the publication was
+    /// staged over, or `None` when
+    /// [`Self::change_keeps_backend_capability_targets`] did not hold. Call
+    /// this after the publication returned, so its trust commit is included.
+    ///
+    /// Besides the target, a publication can change one input of a probe: the
+    /// gateway trust an HBONE probe verifies its peer against. Every normalized
+    /// commit that changes live trust advances the trust generation, and an
+    /// equal generation therefore proves this publication installed or withdrew
+    /// none. A concurrent trust change only causes a refresh that was not
+    /// needed. While the database trust authority is unresolved, HBONE probes
+    /// are refused, and the accepted full reload that settles it may change
+    /// only consumers, so nothing is skipped then either.
+    ///
+    /// Inputs no publication carries are not covered: DNS answers, the content
+    /// of TLS files under an unchanged path, and the backend itself. The
+    /// periodic refresh picks those up.
+    fn backend_capability_outcomes_kept(&self, kept_at_trust: Option<u64>) -> bool {
+        kept_at_trust == Some(self.request_epoch.load().gateway_trust().generation())
+            && !self.gateway_trust_authority_is_unresolved()
+    }
+
     fn spawn_capability_refresh_runner(&self, guard: RefreshRunnerGuard) {
         let state = self.clone();
         // Detached from the caller future: aborting an admin/DP waiter
@@ -15805,9 +15860,9 @@ impl ProxyState {
         // `normalize_fields()` calls `resolve_dispatch_kind()` internally
         // (see `GatewayConfig::normalize_fields` rustdoc) so we don't need
         // a separate call here.
+        // It also resolves upstream TLS into each proxy's `resolved_tls`, and
+        // nothing below changes an upstream or a proxy's upstream reference.
         new_config.normalize_fields();
-        // Resolve upstream TLS into each proxy's resolved_tls before applying.
-        new_config.resolve_upstream_tls();
         // Full snapshots can arrive from sources that bypass the SQL/Mongo
         // loaders, notably CP-to-DP config sync and declarative files. Sort
         // deterministically by `(namespace, id)` so first-wins HMAC quarantine
@@ -16088,6 +16143,7 @@ impl ProxyState {
         let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let capabilities_kept_at_trust = std::cell::Cell::new(None);
         let projected_routes_changed_flag = std::cell::Cell::new(false);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
@@ -16242,6 +16298,14 @@ impl ProxyState {
                     &delta,
                     country_mmdb_load_mode,
                 )?;
+                capabilities_kept_at_trust.set(
+                    Self::change_keeps_backend_capability_targets(
+                        &delta,
+                        &current.config,
+                        new_config,
+                    )
+                    .then(|| current.gateway_trust().generation()),
+                );
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
@@ -16405,7 +16469,12 @@ impl ProxyState {
         }
 
         warn_if_h3_backend_tls_policy_incompatible(new_config, self.tls_policy.as_deref());
-        self.spawn_backend_capability_refresh();
+        // A consumer-only change under unchanged gateway trust cannot change
+        // what a probe finds, and each run dials every backend whose HTTP/3
+        // support is not established.
+        if !self.backend_capability_outcomes_kept(capabilities_kept_at_trust.get()) {
+            self.spawn_backend_capability_refresh();
+        }
 
         // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
@@ -16719,10 +16788,9 @@ impl ProxyState {
         // Validate the patched config before applying. `validate_full_config`
         // is the shared validation pipeline used by both `update_config` and
         // `apply_incremental` so the two swap paths cannot drift in what they
-        // accept. Normalize + resolve must run first so the validators see
-        // canonicalized fields.
+        // accept. Normalization must run first so the validators see
+        // canonicalized fields and resolved upstream TLS.
         new_config.normalize_fields();
-        new_config.resolve_upstream_tls();
         // Fail-closed hmac_auth secret policy for point-loaded consumer rows:
         // full snapshots quarantine weak/duplicate HMAC secrets in
         // `update_config`, but deltas from non-database or older control-plane
@@ -16772,39 +16840,14 @@ impl ProxyState {
         let prospective_delta = crate::config_delta::ConfigDelta::compute(&old_config, &new_config);
         let prospective_proxy_rebuilds =
             prospective_delta.proxy_ids_needing_plugin_rebuild(&old_config, &new_config);
-        let country_mmdb_preload_required = self.plugin_cache.country_mmdb_preload_required(
+        let file_preload = self.plugin_cache.plugin_file_preload_scope(
             &new_config,
             &prospective_proxy_rebuilds,
             prospective_delta.global_plugin_configs_changed,
         );
-        let body_validator_descriptor_preload_required = self
-            .plugin_cache
-            .body_validator_descriptor_preload_required(
-                &new_config,
-                &prospective_proxy_rebuilds,
-                prospective_delta.global_plugin_configs_changed,
-            );
-        let ai_response_guard_descriptor_preload_required = self
-            .plugin_cache
-            .ai_response_guard_descriptor_preload_required(
-                &new_config,
-                &prospective_proxy_rebuilds,
-                prospective_delta.global_plugin_configs_changed,
-            );
-        let ai_transcript_audit_descriptor_preload_required = self
-            .plugin_cache
-            .ai_transcript_audit_descriptor_preload_required(
-                &new_config,
-                &prospective_proxy_rebuilds,
-                prospective_delta.global_plugin_configs_changed,
-            );
         // Bound together and not `mut`: the delta describes this candidate only
         // while nothing changes it. A replaced one gets its delta at publication.
-        let (new_config, prospective_delta) = if country_mmdb_preload_required
-            || body_validator_descriptor_preload_required
-            || ai_response_guard_descriptor_preload_required
-            || ai_transcript_audit_descriptor_preload_required
-        {
+        let (new_config, prospective_delta) = if file_preload.required() {
             match crate::config::validation_pipeline::validate_plugin_file_dependencies_off_thread(
                 new_config,
                 crate::config::validation_pipeline::ValidationAction::Warn,
@@ -16845,6 +16888,7 @@ impl ProxyState {
         let stream_listeners_changed = std::cell::Cell::new(false);
         let route_changed = std::cell::Cell::new(false);
         let lb_changed = std::cell::Cell::new(false);
+        let capabilities_kept_at_trust = std::cell::Cell::new(None);
         let mut projected_route_hostnames_for_warmup: Vec<(String, Option<String>, Option<u64>)> =
             Vec::new();
         let mut projected_lb_upstreams_for_reconcile: Vec<Upstream> = Vec::new();
@@ -16984,6 +17028,14 @@ impl ProxyState {
                     &delta,
                     crate::plugin_cache::CountryMmdbLoadMode::PreloadedOnly,
                 )?;
+                capabilities_kept_at_trust.set(
+                    Self::change_keeps_backend_capability_targets(
+                        &delta,
+                        &current.config,
+                        new_config,
+                    )
+                    .then(|| current.gateway_trust().generation()),
+                );
                 route_changed.set(staged.request_epoch.route_changed);
                 lb_changed.set(staged.request_epoch.lb_changed);
                 stream_listeners_changed.set(Self::delta_stream_listeners_changed(
@@ -17127,8 +17179,12 @@ impl ProxyState {
         // H3-only backend would otherwise keep 502-ing via reqwest until
         // the next periodic tick. The coalescer absorbs bursts so a DB
         // poll storm or rapid CP push sequence still fans out to at most
-        // one in-flight probe + one queued re-run.
-        self.spawn_backend_capability_refresh();
+        // one in-flight probe + one queued re-run. A consumer-only change
+        // under unchanged gateway trust cannot change what a probe finds, so
+        // it schedules none.
+        if !self.backend_capability_outcomes_kept(capabilities_kept_at_trust.get()) {
+            self.spawn_backend_capability_refresh();
+        }
 
         // Reconcile the stream listeners if this change can affect one.
         let upstreams_changed = !delta.added_upstreams.is_empty()
@@ -17247,7 +17303,6 @@ impl ProxyState {
     pub fn canonicalize_snapshot_for_comparison(&self, config: &GatewayConfig) -> GatewayConfig {
         let mut candidate = config.clone();
         candidate.normalize_fields();
-        candidate.resolve_upstream_tls();
         candidate
             .consumers
             .sort_by(|a, b| (&a.namespace, &a.id).cmp(&(&b.namespace, &b.id)));

@@ -1018,3 +1018,41 @@ fn test_both_configs_empty() {
     let delta = ConfigDelta::compute(&GatewayConfig::default(), &GatewayConfig::default());
     assert!(delta.is_empty());
 }
+
+#[test]
+fn changes_only_consumers_requires_every_other_change_to_be_absent() {
+    let now = UtcTimestamp::now();
+    let later = now.checked_add(::time::SignedDuration::seconds(1)).unwrap();
+    let base = GatewayConfig {
+        proxies: vec![make_proxy("p1", "/p1", now)],
+        consumers: vec![make_consumer("c1", "alice", now)],
+        upstreams: vec![make_upstream("u1", vec![make_target("a", 80)], now)],
+        ..Default::default()
+    };
+    let changes_only_consumers = |edit: &dyn Fn(&mut GatewayConfig)| {
+        let mut new = base.clone();
+        new.consumers[0] = make_consumer("c1", "alice-renamed", later);
+        new.consumers.push(make_consumer("c2", "bob", now));
+        edit(&mut new);
+        ConfigDelta::compute(&base, &new).changes_only_consumers()
+    };
+
+    assert!(changes_only_consumers(&|_| {}));
+    assert!(changes_only_consumers(&|new| new.consumers.clear()));
+    assert!(!changes_only_consumers(
+        &|new| new.proxies[0].updated_at = later
+    ));
+    assert!(!changes_only_consumers(&|new| new.proxies.clear()));
+    assert!(!changes_only_consumers(&|new| new
+        .proxies
+        .push(make_proxy("p2", "/p2", now))));
+    assert!(!changes_only_consumers(
+        &|new| new.upstreams[0].updated_at = later
+    ));
+    assert!(!changes_only_consumers(&|new| new.upstreams.clear()));
+    assert!(!changes_only_consumers(&|new| new.proxies[0].plugins.push(
+        PluginAssociation {
+            plugin_config_id: "pc1".to_string(),
+        }
+    )));
+}

@@ -2489,7 +2489,6 @@ fn prepare_normalized_gateway_config_for_mesh(
     materialize_fault_runtime_overlay(&mut config, &mesh_slice.runtime_overlay);
     materialize_transformer_runtime_overlay(&mut config, &mesh_slice.runtime_overlay);
     config.normalize_fields();
-    config.resolve_upstream_tls();
 
     Ok(config)
 }

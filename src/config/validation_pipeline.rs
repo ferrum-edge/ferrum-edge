@@ -12,7 +12,6 @@ pub(crate) enum ValidationAction<'a> {
 
 enum ValidationStep<'a> {
     NormalizeFields,
-    ResolveUpstreamTls,
     ResourceIds {
         action: ValidationAction<'a>,
     },
@@ -504,11 +503,6 @@ impl<'a> ValidationPipeline<'a> {
         self
     }
 
-    pub(crate) fn resolve_upstream_tls(mut self) -> Self {
-        self.steps.push(ValidationStep::ResolveUpstreamTls);
-        self
-    }
-
     pub(crate) fn validate_resource_ids(mut self, action: ValidationAction<'a>) -> Self {
         self.steps.push(ValidationStep::ResourceIds { action });
         self
@@ -666,7 +660,6 @@ impl<'a> ValidationPipeline<'a> {
         for step in steps {
             match step {
                 ValidationStep::NormalizeFields => config.normalize_fields(),
-                ValidationStep::ResolveUpstreamTls => config.resolve_upstream_tls(),
                 ValidationStep::ResourceIds { action } => {
                     if let Err(errors) = config.validate_resource_ids() {
                         handle_validation_errors(action, errors, &mut collected_errors)?;

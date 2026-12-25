@@ -1643,7 +1643,6 @@ fn try_compose_combined_incremental_partitions_with_cluster_domain(
         namespaces.iter().filter_map(|ns| partitions.get(ns)),
     );
     candidate.normalize_fields();
-    candidate.resolve_upstream_tls();
     collect_rejecting_cp_incremental_errors_with_cluster_domain(
         &candidate,
         namespaces,

@@ -439,7 +439,6 @@ fn decode_and_validate_document(
             "Configuration validation failed: {} duplicate resource ID(s) found",
         ))
         .normalize_fields()
-        .resolve_upstream_tls()
         .validate_hosts(ValidationAction::FatalCount(
             "Configuration validation failed: {} invalid host(s) found",
         ))

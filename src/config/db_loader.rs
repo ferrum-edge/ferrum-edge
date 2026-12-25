@@ -2979,7 +2979,6 @@ impl DatabaseStore {
             !quarantined.is_empty() || !hmac_quarantined.is_empty() || !jwt_quarantined.is_empty();
 
         ValidationPipeline::new(&mut config)
-            .resolve_upstream_tls()
             .validate_all_fields_with_ip_policy(
                 self.cert_expiry_warning_days,
                 &self.backend_allow_ips,

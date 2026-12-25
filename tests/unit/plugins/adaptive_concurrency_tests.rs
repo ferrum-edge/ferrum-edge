@@ -6,9 +6,9 @@ use std::time::Duration;
 use ferrum_edge::_test_support::{
     AdaptiveConcurrencyBaselineHarness, AdaptiveConcurrencyDecreaseHarness,
     AdaptiveConcurrencyTransitionHarness, UploadPumpOutcomeForTest,
-    ai_federation_route_plan_resolutions_for_test,
+    adaptive_route_definition_computations_for_test, ai_federation_route_plan_resolutions_for_test,
     body_validator_descriptor_preload_required_for_test,
-    direct_h2_upload_refusal_error_class_for_test,
+    direct_h2_upload_refusal_error_class_for_test, plugin_file_preload_scope_for_test,
 };
 use ferrum_edge::PluginCache;
 use ferrum_edge::adaptive_concurrency::{
@@ -4598,4 +4598,124 @@ fn adaptive_concurrency_totals_sum_tracked_limits_and_in_flight() {
     let (_, released) = cache.adaptive_concurrency_totals();
     assert_eq!(released.in_flight, 0);
     assert_eq!(released.tracked_targets, 1);
+}
+
+/// Issue #8268: the four node-local file prechecks share one route expansion,
+/// and run none when no active plugin needs a file.
+#[test]
+fn adaptive_concurrency_file_preload_prechecks_share_one_route_expansion() {
+    const PROXIES: usize = 4;
+
+    let kinds = [
+        (
+            "geo_restriction",
+            json!({"db_path": "/missing.mmdb", "allow_countries": ["SE"]}),
+        ),
+        (
+            "body_validator",
+            json!({"protobuf_descriptor_path": "/missing.bin"}),
+        ),
+        (
+            "ai_response_guard",
+            json!({"grpc": {"descriptor_path": "/missing.bin"}}),
+        ),
+        (
+            "ai_transcript_audit",
+            json!({"grpc": {"descriptor_path": "/missing.bin"}}),
+        ),
+    ];
+
+    // One global adaptive policy over proxies that each use their own
+    // upstream, plus the `selected` file-dependent plugins on `proxy-1`.
+    let build = |selected: &[usize]| -> GatewayConfig {
+        let mut plugin_configs = vec![json!({
+            "id": "adaptive-1",
+            "namespace": "default",
+            "plugin_name": "adaptive_concurrency",
+            "scope": "global",
+            "enabled": true,
+            "config": {}
+        })];
+        let mut associations = Vec::new();
+        for &kind in selected {
+            let (name, config) = &kinds[kind];
+            plugin_configs.push(json!({
+                "id": name,
+                "namespace": "default",
+                "plugin_name": name,
+                "scope": "proxy",
+                "proxy_id": "proxy-1",
+                "enabled": true,
+                "config": config
+            }));
+            associations.push(json!({"plugin_config_id": name}));
+        }
+        let proxies: Vec<_> = (1..=PROXIES)
+            .map(|index| {
+                json!({
+                    "id": format!("proxy-{index}"),
+                    "namespace": "default",
+                    "listen_path": format!("/{index}"),
+                    "backend_host": "unused.local",
+                    "backend_port": 8080,
+                    "upstream_id": format!("upstream-{index}"),
+                    "plugins": if index == 1 { associations.clone() } else { Vec::new() }
+                })
+            })
+            .collect();
+        let upstreams: Vec<_> = (1..=PROXIES)
+            .map(|index| {
+                json!({
+                    "id": format!("upstream-{index}"),
+                    "namespace": "default",
+                    "targets": [{"host": format!("backend-{index}.local"), "port": 8080}]
+                })
+            })
+            .collect();
+        serde_json::from_value(json!({
+            "version": "1",
+            "proxies": proxies,
+            "consumers": [],
+            "upstreams": upstreams,
+            "plugin_configs": plugin_configs
+        }))
+        .expect("file preload config should deserialize")
+    };
+
+    let cache = PluginCache::new(&build(&[])).expect("initial cache should build");
+    let precheck = |config: &GatewayConfig, rebuild: &HashSet<NamespacedResourceId>| {
+        let before = adaptive_route_definition_computations_for_test();
+        let decisions = plugin_file_preload_scope_for_test(&cache, config, rebuild, false);
+        (
+            decisions,
+            adaptive_route_definition_computations_for_test() - before,
+        )
+    };
+
+    // A consumer-only update rebuilds no proxy.
+    let nothing = HashSet::new();
+    assert_eq!(precheck(&build(&[]), &nothing), ([false; 4], 0));
+
+    let proxy_one = HashSet::from([NamespacedResourceId::new("default", "proxy-1")]);
+    let proxy_two = HashSet::from([NamespacedResourceId::new("default", "proxy-2")]);
+    for selected in [&[0][..], &[1], &[2], &[3], &[0, 1, 2, 3]] {
+        let config = build(selected);
+        let mut expected = [false; 4];
+        for &kind in selected {
+            expected[kind] = true;
+        }
+        assert_eq!(precheck(&config, &nothing), ([false; 4], 1), "{selected:?}");
+        assert_eq!(precheck(&config, &proxy_one), (expected, 1), "{selected:?}");
+        assert_eq!(
+            precheck(&config, &proxy_two),
+            ([false; 4], 1),
+            "{selected:?}"
+        );
+
+        // Moving another proxy's upstream target changes the global policy's
+        // route definition, which rebuilds every proxy it protects.
+        let mut moved = config;
+        moved.upstreams[PROXIES - 1].targets[0].host = "moved.local".to_string();
+        assert_eq!(precheck(&moved, &nothing), (expected, 1), "{selected:?}");
+    }
 }

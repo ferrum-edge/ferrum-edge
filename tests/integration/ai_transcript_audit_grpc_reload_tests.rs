@@ -9,7 +9,7 @@
 //! withdraw gRPC capture rather than leaving a stale instance behind.
 //!
 //! These tests drive the real publication paths — `ProxyState::apply_incremental`
-//! for database/CP deltas (the path `ai_transcript_audit_descriptor_preload_required`
+//! for database/CP deltas (the path `PluginCache::plugin_file_preload_scope`
 //! feeds) and `ProxyState::update_config` for full snapshots — and then read the
 //! published generation through the same `PluginCache` protocol view the request
 //! path uses. The observable is instance presence in the exact protocol view,

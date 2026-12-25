@@ -3,7 +3,8 @@ use ferrum_edge::config::types::{
     H2UpgradePolicy, LocalityPreference, MeshSdConfig, PluginAssociation, PluginConfig,
     PluginScope, Proxy, ResolvedPortOverride, ResolvedSubsetTrafficPolicy, RetryConfig, SdProvider,
     ServiceDiscoveryConfig, Upstream, UpstreamPortOverride, UpstreamTarget, hosts_overlap,
-    validate_host_entry, validate_resource_id, wildcard_matches,
+    route_conflict_index_steps_for_test, route_conflict_pair_checks_for_test,
+    upstream_tls_projections_for_test, validate_host_entry, validate_resource_id, wildcard_matches,
 };
 use ferrum_edge::modes::mesh::config::{
     AppProtocol, MeshConfig, MeshService, MeshTracingConfig, ServicePort, TracingProvider,
@@ -8094,4 +8095,333 @@ fn enabled_global_plugin_configs_are_grouped_by_name_in_config_order() {
     assert_eq!(ids("request_deduplication"), ["dedup-b", "dedup-a"]);
     assert_eq!(ids("cors"), ["cors"]);
     assert!(ids("soap_ws_security").is_empty());
+}
+
+// ---- Indexed route-conflict validation (issue #8264) ----
+
+/// The same-path overlap rule, stated directly.
+fn reference_path_overlap(a: &[String], b: &[String]) -> bool {
+    a.is_empty()
+        || b.is_empty()
+        || a.iter().any(|host_a| {
+            b.iter().any(|host_b| {
+                host_a == host_b
+                    || (host_a.starts_with("*.") == host_b.starts_with("*.")
+                        && (wildcard_matches(host_a, host_b) || wildcard_matches(host_b, host_a)))
+            })
+        })
+}
+
+/// The diagnostics a scan of every pair of one bucket produces, in order.
+fn reference_route_conflicts(proxies: &[Proxy]) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (i, a) in proxies.iter().enumerate() {
+        for b in &proxies[i + 1..] {
+            match a.listen_path.as_deref() {
+                Some(path) if reference_path_overlap(&a.hosts, &b.hosts) => {
+                    errors.push(if a.hosts.is_empty() && b.hosts.is_empty() {
+                        format!(
+                            "Duplicate `listen_path` {:?} found in proxy {:?} (conflicts with {:?})",
+                            path, b.id, a.id
+                        )
+                    } else {
+                        format!(
+                            "Overlapping host+listen_path for {:?} in proxy {:?} (conflicts with \
+                             {:?})",
+                            path, b.id, a.id
+                        )
+                    });
+                }
+                None if hosts_overlap(&a.hosts, &b.hosts) => errors.push(format!(
+                    "Overlapping host-only proxies {:?} and {:?} — each host can route to at most \
+                     one host-only proxy",
+                    b.id, a.id
+                )),
+                _ => {}
+            }
+        }
+    }
+    errors
+}
+
+#[test]
+fn route_conflict_index_reports_the_same_conflicts_as_a_full_pair_scan() {
+    // Includes mixed case and malformed entries: validation runs on whatever
+    // it is given, and comparison is byte for byte.
+    const HOSTS: &[&str] = &[
+        "a.example.com",
+        "b.example.com",
+        "A.example.com",
+        "x.a.example.com",
+        "y.x.a.example.com",
+        "example.com",
+        "other.test",
+        "sub.other.test",
+        "localhost",
+        "notexample.com",
+        "*.example.com",
+        "*.Example.com",
+        "*.a.example.com",
+        "*.x.a.example.com",
+        "*.com",
+        "*.test",
+        "*.unrelated.org",
+        "*.",
+        "trailing.",
+        ".com",
+        ".example.com",
+        "a..com",
+        "",
+    ];
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % bound as u64) as usize
+    };
+    // Past the length limit and with a dot in every other byte, alone and
+    // under or over the short names.
+    let oversized: Vec<String> = ["example.com", "other.test", "unrelated.org"]
+        .iter()
+        .flat_map(|base| {
+            let long = format!("{}{base}", "a.".repeat(200));
+            [format!("*.{long}"), format!("b.{long}"), long]
+        })
+        .collect();
+    let mut conflicts = 0;
+    let mut clean = 0;
+    let mut indexed = 0;
+    for round in 0..600 {
+        // Small buckets with many wildcard lengths are scanned; large ones and
+        // those that draw few distinct names are indexed.
+        let group_size = if round % 3 == 0 {
+            48 + next(16)
+        } else {
+            2 + next(12)
+        };
+        let host_only = round % 2 == 0;
+        let with_oversized = round % 5 == 0;
+        let first_name = next(HOSTS.len());
+        let names = if round % 4 < 2 { HOSTS.len() } else { 6 };
+        let steps_before = route_conflict_index_steps_for_test();
+        let proxies: Vec<Proxy> = (0..group_size)
+            .map(|index| {
+                // Mostly short lists; one round in ten also has a long list,
+                // which takes the set-based branch of the path predicate.
+                let host_count = match next(20) {
+                    0 if group_size < 20 => 0,
+                    1 if round % 10 < 2 => 12,
+                    n => 1 + n % 3,
+                };
+                let hosts = (0..host_count)
+                    .map(|_| {
+                        if with_oversized && next(12) == 0 {
+                            oversized[next(oversized.len())].as_str()
+                        } else {
+                            HOSTS[(first_name + next(names)) % HOSTS.len()]
+                        }
+                    })
+                    .collect();
+                let mut proxy = make_proxy_with_hosts(&format!("p{index}"), "/", hosts);
+                if host_only {
+                    proxy.listen_path = None;
+                }
+                proxy
+            })
+            .collect();
+        let expected = reference_route_conflicts(&proxies);
+        let mut config = empty_config();
+        config.proxies = proxies;
+        let actual = config
+            .validate_unique_listen_paths()
+            .err()
+            .unwrap_or_default();
+        assert_eq!(actual, expected, "round {round}: {:?}", {
+            config.proxies.iter().map(|p| &p.hosts).collect::<Vec<_>>()
+        });
+        if route_conflict_index_steps_for_test() > steps_before {
+            indexed += 1;
+        }
+        if expected.is_empty() {
+            clean += 1;
+        } else {
+            conflicts += 1;
+        }
+    }
+    assert!(conflicts > 0 && clean > 0, "{conflicts} / {clean}");
+    assert!(indexed > 200, "{indexed}");
+}
+
+#[test]
+fn route_conflict_validation_does_not_compare_distinct_hosts_pairwise() {
+    for host_only in [false, true] {
+        let mut config = empty_config();
+        config.proxies = (0..1_000)
+            .map(|index| {
+                let host = format!("h{index}.example.com");
+                let mut proxy =
+                    make_proxy_with_hosts(&format!("p{index}"), "/", vec![host.as_str()]);
+                if host_only {
+                    proxy.listen_path = None;
+                }
+                proxy
+            })
+            .collect();
+        let before = route_conflict_pair_checks_for_test();
+        assert!(config.validate_unique_listen_paths().is_ok());
+        assert_eq!(
+            route_conflict_pair_checks_for_test() - before,
+            0,
+            "distinct exact hosts must propose no pair (host_only={host_only})"
+        );
+
+        // One duplicate costs one pair, reported once although two hosts match.
+        config.proxies[10].hosts = vec!["dup-a.test".to_string(), "dup-b.test".to_string()];
+        config.proxies[900].hosts = config.proxies[10].hosts.clone();
+        let before = route_conflict_pair_checks_for_test();
+        let errors = config
+            .validate_unique_listen_paths()
+            .expect_err("duplicate hosts conflict");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(route_conflict_pair_checks_for_test() - before, 1);
+    }
+}
+
+/// Validate `proxies` as one bucket and return the number of conflicts, the
+/// pairs examined and the index work done.
+fn route_conflict_work(host_only: bool, hosts: Vec<Vec<String>>) -> (usize, u64, u64) {
+    let mut config = empty_config();
+    config.proxies = hosts
+        .into_iter()
+        .enumerate()
+        .map(|(index, hosts)| {
+            let mut proxy = make_proxy_with_hosts(&format!("p{index}"), "/", Vec::new());
+            proxy.hosts = hosts;
+            if host_only {
+                proxy.listen_path = None;
+            }
+            proxy
+        })
+        .collect();
+    let pairs = route_conflict_pair_checks_for_test();
+    let steps = route_conflict_index_steps_for_test();
+    let conflicts = config
+        .validate_unique_listen_paths()
+        .err()
+        .map_or(0, |errors| errors.len());
+    (
+        conflicts,
+        route_conflict_pair_checks_for_test() - pairs,
+        route_conflict_index_steps_for_test() - steps,
+    )
+}
+
+#[test]
+fn route_conflict_index_walks_each_list_once_per_proxy() {
+    const REPEATS: usize = 2_000;
+    let repeated = |host: &str| vec![host.to_string(); REPEATS];
+    for host_only in [false, true] {
+        // The one shared entry is visited once, not once per repetition.
+        let exact = vec![repeated("dup.test"), repeated("dup.test")];
+        assert_eq!(route_conflict_work(host_only, exact), (1, 1, 1));
+
+        // Enough unrelated proxies for the bucket to be indexed.
+        let mut wildcard = vec![repeated("*.dup.test"), repeated("*.dup.test")];
+        wildcard.extend((0..20).map(|index| vec![format!("h{index}.other.org")]));
+        // `dup.test` has eight bytes and `*.dup.test` a dot before them, so
+        // every repetition is hashed twice for the first two proxies.
+        let (conflicts, pairs, steps) = route_conflict_work(host_only, wildcard);
+        assert_eq!((conflicts, pairs), (1, 1), "host_only={host_only}");
+        assert!(
+            steps <= 4 * REPEATS as u64 + 100,
+            "{steps} (host_only={host_only})"
+        );
+    }
+
+    // Many hosts of one proxy under another proxy's wildcard.
+    let mut covered = vec![
+        vec!["*.wide.test".to_string()],
+        (0..REPEATS).map(|n| format!("h{n}.wide.test")).collect(),
+        (0..REPEATS).map(|n| format!("g{n}.wide.test")).collect(),
+    ];
+    covered.extend((0..20).map(|index| vec![format!("h{index}.other.org")]));
+    let (conflicts, pairs, steps) = route_conflict_work(true, covered);
+    // The two host lists share only the pattern, so they are not a pair.
+    assert_eq!((conflicts, pairs), (2, 2));
+    assert!(steps <= 4 * REPEATS as u64 + 100, "{steps}");
+}
+
+#[test]
+fn route_conflict_index_does_not_hash_every_suffix_of_a_dotted_host() {
+    let dotted = "a.".repeat(50_000);
+    // An oversized host is not hashed: its proxy is compared with each other.
+    let mut hosts = vec![
+        vec![format!("{dotted}example.com")],
+        vec!["*.example.com".to_string()],
+        vec![format!("*.{dotted}example.com")],
+    ];
+    hosts.extend((0..20).map(|index| vec![format!("h{index}.other.org")]));
+    let others = hosts.len() as u64 - 1;
+    let (conflicts, pairs, steps) = route_conflict_work(true, hosts.clone());
+    // `*.example.com` covers both long names. The long pattern covers neither
+    // the long host, which equals its suffix, nor anything else.
+    assert_eq!(conflicts, 2);
+    // The two long proxies propose every later one, `*.example.com` only the
+    // long one after it.
+    assert_eq!(pairs, others + 1 + (others - 2));
+    assert!(steps < 100, "{steps}");
+    // On a shared path a wildcard conflicts only with a wildcard.
+    let (conflicts, _, steps) = route_conflict_work(false, hosts);
+    assert_eq!(conflicts, 1);
+    assert!(steps < 100, "{steps}");
+
+    // A host within the limit is hashed only at configured wildcard lengths.
+    let mut hosts: Vec<Vec<String>> = (0..100)
+        .map(|index| vec![format!("h{index}.{}other.org", "a.".repeat(100))])
+        .collect();
+    hosts.push(vec!["*.example.com".to_string()]);
+    let (conflicts, pairs, steps) = route_conflict_work(true, hosts.clone());
+    assert_eq!((conflicts, pairs), (0, 0));
+    assert!(steps <= 2 * 101, "{steps}");
+
+    // With too many lengths for the bucket the pairs are scanned instead.
+    hosts.extend((1..=60).map(|labels| vec![format!("*.{}net", "b.".repeat(labels))]));
+    let proxies = hosts.len() as u64;
+    let (_, pairs, steps) = route_conflict_work(true, hosts);
+    assert_eq!((pairs, steps), (proxies * (proxies - 1) / 2, 0));
+}
+
+#[test]
+fn normalize_fields_projects_upstream_tls_once_and_completely() {
+    // Loads and reloads no longer project a second time after normalization
+    // (issue #8277), so its own projection must already be the final one.
+    let mut config = empty_config();
+    let mut upstream = make_upstream("u1");
+    upstream.backend_tls_server_ca_cert_path = Some("/first/ca.pem".into());
+    config.upstreams = vec![upstream];
+    config.proxies = (0..3)
+        .map(|index| {
+            let mut proxy = make_proxy(&format!("p{index}"), &format!("/{index}"));
+            proxy.upstream_id = Some("u1".to_string());
+            proxy
+        })
+        .collect();
+
+    let before = upstream_tls_projections_for_test();
+    config.normalize_fields();
+    assert_eq!(upstream_tls_projections_for_test() - before, 1);
+
+    config.upstreams[0].backend_tls_server_ca_cert_path = Some("/second/ca.pem".into());
+    config.normalize_fields();
+    let normalized = config.proxies.clone();
+    config.resolve_upstream_tls();
+    assert_eq!(config.proxies, normalized);
+    assert_eq!(
+        config.proxies[2]
+            .resolved_tls
+            .server_ca_cert_path
+            .as_deref(),
+        Some("/second/ca.pem")
+    );
 }
