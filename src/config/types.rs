@@ -7391,6 +7391,10 @@ thread_local! {
     /// Thread-local so parallel tests cannot perturb the count.
     static ROUTE_CONFLICT_PAIR_CHECKS: Cell<u64> = const { Cell::new(0) };
 
+    /// Work [`RouteHostIndex`] did on this thread to propose those pairs:
+    /// wildcard suffixes hashed plus list entries visited (issue #8264).
+    static ROUTE_CONFLICT_INDEX_STEPS: Cell<u64> = const { Cell::new(0) };
+
     /// Upstream TLS projections run on this thread, so a test can prove one
     /// configuration apply projects once (issue #8277).
     static UPSTREAM_TLS_PROJECTIONS: Cell<u64> = const { Cell::new(0) };
@@ -7401,6 +7405,17 @@ thread_local! {
 #[doc(hidden)]
 pub fn route_conflict_pair_checks_for_test() -> u64 {
     ROUTE_CONFLICT_PAIR_CHECKS.with(Cell::get)
+}
+
+/// Number of wildcard suffixes the route-conflict host index hashed plus list
+/// entries it visited on the calling thread since it started.
+#[doc(hidden)]
+pub fn route_conflict_index_steps_for_test() -> u64 {
+    ROUTE_CONFLICT_INDEX_STEPS.with(Cell::get)
+}
+
+fn note_route_conflict_index_steps(steps: usize) {
+    ROUTE_CONFLICT_INDEX_STEPS.with(|count| count.set(count.get().saturating_add(steps as u64)));
 }
 
 /// Number of [`GatewayConfig::resolve_upstream_tls`] runs on the calling
@@ -7428,61 +7443,123 @@ enum HostOverlapRule {
 /// applies the exemptions and the overlap predicate. What must hold is the
 /// other direction, that every pair the predicate accepts is proposed:
 ///
-/// - an empty host list overlaps everything (`catch_all`);
+/// - an empty host list overlaps everything (`match_all`);
 /// - equal host strings overlap (`owners`), compared byte for byte as the
 ///   predicates do;
 /// - `*.suffix` overlaps the hosts [`wildcard_matches`] accepts, which are
-///   exactly those [`wildcard_suffixes`] yields `suffix` for. `wildcards` finds
-///   the patterns covering a host and `covered` the hosts under a pattern.
+///   exactly those [`wildcard_suffix_of_length`] yields `suffix` for.
+///   `wildcards` finds the patterns covering a host and `covered` the hosts
+///   under a pattern.
+///
+/// Validation reaches this before an oversized host or an excessive host count
+/// is refused, so the index must not cost far more than the pairwise scan it
+/// replaces, whatever the input:
+///
+/// - a proxy with a host over [`MAX_HOST_LENGTH`] is never hashed. It is in
+///   `match_all`, so the predicate decides every pair it is part of;
+/// - a host is hashed only at the lengths configured wildcards have, and a
+///   bucket with many such lengths for its proxy count is not indexed at all
+///   ([`Self::MIN_PROXIES_PER_WILDCARD_LENGTH`]);
+/// - a proxy is listed once per key and each list is walked once per proxy,
+///   however often the proxy repeats a host.
 ///
 /// Proxies are positions in the bucket and every list is ascending.
 struct RouteHostIndex<'a> {
     hosts: Vec<&'a [String]>,
     rule: HostOverlapRule,
-    catch_all: Vec<usize>,
-    owners: HashMap<&'a str, Vec<usize>>,
-    wildcards: HashMap<&'a str, Vec<usize>>,
-    covered: HashMap<&'a str, Vec<usize>>,
+    /// Every pair is proposed and the maps below are empty.
+    scan_all: bool,
+    match_all: HostPositions,
+    owners: HashMap<&'a str, HostPositions>,
+    wildcards: HashMap<&'a str, HostPositions>,
+    covered: HashMap<&'a str, HostPositions>,
+    /// The distinct lengths of the keys of `wildcards`.
+    wildcard_lengths: Vec<usize>,
     /// The proxy each position was last proposed for, to propose it once.
     proposed_for: Vec<Option<usize>>,
 }
 
+/// The proxies of a [`RouteHostIndex`] bucket that share one key.
+#[derive(Default)]
+struct HostPositions {
+    /// Ascending, without duplicates.
+    positions: Vec<usize>,
+    /// The proxy this list was last walked for, to walk it once.
+    walked_for: Option<usize>,
+}
+
+impl HostPositions {
+    /// Record `position`, which is not below any recorded one.
+    fn record(&mut self, position: usize) {
+        if self.positions.last() != Some(&position) {
+            self.positions.push(position);
+        }
+    }
+}
+
 impl<'a> RouteHostIndex<'a> {
+    /// Index a bucket only when it has at least this many proxies for each
+    /// distinct wildcard length. A host costs up to one hash per length while
+    /// the index is built and one when it is queried; a scan compares it with
+    /// every other proxy.
+    const MIN_PROXIES_PER_WILDCARD_LENGTH: usize = 8;
+
     fn new(group: &[&'a Proxy], rule: HostOverlapRule) -> Self {
         let mut index = Self {
             hosts: group.iter().map(|proxy| proxy.hosts.as_slice()).collect(),
             rule,
-            catch_all: Vec::new(),
+            scan_all: false,
+            match_all: HostPositions::default(),
             owners: HashMap::new(),
             wildcards: HashMap::new(),
             covered: HashMap::new(),
+            wildcard_lengths: Vec::new(),
             proposed_for: vec![None; group.len()],
         };
         for (position, hosts) in index.hosts.iter().copied().enumerate() {
-            if hosts.is_empty() {
-                index.catch_all.push(position);
+            if hosts.is_empty() || hosts.iter().any(|host| host.len() > MAX_HOST_LENGTH) {
+                index.match_all.record(position);
+                continue;
             }
             for host in hosts {
-                index.owners.entry(host).or_default().push(position);
+                index.owners.entry(host).or_default().record(position);
                 if let Some(suffix) = host.strip_prefix("*.") {
-                    index.wildcards.entry(suffix).or_default().push(position);
+                    index.wildcards.entry(suffix).or_default().record(position);
                 }
             }
         }
-        if !index.wildcards.is_empty() {
+        index.wildcard_lengths = index.wildcards.keys().map(|suffix| suffix.len()).collect();
+        index.wildcard_lengths.sort_unstable();
+        index.wildcard_lengths.dedup();
+        if index.wildcard_lengths.len() * Self::MIN_PROXIES_PER_WILDCARD_LENGTH > group.len() {
+            index.scan_all = true;
+            index.owners.clear();
+            index.wildcards.clear();
+            index.wildcard_lengths.clear();
+        }
+        let mut steps = 0;
+        if !index.wildcard_lengths.is_empty() {
             for (position, hosts) in index.hosts.iter().copied().enumerate() {
+                if index.match_all.positions.binary_search(&position).is_ok() {
+                    continue;
+                }
                 for host in hosts {
                     if !rule.wildcards_apply_to(host) {
                         continue;
                     }
-                    for suffix in wildcard_suffixes(host) {
+                    for &length in &index.wildcard_lengths {
+                        let Some(suffix) = wildcard_suffix_of_length(host, length) else {
+                            continue;
+                        };
+                        steps += 1;
                         if index.wildcards.contains_key(suffix) {
-                            index.covered.entry(suffix).or_default().push(position);
+                            index.covered.entry(suffix).or_default().record(position);
                         }
                     }
                 }
             }
         }
+        note_route_conflict_index_steps(steps);
         index
     }
 
@@ -7490,37 +7567,47 @@ impl<'a> RouteHostIndex<'a> {
     /// hosts can overlap those of `position`, each at most once.
     fn later_candidates(&mut self, position: usize, later: &mut Vec<usize>) {
         later.clear();
-        let hosts = self.hosts[position];
-        if hosts.is_empty() {
+        if self.scan_all || self.match_all.positions.binary_search(&position).is_ok() {
             later.extend(position + 1..self.hosts.len());
         } else {
+            let mut steps = 0;
             let proposed_for = &mut self.proposed_for;
-            let mut propose = |positions: Option<&Vec<usize>>| {
-                let Some(positions) = positions else {
+            let mut propose = |list: Option<&mut HostPositions>| {
+                let Some(list) = list else {
                     return;
                 };
-                let first_later = positions.partition_point(|&other| other <= position);
-                for &other in &positions[first_later..] {
+                if list.walked_for == Some(position) {
+                    return;
+                }
+                list.walked_for = Some(position);
+                let first_later = list.positions.partition_point(|&other| other <= position);
+                for &other in &list.positions[first_later..] {
+                    steps += 1;
                     if proposed_for[other] != Some(position) {
                         proposed_for[other] = Some(position);
                         later.push(other);
                     }
                 }
             };
-            propose(Some(&self.catch_all));
-            for host in hosts {
-                propose(self.owners.get(host.as_str()));
-                if self.wildcards.is_empty() || !self.rule.wildcards_apply_to(host) {
+            let mut suffixes = 0;
+            propose(Some(&mut self.match_all));
+            for host in self.hosts[position] {
+                propose(self.owners.get_mut(host.as_str()));
+                if self.wildcard_lengths.is_empty() || !self.rule.wildcards_apply_to(host) {
                     continue;
                 }
-                for suffix in wildcard_suffixes(host) {
-                    propose(self.wildcards.get(suffix));
+                for &length in &self.wildcard_lengths {
+                    if let Some(suffix) = wildcard_suffix_of_length(host, length) {
+                        suffixes += 1;
+                        propose(self.wildcards.get_mut(suffix));
+                    }
                 }
                 if let Some(suffix) = host.strip_prefix("*.") {
-                    propose(self.covered.get(suffix));
+                    propose(self.covered.get_mut(suffix));
                 }
             }
             later.sort_unstable();
+            note_route_conflict_index_steps(steps + suffixes);
         }
         ROUTE_CONFLICT_PAIR_CHECKS
             .with(|count| count.set(count.get().saturating_add(later.len() as u64)));
@@ -7537,12 +7624,12 @@ impl HostOverlapRule {
     }
 }
 
-/// Every `suffix` for which [`wildcard_matches`]`("*.{suffix}", host)` holds:
-/// what follows each `.` of `host` that has at least one byte before it.
-fn wildcard_suffixes(host: &str) -> impl Iterator<Item = &str> {
-    host.match_indices('.')
-        .filter(|(dot, _)| *dot > 0)
-        .map(move |(dot, _)| &host[dot + 1..])
+/// The `suffix` of `length` bytes for which
+/// [`wildcard_matches`]`("*.{suffix}", host)` holds, if there is one: it must
+/// follow a `.` of `host` that has at least one byte before it.
+fn wildcard_suffix_of_length(host: &str, length: usize) -> Option<&str> {
+    let dot = host.len().checked_sub(length.checked_add(1)?)?;
+    (dot > 0 && host.as_bytes()[dot] == b'.').then(|| &host[dot + 1..])
 }
 
 // ---- Field-level validation ----
