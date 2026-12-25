@@ -13,7 +13,7 @@
 
 use arc_swap::ArcSwap;
 use futures_util::StreamExt;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -600,22 +600,30 @@ fn cp_scope_for_log(scope: &CpScope) -> String {
 /// picks up new tenants without a restart. Returns at least one namespace
 /// — when `All` is configured but the database is empty, we still load the
 /// gateway's `FERRUM_NAMESPACE` so the admin API works on a fresh cluster.
+///
+/// `retain_from` is the published snapshot whose namespaces `All` keeps polling
+/// even when discovery shrinks. Reading them visits every resource, so an
+/// explicit scope, which has no use for them, never does (issue #8272).
 async fn resolve_polled_namespaces(
     db: &dyn DatabaseBackend,
     scope: &CpScope,
     fallback: &str,
-    retain_on_success: &[String],
+    retain_from: Option<&GatewayConfig>,
     previous_on_error: Option<&[String]>,
 ) -> Vec<String> {
     if let Some(explicit) = scope.explicit_namespaces() {
         return explicit;
     }
+    let retained = || {
+        retain_from
+            .map(retained_polled_namespaces)
+            .unwrap_or_default()
+    };
     // CpScope::All — discover dynamically.
     match db.list_namespaces_authoritative().await {
-        Ok(ns) => merge_discovered_namespaces(ns, retain_on_success, fallback),
+        Ok(ns) => merge_discovered_namespaces(ns, &retained(), fallback),
         Err(_error) => {
-            let retained = previous_on_error.unwrap_or(retain_on_success);
-            let ns = normalize_namespace_list(retained);
+            let ns = previous_on_error.map_or_else(retained, normalize_namespace_list);
             if !ns.is_empty() {
                 warn!(
                     "CP scope=All: authoritative namespace discovery failed; keeping previous {} namespace(s): [{}]",
@@ -663,23 +671,33 @@ fn normalize_namespace_list(namespaces: &[String]) -> Vec<String> {
     ns
 }
 
+/// Every namespace `config` names, trimmed, sorted and deduplicated.
 fn namespaces_referenced_by_config(config: &GatewayConfig) -> Vec<String> {
-    let mut namespaces = Vec::new();
-    namespaces.extend(config.known_namespaces.iter().cloned());
-    namespaces.extend(config.proxies.iter().map(|p| p.namespace.clone()));
-    namespaces.extend(config.consumers.iter().map(|c| c.namespace.clone()));
-    namespaces.extend(config.plugin_configs.iter().map(|pc| pc.namespace.clone()));
-    namespaces.extend(config.upstreams.iter().map(|u| u.namespace.clone()));
-    namespaces.extend(
-        config
-            .gateway_trust_bundles
-            .iter()
-            .map(|record| record.namespace.clone()),
-    );
-    normalize_namespace_list(&namespaces)
+    // Deduplicate borrowed names: a snapshot holds many resources in few
+    // namespaces, and only the distinct names are worth allocating.
+    let namespaces: BTreeSet<&str> = config
+        .known_namespaces
+        .iter()
+        .map(String::as_str)
+        .chain(config.proxies.iter().map(|p| p.namespace.as_str()))
+        .chain(config.consumers.iter().map(|c| c.namespace.as_str()))
+        .chain(config.plugin_configs.iter().map(|pc| pc.namespace.as_str()))
+        .chain(config.upstreams.iter().map(|u| u.namespace.as_str()))
+        .chain(
+            config
+                .gateway_trust_bundles
+                .iter()
+                .map(|record| record.namespace.as_str()),
+        )
+        .map(str::trim)
+        .filter(|namespace| !namespace.is_empty())
+        .collect();
+    namespaces.into_iter().map(ToOwned::to_owned).collect()
 }
 
 fn retained_polled_namespaces(config: &GatewayConfig) -> Vec<String> {
+    #[cfg(test)]
+    tests::RETAINED_NAMESPACE_SCANS.set(tests::RETAINED_NAMESPACE_SCANS.get() + 1);
     namespaces_referenced_by_config(config)
 }
 
@@ -2782,7 +2800,7 @@ pub async fn run(
     // explicit set; for `All` we query the DB and re-discover on every poll
     // cycle so newly created namespaces are picked up automatically.
     let polled_namespaces =
-        resolve_polled_namespaces(db.as_ref(), &cp_scope, &env_config.namespace, &[], None).await;
+        resolve_polled_namespaces(db.as_ref(), &cp_scope, &env_config.namespace, None, None).await;
     if matches!(cp_scope, CpScope::All) {
         info!(
             "CP scope=All: discovered {} namespace(s) at startup: [{}]",
@@ -3920,12 +3938,11 @@ pub async fn run(
                     // still present in the current snapshot if discovery
                     // temporarily shrinks.
                     let current_snapshot = config_poll.load_full();
-                    let retained_namespaces = retained_polled_namespaces(&current_snapshot);
                     let nslist = resolve_polled_namespaces(
                         db_poll.as_ref(),
                         &poll_scope,
                         &poll_fallback_namespace,
-                        &retained_namespaces,
+                        Some(current_snapshot.as_ref()),
                         Some(&last_polled_namespaces),
                     )
                     .await;
@@ -5098,6 +5115,73 @@ mod tests {
     };
     use std::time::Instant;
 
+    thread_local! {
+        /// Snapshot-wide namespace collections made on this thread.
+        pub(super) static RETAINED_NAMESPACE_SCANS: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// Issue #8272: an explicit scope never reads the snapshot; `All` reads it
+    /// to keep polling a namespace that discovery no longer reports.
+    #[test]
+    fn only_wildcard_scope_collects_snapshot_namespaces() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = DatabaseStore::connect_offline_with_pool_config(
+                "sqlite",
+                "sqlite::memory:",
+                &[],
+                DbPoolConfig::default(),
+            )
+            .await
+            .unwrap();
+            // Discovery fails at once: no live database.
+            store.pool().close().await;
+            let mut consumer = make_consumer("c1");
+            consumer.namespace = " tenant-z ".to_string();
+            let snapshot = GatewayConfig {
+                proxies: vec![make_proxy("p1"), make_proxy("p2")],
+                consumers: vec![consumer],
+                ..Default::default()
+            };
+            let set = CpScope::Set(["b", "a"].map(String::from).into_iter().collect());
+
+            RETAINED_NAMESPACE_SCANS.set(0);
+            for (scope, expected) in [
+                (CpScope::Single("a".to_string()), vec!["a"]),
+                (set, vec!["a", "b"]),
+            ] {
+                let polled =
+                    resolve_polled_namespaces(&store, &scope, "ferrum", Some(&snapshot), None)
+                        .await;
+                assert_eq!(polled, expected);
+            }
+            assert_eq!(RETAINED_NAMESPACE_SCANS.get(), 0);
+
+            // Failed discovery keeps the previous list when there is one.
+            let previous = vec!["previous".to_string()];
+            let polled = resolve_polled_namespaces(
+                &store,
+                &CpScope::All,
+                "ferrum",
+                Some(&snapshot),
+                Some(&previous),
+            )
+            .await;
+            assert_eq!(polled, previous);
+            assert_eq!(RETAINED_NAMESPACE_SCANS.get(), 0);
+
+            let polled =
+                resolve_polled_namespaces(&store, &CpScope::All, "ferrum", Some(&snapshot), None)
+                    .await;
+            assert_eq!(polled, vec!["ferrum", "tenant-z"]);
+            assert_eq!(RETAINED_NAMESPACE_SCANS.get(), 1);
+        });
+    }
+
     #[test]
     fn namespace_discovery_failure_withholds_retained_and_fallback_values() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -5119,7 +5203,7 @@ mod tests {
                 let fallback = "'fallback-canary\"\\\n";
                 let retained = vec!["'retained-canary\"\\\nvalue".to_string()];
                 assert_eq!(
-                    resolve_polled_namespaces(&store, &CpScope::All, fallback, &[], None).await,
+                    resolve_polled_namespaces(&store, &CpScope::All, fallback, None, None).await,
                     vec![fallback.to_string()]
                 );
                 assert_eq!(
@@ -5127,7 +5211,7 @@ mod tests {
                         &store,
                         &CpScope::All,
                         fallback,
-                        &[],
+                        None,
                         Some(&retained),
                     )
                     .await,
