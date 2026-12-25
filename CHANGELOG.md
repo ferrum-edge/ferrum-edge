@@ -173,6 +173,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A peer that closes before a request head or a response is complete still counts
   as `inner_protocol_error`. The warning for that case now says that the peer
   closed the tunnel. If you match on the old text, update the match.
+- **A retry no longer sends an HTTP/2 upload without its body.** When the name of
+  the first target did not resolve, the gateway had not read the body yet. If the
+  client had not declared a `Content-Length`, the next target got the request with
+  an empty body and accepted it as complete. The client now gets the `502` of the
+  first attempt, as it already did for a declared length.
 - **A sidecar sends a request again when the peer refused its stream.** With a
   `retry` block, a request that arrived over HTTP/1.1 or HTTP/2 was not replayed
   after `REFUSED_STREAM` or a graceful `GOAWAY` that excluded it, although the peer

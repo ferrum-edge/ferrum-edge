@@ -14,8 +14,8 @@
 //! client sent a body with.
 
 use ferrum_edge::_test_support::{
-    direct_http_mesh_transport_refusal_for_test, inbound_request_declares_body_for_test,
-    retry_replay_preserves_request_body_for_test,
+    direct_http_mesh_transport_refusal_for_test, inbound_request_may_carry_body_for_test,
+    retry_replay_preserves_request_body_for_test, set_inbound_request_body_may_follow_for_test,
 };
 use ferrum_edge::LoadBalancerCache;
 use ferrum_edge::config::types::{GatewayConfig, UpstreamTarget};
@@ -181,10 +181,13 @@ fn declared_body_without_a_retained_copy_is_never_replayed() {
     // retained body, but the client's body was already consumed. Replaying it
     // would truncate a non-idempotent request.
     let ctx = request_ctx_with_raw_headers("POST", raw_header("content-length", "1024"));
-    let declares = inbound_request_declares_body_for_test(&ctx);
-    assert!(declares, "content-length: 1024 declares a request body");
+    let may_carry_body = inbound_request_may_carry_body_for_test(&ctx);
     assert!(
-        !retry_replay_preserves_request_body_for_test(declares, false),
+        may_carry_body,
+        "content-length: 1024 declares a request body"
+    );
+    assert!(
+        !retry_replay_preserves_request_body_for_test(may_carry_body, false),
         "a declared body with nothing retained must refuse replay on every transport"
     );
 }
@@ -192,13 +195,13 @@ fn declared_body_without_a_retained_copy_is_never_replayed() {
 #[test]
 fn chunked_upload_without_a_retained_copy_is_never_replayed() {
     let ctx = request_ctx_with_raw_headers("POST", raw_header("transfer-encoding", "chunked"));
-    let declares = inbound_request_declares_body_for_test(&ctx);
+    let may_carry_body = inbound_request_may_carry_body_for_test(&ctx);
     assert!(
-        declares,
+        may_carry_body,
         "a transfer-encoding field line declares a request body"
     );
     assert!(
-        !retry_replay_preserves_request_body_for_test(declares, false),
+        !retry_replay_preserves_request_body_for_test(may_carry_body, false),
         "a chunked upload with nothing retained must refuse replay"
     );
 }
@@ -209,41 +212,87 @@ fn unparseable_content_length_refuses_replay_fail_closed() {
     // shape should be unreachable — the gate still fails closed rather than
     // treating an unparseable declaration as "no body".
     let ctx = request_ctx_with_raw_headers("POST", raw_header("content-length", "not-a-number"));
-    let declares = inbound_request_declares_body_for_test(&ctx);
+    let may_carry_body = inbound_request_may_carry_body_for_test(&ctx);
     assert!(
-        declares,
+        may_carry_body,
         "an unparseable content-length is not a zero-length body"
     );
     assert!(!retry_replay_preserves_request_body_for_test(
-        declares, false
+        may_carry_body,
+        false
     ));
 }
 
 #[test]
 fn bodyless_request_still_retries_normally() {
     let ctx = request_ctx_with_raw_headers("GET", raw_header("accept", "application/json"));
-    let declares = inbound_request_declares_body_for_test(&ctx);
-    assert!(!declares);
+    let may_carry_body = inbound_request_may_carry_body_for_test(&ctx);
+    assert!(!may_carry_body);
     assert!(
-        retry_replay_preserves_request_body_for_test(declares, false),
+        retry_replay_preserves_request_body_for_test(may_carry_body, false),
         "a request that declared no body must keep retrying pre-wire failures"
     );
 
     let zero_length = request_ctx_with_raw_headers("POST", raw_header("content-length", "0"));
-    let zero_declares = inbound_request_declares_body_for_test(&zero_length);
-    assert!(!zero_declares);
+    let zero_length_may_carry_body = inbound_request_may_carry_body_for_test(&zero_length);
+    assert!(!zero_length_may_carry_body);
     assert!(retry_replay_preserves_request_body_for_test(
-        zero_declares,
+        zero_length_may_carry_body,
         false
     ));
+}
+
+/// HTTP/2 needs no `Content-Length` to carry a body, so what the transport saw
+/// decides when the head declares nothing.
+#[test]
+fn an_undeclared_body_that_was_not_read_is_never_replayed() {
+    let undeclared = || raw_header("accept", "application/json");
+    for (case, raw, may_follow, may_carry_body) in [
+        ("the stream stayed open", undeclared(), Some(true), true),
+        (
+            "the head ended the stream",
+            undeclared(),
+            Some(false),
+            false,
+        ),
+        (
+            "a declared zero length",
+            raw_header("content-length", "0"),
+            Some(true),
+            false,
+        ),
+        (
+            "a declared length",
+            raw_header("content-length", "1024"),
+            Some(true),
+            true,
+        ),
+    ] {
+        let mut ctx = request_ctx_with_raw_headers("POST", raw);
+        set_inbound_request_body_may_follow_for_test(&mut ctx, may_follow);
+        assert_eq!(
+            inbound_request_may_carry_body_for_test(&ctx),
+            may_carry_body,
+            "{case}"
+        );
+        assert_eq!(
+            retry_replay_preserves_request_body_for_test(may_carry_body, false),
+            !may_carry_body,
+            "{case}: the body was not read"
+        );
+        assert!(
+            retry_replay_preserves_request_body_for_test(may_carry_body, true),
+            "{case}: the whole body was read"
+        );
+    }
 }
 
 #[test]
 fn declared_body_with_a_retained_copy_still_replays() {
     let ctx = request_ctx_with_raw_headers("POST", raw_header("content-length", "1024"));
-    let declares = inbound_request_declares_body_for_test(&ctx);
+    let may_carry_body = inbound_request_may_carry_body_for_test(&ctx);
     assert!(
-        retry_replay_preserves_request_body_for_test(declares, true),
+        retry_replay_preserves_request_body_for_test(may_carry_body, true),
         "the ordinary post-buffering retry path must be unaffected by the gate"
     );
 }
