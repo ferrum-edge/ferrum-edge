@@ -4500,9 +4500,15 @@ pub mod _test_support {
             }
         }
 
-        /// Run the cap-reached eviction pass directly.
-        pub fn evict_completed(&self) {
-            self.harness.evict_completed();
+        /// Run the cap-reached eviction pass directly. Returns how many
+        /// completed records it examined.
+        pub fn evict_completed(&self) -> usize {
+            self.harness.evict_completed()
+        }
+
+        /// Whether the completion index holds exactly the completed slots.
+        pub fn completion_index_matches(&self) -> bool {
+            self.harness.completion_index_matches()
         }
 
         pub fn flight_count(&self) -> usize {
@@ -4518,6 +4524,11 @@ pub mod _test_support {
         /// Publish a deferred outcome completed `age` ago and retain the slot.
         pub fn publish_completed_ago(self, age: Duration) -> Result<(), String> {
             self.leader.publish_completed_ago(age)
+        }
+
+        /// Drop the leader after the provider accepted its grant.
+        pub fn cancel_after_grant(self) {
+            self.leader.cancel_after_grant();
         }
     }
 

@@ -183,6 +183,106 @@ fn completed_record_inside_retention_is_adopted_and_an_expired_one_is_replaced()
     assert!(flights.contains(&key(1)));
 }
 
+/// Issue #8290: making room examines the records it drops plus at most one, not
+/// every retained record, and never evicts more than it did before.
+#[test]
+fn eviction_examines_only_the_records_it_drops() {
+    let wide_key = |id: u32| {
+        let mut key = [0u8; 32];
+        key[..4].copy_from_slice(&id.to_be_bytes());
+        key
+    };
+    let complete = |flights: &OidcRefreshFlightsForTest, id: u32, age: Duration| {
+        let OidcRefreshFlightJoinForTest::Leader(leader) = flights.join(wide_key(id)) else {
+            panic!("key {id} is new");
+        };
+        leader
+            .publish_completed_ago(age)
+            .expect("the monotonic clock represents the requested age");
+    };
+    for retained in [1024u32, 4096] {
+        let cap = retained as usize;
+        let flights = OidcRefreshFlightsForTest::new(Duration::from_secs(60), cap);
+        // Completed out of key order: the highest id is the oldest.
+        for id in 0..retained {
+            complete(&flights, id, Duration::from_millis(u64::from(id)));
+        }
+        assert!(flights.completion_index_matches());
+        assert_eq!(flights.evict_completed(), 1, "{retained} recent records");
+        assert_eq!(flights.flight_count(), cap - 1);
+        assert!(!flights.contains(&wide_key(retained - 1)), "oldest goes");
+        assert!(flights.contains(&wide_key(retained - 2)));
+
+        // Below the cap nothing recent goes.
+        assert_eq!(flights.evict_completed(), 1);
+        assert_eq!(flights.flight_count(), cap - 1);
+
+        // A burst of expired records goes at once, and nothing else with it.
+        let expired = OidcRefreshFlightsForTest::new(Duration::from_secs(60), cap);
+        for id in 0..retained {
+            let age = if id < 16 { 90 } else { 1 };
+            complete(&expired, id, Duration::from_secs(age));
+        }
+        assert_eq!(expired.evict_completed(), 17);
+        assert_eq!(expired.flight_count(), cap - 16);
+        assert!(!expired.contains(&wide_key(15)));
+        assert!(expired.contains(&wide_key(16)));
+        assert!(expired.completion_index_matches());
+    }
+
+    // Live flights are not examined at all.
+    let flights = OidcRefreshFlightsForTest::new(Duration::from_secs(60), 2);
+    let _live: Vec<_> = (0..4).map(|id| lead(&flights, id)).collect();
+    assert_eq!(flights.evict_completed(), 0);
+    assert_eq!(flights.flight_count(), 4);
+}
+
+/// Issue #8290: replacing an expired record, cancelling its new leader, and
+/// cancelling a leader after the grant all keep the completion index equal to
+/// the completed slots, so no newer flight is evicted for an old record.
+#[tokio::test]
+async fn completion_index_follows_replacement_and_cancellation() {
+    let flights = OidcRefreshFlightsForTest::new(Duration::from_secs(5), 2);
+    complete(&flights, 1, Duration::from_secs(6));
+    assert!(flights.completion_index_matches());
+
+    // The new leader's live flight is not the expired record it replaced.
+    let replacement = lead(&flights, 1);
+    assert!(flights.completion_index_matches());
+    let other = lead(&flights, 2);
+    assert_eq!(flights.evict_completed(), 0);
+    assert!(is_follower(&flights.join(key(1))));
+    drop(other);
+    assert!(flights.completion_index_matches());
+
+    // Cancelled after the provider accepted the grant: a follower adopts the
+    // published record instead of submitting the spent token again.
+    let OidcRefreshFlightJoinForTest::Follower(mut follower) = flights.join(key(1)) else {
+        panic!("a second request for the same token must follow the leader");
+    };
+    replacement.cancel_after_grant();
+    assert_eq!(
+        follower.wait().await,
+        OidcRefreshFlightWaitForTest::LeaderGone
+    );
+    assert!(matches!(
+        flights.join(key(1)),
+        OidcRefreshFlightJoinForTest::Completed
+    ));
+    assert!(flights.completion_index_matches());
+
+    // That record is an ordinary eviction candidate.
+    let live = lead(&flights, 3);
+    let newcomer = lead(&flights, 4);
+    assert!(!flights.contains(&key(1)), "the only completed record goes");
+    assert!(flights.contains(&key(3)));
+    assert!(flights.completion_index_matches());
+    drop(newcomer);
+    drop(live);
+    assert_eq!(flights.flight_count(), 0);
+    assert!(flights.completion_index_matches());
+}
+
 #[tokio::test]
 async fn published_outcome_reaches_a_waiting_follower_and_stays_adoptable() {
     let flights = OidcRefreshFlightsForTest::new(Duration::from_secs(25), 64);
