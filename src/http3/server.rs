@@ -24,7 +24,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use futures_util::FutureExt as _;
 use h3::quic::{RecvStream, SendStream};
 use h3::server::RequestStream;
@@ -43,6 +43,7 @@ use crate::config::types::{HttpFlavor, Proxy, UpstreamTarget};
 use crate::consumer_index::ConsumerIndex;
 use crate::http3::client::H3AttemptHandoff;
 use crate::http3::frontend_stream::{H3FrontendConnection, H3FrontendStream};
+use crate::http3::response_buffer::H3ResponseBuffer;
 use crate::http3::upload_batch::{
     H3UploadAccount, H3UploadBatch, may_join_batch, owned_request_data,
 };
@@ -8586,7 +8587,7 @@ async fn handle_h3_request(
                 .get("origin")
                 .map(String::as_str)
                 .unwrap_or("");
-            if !crate::proxy::websocket_origin_allowed(&proxy.allowed_ws_origins, origin) {
+            if !epoch.route_table.websocket_origin_allowed(&proxy, origin) {
                 warn!(
                     "H3 WebSocket upgrade rejected: Origin '{}' not in allowed_ws_origins for proxy {}",
                     origin, proxy.id
@@ -10046,7 +10047,7 @@ async fn handle_h3_request(
         let coalesce_max_bytes = state.env_config.http3_coalesce_max_bytes;
         let flush_interval =
             std::time::Duration::from_micros(state.env_config.http3_flush_interval_micros);
-        let mut coalesce_buf = BytesMut::with_capacity(coalesce_max_bytes);
+        let mut coalesce_buf = H3ResponseBuffer::new(coalesce_max_bytes);
         let mut total_streamed: usize = 0;
         let flush_timer = tokio::time::sleep(flush_interval);
         tokio::pin!(flush_timer);
@@ -10386,9 +10387,9 @@ async fn handle_h3_request(
                             if let Some(observer) = grpc_web_passthrough.as_mut() {
                                 observer.push(&chunk_bytes);
                             }
-                            coalesce_buf.extend_from_slice(&chunk_bytes);
+                            coalesce_buf.push(chunk_bytes);
                             if coalesce_buf.len() >= coalesce_min_bytes {
-                                let data = coalesce_buf.split().freeze();
+                                let data = coalesce_buf.take();
                                 let data_len = data.len() as u64;
                                 if !authorized_send!(stream.send_data(data)) {
                                     break 'outer;
@@ -10460,7 +10461,7 @@ async fn handle_h3_request(
                     }
                 }
                 _ = &mut flush_timer, if !coalesce_buf.is_empty() && !stream_done => {
-                    let data = coalesce_buf.split().freeze();
+                    let data = coalesce_buf.take();
                     let data_len = data.len() as u64;
                     if !authorized_send!(stream.send_data(data)) {
                         break 'outer;
@@ -10538,7 +10539,7 @@ async fn handle_h3_request(
                         }
                     }
                 } else if !coalesce_buf.is_empty() {
-                    let data = coalesce_buf.split().freeze();
+                    let data = coalesce_buf.take();
                     let data_len = data.len() as u64;
                     if !authorized_send!(stream.send_data(data)) {
                         break 'outer;
@@ -11955,6 +11956,11 @@ async fn handle_h3_request(
                     native_h3 = current_dispatch_h3,
                     "Retrying backend request (HTTP/3 frontend)"
                 );
+
+                // Breaker and admission both let this attempt through, so
+                // nothing can fall back to the previous response any more:
+                // release its buffered bytes before awaiting the replacement.
+                result.release_payload();
 
                 // Count this attempt against the target it dials. The new
                 // lease is taken before the previous attempt's drops, so a
@@ -14977,7 +14983,7 @@ async fn stream_h3_open_response_to_client(
     let coalesce_max_bytes = state.env_config.http3_coalesce_max_bytes;
     let flush_interval =
         std::time::Duration::from_micros(state.env_config.http3_flush_interval_micros);
-    let mut coalesce_buf = BytesMut::with_capacity(coalesce_max_bytes);
+    let mut coalesce_buf = H3ResponseBuffer::new(coalesce_max_bytes);
     // Pass-through gRPC-Web: the backend's body, trailer frame included, is
     // relayed unchanged; the relay reads that frame's status for the log.
     let mut grpc_web_passthrough = if ctx.request_is_grpc_web() {
@@ -15195,9 +15201,9 @@ async fn stream_h3_open_response_to_client(
                         if let Some(observer) = grpc_web_passthrough.as_mut() {
                             observer.push(&chunk_bytes);
                         }
-                        coalesce_buf.extend_from_slice(&chunk_bytes);
+                        coalesce_buf.push(chunk_bytes);
                         if coalesce_buf.len() >= coalesce_min_bytes {
-                            let data = coalesce_buf.split().freeze();
+                            let data = coalesce_buf.take();
                             let data_len = data.len() as u64;
                             if !authorized_send!(h3_stream.send_data(data)) {
                                 break 'outer;
@@ -15264,7 +15270,7 @@ async fn stream_h3_open_response_to_client(
                 }
             }
             _ = &mut flush_timer, if !coalesce_buf.is_empty() && !stream_done => {
-                let data = coalesce_buf.split().freeze();
+                let data = coalesce_buf.take();
                 let data_len = data.len() as u64;
                 if !authorized_send!(h3_stream.send_data(data)) {
                     break 'outer;
@@ -15307,7 +15313,7 @@ async fn stream_h3_open_response_to_client(
                 break 'outer;
             }
             if !coalesce_buf.is_empty() {
-                let data = coalesce_buf.split().freeze();
+                let data = coalesce_buf.take();
                 let data_len = data.len() as u64;
                 if !authorized_send!(h3_stream.send_data(data)) {
                     break 'outer;
@@ -18298,7 +18304,7 @@ async fn dispatch_grpc_native_h3(
     let coalesce_max_bytes = state.env_config.http3_coalesce_max_bytes;
     let flush_interval =
         std::time::Duration::from_micros(state.env_config.http3_flush_interval_micros);
-    let mut coalesce_buf = BytesMut::with_capacity(coalesce_max_bytes);
+    let mut coalesce_buf = H3ResponseBuffer::new(coalesce_max_bytes);
     let flush_timer = tokio::time::sleep(flush_interval);
     tokio::pin!(flush_timer);
     let backend_read_timeout_ms = proxy.backend_read_timeout_ms;
@@ -18816,9 +18822,9 @@ async fn dispatch_grpc_native_h3(
                         }
                         let chunk_bytes =
                             crate::http3::config::copy_remaining_response_chunk(&mut chunk);
-                        coalesce_buf.extend_from_slice(&chunk_bytes);
+                        coalesce_buf.push(chunk_bytes);
                         if coalesce_buf.len() >= coalesce_min_bytes {
-                            let data = coalesce_buf.split().freeze();
+                            let data = coalesce_buf.take();
                             let data_len = data.len() as u64;
                             if !await_downstream_grpc_write!(
                                 send_half.send_data(data.clone()),
@@ -18912,7 +18918,7 @@ async fn dispatch_grpc_native_h3(
                 }
             }
             _ = &mut flush_timer, if !coalesce_buf.is_empty() && !stream_done => {
-                let data = coalesce_buf.split().freeze();
+                let data = coalesce_buf.take();
                 let data_len = data.len() as u64;
                 if !await_downstream_grpc_write!(send_half.send_data(data.clone()), data_len) {
                     break 'outer;
@@ -18934,7 +18940,7 @@ async fn dispatch_grpc_native_h3(
         }
         if stream_done {
             if !coalesce_buf.is_empty() {
-                let data = coalesce_buf.split().freeze();
+                let data = coalesce_buf.take();
                 let data_len = data.len() as u64;
                 if !await_downstream_grpc_write!(send_half.send_data(data.clone()), data_len) {
                     break 'outer;
@@ -20084,6 +20090,17 @@ struct H3BufferedDispatchResult {
     /// spent before dispatch is neither a possibly-executed request nor a
     /// connection failure.
     handoff: H3AttemptHandoff,
+}
+
+impl H3BufferedDispatchResult {
+    /// Drop the body, headers and trailers of an attempt a committed retry
+    /// replaces. The outcome fields stay readable. The H3 counterpart of
+    /// [`crate::retry::BackendResponse::release_payload`].
+    fn release_payload(&mut self) {
+        self.body = Bytes::new();
+        self.headers = HashMap::new();
+        self.trailers = None;
+    }
 }
 
 /// The buffered result for a backend attempt that a matched route rule's

@@ -158,6 +158,7 @@ pub mod udp_proxy;
 pub mod unix_backend;
 pub mod unix_backend_pool;
 pub mod upload_pump;
+pub mod websocket_origin;
 pub mod ws_permessage_deflate;
 
 use crate::plugins::utils::log_sampling::warn_sampled;
@@ -260,6 +261,7 @@ use self::hbone_pool::{HboneConnectionPool, HbonePoolError};
 use self::http2_pool::Http2ConnectionPool;
 use self::mesh_egress_observability::{MeshAttempt, annotate_mesh_attempt};
 use self::response_buffer_budget::charge_covers;
+pub use self::websocket_origin::websocket_origin_allowed;
 
 /// Static empty HashMap used by rejection responses to avoid allocating a new
 /// HashMap on every error path. ~20+ rejection sites in the proxy handler pass
@@ -3913,72 +3915,6 @@ pub(crate) fn is_transient_capability_probe_failure(class: retry::ErrorClass) ->
 /// (documented in `openapi.yaml` / `docs/admin_api.md`).
 fn h3_probe_failure_error(previous: Option<ProtocolSupport>, message: String) -> Option<String> {
     matches!(previous, Some(ProtocolSupport::Supported)).then_some(message)
-}
-
-pub fn websocket_origin_allowed(allowed_origins: &[String], origin: &str) -> bool {
-    allowed_origins
-        .iter()
-        .any(|allowed| websocket_origin_matches(allowed, origin))
-}
-
-fn websocket_origin_matches(allowed: &str, origin: &str) -> bool {
-    // Opaque origins from unrelated sandboxed and local documents all serialize
-    // as `null`, so treating it as a trusted literal would defeat CSWSH isolation.
-    // Keep this runtime guard for configurations loaded through legacy paths that
-    // warn instead of applying admission validation.
-    if allowed.trim().eq_ignore_ascii_case("null") {
-        return false;
-    }
-
-    if allowed.eq_ignore_ascii_case(origin) {
-        return true;
-    }
-
-    match (
-        normalized_websocket_origin(allowed),
-        normalized_websocket_origin(origin),
-    ) {
-        (Some(allowed), Some(origin)) => allowed.eq_ignore_ascii_case(&origin),
-        _ => false,
-    }
-}
-
-fn normalized_websocket_origin(raw: &str) -> Option<String> {
-    let parsed = url::Url::parse(raw).ok()?;
-    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
-        return None;
-    }
-    // RFC 6454 serialized origins are scheme://host[:port] and never carry
-    // userinfo. Fail closed on credentials so an Origin like
-    // `https://attacker@good.example` is not normalized down to the
-    // allow-listed `https://good.example` and waved through admission.
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let default_port = match parsed.scheme() {
-        "http" | "ws" => 80,
-        "https" | "wss" => 443,
-        _ => return None,
-    };
-    let host = parsed.host_str()?;
-
-    let mut normalized = String::with_capacity(raw.len());
-    normalized.push_str(&parsed.scheme().to_ascii_lowercase());
-    normalized.push_str("://");
-    if host.contains(':') && !host.starts_with('[') {
-        normalized.push('[');
-        normalized.push_str(&host.to_ascii_lowercase());
-        normalized.push(']');
-    } else {
-        normalized.push_str(&host.to_ascii_lowercase());
-    }
-    if let Some(port) = parsed.port()
-        && port != default_port
-    {
-        normalized.push(':');
-        normalized.push_str(&port.to_string());
-    }
-    Some(normalized)
 }
 
 /// Is this H3 backend response the kind that should downgrade the cached
@@ -44798,7 +44734,7 @@ async fn handle_proxy_request_inner(
         // When allowed_ws_origins is non-empty, reject upgrades from unlisted origins.
         if !proxy.allowed_ws_origins.is_empty() {
             let origin = ctx.headers.get("origin").map(|s| s.as_str()).unwrap_or("");
-            if !websocket_origin_allowed(&proxy.allowed_ws_origins, origin) {
+            if !epoch.route_table.websocket_origin_allowed(&proxy, origin) {
                 warn!(
                     "WebSocket upgrade rejected: Origin '{}' not in allowed_ws_origins for proxy {}",
                     origin, proxy.id
@@ -50561,6 +50497,16 @@ async fn handle_proxy_request_inner(
                 "Retrying backend request"
             );
 
+            // Breaker and admission both let this attempt through, so nothing
+            // can fall back to the previous response any more. Release what it
+            // holds before the dispatch below: a direct-H1 streaming response's
+            // connection lease (with its deferred header-map flag, which the
+            // retry response must not inherit), then its body, headers and
+            // trailers. Its status and error class stay readable.
+            direct_pooled_backend_lease = None;
+            response_headers_deferred = false;
+            result.release_payload();
+
             // Replay the original request body on retry. On connection failures
             // the body was never sent, so replaying is correct and safe.
             //
@@ -50695,11 +50641,6 @@ async fn handle_proxy_request_inner(
             // the deadline. A total-deadline expiry then stops the retry
             // planner at the loop guard; a per-attempt budget expiry is an
             // ordinary backend-timeout `504` the retry policy may retry.
-            // Replacing `result` discards any previous direct-H1 streaming
-            // response: drop its connection lease and clear its deferred
-            // header-map flag so the retry response cannot inherit them.
-            direct_pooled_backend_lease = None;
-            response_headers_deferred = false;
             result = match attempt_result {
                 Ok(response) => response,
                 Err(expiry) => {
@@ -57684,15 +57625,17 @@ async fn proxy_to_backend(
         return backend_dispatch_response(resp, body_bytes, backend_admission_permits);
     }
 
-    // Set when a backend TLS SNI override could not take the direct-H2 pool and
-    // must instead be honored on the reqwest/HTTP-1.1 path. Carries the
-    // target-pinned, ALPN-restricted effective proxy the pool must key and build
-    // on, plus the backend URL whose authority is the overridden TLS server name.
-    // See `backend_tls_sni_reqwest_dial`.
+    // The target-effective connection proxy the HTTPS block below resolved, for
+    // the HTTP/1.1 dispatch it fell through to. A `Cow` handed over by value, so
+    // neither fallback clones a second `Proxy` per request.
     //
-    // A `Cow` so the direct-H2 block below can hand over the target-effective
-    // proxy it ALREADY owns instead of cloning a second one per request.
-    let mut sni_reqwest_dial: Option<(std::borrow::Cow<'_, Proxy>, String)> = None;
+    // `Some(url)` when a backend TLS SNI override could not take the direct-H2
+    // pool and must instead be honored on the reqwest/HTTP-1.1 path: the proxy
+    // is then the target-pinned, ALPN-restricted one the pool must key and build
+    // on, and the URL's authority is the overridden TLS server name (see
+    // `backend_tls_sni_reqwest_dial`). `None` leaves the proxy to the direct
+    // HTTP/1.1 pool alone; reqwest never dials on it.
+    let mut https_connection_proxy: Option<(std::borrow::Cow<'_, Proxy>, Option<String>)> = None;
     // Keep this request's ALPN result even when the registry has no entry to
     // downgrade yet. The reqwest fallback still needs explicit H1 framing.
     let mut reqwest_negotiated_http1 = false;
@@ -58098,13 +58041,16 @@ async fn proxy_to_backend(
         // it is owned (the load-balanced case), so the reqwest SNI fallback adds
         // no second full `Proxy` clone to the request path. Last statement in the
         // block so the `direct_h2_proxy` borrow has ended.
-        if let Some(dial) = sni_dial {
-            sni_reqwest_dial = Some(apply_backend_tls_sni_reqwest_dial(
-                direct_h2_effective_proxy,
-                dial,
-            ));
-        }
+        https_connection_proxy = Some(match sni_dial {
+            Some(dial) => {
+                let (sni_proxy, sni_url) =
+                    apply_backend_tls_sni_reqwest_dial(direct_h2_effective_proxy, dial);
+                (sni_proxy, Some(sni_url))
+            }
+            None => (direct_h2_effective_proxy, None),
+        });
     }
+    let sni_dial_required = matches!(&https_connection_proxy, Some((_, Some(_))));
 
     // hyper-util bypasses reqwest's custom resolver for URL-literal hosts. A
     // differing (or invalid) dns_override would therefore be reported in
@@ -58117,7 +58063,7 @@ async fn proxy_to_backend(
     // `validate_backend_tls_sni` guarantees is a DNS hostname and never an IP
     // literal, so the resolver IS consulted and the pinned address IS what the
     // socket dials.
-    if sni_reqwest_dial.is_none()
+    if !sni_dial_required
         && let Some(conflict) = reqwest_dns_override_literal_conflict(effective_host, proxy)
     {
         warn_reqwest_dns_override_literal_conflict(proxy, effective_host, conflict);
@@ -58139,7 +58085,7 @@ async fn proxy_to_backend(
     // the size-limited adapter rather than being replaced by an empty one.
     let direct_h1_has_body =
         dispatch_request_body_may_be_present(method, &headers, &client_request_body);
-    if sni_reqwest_dial.is_none()
+    if !sni_dial_required
         && direct_h1_dispatch_eligible(
             state,
             proxy,
@@ -58150,11 +58096,15 @@ async fn proxy_to_backend(
             request_body_prepared,
         )
     {
+        let resolved_connection_proxy = https_connection_proxy
+            .as_ref()
+            .map(|(connection_proxy, _)| connection_proxy.as_ref());
         let mut dispatch_slot = std::pin::pin!(None);
         return construct_proxy_future_in(dispatch_slot.as_mut(), || {
             proxy_to_backend_direct_h1(
                 state,
                 proxy,
+                resolved_connection_proxy,
                 upstream_target,
                 backend_url,
                 method,
@@ -58184,9 +58134,13 @@ async fn proxy_to_backend(
         })
         .await;
     }
-    let (dial_proxy, dial_url): (&Proxy, &str) = match sni_reqwest_dial.as_ref() {
-        Some((sni_proxy, sni_url)) => (sni_proxy.as_ref(), sni_url.as_str()),
-        None => (proxy, backend_url),
+    if !sni_dial_required {
+        // Only the direct HTTP/1.1 pool dials on it; free it before the send.
+        https_connection_proxy = None;
+    }
+    let (dial_proxy, dial_url): (&Proxy, &str) = match https_connection_proxy.as_ref() {
+        Some((sni_proxy, Some(sni_url))) => (sni_proxy.as_ref(), sni_url.as_str()),
+        _ => (proxy, backend_url),
     };
 
     // Get client from connection pool for HTTP/1.1 and HTTP/2.
@@ -58365,7 +58319,7 @@ async fn proxy_to_backend(
     // when preservation is disabled, `effective_host`. Hyper-util keeps that
     // value. The backend must never see the TLS server name merely because it
     // was used for SNI.
-    if sni_reqwest_dial.is_some() && !headers.contains_key("host") {
+    if sni_dial_required && !headers.contains_key("host") {
         let outbound_host = outbound_host_header_value(
             effective_host,
             effective_port,
@@ -60215,6 +60169,9 @@ async fn direct_h1_bounded_checkout<H: RequestHeaderLookup + ?Sized>(
 async fn proxy_to_backend_direct_h1(
     state: &ProxyState,
     proxy: &Proxy,
+    // `resolve_backend_connection_proxy_for_target(proxy, upstream_target)`
+    // when the caller already resolved it; `None` resolves it here.
+    resolved_connection_proxy: Option<&Proxy>,
     upstream_target: Option<&UpstreamTarget>,
     backend_url: &str,
     method: &str,
@@ -60636,7 +60593,11 @@ async fn proxy_to_backend_direct_h1(
     let mut unpumped_upload_release =
         upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     // ── Connection checkout ───────────────────────────────────────────────
-    let conn_effective_proxy = resolve_backend_connection_proxy_for_target(proxy, upstream_target);
+    // Dial identity only: request policy keeps reading `proxy`.
+    let conn_effective_proxy = match resolved_connection_proxy {
+        Some(resolved) => std::borrow::Cow::Borrowed(resolved),
+        None => resolve_backend_connection_proxy_for_target(proxy, upstream_target),
+    };
     let conn_proxy = conn_effective_proxy.as_ref();
     let tls = conn_proxy.dispatch_kind.is_tls_backend();
     // Same budgets as the reqwest send: the operator connect timeout bounds

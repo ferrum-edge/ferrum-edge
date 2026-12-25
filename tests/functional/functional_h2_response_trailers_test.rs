@@ -285,6 +285,76 @@ async fn cold_start_first_response_relays_backend_trailers() {
     .await;
 }
 
+/// A retry the circuit breaker refuses falls back to the response already in
+/// hand, which must still be whole: status, headers, body and trailers (issue
+/// #8300). The first `503` opens the breaker, so the planned retry is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn refused_retry_serves_the_previous_response_with_its_trailers() {
+    for buffer_response in [false, true] {
+        let name = if buffer_response {
+            "refused-retry-buffer"
+        } else {
+            "refused-retry-stream"
+        };
+        let ca = TestCa::new(&format!("h2-trailers-{name}")).expect("ca");
+        let (cert, key) = ca.valid().expect("leaf");
+        let reservation = reserve_port().await.expect("reserve port");
+        let backend_port = reservation.port;
+        let mut steps = backend_script(BODY, "text/plain", false);
+        steps[1] = H2Step::RespondHeaders(vec![
+            (":status", "503".to_string()),
+            ("content-type", "text/plain".to_string()),
+            ("x-attempt", "first".to_string()),
+        ]);
+        let backend = ScriptedH2Backend::builder_tls(reservation.into_listener(), &cert, &key)
+            .expect("h2 tls backend")
+            .steps(steps)
+            .repeat_script(true)
+            .spawn()
+            .expect("spawn backend");
+
+        let mut overrides = h2_backend_overrides();
+        overrides["retry"] = reqwest_dispatch_retry();
+        overrides["circuit_breaker"] = json!({
+            "failure_threshold": 1,
+            "failure_status_codes": [503],
+            "timeout_seconds": 60,
+        });
+        if buffer_response {
+            overrides["response_body_mode"] = Value::from("buffer");
+        }
+        let yaml = file_mode_yaml_for_backend_with(backend_port, overrides);
+        let harness = spawn_gateway(yaml, false).await;
+
+        let client = Http2Client::h2c_prior_knowledge().expect("h2c client");
+        let response = client
+            .as_reqwest()
+            .get(format!("{}/api/trailers", harness.proxy_base_url()))
+            .header("te", "trailers")
+            .send()
+            .await
+            .expect("response");
+        assert_eq!(response.status().as_u16(), 503, "{name}");
+        let attempt = response.headers().get("x-attempt").cloned();
+        assert_eq!(
+            attempt.as_ref().map(|value| value.as_bytes()),
+            Some(&b"first"[..]),
+            "{name}: the backend's headers were dropped"
+        );
+        let (body, trailers) = body_and_trailers(response).await;
+        assert_eq!(&body[..], BODY, "{name}");
+        assert_backend_trailers(name, trailers);
+
+        let streams = backend.received_streams().await;
+        let attempts = streams
+            .iter()
+            .filter(|stream| stream.path == "/trailers")
+            .count();
+        assert_eq!(attempts, 1, "{name}: the breaker must refuse the retry");
+    }
+}
+
 /// An HTTP/1.1 client never receives a trailer section from the gateway, on
 /// either body mode, even when it offers `TE: trailers` and the backend sent
 /// one: the response carries no `Trailer` declaration for hyper to honor.

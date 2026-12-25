@@ -125,6 +125,7 @@ mod h3_cross_protocol_backend_header_tests;
 mod h3_cross_protocol_bytes_share_tests;
 mod h3_native_reject_bytes_share_tests;
 mod h3_request_content_length_tests;
+mod h3_response_buffer_tests;
 mod h3_retained_upload_tests;
 mod h3_retry_eligibility_tests;
 mod h3_streaming_upload_end_tests;

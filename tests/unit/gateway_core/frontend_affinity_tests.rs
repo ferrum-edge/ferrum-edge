@@ -376,6 +376,23 @@ fn bounded_inline_children_are_constructed_in_their_final_slot() {
         );
     }
 
+    // Issue #8285: the HTTPS block resolves the target-effective connection
+    // proxy once, and the direct HTTP/1.1 fallback dials on that one instead of
+    // cloning the route a second time.
+    assert_eq!(
+        dispatch
+            .matches("resolve_backend_connection_proxy_for_target(")
+            .count(),
+        1,
+        "the backend attempt resolves its HTTPS connection proxy once"
+    );
+    assert!(
+        dispatch.contains(
+            "proxy_to_backend_direct_h1( state, proxy, resolved_connection_proxy, upstream_target,"
+        ),
+        "the direct HTTP/1.1 fallback must receive the resolved connection proxy"
+    );
+
     assert!(
         src.contains("#[inline(never)]\nfn construct_frontend_proxy_request("),
         "construct_frontend_proxy_request must stay an out-of-line factory"

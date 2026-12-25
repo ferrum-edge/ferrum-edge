@@ -109,7 +109,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use h3::quic::{RecvStream, SendStream, SendStreamStopped};
 use h3::server::RequestStream;
 use http::{Response, StatusCode};
@@ -120,6 +120,7 @@ use tracing::{debug, error, warn};
 
 use crate::config::types::{HttpFlavor, Proxy, UpstreamTarget};
 use crate::http3::frontend_stream::H3FrontendStream;
+use crate::http3::response_buffer::H3ResponseBuffer;
 use crate::load_balancer::LoadBalancer;
 use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, PluginResult, ProxyProtocol,
@@ -12484,7 +12485,7 @@ async fn stream_reqwest_response<S>(
 where
     S: RecvStream + SendStream<Bytes>,
 {
-    let mut coalesce_buf = BytesMut::with_capacity(coalesce.max_bytes);
+    let mut coalesce_buf = H3ResponseBuffer::new(coalesce.max_bytes);
     let mut total_streamed: usize = 0;
     let flush_timer = tokio::time::sleep(coalesce.flush_interval);
     tokio::pin!(flush_timer);
@@ -12616,9 +12617,9 @@ where
                             continue;
                         }
 
-                        coalesce_buf.extend_from_slice(&chunk);
+                        coalesce_buf.push(chunk);
                         if coalesce_buf.len() >= coalesce.min_bytes {
-                            let data = coalesce_buf.split().freeze();
+                            let data = coalesce_buf.take();
                             let data_len = data.len() as u64;
                             if !authorized_send!(stream.send_data(data)) {
                                 break 'outer;
@@ -12640,7 +12641,7 @@ where
                 }
             }
             _ = &mut flush_timer, if !coalesce_buf.is_empty() && !stream_done => {
-                let data = coalesce_buf.split().freeze();
+                let data = coalesce_buf.take();
                 let data_len = data.len() as u64;
                 if !authorized_send!(stream.send_data(data)) {
                     break 'outer;
@@ -12701,7 +12702,7 @@ where
         }
         if stream_done {
             if !coalesce_buf.is_empty() {
-                let data = coalesce_buf.split().freeze();
+                let data = coalesce_buf.take();
                 let data_len = data.len() as u64;
                 if !authorized_send!(stream.send_data(data)) {
                     break;
@@ -13167,7 +13168,7 @@ where
         auth_latch,
         body_error_local_reset,
     } = opts;
-    let mut coalesce_buf = BytesMut::with_capacity(coalesce.max_bytes);
+    let mut coalesce_buf = H3ResponseBuffer::new(coalesce.max_bytes);
     let mut total_streamed: usize = 0;
     let flush_timer = tokio::time::sleep(coalesce.flush_interval);
     tokio::pin!(flush_timer);
@@ -13512,9 +13513,9 @@ where
                                 continue;
                             }
 
-                            coalesce_buf.extend_from_slice(&data);
+                            coalesce_buf.push(data);
                             if coalesce_buf.len() >= coalesce.min_bytes {
-                                let metric_data = coalesce_buf.split().freeze();
+                                let metric_data = coalesce_buf.take();
                                 let out = if let Some(text_mode) = grpc_web_translation_mode {
                                     crate::plugins::grpc_web::encode_streaming_data(
                                         metric_data.clone(),
@@ -13558,7 +13559,7 @@ where
                 }
             }
             _ = &mut flush_timer, if !coalesce_buf.is_empty() && !stream_done => {
-                let metric_data = coalesce_buf.split().freeze();
+                let metric_data = coalesce_buf.take();
                 let out = if let Some(text_mode) = grpc_web_translation_mode {
                     crate::plugins::grpc_web::encode_streaming_data(metric_data.clone(), text_mode)
                 } else {
@@ -13589,7 +13590,7 @@ where
         }
         if stream_done {
             if !coalesce_buf.is_empty() {
-                let metric_data = coalesce_buf.split().freeze();
+                let metric_data = coalesce_buf.take();
                 let out = if let Some(text_mode) = grpc_web_translation_mode {
                     crate::plugins::grpc_web::encode_streaming_data(metric_data.clone(), text_mode)
                 } else {

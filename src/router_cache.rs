@@ -25,6 +25,7 @@ use tracing::{debug, warn};
 use crate::config::config_pattern;
 use crate::config::types::{GatewayConfig, Proxy, Upstream, wildcard_matches};
 use crate::proxy::gateway_listener::{GatewayListenerAdmissionBasis, GatewayListenerIdentity};
+use crate::proxy::websocket_origin::WebSocketOriginIndex;
 
 thread_local! {
     /// Thread-local buffer for router cache key construction.
@@ -511,6 +512,9 @@ pub(crate) struct HostRouteTable {
     /// L7 routes it partitions are kept out of every tier above: they are
     /// reachable only through their bound Service's partition.
     service_waypoint_l7: Arc<crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes>,
+    /// Normalized `allowed_ws_origins` of every proxy that restricts WebSocket
+    /// origins, so an upgrade does not parse the configured list.
+    websocket_origins: WebSocketOriginIndex,
 }
 
 /// Gateway listener routing admission for one exact request/config generation.
@@ -946,6 +950,12 @@ pub(crate) enum MeshOutboundPortSelectError {
 }
 
 impl HostRouteTable {
+    /// The `allowed_ws_origins` check for a WebSocket upgrade on `proxy`, which
+    /// restricts origins (the caller skips an empty list).
+    pub(crate) fn websocket_origin_allowed(&self, proxy: &Proxy, origin: &str) -> bool {
+        self.websocket_origins.allows(proxy, origin)
+    }
+
     /// This generation's ServiceWaypoint L7 target index and per-bound-Service
     /// route partitions (issues #7500, #7501). Empty outside a
     /// ServiceWaypoint. Read from the request epoch, so the outer `CONNECT`
@@ -3807,6 +3817,7 @@ impl RouterCache {
             service_waypoint_l7: Arc::new(
                 crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Routes::build(config),
             ),
+            websocket_origins: WebSocketOriginIndex::build(&config.proxies),
         }
     }
 }

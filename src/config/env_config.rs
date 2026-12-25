@@ -3657,9 +3657,9 @@ pub struct EnvConfig {
     /// Legal range: [1024, http3_coalesce_max_bytes].
     pub http3_coalesce_min_bytes: usize,
     /// Maximum bytes for the HTTP/3 response streaming coalesce buffer
-    /// (default: 32_768). Used as the `BytesMut::with_capacity` initial
-    /// allocation and as the upper bound that clamps `coalesce_min_bytes`
-    /// at parse time. Higher values reduce reallocations for large-backend
+    /// (default: 32_768). Used as the initial allocation of the frontend
+    /// relay's buffer once chunks have to be merged, and as the upper bound
+    /// that clamps `coalesce_min_bytes` at parse time. Higher values reduce reallocations for large-backend
     /// responses at the cost of per-stream memory. Legal range:
     /// [1024, 1_048_576].
     pub http3_coalesce_max_bytes: usize,
