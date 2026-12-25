@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-25
+
+1.4.0 is a minor release of Ferrum Edge on the 1.x line. It lowers the cost of
+large configurations, large admin writes and many plugins, and fixes problems
+with DTLS and UDP sessions, retries and mesh status. It adds no settings. Read
+these points before you upgrade:
+
+- A restore refuses a proxy-scoped plugin on a proxy that does not support it
+  (**Breaking**).
+- On a MySQL server without strict mode, a write with a value that is too long
+  for its column fails instead of being cut (**Breaking**).
+- An HTTP/3 backend response that does not match its `Content-Length` is reset
+  (**Breaking**).
+- `openapi_validator` checks an uploaded file against a schema that describes it,
+  also when the part has an `encoding` (**Breaking**).
+- A custom plugin that builds `BackendTlsConfig` with every field written out no
+  longer compiles (**Breaking**).
+- A sidecar sends a request again when the peer refused its stream, if
+  `retry_on_connect_failure` allows it.
+- Some failures have another class or reason in logs and metrics:
+  `response_failed`, `protocol_error` and `connection_pool_error`.
+- `ai_semantic_cache` entries in Redis are not used again after the upgrade.
+
+The frozen `V001` core database schema is unchanged and 1.4.0 adds no
+migrations. ConfigSync revision `12` is unchanged; the build identity becomes
+`1.4.0+configsync.r12`, so mixed `1.3.0`/`1.4.0` CP/DP peers refuse to sync and
+must be upgraded together. Consumers pair Edge `v1.4.0` with
+`contracts-edge-1.4.0`. See
+[Upgrading to 1.4.0](docs/upgrade_guide.md#upgrading-to-140) for who is affected
+and what to do.
+
 ### Changed
 
 - **A client of a DTLS-terminating listener learns when the gateway ends its
@@ -36,7 +67,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **Breaking** if you relied on the cut: shorten the value.
 - **An HTTP/3 backend response that does not match its `Content-Length` is
   reset.** A body that ended early, or that was longer than declared, was passed
-  on as a complete response.
+  on to HTTP/3 clients as a complete response. **Breaking** for a backend that
+  declares a wrong length: fix the header, or leave it out.
 - **The keys of `response_caching` and `ai_semantic_cache` cover more of the
   proxy.** They now include the destination and TLS fields of the proxy that a
   dispatch rule can inherit, and `pool_enable_http2`. An edit of one of them can
@@ -46,6 +78,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   encoding.** With an `encoding` for the part, a schema that describes the file,
   for example its `size`, was applied to the content instead. A part whose schema
   names other members is read as a value, also when it has a file name.
+  **Breaking** for uploads that such a schema does not allow: they passed before
+  and are now refused.
 - **BREAKING for some custom plugins: `BackendTlsConfig` has a new field (issue
   #8297).** A custom plugin that builds this struct with every field written out no
   longer compiles. Take the remaining fields from a constructor, for example

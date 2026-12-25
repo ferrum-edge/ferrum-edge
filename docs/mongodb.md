@@ -716,7 +716,7 @@ spec:
     spec:
       containers:
         - name: ferrum-edge
-          image: docker.io/ferrumedge/ferrum-edge:1.3.0
+          image: docker.io/ferrumedge/ferrum-edge:1.4.0
           ports:
             - containerPort: 8000  # Proxy
             # No admin port: admin binds 127.0.0.1 inside the pod by default.
