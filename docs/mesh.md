@@ -4634,6 +4634,7 @@ iptables -t filter -I OUTPUT 1 -p tcp --tcp-flags SYN,ACK SYN,ACK -j FERRUM_MESH
 - **UID.** The rules know the sidecar by its UID only. Do not run an application container as `FERRUM_MESH_PROXY_UID`, or let one switch to it: it would count as the sidecar here, and its outbound traffic is already exempt from capture.
 - **SYN cookies.** When a listener's backlog overflows, the kernel answers with SYN cookies, and those packets have no owner. On `15001`, which only the pod itself dials, they are dropped. On the other ports they pass, so a SYN flood cannot turn the rules into an outage. A pod that sets `net.ipv4.tcp_syncookies=2` (a cookie for every connection) loses captured outbound TCP; keep the default `1`.
 - **UDP.** The UDP capture port has no such rule. TPROXY delivers only to a transparent socket, which an unprivileged container cannot open.
+- **Scope.** The rules keep the containers of a pod from taking a sidecar port by accident, for example while the sidecar restarts. They are not a security boundary inside the pod: its containers share one network namespace and trust each other, and the application's own port has no such rule either. Run a container that you do not trust in a pod of its own.
 
 ### SPIFFE ID Derivation
 
