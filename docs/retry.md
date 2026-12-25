@@ -101,6 +101,8 @@ Connection failures are TCP/transport-level problems where the request **never r
 
 These are retried when `retry_on_connect_failure: true` (the default). Because the request never reached the backend, **all HTTP methods are retried** — idempotency is not a concern since nothing was processed.
 
+The exception is a request whose body the gateway has not read. For a request that arrived over HTTP/1.1 or HTTP/2, the name of the target is resolved before the body is read, so an upload whose first target does not resolve cannot be sent again: the client gets the `502` of that attempt, and no other target gets the request without its body. An HTTP/2 stream that stays open after the request head counts as an upload, also without a `Content-Length`. Direct gRPC calls and requests that arrived over HTTP/3 are read first and are sent again with their body.
+
 Note that `is_canceled` is a statement about hyper's own wire boundary, not about the request-body carrier: a fully collected upload that Ferrum writes through the `backend_write_timeout_ms` upload pump is still the same caller-retained `Bytes`, so it keeps the pre-wire classification. Only genuinely unreplayable streaming / channel uploads are downgraded to post-wire on `is_canceled`.
 
 ### Reqwest Protocol NACKs (HTTP/2, buffered uploads)

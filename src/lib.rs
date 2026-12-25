@@ -19307,10 +19307,10 @@ pub mod _test_support {
         )
     }
 
-    /// Whether the inbound request declared a request body on the wire, as the
-    /// retry loop's replay gate evaluates it.
-    pub fn inbound_request_declares_body_for_test(ctx: &crate::plugins::RequestContext) -> bool {
-        crate::proxy::inbound_request_declares_body(ctx)
+    /// Whether the inbound request may carry a request body, as the retry
+    /// loop's replay gate evaluates it.
+    pub fn inbound_request_may_carry_body_for_test(ctx: &crate::plugins::RequestContext) -> bool {
+        crate::proxy::inbound_request_may_carry_body(ctx)
     }
 
     /// The exact replay-safety gate `handle_proxy_request_inner` applies at the top
@@ -19318,13 +19318,10 @@ pub mod _test_support {
     /// transports. `false` means the loop refuses to replay and surfaces the
     /// original backend failure instead.
     pub fn retry_replay_preserves_request_body_for_test(
-        inbound_declares_body: bool,
-        retained_body_present: bool,
+        may_carry_body: bool,
+        whole_body_was_read: bool,
     ) -> bool {
-        crate::proxy::retry_replay_preserves_request_body(
-            inbound_declares_body,
-            retained_body_present,
-        )
+        crate::proxy::retry_replay_preserves_request_body(may_carry_body, whole_body_was_read)
     }
 
     /// An isolated aggregate retained-response budget built from the SAME
