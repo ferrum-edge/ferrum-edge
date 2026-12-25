@@ -11279,7 +11279,14 @@ impl TransactionSummary {
     /// URL). Response size and error details go into metadata since there are no
     /// dedicated fields for them in the standard schema.
     pub fn as_mirror_entry(&self, result: MirrorResponseMeta) -> Self {
-        let mut mirror = self.clone();
+        self.clone().into_mirror_entry(result)
+    }
+
+    /// [`Self::as_mirror_entry`] for a caller that already owns its copy of the
+    /// primary summary, such as a detached mirror collector: the request
+    /// context fields are reused in place rather than cloned a second time.
+    pub fn into_mirror_entry(self, result: MirrorResponseMeta) -> Self {
+        let mut mirror = self;
         mirror.mirror = true;
         mirror.backend_target = Some(result.mirror_target_url);
         mirror.response_status_code = result.mirror_response_status_code.unwrap_or(0);
@@ -11297,7 +11304,7 @@ impl TransactionSummary {
         mirror.body_error_class = None;
         mirror.body_completed = false;
         mirror.response_delivery = ResponseDelivery::NotObserved;
-        // The cloned metadata describes the primary response. Clear every
+        // The inherited metadata describes the primary response. Clear every
         // response-only key that participates in terminal classification or
         // mirror serialization before applying the mirror task's own outcome.
         // In particular, retaining request_protocol="grpc" without a mirror
@@ -11525,7 +11532,7 @@ fn finish_terminal_delivery(
             let Some(mirror_result) = collect_mirror_result(mirror_result_rx).await else {
                 return;
             };
-            let mirror_summary = summary.as_mirror_entry(mirror_result);
+            let mirror_summary = summary.into_mirror_entry(mirror_result);
             let mirror_mesh_key = if precompute_mesh_key {
                 crate::plugins::mesh::prometheus_helpers::mesh_request_key(&mirror_summary)
             } else {
