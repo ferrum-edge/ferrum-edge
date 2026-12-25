@@ -173,6 +173,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A peer that closes before a request head or a response is complete still counts
   as `inner_protocol_error`. The warning for that case now says that the peer
   closed the tunnel. If you match on the old text, update the match.
+- **A sidecar sends a request again when the peer refused its stream.** With a
+  `retry` block, a request that arrived over HTTP/1.1 or HTTP/2 was not replayed
+  after `REFUSED_STREAM` or a graceful `GOAWAY` that excluded it, although the peer
+  had not processed it and `retryOn: refused-stream` of a VirtualService asks for
+  the replay. A gRPC call that arrived over HTTP/3 was. As there,
+  `retry_on_connect_failure` alone decides, whatever the method and the
+  `retryable_status_codes`: a policy that turns it off and lists `502` no longer
+  replays such a request. Logs and metrics now report it as
+  `connection_pool_error` instead of `protocol_error`. A request without a body
+  whose connection closed before it was sent is treated in the same way.
 
 ## [1.3.0] - 2026-12-24
 
