@@ -3171,9 +3171,18 @@ impl DatabaseStore {
         // Captured WITHOUT validation, like every other resource on this path:
         // an invalid-but-present bundle is exactly what an operator runs restore
         // to repair, so it must still snapshot for rollback.
+        // Only the row-decode marker means a corrupt row. A query failure has
+        // none and stays an availability failure.
         let gateway_trust_bundles = self
             .load_gateway_trust_bundle_tx(namespace, &mut tx)
-            .await?
+            .await
+            .map_err(|error| {
+                let resource_id = match error.downcast_ref::<RowDecodeRejection>() {
+                    Some(rejection) => rejection.resource_id.clone(),
+                    None => return error,
+                };
+                purpose.map_row_error(GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, resource_id, error)
+            })?
             .into_iter()
             .collect::<Vec<_>>();
         tx.commit().await?;
