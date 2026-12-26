@@ -1048,10 +1048,11 @@ static NEXT_REQUEST_DEDUPLICATION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// Values are `Weak`, so an entry only protects while a live plugin instance or
 /// an in-flight request still owns the state. Resolving a policy prunes its own
-/// dead generations, and a full sweep runs once per `live + 1` resolutions. That
-/// bounds the registry by the configured policies plus retired semantic
-/// generations that still protect in-flight work, and keeps a reload linear in
-/// the number of policies.
+/// dead generations, and a full sweep runs once `live + 1` resolutions after the
+/// last one, which keeps a reload linear in the number of policies. The registry
+/// therefore holds at most the generations that were live at the last sweep plus
+/// one per resolution since then, so removed policies can stay as dead entries
+/// until the next sweep.
 static SHARED_LOCAL_STATES: OnceLock<Mutex<SharedLocalStates>> = OnceLock::new();
 
 #[derive(Default)]
