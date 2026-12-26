@@ -1428,7 +1428,7 @@ Curve names are case-insensitive.
 
 Only the groups above are accepted; any other name, including the pre-standard `X25519Kyber768Draft00`, stops startup and `ferrum-edge validate`. The `fips` build has no `X25519`.
 
-Configurations Ferrum builds outside the TLS policy (and the provider installed as the process default) take the build's base provider, whose group order is pinned rather than inherited from rustls: `X25519`, `secp256r1`, `secp384r1` on the ordinary build, and `secp256r1`, `secp384r1`, `X25519MLKEM768` on the `fips` build (the hybrid last, so it is never the first key share). rustls 0.23.48 reordered both providers' defaults (`secp384r1` ahead of `X25519` for `ring`, `X25519MLKEM768` first for AWS-LC); the pin keeps a dependency update from changing the ClientHello. The ordinary build keeps the `ring` provider, which rustls 0.23.48 deprecates because `ring` has no post-quantum key exchange: the [record-layer selection](#record-layer-cipher-suite-backend) swaps only that provider's cipher suites, and its measurements were taken against it. The hybrid stays out of the ordinary build's base provider, so only the operator's own list can select it.
+Configurations Ferrum builds outside the TLS policy (and the provider installed as the process default) take the build's base provider, whose group order is pinned rather than inherited from rustls: `X25519`, `secp256r1`, `secp384r1` on the ordinary build, and `secp256r1`, `secp384r1`, `X25519MLKEM768` on the `fips` build (the hybrid last, so it is never the first key share). rustls 0.23.48 reordered both providers' defaults (`secp384r1` ahead of `X25519` for `ring`, `X25519MLKEM768` first for AWS-LC); the pin keeps a dependency update from changing the ClientHello. The ordinary build keeps `ring` as its provider, although rustls 0.23.48 deprecates its ready-made constructor because `ring` has no post-quantum key exchange. Ferrum composes the same provider from the parts that stay supported: the [record-layer selection](#record-layer-cipher-suite-backend) swaps only that provider's cipher suites, and its measurements were taken against it. The hybrid stays out of the ordinary build's base provider, so only the operator's own list can select it.
 
 With `FERRUM_FIPS_MODE=enforce`, the default cipher suites and groups narrow to the FIPS-approved set (no ChaCha20-Poly1305, no X25519); see [fips.md](fips.md).
 
@@ -1446,7 +1446,7 @@ export FERRUM_TLS_KEY_EXCHANGE_GROUPS="X25519,secp256r1,secp384r1"
 
 `X25519MLKEM768` protects recorded traffic against a later quantum computer: an attacker has to break both X25519 and ML-KEM-768 to recover the session keys. It covers key exchange only. Certificates and signatures stay classical.
 
-**It is off by default and the defaults are unchanged.** The TLS policy offers and accepts it only when `FERRUM_TLS_KEY_EXCHANGE_GROUPS` names it. Its handshake cost in Ferrum has not been benchmarked, so measure your own handshake rate before enabling it on a busy listener.
+**It is off by default and the defaults are unchanged.** The TLS policy offers and accepts it only when `FERRUM_TLS_KEY_EXCHANGE_GROUPS` names it. The handshake cost is small and [measured below](#handshake-cost-and-the-default); the larger ClientHello is what to plan for.
 
 ```bash
 # Ordinary build: prefer the hybrid, keep classical groups for other peers
@@ -1473,6 +1473,21 @@ What the position in the list does:
 - Connections that Ferrum builds outside the TLS policy, such as outbound mesh mTLS and HBONE, active health probes, the DP-to-CP gRPC client, log sinks, LDAP, ACME and database clients. On the ordinary build these stay classical whatever the list says, so traffic between two Ferrum mesh proxies is classical too. The `fips` build advertises the hybrid last on them, whatever the list says.
 
 **Larger handshake messages.** The hybrid adds a 1216-byte key share to the ClientHello and 1120 bytes to the ServerHello. A hybrid-first ClientHello is usually larger than one TCP segment, and it does not fit a 1200-byte QUIC Initial packet. Ferrum reads split ClientHellos on every listener, SNI passthrough included, but an old middlebox or backend that expects the whole message in one packet can drop it. If a backend stops answering after you put the hybrid first, move it behind a classical group.
+
+#### Handshake cost and the default
+
+CPU time for one full TLS 1.3 handshake, median with the 10th to 90th percentile in brackets:
+
+| Key exchange | x86-64 client (µs) | x86-64 server (µs) | Arm client (µs) | Arm server (µs) | ClientHello (bytes) | First server flight (bytes) |
+|--------------|--------------------|--------------------|-----------------|-----------------|---------------------|-----------------------------|
+| `X25519` from `ring` (the ordinary build's default) | 225 [224–236] | 124 [123–134] | 154 [154–156] | 80 [80–80] | 230 | 667 |
+| `X25519` from AWS-LC (for comparison, not selectable) | 195 [194–206] | 93 [92–104] | 138 [137–139] | 63 [63–64] | 230 | 667 |
+| `X25519MLKEM768` from AWS-LC, hybrid key share sent first | 234 [232–246] | 115 [114–127] | 165 [165–167] | 78 [78–78] | 1452 | 1755 |
+| `X25519MLKEM768` after a HelloRetryRequest (the client sent only an `X25519` share) | 266 [264–279] | 121 [119–133] | 183 [183–185] | 81 [80–81] | 232 + 1422 | 99 + 1749 |
+
+Measured in memory on 2026-12-26 in three runs of 6,000 handshakes per row on each machine; the medians of the runs agree within 1%. Setup: rustls 0.23.48, ring 0.17.14, aws-lc-rs 1.19.0, one ECDSA P-256 certificate below a private CA, no client certificate, no ALPN, no session tickets, one thread. The x86-64 machine is an AMD EPYC 7763 and the Arm machine a Neoverse-V3, both GitHub-hosted Linux runners. The first two rows offer `X25519,secp256r1`, the hybrid rows `X25519MLKEM768,X25519,secp256r1`. The numbers contain no network time and no gateway work, so use them to compare the rows, not to predict a handshake rate. The `fips` build uses a different AWS-LC module and was not measured. A HelloRetryRequest also costs one network round trip.
+
+**Why the default stays classical.** The CPU cost is not the reason: next to today's default the hybrid adds 4 to 7% on the client side and nothing on the server side, because AWS-LC's X25519 is faster than `ring`'s. The size is. One list serves inbound and outbound connections, so a hybrid-first default would also enlarge the ClientHello to every backend from 230 to 1452 bytes before ALPN and longer server names. That no longer fits one packet on common networks, and an old backend or middlebox may drop it. Listing the hybrid last by default would keep that ClientHello at 232 bytes, but a backend that insists on the hybrid could then cost new connections an extra round trip. Neither default would make a deployment post-quantum throughout, because DTLS and the connections built outside the TLS policy stay classical on the ordinary build. Separate inbound and outbound lists would change this decision: a listener could then accept the hybrid by default without any effect on backend connections.
 
 ### Server Cipher Order
 

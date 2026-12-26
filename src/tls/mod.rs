@@ -849,6 +849,11 @@ const DEFAULT_CIPHER_SUITE_ORDER: &[rustls::CipherSuite] = &[
 ];
 
 /// Preference-ordered default key-exchange groups for an ordinary build.
+///
+/// Classical on purpose (issue #8097). The post-quantum hybrid costs little CPU,
+/// but this one list serves inbound and outbound, and leading with the hybrid
+/// would push every backend ClientHello beyond one packet. The numbers are in
+/// `docs/frontend_tls.md`, "Handshake cost and the default".
 const DEFAULT_KX_GROUP_ORDER: &[rustls::NamedGroup] =
     &[rustls::NamedGroup::X25519, rustls::NamedGroup::secp256r1];
 
