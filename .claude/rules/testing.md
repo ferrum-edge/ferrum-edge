@@ -287,30 +287,23 @@ shares.
 - Ordinary full-mode CI runs the deterministic `Fuzz Smoke` property gate
   (`cargo test --locked` in `fuzz/`) in `.github/workflows/ci.yml` on every
   event; it is the only fuzz job in the required `Tests` aggregate.
-- The bounded sanitizer smoke runs in its own workflow,
-  `.github/workflows/fuzz-smoke-main.yml`, on push to `main` and manual
-  `workflow_dispatch` only -- not on `pull_request` (#3902, cost) and not on
-  `merge_group` (#4238, blast radius) -- and is not a required check, so its
-  ~55-minute sanitizer build stays off main's `CI` critical path. Six targets
-  run at `-runs=512`, `-max_total_time=8`, `-max_len=4096`;
-  `datagram_client_address` runs as its own invocation at the same bounds with
-  `-max_len=65536`, its documented 64 KiB budget (#4442), and `ocsp_response` /
-  `jwt_svid` / `tls_material` (#6584) run as their own loop at the same 64 KiB
-  `-max_len`. A new fuzz target must be scheduled in that file and in
-  `fuzz.yml` (`fuzz_target_schedule_parity_tests.rs`).
+- The sanitizer lane is `.github/workflows/fuzz.yml`: all ten targets for 300 s
+  each at `-max_len=65536`, every Monday and by manual `workflow_dispatch`. It is
+  not a required check, so a sanitizer-only finding can take up to a week to show;
+  start it by hand (`gh workflow run fuzz.yml`) when that is too late, for example
+  before a release. Do not add a sanitizer build to `ci.yml` or to a push trigger
+  (#3902, #4238, #8255). A new fuzz target must be scheduled in that file
+  (`fuzz_target_schedule_parity_tests.rs`).
 - Fuzz caches: `fuzz-property-smoke` holds only the line-tables-only property
-  build; `fuzz-sanitizer-smoke` and `fuzz-sanitized` hold only the Cargo
-  registry (`cache-targets: "false"`). Do not cache the sanitizer target
+  build; `fuzz-sanitized` holds only the Cargo registry (`cache-targets: "false"`). Do not cache the sanitizer target
   directory: the retired combined `fuzz-smoke` entry was 7.2 GB and evicted
-  `ci-standalone-cargo`. Both smoke caches' `save-if` is strictly a push to
+  `ci-standalone-cargo`. The property cache's `save-if` is strictly a push to
   `main`, and `fuzz-sanitized` saves only on scheduled `main` runs;
   pull_request, fork, merge_group, and workflow_dispatch never publish them.
-  `fuzz-smoke-main.yml` uses `queue: max` so every push to `main`
-  gets its own sanitizer run; do not drop it.
-- Both smoke lanes compile the whole `ferrum-edge` library in one rustc process
-  and need the bounded 12 GiB `/mnt` swap step on the 16 GB runner
+- Both lanes compile the whole `ferrum-edge` library in one rustc process and need
+  a `/mnt` swap file on the 16 GB runner: 12 GiB for the property gate, 16 GiB for
+  `fuzz.yml`. `fuzz.yml` must also run `prewrite_snapshot_swap.sh` after `swapon`
   (`docs/ci_cd.md` → "Fuzz lane runner losses (2026-11)").
-- Longer sanitizer-backed runs remain scheduled in `.github/workflows/fuzz.yml`.
 
 ## CI Expectations
 

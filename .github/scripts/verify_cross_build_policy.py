@@ -3101,43 +3101,16 @@ NODE_WAYPOINT_RELEVANCE_CONTRACT = {
 #   * `CI_FUZZ_SMOKE_JOB` is the property gate plus the bounded 12 GiB
 #     `/mnt` swap step the eBPF, netns and coverage compiles use. It runs
 #     the property gate alone, on every event, with a
-#     slim `fuzz-property-smoke` cache. The bounded libFuzzer budget lives in
-#     `FUZZ_SANITIZER_SMOKE_WORKFLOW`
-#     (`.github/workflows/fuzz-smoke-main.yml`), a whole-file contract that
-#     runs on every push to `main` and on manual dispatch, outside the
-#     required `Tests` aggregate. `fuzz_budget_placement_errors` refuses the
-#     generation unless that workflow is present and frozen, and the
-#     frozen-workflow removal rule refuses deleting the workflow once the
-#     trusted base carries it.
+#     slim `fuzz-property-smoke` cache. libFuzzer runs only in the scheduled
+#     lane (`FUZZ_WORKFLOW`); the self-test refuses a generation that runs it.
+#     `scheduled_fuzz_lane_errors` refuses the generation without that lane.
+#     (The job text still names the push-to-main sanitizer workflow that #8255
+#     removed. The next generation should drop that.)
 #
 #     The generation holds only `contents: read`, installs no compiler-cache
 #     wrapper (it clears every wrapper input, like the other fuzz lanes),
 #     keeps a main-only rust-cache save, and has no remote compiler-cache
 #     backend.
-#
-#     Beyond the six-target loop, the budget fuzzes `datagram_client_address`
-#     (#4442). That target parses the Datagram PROXY v2 envelope -- address
-#     block, the `0xE0` authentication tag and `0xE1` freshness TLVs, and the
-#     freshness value -- on attacker-controlled UDP input, entirely BEFORE the
-#     MAC decision.
-#
-#     It is invoked on its own rather than appended to the six-target loop
-#     because its documented input budget is 64 KiB, not the loop's 4 KiB. The
-#     scheduled sanitizer lane in `fuzz.yml` runs every target at `-max_len=
-#     65536`; running this one at 4 KiB here would leave the same parser's
-#     length boundaries reachable in one required lane and unreachable in the
-#     other. Every other bound -- `-runs`, `-max_total_time`, `-timeout`,
-#     `-rss_limit_mb` -- is byte-identical to the loop's, so the budget is
-#     widened by one target, not relaxed.
-#
-#     `CI_FUZZ_SMOKE_DATAGRAM_BUDGET` freezes that invocation the way
-#     `CI_FUZZ_SMOKE_BOUNDED_BUDGET` freezes the loop, and
-#     `CI_FUZZ_SMOKE_PARSER_BUDGET` freezes the ocsp_response/jwt_svid/
-#     tls_material loop (#6584): whichever frozen text hosts the push-to-main
-#     budget (a generation that carries it, or the sanitizer workflow next to
-#     a generation that does not) must carry each verbatim exactly once, so a
-#     later revision cannot quietly drop a target or re-bound it to the
-#     generic 4 KiB ceiling.
 #
 # A change to the job appends its successor as `CI_FUZZ_SMOKE_JOB` and keeps
 # the current text, renamed, as the retired end until the successor is on
@@ -3152,13 +3125,6 @@ NODE_WAYPOINT_RELEVANCE_CONTRACT = {
 # `admitted_fuzz_smoke_removal_errors` refuses the reverse. Withholding is
 # symmetric across generations, so that explicit check — not the digest
 # comparison — is what makes the direction stick.
-#
-# `CI_FUZZ_SMOKE_BOUNDED_BUDGET` is the bounded loop itself, asserted verbatim in
-# every budget host by the self-test (a generation that carries the budget, or
-# `FUZZ_SANITIZER_SMOKE_WORKFLOW` beside one that does not): the six target
-# markers, the `cargo fuzz run` invocation, and the `-runs` / `-max_total_time`
-# / `-max_len` / `-timeout` / `-rss_limit_mb` bounds cannot drift while a
-# generation is added or the budget moves.
 CI_FUZZ_SMOKE_JOB_NAME = "fuzz-smoke"
 CI_FUZZ_SMOKE_JOB = r"""  fuzz-smoke:
     # Byte-frozen by the trusted Cross build policy
@@ -3279,59 +3245,6 @@ CI_FUZZ_SMOKE_JOB = r"""  fuzz-smoke:
 # generation; a higher index may replace a lower one, never the reverse.
 CI_FUZZ_SMOKE_JOB_GENERATIONS = (CI_FUZZ_SMOKE_JOB,)
 
-# The bounded libFuzzer budget, verbatim. Whichever frozen text hosts the
-# push-to-main budget must carry it exactly once, wherever in it it runs.
-CI_FUZZ_SMOKE_BOUNDED_BUDGET = (
-    "          for fuzz_target in traceparent config_decode proxy_protocol "
-    "mesh_udp_frame k8s_crd plugin_config; do\n"
-    '            echo "Fuzz smoke target: ${fuzz_target}"\n'
-    '            cargo fuzz run --codegen-units 16 "$fuzz_target" -- \\\n'
-    "              -runs=512 \\\n"
-    "              -max_total_time=8 \\\n"
-    "              -max_len=4096 \\\n"
-    "              -timeout=2 \\\n"
-    "              -rss_limit_mb=1024\n"
-    "          done\n"
-)
-
-# The seventh target's own bounded invocation, verbatim. It is separate from the
-# loop only because its `-max_len` is the target's documented 64 KiB budget
-# rather than the generic 4 KiB smoke ceiling; every other bound matches. The
-# budget host must carry it exactly once (issue #4442).
-CI_FUZZ_SMOKE_DATAGRAM_BUDGET = (
-    '          echo "Fuzz smoke target: datagram_client_address"\n'
-    "          cargo fuzz run --codegen-units 16 datagram_client_address -- \\\n"
-    "            -runs=512 \\\n"
-    "            -max_total_time=8 \\\n"
-    "            -max_len=65536 \\\n"
-    "            -timeout=2 \\\n"
-    "            -rss_limit_mb=1024\n"
-)
-
-# The parser-target loop (#6584), verbatim in its native projection. It runs
-# `ocsp_response`, `jwt_svid` and `tls_material` at the 64 KiB fuzz input
-# budget, because the OCSP size bound is 64 KiB, the JWT-SVID token bound is
-# 8 KiB, and PEM material is larger still, all above the six-target loop's
-# 4 KiB ceiling. Every other bound matches the loop's.
-# The budget host must carry it exactly once.
-CI_FUZZ_SMOKE_PARSER_BUDGET = (
-    "          for fuzz_target in ocsp_response jwt_svid tls_material; do\n"
-    '            echo "Fuzz smoke target: ${fuzz_target}"\n'
-    '            cargo fuzz run --codegen-units 16 "$fuzz_target" -- \\\n'
-    "              -runs=512 \\\n"
-    "              -max_total_time=8 \\\n"
-    "              -max_len=65536 \\\n"
-    "              -timeout=2 \\\n"
-    "              -rss_limit_mb=1024\n"
-    "          done\n"
-)
-
-CI_FUZZ_SMOKE_BUDGET_TEXTS = (
-    CI_FUZZ_SMOKE_BOUNDED_BUDGET,
-    CI_FUZZ_SMOKE_PARSER_BUDGET,
-    CI_FUZZ_SMOKE_DATAGRAM_BUDGET,
-)
-
 # Adopting the byte-frozen job above is only half of the gate: a lane nothing
 # observes is not a gate at all, so the first adoption must also make
 # `fuzz-smoke` a required input of the `test` aggregate. That aggregate is read
@@ -3407,7 +3320,7 @@ FUZZ_WORKFLOW = r"""name: Fuzz
 #     non-regular object, then size- and count-bounded BEFORE upload, uploaded
 #     from one fixed path, and expired quickly;
 #   * the rust-cache entry holds only the Cargo registry and git checkouts
-#     (`cache-targets: "false"`), matching `fuzz-smoke-main.yml`, so the
+#     (`cache-targets: "false"`), so the
 #     multi-gigabyte sanitizer target directory is never cached;
 #   * all ten targets share one ASan compile inside a single job rather than
 #     ten cold compiles in a matrix, reducing weekly runner-loss exposure and
@@ -3448,8 +3361,8 @@ jobs:
           persist-credentials: false
 
       # The cold AddressSanitizer release compile of the ferrum-edge library is
-      # one rustc process. `fuzz-smoke-main` measured a 15.3 GiB RSS peak and
-      # ~23 GiB of RAM plus swap in use on the 16 GiB RAM hosted runner. Give
+      # one rustc process. Hosted runs on 2026-12-26 used 26 to 29 GiB of RAM
+      # plus swap on the 16 GiB RAM runner (#8255). Give
       # the VM a bounded 16 GiB swap file (on top of the runner's 3 GiB swap)
       # and compile the library once for all ten targets rather than ten times.
       - name: Extend runner swap for sanitizer compilation
@@ -3461,6 +3374,9 @@ jobs:
           sudo chmod 600 /mnt/ferrum-fuzz-swapfile
           sudo mkswap /mnt/ferrum-fuzz-swapfile
           sudo swapon /mnt/ferrum-fuzz-swapfile
+          # Unwritten swap blocks on a snapshot-root host are the suspected
+          # cause of lost runners (#8255). Does nothing on other hosts.
+          bash .github/scripts/prewrite_snapshot_swap.sh
           free -h
           swapon --show
 
@@ -3598,306 +3514,11 @@ jobs:
           retention-days: 7
 """
 
-# The push-to-main sanitizer budget (2026-11-09 test sweep), as a whole-file
-# contract for the same reason as `FUZZ_WORKFLOW`: its triggers, permissions,
-# and concurrency are part of what makes the lane safe. It carries the three
-# `CI_FUZZ_SMOKE_*_BUDGET` texts verbatim, which the adopted `fuzz-smoke`
-# generation no longer does, and `fuzz_budget_placement_errors` requires it
-# beside that generation.
-FUZZ_SANITIZER_SMOKE_WORKFLOW_FILENAME = "fuzz-smoke-main.yml"
-FUZZ_SANITIZER_SMOKE_WORKFLOW = r"""name: Fuzz Sanitizer Smoke
-
-# Push-to-main / manual sanitizer-backed libFuzzer smoke for issue #2461. This
-# file is byte-frozen by the trusted Cross build policy
-# (.github/scripts/verify_cross_build_policy.py, FUZZ_SANITIZER_SMOKE_WORKFLOW):
-# the filename, triggers, permissions, concurrency, action pins, toolchain and
-# cargo-fuzz versions, target list, and every libFuzzer bound below are the
-# whole contract. Once the trusted base carries it, a pull request may neither
-# remove it nor change one byte.
-#
-# Why this is its own workflow (2026-11-09 test sweep). Until then this budget
-# was a push/dispatch-only step of the required `Fuzz Smoke` job in `ci.yml`.
-# Its AddressSanitizer release build took ~47 minutes plus ~8 minutes of serial
-# per-target rebuilds, and every target then reached `-runs=512` in 0-2
-# seconds, so it made `Fuzz Smoke` the critical path of every main CI run by
-# 25-55 minutes (Fuzz Smoke 44-78 min against a next-longest job of 20-30 min
-# over 14 main runs). Main's CI concurrency group is serialized, so that also
-# delayed `Main Latest Image` and left more main commits superseded before
-# their own CI run started. The budget, target list, and bounds are unchanged;
-# only the workflow that hosts them moved. The deterministic property gate
-# stays in `ci.yml` (`Fuzz Smoke`) on every event.
-#
-# Deliberate constraints:
-#   * read-only `contents: read` permissions at both workflow and job level,
-#     and no reference to any repository secret anywhere;
-#   * no `pull_request` or `merge_group` trigger (#3902 and #4238): only the
-#     push to `main` and a no-input manual dispatch can schedule it;
-#   * every push to `main` gets its own run of its own commit. Runs are
-#     serialized (one sanitizer build at a time) and never cancelled:
-#     `queue: max` keeps up to 100 pending runs instead of GitHub's default of
-#     replacing the single pending run, so a commit's green CI never stands in
-#     for a sanitizer run that was silently superseded. The cost is backlog,
-#     not extra work: at the 2026-11 rate (~10 main pushes a day, peaks of 20)
-#     and ~57 minutes a run, a busy day can queue runs for hours;
-#   * every libFuzzer run is bounded in run count, wall time, input length,
-#     per-input timeout, and resident set size;
-#   * the rust-cache entry holds only the Cargo registry and git checkouts
-#     (`cache-targets: "false"`): the sanitizer target directory was the
-#     multi-gigabyte half of the retired 7.2 GB `fuzz-smoke` entry and bought
-#     about three minutes of a 47-minute compile, because the `ferrum-edge`
-#     path dependency and every vendored patch crate rebuild regardless;
-#   * no Cross toolchain, aarch64 target, unpinned tool install, or release
-#     publication path is reachable from this file.
-
-on:
-  push:
-    branches:
-      - main
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: fuzz-sanitizer-smoke-${{ github.ref }}
-  cancel-in-progress: false
-  queue: max
-
-jobs:
-  fuzz-sanitizer-smoke:
-    name: Fuzz sanitizer smoke
-    runs-on: ubuntu-26.04
-    timeout-minutes: 120
-    permissions:
-      contents: read
-    # The repository-root Cargo config selects host linker flags (mold), and a
-    # runner- or user-level rustc-wrapper may select sccache, but this isolated
-    # fuzz job installs neither sccache nor mold. Disable both Cargo wrapper
-    # inputs and inherited rustflags explicitly.
-    env:
-      RUSTC_WRAPPER: ""
-      CARGO_BUILD_RUSTC_WRAPPER: ""
-      RUSTFLAGS: ""
-    steps:
-      - uses: actions/checkout@0000000000000000000000000000000000000000
-        with:
-          persist-credentials: false
-
-      - name: Extend runner swap for sanitizer compilation
-        run: |
-          set -euo pipefail
-          # The observed cold compile reached 14.3 GiB process RSS, less than
-          # 250 MiB available RAM and nearly full 3 GiB swap before shutdown.
-          # Match the existing unit/PKCS11 jobs' bounded 12 GiB extension,
-          # preserving the runner's existing swap and every compiler/test bound.
-          free -h
-          df -h /mnt
-          sudo fallocate -l 12G /mnt/ferrum-fuzz-swapfile
-          sudo chmod 600 /mnt/ferrum-fuzz-swapfile
-          sudo mkswap /mnt/ferrum-fuzz-swapfile
-          sudo swapon /mnt/ferrum-fuzz-swapfile
-          free -h
-          swapon --show
-
-      - name: Install required build dependency
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
-
-      - name: Install pinned nightly toolchain
-        uses: dtolnay/rust-toolchain@0000000000000000000000000000000000000000
-        with:
-          toolchain: nightly-2026-09-30
-
-      - uses: Swatinem/rust-cache@0000000000000000000000000000000000000000
-        with:
-          workspaces: fuzz -> target
-          shared-key: fuzz-sanitizer-smoke
-          cache-targets: "false"
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-
-      - name: Install pinned cargo-fuzz
-        run: cargo install cargo-fuzz --locked --version 0.13.1
-
-      - name: Run bounded libFuzzer smoke budget
-        # A probabilistic DISCOVERY run, not a verdict on one diff (#4238), so
-        # it is not a required check. The scheduled `fuzz.yml` lane fuzzes
-        # every target for 300 s; this one replays each corpus plus a few
-        # hundred mutations under AddressSanitizer on every merged change.
-        working-directory: fuzz
-        run: |
-          set -euo pipefail
-
-          sanitizer_started=$SECONDS
-          # Logs and annotations are best effort: hard runner loss can prevent
-          # either upload. Send a few pressure transitions to the live timeline
-          # as well as the full log, without granting this process API access.
-          python3 -u - <<'PYRES' &
-          import json
-          import os
-          import time
-          from pathlib import Path
-
-
-          def counters(path, names=None):
-              try:
-                  text = Path(path).read_text()[:8192]
-              except (OSError, UnicodeError):
-                  return None
-              result = {}
-              for line in text.splitlines():
-                  parts = line.replace(":", " ").split()
-                  if len(parts) >= 2 and (names is None or parts[0] in names):
-                      try:
-                          result[parts[0]] = int(parts[1])
-                      except ValueError:
-                          continue
-              return result
-
-
-          def scalar(path):
-              try:
-                  value = Path(path).read_text()[:64].strip()
-                  return int(value) if value.isdecimal() else value
-              except (OSError, UnicodeError):
-                  return None
-
-
-          started = time.monotonic()
-          reported_notices = set()
-          initial_oom = None
-          for sample_index in range(240):
-              rss_sum = 0
-              rss_max = 0
-              process_count = 0
-              scan_truncated = False
-              try:
-                  with os.scandir("/proc") as entries:
-                      for entry in entries:
-                          if not entry.name.isdecimal():
-                              continue
-                          if process_count == 1024:
-                              scan_truncated = True
-                              break
-                          process_count += 1
-                          values = counters(entry.path + "/status", {"VmRSS"})
-                          rss = values.get("VmRSS", 0) if values is not None else 0
-                          rss_sum += rss
-                          rss_max = max(rss_max, rss)
-              except OSError:
-                  scan_truncated = True
-              snapshot = {
-                  "sample": sample_index,
-                  "elapsed_seconds": round(time.monotonic() - started, 3),
-                  "host_memory_kib": counters("/proc/meminfo", {
-                      "MemTotal", "MemAvailable", "SwapTotal", "SwapFree", "Dirty"
-                  }),
-                  "host_swap_pages": counters("/proc/vmstat", {"pswpin", "pswpout"}),
-                  "root_cgroup_memory_current_bytes": scalar("/sys/fs/cgroup/memory.current"),
-                  "root_cgroup_memory_max": scalar("/sys/fs/cgroup/memory.max"),
-                  "root_cgroup_memory_events": counters("/sys/fs/cgroup/memory.events"),
-                  "process_count_scanned": process_count,
-                  "process_scan_truncated": scan_truncated,
-                  "process_rss_sum_kib": rss_sum,
-                  "largest_process_rss_kib": rss_max,
-              }
-              print("Fuzz build resources: " + json.dumps(snapshot, sort_keys=True), flush=True)
-              # At most nine distinct reasons, each emitted once. Group simultaneous
-              # transitions to stay below the runner's ten-notice limit per step.
-              reasons = {"initial"} if sample_index == 0 else set()
-              memory = snapshot["host_memory_kib"] or {}
-              total = memory.get("MemTotal", 0)
-              available = memory.get("MemAvailable")
-              if total > 0 and available is not None:
-                  for percent in (75, 50, 25, 10, 5):
-                      if available * 100 <= total * percent:
-                          reasons.add(f"available-memory-at-most-{percent}-percent")
-              swap_total = memory.get("SwapTotal", 0)
-              swap_free = memory.get("SwapFree")
-              if swap_total > 0 and swap_free is not None:
-                  for percent in (25, 5):
-                      if swap_free * 100 <= swap_total * percent:
-                          reasons.add(f"free-swap-at-most-{percent}-percent")
-              events = snapshot["root_cgroup_memory_events"] or {}
-              oom = {name: events[name] for name in ("oom", "oom_kill") if name in events}
-              if initial_oom is None and oom:
-                  initial_oom = oom
-              if initial_oom and any(oom.get(name, value) > value
-                                     for name, value in initial_oom.items()):
-                  reasons.add("root-cgroup-oom-counter-increased")
-              new_reasons = reasons - reported_notices
-              if new_reasons:
-                  notice = {
-                      "reasons": sorted(new_reasons),
-                      "sample": sample_index,
-                      "elapsed_seconds": snapshot["elapsed_seconds"],
-                      "host_memory_kib": memory,
-                      "host_swap_pages": snapshot["host_swap_pages"],
-                      "root_cgroup_oom_counters": oom,
-                      "largest_process_rss_kib": rss_max,
-                  }
-                  message = json.dumps(notice, sort_keys=True)
-                  message = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-                  print("::notice title=Fuzz build resource snapshot::" + message, flush=True)
-                  reported_notices.update(new_reasons)
-              remaining = 7200.0 - (time.monotonic() - started)
-              if remaining <= 0:
-                  break
-              time.sleep(min(30.0, remaining))
-          PYRES
-          fuzz_resource_pid=$!
-          stop_fuzz_resource_observer() {
-            local original_status=$?
-            trap - EXIT
-            if ! kill -0 "$fuzz_resource_pid" 2>/dev/null; then
-              echo "::warning::fuzz resource observer ended before the sanitizer step"
-            fi
-            kill "$fuzz_resource_pid" 2>/dev/null || true
-            wait "$fuzz_resource_pid" 2>/dev/null || true
-            exit "$original_status"
-          }
-          trap stop_fuzz_resource_observer EXIT
-
-          for fuzz_target in traceparent config_decode proxy_protocol mesh_udp_frame k8s_crd plugin_config; do
-            echo "Fuzz smoke target: ${fuzz_target}"
-            cargo fuzz run --codegen-units 16 "$fuzz_target" -- \
-              -runs=512 \
-              -max_total_time=8 \
-              -max_len=4096 \
-              -timeout=2 \
-              -rss_limit_mb=1024
-          done
-
-          for fuzz_target in ocsp_response jwt_svid tls_material; do
-            echo "Fuzz smoke target: ${fuzz_target}"
-            cargo fuzz run --codegen-units 16 "$fuzz_target" -- \
-              -runs=512 \
-              -max_total_time=8 \
-              -max_len=65536 \
-              -timeout=2 \
-              -rss_limit_mb=1024
-          done
-
-          echo "Fuzz smoke target: datagram_client_address"
-          cargo fuzz run --codegen-units 16 datagram_client_address -- \
-            -runs=512 \
-            -max_total_time=8 \
-            -max_len=65536 \
-            -timeout=2 \
-            -rss_limit_mb=1024
-          echo "Fuzz sanitizer lane seconds: $((SECONDS - sanitizer_started))"
-"""
-
 # Every whole-file fuzz contract, by workflow filename, with the label each
 # refusal uses. A file named here is decided by byte equality before any
 # Cross-surface scan or generation transition is consulted.
 FROZEN_FUZZ_WORKFLOWS: dict[str, tuple[str, str]] = {
     FUZZ_WORKFLOW_FILENAME: (FUZZ_WORKFLOW, "scheduled fuzz lane"),
-    FUZZ_SANITIZER_SMOKE_WORKFLOW_FILENAME: (
-        FUZZ_SANITIZER_SMOKE_WORKFLOW,
-        "push-to-main fuzz sanitizer smoke",
-    ),
 }
 
 # Only the repository-root Cargo configuration is validated by this policy
@@ -12417,24 +12038,22 @@ def frozen_fuzz_workflow_errors(
     ]
 
 
-def fuzz_budget_placement_errors(
+def scheduled_fuzz_lane_errors(
     workflows: dict[str, str],
     source: str,
 ) -> list[str]:
-    """Keep the push-to-main libFuzzer budget scheduled across the move.
+    """Require the scheduled sanitizer lane beside the property-only gate.
 
-    The adopted `fuzz-smoke` generation no longer carries the bounded budget;
-    `FUZZ_SANITIZER_SMOKE_WORKFLOW` does. Both are individually frozen, so the
-    only way the budget could fall out of the schedule is for a revision to
-    adopt the property-only generation without the workflow beside it. This
-    refuses exactly that pair. A collection without `ci.yml` (a scanner
-    fixture), or whose `fuzz-smoke` job is absent or unadmitted (reported by
-    `admitted_fuzz_smoke_errors`), or that still carries the budget in the
-    job, is left to the other checks.
+    No `fuzz-smoke` generation runs libFuzzer, so `fuzz.yml` is the only
+    sanitizer lane, and a collection that carries the job without it has none.
+    Its content is decided by `frozen_fuzz_workflow_errors`. A collection
+    without `ci.yml` (a scanner fixture), or whose `fuzz-smoke` job is absent or
+    unadmitted (reported by `admitted_fuzz_smoke_errors`), is left to the other
+    checks.
     """
 
     ci_contents = workflows.get("ci.yml")
-    if ci_contents is None:
+    if ci_contents is None or FUZZ_WORKFLOW_FILENAME in workflows:
         return []
     located = f"{source}/ci.yml"
     block, failures = extract_job_block(
@@ -12445,21 +12064,10 @@ def fuzz_budget_placement_errors(
     )
     if failures or admitted_fuzz_smoke_generation(block) is None:
         return []
-    assert block is not None
-    if all(block.count(budget) == 1 for budget in CI_FUZZ_SMOKE_BUDGET_TEXTS):
-        return []
-    sanitizer = workflows.get(FUZZ_SANITIZER_SMOKE_WORKFLOW_FILENAME)
-    if (
-        sanitizer is not None
-        and normalize_action_pins(sanitizer) == FUZZ_SANITIZER_SMOKE_WORKFLOW
-    ):
-        return []
     return [
-        f"{located} carries a {CI_FUZZ_SMOKE_JOB_NAME!r} generation without the "
-        "bounded libFuzzer budget, so "
-        f"{source}/{FUZZ_SANITIZER_SMOKE_WORKFLOW_FILENAME} must be present and "
-        "byte-identical to its frozen contract; the push-to-main budget may move, "
-        "never disappear"
+        f"{located} carries the property-only {CI_FUZZ_SMOKE_JOB_NAME!r} job, so "
+        f"{source}/{FUZZ_WORKFLOW_FILENAME}, the only sanitizer lane, must be "
+        "present"
     ]
 
 
@@ -12710,7 +12318,7 @@ def validate_workflow_collection(
         *live_suite_relevance_errors(workflows, source),
         *node_waypoint_relevance_errors(workflows, source),
         *required_check_name_ownership_errors(workflows, source),
-        *fuzz_budget_placement_errors(workflows, source),
+        *scheduled_fuzz_lane_errors(workflows, source),
         *scan_workflow_collection_cross_surfaces(workflows, source),
     ]
 
@@ -13163,7 +12771,7 @@ def compare_pr_workflow_collection(
             proposed_workflows,
             f"proposed {source}",
         ),
-        *fuzz_budget_placement_errors(proposed_workflows, f"proposed {source}"),
+        *scheduled_fuzz_lane_errors(proposed_workflows, f"proposed {source}"),
         *scan_pr_workflow_collection_cross_surfaces(
             merge_base_workflows,
             proposed_workflows,
@@ -28790,7 +28398,6 @@ pre_build = []
             for generation, admitted in enumerate(CI_FUZZ_SMOKE_JOB_GENERATIONS)
         ),
         ("scheduled fuzz lane", FUZZ_WORKFLOW),
-        ("push-to-main fuzz sanitizer smoke", FUZZ_SANITIZER_SMOKE_WORKFLOW),
     ):
         if TARGET in admitted_text:
             failures.append(
@@ -28806,103 +28413,15 @@ pre_build = []
             failures.append(
                 f"the admitted {admitted_label} requests write permission"
             )
-    # Wherever the push-to-main budget runs, it runs at exactly these bounds. A
-    # generation that moved the lane must not also have relaxed it. Its host is
-    # a `fuzz-smoke` generation that still carries it (the retired end) or the
-    # frozen sanitizer workflow (beside the adopted end); a host carries every
-    # budget text exactly once. The seventh target runs at its own documented
-    # 64 KiB ceiling (#4442) and the parser targets in their own 64 KiB loop
-    # (#6584); freezing each invocation is what stops a later revision from
-    # dropping a target back out of the budget or re-bounding it to the loop's
-    # generic 4 KiB ceiling.
-    fuzz_budget_hosts = (
-        *(
-            (f"fuzz-smoke generation {generation}", admitted)
-            for generation, admitted in enumerate(CI_FUZZ_SMOKE_JOB_GENERATIONS)
-            if any(budget in admitted for budget in CI_FUZZ_SMOKE_BUDGET_TEXTS)
-            or "cargo fuzz run" in admitted
-        ),
-        ("push-to-main fuzz sanitizer smoke", FUZZ_SANITIZER_SMOKE_WORKFLOW),
-    )
-    for host_label, host_text in fuzz_budget_hosts:
-        for budget_label, budget in (
-            ("bounded six-target libFuzzer budget", CI_FUZZ_SMOKE_BOUNDED_BUDGET),
-            (
-                "bounded datagram_client_address invocation",
-                CI_FUZZ_SMOKE_DATAGRAM_BUDGET,
-            ),
-            (
-                "bounded ocsp_response/jwt_svid/tls_material loop",
-                CI_FUZZ_SMOKE_PARSER_BUDGET,
-            ),
-        ):
-            if host_text.count(budget) != 1:
-                failures.append(
-                    f"the admitted {host_label} does not carry the {budget_label} "
-                    "exactly once"
-                )
-        if host_text.count("cargo fuzz run") != 3:
-            failures.append(
-                f"the admitted {host_label} runs libFuzzer outside its three "
-                "frozen budget invocations"
-            )
-    if "cargo fuzz" in CI_FUZZ_SMOKE_JOB or any(
-        budget in CI_FUZZ_SMOKE_JOB for budget in CI_FUZZ_SMOKE_BUDGET_TEXTS
-    ):
+    if any("cargo fuzz" in admitted for admitted in CI_FUZZ_SMOKE_JOB_GENERATIONS):
         failures.append(
-            "the adopted fuzz-smoke generation still runs libFuzzer; its "
-            "push-to-main budget belongs to FUZZ_SANITIZER_SMOKE_WORKFLOW"
+            "an admitted fuzz-smoke generation runs libFuzzer; the sanitizer "
+            "build belongs to FUZZ_WORKFLOW, outside the required gate"
         )
-    # Only a transition that moves the budget out of the job (#7099's shape)
-    # must keep it whole in its retired end. A transition between two
-    # property-gate-only generations (#7398's swap step) retires no budget, so
-    # it has nothing to carry; `fuzz_budget_hosts` above still holds every
-    # host that does run libFuzzer to the frozen bounds.
-    retired_budget_hosts = [
-        admitted
-        for admitted in CI_FUZZ_SMOKE_JOB_GENERATIONS[:-1]
-        if "cargo fuzz" in admitted
-    ]
-    if retired_budget_hosts and not any(
-        all(admitted.count(budget) == 1 for budget in CI_FUZZ_SMOKE_BUDGET_TEXTS)
-        for admitted in retired_budget_hosts
-    ):
-        failures.append(
-            "the retired fuzz-smoke generation of the open transition no longer "
-            "carries the push-to-main budget it is retiring"
-        )
-    if "-max_len=65536" not in CI_FUZZ_SMOKE_DATAGRAM_BUDGET:
-        failures.append(
-            "the datagram_client_address smoke invocation no longer reaches the "
-            "target's documented 64 KiB input budget"
-        )
-    for shared_bound in (
-        "-runs=512",
-        "-max_total_time=8",
-        "-timeout=2",
-        "-rss_limit_mb=1024",
-    ):
-        if shared_bound not in CI_FUZZ_SMOKE_DATAGRAM_BUDGET:
-            failures.append(
-                "the datagram_client_address smoke invocation relaxes "
-                f"{shared_bound}, which the six-target loop still enforces"
-            )
-    if "-max_len=65536" not in CI_FUZZ_SMOKE_PARSER_BUDGET:
-        failures.append(
-            "the parser-target smoke loop no longer reaches the "
-            "parsers' size bounds"
-        )
-    for shared_bound in (
-        "-runs=512",
-        "-max_total_time=8",
-        "-timeout=2",
-        "-rss_limit_mb=1024",
-    ):
-        if shared_bound not in CI_FUZZ_SMOKE_PARSER_BUDGET:
-            failures.append(
-                "the parser-target smoke loop relaxes "
-                f"{shared_bound}, which the six-target loop still enforces"
-            )
+    # The push-to-main sanitizer workflow was removed (#8255). A file at its old
+    # path is an ordinary workflow and must not be admitted as a frozen one.
+    if set(FROZEN_FUZZ_WORKFLOWS) != {FUZZ_WORKFLOW_FILENAME}:
+        failures.append("only the scheduled fuzz lane may be a frozen fuzz workflow")
     # No fuzz lane installs a compiler-cache wrapper (the property gate dropped
     # its never-persisted sccache store after 0 measured hits, #7285), so each
     # clears every wrapper input the root Cargo config or runner could set.
@@ -28914,7 +28433,6 @@ pre_build = []
     )
     for admitted_label, admitted_text in (
         ("scheduled fuzz lane", FUZZ_WORKFLOW),
-        ("push-to-main fuzz sanitizer smoke", FUZZ_SANITIZER_SMOKE_WORKFLOW),
         ("adopted fuzz-smoke generation", CI_FUZZ_SMOKE_JOB),
     ):
         if cargo_override_block not in admitted_text:
@@ -28935,18 +28453,14 @@ pre_build = []
             "the adopted fuzz-smoke generation must hold only contents: read and "
             "no remote compiler-cache backend"
         )
-    for admitted_label, admitted_text in (
-        ("adopted fuzz-smoke generation", CI_FUZZ_SMOKE_JOB),
-        ("push-to-main fuzz sanitizer smoke", FUZZ_SANITIZER_SMOKE_WORKFLOW),
-    ):
-        if admitted_text.count(
-            "          save-if: ${{ github.event_name == 'push' && "
-            "github.ref == 'refs/heads/main' }}\n"
-        ) != 1:
-            failures.append(
-                f"the {admitted_label} lets an untrusted ref write the cache "
-                "its build restores"
-            )
+    if CI_FUZZ_SMOKE_JOB.count(
+        "          save-if: ${{ github.event_name == 'push' && "
+        "github.ref == 'refs/heads/main' }}\n"
+    ) != 1:
+        failures.append(
+            "the adopted fuzz-smoke generation lets an untrusted ref write the "
+            "cache its build restores"
+        )
     if CI_FUZZ_SMOKE_JOB.count("          shared-key: fuzz-property-smoke\n") != 1:
         failures.append(
             "the adopted fuzz-smoke generation no longer caches the property "
@@ -28957,38 +28471,11 @@ pre_build = []
             "the adopted fuzz-smoke generation caches full-debuginfo property "
             "artifacts, which re-grows the entry that evicted other lanes"
         )
-    # The budget runs on every push to `main` and on manual dispatch only
-    # (#3902, #4238), serialized, never cancelled, and with every push queued
-    # (`queue: max`) rather than replacing the pending run, and caches no
-    # sanitizer target directory.
-    if (
-        "\non:\n  push:\n    branches:\n      - main\n  workflow_dispatch:\n"
-        "\npermissions:\n  contents: read\n"
-        "\nconcurrency:\n  group: fuzz-sanitizer-smoke-${{ github.ref }}\n"
-        "  cancel-in-progress: false\n  queue: max\n"
-    ) not in FUZZ_SANITIZER_SMOKE_WORKFLOW:
-        failures.append(
-            "the push-to-main fuzz sanitizer smoke no longer carries exactly the "
-            "push-to-main/dispatch trigger, read-only permissions, and "
-            "uncancelled serialized concurrency that queues every push "
-            "(`queue: max`) rather than replacing the pending run"
-        )
-    for barred_trigger in ("pull_request", "merge_group", "schedule"):
-        if barred_trigger in FUZZ_SANITIZER_SMOKE_WORKFLOW.split("\njobs:\n", 1)[0].split("\non:\n", 1)[1]:
-            failures.append(
-                "the push-to-main fuzz sanitizer smoke can be scheduled by "
-                f"{barred_trigger}"
-            )
-    if FUZZ_SANITIZER_SMOKE_WORKFLOW.count('          cache-targets: "false"\n') != 1:
-        failures.append(
-            "the push-to-main fuzz sanitizer smoke caches its sanitizer target "
-            "directory, the multi-gigabyte half of the retired fuzz-smoke entry"
-        )
     for barred_event in ("pull_request", "merge_group"):
         if f"github.event_name != '{barred_event}'" in CI_FUZZ_SMOKE_JOB:
             failures.append(
-                "the adopted fuzz-smoke generation gates the sanitizer budget "
-                f"by excluding {barred_event} rather than by naming the two "
+                "the adopted fuzz-smoke generation gates its property job "
+                f"by excluding {barred_event} rather than by naming the "
                 "events that may run it; an allow-list is the contract (#4238)"
             )
     for admitted_event in (
@@ -29743,6 +29230,58 @@ pre_build = []
         ),
         "unbounded run": ("-max_total_time=300", "-max_total_time=86400"),
         "unbounded rss": ("-rss_limit_mb=2048", "-rss_limit_mb=0"),
+        "unbounded input length": ("-max_len=65536", "-max_len=1048576"),
+        "input length below the 64 KiB parser bounds": (
+            "-max_len=65536",
+            "-max_len=4096",
+        ),
+        "unbounded single input": ("-timeout=5", "-timeout=0"),
+        "missing runner swap": (
+            "          sudo swapon /mnt/ferrum-fuzz-swapfile\n",
+            "",
+        ),
+        "smaller runner swap": (
+            "sudo fallocate -l 16G /mnt/ferrum-fuzz-swapfile",
+            "sudo fallocate -l 12G /mnt/ferrum-fuzz-swapfile",
+        ),
+        "sanitizer target directory cached": (
+            '          cache-targets: "false"\n',
+            "",
+        ),
+        "untrusted cache writes": (
+            "          save-if: ${{ github.event_name == 'schedule' && "
+            "github.ref == 'refs/heads/main' }}\n",
+            "          save-if: true\n",
+        ),
+        "unpinned cargo-fuzz": (
+            "install cargo-fuzz --locked --version 0.13.1",
+            "install cargo-fuzz",
+        ),
+        "mutable toolchain pin": ("nightly-2026-09-30", "nightly"),
+        "failure-tolerant job": (
+            "    timeout-minutes: 180\n",
+            "    timeout-minutes: 180\n    continue-on-error: true\n",
+        ),
+        **{
+            f"{fuzz_target} dropped from the scheduled target list": (
+                f"            {fuzz_target}\n",
+                "",
+            )
+            for fuzz_target in (
+                "traceparent",
+                "config_decode",
+                "proxy_protocol",
+                "mesh_udp_frame",
+                "k8s_crd",
+                "plugin_config",
+                "ocsp_response",
+                "jwt_svid",
+            )
+        },
+        "swap file left unwritten on a snapshot root": (
+            "          bash .github/scripts/prewrite_snapshot_swap.sh\n",
+            "",
+        ),
         "missing protoc setup": (
             "      - name: Install required build dependency\n"
             "        run: |\n"
@@ -29823,210 +29362,44 @@ pre_build = []
                 f"a {tamper_name} scheduled fuzz workflow was not rejected"
             )
 
-    # The push-to-main sanitizer smoke: whole-file frozen, removal refused once
-    # adopted, and required beside the adopted `fuzz-smoke` generation.
-    sanitizer_name = FUZZ_SANITIZER_SMOKE_WORKFLOW_FILENAME
-    if frozen_fuzz_workflow_errors(
-        FUZZ_SANITIZER_SMOKE_WORKFLOW,
-        f"self-test/{sanitizer_name}",
-        sanitizer_name,
-    ):
-        failures.append("the admitted push-to-main fuzz sanitizer contract was rejected")
-    if not frozen_fuzz_workflow_errors(
-        FUZZ_WORKFLOW,
-        f"self-test/{sanitizer_name}",
-        sanitizer_name,
-    ):
-        failures.append(
-            "the scheduled fuzz lane was accepted as the push-to-main sanitizer "
-            "smoke contract"
-        )
-    sanitizer_removal = compare_pr_workflow_collection(
-        {sanitizer_name: FUZZ_SANITIZER_SMOKE_WORKFLOW, **relevance_workflows},
-        relevance_workflows,
-        "self-test workflows",
-    )
-    if not any(
-        "cannot remove the push-to-main fuzz sanitizer smoke" in error
-        for error in sanitizer_removal
-    ):
-        failures.append(
-            "removal of an adopted push-to-main fuzz sanitizer smoke was not rejected"
-        )
-    sanitizer_adoption = compare_pr_workflow_collection(
-        relevance_workflows,
-        {sanitizer_name: FUZZ_SANITIZER_SMOKE_WORKFLOW, **relevance_workflows},
-        "self-test workflows",
-    )
-    if any("fuzz sanitizer smoke" in error for error in sanitizer_adoption):
-        failures.append(
-            "initial adoption of the push-to-main fuzz sanitizer smoke was rejected"
-        )
-    sanitizer_tampering: dict[str, tuple[str, str]] = {
-        "pull-request trigger": (
-            "  workflow_dispatch:\n",
-            "  workflow_dispatch:\n  pull_request:\n",
-        ),
-        "merge-queue trigger": (
-            "  workflow_dispatch:\n",
-            "  workflow_dispatch:\n  merge_group:\n",
-        ),
-        "budget dropped from the push to main": (
-            "on:\n  push:\n    branches:\n      - main\n  workflow_dispatch:\n",
-            "on:\n  workflow_dispatch:\n",
-        ),
-        "caller-chosen budget": (
-            "  workflow_dispatch:\n",
-            "  workflow_dispatch:\n    inputs:\n      budget:\n        default: '1'\n",
-        ),
-        "cancelled in-flight run": (
-            "  cancel-in-progress: false\n",
-            "  cancel-in-progress: true\n",
-        ),
-        # Without `queue: max` GitHub replaces the single pending run, so a
-        # push whose CI is green could skip its own sanitizer run entirely.
-        "superseded pending run": (
-            "  cancel-in-progress: false\n  queue: max\n",
-            "  cancel-in-progress: false\n",
-        ),
-        "per-ref pending run replaced by a single queue": (
-            "  queue: max\n",
-            "  queue: single\n",
-        ),
-        "write permission": (
-            "permissions:\n  contents: read\n",
-            "permissions:\n  contents: write\n",
-        ),
-        "secret exposure": (
-            '      RUSTFLAGS: ""\n',
-            '      RUSTFLAGS: ""\n      TOKEN: ${{ secrets.GITHUB_TOKEN }}\n',
-        ),
-        "sanitizer target directory cached": (
-            '          cache-targets: "false"\n',
-            "",
-        ),
-        "untrusted cache writes": (
-            "          save-if: ${{ github.event_name == 'push' && "
-            "github.ref == 'refs/heads/main' }}\n",
-            "          save-if: true\n",
-        ),
-        "missing runner swap": (
-            "          sudo swapon /mnt/ferrum-fuzz-swapfile\n",
-            "",
-        ),
-        "reduced compilation parallelism": ("--codegen-units 16", "--codegen-units 1"),
-        "widened libFuzzer budget": ("-max_total_time=8", "-max_total_time=800"),
-        "unbounded input length": ("-max_len=4096", "-max_len=1048576"),
-        "unpinned cargo-fuzz": (
-            "install cargo-fuzz --locked --version 0.13.1",
-            "install cargo-fuzz",
-        ),
-        "mutable toolchain pin": ("nightly-2026-09-30", "nightly"),
-        "repository-supplied script": (
-            'cargo fuzz run --codegen-units 16 "$fuzz_target" -- \\',
-            'bash scripts/fuzz_smoke.sh --codegen-units 16 "$fuzz_target" -- \\',
-        ),
-        "mutable action ref": (
-            "actions/checkout@0000000000000000000000000000000000000000",
-            "actions/checkout@v6",
-        ),
-        "local action substitution": (
-            "uses: Swatinem/rust-cache@0000000000000000000000000000000000000000",
-            "uses: ./.github/actions/fuzz-cache",
-        ),
-        "untrusted interpolation": (
-            "for fuzz_target in traceparent",
-            "for fuzz_target in ${{ github.event.head_commit.message }} traceparent",
-        ),
-        "failure-tolerant job": (
-            "    timeout-minutes: 120\n",
-            "    timeout-minutes: 120\n    continue-on-error: true\n",
-        ),
-        # Issue #4442 and #6584 on the surface that now hosts the budget.
-        "datagram target dropped from the smoke budget": (
-            "cargo fuzz run --codegen-units 16 datagram_client_address --",
-            "",
-        ),
-        "datagram target re-bounded to the generic smoke ceiling": (
-            "            -max_len=65536 \\\n",
-            "            -max_len=4096 \\\n",
-        ),
-        "datagram target substituted for one already covered": (
-            "fuzz run --codegen-units 16 datagram_client_address -- \\",
-            "fuzz run --codegen-units 16 proxy_protocol -- \\",
-        ),
-        "parser target dropped from the smoke budget": (
-            "          for fuzz_target in ocsp_response jwt_svid tls_material; do\n",
-            "          for fuzz_target in ocsp_response jwt_svid; do\n",
-        ),
-        "parser targets re-bounded to the generic smoke ceiling": (
-            "              -max_len=65536 \\\n",
-            "              -max_len=4096 \\\n",
-        ),
-    }
-    for tamper_name, (original, replacement) in sanitizer_tampering.items():
-        tampered = FUZZ_SANITIZER_SMOKE_WORKFLOW.replace(original, replacement)
-        if tampered == FUZZ_SANITIZER_SMOKE_WORKFLOW:
-            failures.append(
-                f"the {tamper_name} fuzz sanitizer smoke self-test mutation is stale"
-            )
-            continue
-        if not frozen_fuzz_workflow_errors(
-            tampered,
-            f"self-test/{sanitizer_name}",
-            sanitizer_name,
-        ):
-            failures.append(
-                f"a {tamper_name} push-to-main fuzz sanitizer smoke was not rejected"
-            )
-
-    # Budget placement: the property-only generation needs the sanitizer smoke
-    # beside it; a generation that still hosts the budget does not.
+    # The property-only gate needs the scheduled sanitizer lane beside it.
     for generation, generation_workflow in enumerate(fuzz_generation_workflows):
-        hosts_budget = all(
-            generation_workflow.count(budget) == 1
-            for budget in CI_FUZZ_SMOKE_BUDGET_TEXTS
-        )
-        alone = fuzz_budget_placement_errors(
-            {"ci.yml": generation_workflow},
-            "self-test workflows",
-        )
-        if hosts_budget and alone:
-            failures.append(
-                f"fuzz-smoke generation {generation}, which hosts the budget, was "
-                "refused without the sanitizer smoke"
-            )
-        if not hosts_budget and not alone:
+        if not scheduled_fuzz_lane_errors(
+            {"ci.yml": generation_workflow}, "self-test workflows"
+        ):
             failures.append(
                 f"fuzz-smoke generation {generation} was accepted without the "
-                "push-to-main sanitizer smoke that hosts its budget"
+                "scheduled fuzz lane"
             )
-        if fuzz_budget_placement_errors(
+        if scheduled_fuzz_lane_errors(
             {
                 "ci.yml": generation_workflow,
-                sanitizer_name: FUZZ_SANITIZER_SMOKE_WORKFLOW,
+                FUZZ_WORKFLOW_FILENAME: FUZZ_WORKFLOW,
             },
             "self-test workflows",
         ):
             failures.append(
-                f"fuzz-smoke generation {generation} beside the frozen sanitizer "
-                "smoke was refused"
+                f"fuzz-smoke generation {generation} beside the scheduled fuzz "
+                "lane was refused"
             )
-        if not hosts_budget and not fuzz_budget_placement_errors(
-            {
-                "ci.yml": generation_workflow,
-                sanitizer_name: FUZZ_SANITIZER_SMOKE_WORKFLOW.replace(
-                    "-max_total_time=8", "-max_total_time=1"
-                ),
-            },
-            "self-test workflows",
-        ):
+    if scheduled_fuzz_lane_errors({}, "self-test workflows"):
+        failures.append("the scheduled fuzz lane rule refused a collection without ci.yml")
+    # Both production entry points must apply the rule, not only the helper.
+    gate_alone = {"ci.yml": fuzz_generation_workflows[-1]}
+    for entry_point, entry_errors in (
+        ("validation", validate_workflow_collection(gate_alone, "self-test workflows")),
+        (
+            "comparison",
+            compare_pr_workflow_collection(
+                gate_alone, gate_alone, "self-test workflows"
+            ),
+        ),
+    ):
+        if not any("the only sanitizer lane" in error for error in entry_errors):
             failures.append(
-                f"fuzz-smoke generation {generation} was accepted beside a "
-                "tampered sanitizer smoke"
+                f"workflow-collection {entry_point} accepted the property-only "
+                "gate without the scheduled fuzz lane"
             )
-    if fuzz_budget_placement_errors({}, "self-test workflows"):
-        failures.append("budget placement refused a collection without ci.yml")
 
     # ------------------------------------------------------------------
     # Nested Cargo configuration
