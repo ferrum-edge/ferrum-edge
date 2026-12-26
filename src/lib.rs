@@ -5329,6 +5329,14 @@ pub mod _test_support {
         plugin.expiry_index_matches_cache_for_tests()
     }
 
+    /// Takeovers of an expired local entry that reached the accounting lock.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_takeover_attempts_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+    ) -> usize {
+        plugin.takeover_attempts_for_tests()
+    }
+
     /// Local entries expiry cleanup has looked up since construction.
     #[cfg(feature = "test-support")]
     pub fn request_deduplication_cleanup_visits_for_test(

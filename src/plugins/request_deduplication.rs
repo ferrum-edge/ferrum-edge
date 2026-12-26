@@ -1138,6 +1138,9 @@ pub(crate) struct RequestDeduplicationLocalState {
     /// `CLEANUP_INTERVAL_SECS`. Initialized to `CLEANUP_NEVER` so the first
     /// applicable request runs one.
     last_cleanup: AtomicU64,
+    /// Takeovers of an expired entry that reached the accounting lock.
+    #[cfg(feature = "test-support")]
+    takeover_attempts: AtomicUsize,
     /// Local entries cleanup has looked up since construction.
     #[cfg(feature = "test-support")]
     cleanup_visits: AtomicUsize,
@@ -1165,6 +1168,8 @@ impl RequestDeduplicationLocalState {
             accounting_lock: Mutex::new(()),
             eviction_lock: Mutex::new(()),
             last_cleanup: AtomicU64::new(CLEANUP_NEVER),
+            #[cfg(feature = "test-support")]
+            takeover_attempts: AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
             cleanup_visits: AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
@@ -1832,6 +1837,11 @@ impl RequestDeduplication {
     }
 
     #[cfg(feature = "test-support")]
+    pub(crate) fn takeover_attempts_for_tests(&self) -> usize {
+        self.local.takeover_attempts.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "test-support")]
     pub(crate) fn cleanup_visits_for_tests(&self) -> usize {
         self.local.cleanup_visits.load(Ordering::Relaxed)
     }
@@ -2338,6 +2348,8 @@ impl RequestDeduplication {
         fingerprint: &str,
         owner_token: &str,
     ) -> LocalDeduplicationAction {
+        #[cfg(feature = "test-support")]
+        self.local.takeover_attempts.fetch_add(1, Ordering::SeqCst);
         let _guard = self.accounting_guard();
         // Read under the guard: the wait for it must not shorten the lease.
         let now = Instant::now();
