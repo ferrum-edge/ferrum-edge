@@ -932,6 +932,12 @@ pub mod _test_support {
         crate::admin::restore_envelope_field_names_for_test()
     }
 
+    /// The statement the admin list revision runs on SQL for this many resource
+    /// types, with `?` placeholders.
+    pub fn newest_config_changes_sql_for_test(resource_types: usize) -> String {
+        crate::config::db_loader::newest_config_changes_sql(resource_types)
+    }
+
     /// The `500` body of a restore aborted by an undecodable stored resource,
     /// built by the function the restore handler answers with.
     pub fn restore_data_integrity_body_for_test(

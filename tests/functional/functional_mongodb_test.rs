@@ -4955,6 +4955,19 @@ async fn test_mongodb_collection_revision_seeks_each_resource_type() {
                 keys < 100,
                 "{types:?}: examined {keys} index keys: {operation}"
             );
+            // A collection scan examines no keys but every document.
+            let documents = profiled_count(operation, "docsExamined");
+            assert!(
+                documents < 100,
+                "{types:?}: examined {documents} documents: {operation}"
+            );
+            let plan = operation.get_str("planSummary").expect("planSummary");
+            assert!(plan.contains("IXSCAN"), "{types:?}: {plan}");
+        }
+        // Types whose newest change is old need the index on the type.
+        if expected <= 2 {
+            let plan = operations[0].get_str("planSummary").expect("planSummary");
+            assert!(plan.contains("resource_type: 1"), "{types:?}: {plan}");
         }
     }
 
