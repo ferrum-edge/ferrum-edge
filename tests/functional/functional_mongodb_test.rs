@@ -4770,6 +4770,62 @@ fn profiled_count(entry: &Document, field: &str) -> i64 {
     }
 }
 
+/// A stored document that cannot be decoded stops the rollback snapshot of a
+/// restore. The error carries what the restore answer names as fields.
+#[tokio::test]
+#[ignore = "requires a live MongoDB server"]
+async fn test_mongodb_restore_snapshot_error_names_the_undecodable_document() {
+    use ferrum_edge::_test_support::restore_data_integrity_body_for_test;
+    use ferrum_edge::config::db_backend::{DatabaseBackend, SnapshotDataIntegrityError};
+
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    let (store, observer) = expected_ids_mongo_store(&url, None).await;
+    let proxies = observer.collection::<Document>("proxies");
+    for (document, text, detail) in [
+        (
+            doc! { "_id": "ferrum:broken", "id": "broken", "namespace": "ferrum", "hosts": 7 },
+            r#"data-integrity failure decoding proxy resource "ferrum:broken""#,
+            json!({"resource_type": "proxy", "resource_id": "ferrum:broken"}),
+        ),
+        // A document whose `_id` is not text has no id to report.
+        (
+            doc! { "_id": 7, "id": "broken", "namespace": "ferrum", "hosts": 7 },
+            "data-integrity failure decoding proxy resource (id unavailable)",
+            json!({"resource_type": "proxy"}),
+        ),
+    ] {
+        proxies
+            .insert_one(document)
+            .await
+            .expect("insert an undecodable proxy");
+        let error = store
+            .load_namespace_snapshot("ferrum")
+            .await
+            .expect_err("an undecodable document must stop the snapshot");
+        let body = restore_data_integrity_body_for_test(
+            error
+                .downcast_ref::<SnapshotDataIntegrityError>()
+                .expect("a data-integrity error"),
+        );
+        assert_eq!(body["restore_errors"], json!([text]));
+        assert_eq!(body["restore_error_details"], json!([detail]));
+        proxies
+            .delete_many(doc! {})
+            .await
+            .expect("remove the undecodable proxy");
+    }
+
+    observer.drop().await.expect("drop per-run database");
+}
+
 /// The admin list revision seeks the newest change of each resource type. It
 /// must not walk back over the changes of other types.
 #[tokio::test]

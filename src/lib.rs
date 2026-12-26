@@ -932,6 +932,14 @@ pub mod _test_support {
         crate::admin::restore_envelope_field_names_for_test()
     }
 
+    /// The `500` body of a restore aborted by an undecodable stored resource,
+    /// built by the function the restore handler answers with.
+    pub fn restore_data_integrity_body_for_test(
+        integrity_error: &crate::config::db_backend::SnapshotDataIntegrityError,
+    ) -> serde_json::Value {
+        crate::admin::restore_data_integrity_body_for_test(integrity_error)
+    }
+
     /// Whether the closed `POST /batch` envelope admits `body` (issue #5565).
     ///
     /// Same object-only parse the batch handler maps to `400` with

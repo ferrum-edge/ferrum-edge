@@ -23094,3 +23094,81 @@ fn restore_503_schema_accepts_unknown_clear_outcome_bodies() {
         "/restore 503 schema must reject unknown rollback enum value"
     );
 }
+
+/// The `500` a restore answers when a stored resource cannot be decoded names
+/// the resource as fields beside the text, and nothing else of the failure. The
+/// published schema accepts exactly that shape.
+#[test]
+fn restore_500_data_integrity_body_names_the_resource_as_fields() {
+    use ferrum_edge::_test_support::restore_data_integrity_body_for_test;
+    use ferrum_edge::config::db_backend::SnapshotDataIntegrityError;
+
+    const ERROR: &str = "Restore aborted: the prior configuration contains a data-integrity error and could not be snapshotted for rollback. Existing config was NOT deleted; repair the identified stored resource before retrying.";
+
+    let spec: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
+    let mut combined = spec
+        .pointer("/paths/~1restore/post/responses/500/content/application~1json/schema")
+        .and_then(serde_json::Value::as_object)
+        .expect("/restore 500 schema is an object")
+        .clone();
+    combined.insert(
+        "$schema".to_string(),
+        json!("https://json-schema.org/draft/2020-12/schema"),
+    );
+    combined.insert("components".to_string(), spec["components"].clone());
+    let validator = jsonschema::draft202012::options()
+        .build(&serde_json::Value::Object(combined))
+        .expect("/restore 500 schema compiles");
+
+    for (resource_id, text, detail) in [
+        (
+            Some("proxy-123"),
+            r#"data-integrity failure decoding proxy resource "proxy-123""#,
+            json!({"resource_type": "proxy", "resource_id": "proxy-123"}),
+        ),
+        // The text quotes the id as Rust prints it; the field holds it as is.
+        (
+            Some("a\"b\nc"),
+            r#"data-integrity failure decoding proxy resource "a\"b\nc""#,
+            json!({"resource_type": "proxy", "resource_id": "a\"b\nc"}),
+        ),
+        (
+            None,
+            "data-integrity failure decoding proxy resource (id unavailable)",
+            json!({"resource_type": "proxy"}),
+        ),
+    ] {
+        let body = restore_data_integrity_body_for_test(&SnapshotDataIntegrityError::new(
+            "proxy",
+            resource_id.map(str::to_string),
+            anyhow::anyhow!("invalid hosts column: stored-secret-value"),
+        ));
+        assert_eq!(
+            body,
+            json!({
+                "error": ERROR,
+                "restore_errors": [text],
+                "restore_error_details": [detail],
+                "failure_class": "data_integrity",
+            })
+        );
+        assert!(
+            validator.validate(&body).is_ok(),
+            "/restore 500 schema must accept body: {body}"
+        );
+    }
+
+    for details in [
+        json!([]),
+        json!([{"resource_id": "proxy-123"}]),
+        json!([{"resource_type": "proxy", "resource_id": null}]),
+        json!([{"resource_type": "proxy", "reason": "invalid hosts column"}]),
+    ] {
+        let body = json!({"error": ERROR, "restore_error_details": details});
+        assert!(
+            validator.validate(&body).is_err(),
+            "/restore 500 schema must refuse {body}"
+        );
+    }
+}

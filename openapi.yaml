@@ -6160,6 +6160,35 @@ paths:
                     items:
                       type: string
                     description: Persistence or preparation errors that caused the restore to fail
+                  restore_error_details:
+                    type: array
+                    minItems: 1
+                    maxItems: 1
+                    items:
+                      type: object
+                      required: [resource_type]
+                      additionalProperties: false
+                      properties:
+                        resource_type:
+                          type: string
+                          description: >-
+                            Type of the stored resource, as `restore_errors`
+                            prints it, for example `proxy`, `consumer`,
+                            `plugin_config`, `upstream`, `api_spec`,
+                            `gateway_trust_bundle` or `proxy_plugin` (the
+                            association of a proxy with a plugin config).
+                        resource_id:
+                          type: string
+                          description: >-
+                            Id of the stored resource, as `restore_errors`
+                            quotes it. Absent when it is unknown. MongoDB
+                            reports the document `_id`, which is
+                            `<namespace>:<id>` for proxies, consumers, plugin
+                            configs and upstreams.
+                    description: >-
+                      The stored resource that could not be decoded, as fields.
+                      Present only together with `failure_class: data_integrity`.
+                      It carries no decode error and no stored value.
                   rollback:
                     type: string
                     enum: [completed, incomplete, not_needed, unknown_outcome]
@@ -6181,8 +6210,9 @@ paths:
                     description: >-
                       Present on a pre-delete snapshot abort caused by a corrupt
                       or otherwise undecodable stored resource. The existing
-                      configuration was not deleted. `restore_errors` identifies
-                      the resource type/id when safely available.
+                      configuration was not deleted. `restore_error_details`
+                      and `restore_errors` identify the resource type, and the
+                      id when it is known.
                   rollback_errors:
                     type: array
                     items:
