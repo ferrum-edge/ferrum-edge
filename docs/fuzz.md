@@ -202,7 +202,7 @@ processes, so no sample alone proves a rustc OOM; compare the final samples and
 OOM counters with the runner's termination annotation.
 
 Both sanitizer lanes add a bounded swap file under `/mnt` before building
-(12 GiB in `fuzz-smoke-main.yml`, 16 GiB in the scheduled `fuzz.yml`), because the
+(16 GiB), because the
 AddressSanitizer release compile exceeds a 16 GiB RAM + 3 GiB swap runner (the
 2026-10-01 observer sample recorded a 14.6 GiB rustc RSS peak; 2026-12-13 reached
 15.3 GiB RSS plus 7.7 GiB active swap). Both then run

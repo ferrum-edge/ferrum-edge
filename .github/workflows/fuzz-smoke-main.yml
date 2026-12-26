@@ -81,11 +81,12 @@ jobs:
           set -euo pipefail
           # The observed cold compile reached 14.3 GiB process RSS, less than
           # 250 MiB available RAM and nearly full 3 GiB swap before shutdown.
-          # Match the existing unit/PKCS11 jobs' bounded 12 GiB extension,
-          # preserving the runner's existing swap and every compiler/test bound.
+          # A 12 GiB file left 0.2 GiB of swap free on an AWS host (#8255), so
+          # use the 16 GiB of `fuzz.yml`, preserving the runner's existing swap
+          # and every compiler/test bound.
           free -h
           df -h /mnt
-          sudo fallocate -l 12G /mnt/ferrum-fuzz-swapfile
+          sudo fallocate -l 16G /mnt/ferrum-fuzz-swapfile
           sudo chmod 600 /mnt/ferrum-fuzz-swapfile
           sudo mkswap /mnt/ferrum-fuzz-swapfile
           sudo swapon /mnt/ferrum-fuzz-swapfile

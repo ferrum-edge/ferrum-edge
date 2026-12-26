@@ -2452,7 +2452,7 @@ shapes and nothing else:
   `queue: max` (GitHub's default `queue: single` would replace the pending run
   whenever a third push arrives, so a commit whose fast `CI` went green could
   skip its own sanitizer run), read-only, secret-free, clears every wrapper input and `RUSTFLAGS`, extends
-  swap by 12 GiB and prepares it for snapshot-root hosts with the repository script
+  swap by 16 GiB and prepares it for snapshot-root hosts with the repository script
   `prewrite_snapshot_swap.sh`, caches only the Cargo registry (`cache-targets: "false"`,
   main-only `save-if`), and carries `CI_FUZZ_SMOKE_BOUNDED_BUDGET`,
   `CI_FUZZ_SMOKE_PARSER_BUDGET`, and `CI_FUZZ_SMOKE_DATAGRAM_BUDGET` verbatim
@@ -2654,7 +2654,11 @@ signal"). Main pushes 2026-11-13..16:
   [Lost runners on snapshot-root hosts](#lost-runners-on-snapshot-root-hosts).
   Their two to three seconds for `Set up job` fit too, but some passing Azure runs
   also needed two.
-  Both sanitizer workflows now run `prewrite_snapshot_swap.sh` after `swapon`. The
+  Both sanitizer workflows now run `prewrite_snapshot_swap.sh` after `swapon`. Of
+  six trial runs with that step, all passed, but only one tests it: run
+  51977513478 was on an AWS host with a snapshot root, wrote the file out in 58
+  seconds and finished all ten targets after paging out 55 GiB. Its swap use
+  reached 14.8 of 15.0 GiB, so the push-to-main file grew from 12 to 16 GiB. The
   compile still needs about 27 GiB of memory plus swap. No profile setting changed
   that much; see [fuzz.md](fuzz.md#sanitizer-build-profile).
 
