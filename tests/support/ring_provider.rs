@@ -4,9 +4,13 @@
 //! implements no post-quantum key exchange) and moved `secp384r1` ahead of
 //! `X25519` in its default group order. Fixtures that need an independent
 //! `ring` peer call [`provider`] instead, so the one deprecated call in the
-//! test tree sits here, beside the one in `src/fips/mod.rs`, and every fixture
-//! offers groups in the order the gateway's ordinary profile does
+//! gateway and its own test suites sits here, and every fixture offers groups
+//! in the order the gateway's ordinary profile does
 //! (`ferrum_edge::fips::ORDINARY_PROFILE_KX_GROUP_ORDER`).
+//!
+//! The gateway composes its own copy of this provider from public items
+//! (`src/fips/ordinary_provider.rs`), and
+//! `tests/unit/tls/ring_provider_composition_tests.rs` compares it with this one.
 //!
 //! The `rustls/ring` dev-dependency makes this available on both crypto
 //! profiles; a fixture's provider never reaches a deployment.

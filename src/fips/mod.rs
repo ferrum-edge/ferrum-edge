@@ -68,12 +68,17 @@ pub mod aead_backend;
 pub mod approved;
 pub mod inventory;
 pub mod keys;
+#[cfg(any(all(feature = "crypto-ring", not(feature = "fips")), test))]
+mod ordinary_provider;
 pub mod policy;
 pub mod sql_client_auth;
 
 use std::sync::{Arc, OnceLock};
 
 use rustls::crypto::CryptoProvider;
+
+#[cfg(any(all(feature = "crypto-ring", not(feature = "fips")), test))]
+pub(crate) use ordinary_provider::ring_provider;
 
 // ── Mutual exclusion ────────────────────────────────────────────────────────
 //
@@ -373,7 +378,9 @@ pub const ORDINARY_PROFILE_KX_GROUP_ORDER: &[rustls::NamedGroup] = &[
 /// Leading every ClientHello with a post-quantum key share is a product
 /// decision of its own, not a side effect of a dependency patch or of an
 /// unrelated optional feature, so the FIPS base provider pins the order the
-/// plain `fips` build shipped with until that decision is made.
+/// plain `fips` build shipped with. The decision for now is to keep classical
+/// groups first (issue #8097; `docs/frontend_tls.md`, "Handshake cost and the
+/// default").
 pub const FIPS_PROFILE_KX_GROUP_ORDER: &[rustls::NamedGroup] = &[
     rustls::NamedGroup::secp256r1,
     rustls::NamedGroup::secp384r1,
@@ -396,29 +403,6 @@ pub fn order_kx_groups(
             .position(|name| *name == group.name())
             .unwrap_or(preference.len())
     });
-}
-
-/// `ring`'s rustls provider with [`ORDINARY_PROFILE_KX_GROUP_ORDER`].
-///
-/// This is the one place Ferrum calls `rustls::crypto::ring::default_provider`,
-/// which rustls 0.23.48 deprecated because `ring` implements no post-quantum
-/// key exchange. Ferrum keeps `ring` on purpose: the CPU-selected record-layer
-/// backend in [`aead_backend`] swaps only the cipher suites of this provider,
-/// and the measurements behind that selection (and behind keeping QUIC packet
-/// protection on `ring`) were taken against it. rustls offers no other
-/// constructor for a `ring` provider (its random source and key provider are
-/// private), so the deprecation is allowed here and nowhere else in `src/`.
-/// The post-quantum hybrid an operator can select comes from AWS-LC instead;
-/// see [`selectable_kx_group`].
-///
-/// Also compiled for the crate's inline tests on the `fips` profile, where the
-/// dev-dependency on `rustls/ring` makes `ring` available to test fixtures only.
-#[cfg(any(all(feature = "crypto-ring", not(feature = "fips")), test))]
-pub(crate) fn ring_provider() -> CryptoProvider {
-    #[allow(deprecated)]
-    let mut provider = rustls::crypto::ring::default_provider();
-    order_kx_groups(&mut provider.kx_groups, ORDINARY_PROFILE_KX_GROUP_ORDER);
-    provider
 }
 
 /// The AWS-LC FIPS module's rustls provider with

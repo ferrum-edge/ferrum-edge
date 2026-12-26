@@ -104,8 +104,9 @@ RING_PROFILE_ALLOWED_AWS_LC_EDGES = ("rustls/aws_lc_rs",)
 
 # `src/fips/mod.rs` names `rustls::crypto::aws_lc_rs` in its `crypto-ring` arm,
 # so the allowed edge is also required: dropping it is a compile failure, and
-# this reports it as the manifest fault it is.
-REQUIRED_RING_ONLY = ("dep:ring",) + RING_PROFILE_ALLOWED_AWS_LC_EDGES
+# this reports it as the manifest fault it is. The same goes for
+# `rustls-webpki/ring`, whose algorithms `src/fips/ordinary_provider.rs` names.
+REQUIRED_RING_ONLY = ("dep:ring", "rustls-webpki/ring") + RING_PROFILE_ALLOWED_AWS_LC_EDGES
 
 # Substrings that mark a feature name as an AWS-LC (or FIPS-module) arm. Used to
 # refuse any such edge in the `crypto-ring` list that is not on the allow-list
@@ -791,7 +792,7 @@ _PINNED_FEATURE_PAIRS = (
     ("mongodb/rustls-tls", "mongodb/rustls-tls-aws-lc"),
 )
 _PINNED_REQUIRED_FIPS_ONLY = ("aws-lc-rs/fips",)
-_PINNED_REQUIRED_RING_ONLY = ("dep:ring", "rustls/aws_lc_rs")
+_PINNED_REQUIRED_RING_ONLY = ("dep:ring", "rustls-webpki/ring", "rustls/aws_lc_rs")
 _PINNED_DEFAULT_FEATURES_OFF = ("kube", "mongodb", "quinn", "rcgen", "rustls", "tokio-rustls")
 _PINNED_FORBIDDEN_INLINE = (
     ("rustls", "ring"),

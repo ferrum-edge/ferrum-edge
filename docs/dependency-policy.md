@@ -1336,6 +1336,15 @@ Rules:
   standalone workspaces that depend on this crate by path (`fuzz/` and
   `tests/performance/mesh/`) resolve the same edge, so their lockfiles carry
   rustls's `aws-lc-rs` dependency too.
+- **`rustls-webpki` is a direct dependency for one table.**
+  `src/fips/ordinary_provider.rs` composes `ring`'s rustls provider itself,
+  because rustls deprecated the ready-made constructor, and rustls keeps the
+  provider's signature-verification table private. `crypto-ring` selects
+  `rustls-webpki/ring`, which `rustls/ring` already turned on, so the graph
+  gains no crate and no feature. Raise the version requirement only together
+  with rustls's own, or two copies of the verifier crate get linked. The `fips`
+  profile does not activate it, and the resolved-graph audit refuses its `ring`
+  feature there.
 - **The declared contract is not the audited one.**
   `.github/scripts/check_fips_feature_policy.py` reads what cargo actually
   resolved (`cargo tree -e normal,build --prefix none -f '{p}|{f}'`) for
