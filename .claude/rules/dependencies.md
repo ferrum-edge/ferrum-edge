@@ -115,11 +115,9 @@ sections:
   (`ci_runtime_plan.decide_relevance` over merged PRs). → "NodeWaypoint
   relevance contract".
 - Fuzz lane (`CI_FUZZ_SMOKE_JOB_GENERATIONS`, `FUZZ_WORKFLOW`,
-  `FUZZ_SANITIZER_SMOKE_WORKFLOW`, `CI_FUZZ_SMOKE_AGGREGATE_INSERTIONS`): all
-  three shapes are byte-frozen once adopted; a `fuzz-smoke` change appends a
-  one-way successor generation. Each `CI_FUZZ_SMOKE_*_BUDGET` text appears
-  exactly once in its host (a generation that carries the budget, or
-  `fuzz-smoke-main.yml` beside one that does not; `fuzz_budget_placement_errors`).
+  `CI_FUZZ_SMOKE_AGGREGATE_INSERTIONS`): both shapes are byte-frozen once adopted;
+  a `fuzz-smoke` change appends a one-way successor generation. The job must not
+  run libFuzzer, and `scheduled_fuzz_lane_errors` requires `fuzz.yml` beside it.
   → "Admitted `fuzz-smoke` generations".
 - Release image families (`PUBLISH_CONTROL_CONTRACTS`, `DIGEST_ARTIFACT_OWNERS`):
   `release.yml` must carry the complete three-family (`-ebpf-tools`) publication

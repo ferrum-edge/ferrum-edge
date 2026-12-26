@@ -1,25 +1,20 @@
-//! Parity between the registered fuzz targets and the lanes that execute them
+//! Parity between the registered fuzz targets and the lane that executes them
 //! (issue #4442).
 //!
 //! `datagram_client_address` was registered, corpus-seeded, and property-tested
-//! for a year before either libFuzzer lane ran it: registration and scheduling
-//! are separate facts, and nothing compared them. These tests compare them.
+//! for a year before any libFuzzer lane ran it: registration and scheduling are
+//! separate facts, and nothing compared them. These tests compare them.
 //!
-//! The two libFuzzer lanes are the scheduled `fuzz.yml` target loop and the
-//! push-to-main bounded budget in `fuzz-smoke-main.yml` (which left the
-//! required `ci.yml` `fuzz-smoke` job in the 2026-11-09 test sweep; that job is
-//! now the property gate alone). Both are byte-frozen by the trusted Cross
-//! build policy, so a pull request cannot repair a divergence found here; it is
-//! a trusted-policy change. That is exactly why the divergence has to be
-//! visible in the ordinary test suite rather than only inside the policy
-//! self-test.
+//! The libFuzzer lane is the scheduled `fuzz.yml` target loop. It is byte-frozen
+//! by the trusted Cross build policy, so a pull request cannot repair a
+//! divergence found here; it is a trusted-policy change. That is exactly why the
+//! divergence has to be visible in the ordinary test suite rather than only
+//! inside the policy self-test.
 
 use std::path::{Path, PathBuf};
 
 const FUZZ_MANIFEST: &str = include_str!("../../../fuzz/Cargo.toml");
 const FUZZ_WORKFLOW: &str = include_str!("../../../.github/workflows/fuzz.yml");
-const SANITIZER_SMOKE_WORKFLOW: &str =
-    include_str!("../../../.github/workflows/fuzz-smoke-main.yml");
 const FUZZ_DOCS: &str = include_str!("../../../docs/fuzz.md");
 const ROOT_MANIFEST: &str = include_str!("../../../Cargo.toml");
 
@@ -109,7 +104,7 @@ fn every_registered_fuzz_target_has_a_target_source_and_seed_corpus() {
 }
 
 #[test]
-fn every_registered_fuzz_target_is_scheduled_in_both_libfuzzer_lanes() {
+fn every_registered_fuzz_target_is_scheduled_in_the_libfuzzer_lane() {
     let scheduled_targets = scheduled_target_list();
     let allowlist = scheduled_shell_allowlist();
     for target in registered_targets() {
@@ -124,10 +119,6 @@ fn every_registered_fuzz_target_is_scheduled_in_both_libfuzzer_lanes() {
             "fuzz target {target} is missing from the fuzz.yml shell allowlist"
         );
         assert!(
-            SANITIZER_SMOKE_WORKFLOW.contains(&format!(" {target}")),
-            "fuzz target {target} is missing from the fuzz-smoke-main.yml bounded budget"
-        );
-        assert!(
             FUZZ_DOCS.contains(&format!("`{target}`")),
             "fuzz target {target} is undocumented in docs/fuzz.md"
         );
@@ -136,36 +127,12 @@ fn every_registered_fuzz_target_is_scheduled_in_both_libfuzzer_lanes() {
 
 #[test]
 fn datagram_client_address_is_fuzzed_at_its_documented_64_kib_budget() {
-    // The smoke loop's generic ceiling is 4 KiB. This parser's documented
-    // budget is 64 KiB, and the scheduled sanitizer lane already runs it there;
-    // a boundary reachable in one required lane and not the other is not
-    // actually scheduled.
-    let job = SANITIZER_SMOKE_WORKFLOW;
-    let invocation = job
-        .find("cargo fuzz run --codegen-units 16 datagram_client_address --")
-        .expect("the bounded budget invokes datagram_client_address on its own");
-    let bounds = &job[invocation..];
-    let terminator = bounds
-        .find("-rss_limit_mb=1024")
-        .expect("the datagram invocation keeps the shared RSS bound");
-    let bounds = &bounds[..terminator];
-    assert!(
-        bounds.contains("-max_len=65536"),
-        "the datagram_client_address smoke invocation must use the target's 64 KiB budget"
-    );
-    for shared in ["-runs=512", "-max_total_time=8", "-timeout=2"] {
-        assert!(
-            bounds.contains(shared),
-            "the datagram_client_address smoke invocation must keep {shared}"
-        );
-    }
+    // One loop runs every target, so its single `-max_len` is this parser's
+    // budget too. A smaller one would leave length boundaries unreachable.
+    assert_eq!(FUZZ_WORKFLOW.matches("-max_len=").count(), 1);
     assert!(
         FUZZ_WORKFLOW.contains("-max_len=65536"),
         "the scheduled sanitizer lane must keep the 64 KiB ceiling"
-    );
-    assert!(
-        FUZZ_DOCS.contains("scheduled in **both** required"),
-        "docs/fuzz.md must document both lanes rather than the retired deferral"
     );
 }
 
