@@ -36,6 +36,8 @@ mod pkcs11_module_policy_tests;
 mod pkcs11_softhsm_tests;
 mod policy_log_redaction_tests;
 mod renewal_lease_tests;
+#[cfg(not(feature = "fips"))]
+mod ring_provider_composition_tests;
 mod san_allow_list_verifier_tests;
 mod san_summary_tests;
 mod scoped_material_reference_tests;

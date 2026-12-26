@@ -2301,6 +2301,7 @@ dependencies = [
  "rustify",
  "rustls",
  "rustls-platform-verifier",
+ "rustls-webpki",
  "semver",
  "serde",
  "serde_json",
