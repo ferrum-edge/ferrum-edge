@@ -319,7 +319,75 @@ async fn run_store_contract(store: Arc<DatabaseStore>, label: &str, writers: usi
         other => panic!("{label}: expected Mismatch for stale if_revision, got {other:?}"),
     }
 
+    run_multi_type_revision_contract(&store, label).await;
     run_concurrent_revision_contract(store, label, writers).await;
+}
+
+/// The revision of a collection is the newest retained change of any of its
+/// types, or the oldest retained change when none of theirs is left.
+async fn run_multi_type_revision_contract(store: &DatabaseStore, label: &str) {
+    const OTHER: &str = "revision-types";
+    assert_eq!(
+        store
+            .config_collection_revision("revision-empty", &["proxy", "plugin_config"])
+            .await
+            .unwrap(),
+        0,
+        "{label}: a namespace without changes"
+    );
+
+    let mut sequences = Vec::new();
+    for (resource_type, resource_id) in [
+        ("consumer", "c-1"),
+        ("proxy", "p-1"),
+        ("plugin_config", "g-1"),
+        ("proxy", "p-2"),
+        ("upstream", "u-1"),
+    ] {
+        // Resource types and ids are literals above.
+        let insert = format!(
+            "INSERT INTO config_changes \
+             (namespace, resource_type, resource_id, operation, created_at) \
+             VALUES ('{OTHER}', '{resource_type}', '{resource_id}', 'upsert', \
+             '2026-01-01T00:00:00Z')"
+        );
+        sqlx::query(sqlx::AssertSqlSafe(insert))
+            .execute(&store.pool())
+            .await
+            .unwrap();
+        let newest: i64 = sqlx::query_scalar(
+            "SELECT sequence FROM config_changes WHERE namespace = 'revision-types' \
+             ORDER BY sequence DESC LIMIT 1",
+        )
+        .fetch_one(&store.pool())
+        .await
+        .unwrap();
+        sequences.push(u64::try_from(newest).unwrap());
+    }
+    for (types, expected) in [
+        (&["proxy"][..], sequences[3]),
+        (&["plugin_config"][..], sequences[2]),
+        // The newest type is found wherever it stands in the list.
+        (&["plugin_config", "proxy"][..], sequences[3]),
+        (&["proxy", "plugin_config"][..], sequences[3]),
+        // A type without changes does not hide the other.
+        (&["api_spec", "plugin_config"][..], sequences[2]),
+        // No change of the type is retained.
+        (&["api_spec"][..], sequences[0]),
+    ] {
+        assert_eq!(
+            store
+                .config_collection_revision(OTHER, types)
+                .await
+                .unwrap(),
+            expected,
+            "{label}: {types:?}"
+        );
+    }
+    sqlx::query("DELETE FROM config_changes WHERE namespace = 'revision-types'")
+        .execute(&store.pool())
+        .await
+        .unwrap();
 }
 
 /// `writer_count` concurrent writers (SQLite runs one: it has a single writer
