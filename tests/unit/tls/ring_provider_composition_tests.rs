@@ -11,7 +11,7 @@
 use ferrum_edge::fips::aead_backend::{self, AeadBackend};
 use rustls::SignatureScheme;
 use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, SignatureVerificationAlgorithm};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 fn composed() -> CryptoProvider {
     aead_backend::crypto_provider_with_backend(AeadBackend::Ring)
@@ -20,17 +20,6 @@ fn composed() -> CryptoProvider {
 
 fn deprecated() -> CryptoProvider {
     crate::ring_provider::provider()
-}
-
-/// One verification algorithm: its two identifiers, and the `Debug` output
-/// that names the `ring` algorithm and its parameters.
-fn algorithm(alg: &dyn SignatureVerificationAlgorithm) -> (Vec<u8>, Vec<u8>, bool, String) {
-    (
-        alg.public_key_alg_id().as_ref().to_vec(),
-        alg.signature_alg_id().as_ref().to_vec(),
-        alg.fips(),
-        format!("{alg:?}"),
-    )
 }
 
 #[test]
@@ -61,23 +50,10 @@ fn key_exchange_groups_match_in_the_pinned_order() {
 
 #[test]
 fn signature_verification_algorithms_match_in_order() {
-    let (composed, deprecated) = (composed(), deprecated());
-    let composed = &composed.signature_verification_algorithms;
-    let deprecated = &deprecated.signature_verification_algorithms;
-
-    let all = |algs: &[&'static dyn SignatureVerificationAlgorithm]| {
-        algs.iter().map(|alg| algorithm(*alg)).collect::<Vec<_>>()
-    };
-    assert_eq!(all(composed.all), all(deprecated.all));
-
-    assert_eq!(
-        composed.supported_schemes(),
-        deprecated.supported_schemes(),
-        "the scheme order is what a peer sees in signature_algorithms"
+    crate::ring_provider::assert_same_signature_algorithms(
+        &composed().signature_verification_algorithms,
+        &deprecated().signature_verification_algorithms,
     );
-    for ((scheme, ours), (_, theirs)) in composed.mapping.iter().zip(deprecated.mapping) {
-        assert_eq!(all(ours), all(theirs), "{scheme:?}");
-    }
 }
 
 #[test]

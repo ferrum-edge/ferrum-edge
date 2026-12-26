@@ -62,7 +62,8 @@ pub(crate) fn ring_provider() -> CryptoProvider {
 /// `ring`'s random source and private-key loader.
 ///
 /// Both traits answer `fips()` with `false` unless an implementation says
-/// otherwise, which is the right answer for `ring`.
+/// otherwise, which is the right answer for `ring`. The type has the name of
+/// rustls's own, because tests tell providers apart by its `Debug` output.
 #[derive(Debug)]
 struct Ring;
 

@@ -25,3 +25,40 @@ pub(crate) fn provider() -> rustls::crypto::CryptoProvider {
     );
     provider
 }
+
+/// Assert that two signature-verification tables hold the same algorithms in
+/// the same order.
+///
+/// Compares contents, not addresses: the gateway restates the table that
+/// rustls keeps private, so the two are never the same object. An algorithm is
+/// compared by its two identifiers and its `Debug` output, which names the
+/// `ring` algorithm and its parameters.
+pub(crate) fn assert_same_signature_algorithms(
+    left: &rustls::crypto::WebPkiSupportedAlgorithms,
+    right: &rustls::crypto::WebPkiSupportedAlgorithms,
+) {
+    use rustls::pki_types::SignatureVerificationAlgorithm;
+
+    let contents = |algorithms: &[&'static dyn SignatureVerificationAlgorithm]| {
+        algorithms
+            .iter()
+            .map(|algorithm| {
+                (
+                    algorithm.public_key_alg_id().as_ref().to_vec(),
+                    algorithm.signature_alg_id().as_ref().to_vec(),
+                    algorithm.fips(),
+                    format!("{algorithm:?}"),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(contents(left.all), contents(right.all));
+    assert_eq!(
+        left.supported_schemes(),
+        right.supported_schemes(),
+        "the scheme order is what a peer sees in signature_algorithms"
+    );
+    for ((scheme, left), (_, right)) in left.mapping.iter().zip(right.mapping) {
+        assert_eq!(contents(left), contents(right), "{scheme:?}");
+    }
+}
