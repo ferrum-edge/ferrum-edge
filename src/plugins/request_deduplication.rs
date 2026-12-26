@@ -3276,8 +3276,9 @@ impl RequestDeduplication {
     /// Called from `before_proxy` on every applicable request and throttled to at
     /// most once per cleanup interval. The one request that wins the interval
     /// removes every expired entry in a single critical section. The expiry index
-    /// names them, so the work grows with the entries that expired and never with
-    /// the live cache size; an expiry burst is still charged to that request.
+    /// names them, so no live entry is visited to find them; an expiry burst is
+    /// still charged to that request. The eviction that follows can walk completed
+    /// entries when active work holds the cache over its target.
     /// It cannot stop early: every entry and byte limit counts an expired entry
     /// until it is removed. Admission of another new key does not wait for it,
     /// because it takes no accounting lock and cleanup holds an index stripe only
