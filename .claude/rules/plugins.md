@@ -165,7 +165,13 @@ paths:
   the key's `ExpiryIndex` stripe under the same shard lock (`insert_indexed` /
   `replace_indexed` / `remove_indexed`): cleanup finds expired entries only
   through it. Lock order is accounting, cache shard, index stripe; never take
-  another lock while holding a stripe. The six local rate limiters
+  another lock while holding a stripe. Do not split its expiry cleanup into
+  batches (#8266, tried and rejected twice). The burst costs one request per
+  interval about 7 ms at 10,000 expired entries, measured outside the gateway.
+  A half-finished cleanup leaves expired entries that still count against every
+  limit, evictions still owed, and generations with different limits sharing
+  that state; review found paths where each of them lost a live replay or let a
+  retry execute again. The six local rate limiters
   (`rate_limiting`, `ai_rate_limiter`,
   `graphql`, `grpc_method_router`, `ws_rate_limiting`, `udp_rate_limiting`) use
   the same weak-registry pattern inside `RateLimitBackend`
