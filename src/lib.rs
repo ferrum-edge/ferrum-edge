@@ -5343,8 +5343,15 @@ pub mod _test_support {
         plugin.expiry_index_matches_cache_for_tests()
     }
 
-    /// Expired entries, eviction candidates and pruned completion sequences the
-    /// local cache has handled since construction.
+    /// Takeovers of an expired local entry that reached the accounting lock.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_takeover_attempts_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+    ) -> usize {
+        plugin.takeover_attempts_for_tests()
+    }
+
+    /// Local entries expiry cleanup has looked up since construction.
     #[cfg(feature = "test-support")]
     pub fn request_deduplication_cleanup_visits_for_test(
         plugin: &crate::plugins::request_deduplication::RequestDeduplication,
@@ -5352,8 +5359,8 @@ pub mod _test_support {
         plugin.cleanup_visits_for_tests()
     }
 
-    /// Run `hook` once, after the next expired entry was found and before it is
-    /// removed, with the accounting lock held.
+    /// Run `hook` once in the next cleanup, after it copied its first batch of
+    /// expired keys and before it removes them.
     #[cfg(feature = "test-support")]
     pub fn request_deduplication_set_cleanup_hook_for_test(
         plugin: &crate::plugins::request_deduplication::RequestDeduplication,

@@ -122,10 +122,11 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::io::Read;
 use std::mem;
+use std::ops::Bound;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 use tracing::debug;
 
@@ -136,9 +137,9 @@ use tracing::debug;
 /// clock caught back up. See finding #57.
 static PROCESS_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-/// Default minimum seconds between local-cache cleanups. A cleanup starts at
-/// most once per interval regardless of cache pressure (finding #12); only one
-/// that ran out of its `CLEANUP_BATCH` is continued by later requests. Shorter
+/// Default minimum seconds between local-cache cleanups. A cleanup removes
+/// every expired entry while it holds the accounting lock, so it must run at
+/// most once per interval regardless of cache pressure (finding #12). Shorter
 /// `inflight_ttl_seconds` values lower the interval so stale in-flight markers
 /// do not outlive their configured TTL under key churn.
 const CLEANUP_INTERVAL_SECS: u64 = 30;
@@ -696,14 +697,6 @@ enum DeduplicationEntry {
 }
 
 impl DeduplicationEntry {
-    fn kind(&self) -> EntryKind {
-        match self {
-            Self::InFlight { .. } => EntryKind::InFlight,
-            Self::ExecutionBarrier { .. } => EntryKind::ExecutionBarrier,
-            Self::Completed { .. } => EntryKind::Completed,
-        }
-    }
-
     /// When this entry stops protecting its key, or `None` when its retention
     /// reaches past what `Instant` can represent and so never elapses.
     fn deadline(&self) -> Option<Instant> {
@@ -723,80 +716,53 @@ impl DeduplicationEntry {
     }
 }
 
-/// The variant of a [`DeduplicationEntry`], because each one is charged to
-/// different limits.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum EntryKind {
-    InFlight,
-    ExecutionBarrier,
-    Completed,
-}
-
-const ALL_ENTRY_KINDS: [EntryKind; 3] = [
-    EntryKind::InFlight,
-    EntryKind::ExecutionBarrier,
-    EntryKind::Completed,
-];
-
 /// Number of independently locked parts of the expiry index. The key's hash
 /// picks the part, so admissions of unrelated keys rarely share a lock.
 const EXPIRY_INDEX_STRIPES: usize = 64;
 
-/// Most entries and completion sequences handled in one hold of the accounting
-/// lock, and by one cleanup pass.
-const CLEANUP_BATCH: usize = 64;
+/// Most expired keys cleanup copies while it holds one index lock.
+const EXPIRY_BATCH: usize = 64;
 
-/// One stripe of the local entries' keys ordered by kind and deadline, so
-/// expired entries of a kind are found without visiting live ones.
+/// One stripe of the local entries' keys ordered by deadline, so cleanup finds
+/// the expired entries without visiting live ones.
 ///
 /// Each `local_cache` entry with a deadline has exactly one slot, in the stripe
 /// its key hashes to (`RequestDeduplicationLocalState::expiry_index`), and no
 /// slot outlives its entry, because every insertion, replacement and removal
 /// updates both while it holds that key's shard lock (`insert_indexed`,
 /// `replace_indexed`, `remove_indexed` and the two `remove_if` predicates).
-///
-/// The deadline of a slot is never `None`: that value sorts before every
-/// `Instant` and marks where a kind begins.
 #[derive(Default)]
-struct ExpiryIndex(BTreeSet<ExpirySlot>);
-
-type ExpirySlot = (EntryKind, Option<Instant>, String);
+struct ExpiryIndex(BTreeSet<(Instant, String)>);
 
 impl ExpiryIndex {
-    fn slot(key: &str, entry: &DeduplicationEntry) -> Option<ExpirySlot> {
-        let deadline = entry.deadline()?;
-        Some((entry.kind(), Some(deadline), key.to_string()))
-    }
-
     fn insert(&mut self, key: &str, entry: &DeduplicationEntry) {
-        if let Some(slot) = Self::slot(key, entry) {
-            self.0.insert(slot);
+        if let Some(deadline) = entry.deadline() {
+            self.0.insert((deadline, key.to_string()));
         }
     }
 
     fn remove(&mut self, key: &str, entry: &DeduplicationEntry) {
-        if let Some(slot) = Self::slot(key, entry) {
-            self.0.remove(&slot);
+        if let Some(deadline) = entry.deadline() {
+            self.0.remove(&(deadline, key.to_string()));
         }
     }
 
-    /// The key of this kind with the oldest deadline, if it expired by `now`.
-    fn next_expired(&self, kind: EntryKind, now: Instant) -> Option<&str> {
-        let (found, deadline, key) = self.0.range((kind, None, String::new())..).next()?;
-        (*found == kind && deadline.is_some_and(|deadline| deadline <= now)).then_some(key.as_str())
+    /// The next slots after `after`, at most `EXPIRY_BATCH`, that expired by `now`.
+    fn expired_batch(
+        &self,
+        after: Option<&(Instant, String)>,
+        now: Instant,
+    ) -> Vec<(Instant, String)> {
+        self.0
+            .range::<(Instant, String), _>((
+                after.map_or(Bound::Unbounded, Bound::Excluded),
+                Bound::Unbounded,
+            ))
+            .take_while(|(deadline, _)| *deadline <= now)
+            .take(EXPIRY_BATCH)
+            .cloned()
+            .collect()
     }
-}
-
-/// Why [`RequestDeduplication::reclaim_expired_locked`] stopped.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reclaimed {
-    /// The caller has the room it asked for.
-    Enough,
-    /// No entry of the requested kinds is expired any more, so whatever still
-    /// counts against their limits is live.
-    NoneLeft,
-    /// The budget ran out while expired entries remain.
-    BudgetSpent,
 }
 
 fn lock_expiry_stripe(stripe: &Mutex<ExpiryIndex>) -> MutexGuard<'_, ExpiryIndex> {
@@ -1082,10 +1048,11 @@ static NEXT_REQUEST_DEDUPLICATION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// Values are `Weak`, so an entry only protects while a live plugin instance or
 /// an in-flight request still owns the state. Resolving a policy prunes its own
-/// dead generations, and a full sweep runs once per `live + 1` resolutions. That
-/// bounds the registry by the configured policies plus retired semantic
-/// generations that still protect in-flight work, and keeps a reload linear in
-/// the number of policies.
+/// dead generations, and a full sweep runs once `live + 1` resolutions after the
+/// last one, which keeps a reload linear in the number of policies. The registry
+/// therefore holds at most the generations that were live at the last sweep plus
+/// one per resolution since then, so removed policies can stay as dead entries
+/// until the next sweep.
 static SHARED_LOCAL_STATES: OnceLock<Mutex<SharedLocalStates>> = OnceLock::new();
 
 #[derive(Default)]
@@ -1161,25 +1128,24 @@ pub(crate) struct RequestDeduplicationLocalState {
     completed_sequence: AtomicU64,
     next_completed_evict_sequence: AtomicU64,
     completed_order: Arc<DashMap<u64, CompletedOrderEntry>>,
-    /// Leaf locks: taken while holding a `local_cache` shard, or without one to
-    /// read the next expired key. Each is held only for the index operation
+    /// Leaf locks: taken while holding a `local_cache` shard, or by cleanup
+    /// without one to copy a batch. Each is held only for the index operation
     /// itself, and never while acquiring any other lock.
     expiry_index: [Mutex<ExpiryIndex>; EXPIRY_INDEX_STRIPES],
     accounting_lock: Mutex<()>,
+    eviction_lock: Mutex<()>,
     /// Monotonic-seconds timestamp (relative to `PROCESS_START`) of the last
     /// cleanup, used to throttle cleanups to at most once per
     /// `CLEANUP_INTERVAL_SECS`. Initialized to `CLEANUP_NEVER` so the first
     /// applicable request runs one.
     last_cleanup: AtomicU64,
-    /// Whether the last cleanup pass ran out of its budget, so the next request
-    /// continues it without waiting for the interval. Written only while
-    /// holding `accounting_lock`.
-    cleanup_unfinished: AtomicBool,
-    /// Expired entries, eviction candidates and pruned completion sequences
-    /// handled since construction.
+    /// Takeovers of an expired entry that reached the accounting lock.
+    #[cfg(feature = "test-support")]
+    takeover_attempts: AtomicUsize,
+    /// Local entries cleanup has looked up since construction.
     #[cfg(feature = "test-support")]
     cleanup_visits: AtomicUsize,
-    /// Run once, between finding the next expired entry and removing it.
+    /// Run once by the next cleanup, between copying a batch and removing it.
     #[cfg(feature = "test-support")]
     cleanup_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -1201,8 +1167,10 @@ impl RequestDeduplicationLocalState {
             completed_order: Arc::new(DashMap::with_shard_amount(shard_amount)),
             expiry_index: std::array::from_fn(|_| Mutex::new(ExpiryIndex::default())),
             accounting_lock: Mutex::new(()),
+            eviction_lock: Mutex::new(()),
             last_cleanup: AtomicU64::new(CLEANUP_NEVER),
-            cleanup_unfinished: AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            takeover_attempts: AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
             cleanup_visits: AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
@@ -1653,8 +1621,7 @@ impl RequestDeduplication {
     ///
     /// Called on every transition INTO the `InFlight` variant that is not
     /// already a live marker: a vacant key, an expired completion, and an
-    /// expired execution barrier. A refusal is final only once no expired
-    /// marker holds a slot (`admit_with_reclaim`). Barriers are counted separately
+    /// expired execution barrier. Execution barriers are counted separately
     /// (`execution_barrier_count`, capped by `max_entries`), so the admission
     /// decision reads exactly one counter and concurrent admissions and
     /// conversions can never both take the last slot. `try_update` retries the
@@ -1844,8 +1811,9 @@ impl RequestDeduplication {
         let _guard = self.accounting_guard();
         let mut held = 0;
         for entry in self.local.local_cache.iter() {
-            if let Some(slot) = ExpiryIndex::slot(entry.key(), entry.value()) {
+            if let Some(deadline) = entry.value().deadline() {
                 held += 1;
+                let slot = (deadline, entry.key().clone());
                 if !self.expiry_index(entry.key()).0.contains(&slot) {
                     return false;
                 }
@@ -1867,6 +1835,11 @@ impl RequestDeduplication {
             .cleanup_hook
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn takeover_attempts_for_tests(&self) -> usize {
+        self.local.takeover_attempts.load(Ordering::SeqCst)
     }
 
     #[cfg(feature = "test-support")]
@@ -2248,25 +2221,20 @@ impl RequestDeduplication {
         match self.local.local_cache.entry(key.to_string()) {
             Entry::Vacant(entry) => {
                 // Reserve before inserting, while the shard entry is held.
-                if self.try_reserve_live_inflight_slot() {
-                    self.insert_indexed(
-                        entry,
-                        DeduplicationEntry::InFlight {
-                            started_at: now,
-                            retention: self.inflight_ttl,
-                            fingerprint: fingerprint.to_string(),
-                            owner_token: owner_token.to_string(),
-                        },
-                    );
-                    self.local.inflight_count.fetch_add(1, Ordering::Relaxed);
-                    return LocalDeduplicationAction::Fresh;
-                }
-                drop(entry);
-                // Saturated by live work: refuse without the accounting lock.
-                if !self.any_expired(EntryKind::InFlight, Instant::now()) {
+                if !self.try_reserve_live_inflight_slot() {
                     return LocalDeduplicationAction::CapacityExhausted;
                 }
-                self.admit_with_reclaim(key, fingerprint, now, owner_token)
+                self.insert_indexed(
+                    entry,
+                    DeduplicationEntry::InFlight {
+                        started_at: now,
+                        retention: self.inflight_ttl,
+                        fingerprint: fingerprint.to_string(),
+                        owner_token: owner_token.to_string(),
+                    },
+                );
+                self.local.inflight_count.fetch_add(1, Ordering::Relaxed);
+                LocalDeduplicationAction::Fresh
             }
             Entry::Occupied(mut entry) => {
                 match entry.get() {
@@ -2316,17 +2284,7 @@ impl RequestDeduplication {
                         fingerprint: cached_fingerprint,
                         ..
                     } => {
-                        if now.duration_since(*started_at) < *retention {
-                            if cached_fingerprint == fingerprint {
-                                return LocalDeduplicationAction::Conflict(
-                                    DeduplicationConflict::InFlight,
-                                );
-                            }
-                            return LocalDeduplicationAction::Conflict(
-                                DeduplicationConflict::FingerprintMismatch,
-                            );
-                        }
-                        if self.live_inflight_within_ceiling() {
+                        if now.duration_since(*started_at) >= *retention {
                             self.replace_indexed(
                                 &mut entry,
                                 DeduplicationEntry::InFlight {
@@ -2338,10 +2296,18 @@ impl RequestDeduplication {
                             );
                             return LocalDeduplicationAction::Fresh;
                         }
+                        if cached_fingerprint == fingerprint {
+                            return LocalDeduplicationAction::Conflict(
+                                DeduplicationConflict::InFlight,
+                            );
+                        }
+                        return LocalDeduplicationAction::Conflict(
+                            DeduplicationConflict::FingerprintMismatch,
+                        );
                     }
                 }
                 drop(entry);
-                self.admit_with_reclaim(key, fingerprint, now, owner_token)
+                self.replace_expired_entry_with_inflight(key, fingerprint, owner_token)
             }
         }
     }
@@ -2377,50 +2343,17 @@ impl RequestDeduplication {
         })
     }
 
-    /// Whether an expired marker may be taken over in place, which keeps the
-    /// count: a reload can have lowered the ceiling since it was admitted.
-    fn live_inflight_within_ceiling(&self) -> bool {
-        self.local.live_inflight_count.load(Ordering::Relaxed) <= self.max_inflight_entries
-    }
-
-    /// Admit `key` under the accounting lock, removing expired markers for as
-    /// long as they, and not live ones, are what fills `max_inflight_entries`.
-    fn admit_with_reclaim(
+    fn replace_expired_entry_with_inflight(
         &self,
         key: &str,
         fingerprint: &str,
-        now: Instant,
         owner_token: &str,
     ) -> LocalDeduplicationAction {
-        loop {
-            let _guard = self.accounting_guard();
-            let action = self.replace_expired_entry_locked(key, fingerprint, now, owner_token);
-            if !matches!(action, LocalDeduplicationAction::CapacityExhausted) {
-                return action;
-            }
-            let mut budget = CLEANUP_BATCH;
-            let reclaimed = self.reclaim_expired_locked(
-                &[EntryKind::InFlight],
-                &mut budget,
-                Instant::now(),
-                |this| {
-                    this.local.live_inflight_count.load(Ordering::Relaxed)
-                        < this.max_inflight_entries
-                },
-            );
-            if reclaimed == Reclaimed::NoneLeft {
-                return self.replace_expired_entry_locked(key, fingerprint, now, owner_token);
-            }
-        }
-    }
-
-    fn replace_expired_entry_locked(
-        &self,
-        key: &str,
-        fingerprint: &str,
-        now: Instant,
-        owner_token: &str,
-    ) -> LocalDeduplicationAction {
+        #[cfg(feature = "test-support")]
+        self.local.takeover_attempts.fetch_add(1, Ordering::SeqCst);
+        let _guard = self.accounting_guard();
+        // Read under the guard: the wait for it must not shorten the lease.
+        let now = Instant::now();
         match self.local.local_cache.entry(key.to_string()) {
             Entry::Vacant(entry) => {
                 if !self.try_reserve_live_inflight_slot() {
@@ -2457,7 +2390,7 @@ impl RequestDeduplication {
                             LocalDeduplicationAction::Replay(cached.clone())
                         }
                     } else if !self.try_reserve_live_inflight_slot() {
-                        // The expired completion stays for the next cleanup;
+                        // The expired completion stays for the cleanup scan;
                         // nothing is admitted without a live slot.
                         LocalDeduplicationAction::CapacityExhausted
                     } else {
@@ -2520,9 +2453,6 @@ impl RequestDeduplication {
                     ..
                 } => {
                     if now.duration_since(*started_at) >= *retention {
-                        if !self.live_inflight_within_ceiling() {
-                            return LocalDeduplicationAction::CapacityExhausted;
-                        }
                         self.replace_indexed(
                             &mut entry,
                             DeduplicationEntry::InFlight {
@@ -3011,32 +2941,29 @@ impl RequestDeduplication {
         RedisPayloadAdmission::Admitted(data)
     }
 
-    fn remove_matching_local_inflight(
-        &self,
-        key: &str,
-        fingerprint: &str,
-        owner_token: &str,
-    ) -> Option<usize> {
-        self.local
-            .local_cache
-            .remove_if(key, |key, entry| {
-                let owned = matches!(
-                    entry,
-                    DeduplicationEntry::InFlight {
-                        fingerprint: current,
-                        owner_token: current_owner_token,
-                        ..
-                    } if current == fingerprint && current_owner_token == owner_token
-                );
-                if owned {
-                    self.expiry_index(key).remove(key, entry);
-                }
-                owned
-            })
-            .map(|_| {
+    /// Release this owner's marker.
+    ///
+    /// The counters go down before the entry disappears. In the other order an
+    /// eviction in between would count a slot that is already free and drop a
+    /// live replay for it. A new key can take the slot an instant before the
+    /// finished marker leaves the map, which admits no extra running request.
+    fn remove_matching_local_inflight(&self, key: &str, fingerprint: &str, owner_token: &str) {
+        self.local.local_cache.remove_if(key, |key, entry| {
+            let owned = matches!(
+                entry,
+                DeduplicationEntry::InFlight {
+                    fingerprint: current,
+                    owner_token: current_owner_token,
+                    ..
+                } if current == fingerprint && current_owner_token == owner_token
+            );
+            if owned {
+                self.expiry_index(key).remove(key, entry);
                 self.release_live_inflight_slot();
-                decrement_atomic(&self.local.inflight_count)
-            })
+                decrement_atomic(&self.local.inflight_count);
+            }
+            owned
+        });
     }
 
     /// Remove only the execution barrier published by this exact local owner.
@@ -3044,32 +2971,29 @@ impl RequestDeduplication {
     /// Used when Redis's compare-and-set reports that this publisher is stale.
     /// If the barrier expired and a successor acquired the key, the successor is
     /// an `InFlight` entry with a different token and is therefore untouched.
+    /// The counters go down first, as in `remove_matching_local_inflight`.
     fn remove_matching_local_execution_barrier(
         &self,
         key: &str,
         fingerprint: &str,
         owner_token: &str,
-    ) -> Option<usize> {
-        self.local
-            .local_cache
-            .remove_if(key, |key, entry| {
-                let owned = matches!(
-                    entry,
-                    DeduplicationEntry::ExecutionBarrier {
-                        fingerprint: current,
-                        owner_token: current_owner_token,
-                        ..
-                    } if current == fingerprint && current_owner_token == owner_token
-                );
-                if owned {
-                    self.expiry_index(key).remove(key, entry);
-                }
-                owned
-            })
-            .map(|_| {
+    ) {
+        self.local.local_cache.remove_if(key, |key, entry| {
+            let owned = matches!(
+                entry,
+                DeduplicationEntry::ExecutionBarrier {
+                    fingerprint: current,
+                    owner_token: current_owner_token,
+                    ..
+                } if current == fingerprint && current_owner_token == owner_token
+            );
+            if owned {
+                self.expiry_index(key).remove(key, entry);
                 self.release_execution_barrier();
-                decrement_atomic(&self.local.inflight_count)
-            })
+                decrement_atomic(&self.local.inflight_count);
+            }
+            owned
+        });
     }
 
     /// Build the Redis payload a completed response would produce.
@@ -3127,67 +3051,6 @@ impl RequestDeduplication {
         self.replay_response(ctx, &cached)
     }
 
-    /// Take the accounting lock with every expired entry already removed that
-    /// would keep a completion of `entry_size` from being retained, or, when it
-    /// cannot be, from leaving an execution barrier behind.
-    ///
-    /// The lock is released after each `CLEANUP_BATCH`, but never between the
-    /// last check and the return, so no other completion can use the room first.
-    /// The number of batches is bounded only by the expired entries themselves:
-    /// each is removed once.
-    fn make_room_for_completion(
-        &self,
-        entry_size: usize,
-        needs_barrier: bool,
-    ) -> MutexGuard<'_, ()> {
-        loop {
-            let guard = self.accounting_guard();
-            if self.try_make_room_locked(entry_size, needs_barrier) {
-                return guard;
-            }
-        }
-    }
-
-    /// One batch of [`Self::make_room_for_completion`]. `false` when it ran out.
-    fn try_make_room_locked(&self, entry_size: usize, needs_barrier: bool) -> bool {
-        let mut budget = CLEANUP_BATCH;
-        let now = Instant::now();
-        let fits = |this: &Self| {
-            this.local
-                .completed_size_bytes
-                .load(Ordering::Relaxed)
-                .saturating_add(entry_size)
-                <= this.max_total_size_bytes
-        };
-        // A response no budget could hold is refused whatever expires.
-        if entry_size <= self.max_entry_size_bytes && entry_size <= self.max_total_size_bytes {
-            match self.reclaim_expired_locked(&[EntryKind::Completed], &mut budget, now, fits) {
-                Reclaimed::Enough => return true,
-                Reclaimed::BudgetSpent => return false,
-                Reclaimed::NoneLeft => {}
-            }
-            // A cleanup is part-way: do the eviction it still owes before
-            // refusing, as if it had finished at once.
-            if self.local.cleanup_unfinished.load(Ordering::Relaxed) {
-                if !self.evict_completed_over_capacity_locked(&mut budget, false) {
-                    return false;
-                }
-                if fits(self) {
-                    return true;
-                }
-            }
-        }
-        !needs_barrier
-            || self.reclaim_expired_locked(
-                &[EntryKind::ExecutionBarrier],
-                &mut budget,
-                now,
-                |this| {
-                    this.local.execution_barrier_count.load(Ordering::Relaxed) < this.max_entries
-                },
-            ) != Reclaimed::BudgetSpent
-    }
-
     fn local_publish_completed(
         &self,
         key: &str,
@@ -3222,8 +3085,7 @@ impl RequestDeduplication {
         // before the lease it supersedes, even when the replayable response
         // itself would have used the shorter configured TTL.
         let execution_barrier_retention = retention.max(self.inflight_ttl);
-        // Every limit below is read under the guard that made room for it.
-        let _guard = self.make_room_for_completion(entry_size, publish_execution_barrier_on_skip);
+        let _guard = self.accounting_guard();
         let mut entry = match self.local.local_cache.entry(key.to_string()) {
             Entry::Occupied(entry) => entry,
             Entry::Vacant(_) => return LocalCompletionAction::Stale,
@@ -3409,131 +3271,84 @@ impl RequestDeduplication {
             .fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Run one bounded cleanup pass of the local cache.
+    /// Evict expired entries from local cache.
     ///
-    /// Called from `before_proxy` on every applicable request. One request per
-    /// cleanup interval starts a cleanup. A pass handles at most `CLEANUP_BATCH`
-    /// expired entries, evictions and pruned sequences; when more remain, the
-    /// next requests continue, one at a time, and a request that finds the
-    /// accounting lock taken leaves the pass to a later one.
+    /// Called from `before_proxy` on every applicable request and throttled to at
+    /// most once per cleanup interval. The one request that wins the interval
+    /// removes every expired entry in a single critical section. The expiry index
+    /// names them, so no live entry is visited to find them; an expiry burst is
+    /// still charged to that request. The eviction that follows can walk completed
+    /// entries when active work holds the cache over its target.
+    /// It cannot stop early: every entry and byte limit counts an expired entry
+    /// until it is removed. Admission of another new key does not wait for it,
+    /// because it takes no accounting lock and cleanup holds an index stripe only
+    /// to copy one batch or drop one slot.
     ///
-    /// Stopping early changes no decision, because an expired entry never costs
-    /// a live one its place: admission (`admit_with_reclaim`), completion
-    /// (`make_room_for_completion`) and eviction first remove the expired
-    /// entries that stand in their way.
-    ///
-    /// Starting a cleanup is NOT bypassed by over-capacity. A cache saturated
-    /// with active (non-stale) `InFlight` markers — which are never evicted by
-    /// design — would otherwise stay over capacity indefinitely and force
-    /// cleanup on every request, an attacker-influenceable hot-path
-    /// amplification (finding #12). For the same reason a pass counts as
-    /// unfinished only if it ran out of budget, not if nothing more could go.
-    /// The throttle clock is monotonic (finding #57).
+    /// The throttle is unconditional: it is NOT bypassed by over-capacity. A
+    /// cache saturated with active (non-stale) `InFlight` markers — which are
+    /// never evicted by design — would otherwise stay over capacity indefinitely
+    /// and force cleanup on every request, an attacker-influenceable hot-path
+    /// amplification (finding #12). The throttle clock is monotonic (finding
+    /// #57).
     fn cleanup_local_cache(&self) {
-        let Some(_guard) = self.claim_cleanup() else {
-            return;
-        };
-        let finished = self.cleanup_pass_locked();
-        self.local
-            .cleanup_unfinished
-            .store(!finished, Ordering::Relaxed);
-    }
-
-    /// The accounting lock, if this request is the one to run a cleanup pass.
-    fn claim_cleanup(&self) -> Option<MutexGuard<'_, ()>> {
         let now_secs = monotonic_secs();
 
-        // Because callers within the interval do not get past this check, the
-        // compare_exchange below can never be a same-value no-op: any thread
-        // that reaches it loaded a `last` at least one interval older than
-        // `now_secs` (or the NEVER sentinel), so exactly one thread per
-        // interval wins the CAS and starts a cleanup.
+        // Throttle cleanups to once per interval. This gate is unconditional
+        // (no over-capacity bypass), and because callers within the interval
+        // return here, the compare_exchange below can never be a same-value
+        // no-op: any thread that reaches it loaded a `last` at least
+        // CLEANUP_INTERVAL_SECS older than `now_secs` (or the NEVER sentinel),
+        // so exactly one thread per interval wins the CAS and cleans up.
         let last = self.local.last_cleanup.load(Ordering::Relaxed);
         let cleanup_interval_secs = CLEANUP_INTERVAL_SECS.min(self.inflight_ttl.as_secs().max(1));
-        if cleanup_due(last, now_secs, cleanup_interval_secs) {
-            return self
-                .local
-                .last_cleanup
-                .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
-                .ok()
-                .map(|_| self.accounting_guard());
+        if !cleanup_due(last, now_secs, cleanup_interval_secs) {
+            return;
         }
-        if !self.local.cleanup_unfinished.load(Ordering::Relaxed) {
-            return None;
+        if self
+            .local
+            .last_cleanup
+            .compare_exchange(last, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return; // Another thread is doing cleanup this interval
         }
-        match self.local.accounting_lock.try_lock() {
-            Ok(guard) => Some(guard),
-            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        }
-    }
 
-    /// `false` when the pass ran out of budget.
-    fn cleanup_pass_locked(&self) -> bool {
-        let mut budget = CLEANUP_BATCH;
-        self.reclaim_expired_locked(&ALL_ENTRY_KINDS, &mut budget, Instant::now(), |_| false)
-            == Reclaimed::NoneLeft
-            && self.evict_completed_over_capacity_locked(&mut budget, false)
-            && self.advance_completed_evict_cursor_locked(&mut budget)
-    }
-
-    fn any_expired(&self, kind: EntryKind, now: Instant) -> bool {
-        self.local
-            .expiry_index
-            .iter()
-            .any(|stripe| lock_expiry_stripe(stripe).next_expired(kind, now).is_some())
-    }
-
-    /// Remove entries of `kinds` that expired by `now`, one at a time, until
-    /// `enough` holds, none is left, or `budget` is spent.
-    fn reclaim_expired_locked(
-        &self,
-        kinds: &[EntryKind],
-        budget: &mut usize,
-        now: Instant,
-        enough: impl Fn(&Self) -> bool,
-    ) -> Reclaimed {
-        if enough(self) {
-            return Reclaimed::Enough;
-        }
+        let _guard = self.accounting_guard();
+        let now = Instant::now();
+        // Decrement counters for entries actually removed instead of storing a
+        // snapshot, so concurrent inserts cannot be overwritten by stale counts
+        // from this cleanup pass.
         for stripe in &self.local.expiry_index {
-            for kind in kinds {
-                loop {
-                    // The stripe lock is released before the shard lock is taken.
-                    let expired = lock_expiry_stripe(stripe)
-                        .next_expired(*kind, now)
-                        .map(str::to_string);
-                    let Some(key) = expired else {
-                        break;
-                    };
-                    if !self.spend_cleanup_budget(budget) {
-                        return Reclaimed::BudgetSpent;
-                    }
-                    #[cfg(feature = "test-support")]
+            let mut last = None;
+            loop {
+                let batch = lock_expiry_stripe(stripe).expired_batch(last.as_ref(), now);
+                #[cfg(feature = "test-support")]
+                if !batch.is_empty() {
                     self.run_cleanup_hook_for_tests();
+                }
+                last = batch.last().cloned();
+                let finished = batch.len() < EXPIRY_BATCH;
+                for (_, key) in batch {
                     self.remove_expired_locked(key, now);
-                    if enough(self) {
-                        return Reclaimed::Enough;
-                    }
+                }
+                if finished {
+                    break;
                 }
             }
         }
-        Reclaimed::NoneLeft
-    }
 
-    /// Take one unit of work from `budget`, or return `false` if none is left.
-    fn spend_cleanup_budget(&self, budget: &mut usize) -> bool {
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        #[cfg(feature = "test-support")]
-        self.local.cleanup_visits.fetch_add(1, Ordering::Relaxed);
-        true
+        self.evict_completed_over_capacity_locked(
+            self.local.completed_count.load(Ordering::Relaxed),
+            self.local.inflight_count.load(Ordering::Relaxed),
+            false,
+        );
+        self.advance_completed_evict_cursor_locked();
     }
 
     /// Remove `key` and release what it was charged, if it expired by `now`.
     fn remove_expired_locked(&self, key: String, now: Instant) {
+        #[cfg(feature = "test-support")]
+        self.local.cleanup_visits.fetch_add(1, Ordering::Relaxed);
         // The key may have been released or taken over since the index was
         // read; a live successor stays.
         let Entry::Occupied(entry) = self.local.local_cache.entry(key) else {
@@ -3580,9 +3395,21 @@ impl RequestDeduplication {
         }
     }
 
-    /// Bring the cache back to `max_entries` after a completion. The accounting
-    /// lock is released after each `CLEANUP_BATCH`.
     fn evict_completed_over_capacity(
+        &self,
+        completed_hint: usize,
+        inflight_hint: usize,
+        preserve_one_completed: bool,
+    ) {
+        let _guard = self.accounting_guard();
+        self.evict_completed_over_capacity_locked(
+            completed_hint,
+            inflight_hint,
+            preserve_one_completed,
+        );
+    }
+
+    fn evict_completed_over_capacity_locked(
         &self,
         completed_hint: usize,
         inflight_hint: usize,
@@ -3591,44 +3418,24 @@ impl RequestDeduplication {
         if completed_hint == 0 || completed_hint.saturating_add(inflight_hint) <= self.max_entries {
             return;
         }
-        loop {
-            let _guard = self.accounting_guard();
-            let mut budget = CLEANUP_BATCH;
-            if self.evict_completed_over_capacity_locked(&mut budget, preserve_one_completed) {
-                return;
-            }
-        }
+        // Eviction is opportunistic on proxy paths; if another caller is
+        // already trimming, skip instead of parking a Tokio worker.
+        let Ok(_guard) = self.local.eviction_lock.try_lock() else {
+            return;
+        };
+        self.evict_completed_over_capacity_guarded(
+            self.local.completed_count.load(Ordering::Relaxed),
+            self.local.inflight_count.load(Ordering::Relaxed),
+            preserve_one_completed,
+        );
     }
 
-    fn entries_over_capacity(&self) -> usize {
-        self.local
-            .completed_count
-            .load(Ordering::Relaxed)
-            .saturating_add(self.local.inflight_count.load(Ordering::Relaxed))
-            .saturating_sub(self.max_entries)
-    }
-
-    /// `false` when `budget` ran out before the cache was back to
-    /// `max_entries`, or as close as it can get.
-    fn evict_completed_over_capacity_locked(
+    fn evict_completed_over_capacity_guarded(
         &self,
-        budget: &mut usize,
+        completed_hint: usize,
+        inflight_hint: usize,
         preserve_one_completed: bool,
-    ) -> bool {
-        // Expired entries give up their slots first. The counters are read again
-        // only once none is left, so a marker admitted meanwhile can never push
-        // out a live completion in place of an expired entry.
-        let reclaimed =
-            self.reclaim_expired_locked(&ALL_ENTRY_KINDS, budget, Instant::now(), |this| {
-                this.entries_over_capacity() == 0
-                    || this.local.completed_count.load(Ordering::Relaxed) == 0
-            });
-        match reclaimed {
-            Reclaimed::Enough => return true,
-            Reclaimed::BudgetSpent => return false,
-            Reclaimed::NoneLeft => {}
-        }
-
+    ) {
         // Enforce max entries by removing oldest Completed entries first —
         // oldest by COMPLETION sequence, not by last access. A replay clones
         // the retained response without touching `completed_order`, so this is
@@ -3640,24 +3447,27 @@ impl RequestDeduplication {
         // evicting them would release the in-flight lock while the original
         // request is still executing — a duplicate retry for that key would
         // then bypass the lock and re-execute side-effecting operations. Stale
-        // InFlight markers were removed above. This means max_entries can be temporarily exceeded if the cache is
+        // InFlight markers are dropped by the throttled expiry scan. This
+        // means max_entries can be temporarily exceeded if the cache is
         // saturated with active in-flight work; correctness is strictly
         // preferred over hitting the entry target. The live share is still
         // hard-bounded: admission refuses a new key once
         // `max_inflight_entries` live markers exist.
-        let completed = self.local.completed_count.load(Ordering::Relaxed);
-        let mut to_remove = self
-            .entries_over_capacity()
-            .min(completed.saturating_sub(usize::from(preserve_one_completed)));
+        let mut to_remove = completed_hint
+            .saturating_add(inflight_hint)
+            .saturating_sub(self.max_entries)
+            .min(if preserve_one_completed {
+                completed_hint.saturating_sub(1)
+            } else {
+                completed_hint
+            });
+        if to_remove == 0 {
+            return;
+        }
 
-        let mut finished = true;
         let mut sequence = self.local.evict_cursor();
         let limit = self.local.completed_sequence.load(Ordering::Relaxed);
         while to_remove > 0 && sequence < limit {
-            if !self.spend_cleanup_budget(budget) {
-                finished = false;
-                break;
-            }
             let current_sequence = sequence;
             match self.remove_completed_sequence_locked(sequence) {
                 CompletedSequenceRemoval::Removed => {
@@ -3696,7 +3506,6 @@ impl RequestDeduplication {
         self.local
             .next_completed_evict_sequence
             .store(sequence, Ordering::Relaxed);
-        finished
     }
 
     fn remove_completed_sequence_locked(&self, sequence: u64) -> CompletedSequenceRemoval {
@@ -3753,9 +3562,13 @@ impl RequestDeduplication {
             }
         };
 
-        // The only completion left, competing with nothing but active work, stays
-        // replayable whichever path found the cache over capacity.
-        if retain_barrier_on_eviction && self.local.completed_count.load(Ordering::Relaxed) == 1 {
+        // The only completion left stays replayable while it fits next to the
+        // execution barriers, because then only active work, which ends or
+        // expires, holds the cache over capacity.
+        if retain_barrier_on_eviction
+            && self.local.completed_count.load(Ordering::Relaxed) == 1
+            && self.local.execution_barrier_count.load(Ordering::Relaxed) < self.max_entries
+        {
             return CompletedSequenceRemoval::SoleProtected;
         }
 
@@ -3824,10 +3637,14 @@ impl RequestDeduplication {
         });
     }
 
-    /// Move the eviction cursor past pruned sequences. `false` when `budget`
-    /// ran out first.
-    fn advance_completed_evict_cursor_locked(&self, budget: &mut usize) -> bool {
-        let mut finished = true;
+    fn advance_completed_evict_cursor_locked(&self) {
+        let Ok(_guard) = self.local.eviction_lock.try_lock() else {
+            return;
+        };
+        self.advance_completed_evict_cursor_guarded();
+    }
+
+    fn advance_completed_evict_cursor_guarded(&self) {
         let mut sequence = self.local.evict_cursor();
         let limit = self.local.completed_sequence.load(Ordering::Relaxed);
         while sequence < limit {
@@ -3839,10 +3656,6 @@ impl RequestDeduplication {
                 break;
             }
             drop(order_entry);
-            if !self.spend_cleanup_budget(budget) {
-                finished = false;
-                break;
-            }
             if self
                 .local
                 .completed_order
@@ -3863,7 +3676,6 @@ impl RequestDeduplication {
         self.local
             .next_completed_evict_sequence
             .store(sequence, Ordering::Relaxed);
-        finished
     }
 }
 

@@ -23,6 +23,7 @@ use ferrum_edge::_test_support::{
     request_deduplication_request_identity_for_test,
     request_deduplication_set_cleanup_hook_for_test,
     request_deduplication_set_request_state_for_test,
+    request_deduplication_takeover_attempts_for_test,
     request_deduplication_with_instance_id_for_test,
     request_deduplication_with_policy_identity_for_test, set_request_headers_to_redact_for_test,
     set_response_presentation_policy_digest_for_test,
@@ -5719,30 +5720,8 @@ fn assert_replayed_body(result: PluginResult, expected: &[u8]) {
     }
 }
 
-/// The most cleanup work one request may do for entries that are in nobody's way.
-const CLEANUP_BATCH: usize = 64;
-
-/// Repeat the request for `live_key`, which the cache already answers, until
-/// cleanup has nothing left to do. Returns the most work one request did.
-async fn finish_cleanup(plugin: &RequestDeduplication, live_key: &str) -> usize {
-    let mut worst = 0;
-    loop {
-        let before = request_deduplication_cleanup_visits_for_test(plugin);
-        let (_, result) = admit_keyed(plugin, live_key).await;
-        assert!(
-            !matches!(result, PluginResult::Continue),
-            "{live_key} must stay protected during cleanup"
-        );
-        let work = request_deduplication_cleanup_visits_for_test(plugin) - before;
-        if work == 0 {
-            return worst;
-        }
-        worst = worst.max(work);
-    }
-}
-
-/// Cleanup handles the entries that expired and no live one, a bounded number
-/// per request, and later requests finish what one leaves.
+/// A due cleanup looks up the entries that expired and no live one, and one
+/// request removes the whole burst.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
 async fn cleanup_visits_only_expired_entries_and_removes_them_all() {
@@ -5765,204 +5744,19 @@ async fn cleanup_visits_only_expired_entries_and_removes_them_all() {
 
     request_deduplication_expire_completed_entries_for_test(&plugin);
     admit_fresh(&plugin, "after-burst").await;
-    assert_eq!(
-        request_deduplication_cleanup_visits_for_test(&plugin),
-        CLEANUP_BATCH
-    );
-    assert_eq!(plugin.tracked_keys_count(), Some(252 - CLEANUP_BATCH));
-    assert_completed_size_exact(&plugin);
-    assert!(finish_cleanup(&plugin, "after-burst").await <= CLEANUP_BATCH);
+    assert_eq!(request_deduplication_cleanup_visits_for_test(&plugin), 200);
     assert_eq!(plugin.tracked_keys_count(), Some(52));
     assert_eq!(assert_completed_size_exact(&plugin), 0);
 
-    let before = request_deduplication_cleanup_visits_for_test(&plugin);
     request_deduplication_expire_inflight_entries_for_test(&plugin);
     admit_fresh(&plugin, "after-markers").await;
-    assert_eq!(
-        request_deduplication_cleanup_visits_for_test(&plugin) - before,
-        52
-    );
+    assert_eq!(request_deduplication_cleanup_visits_for_test(&plugin), 252);
     assert_eq!(plugin.tracked_keys_count(), Some(1));
     assert_eq!(
         request_deduplication_live_inflight_count_snapshot_for_test(&plugin),
         1
     );
     assert_completed_size_exact(&plugin);
-}
-
-/// However many entries expire together, no request handles more than one batch,
-/// and the burst is gone after a proportional number of requests.
-#[tokio::test]
-async fn an_expiry_burst_is_shared_between_requests() {
-    const BURST: usize = 10_000;
-    let plugin = make_plugin(json!({
-        "ttl_seconds": 300,
-        "max_inflight_entries": BURST
-    }));
-    for index in 0..BURST {
-        admit_fresh(&plugin, &format!("burst-{index}")).await;
-    }
-    request_deduplication_expire_inflight_entries_for_test(&plugin);
-
-    admit_fresh(&plugin, "after-burst").await;
-    assert_eq!(
-        request_deduplication_cleanup_visits_for_test(&plugin),
-        CLEANUP_BATCH
-    );
-    assert_eq!(
-        finish_cleanup(&plugin, "after-burst").await,
-        CLEANUP_BATCH,
-        "one request must not pay for the burst"
-    );
-    assert_eq!(
-        request_deduplication_cleanup_visits_for_test(&plugin),
-        BURST,
-        "each expired entry must be handled once"
-    );
-    assert_eq!(plugin.tracked_keys_count(), Some(1));
-    assert_eq!(
-        request_deduplication_live_inflight_count_snapshot_for_test(&plugin),
-        1
-    );
-    assert_completed_size_exact(&plugin);
-}
-
-/// A key retried while its burst is only partly cleaned up gets one new owner,
-/// which neither the late old owner nor the rest of the cleanup can remove.
-#[tokio::test]
-async fn a_successor_survives_the_rest_of_the_cleanup() {
-    let plugin = make_plugin(json!({ "ttl_seconds": 300 }));
-    let mut owners = Vec::new();
-    for index in 0..300 {
-        // A cancelled request never reaches a terminal hook: its marker stays.
-        owners.push(admit_fresh(&plugin, &format!("cancelled-{index}")).await);
-    }
-    request_deduplication_expire_inflight_entries_for_test(&plugin);
-
-    for index in [0, 150, 299] {
-        let key = format!("cancelled-{index}");
-        admit_fresh(&plugin, &key).await;
-        release_marker(&plugin, &mut owners[index]).await;
-        match admit_keyed(&plugin, &key).await.1 {
-            PluginResult::Reject { status_code, .. } => assert_eq!(status_code, 409),
-            other => panic!("the successor must still own {key}, got {other:?}"),
-        }
-        assert_completed_size_exact(&plugin);
-    }
-    finish_cleanup(&plugin, "cancelled-0").await;
-    assert_eq!(plugin.tracked_keys_count(), Some(3));
-    assert_eq!(
-        request_deduplication_live_inflight_count_snapshot_for_test(&plugin),
-        3
-    );
-    assert_completed_size_exact(&plugin);
-}
-
-/// Expired barriers that are still stored must not send a new external operation
-/// to the process-wide refusal, also after a reload lowered `max_entries`.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
-async fn expired_barriers_leave_room_for_a_live_one() {
-    const TOO_LARGE: &[u8] = &[b'x'; 2048];
-    let _policy = pinned_policy_guard();
-    let generation = |max_entries: usize| {
-        make_generation(
-            "expired-barriers",
-            json!({
-                "ttl_seconds": 300,
-                "max_entries": max_entries,
-                "max_inflight_entries": 200,
-                "max_entry_size_bytes": 1024
-            }),
-        )
-    };
-    let before = generation(200);
-    for index in 0..200 {
-        let mut ctx = admit_fresh(&before, &format!("operation-{index}")).await;
-        complete_external_operation(&before, &mut ctx, TOO_LARGE).await;
-    }
-    let after = generation(1);
-    assert_eq!(after.tracked_keys_count(), Some(200));
-    request_deduplication_expire_execution_barriers_for_test(&after);
-
-    let mut ctx = admit_fresh(&after, "operation-new").await;
-    complete_external_operation(&after, &mut ctx, TOO_LARGE).await;
-    assert_eq!(after.tracked_keys_count(), Some(1));
-    admit_fresh(&after, "unrelated").await;
-    match admit_keyed(&after, "operation-new").await.1 {
-        PluginResult::Reject { status_code, .. } => assert_eq!(status_code, 409),
-        other => panic!("the new operation must be protected, got {other:?}"),
-    }
-    assert_completed_size_exact(&after);
-}
-
-/// A response larger than the whole byte budget is refused without removing
-/// anything; one that fits removes only what stands in its way.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
-async fn a_completion_reclaims_only_the_bytes_it_needs() {
-    const MAX_TOTAL: usize = 200_000;
-    let _policy = pinned_policy_guard();
-    let plugin = make_plugin(json!({
-        "ttl_seconds": 300,
-        "max_total_size_bytes": MAX_TOTAL
-    }));
-    for index in 0..300 {
-        let mut ctx = admit_fresh(&plugin, &format!("small-{index}")).await;
-        complete_response_with_body(&plugin, &mut ctx, &[b's'; 160]).await;
-    }
-    let mut impossible = admit_fresh(&plugin, "impossible").await;
-    let mut fitting = admit_fresh(&plugin, "fitting").await;
-    request_deduplication_expire_completed_entries_for_test(&plugin);
-
-    complete_response_with_body(&plugin, &mut impossible, &vec![b'i'; MAX_TOTAL + 1]).await;
-    assert_eq!(request_deduplication_cleanup_visits_for_test(&plugin), 0);
-
-    // One byte more than what is free needs one expired entry.
-    let small = assert_completed_size_exact(&plugin) / 300;
-    let free = MAX_TOTAL - small * 300;
-    let body = vec![b'f'; free - (small - 160) + 1];
-    complete_response_with_body(&plugin, &mut fitting, &body).await;
-    assert_eq!(request_deduplication_cleanup_visits_for_test(&plugin), 1);
-    assert!(assert_completed_size_exact(&plugin) <= MAX_TOTAL);
-    assert_replayed_body(admit_keyed(&plugin, "fitting").await.1, &body);
-}
-
-/// Eviction that a bounded cleanup still owes must not cost a completion its
-/// replay: it is finished before the byte budget refuses one.
-#[tokio::test]
-#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
-async fn owed_eviction_is_finished_before_a_completion_is_refused() {
-    const MAX_TOTAL: usize = 60_000;
-    let _policy = pinned_policy_guard();
-    let before = make_generation("owed-eviction", json!({ "ttl_seconds": 300 }));
-    for index in 0..200 {
-        let mut ctx = admit_fresh(&before, &format!("small-{index}")).await;
-        complete_response_with_body(&before, &mut ctx, &[b's'; 160]).await;
-    }
-    let after = make_generation(
-        "owed-eviction",
-        json!({
-            "ttl_seconds": 300,
-            "max_entries": 10,
-            "max_total_size_bytes": MAX_TOTAL
-        }),
-    );
-    // Only makes cleanup due.
-    request_deduplication_backdate_inflight_for_test(&after, std::time::Duration::from_secs(1));
-    let mut ctx = admit_fresh(&after, "large").await;
-    assert_eq!(
-        after.tracked_keys_count(),
-        Some(201 - CLEANUP_BATCH),
-        "the cleanup must stop part-way"
-    );
-    let large = vec![b'l'; 40_000];
-    assert!(assert_completed_size_exact(&after) + large.len() > MAX_TOTAL);
-
-    complete_response_with_body(&after, &mut ctx, &large).await;
-    assert_eq!(after.tracked_keys_count(), Some(10));
-    assert!(assert_completed_size_exact(&after) <= MAX_TOTAL);
-    assert_replayed_body(admit_keyed(&after, "large").await.1, &large);
 }
 
 /// Resolving the shared state of many policies prunes a bounded number of other
@@ -5979,7 +5773,34 @@ fn shared_state_registry_work_stays_linear_in_policies() {
     assert_eq!(held, 1, "dead policies must not accumulate");
 }
 
-/// While a cleanup is stopped between finding an entry and removing it, new keys
+/// Enough markers that index stripes hold more than one batch each: one cleanup
+/// still removes them all, and visits each once.
+#[tokio::test]
+async fn cleanup_removes_a_burst_larger_than_one_batch() {
+    const BURST: usize = 6_400;
+    let plugin = make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_inflight_entries": BURST
+    }));
+    for index in 0..BURST {
+        admit_fresh(&plugin, &format!("burst-{index}")).await;
+    }
+    request_deduplication_expire_inflight_entries_for_test(&plugin);
+
+    admit_fresh(&plugin, "after-burst").await;
+    assert_eq!(
+        request_deduplication_cleanup_visits_for_test(&plugin),
+        BURST
+    );
+    assert_eq!(plugin.tracked_keys_count(), Some(1));
+    assert_eq!(
+        request_deduplication_live_inflight_count_snapshot_for_test(&plugin),
+        1
+    );
+    assert_completed_size_exact(&plugin);
+}
+
+/// While a cleanup is stopped between copying a batch and removing it, new keys
 /// are still admitted, whatever index stripe or cache shard they fall in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_keys_are_admitted_while_a_cleanup_runs() {
@@ -6022,7 +5843,6 @@ async fn new_keys_are_admitted_while_a_cleanup_runs() {
         "admissions waited for the running cleanup"
     );
     cleaner.await.expect("cleanup task");
-    finish_cleanup(&plugin, "cleaner").await;
 
     assert_eq!(plugin.tracked_keys_count(), Some(1_001));
     assert_completed_size_exact(&plugin);
@@ -6084,11 +5904,9 @@ async fn concurrent_completions_after_an_expiry_burst_are_both_replayable() {
         "ttl_seconds": 300,
         "max_total_size_bytes": MAX_TOTAL
     })));
-    // More than the two admissions below clean up, so that the completions
-    // themselves must reclaim the rest.
-    for index in 0..240 {
+    for index in 0..150 {
         let mut ctx = admit_fresh(&plugin, &format!("small-{index}")).await;
-        complete_response_with_body(&plugin, &mut ctx, &[b's'; 160]).await;
+        complete_response_with_body(&plugin, &mut ctx, &[b's'; 500]).await;
     }
     let large = vec![b'l'; 45_000];
     assert!(
@@ -6119,8 +5937,8 @@ async fn concurrent_completions_after_an_expiry_burst_are_both_replayable() {
     }
 }
 
-/// Expired markers a bounded cleanup left behind must not hold entry capacity,
-/// or a live completion would be evicted in their place.
+/// Expired markers must not hold entry capacity after a cleanup, or a live
+/// completion would be evicted in their place.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
 async fn expired_markers_never_cost_a_live_completion_its_slot() {
@@ -6136,13 +5954,9 @@ async fn expired_markers_never_cost_a_live_completion_its_slot() {
     request_deduplication_expire_inflight_entries_for_test(&plugin);
 
     let mut live_ctx = admit_fresh(&plugin, "live").await;
-    admit_fresh(&plugin, "next").await;
-    assert_eq!(
-        plugin.tracked_keys_count(),
-        Some(3),
-        "one expired marker must be left when the completion evicts"
-    );
+    assert_eq!(plugin.tracked_keys_count(), Some(1));
     complete_response(&plugin, &mut live_ctx).await;
+    admit_fresh(&plugin, "next").await;
 
     assert_eq!(plugin.tracked_keys_count(), Some(2));
     assert_replayed(admit_keyed(&plugin, "live").await.1);
@@ -6185,7 +5999,7 @@ async fn expired_markers_do_not_bypass_a_lowered_inflight_ceiling() {
 }
 
 /// The only protected completion stays replayable while it competes with
-/// active work, also while cleanup continues and at the next interval.
+/// active work, also right after a cleanup that removed a burst.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
 async fn the_sole_protected_replay_survives_an_expiry_burst() {
@@ -6195,7 +6009,7 @@ async fn the_sole_protected_replay_survives_an_expiry_burst() {
         "max_entries": 1,
         "max_inflight_entries": 200
     }));
-    for index in 0..129 {
+    for index in 0..64 {
         admit_fresh(&plugin, &format!("abandoned-{index}")).await;
     }
     request_deduplication_expire_inflight_entries_for_test(&plugin);
@@ -6206,10 +6020,155 @@ async fn the_sole_protected_replay_survives_an_expiry_burst() {
 
     assert_replayed_body(admit_keyed(&plugin, "protected").await.1, b"executed");
     assert_eq!(plugin.tracked_keys_count(), Some(2));
+    assert_completed_size_exact(&plugin);
+}
+
+/// An interval cleanup keeps the only protected completion replayable while the
+/// cache is over its target only because of active work.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn an_interval_cleanup_keeps_the_sole_protected_replay() {
+    let _policy = pinned_policy_guard();
+    let plugin = make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_entries": 1,
+        "max_inflight_entries": 2
+    }));
+    let mut protected_ctx = admit_fresh(&plugin, "protected").await;
+    admit_fresh(&plugin, "active").await;
+    complete_external_operation(&plugin, &mut protected_ctx, b"executed").await;
+
     // Ageing the active marker by less than its lease only makes cleanup due.
     request_deduplication_backdate_inflight_for_test(&plugin, std::time::Duration::from_secs(1));
     assert_replayed_body(admit_keyed(&plugin, "protected").await.1, b"executed");
+    assert_eq!(plugin.tracked_keys_count(), Some(2));
     assert_completed_size_exact(&plugin);
+}
+
+/// A marker that has left the cache must already be off the counters. Eviction
+/// reads them, and would drop a live replay to free a slot that is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_released_marker_is_never_counted_after_it_left_the_cache() {
+    const WORKERS: usize = 4;
+    const PER_WORKER: usize = 1_000;
+    for round in 0..10 {
+        let plugin = Arc::new(make_plugin(json!({ "ttl_seconds": 300 })));
+        let mut releases = Vec::new();
+        for worker in 0..WORKERS {
+            let mut owners = Vec::new();
+            for index in 0..PER_WORKER {
+                owners.push(admit_fresh(&plugin, &format!("owner-{worker}-{index}")).await);
+            }
+            releases.push((Arc::clone(&plugin), owners));
+        }
+        let tasks: Vec<_> = releases
+            .into_iter()
+            .map(|(plugin, mut owners)| {
+                tokio::spawn(async move {
+                    for ctx in &mut owners {
+                        release_marker(&plugin, ctx).await;
+                    }
+                })
+            })
+            .collect();
+        // Nothing is admitted meanwhile, so both numbers only go down, and the
+        // one read second can never be the larger one.
+        while tasks.iter().any(|task| !task.is_finished()) {
+            let held = plugin.tracked_keys_count().expect("local entry count");
+            let counted = request_deduplication_inflight_count_snapshot_for_test(&plugin);
+            let live = request_deduplication_live_inflight_count_snapshot_for_test(&plugin);
+            assert!(
+                counted <= held && live <= held,
+                "round {round}: {counted} counted and {live} live of {held} markers"
+            );
+        }
+        for task in tasks {
+            task.await.expect("release task");
+        }
+        assert_eq!(plugin.tracked_keys_count(), Some(0));
+        assert_eq!(
+            request_deduplication_inflight_count_snapshot_for_test(&plugin),
+            0
+        );
+        assert_completed_size_exact(&plugin);
+    }
+}
+
+/// A takeover that waited for a running cleanup gets its whole lease: counting
+/// the wait would let a duplicate execute while the new owner still runs.
+///
+/// Every request blocks its own thread, so none of them can hold up another one
+/// or the clock.
+#[test]
+fn waiting_for_a_cleanup_does_not_shorten_the_lease() {
+    const LEASE_SECONDS: u64 = 3;
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(30);
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+    let _policy = pinned_policy_guard();
+    let plugin = Arc::new(make_plugin(json!({
+        "ttl_seconds": 300,
+        "inflight_ttl_seconds": LEASE_SECONDS
+    })));
+    block_on(async {
+        let mut ctx = admit_fresh(&plugin, "taken-over").await;
+        complete_response(&plugin, &mut ctx).await;
+    });
+    request_deduplication_expire_completed_entries_for_test(&plugin);
+
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let (resumed_tx, resumed_rx) = std::sync::mpsc::channel();
+    request_deduplication_set_cleanup_hook_for_test(
+        &plugin,
+        Box::new(move || {
+            let _ = paused_tx.send(());
+            let _ = resumed_tx.send(resume_rx.recv_timeout(GIVE_UP).is_ok());
+        }),
+    );
+    let admit_on_thread = |key: &'static str| {
+        let plugin = Arc::clone(&plugin);
+        std::thread::spawn(move || {
+            block_on(admit_fresh(&plugin, key));
+        })
+    };
+    let cleaner = admit_on_thread("cleaner");
+    paused_rx
+        .recv_timeout(GIVE_UP)
+        .expect("the cleanup must reach the hook");
+
+    // The cleanup holds the accounting lock until it is resumed, so a takeover
+    // that got this far waits for it.
+    let successor = admit_on_thread("taken-over");
+    let started = std::time::Instant::now();
+    while request_deduplication_takeover_attempts_for_test(&plugin) == 0 {
+        assert!(
+            started.elapsed() < GIVE_UP / 2,
+            "the successor must reach the accounting lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(
+        LEASE_SECONDS * 1_000 + 100,
+    ));
+    let _ = resume_tx.send(());
+    assert!(
+        resumed_rx
+            .recv_timeout(GIVE_UP)
+            .expect("the hook must finish"),
+        "the cleanup must be resumed by the test, not by its fallback"
+    );
+    successor.join().expect("successor thread");
+
+    match block_on(admit_keyed(&plugin, "taken-over")).1 {
+        PluginResult::Reject { status_code, .. } => assert_eq!(status_code, 409),
+        other => panic!("the new owner must still hold its lease, got {other:?}"),
+    }
+    cleaner.join().expect("cleanup thread");
 }
 
 /// Every local transition moves the expiry index together with the cache:
@@ -6342,8 +6301,6 @@ async fn concurrent_transitions_keep_the_expiry_index_and_counters_exact() {
     for task in tasks {
         task.await.expect("worker task");
     }
-    // Requests that found the accounting lock taken left their pass undone.
-    finish_cleanup(&plugin, "stale-2").await;
 
     assert_completed_size_exact(&plugin);
     assert_eq!(
