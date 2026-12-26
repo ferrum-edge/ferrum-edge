@@ -28,7 +28,7 @@
 //!     NFC/NFD consumer identity uniqueness under `utf8mb4_0900_bin` (#2994).
 //!   - **forward_migrations_sqlite_postgres_mysql** — SQLite, PostgreSQL 17,
 //!     and MySQL 8.4 (selected by the CI job's `mysql` filter).
-//!     Drives a test-only `V002` forward migration through the production
+//!     Drives the shipped `V002` and a test-only `V003` through the production
 //!     migration runner and `migrate status` / `up` reports: apply, idempotent
 //!     re-run, checksum drift, and refusal of an unknown future version.
 //!   - **db_tls** — PostgreSQL 17 and MySQL 8.4. Verifies chain-only and full

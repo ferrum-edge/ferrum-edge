@@ -2380,6 +2380,16 @@ impl SnapshotDataIntegrityError {
             source,
         }
     }
+
+    /// The resource type, as the display text prints it.
+    pub fn resource_type(&self) -> &'static str {
+        self.resource_type
+    }
+
+    /// The id the display text quotes, unescaped; `None` when unknown.
+    pub fn resource_id(&self) -> Option<&str> {
+        self.resource_id.as_deref()
+    }
 }
 
 impl std::fmt::Display for SnapshotDataIntegrityError {

@@ -4040,6 +4040,8 @@ mod inner {
                 None
             } else {
                 let types: Vec<&str> = resource_types.to_vec();
+                // MongoDB merges one seek per type on the `(namespace,
+                // resource_type, sequence)` index.
                 config_changes
                     .find_one(doc! {
                         "namespace": namespace,

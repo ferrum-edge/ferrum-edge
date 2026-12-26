@@ -6010,6 +6010,8 @@ async fn test_restore_aborts_when_snapshot_cannot_be_loaded() {
     );
 }
 
+const RESTORE_DATA_INTEGRITY_ERROR: &str = "Restore aborted: the prior configuration contains a data-integrity error and could not be snapshotted for rollback. Existing config was NOT deleted; repair the identified stored resource before retrying.";
+
 /// A persisted row that cannot be decoded is a data-integrity failure, not a
 /// transient database outage. Restore still fails closed before delete, but
 /// operators receive a distinct status/class and the safe resource identity.
@@ -6058,9 +6060,19 @@ async fn test_restore_surfaces_corrupt_snapshot_row_as_data_integrity() {
         admin_post(&base_url, "/restore?confirm=true", &token, &restore_payload).await;
 
     assert_eq!(status, 500, "corrupt snapshot response: {:?}", body);
-    assert_eq!(body["failure_class"].as_str(), Some("data_integrity"));
-    let surfaced = body["restore_errors"][0].as_str().unwrap_or_default();
-    assert!(surfaced.contains("proxy") && surfaced.contains("restore-corrupt-row"));
+    assert_eq!(
+        body,
+        json!({
+            "error": RESTORE_DATA_INTEGRITY_ERROR,
+            "restore_errors": [
+                "data-integrity failure decoding proxy resource \"restore-corrupt-row\""
+            ],
+            "restore_error_details": [
+                {"resource_type": "proxy", "resource_id": "restore-corrupt-row"}
+            ],
+            "failure_class": "data_integrity",
+        })
+    );
 
     let corrupt_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM proxies WHERE id = 'restore-corrupt-row'")
@@ -6077,6 +6089,26 @@ async fn test_restore_surfaces_corrupt_snapshot_row_as_data_integrity() {
         "snapshot failure must not delete prior rows"
     );
     assert_eq!(replacement_count, 0, "restore import must not start");
+
+    // An id that is not text cannot be reported: the detail leaves it out.
+    sqlx::query("UPDATE proxies SET id = x'00ff' WHERE id = 'restore-corrupt-row'")
+        .execute(&pool)
+        .await
+        .expect("Failed to corrupt the proxy id");
+    let (status, body) =
+        admin_post(&base_url, "/restore?confirm=true", &token, &restore_payload).await;
+    assert_eq!(status, 500, "unreadable id response: {:?}", body);
+    assert_eq!(
+        body,
+        json!({
+            "error": RESTORE_DATA_INTEGRITY_ERROR,
+            "restore_errors": [
+                "data-integrity failure decoding proxy resource (id unavailable)"
+            ],
+            "restore_error_details": [{"resource_type": "proxy"}],
+            "failure_class": "data_integrity",
+        })
+    );
 }
 
 /// Successful restore recreates API specs (and ownership) from the versioned

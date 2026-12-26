@@ -171,8 +171,8 @@ pub mod _test_support {
     }
 
     /// Build a core SQL migration runner whose declarations are the shipped
-    /// list followed by `migrations`. Tests drive a real forward migration
-    /// (`V002`+) through the production runner with it; no fake migration ships.
+    /// list followed by `migrations`. Tests drive an extra forward
+    /// migration through the production runner with it; no fake migration ships.
     #[cfg(feature = "test-support")]
     pub fn migration_runner_with_test_migrations_for_test(
         pool: sqlx::AnyPool,
@@ -930,6 +930,14 @@ pub mod _test_support {
     /// test compares this inventory with `RestoreRequest.properties`.
     pub fn restore_envelope_field_names_for_test() -> Vec<String> {
         crate::admin::restore_envelope_field_names_for_test()
+    }
+
+    /// The `500` body of a restore aborted by an undecodable stored resource,
+    /// built by the function the restore handler answers with.
+    pub fn restore_data_integrity_body_for_test(
+        integrity_error: &crate::config::db_backend::SnapshotDataIntegrityError,
+    ) -> serde_json::Value {
+        crate::admin::restore_data_integrity_body_for_test(integrity_error)
     }
 
     /// Whether the closed `POST /batch` envelope admits `body` (issue #5565).

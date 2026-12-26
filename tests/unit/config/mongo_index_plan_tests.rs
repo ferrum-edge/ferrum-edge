@@ -515,6 +515,36 @@ fn current_plan_is_the_shipped_versioned_plan() {
     );
 }
 
+/// Plan version 2 only adds the index the admin list revision seeks on, so a
+/// database at version 1 upgrades without dropping or rebuilding any index.
+#[test]
+fn plan_version_2_adds_the_config_change_type_index() {
+    let plan = MongoIndexPlan::current();
+    let keys = doc! { "namespace": 1, "resource_type": 1, "sequence": 1 };
+    let entry = plan
+        .indexes
+        .iter()
+        .find(|entry| entry.collection == "config_changes" && entry.model.keys == keys)
+        .expect("config_changes (namespace, resource_type, sequence) index");
+    assert_eq!(
+        planned_index_name(&entry.model),
+        "namespace_1_resource_type_1_sequence_1"
+    );
+    assert!(plan.version >= 2);
+    assert!(
+        plan.retired.iter().all(|retired| retired.retired_in != 2),
+        "version 2 drops no index"
+    );
+    // Polling and the fallback to the oldest retained change keep theirs.
+    let namespace_only = doc! { "namespace": 1, "sequence": 1 };
+    assert!(
+        plan.indexes
+            .iter()
+            .any(|entry| entry.collection == "config_changes"
+                && entry.model.keys == namespace_only)
+    );
+}
+
 fn later_plan() -> MongoIndexPlan {
     MongoIndexPlan {
         version: 3,
