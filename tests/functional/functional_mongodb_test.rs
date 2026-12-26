@@ -4271,6 +4271,31 @@ async fn test_mongodb_index_plan_version_is_recorded_and_forward_only() {
         MONGO_INDEX_PLAN_VERSION
     );
 
+    // A database that the previous release left at plan version 1 lacks the
+    // config-change type index; `up` adds it and records the new version.
+    const TYPE_INDEX: &str = "namespace_1_resource_type_1_sequence_1";
+    let changes = db.collection::<Document>("config_changes");
+    changes.drop_index(TYPE_INDEX).await.unwrap();
+    versions
+        .update_one(
+            doc! {
+                "_id": ferrum_edge::config::mongo_index_plan::MONGO_INDEX_PLAN_VERSION_DOCUMENT_ID,
+            },
+            doc! { "$set": { "version": 1_i64 } },
+        )
+        .await
+        .unwrap();
+    store.run_migrations().await.unwrap();
+    assert_eq!(
+        recorded_plan_version(&versions).await,
+        MONGO_INDEX_PLAN_VERSION
+    );
+    let names = changes.list_index_names().await.unwrap();
+    assert!(
+        names.iter().any(|name| name == TYPE_INDEX),
+        "the upgrade must add {TYPE_INDEX}: {names:?}"
+    );
+
     // A test-only next plan version: add one index, retire a legacy one.
     proxies.create_index(legacy_index()).await.unwrap();
     let mut next = MongoIndexPlan::current();
@@ -4743,6 +4768,74 @@ fn profiled_count(entry: &Document, field: &str) -> i64 {
         Some(Bson::Int64(value)) => *value,
         other => panic!("profiler `{field}` is not an integer: {other:?} in {entry}"),
     }
+}
+
+/// The admin list revision seeks the newest change of each resource type. It
+/// must not walk back over the changes of other types.
+#[tokio::test]
+#[ignore = "requires a live MongoDB server"]
+async fn test_mongodb_collection_revision_seeks_each_resource_type() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    let (store, observer) = expected_ids_mongo_store(&url, None).await;
+    // The changes of both wanted types are the oldest of the namespace.
+    let changes: Vec<Document> = (1..=2_000_i64)
+        .map(|sequence| {
+            let resource_type = match sequence {
+                1 => "proxy",
+                2 => "plugin_config",
+                _ => "consumer",
+            };
+            doc! {
+                "namespace": "ferrum",
+                "sequence": sequence,
+                "resource_type": resource_type,
+                "resource_id": format!("r{sequence}"),
+                "operation": "upsert",
+            }
+        })
+        .collect();
+    observer
+        .collection::<Document>("config_changes")
+        .insert_many(&changes)
+        .await
+        .expect("seed change records");
+
+    for (types, expected) in [
+        (&["proxy"][..], 1),
+        (&["plugin_config"][..], 2),
+        (&["proxy", "plugin_config"][..], 2),
+        (&["consumer", "proxy"][..], 2_000),
+        // No change of the type is retained: the oldest retained change.
+        (&["upstream"][..], 1),
+    ] {
+        start_profiling(&observer).await;
+        let revision = store
+            .config_collection_revision("ferrum", types)
+            .await
+            .expect("collection revision");
+        let operations = stop_profiling(&observer, "config_changes").await;
+        assert_eq!(revision, expected, "{types:?}");
+        assert!(!operations.is_empty(), "{types:?}: no profiled read");
+        for operation in &operations {
+            let keys = profiled_count(operation, "keysExamined");
+            assert!(
+                keys < 100,
+                "{types:?}: examined {keys} index keys: {operation}"
+            );
+        }
+    }
+
+    observer.drop().await.expect("drop per-run database");
 }
 
 async fn assert_uniqueness_checks_use_partial_indexes(url: &str, replica_set: Option<&str>) {

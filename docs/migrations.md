@@ -793,6 +793,20 @@ shells exist. Status refuses a newer applied or in-progress plan version and a
 0.9.x database (the same marker as step 1), and connectivity or authentication
 failures return nonzero.
 
+### Index plan versions
+
+| Plan version | Change |
+|---|---|
+| 1 | The plan of 1.0.0 to 1.4.0. |
+| 2 | Adds the index `{namespace: 1, resource_type: 1, sequence: 1}` on `config_changes`, which the revision of the admin list endpoints reads. No index is dropped or rebuilt, and no document changes. |
+
+A release at plan version 1 refuses a database at version 2, so going back means
+restoring the backup taken before the upgrade.
+
+Reads and writes of `config_changes` go on while MongoDB builds the index.
+On a test machine (MongoDB 7) that took about 0.1 seconds for one namespace with
+its full 100,000 change records and 0.7 seconds for ten.
+
 ### Changing the MongoDB index plan
 
 Each change bumps `MONGO_INDEX_PLAN_VERSION` by one in the release that makes it:

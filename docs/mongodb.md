@@ -858,7 +858,7 @@ MongoDB replica sets use the same durable incremental polling strategy as SQL ba
 4. **Retention:** Old change records are compacted after the retained per-namespace window. If a poller's cursor is older than retained history, it falls back to the same full-load path and reseeds the sequence cursor.
 5. **Fallback:** If incremental poll fails, Ferrum falls back to the same full-load path and rejects the candidate on any query, decode, or runtime load validation error.
 
-The `config_changes` collection has `{namespace, sequence}` and `{sequence}` indexes so polling cost is proportional to the number of retained changes read, not total runtime resource count.
+The `config_changes` collection has `{namespace, sequence}` and `{sequence}` indexes so polling cost is proportional to the number of retained changes read, not total runtime resource count. Its `{namespace, resource_type, sequence}` index serves the [revision of the admin list endpoints](admin_api.md#paginationrevision-and-if_revision--snapshot-consistent-traversal).
 
 ### `config_changes.sequence` types
 
