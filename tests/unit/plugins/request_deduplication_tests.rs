@@ -6022,6 +6022,28 @@ async fn the_sole_protected_replay_survives_an_expiry_burst() {
     assert_completed_size_exact(&plugin);
 }
 
+/// An interval cleanup keeps the only protected completion replayable while the
+/// cache is over its target only because of active work.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn an_interval_cleanup_keeps_the_sole_protected_replay() {
+    let _policy = pinned_policy_guard();
+    let plugin = make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_entries": 1,
+        "max_inflight_entries": 2
+    }));
+    let mut protected_ctx = admit_fresh(&plugin, "protected").await;
+    admit_fresh(&plugin, "active").await;
+    complete_external_operation(&plugin, &mut protected_ctx, b"executed").await;
+
+    // Ageing the active marker by less than its lease only makes cleanup due.
+    request_deduplication_backdate_inflight_for_test(&plugin, std::time::Duration::from_secs(1));
+    assert_replayed_body(admit_keyed(&plugin, "protected").await.1, b"executed");
+    assert_eq!(plugin.tracked_keys_count(), Some(2));
+    assert_completed_size_exact(&plugin);
+}
+
 /// Every local transition moves the expiry index together with the cache:
 /// insert, complete, skip, release, barrier, takeover of each expired variant,
 /// eviction to a barrier, eviction, and expiry. The generations share one state.

@@ -3488,7 +3488,8 @@ impl RequestDeduplication {
                         .store(sequence, Ordering::Relaxed);
                     self.remove_pruned_completed_order(current_sequence);
                 }
-                CompletedSequenceRemoval::NotPublished => {
+                CompletedSequenceRemoval::NotPublished
+                | CompletedSequenceRemoval::SoleProtected => {
                     break;
                 }
             }
@@ -3551,6 +3552,12 @@ impl RequestDeduplication {
                 return CompletedSequenceRemoval::Stale;
             }
         };
+
+        // The only completion left, competing with nothing but active work, stays
+        // replayable whichever path found the cache over capacity.
+        if retain_barrier_on_eviction && self.local.completed_count.load(Ordering::Relaxed) == 1 {
+            return CompletedSequenceRemoval::SoleProtected;
+        }
 
         self.sub_completed_size_locked(retained_size);
         decrement_atomic(&self.local.completed_count);
@@ -3670,6 +3677,9 @@ enum CompletedSequenceRemoval {
     Tombstoned,
     Stale,
     NotPublished,
+    /// Left in place: the only completion, and it protects an operation no other
+    /// record is known to answer for.
+    SoleProtected,
 }
 
 /// Serializable form of CachedResponse for Redis storage.
