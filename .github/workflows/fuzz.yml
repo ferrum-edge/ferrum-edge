@@ -24,7 +24,7 @@ name: Fuzz
 #     non-regular object, then size- and count-bounded BEFORE upload, uploaded
 #     from one fixed path, and expired quickly;
 #   * the rust-cache entry holds only the Cargo registry and git checkouts
-#     (`cache-targets: "false"`), matching `fuzz-smoke-main.yml`, so the
+#     (`cache-targets: "false"`), so the
 #     multi-gigabyte sanitizer target directory is never cached;
 #   * all ten targets share one ASan compile inside a single job rather than
 #     ten cold compiles in a matrix, reducing weekly runner-loss exposure and
@@ -65,8 +65,8 @@ jobs:
           persist-credentials: false
 
       # The cold AddressSanitizer release compile of the ferrum-edge library is
-      # one rustc process. `fuzz-smoke-main` measured a 15.3 GiB RSS peak and
-      # ~23 GiB of RAM plus swap in use on the 16 GiB RAM hosted runner. Give
+      # one rustc process. Hosted runs on 2026-12-26 used 26 to 29 GiB of RAM
+      # plus swap on the 16 GiB RAM runner (#8255). Give
       # the VM a bounded 16 GiB swap file (on top of the runner's 3 GiB swap)
       # and compile the library once for all ten targets rather than ten times.
       - name: Extend runner swap for sanitizer compilation
@@ -78,8 +78,8 @@ jobs:
           sudo chmod 600 /mnt/ferrum-fuzz-swapfile
           sudo mkswap /mnt/ferrum-fuzz-swapfile
           sudo swapon /mnt/ferrum-fuzz-swapfile
-          # Swap that starts on unwritten blocks stalls a snapshot-root host
-          # until the runner is lost (#8255). Does nothing on other hosts.
+          # Unwritten swap blocks on a snapshot-root host are the suspected
+          # cause of lost runners (#8255). Does nothing on other hosts.
           bash .github/scripts/prewrite_snapshot_swap.sh
           free -h
           swapon --show
