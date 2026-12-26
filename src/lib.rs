@@ -5347,6 +5347,13 @@ pub mod _test_support {
         plugin.set_cleanup_hook_for_tests(hook);
     }
 
+    /// `(liveness checks, identities still held)` of a fresh local-state registry:
+    /// see `shared_state_registry_work_for_test`.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_registry_work_for_test(policies: usize) -> (usize, usize) {
+        crate::plugins::request_deduplication::shared_state_registry_work_for_test(policies)
+    }
+
     pub fn request_deduplication_expire_completed_entries_for_test(
         plugin: &crate::plugins::request_deduplication::RequestDeduplication,
     ) {

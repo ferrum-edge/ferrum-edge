@@ -158,8 +158,9 @@ paths:
   carried in a plugin-cache-owned instance map
   (`TcpConnectionThrottleInstanceMap`); `load_testing` run admission and
   local-mode `request_deduplication` state use per-plugin weak registries
-  (`SHARED_STATES`, `SHARED_LOCAL_STATES`) whose entries are pruned on insert,
-  so retention is bounded by the currently configured policies plus in-flight
+  (`SHARED_STATES`, `SHARED_LOCAL_STATES`) whose entries are pruned on insert
+  (`SHARED_LOCAL_STATES`: its own identity, plus an amortized full sweep), so
+  retention is bounded by the currently configured policies plus in-flight
   holders. Every `local_cache` mutation in `request_deduplication` must update
   the key's `ExpiryIndex` stripe under the same shard lock (`insert_indexed` /
   `replace_indexed` / `remove_indexed`): cleanup finds expired entries only

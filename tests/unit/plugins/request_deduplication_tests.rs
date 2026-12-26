@@ -18,6 +18,7 @@ use ferrum_edge::_test_support::{
     request_deduplication_redis_payload_for_test,
     request_deduplication_redis_record_payload_is_valid,
     request_deduplication_redis_requires_no_eviction_for_test,
+    request_deduplication_registry_work_for_test,
     request_deduplication_replay_stored_response_for_test,
     request_deduplication_request_identity_for_test,
     request_deduplication_set_cleanup_hook_for_test,
@@ -5755,6 +5756,20 @@ async fn cleanup_visits_only_expired_entries_and_removes_them_all() {
         1
     );
     assert_completed_size_exact(&plugin);
+}
+
+/// Resolving the shared state of many policies prunes a bounded number of other
+/// policies each time, and still drops every dead one in the end.
+#[test]
+fn shared_state_registry_work_stays_linear_in_policies() {
+    const POLICIES: usize = 1_000;
+    let (checks, held) = request_deduplication_registry_work_for_test(POLICIES);
+    assert!(
+        checks <= 6 * POLICIES,
+        "{checks} liveness checks for {} resolutions",
+        2 * POLICIES
+    );
+    assert_eq!(held, 1, "dead policies must not accumulate");
 }
 
 /// Enough markers that index stripes hold more than one batch each: one cleanup

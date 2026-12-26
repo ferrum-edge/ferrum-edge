@@ -1046,14 +1046,25 @@ static NEXT_REQUEST_DEDUPLICATION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// Registry of local deduplication state keyed by stable policy identity
 /// (`namespace` + plugin-config id).
 ///
-/// Values are `Weak`, so an entry only survives while a live plugin instance or
-/// an in-flight request still owns the state. Every insert prunes dead entries,
-/// which bounds the registry to currently configured policies plus retired
-/// semantic generations that still protect in-flight work rather than letting
-/// reload churn accumulate.
-static SHARED_LOCAL_STATES: OnceLock<
-    Mutex<HashMap<String, Vec<Weak<RequestDeduplicationLocalState>>>>,
-> = OnceLock::new();
+/// Values are `Weak`, so an entry only protects while a live plugin instance or
+/// an in-flight request still owns the state. Resolving a policy prunes its own
+/// dead generations, and a full sweep runs once per `live + 1` resolutions. That
+/// bounds the registry by the configured policies plus retired semantic
+/// generations that still protect in-flight work, and keeps a reload linear in
+/// the number of policies.
+static SHARED_LOCAL_STATES: OnceLock<Mutex<SharedLocalStates>> = OnceLock::new();
+
+#[derive(Default)]
+struct SharedLocalStates {
+    /// Policy identity -> every retained semantic generation for it.
+    by_identity: HashMap<String, Vec<Weak<RequestDeduplicationLocalState>>>,
+    /// Resolutions left that prune only their own identity before the next one
+    /// sweeps them all.
+    resolutions_until_sweep: usize,
+    /// `Weak` liveness checks performed while pruning.
+    #[cfg(feature = "test-support")]
+    liveness_checks: usize,
+}
 
 /// Effective policy fields whose change makes already-retained local
 /// deduplication state unsafe to inherit.
@@ -1174,43 +1185,113 @@ impl RequestDeduplicationLocalState {
     }
 }
 
-/// Resolve the shared local state for one policy identity.
-///
-/// A compatible replacement generation inherits the live state. A semantic
-/// change isolates onto fresh state and rebinds the identity, so a retired
-/// generation's late completion lands on the state it acquired its lease from
-/// and can never corrupt the incompatible replacement policy.
+impl SharedLocalStates {
+    /// Prune ahead of resolving `identity`. That identity never holds a dead
+    /// generation afterwards; the others are swept once the budget runs out.
+    fn prune_for_resolution(&mut self, identity: &str) {
+        if self.resolutions_until_sweep == 0 {
+            self.sweep();
+            return;
+        }
+        self.resolutions_until_sweep -= 1;
+        if let Some(states) = self.by_identity.get_mut(identity) {
+            #[cfg(feature = "test-support")]
+            {
+                self.liveness_checks += states.len();
+            }
+            states.retain(|weak| weak.strong_count() > 0);
+            if states.is_empty() {
+                self.by_identity.remove(identity);
+            }
+        }
+    }
+
+    fn sweep(&mut self) {
+        #[cfg(feature = "test-support")]
+        {
+            self.liveness_checks += self.by_identity.values().map(Vec::len).sum::<usize>();
+        }
+        let mut live = 0;
+        self.by_identity.retain(|_, states| {
+            states.retain(|weak| weak.strong_count() > 0);
+            live += states.len();
+            !states.is_empty()
+        });
+        self.resolutions_until_sweep = live;
+    }
+
+    /// Resolve the shared local state for one policy identity.
+    ///
+    /// A compatible replacement generation inherits the live state. A semantic
+    /// change isolates onto fresh state and rebinds the identity, so a retired
+    /// generation's late completion lands on the state it acquired its lease
+    /// from and can never corrupt the incompatible replacement policy.
+    ///
+    /// Every still-live semantic generation of an identity is kept. A single
+    /// last-writer slot is insufficient: A -> B -> A while an A operation is
+    /// still in flight must recover A's protection state instead of creating a
+    /// third empty domain.
+    fn resolve(
+        &mut self,
+        identity: &str,
+        compatibility: RequestDeduplicationCompatibility,
+        shard_amount: usize,
+    ) -> Arc<RequestDeduplicationLocalState> {
+        self.prune_for_resolution(identity);
+        if let Some(existing) = self.by_identity.get(identity).and_then(|states| {
+            states
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|state| state.compatibility == compatibility)
+        }) {
+            return existing;
+        }
+        let state = RequestDeduplicationLocalState::new(compatibility, shard_amount);
+        self.by_identity
+            .entry(identity.to_string())
+            .or_default()
+            .push(Arc::downgrade(&state));
+        state
+    }
+}
+
 fn retain_shared_local_state(
     identity: &str,
     compatibility: RequestDeduplicationCompatibility,
     shard_amount: usize,
 ) -> Arc<RequestDeduplicationLocalState> {
-    let registry = SHARED_LOCAL_STATES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = registry
+    SHARED_LOCAL_STATES
+        .get_or_init(Mutex::default)
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Keep every still-live semantic generation for an identity. A single
-    // last-writer slot is insufficient: A -> B -> A while an A operation is
-    // still in flight must recover A's protection state instead of creating a
-    // third empty domain.
-    guard.retain(|_, states| {
-        states.retain(|weak| weak.strong_count() > 0);
-        !states.is_empty()
-    });
-    if let Some(existing) = guard.get(identity).and_then(|states| {
-        states
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|state| state.compatibility == compatibility)
-    }) {
-        return existing;
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .resolve(identity, compatibility, shard_amount)
+}
+
+/// Liveness checks one registry performs while it resolves `policies` live
+/// policies twice, as a load followed by a reload does, and how many identities
+/// it still holds once every state is gone and one more policy was swept in.
+#[cfg(feature = "test-support")]
+pub(crate) fn shared_state_registry_work_for_test(policies: usize) -> (usize, usize) {
+    let compatibility = RequestDeduplicationCompatibility {
+        header_name: "idempotency-key".to_string(),
+        redis_mode: false,
+        on_redis_unavailable: RedisUnavailablePolicy::FailClosed,
+    };
+    let mut registry = SharedLocalStates::default();
+    let mut live = Vec::new();
+    for index in (0..policies).chain(0..policies) {
+        live.push(registry.resolve(&index.to_string(), compatibility.clone(), 2));
     }
-    let state = RequestDeduplicationLocalState::new(compatibility, shard_amount);
-    guard
-        .entry(identity.to_string())
-        .or_default()
-        .push(Arc::downgrade(&state));
-    state
+    let checks = registry.liveness_checks;
+    drop(live);
+    // The budget is at most the number of live states at the last sweep.
+    let last = registry.resolve("last", compatibility.clone(), 2);
+    for _ in 0..=2 * policies {
+        registry.resolve("last", compatibility.clone(), 2);
+    }
+    let held = registry.by_identity.len();
+    drop(last);
+    (checks, held)
 }
 
 pub struct RequestDeduplication {
