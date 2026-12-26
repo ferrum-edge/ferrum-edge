@@ -46,7 +46,8 @@ not restarting the old binary. See [docs/migrations.md](docs/migrations.md).
   `restore_errors` names the resource by its id. Before, it printed the document
   `_id`: `<namespace>:<id>`, or the namespace for a gateway trust bundle.
 - `request_deduplication` keeps the only stored response of a completed external
-  operation replayable through a periodic cleanup, as documented (#8266).
+  operation replayable through a periodic cleanup when only active requests hold
+  the cache over `max_entries`, as documented (#8266).
 - `request_deduplication` no longer counts a released in-flight marker during
   eviction, which could drop a live replay (#8266).
 - A `request_deduplication` in-flight lease no longer starts before a wait for a
