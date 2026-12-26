@@ -70,7 +70,6 @@ adding, removing, or materially changing a workflow.
 | `multicluster-poller-partition-live.yml` | Multicluster Poller Partition Live | PRs, `merge_group`, push to `main`, manual | Release-blocking two-CP/two-DP trust/discovery partition and bounded last-good-retention validation; `Multicluster Poller Partition Live` is directly required. |
 | `dependency-audit.yml` | Dependency Audit | Weekly schedule, manual | Scheduled supply-chain governance beyond the per-PR audit gate. |
 | `fuzz.yml` | Fuzz | Weekly schedule, manual | Sanitizer-backed libFuzzer lane for hostile parser targets; see [fuzz.md](fuzz.md). |
-| `fuzz-smoke-main.yml` | Fuzz Sanitizer Smoke | Push to `main`, manual | The bounded AddressSanitizer libFuzzer budget (`-runs=512`, `-max_total_time=8`, all ten targets) on every push to `main`, each push its own run of its own commit: serialized, never cancelled, and `queue: max` so a pending run is queued rather than replaced (backlog, not extra work, on busy days). Not a required check, so its ~55-minute sanitizer build no longer holds main's `CI` run open. Byte-frozen (`FUZZ_SANITIZER_SMOKE_WORKFLOW`); see [Admitted fuzz/property lane](#admitted-fuzzproperty-lane). |
 | `scaling-regression.yml` | Scheduled Scaling Regression | Weekly schedule, manual | Runs the 30k proxy scale and 10k proxy load-stress tests excluded from PR CI. A follow-on publisher upserts a `severity:high` issue when the matrix is red. Publisher jobs share `scaling-gate-publisher` with `queue: max` and `cancel-in-progress: false` so overlapping weekly/daily work stays queued; GitHub does not guarantee FIFO, so issue mutation is generation-aware and close is compare-and-set against the recorded run id. |
 | `scaling-gate-freshness.yml` | Scheduled Scaling Gate Freshness | Daily schedule, manual | Fail-closed freshness check of the latest scaling-regression run on `main`. Only a completed success within eight days may close that issue; a newer failure, cancel, timeout, skip, or in-progress run keeps it open, as does stale or missing history. The publish step runs even when static verification fails so a broken contract cannot stay silent. Shares the generation-aware publisher concurrency group (`queue: max`). |
 | `performance-regression.yml` | Performance Regression | Twice-weekly schedule (Mon, Thu) on `main`, manual | Out-of-band self-relative overhead benchmark, Criterion microbenchmarks, and the protocol-perf / mesh-baseline static contracts. Not a PR or main-push check; a red run marks that `main` tip as regressed. |
@@ -980,9 +979,8 @@ runner-minutes a gate change saves.
 
 Every workflow that runs on `push` to `main` keys its concurrency group on
 the ref with `cancel-in-progress` **false** for pushes (superseded
-`pull_request` / `merge_group` runs are still cancelled) — with two intentional
-exceptions: `fuzz-smoke-main.yml` (`queue: max`) and `fips-build.yml`, which
-keys `push` to `main` on `github.run_id` so overlapping pushes never evict a
+`pull_request` / `merge_group` runs are still cancelled) — with one intentional
+exception: `fips-build.yml`, which keys `push` to `main` on `github.run_id` so overlapping pushes never evict a
 pending exact-SHA FIPS run. For the ref-keyed workflows, a run in flight
 finishes and at most one newer push waits behind it, so `main` converges on a
 complete exact-SHA validation set instead of cancelling almost every run
@@ -1028,8 +1026,7 @@ shared by all 12 debug-profile jobs across `ci.yml` and
 `check_ci_debug_lane_profile_uniformity`), `ci-lint` (produced by Lint),
 `ci-standalone-cargo` (produced by Standalone Cargo Workspaces), the main-only
 `fuzz-property-smoke` lane (Fuzz Smoke's property build, line-tables-only
-debuginfo), the registry-only `fuzz-sanitizer-smoke` lane
-(`cache-targets: "false"`), `ci-coverage` (produced by the coverage `unit-core` shard, formerly `lib-unit`),
+debuginfo), `ci-coverage` (produced by the coverage `unit-core` shard, formerly `lib-unit`),
 `ci-windows-confinement` (main-only save on `windows-latest` for `windows-confinement.yml`, keyed on NASM pin + detected `OPENSSL_SRC_PERL` path and version via `env-vars`),
 and the separately governed FIPS contract lane. The direct eBPF-program cache also retains its main-push writer;
 binary and benchmark sites are restore-only (`save-if: "false"`).
@@ -1936,10 +1933,9 @@ quota, and it alternated hit/miss in exact opposition with
 run paid either a cold fuzz build plus a 2.5-minute save or a 9–13-minute
 colder Standalone Cargo job. A hit restored for ~3 minutes and still rebuilt the
 `ferrum-edge` path dependency and every vendored patch crate, so the sanitizer
-build gained ~3 minutes at most. The lane is now split: `fuzz-property-smoke`
-caches only the property build at line-tables-only debuginfo (expected near the
-~1 GB `ci-debug` entry), and the push-to-main sanitizer smoke caches only the
-Cargo registry and git checkouts.
+build gained ~3 minutes at most. `fuzz-property-smoke` now caches only the property
+build at line-tables-only debuginfo (expected near the ~1 GB `ci-debug` entry), and
+the scheduled sanitizer lane caches only the Cargo registry and git checkouts.
 Restore-only benchmark and binary jobs do not create new cache producers.
 Ambient and NodeWaypoint image caches use their separate GHCR contracts.
 
@@ -2398,7 +2394,7 @@ planner-to-live-to-aggregate posture can be rewritten by a pull request
 Issue #2461 requires a short deterministic property/fuzz smoke in ordinary CI
 and a longer sanitizer-backed scheduled lane. The trusted policy rejects any new
 Cross-readable executable surface in `ci.yml` outside the protected ARM64 job,
-so rather than relaxing that rule the policy admits **exactly three** byte-frozen
+so rather than relaxing that rule the policy admits **exactly two** byte-frozen
 shapes and nothing else:
 
 - `CI_FUZZ_SMOKE_JOB` — the entire `fuzz-smoke` job in `ci.yml`. A repository
@@ -2411,17 +2407,11 @@ shapes and nothing else:
   cannot be redirected through a repository-supplied script; the read-only job
   necessarily compiles and executes pull-request-authored Rust tests. The
   frozen job installs `protobuf-compiler` before invoking Cargo because the
-  workspace build script requires `protoc`. The libFuzzer half of the contract
-  — `cargo-fuzz 0.13.1`, the ten target names, every bound (`-runs`,
-  `-max_total_time`, `-max_len`, `-timeout`, `-rss_limit_mb`) — belongs to
-  `FUZZ_SANITIZER_SMOKE_WORKFLOW`, which hosts the push-to-main budget. Its
-  1024 MiB RSS cap leaves bounded headroom above
-  the roughly 400 MiB baseline of the fully linked, sanitizer-instrumented fuzz
-  binaries.
+  workspace build script requires `protoc`. The job runs no libFuzzer; the
+  self-test refuses a generation that does.
 
-  Because a whole-job freeze cannot express an edit, a change to *where* each
-  half of the lane runs (#3902, #4238) or to *which targets* the budget covers
-  (#4442) is admitted as two byte-frozen **generations** with a one-way
+  Because a whole-job freeze cannot express an edit, a change to the job is
+  admitted as two byte-frozen **generations** with a one-way
   transition between them (`CI_FUZZ_SMOKE_JOB_GENERATIONS`, oldest first). See
   [Admitted `fuzz-smoke` generations](#admitted-fuzz-smoke-generations).
 - `FUZZ_WORKFLOW` — the whole of `.github/workflows/fuzz.yml`. A repository
@@ -2441,25 +2431,10 @@ shapes and nothing else:
   The single consolidated job compiles once with 16 codegen units and a
   180-minute outer deadline across all ten targets; each target remains
   independently capped at 300 seconds, so build variance cannot widen the
-  actual fuzzing budget. It prepares its swap file with the same
-  `prewrite_snapshot_swap.sh` step as the push-to-main budget.
-- `FUZZ_SANITIZER_SMOKE_WORKFLOW` — the whole of
-  `.github/workflows/fuzz-smoke-main.yml`, the push-to-main bounded libFuzzer
-  budget that the adopted `fuzz-smoke` generation no longer carries. Same
-  whole-file rules as `FUZZ_WORKFLOW` (absent until adopted, then neither
-  removable nor editable). It is `push` to `main` + input-less
-  `workflow_dispatch` only, serialized with `cancel-in-progress: false` and
-  `queue: max` (GitHub's default `queue: single` would replace the pending run
-  whenever a third push arrives, so a commit whose fast `CI` went green could
-  skip its own sanitizer run), read-only, secret-free, clears every wrapper input and `RUSTFLAGS`, extends
-  swap by 16 GiB and prepares it for snapshot-root hosts with the repository script
-  `prewrite_snapshot_swap.sh`, caches only the Cargo registry (`cache-targets: "false"`,
-  main-only `save-if`), and carries `CI_FUZZ_SMOKE_BOUNDED_BUDGET`,
-  `CI_FUZZ_SMOKE_PARSER_BUDGET`, and `CI_FUZZ_SMOKE_DATAGRAM_BUDGET` verbatim
-  exactly once each. `fuzz_budget_placement_errors` refuses a `ci.yml` whose
-  admitted `fuzz-smoke` generation lacks the budget unless this file is present
-  and frozen, so the budget can move between the two frozen texts but never
-  drop out of the schedule.
+  actual fuzzing budget. It adds a 16 GiB swap file and prepares it for
+  snapshot-root hosts with the repository script `prewrite_snapshot_swap.sh`.
+  It is the only sanitizer lane, so `scheduled_fuzz_lane_errors` refuses a
+  workflow collection that carries the property-only `fuzz-smoke` job without it.
 
 A lane nothing observes is not a gate, so adopting `CI_FUZZ_SMOKE_JOB` also has
 to make it a required input of the `test` (`Tests`) aggregate. That aggregate is
@@ -2502,9 +2477,8 @@ unreviewed place to set a target linker, runner, or rustflags.
 
 ###### Admitted `fuzz-smoke` generations
 
-The whole job is frozen, so neither moving the lane nor extending its target
-list can be an edit. `CI_FUZZ_SMOKE_JOB_GENERATIONS` therefore lists the job's
-admitted texts oldest first, and a generation retires once its successor is on
+The whole job is frozen, so a change to it cannot be an edit.
+`CI_FUZZ_SMOKE_JOB_GENERATIONS` therefore lists the job's admitted texts oldest first, and a generation retires once its successor is on
 `main`. No transition is open, so one generation remains:
 
 - `CI_FUZZ_SMOKE_JOB` — the deterministic property smoke alone
@@ -2512,22 +2486,11 @@ admitted texts oldest first, and a generation retires once its successor is on
   `merge_group`, the push to `main`, and `workflow_dispatch`, cached under the
   `fuzz-property-smoke` key at line-tables-only debuginfo, with a 60-minute
   deadline and a bounded 12 GiB `/mnt` swap extension before the build (see
-  [Fuzz lane runner losses](#fuzz-lane-runner-losses-2026-11)). The bounded libFuzzer budget lives verbatim in
-  `FUZZ_SANITIZER_SMOKE_WORKFLOW`. Measured reason (2026-11-09 test sweep):
-  over 14 main runs the in-CI sanitizer shape took 44–78 minutes against a
-  next-longest job of 20–30 minutes, because its sanitizer build (~47 minutes
-  plus ~8 minutes of serial per-target rebuilds) bought fewer than ten seconds
-  of fuzzing.
+  [Fuzz lane runner losses](#fuzz-lane-runner-losses-2026-11)). Its comments and its
+  closing log line still name `fuzz-smoke-main.yml`, which #8255 removed. They are
+  part of the frozen text and go with the next generation.
 
-Every earlier generation is retired: #3902/#4238's lane split (the budget
-moved off pull requests and then the merge queue), #4442's seventh bounded
-invocation for `datagram_client_address` (its own 64 KiB `-max_len`, every
-other bound identical to the loop's), #6584's `ocsp_response` / `jwt_svid` /
-`tls_material` loop, #6573's BoringCache retirement, the in-CI sanitizer
-shape that the 2026-11-09 sweep moved to `fuzz-smoke-main.yml`, and #7100's
-property gate without the swap extension
-(`CI_FUZZ_SMOKE_PROPERTY_GATE_WITHOUT_SWAP_JOB`), retired after #7398's swap
-step reached `main`.
+Every earlier generation is retired.
 
 A change to what the job runs edits the byte-frozen `fuzz-smoke` job together
 with the policy that admits it: the new text becomes `CI_FUZZ_SMOKE_JOB`, and
@@ -2548,21 +2511,10 @@ What is invariant across every generation:
 
 - the property smoke runs the same `cargo test --locked` and is the required
   full-mode `pull_request` and `merge_group` gate;
-- the six-target loop is byte-identical wherever it runs. The self-test asserts
-  `CI_FUZZ_SMOKE_BOUNDED_BUDGET` — the six `Fuzz smoke target:` markers, the
-  `cargo fuzz run --codegen-units 16` invocation, and `-runs=512`,
-  `-max_total_time=8`, `-max_len=4096`, `-timeout=2`, `-rss_limit_mb=1024` —
-  appears exactly once in every budget host (a generation that carries it, or
-  `FUZZ_SANITIZER_SMOKE_WORKFLOW`), so a change can never move or extend the
-  lane and relax its bounds at the same time;
-- the seventh invocation and the parser-target loop are frozen the same way.
-  `CI_FUZZ_SMOKE_DATAGRAM_BUDGET` and `CI_FUZZ_SMOKE_PARSER_BUDGET` must each
-  appear exactly once in every budget host, and the self-test separately
-  asserts their 64 KiB `-max_len` and each shared bound;
-- the bounded budget runs only on the push to `main` and on manual dispatch,
-  through `FUZZ_SANITIZER_SMOKE_WORKFLOW`'s only two triggers;
+- it runs no libFuzzer. The sanitizer build belongs to `fuzz.yml`, outside the
+  required `Tests` aggregate;
 - the job installs no compiler-cache wrapper and references no local action.
-  Like the scheduled and push-to-main fuzz lanes it clears `RUSTC_WRAPPER`,
+  Like the scheduled fuzz lane it clears `RUSTC_WRAPPER`,
   `CARGO_BUILD_RUSTC_WRAPPER` and `RUSTFLAGS` at job level, because the root
   Cargo configuration selects a mold linker this lane does not install and a
   runner-level wrapper must not reach the build. The `setup-sccache` store it
@@ -2574,8 +2526,7 @@ What is invariant across every generation:
   (same-repository PR refs and forks), `merge_group`, and `workflow_dispatch`
   may restore a fuzz cache but cannot publish one;
 - telemetry: the property gate prints `Fuzz property smoke seconds` and the
-  lane shape; the sanitizer budget prints `Fuzz sanitizer lane seconds` and its
-  `Fuzz build resources:` records.
+  lane shape.
 
 A transition is exact on both ends and one-way. `admitted_fuzz_smoke_errors`
 accepts a `fuzz-smoke` job only at an admitted text (or absent);
@@ -2586,34 +2537,27 @@ the digest comparison alone would accept a revert. Whenever a transition is
 open, the self-test drives it through `compare_pr_workflow_job` in both
 directions. It always re-runs every shared tamper mutation against each
 generation, and adds adopted-generation
-mutations covering what #3902, #4238, and #4442 introduced — restoring the
-sanitizer budget to pull requests, dropping it from the push to `main`,
-re-adding it to the merge queue (now as `FUZZ_SANITIZER_SMOKE_WORKFLOW`
-mutations), returning any libFuzzer run to the adopted property gate,
+mutations: returning a libFuzzer run to the property gate,
 restoring the fat cache key or full debuginfo, skipping the property gate on pull requests,
 allowing untrusted cache writes, adding a third-party sccache installer,
 leaving the rustc wrapper input to the runner, enabling the credential-bearing
-GHA backend, widening the cached directory, deleting the `datagram_client_address` invocation, re-bounding it to
-the generic 4 KiB ceiling, and pointing it at a target the loop already covers.
+GHA backend, and widening the cached directory.
 
-The scheduled lane's own contract carries the same target inventory: the
-`fuzz.yml` freeze includes `datagram_client_address` in both the target list and
-the shell allowlist, and the self-test rejects a revision that drops it from
-either.
+The `fuzz.yml` freeze holds all ten targets in both the target list and the shell
+allowlist. The self-test rejects a revision that drops any target from the list,
+changes a libFuzzer bound, shrinks the swap file, or removes its write-out step.
 
 The aggregate wiring is unaffected: this is still one job named `fuzz-smoke`,
 so `CI_FUZZ_SMOKE_AGGREGATE_INSERTIONS` and the `require_planned_gate "Fuzz Smoke"`
 assertion are byte-identical across the transition. The `ci-plan`
-`run_fuzz_smoke` output keeps gating the property job; the push-to-main
-sanitizer workflow has no planner and runs on every push to `main`, exactly as
-the retired step did (the planner sets every gate on a push to `main`).
+`run_fuzz_smoke` output keeps gating the property job.
 
 Delete a retired generation from `CI_FUZZ_SMOKE_JOB_GENERATIONS`, with any
 self-test row that names it, once its successor is on `main`.
 
 ###### Fuzz lane runner losses (2026-11)
 
-Both fuzz smoke lanes compile the whole `ferrum-edge` library as one rustc
+Both fuzz lanes compile the whole `ferrum-edge` library as one rustc
 process, and on the 16 GB `ubuntu-26.04` runner that compile intermittently
 took the runner down with no job log ("The hosted runner lost communication
 with the server", or exit 143 with "The runner has received a shutdown
@@ -2628,40 +2572,25 @@ signal"). Main pushes 2026-11-13..16:
   3 GB swap. It now provisions the same bounded 12 GiB `/mnt` swap file as the
   eBPF, netns and coverage compiles. The swap step changes no `CARGO_*`
   variable, so the `fuzz-property-smoke` cache key is unchanged.
-- `Fuzz sanitizer smoke` (`fuzz-smoke-main.yml`, not required): 8 of 30 runs
-  lost the runner inside `Run bounded libFuzzer smoke budget` at 58-60
-  minutes, even with its 12 GiB swap file. Its resource observer shows why: in
-  a passing run the AddressSanitizer release compile of `ferrum-edge` climbed
-  from about 3 GiB to 15 GiB resident plus 9 GiB of swap within five minutes of
-  `Compiling ferrum-edge`, left under 200 MiB available, and paged about 28 GiB
-  out over the compile. Capping that step at `CARGO_BUILD_JOBS=2` with
-  `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` was tried on a branch
-  (`workflow_dispatch` run 43900143614) and lost the runner the same way, so it
-  was not adopted (cargo-fuzz 0.13.1 already passes
-  `profile.release.debug="line-tables-only"`, so that trial showed the two-job
-  cap was insufficient at O3). `fuzz/Cargo.toml` now compiles the release
-  profile that cargo-fuzz uses at `opt-level = 2` with a
-  `[profile.release.package.ferrum-edge]` override to `opt-level = 1` and
-  `debug = "line-tables-only"` (aligning direct Cargo builds with the hosted
-  lanes), targeting the LLVM optimization IR growth in that crate without
-  editing either frozen workflow (see
-  [fuzz.md](fuzz.md#sanitizer-build-profile)). Hosted `Fuzz build resources:`
-  records on the new profile are the evidence. The runner was still lost
-  afterwards. In the 50 latest attempts on 2026-12-26 (#8255), all 41 passing
-  ones ran on Azure hosts and none on an AWS host. The eight lost ones left no log,
-  so their host is not known. That they were AWS hosts is an inference: it fits the
-  absence of AWS hosts among the passing runs and the tests in
-  [Lost runners on snapshot-root hosts](#lost-runners-on-snapshot-root-hosts).
-  Their two to three seconds for `Set up job` fit too, but some passing Azure runs
-  also needed two.
-  Both sanitizer workflows now run `prewrite_snapshot_swap.sh` after `swapon`. Of
-  eleven trial runs with that step, all passed, but only one tests it: run
-  51977513478 was on an AWS host with a snapshot root, wrote the file out in 58
-  seconds and finished all ten targets after paging out 55 GiB. Its swap use
-  reached 14.8 of 15.0 GiB, so the push-to-main file grew from 12 to 16 GiB.
-  The 16 GiB size has only run on Azure hosts so far. The
-  compile still needs about 27 GiB of memory plus swap. No profile setting changed
-  that much; see [fuzz.md](fuzz.md#sanitizer-build-profile).
+- The push-to-main sanitizer run (removed on 2026-12-26, #8255): 8 of 30 runs lost
+  the runner at 58-60 minutes, even with a 12 GiB swap file. Fewer build jobs and
+  a lower optimization level did not stop the losses. The compile needs 26 to
+  29 GiB of memory plus swap at every setting tried; see
+  [fuzz.md](fuzz.md#sanitizer-build-profile).
+
+The suspected cause is a swap file with unwritten blocks on a host with a snapshot
+root ([Lost runners on snapshot-root hosts](#lost-runners-on-snapshot-root-hosts)).
+In the 50 latest attempts of the push-to-main run on 2026-12-26, all 41 passing ones
+ran on Azure hosts and none on an AWS host. The eight lost ones left no log, so
+their host is not known. That they were AWS hosts is an inference. Their two to
+three seconds for `Set up job` fit, but some passing Azure runs also needed two.
+
+`fuzz.yml` runs `prewrite_snapshot_swap.sh` after `swapon` for this reason. Eleven
+trial runs of the push-to-main lane with that step all passed, but only one tests
+it: run 51977513478 was on an AWS host with a snapshot root, wrote a 12 GiB file out
+in 58 seconds and finished all ten targets after paging out 55 GiB. Its swap use
+reached 14.8 of 15.0 GiB, so 12 GiB is too small there. A 16 GiB file has only run
+on Azure hosts so far.
 
 ##### Release image-family contract (`-ebpf-tools`)
 
