@@ -5329,8 +5329,7 @@ pub mod _test_support {
         plugin.expiry_index_matches_cache_for_tests()
     }
 
-    /// Expired entries, eviction candidates and pruned completion sequences the
-    /// local cache has handled since construction.
+    /// Local entries expiry cleanup has looked up since construction.
     #[cfg(feature = "test-support")]
     pub fn request_deduplication_cleanup_visits_for_test(
         plugin: &crate::plugins::request_deduplication::RequestDeduplication,
@@ -5338,21 +5337,14 @@ pub mod _test_support {
         plugin.cleanup_visits_for_tests()
     }
 
-    /// Run `hook` once, after the next expired entry was found and before it is
-    /// removed, with the accounting lock held.
+    /// Run `hook` once in the next cleanup, after it copied its first batch of
+    /// expired keys and before it removes them.
     #[cfg(feature = "test-support")]
     pub fn request_deduplication_set_cleanup_hook_for_test(
         plugin: &crate::plugins::request_deduplication::RequestDeduplication,
         hook: Box<dyn FnOnce() + Send>,
     ) {
         plugin.set_cleanup_hook_for_tests(hook);
-    }
-
-    /// `(liveness checks, identities still held)` of a fresh local-state registry:
-    /// see `shared_state_registry_work_for_test`.
-    #[cfg(feature = "test-support")]
-    pub fn request_deduplication_registry_work_for_test(policies: usize) -> (usize, usize) {
-        crate::plugins::request_deduplication::shared_state_registry_work_for_test(policies)
     }
 
     pub fn request_deduplication_expire_completed_entries_for_test(
