@@ -6044,6 +6044,55 @@ async fn an_interval_cleanup_keeps_the_sole_protected_replay() {
     assert_completed_size_exact(&plugin);
 }
 
+/// A marker that has left the cache must already be off the counters. Eviction
+/// reads them, and would drop a live replay to free a slot that is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_released_marker_is_never_counted_after_it_left_the_cache() {
+    const WORKERS: usize = 4;
+    const PER_WORKER: usize = 1_000;
+    for round in 0..10 {
+        let plugin = Arc::new(make_plugin(json!({ "ttl_seconds": 300 })));
+        let mut releases = Vec::new();
+        for worker in 0..WORKERS {
+            let mut owners = Vec::new();
+            for index in 0..PER_WORKER {
+                owners.push(admit_fresh(&plugin, &format!("owner-{worker}-{index}")).await);
+            }
+            releases.push((Arc::clone(&plugin), owners));
+        }
+        let tasks: Vec<_> = releases
+            .into_iter()
+            .map(|(plugin, mut owners)| {
+                tokio::spawn(async move {
+                    for ctx in &mut owners {
+                        release_marker(&plugin, ctx).await;
+                    }
+                })
+            })
+            .collect();
+        // Nothing is admitted meanwhile, so both numbers only go down, and the
+        // one read second can never be the larger one.
+        while tasks.iter().any(|task| !task.is_finished()) {
+            let held = plugin.tracked_keys_count().expect("local entry count");
+            let counted = request_deduplication_inflight_count_snapshot_for_test(&plugin);
+            let live = request_deduplication_live_inflight_count_snapshot_for_test(&plugin);
+            assert!(
+                counted <= held && live <= held,
+                "round {round}: {counted} counted and {live} live of {held} markers"
+            );
+        }
+        for task in tasks {
+            task.await.expect("release task");
+        }
+        assert_eq!(plugin.tracked_keys_count(), Some(0));
+        assert_eq!(
+            request_deduplication_inflight_count_snapshot_for_test(&plugin),
+            0
+        );
+        assert_completed_size_exact(&plugin);
+    }
+}
+
 /// Every local transition moves the expiry index together with the cache:
 /// insert, complete, skip, release, barrier, takeover of each expired variant,
 /// eviction to a barrier, eviction, and expiry. The generations share one state.

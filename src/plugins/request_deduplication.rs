@@ -2927,32 +2927,29 @@ impl RequestDeduplication {
         RedisPayloadAdmission::Admitted(data)
     }
 
-    fn remove_matching_local_inflight(
-        &self,
-        key: &str,
-        fingerprint: &str,
-        owner_token: &str,
-    ) -> Option<usize> {
-        self.local
-            .local_cache
-            .remove_if(key, |key, entry| {
-                let owned = matches!(
-                    entry,
-                    DeduplicationEntry::InFlight {
-                        fingerprint: current,
-                        owner_token: current_owner_token,
-                        ..
-                    } if current == fingerprint && current_owner_token == owner_token
-                );
-                if owned {
-                    self.expiry_index(key).remove(key, entry);
-                }
-                owned
-            })
-            .map(|_| {
+    /// Release this owner's marker.
+    ///
+    /// The counters go down before the entry disappears. In the other order an
+    /// eviction in between would count a slot that is already free and drop a
+    /// live replay for it. A new key can take the slot an instant before the
+    /// finished marker leaves the map, which admits no extra running request.
+    fn remove_matching_local_inflight(&self, key: &str, fingerprint: &str, owner_token: &str) {
+        self.local.local_cache.remove_if(key, |key, entry| {
+            let owned = matches!(
+                entry,
+                DeduplicationEntry::InFlight {
+                    fingerprint: current,
+                    owner_token: current_owner_token,
+                    ..
+                } if current == fingerprint && current_owner_token == owner_token
+            );
+            if owned {
+                self.expiry_index(key).remove(key, entry);
                 self.release_live_inflight_slot();
-                decrement_atomic(&self.local.inflight_count)
-            })
+                decrement_atomic(&self.local.inflight_count);
+            }
+            owned
+        });
     }
 
     /// Remove only the execution barrier published by this exact local owner.
@@ -2960,32 +2957,29 @@ impl RequestDeduplication {
     /// Used when Redis's compare-and-set reports that this publisher is stale.
     /// If the barrier expired and a successor acquired the key, the successor is
     /// an `InFlight` entry with a different token and is therefore untouched.
+    /// The counters go down first, as in `remove_matching_local_inflight`.
     fn remove_matching_local_execution_barrier(
         &self,
         key: &str,
         fingerprint: &str,
         owner_token: &str,
-    ) -> Option<usize> {
-        self.local
-            .local_cache
-            .remove_if(key, |key, entry| {
-                let owned = matches!(
-                    entry,
-                    DeduplicationEntry::ExecutionBarrier {
-                        fingerprint: current,
-                        owner_token: current_owner_token,
-                        ..
-                    } if current == fingerprint && current_owner_token == owner_token
-                );
-                if owned {
-                    self.expiry_index(key).remove(key, entry);
-                }
-                owned
-            })
-            .map(|_| {
+    ) {
+        self.local.local_cache.remove_if(key, |key, entry| {
+            let owned = matches!(
+                entry,
+                DeduplicationEntry::ExecutionBarrier {
+                    fingerprint: current,
+                    owner_token: current_owner_token,
+                    ..
+                } if current == fingerprint && current_owner_token == owner_token
+            );
+            if owned {
+                self.expiry_index(key).remove(key, entry);
                 self.release_execution_barrier();
-                decrement_atomic(&self.local.inflight_count)
-            })
+                decrement_atomic(&self.local.inflight_count);
+            }
+            owned
+        });
     }
 
     /// Build the Redis payload a completed response would produce.
