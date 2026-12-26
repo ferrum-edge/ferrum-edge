@@ -6139,6 +6139,33 @@ async fn waiting_for_a_cleanup_does_not_shorten_the_lease() {
     cleaner.await.expect("cleanup task");
 }
 
+/// Protected completions that do not fit `max_entries` by themselves are not
+/// kept: without active work, the second one falls back to the overflow refusal.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn protected_completions_beyond_the_target_use_the_overflow_refusal() {
+    let _policy = pinned_policy_guard();
+    let plugin = make_plugin(json!({ "ttl_seconds": 300, "max_entries": 1 }));
+    for key in ["first", "second"] {
+        let mut ctx = admit_fresh(&plugin, key).await;
+        complete_external_operation(&plugin, &mut ctx, b"executed").await;
+    }
+
+    assert_eq!(plugin.tracked_keys_count(), Some(1));
+    assert_eq!(assert_completed_size_exact(&plugin), 0);
+    for key in ["first", "second", "unrelated"] {
+        match admit_keyed(&plugin, key).await.1 {
+            PluginResult::Reject {
+                status_code, body, ..
+            } => {
+                assert_eq!(status_code, 503, "{key}: {body}");
+                assert!(body.contains("execution-barrier capacity"), "{key}: {body}");
+            }
+            other => panic!("{key} must be refused, got {other:?}"),
+        }
+    }
+}
+
 /// Every local transition moves the expiry index together with the cache:
 /// insert, complete, skip, release, barrier, takeover of each expired variant,
 /// eviction to a barrier, eviction, and expiry. The generations share one state.

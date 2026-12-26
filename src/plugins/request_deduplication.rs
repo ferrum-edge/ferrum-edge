@@ -3548,9 +3548,13 @@ impl RequestDeduplication {
             }
         };
 
-        // The only completion left, competing with nothing but active work, stays
-        // replayable whichever path found the cache over capacity.
-        if retain_barrier_on_eviction && self.local.completed_count.load(Ordering::Relaxed) == 1 {
+        // The only completion left stays replayable while it fits next to the
+        // execution barriers, because then only active work, which ends or
+        // expires, holds the cache over capacity.
+        if retain_barrier_on_eviction
+            && self.local.completed_count.load(Ordering::Relaxed) == 1
+            && self.local.execution_barrier_count.load(Ordering::Relaxed) < self.max_entries
+        {
             return CompletedSequenceRemoval::SoleProtected;
         }
 
