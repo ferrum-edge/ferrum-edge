@@ -700,9 +700,11 @@ outage carries the same class:
 
 `restore_error_details` names the stored resource as fields, so a client does not
 have to parse the text in `restore_errors`. It has one entry and appears only on
-this answer. `resource_id` is absent when the id is unknown. With MongoDB it is
-the document `_id`, which is `<namespace>:<id>` for proxies, consumers, plugin
-configs and upstreams. The decode error itself is never returned.
+this answer. `resource_id` is the id without the namespace, and is absent when
+the id is unknown. The decode error itself is never returned. To find the
+document in MongoDB, use the `_id` `<namespace>:<id>`, or the namespace for a
+gateway trust bundle. A proxy, consumer, plugin config or upstream document
+whose `_id` is not `<namespace>:<id>` is reported with its whole `_id`.
 
 ## Restore vs. Batch
 
