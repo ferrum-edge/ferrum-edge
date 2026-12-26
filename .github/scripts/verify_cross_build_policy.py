@@ -3461,6 +3461,9 @@ jobs:
           sudo chmod 600 /mnt/ferrum-fuzz-swapfile
           sudo mkswap /mnt/ferrum-fuzz-swapfile
           sudo swapon /mnt/ferrum-fuzz-swapfile
+          # Swap that starts on unwritten blocks stalls a snapshot-root host
+          # until the runner is lost (#8255). Does nothing on other hosts.
+          bash .github/scripts/prewrite_snapshot_swap.sh
           free -h
           swapon --show
 
@@ -3696,6 +3699,9 @@ jobs:
           sudo chmod 600 /mnt/ferrum-fuzz-swapfile
           sudo mkswap /mnt/ferrum-fuzz-swapfile
           sudo swapon /mnt/ferrum-fuzz-swapfile
+          # Swap that starts on unwritten blocks stalls a snapshot-root host
+          # until the runner is lost (#8255). Does nothing on other hosts.
+          bash .github/scripts/prewrite_snapshot_swap.sh
           free -h
           swapon --show
 
@@ -29743,6 +29749,10 @@ pre_build = []
         ),
         "unbounded run": ("-max_total_time=300", "-max_total_time=86400"),
         "unbounded rss": ("-rss_limit_mb=2048", "-rss_limit_mb=0"),
+        "swap file left unwritten on a snapshot root": (
+            "          bash .github/scripts/prewrite_snapshot_swap.sh\n",
+            "",
+        ),
         "missing protoc setup": (
             "      - name: Install required build dependency\n"
             "        run: |\n"
@@ -29912,6 +29922,10 @@ pre_build = []
         ),
         "missing runner swap": (
             "          sudo swapon /mnt/ferrum-fuzz-swapfile\n",
+            "",
+        ),
+        "swap file left unwritten on a snapshot root": (
+            "          bash .github/scripts/prewrite_snapshot_swap.sh\n",
             "",
         ),
         "reduced compilation parallelism": ("--codegen-units 16", "--codegen-units 1"),

@@ -78,6 +78,9 @@ jobs:
           sudo chmod 600 /mnt/ferrum-fuzz-swapfile
           sudo mkswap /mnt/ferrum-fuzz-swapfile
           sudo swapon /mnt/ferrum-fuzz-swapfile
+          # Swap that starts on unwritten blocks stalls a snapshot-root host
+          # until the runner is lost (#8255). Does nothing on other hosts.
+          bash .github/scripts/prewrite_snapshot_swap.sh
           free -h
           swapon --show
 

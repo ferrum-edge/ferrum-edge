@@ -134,6 +134,9 @@ bench = false
 #   reasonable performance: it keeps trivial-helper inlining and basic scalar
 #   cleanups without O3's aggressive inlining, unrolling, and vectorization,
 #   which multiply the IR LLVM holds (and instruments) for each codegen unit.
+#   Measured on 2026-12-26 (#8255), the build still peaks at about 27 GiB of
+#   memory plus swap, at O0 as well: type and borrow checking alone hold about
+#   13.5 GiB. The lanes rely on their swap file. See docs/fuzz.md.
 # - Target dependencies and the fuzz target binaries stay at `opt-level = 2`
 #   (host build scripts and proc macros keep Cargo's O0 default). Those crates
 #   were never the memory peak, so dropping everything to O1 would slow

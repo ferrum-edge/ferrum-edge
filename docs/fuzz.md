@@ -205,8 +205,12 @@ Both sanitizer lanes add a bounded swap file under `/mnt` before building
 (12 GiB in `fuzz-smoke-main.yml`, 16 GiB in the scheduled `fuzz.yml`), because the
 AddressSanitizer release compile exceeds a 16 GiB RAM + 3 GiB swap runner (the
 2026-10-01 observer sample recorded a 14.6 GiB rustc RSS peak; 2026-12-13 reached
-15.3 GiB RSS plus 7.7 GiB active swap). Provisioning
-fails visibly if allocation or activation fails; toolchain, profile, sanitizer,
+15.3 GiB RSS plus 7.7 GiB active swap). Both then run
+`.github/scripts/prewrite_snapshot_swap.sh`, which writes the file out on hosts
+whose root is a device-mapper snapshot. Without that step such a host stalls when
+the compile starts paging, and the run is lost (#8255, see
+[Lost runners on snapshot-root hosts](ci_cd.md#lost-runners-on-snapshot-root-hosts)).
+Provisioning fails visibly if allocation, activation or the write-out fails; toolchain, profile, sanitizer,
 targets, and every libFuzzer bound are unchanged. Trial data and the scheduled
 lane's failure history are on issue
 [#4694](https://github.com/ferrum-edge/ferrum-edge/issues/4694).
@@ -232,8 +236,23 @@ under ~48.6 GiB of swap I/O. The profile is now:
 
 An earlier branch trial (`workflow_dispatch` run 43900143614) confirmed that
 `CARGO_BUILD_JOBS=2` with the existing `line-tables-only` debug level still
-lost the runner; the `opt-level` reduction is the active change, with actual
-peak-memory savings pending measurement in hosted `Fuzz build resources:` logs.
+lost the runner.
+
+Hosted measurements (2026-12-26, #8255) show that no profile setting brings the
+compile below the runner's 16 GiB. "Peak" is the highest sum of memory in use and
+swap in use in one sample:
+
+| Setting for the `ferrum-edge` library | Peak | Swapped out in total |
+|---|---|---|
+| `opt-level = 1` (current) | 27.5 GiB | 45.7 GiB |
+| `opt-level = 0` | 25.8 GiB | 13.6 GiB |
+| `opt-level = 1`, `-Zmir-opt-level=0` | 27.5 GiB | 58.1 GiB |
+| `opt-level = 1`, modules crate-private so that unreached code is dropped | 26.7 GiB | 37.7 GiB |
+| `-Zhint-mostly-unused` (code generation left to each target) | over 30 GiB, swap full, build killed (2 of 2) | 21 to 22.4 GiB until then |
+
+`-Ztime-passes` shows why. Type checking and borrow checking alone take rustc to
+about 13.5 GiB resident at every optimization level, before any code generation.
+Only a smaller crate would lower that. The lanes therefore depend on working swap.
 
 `[profile.fuzz]` and `[profile.fuzz-with-sanitizer]` inherit `release`, including
 the package override. Historical O3 timings showed headroom (the smoke's

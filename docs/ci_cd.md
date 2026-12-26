@@ -1338,8 +1338,8 @@ compile. `Lint` adds its swap file after the action, so its swap step calls the
 script itself. **A job that adds a swap file after `setup-rust-ci`, or without it,
 must run the script after `swapon`.** These jobs do not do that yet:
 
-- `fuzz-smoke`, `fuzz-smoke-main.yml`, `fuzz.yml`, the two swap-using jobs of
-  `fips-build.yml` and `build-release-arm64-cross`. The build policy pins the text
+- `fuzz-smoke`, the two swap-using jobs of `fips-build.yml` and
+  `build-release-arm64-cross`. The build policy pins the text
   of most of them.
 - The on-demand profile workflows for H1, H2, UDP and pool internals.
 
@@ -2441,7 +2441,8 @@ shapes and nothing else:
   The single consolidated job compiles once with 16 codegen units and a
   180-minute outer deadline across all ten targets; each target remains
   independently capped at 300 seconds, so build variance cannot widen the
-  actual fuzzing budget.
+  actual fuzzing budget. It prepares its swap file with the same
+  `prewrite_snapshot_swap.sh` step as the push-to-main budget.
 - `FUZZ_SANITIZER_SMOKE_WORKFLOW` — the whole of
   `.github/workflows/fuzz-smoke-main.yml`, the push-to-main bounded libFuzzer
   budget that the adopted `fuzz-smoke` generation no longer carries. Same
@@ -2451,7 +2452,8 @@ shapes and nothing else:
   `queue: max` (GitHub's default `queue: single` would replace the pending run
   whenever a third push arrives, so a commit whose fast `CI` went green could
   skip its own sanitizer run), read-only, secret-free, clears every wrapper input and `RUSTFLAGS`, extends
-  swap by 12 GiB, caches only the Cargo registry (`cache-targets: "false"`,
+  swap by 12 GiB and prepares it for snapshot-root hosts with the repository script
+  `prewrite_snapshot_swap.sh`, caches only the Cargo registry (`cache-targets: "false"`,
   main-only `save-if`), and carries `CI_FUZZ_SMOKE_BOUNDED_BUDGET`,
   `CI_FUZZ_SMOKE_PARSER_BUDGET`, and `CI_FUZZ_SMOKE_DATAGRAM_BUDGET` verbatim
   exactly once each. `fuzz_budget_placement_errors` refuses a `ci.yml` whose
@@ -2644,9 +2646,17 @@ signal"). Main pushes 2026-11-13..16:
   lanes), targeting the LLVM optimization IR growth in that crate without
   editing either frozen workflow (see
   [fuzz.md](fuzz.md#sanitizer-build-profile)). Hosted `Fuzz build resources:`
-  records on the new profile are the evidence. If the runner is still lost, the
-  remaining options are a smaller compile (for example a fuzz-only slice of the
-  crate) or a larger runner, not another swap or job-cap tweak.
+  records on the new profile are the evidence. The runner was still lost
+  afterwards. In the 50 latest attempts on 2026-12-26 (#8255), all 41 passing
+  ones ran on Azure hosts and none on an AWS host. The eight lost ones left no log,
+  so their host is not known. That they were AWS hosts is an inference: it fits the
+  absence of AWS hosts among the passing runs and the tests in
+  [Lost runners on snapshot-root hosts](#lost-runners-on-snapshot-root-hosts).
+  Their two to three seconds for `Set up job` fit too, but some passing Azure runs
+  also needed two.
+  Both sanitizer workflows now run `prewrite_snapshot_swap.sh` after `swapon`. The
+  compile still needs about 27 GiB of memory plus swap. No profile setting changed
+  that much; see [fuzz.md](fuzz.md#sanitizer-build-profile).
 
 ##### Release image-family contract (`-ebpf-tools`)
 
