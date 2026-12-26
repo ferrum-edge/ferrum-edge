@@ -2655,10 +2655,11 @@ signal"). Main pushes 2026-11-13..16:
   Their two to three seconds for `Set up job` fit too, but some passing Azure runs
   also needed two.
   Both sanitizer workflows now run `prewrite_snapshot_swap.sh` after `swapon`. Of
-  six trial runs with that step, all passed, but only one tests it: run
+  eleven trial runs with that step, all passed, but only one tests it: run
   51977513478 was on an AWS host with a snapshot root, wrote the file out in 58
   seconds and finished all ten targets after paging out 55 GiB. Its swap use
-  reached 14.8 of 15.0 GiB, so the push-to-main file grew from 12 to 16 GiB. The
+  reached 14.8 of 15.0 GiB, so the push-to-main file grew from 12 to 16 GiB.
+  The 16 GiB size has only run on Azure hosts so far. The
   compile still needs about 27 GiB of memory plus swap. No profile setting changed
   that much; see [fuzz.md](fuzz.md#sanitizer-build-profile).
 
