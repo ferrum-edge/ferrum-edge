@@ -1,6 +1,7 @@
 //! Tests for database migration runner
 
 use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
+use ferrum_edge::config::migrations::v002_config_changes_type_index::V002_CONFIG_CHANGES_TYPE_INDEX;
 use ferrum_edge::config::migrations::{
     AppliedMigrationHistory, AppliedMigrationHistoryEntry, CustomPluginMigration,
     DeclaredMigrationHistory, DeclaredMigrationHistoryEntry, MigrationHistoryIntegrityError,
@@ -34,7 +35,7 @@ async fn get_index_names(pool: &sqlx::AnyPool) -> Vec<String> {
         .collect()
 }
 
-/// Compound and junction-table indexes created by V001.
+/// Compound and junction-table indexes created by the shipped migrations.
 const EXPECTED_INDEX_NAMES: &[&str] = &[
     "idx_proxy_plugins_ns_plugin_config_id",
     "idx_consumer_credential_index_consumer_id",
@@ -50,6 +51,7 @@ const EXPECTED_INDEX_NAMES: &[&str] = &[
     // Sequence indexes for durable incremental-poll change tracking.
     "idx_config_changes_ns_sequence",
     "idx_config_changes_sequence",
+    "idx_config_changes_ns_type_sequence",
     "idx_plugin_configs_scope_id",
 ];
 
@@ -60,21 +62,23 @@ async fn test_migration_runner_fresh_database() {
     let runner = MigrationRunner::new(pool.clone(), "sqlite".to_string());
     let applied = runner.run_pending().await.unwrap();
 
-    // V1 should be applied on a fresh database.
-    assert_eq!(applied.len(), 1);
+    // Every shipped migration should be applied on a fresh database.
+    assert_eq!(applied.len(), 2);
     assert_eq!(applied[0].version, 1);
     assert_eq!(applied[0].name, "initial_schema");
+    assert_eq!(applied[1].version, 2);
+    assert_eq!(applied[1].name, "config_changes_type_index");
 
     // Running again should apply nothing
     let applied_again = runner.run_pending().await.unwrap();
     assert!(applied_again.is_empty());
 
-    // Verify that V001 creates the expected indexes
+    // Verify that the migrations create the expected indexes
     let index_names = get_index_names(&pool).await;
     for expected in EXPECTED_INDEX_NAMES {
         assert!(
             index_names.iter().any(|n| n == expected),
-            "Expected index '{}' to exist after V001 migration, found: {:?}",
+            "Expected index '{}' to exist after the migrations, found: {:?}",
             expected,
             index_names
         );
@@ -97,7 +101,7 @@ async fn test_v001_contains_complete_baseline_without_startup_repairs() {
     let pool = test_pool().await;
     let runner = MigrationRunner::new(pool.clone(), "sqlite".to_string());
     let applied = runner.run_pending().await.unwrap();
-    assert_eq!(applied.len(), 1);
+    assert_eq!(applied.len(), 2);
     assert_eq!(applied[0].version, 1);
     for table in [
         "proxy_route_locks",
@@ -221,6 +225,53 @@ async fn test_v001_config_changes_poll_uses_sequence_index() {
     );
 }
 
+/// The admin list revision seeks the newest change of each resource type. No
+/// branch may sort or walk the namespace's other changes.
+#[tokio::test]
+async fn test_v002_collection_revision_seeks_each_type_on_its_index() {
+    let pool = test_pool().await;
+    let runner = MigrationRunner::new(pool.clone(), "sqlite".to_string());
+    runner.run_pending().await.unwrap();
+
+    let sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        ferrum_edge::_test_support::newest_config_changes_sql_for_test(2)
+    );
+    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind("ferrum")
+        .bind("plugin_config")
+        .bind("ferrum")
+        .bind("proxy")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let plan: Vec<String> = rows
+        .iter()
+        .filter_map(|r| r.try_get::<String, _>("detail").ok())
+        .collect();
+    let seeks = plan
+        .iter()
+        .filter(|step| {
+            step.contains("idx_config_changes_ns_type_sequence")
+                && step.contains("namespace=? AND resource_type=?")
+        })
+        .count();
+    assert_eq!(seeks, 2, "one index seek per type, got plan: {plan:?}");
+    assert!(
+        !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+        "no seek may sort, got plan: {plan:?}"
+    );
+}
+
+/// `V002` is shipped: its recorded identity never changes again.
+#[test]
+fn test_v002_checksum_is_frozen() {
+    assert_eq!(
+        V002_CONFIG_CHANGES_TYPE_INDEX.checksum(),
+        "sha256:c18652508df6a698a7fbf20d97938214007cc221535b8d0bb8d4aea51b43ebd3"
+    );
+}
+
 #[tokio::test]
 async fn test_v001_schema_includes_upstream_backend_tls_identity_fields() {
     let pool = test_pool().await;
@@ -298,7 +349,7 @@ async fn test_migration_runner_rejects_existing_untracked_schema() {
     // No bootstrap marker is inserted, so all migrations are still pending.
     let status = runner.status().await.unwrap();
     assert!(status.applied.is_empty());
-    assert_eq!(status.pending.len(), 1);
+    assert_eq!(status.pending.len(), 2);
     assert_eq!(status.pending[0].version, 1);
 }
 
@@ -308,10 +359,10 @@ async fn test_migration_status() {
 
     let runner = MigrationRunner::new(pool.clone(), "sqlite".to_string());
 
-    // Before running: V1 should be pending.
+    // Before running: every migration should be pending.
     let status = runner.status().await.unwrap();
     assert!(status.applied.is_empty());
-    assert_eq!(status.pending.len(), 1);
+    assert_eq!(status.pending.len(), 2);
     assert!(
         !table_exists(&pool, "_ferrum_migrations").await,
         "status must not create the core migration tracking table"
@@ -320,9 +371,9 @@ async fn test_migration_status() {
     // Run migrations
     runner.run_pending().await.unwrap();
 
-    // After running: V1 should be applied.
+    // After running: every migration should be applied.
     let status = runner.status().await.unwrap();
-    assert_eq!(status.applied.len(), 1);
+    assert_eq!(status.applied.len(), 2);
     assert!(status.pending.is_empty());
 }
 
@@ -842,8 +893,8 @@ async fn concurrent_sqlite_runners_serialize_and_loser_skips_tracking_insert() {
     let second = second.unwrap();
     assert_eq!(
         first.len() + second.len(),
-        1,
-        "exactly one process-equivalent runner should apply V001"
+        2,
+        "exactly one process-equivalent runner should apply each migration"
     );
 
     let row = sqlx::query("SELECT COUNT(*) AS count FROM _ferrum_migrations")
@@ -851,7 +902,7 @@ async fn concurrent_sqlite_runners_serialize_and_loser_skips_tracking_insert() {
         .await
         .unwrap();
     let count: i64 = row.try_get("count").unwrap();
-    assert_eq!(count, 1, "the tracking insert must not race or duplicate");
+    assert_eq!(count, 2, "the tracking insert must not race or duplicate");
 }
 
 #[tokio::test]
@@ -949,8 +1000,8 @@ async fn test_v001_accepts_full_rfc3339_timestamps() {
     let runner = MigrationRunner::new(pool.clone(), "sqlite".to_string());
     let applied = runner.run_pending().await.unwrap();
 
-    // V1 should be applied on a fresh database.
-    assert_eq!(applied.len(), 1);
+    // Every shipped migration should be applied on a fresh database.
+    assert_eq!(applied.len(), 2);
     assert_eq!(applied[0].version, 1);
 
     // Verify the schema accepts a full nanosecond-precision RFC 3339 timestamp

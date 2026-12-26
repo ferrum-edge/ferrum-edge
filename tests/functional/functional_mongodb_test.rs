@@ -4271,6 +4271,31 @@ async fn test_mongodb_index_plan_version_is_recorded_and_forward_only() {
         MONGO_INDEX_PLAN_VERSION
     );
 
+    // A database that the previous release left at plan version 1 lacks the
+    // config-change type index; `up` adds it and records the new version.
+    const TYPE_INDEX: &str = "namespace_1_resource_type_1_sequence_1";
+    let changes = db.collection::<Document>("config_changes");
+    changes.drop_index(TYPE_INDEX).await.unwrap();
+    versions
+        .update_one(
+            doc! {
+                "_id": ferrum_edge::config::mongo_index_plan::MONGO_INDEX_PLAN_VERSION_DOCUMENT_ID,
+            },
+            doc! { "$set": { "version": 1_i64 } },
+        )
+        .await
+        .unwrap();
+    store.run_migrations().await.unwrap();
+    assert_eq!(
+        recorded_plan_version(&versions).await,
+        MONGO_INDEX_PLAN_VERSION
+    );
+    let names = changes.list_index_names().await.unwrap();
+    assert!(
+        names.iter().any(|name| name == TYPE_INDEX),
+        "the upgrade must add {TYPE_INDEX}: {names:?}"
+    );
+
     // A test-only next plan version: add one index, retire a legacy one.
     proxies.create_index(legacy_index()).await.unwrap();
     let mut next = MongoIndexPlan::current();
@@ -4743,6 +4768,210 @@ fn profiled_count(entry: &Document, field: &str) -> i64 {
         Some(Bson::Int64(value)) => *value,
         other => panic!("profiler `{field}` is not an integer: {other:?} in {entry}"),
     }
+}
+
+/// A stored document that cannot be decoded stops the rollback snapshot of a
+/// restore. The error carries what the restore answer names as fields.
+#[tokio::test]
+#[ignore = "requires a live MongoDB server"]
+async fn test_mongodb_restore_snapshot_error_names_the_undecodable_document() {
+    use ferrum_edge::_test_support::restore_data_integrity_body_for_test;
+    use ferrum_edge::config::db_backend::{DatabaseBackend, SnapshotDataIntegrityError};
+
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    let (store, observer) = expected_ids_mongo_store(&url, None).await;
+    // `_id` is `<namespace>:<id>` in these four collections. The error names the
+    // bare id, as the Admin API does.
+    let undecodable = |doc_id: Bson, field: &str| {
+        doc! { "_id": doc_id, "id": "broken", "namespace": "ferrum", field: 7 }
+    };
+    let composite = || Bson::from("ferrum:broken");
+    for (collection, document, resource_type, resource_id) in [
+        (
+            "proxies",
+            undecodable(composite(), "hosts"),
+            "proxy",
+            Some("broken"),
+        ),
+        (
+            "consumers",
+            undecodable(composite(), "username"),
+            "consumer",
+            Some("broken"),
+        ),
+        (
+            "plugin_configs",
+            undecodable(composite(), "plugin_name"),
+            "plugin_config",
+            Some("broken"),
+        ),
+        (
+            "upstreams",
+            undecodable(composite(), "targets"),
+            "upstream",
+            Some("broken"),
+        ),
+        // An `_id` that is not built from this namespace is reported whole.
+        (
+            "proxies",
+            undecodable(Bson::from("other:broken"), "hosts"),
+            "proxy",
+            Some("other:broken"),
+        ),
+        (
+            "proxies",
+            undecodable(Bson::from("broken"), "hosts"),
+            "proxy",
+            Some("broken"),
+        ),
+        // A document whose `_id` is not text has no id to report.
+        (
+            "proxies",
+            undecodable(Bson::Int32(7), "hosts"),
+            "proxy",
+            None,
+        ),
+        // The `_id` of a trust bundle is its namespace; its id is a field.
+        (
+            "gateway_trust_bundles",
+            doc! { "_id": "ferrum", "id": "roots", "namespace": "ferrum" },
+            "gateway_trust_bundle",
+            Some("roots"),
+        ),
+        (
+            "api_specs",
+            doc! { "_id": "ferrum:broken", "id": "broken", "namespace": "ferrum" },
+            "api_spec",
+            Some("broken"),
+        ),
+    ] {
+        let documents = observer.collection::<Document>(collection);
+        documents
+            .insert_one(document)
+            .await
+            .expect("insert an undecodable document");
+        // A rollback snapshot reads the API specs separately.
+        let error = if collection == "api_specs" {
+            store.list_api_specs_with_content("ferrum").await.err()
+        } else {
+            store.load_namespace_snapshot("ferrum").await.err()
+        }
+        .expect("an undecodable document must stop the snapshot");
+        let body = restore_data_integrity_body_for_test(
+            error
+                .downcast_ref::<SnapshotDataIntegrityError>()
+                .expect("a data-integrity error"),
+        );
+        let (text, detail) = match resource_id {
+            Some(id) => (
+                format!("data-integrity failure decoding {resource_type} resource {id:?}"),
+                json!({"resource_type": resource_type, "resource_id": id}),
+            ),
+            None => (
+                format!(
+                    "data-integrity failure decoding {resource_type} resource (id unavailable)"
+                ),
+                json!({"resource_type": resource_type}),
+            ),
+        };
+        assert_eq!(body["restore_errors"], json!([text]));
+        assert_eq!(body["restore_error_details"], json!([detail]));
+        documents
+            .delete_many(doc! {})
+            .await
+            .expect("remove the undecodable document");
+    }
+
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// The admin list revision seeks the newest change of each resource type. It
+/// must not walk back over the changes of other types.
+#[tokio::test]
+#[ignore = "requires a live MongoDB server"]
+async fn test_mongodb_collection_revision_seeks_each_resource_type() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    let (store, observer) = expected_ids_mongo_store(&url, None).await;
+    // The changes of both wanted types are the oldest of the namespace.
+    let changes: Vec<Document> = (1..=2_000_i64)
+        .map(|sequence| {
+            let resource_type = match sequence {
+                1 => "proxy",
+                2 => "plugin_config",
+                _ => "consumer",
+            };
+            doc! {
+                "namespace": "ferrum",
+                "sequence": sequence,
+                "resource_type": resource_type,
+                "resource_id": format!("r{sequence}"),
+                "operation": "upsert",
+            }
+        })
+        .collect();
+    observer
+        .collection::<Document>("config_changes")
+        .insert_many(&changes)
+        .await
+        .expect("seed change records");
+
+    for (types, expected) in [
+        (&["proxy"][..], 1),
+        (&["plugin_config"][..], 2),
+        (&["proxy", "plugin_config"][..], 2),
+        (&["consumer", "proxy"][..], 2_000),
+        // No change of the type is retained: the oldest retained change.
+        (&["upstream"][..], 1),
+    ] {
+        start_profiling(&observer).await;
+        let revision = store
+            .config_collection_revision("ferrum", types)
+            .await
+            .expect("collection revision");
+        let operations = stop_profiling(&observer, "config_changes").await;
+        assert_eq!(revision, expected, "{types:?}");
+        assert!(!operations.is_empty(), "{types:?}: no profiled read");
+        for operation in &operations {
+            let keys = profiled_count(operation, "keysExamined");
+            assert!(
+                keys < 100,
+                "{types:?}: examined {keys} index keys: {operation}"
+            );
+            // A collection scan examines no keys but every document.
+            let documents = profiled_count(operation, "docsExamined");
+            assert!(
+                documents < 100,
+                "{types:?}: examined {documents} documents: {operation}"
+            );
+            let plan = operation.get_str("planSummary").expect("planSummary");
+            assert!(plan.contains("IXSCAN"), "{types:?}: {plan}");
+        }
+        // Types whose newest change is old need the index on the type.
+        if expected <= 2 {
+            let plan = operations[0].get_str("planSummary").expect("planSummary");
+            assert!(plan.contains("resource_type: 1"), "{types:?}: {plan}");
+        }
+    }
+
+    observer.drop().await.expect("drop per-run database");
 }
 
 async fn assert_uniqueness_checks_use_partial_indexes(url: &str, replica_set: Option<&str>) {

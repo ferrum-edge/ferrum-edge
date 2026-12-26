@@ -6010,6 +6010,8 @@ async fn test_restore_aborts_when_snapshot_cannot_be_loaded() {
     );
 }
 
+const RESTORE_DATA_INTEGRITY_ERROR: &str = "Restore aborted: the prior configuration contains a data-integrity error and could not be snapshotted for rollback. Existing config was NOT deleted; repair the identified stored resource before retrying.";
+
 /// A persisted row that cannot be decoded is a data-integrity failure, not a
 /// transient database outage. Restore still fails closed before delete, but
 /// operators receive a distinct status/class and the safe resource identity.
@@ -6058,9 +6060,19 @@ async fn test_restore_surfaces_corrupt_snapshot_row_as_data_integrity() {
         admin_post(&base_url, "/restore?confirm=true", &token, &restore_payload).await;
 
     assert_eq!(status, 500, "corrupt snapshot response: {:?}", body);
-    assert_eq!(body["failure_class"].as_str(), Some("data_integrity"));
-    let surfaced = body["restore_errors"][0].as_str().unwrap_or_default();
-    assert!(surfaced.contains("proxy") && surfaced.contains("restore-corrupt-row"));
+    assert_eq!(
+        body,
+        json!({
+            "error": RESTORE_DATA_INTEGRITY_ERROR,
+            "restore_errors": [
+                "data-integrity failure decoding proxy resource \"restore-corrupt-row\""
+            ],
+            "restore_error_details": [
+                {"resource_type": "proxy", "resource_id": "restore-corrupt-row"}
+            ],
+            "failure_class": "data_integrity",
+        })
+    );
 
     let corrupt_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM proxies WHERE id = 'restore-corrupt-row'")
@@ -6077,6 +6089,115 @@ async fn test_restore_surfaces_corrupt_snapshot_row_as_data_integrity() {
         "snapshot failure must not delete prior rows"
     );
     assert_eq!(replacement_count, 0, "restore import must not start");
+
+    // An id that is not text cannot be reported: the detail leaves it out.
+    sqlx::query("UPDATE proxies SET id = x'00ff' WHERE id = 'restore-corrupt-row'")
+        .execute(&pool)
+        .await
+        .expect("Failed to corrupt the proxy id");
+    let (status, body) =
+        admin_post(&base_url, "/restore?confirm=true", &token, &restore_payload).await;
+    assert_eq!(status, 500, "unreadable id response: {:?}", body);
+    assert_eq!(
+        body,
+        json!({
+            "error": RESTORE_DATA_INTEGRITY_ERROR,
+            "restore_errors": [
+                "data-integrity failure decoding proxy resource (id unavailable)"
+            ],
+            "restore_error_details": [{"resource_type": "proxy"}],
+            "failure_class": "data_integrity",
+        })
+    );
+}
+
+/// A stored trust bundle that cannot be decoded is named like every other
+/// resource, without its stored material. A failed query on the same table is
+/// an availability failure and stays a `503`.
+#[tokio::test]
+async fn test_restore_surfaces_corrupt_trust_bundle_as_data_integrity() {
+    let tc = TestConfig::default();
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("test_restore_trust_corrupt.db");
+    let db_url = format!("sqlite:{}?mode=rwc", db_path.to_string_lossy());
+    let db = DatabaseStore::connect_with_pool_config("sqlite", &db_url, DbPoolConfig::default())
+        .await
+        .expect("Failed to connect to test database");
+    let pool = db.pool();
+    let state = db_admin_state(&tc, db, None);
+    let (base_url, _shutdown) = start_test_admin(state).await;
+    let token = generate_test_token(&tc);
+    sqlx::query(
+        "INSERT INTO gateway_trust_bundles \
+         (namespace, id, trust_domain, bundle, revision, created_at, updated_at) \
+         VALUES ('ferrum', 'corrupt-roots', 'cluster.local', '{\"stored-secret-value\"', 1, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .expect("Failed to seed a corrupt trust bundle");
+    let restore_payload = json!({
+        "proxies": [{
+            "id": "restore-should-not-apply",
+            "listen_path": "/replacement",
+            "backend_scheme": "http",
+            "backend_host": "localhost",
+            "backend_port": 8080,
+            "strip_listen_path": true
+        }]
+    });
+
+    let (status, body) =
+        admin_post(&base_url, "/restore?confirm=true", &token, &restore_payload).await;
+    assert_eq!(status, 500, "corrupt trust bundle response: {:?}", body);
+    assert_eq!(
+        body,
+        json!({
+            "error": RESTORE_DATA_INTEGRITY_ERROR,
+            "restore_errors": [
+                "data-integrity failure decoding gateway_trust_bundle resource \"corrupt-roots\""
+            ],
+            "restore_error_details": [
+                {"resource_type": "gateway_trust_bundle", "resource_id": "corrupt-roots"}
+            ],
+            "failure_class": "data_integrity",
+        })
+    );
+
+    sqlx::query("UPDATE gateway_trust_bundles SET id = x'00ff'")
+        .execute(&pool)
+        .await
+        .expect("Failed to corrupt the trust bundle id");
+    let (status, body) =
+        admin_post(&base_url, "/restore?confirm=true", &token, &restore_payload).await;
+    assert_eq!(status, 500, "unreadable id response: {:?}", body);
+    assert_eq!(
+        body,
+        json!({
+            "error": RESTORE_DATA_INTEGRITY_ERROR,
+            "restore_errors": [
+                "data-integrity failure decoding gateway_trust_bundle resource (id unavailable)"
+            ],
+            "restore_error_details": [{"resource_type": "gateway_trust_bundle"}],
+            "failure_class": "data_integrity",
+        })
+    );
+
+    sqlx::query("DROP TABLE gateway_trust_bundles")
+        .execute(&pool)
+        .await
+        .expect("Failed to drop the trust bundle table");
+    let (status, body) =
+        admin_post(&base_url, "/restore?confirm=true", &token, &restore_payload).await;
+    assert_eq!(status, 503, "failed query response: {:?}", body);
+    assert_eq!(body["failure_class"], "connectivity");
+    assert!(
+        body["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("could not be snapshotted for rollback")),
+        "the snapshot read must be what failed: {body}"
+    );
+    assert!(body.get("restore_error_details").is_none());
 }
 
 /// Successful restore recreates API specs (and ownership) from the versioned

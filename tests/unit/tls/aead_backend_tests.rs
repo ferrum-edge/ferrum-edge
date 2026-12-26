@@ -1804,10 +1804,10 @@ mod ordinary_profile {
                     ring_group.name()
                 );
             }
-            assert!(std::ptr::eq(
-                selected.signature_verification_algorithms.all.as_ptr(),
-                ring.signature_verification_algorithms.all.as_ptr()
-            ));
+            crate::ring_provider::assert_same_signature_algorithms(
+                &selected.signature_verification_algorithms,
+                &ring.signature_verification_algorithms,
+            );
             assert_eq!(
                 format!("{:?}", selected.key_provider),
                 format!("{:?}", ring.key_provider)

@@ -4040,6 +4040,8 @@ mod inner {
                 None
             } else {
                 let types: Vec<&str> = resource_types.to_vec();
+                // MongoDB merges one seek per type on the `(namespace,
+                // resource_type, sequence)` index.
                 config_changes
                     .find_one(doc! {
                         "namespace": namespace,
@@ -10969,13 +10971,37 @@ mod inner {
         }
     }
 
+    /// The bare resource id of a stored document that may not decode.
+    ///
+    /// Proxies, consumers, plugin configs and upstreams have the `_id`
+    /// `"{namespace}:{id}"` ([`namespaced_doc_id`]). Neither part may contain
+    /// `:`, so the first one ends the namespace. Every caller filters on
+    /// `namespace`, so the document's own value is the namespace being read; an
+    /// `_id` with another prefix, or with none, is reported whole. The `_id` of
+    /// a gateway trust bundle is its namespace, so its id comes from `id`.
+    fn loaded_document_resource_id(doc: &Document, resource_type: &str) -> Option<String> {
+        if resource_type == GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE {
+            return doc
+                .get_str("id")
+                .ok()
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+        }
+        let document_id = doc.get_str("_id").ok()?;
+        let id = match document_id.split_once(':') {
+            Some((prefix, id)) if !id.is_empty() && doc.get_str("namespace") == Ok(prefix) => id,
+            _ => document_id,
+        };
+        Some(id.to_string())
+    }
+
     fn decode_loaded_document<T>(
         doc: Document,
         snapshot: bool,
         resource_type: &'static str,
         decode: fn(Document) -> Result<T, anyhow::Error>,
     ) -> Result<T, anyhow::Error> {
-        let resource_id = doc.get_str("_id").ok().map(str::to_string);
+        let resource_id = loaded_document_resource_id(&doc, resource_type);
         decode(doc).map_err(|error| {
             map_snapshot_document_error(snapshot, resource_type, resource_id, error)
         })

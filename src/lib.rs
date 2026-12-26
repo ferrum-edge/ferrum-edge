@@ -171,8 +171,8 @@ pub mod _test_support {
     }
 
     /// Build a core SQL migration runner whose declarations are the shipped
-    /// list followed by `migrations`. Tests drive a real forward migration
-    /// (`V002`+) through the production runner with it; no fake migration ships.
+    /// list followed by `migrations`. Tests drive an extra forward
+    /// migration through the production runner with it; no fake migration ships.
     #[cfg(feature = "test-support")]
     pub fn migration_runner_with_test_migrations_for_test(
         pool: sqlx::AnyPool,
@@ -930,6 +930,20 @@ pub mod _test_support {
     /// test compares this inventory with `RestoreRequest.properties`.
     pub fn restore_envelope_field_names_for_test() -> Vec<String> {
         crate::admin::restore_envelope_field_names_for_test()
+    }
+
+    /// The statement the admin list revision runs on SQL for this many resource
+    /// types, with `?` placeholders.
+    pub fn newest_config_changes_sql_for_test(resource_types: usize) -> String {
+        crate::config::db_loader::newest_config_changes_sql(resource_types)
+    }
+
+    /// The `500` body of a restore aborted by an undecodable stored resource,
+    /// built by the function the restore handler answers with.
+    pub fn restore_data_integrity_body_for_test(
+        integrity_error: &crate::config::db_backend::SnapshotDataIntegrityError,
+    ) -> serde_json::Value {
+        crate::admin::restore_data_integrity_body_for_test(integrity_error)
     }
 
     /// Whether the closed `POST /batch` envelope admits `body` (issue #5565).
@@ -5329,6 +5343,14 @@ pub mod _test_support {
         plugin.expiry_index_matches_cache_for_tests()
     }
 
+    /// Takeovers of an expired local entry that reached the accounting lock.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_takeover_attempts_for_test(
+        plugin: &crate::plugins::request_deduplication::RequestDeduplication,
+    ) -> usize {
+        plugin.takeover_attempts_for_tests()
+    }
+
     /// Local entries expiry cleanup has looked up since construction.
     #[cfg(feature = "test-support")]
     pub fn request_deduplication_cleanup_visits_for_test(
@@ -5345,6 +5367,13 @@ pub mod _test_support {
         hook: Box<dyn FnOnce() + Send>,
     ) {
         plugin.set_cleanup_hook_for_tests(hook);
+    }
+
+    /// `(liveness checks, identities still held)` of a fresh local-state registry:
+    /// see `shared_state_registry_work_for_test`.
+    #[cfg(feature = "test-support")]
+    pub fn request_deduplication_registry_work_for_test(policies: usize) -> (usize, usize) {
+        crate::plugins::request_deduplication::shared_state_registry_work_for_test(policies)
     }
 
     pub fn request_deduplication_expire_completed_entries_for_test(

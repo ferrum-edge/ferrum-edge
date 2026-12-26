@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**Back up the database before you upgrade.** This release adds an index to
+`config_changes` (SQL migration `V002`, MongoDB index plan version 2). An older
+binary refuses the migrated database, so going back means restoring that backup,
+not restarting the old binary. See [docs/migrations.md](docs/migrations.md).
+
+### Added
+
+- The `500` answer of `POST /restore` for a stored resource that cannot be
+  decoded has a new field, `restore_error_details`. It names the resource as
+  `resource_type` and, when it is known, `resource_id`
+  (ferrum-edge/ferrum-edge-git-forge-ops#867).
+
+### Changed
+
+- **Database migration.** SQL migration `V002` (`config_changes_type_index`) and
+  version 2 of the MongoDB index plan add one index on `config_changes`. On
+  PostgreSQL and SQLite, configuration writes wait while the index is built. That
+  takes well under a second for a namespace with a full change log (#8270).
+- The ordinary build no longer calls rustls's deprecated `ring` provider
+  constructor. It composes the same provider from supported parts, with the same
+  cipher suites, key-exchange groups and signature algorithms (#8097).
+- `docs/frontend_tls.md` gives the measured handshake cost of the opt-in
+  `X25519MLKEM768` group and explains why the default groups stay classical
+  (#8097).
+- Reloading many local `request_deduplication` policies no longer checks every
+  live policy for each one (#8266).
+
+### Fixed
+
+- The revision of the admin list endpoints no longer reads every newer change of
+  other resource types. With a full change log the lookup took up to 40 ms on SQL
+  and 68 ms on MongoDB in our test; it now takes less than 1 ms (#8270).
+- On SQL stores, a restore that stops because the stored gateway trust bundle
+  cannot be decoded answers `500` with `failure_class: "data_integrity"` and names
+  the bundle. Before, it answered `503` as if the database were unavailable.
+- On MongoDB, when a restore stops because a stored resource cannot be decoded,
+  `restore_errors` names the resource by its id. Before, it printed the document
+  `_id`: `<namespace>:<id>`, or the namespace for a gateway trust bundle.
+- `request_deduplication` keeps the only stored response of a completed external
+  operation replayable through a periodic cleanup when only active requests hold
+  the cache over `max_entries`, as documented (#8266).
+- `request_deduplication` no longer counts a released in-flight marker during
+  eviction, which could drop a live replay (#8266).
+- A `request_deduplication` in-flight lease no longer starts before a wait for a
+  running cleanup (#8266).
+
 ## [1.4.0] - 2026-12-25
 
 1.4.0 is a minor release of Ferrum Edge on the 1.x line. It lowers the cost of

@@ -13102,6 +13102,34 @@ fn restore_recovery_errors(
     errors
 }
 
+/// The `500` body of a restore that stops before any delete because a stored
+/// resource cannot be decoded for the rollback snapshot.
+///
+/// `restore_error_details` repeats the identity in `restore_errors` as fields,
+/// so a client need not parse the text. `resource_id` is left out when it is
+/// unknown. The decode error itself is never sent: it can quote stored values.
+fn restore_data_integrity_body(integrity_error: &SnapshotDataIntegrityError) -> serde_json::Value {
+    let mut detail = json!({"resource_type": integrity_error.resource_type()});
+    if let Some(resource_id) = integrity_error.resource_id() {
+        detail["resource_id"] = json!(resource_id);
+    }
+    json!({
+        "error": "Restore aborted: the prior configuration contains a data-integrity error and could not be snapshotted for rollback. Existing config was NOT deleted; repair the identified stored resource before retrying.",
+        "restore_errors": [integrity_error.to_string()],
+        "restore_error_details": [detail],
+        "failure_class": "data_integrity",
+    })
+}
+
+/// Test-support access to [`restore_data_integrity_body`] (see
+/// `crate::_test_support`).
+#[doc(hidden)]
+pub(crate) fn restore_data_integrity_body_for_test(
+    integrity_error: &SnapshotDataIntegrityError,
+) -> serde_json::Value {
+    restore_data_integrity_body(integrity_error)
+}
+
 /// Why an unconditional restore is refused on a store that cannot commit it
 /// atomically, unless the caller opts in with `confirm_non_atomic=true`.
 pub(crate) const NON_ATOMIC_RESTORE_REFUSAL_MESSAGE: &str = "Restore refused: this database cannot commit an unconditional restore atomically \
@@ -13488,21 +13516,14 @@ async fn handle_restore(
             if let Err(_release_error) = restore_guard.release().await {
                 error_persistence_failure_redacted("restore_guard_release_after_snapshot_failure");
             }
-            let data_integrity = error
-                .downcast_ref::<SnapshotDataIntegrityError>()
-                .map(ToString::to_string);
-            if let Some(integrity_error) = data_integrity {
+            if let Some(integrity_error) = error.downcast_ref::<SnapshotDataIntegrityError>() {
                 error!(
                     namespace = %namespace,
                     "Restore: aborting — prior config could not be snapshotted for rollback; existing config NOT deleted"
                 );
                 return Ok(json_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    &json!({
-                        "error": "Restore aborted: the prior configuration contains a data-integrity error and could not be snapshotted for rollback. Existing config was NOT deleted; repair the identified stored resource before retrying.",
-                        "restore_errors": [integrity_error],
-                        "failure_class": "data_integrity",
-                    }),
+                    &restore_data_integrity_body(integrity_error),
                 ));
             }
             error_persistence_failure_redacted("restore_rollback_snapshot");

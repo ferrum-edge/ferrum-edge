@@ -1046,14 +1046,26 @@ static NEXT_REQUEST_DEDUPLICATION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// Registry of local deduplication state keyed by stable policy identity
 /// (`namespace` + plugin-config id).
 ///
-/// Values are `Weak`, so an entry only survives while a live plugin instance or
-/// an in-flight request still owns the state. Every insert prunes dead entries,
-/// which bounds the registry to currently configured policies plus retired
-/// semantic generations that still protect in-flight work rather than letting
-/// reload churn accumulate.
-static SHARED_LOCAL_STATES: OnceLock<
-    Mutex<HashMap<String, Vec<Weak<RequestDeduplicationLocalState>>>>,
-> = OnceLock::new();
+/// Values are `Weak`, so an entry only protects while a live plugin instance or
+/// an in-flight request still owns the state. Resolving a policy prunes its own
+/// dead generations, and a full sweep runs once `live + 1` resolutions after the
+/// last one, which keeps a reload linear in the number of policies. The registry
+/// therefore holds at most the generations that were live at the last sweep plus
+/// one per resolution since then, so removed policies can stay as dead entries
+/// until the next sweep.
+static SHARED_LOCAL_STATES: OnceLock<Mutex<SharedLocalStates>> = OnceLock::new();
+
+#[derive(Default)]
+struct SharedLocalStates {
+    /// Policy identity -> every retained semantic generation for it.
+    by_identity: HashMap<String, Vec<Weak<RequestDeduplicationLocalState>>>,
+    /// Resolutions left that prune only their own identity before the next one
+    /// sweeps them all.
+    resolutions_until_sweep: usize,
+    /// `Weak` liveness checks performed while pruning.
+    #[cfg(feature = "test-support")]
+    liveness_checks: usize,
+}
 
 /// Effective policy fields whose change makes already-retained local
 /// deduplication state unsafe to inherit.
@@ -1127,6 +1139,9 @@ pub(crate) struct RequestDeduplicationLocalState {
     /// `CLEANUP_INTERVAL_SECS`. Initialized to `CLEANUP_NEVER` so the first
     /// applicable request runs one.
     last_cleanup: AtomicU64,
+    /// Takeovers of an expired entry that reached the accounting lock.
+    #[cfg(feature = "test-support")]
+    takeover_attempts: AtomicUsize,
     /// Local entries cleanup has looked up since construction.
     #[cfg(feature = "test-support")]
     cleanup_visits: AtomicUsize,
@@ -1155,6 +1170,8 @@ impl RequestDeduplicationLocalState {
             eviction_lock: Mutex::new(()),
             last_cleanup: AtomicU64::new(CLEANUP_NEVER),
             #[cfg(feature = "test-support")]
+            takeover_attempts: AtomicUsize::new(0),
+            #[cfg(feature = "test-support")]
             cleanup_visits: AtomicUsize::new(0),
             #[cfg(feature = "test-support")]
             cleanup_hook: Mutex::new(None),
@@ -1174,43 +1191,113 @@ impl RequestDeduplicationLocalState {
     }
 }
 
-/// Resolve the shared local state for one policy identity.
-///
-/// A compatible replacement generation inherits the live state. A semantic
-/// change isolates onto fresh state and rebinds the identity, so a retired
-/// generation's late completion lands on the state it acquired its lease from
-/// and can never corrupt the incompatible replacement policy.
+impl SharedLocalStates {
+    /// Prune ahead of resolving `identity`. That identity never holds a dead
+    /// generation afterwards; the others are swept once the budget runs out.
+    fn prune_for_resolution(&mut self, identity: &str) {
+        if self.resolutions_until_sweep == 0 {
+            self.sweep();
+            return;
+        }
+        self.resolutions_until_sweep -= 1;
+        if let Some(states) = self.by_identity.get_mut(identity) {
+            #[cfg(feature = "test-support")]
+            {
+                self.liveness_checks += states.len();
+            }
+            states.retain(|weak| weak.strong_count() > 0);
+            if states.is_empty() {
+                self.by_identity.remove(identity);
+            }
+        }
+    }
+
+    fn sweep(&mut self) {
+        #[cfg(feature = "test-support")]
+        {
+            self.liveness_checks += self.by_identity.values().map(Vec::len).sum::<usize>();
+        }
+        let mut live = 0;
+        self.by_identity.retain(|_, states| {
+            states.retain(|weak| weak.strong_count() > 0);
+            live += states.len();
+            !states.is_empty()
+        });
+        self.resolutions_until_sweep = live;
+    }
+
+    /// Resolve the shared local state for one policy identity.
+    ///
+    /// A compatible replacement generation inherits the live state. A semantic
+    /// change isolates onto fresh state and rebinds the identity, so a retired
+    /// generation's late completion lands on the state it acquired its lease
+    /// from and can never corrupt the incompatible replacement policy.
+    ///
+    /// Every still-live semantic generation of an identity is kept. A single
+    /// last-writer slot is insufficient: A -> B -> A while an A operation is
+    /// still in flight must recover A's protection state instead of creating a
+    /// third empty domain.
+    fn resolve(
+        &mut self,
+        identity: &str,
+        compatibility: RequestDeduplicationCompatibility,
+        shard_amount: usize,
+    ) -> Arc<RequestDeduplicationLocalState> {
+        self.prune_for_resolution(identity);
+        if let Some(existing) = self.by_identity.get(identity).and_then(|states| {
+            states
+                .iter()
+                .filter_map(Weak::upgrade)
+                .find(|state| state.compatibility == compatibility)
+        }) {
+            return existing;
+        }
+        let state = RequestDeduplicationLocalState::new(compatibility, shard_amount);
+        self.by_identity
+            .entry(identity.to_string())
+            .or_default()
+            .push(Arc::downgrade(&state));
+        state
+    }
+}
+
 fn retain_shared_local_state(
     identity: &str,
     compatibility: RequestDeduplicationCompatibility,
     shard_amount: usize,
 ) -> Arc<RequestDeduplicationLocalState> {
-    let registry = SHARED_LOCAL_STATES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = registry
+    SHARED_LOCAL_STATES
+        .get_or_init(Mutex::default)
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // Keep every still-live semantic generation for an identity. A single
-    // last-writer slot is insufficient: A -> B -> A while an A operation is
-    // still in flight must recover A's protection state instead of creating a
-    // third empty domain.
-    guard.retain(|_, states| {
-        states.retain(|weak| weak.strong_count() > 0);
-        !states.is_empty()
-    });
-    if let Some(existing) = guard.get(identity).and_then(|states| {
-        states
-            .iter()
-            .filter_map(Weak::upgrade)
-            .find(|state| state.compatibility == compatibility)
-    }) {
-        return existing;
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .resolve(identity, compatibility, shard_amount)
+}
+
+/// Liveness checks one registry performs while it resolves `policies` live
+/// policies twice, as a load followed by a reload does, and how many identities
+/// it still holds once every state is gone and one more policy was swept in.
+#[cfg(feature = "test-support")]
+pub(crate) fn shared_state_registry_work_for_test(policies: usize) -> (usize, usize) {
+    let compatibility = RequestDeduplicationCompatibility {
+        header_name: "idempotency-key".to_string(),
+        redis_mode: false,
+        on_redis_unavailable: RedisUnavailablePolicy::FailClosed,
+    };
+    let mut registry = SharedLocalStates::default();
+    let mut live = Vec::new();
+    for index in (0..policies).chain(0..policies) {
+        live.push(registry.resolve(&index.to_string(), compatibility.clone(), 2));
     }
-    let state = RequestDeduplicationLocalState::new(compatibility, shard_amount);
-    guard
-        .entry(identity.to_string())
-        .or_default()
-        .push(Arc::downgrade(&state));
-    state
+    let checks = registry.liveness_checks;
+    drop(live);
+    // The budget is at most the number of live states at the last sweep.
+    let last = registry.resolve("last", compatibility.clone(), 2);
+    for _ in 0..=2 * policies {
+        registry.resolve("last", compatibility.clone(), 2);
+    }
+    let held = registry.by_identity.len();
+    drop(last);
+    (checks, held)
 }
 
 pub struct RequestDeduplication {
@@ -1751,6 +1838,11 @@ impl RequestDeduplication {
     }
 
     #[cfg(feature = "test-support")]
+    pub(crate) fn takeover_attempts_for_tests(&self) -> usize {
+        self.local.takeover_attempts.load(Ordering::SeqCst)
+    }
+
+    #[cfg(feature = "test-support")]
     pub(crate) fn cleanup_visits_for_tests(&self) -> usize {
         self.local.cleanup_visits.load(Ordering::Relaxed)
     }
@@ -2215,7 +2307,7 @@ impl RequestDeduplication {
                     }
                 }
                 drop(entry);
-                self.replace_expired_entry_with_inflight(key, fingerprint, now, owner_token)
+                self.replace_expired_entry_with_inflight(key, fingerprint, owner_token)
             }
         }
     }
@@ -2255,10 +2347,13 @@ impl RequestDeduplication {
         &self,
         key: &str,
         fingerprint: &str,
-        now: Instant,
         owner_token: &str,
     ) -> LocalDeduplicationAction {
+        #[cfg(feature = "test-support")]
+        self.local.takeover_attempts.fetch_add(1, Ordering::SeqCst);
         let _guard = self.accounting_guard();
+        // Read under the guard: the wait for it must not shorten the lease.
+        let now = Instant::now();
         match self.local.local_cache.entry(key.to_string()) {
             Entry::Vacant(entry) => {
                 if !self.try_reserve_live_inflight_slot() {
@@ -2846,32 +2941,29 @@ impl RequestDeduplication {
         RedisPayloadAdmission::Admitted(data)
     }
 
-    fn remove_matching_local_inflight(
-        &self,
-        key: &str,
-        fingerprint: &str,
-        owner_token: &str,
-    ) -> Option<usize> {
-        self.local
-            .local_cache
-            .remove_if(key, |key, entry| {
-                let owned = matches!(
-                    entry,
-                    DeduplicationEntry::InFlight {
-                        fingerprint: current,
-                        owner_token: current_owner_token,
-                        ..
-                    } if current == fingerprint && current_owner_token == owner_token
-                );
-                if owned {
-                    self.expiry_index(key).remove(key, entry);
-                }
-                owned
-            })
-            .map(|_| {
+    /// Release this owner's marker.
+    ///
+    /// The counters go down before the entry disappears. In the other order an
+    /// eviction in between would count a slot that is already free and drop a
+    /// live replay for it. A new key can take the slot an instant before the
+    /// finished marker leaves the map, which admits no extra running request.
+    fn remove_matching_local_inflight(&self, key: &str, fingerprint: &str, owner_token: &str) {
+        self.local.local_cache.remove_if(key, |key, entry| {
+            let owned = matches!(
+                entry,
+                DeduplicationEntry::InFlight {
+                    fingerprint: current,
+                    owner_token: current_owner_token,
+                    ..
+                } if current == fingerprint && current_owner_token == owner_token
+            );
+            if owned {
+                self.expiry_index(key).remove(key, entry);
                 self.release_live_inflight_slot();
-                decrement_atomic(&self.local.inflight_count)
-            })
+                decrement_atomic(&self.local.inflight_count);
+            }
+            owned
+        });
     }
 
     /// Remove only the execution barrier published by this exact local owner.
@@ -2879,32 +2971,29 @@ impl RequestDeduplication {
     /// Used when Redis's compare-and-set reports that this publisher is stale.
     /// If the barrier expired and a successor acquired the key, the successor is
     /// an `InFlight` entry with a different token and is therefore untouched.
+    /// The counters go down first, as in `remove_matching_local_inflight`.
     fn remove_matching_local_execution_barrier(
         &self,
         key: &str,
         fingerprint: &str,
         owner_token: &str,
-    ) -> Option<usize> {
-        self.local
-            .local_cache
-            .remove_if(key, |key, entry| {
-                let owned = matches!(
-                    entry,
-                    DeduplicationEntry::ExecutionBarrier {
-                        fingerprint: current,
-                        owner_token: current_owner_token,
-                        ..
-                    } if current == fingerprint && current_owner_token == owner_token
-                );
-                if owned {
-                    self.expiry_index(key).remove(key, entry);
-                }
-                owned
-            })
-            .map(|_| {
+    ) {
+        self.local.local_cache.remove_if(key, |key, entry| {
+            let owned = matches!(
+                entry,
+                DeduplicationEntry::ExecutionBarrier {
+                    fingerprint: current,
+                    owner_token: current_owner_token,
+                    ..
+                } if current == fingerprint && current_owner_token == owner_token
+            );
+            if owned {
+                self.expiry_index(key).remove(key, entry);
                 self.release_execution_barrier();
-                decrement_atomic(&self.local.inflight_count)
-            })
+                decrement_atomic(&self.local.inflight_count);
+            }
+            owned
+        });
     }
 
     /// Build the Redis payload a completed response would produce.
@@ -3187,8 +3276,9 @@ impl RequestDeduplication {
     /// Called from `before_proxy` on every applicable request and throttled to at
     /// most once per cleanup interval. The one request that wins the interval
     /// removes every expired entry in a single critical section. The expiry index
-    /// names them, so the work grows with the entries that expired and never with
-    /// the live cache size; an expiry burst is still charged to that request.
+    /// names them, so no live entry is visited to find them; an expiry burst is
+    /// still charged to that request. The eviction that follows can walk completed
+    /// entries when active work holds the cache over its target.
     /// It cannot stop early: every entry and byte limit counts an expired entry
     /// until it is removed. Admission of another new key does not wait for it,
     /// because it takes no accounting lock and cleanup holds an index stripe only
@@ -3407,7 +3497,8 @@ impl RequestDeduplication {
                         .store(sequence, Ordering::Relaxed);
                     self.remove_pruned_completed_order(current_sequence);
                 }
-                CompletedSequenceRemoval::NotPublished => {
+                CompletedSequenceRemoval::NotPublished
+                | CompletedSequenceRemoval::SoleProtected => {
                     break;
                 }
             }
@@ -3470,6 +3561,16 @@ impl RequestDeduplication {
                 return CompletedSequenceRemoval::Stale;
             }
         };
+
+        // The only completion left stays replayable while it fits next to the
+        // execution barriers, because then only active work, which ends or
+        // expires, holds the cache over capacity.
+        if retain_barrier_on_eviction
+            && self.local.completed_count.load(Ordering::Relaxed) == 1
+            && self.local.execution_barrier_count.load(Ordering::Relaxed) < self.max_entries
+        {
+            return CompletedSequenceRemoval::SoleProtected;
+        }
 
         self.sub_completed_size_locked(retained_size);
         decrement_atomic(&self.local.completed_count);
@@ -3589,6 +3690,9 @@ enum CompletedSequenceRemoval {
     Tombstoned,
     Stale,
     NotPublished,
+    /// Left in place: the only completion, and it protects an operation no other
+    /// record is known to answer for.
+    SoleProtected,
 }
 
 /// Serializable form of CachedResponse for Redis storage.

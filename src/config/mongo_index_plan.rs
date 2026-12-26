@@ -103,7 +103,9 @@ pub struct MongoMigrationStatus {
 /// never change an existing plan entry's keys or options in place: MongoDB
 /// refuses a `createIndex` whose keys match an existing index with different
 /// options, and old definitions are dropped only through retirements.
-pub const MONGO_INDEX_PLAN_VERSION: i64 = 1;
+///
+/// Version 2 adds `config_changes (namespace, resource_type, sequence)`.
+pub const MONGO_INDEX_PLAN_VERSION: i64 = 2;
 
 /// Collection holding the recorded index-plan version.
 pub const MONGO_INDEX_PLAN_VERSION_COLLECTION: &str = "_ferrum_migrations";
@@ -163,7 +165,7 @@ pub struct RetiredMongoIndex {
     pub name: &'static str,
 }
 
-/// Indexes dropped by later plan versions, oldest first. Empty at version 1.
+/// Indexes dropped by later plan versions, oldest first. None so far.
 pub const RETIRED_MONGO_INDEXES: &[RetiredMongoIndex] = &[];
 
 /// The index-plan state a database records.
@@ -603,6 +605,12 @@ pub fn required_mongo_indexes() -> Vec<RequiredMongoIndex> {
         doc! { "namespace": 1, "sequence": 1 },
     ));
     plan.push(keys_only("config_changes", doc! { "sequence": 1 }));
+    // Plan version 2: the admin list revision seeks the newest change of each
+    // resource type instead of walking back over the other types.
+    plan.push(keys_only(
+        "config_changes",
+        doc! { "namespace": 1, "resource_type": 1, "sequence": 1 },
+    ));
 
     // gateway_trust_bundles (issue #3727).
     //

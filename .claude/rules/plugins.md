@@ -160,11 +160,20 @@ paths:
   local-mode `request_deduplication` state use per-plugin weak registries
   (`SHARED_STATES`, `SHARED_LOCAL_STATES`) whose entries are pruned on insert,
   so retention is bounded by the currently configured policies plus in-flight
-  holders. Every `local_cache` mutation in `request_deduplication` must update
+  holders. `SHARED_LOCAL_STATES` prunes only its own identity on each resolution
+  and sweeps the rest once per `live + 1` resolutions: it is bounded by the
+  generations live at the last sweep plus the resolutions since then.
+  Every `local_cache` mutation in `request_deduplication` must update
   the key's `ExpiryIndex` stripe under the same shard lock (`insert_indexed` /
   `replace_indexed` / `remove_indexed`): cleanup finds expired entries only
   through it. Lock order is accounting, cache shard, index stripe; never take
-  another lock while holding a stripe. The six local rate limiters
+  another lock while holding a stripe. Do not split its expiry cleanup into
+  batches (#8266, tried and rejected twice). The burst costs one request per
+  interval about 7 ms at 10,000 expired entries, measured outside the gateway.
+  A half-finished cleanup leaves expired entries that still count against every
+  limit, evictions still owed, and generations with different limits sharing
+  that state; review found paths where each of them lost a live replay or let a
+  retry execute again. The six local rate limiters
   (`rate_limiting`, `ai_rate_limiter`,
   `graphql`, `grpc_method_router`, `ws_rate_limiting`, `udp_rate_limiting`) use
   the same weak-registry pattern inside `RateLimitBackend`

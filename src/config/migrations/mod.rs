@@ -1,6 +1,7 @@
 pub(crate) mod sql_dialect;
 pub(crate) mod sql_statements;
 pub mod v001_initial_schema;
+pub mod v002_config_changes_type_index;
 
 pub use sql_statements::{
     split_plugin_migration_statements, statements_require_non_transactional_postgres,
@@ -896,8 +897,8 @@ pub(crate) fn canonical_checksum(canonical_text: &str) -> String {
 /// `shipped_migrations()` list through `sql_migration_entry`, for example:
 ///
 /// ```ignore
-/// const V002_ADD_EXAMPLE: SqlMigration = SqlMigration {
-///     version: 2,
+/// const V003_ADD_EXAMPLE: SqlMigration = SqlMigration {
+///     version: 3,
 ///     name: "add_example",
 ///     postgres: &["CREATE TABLE IF NOT EXISTS example (id TEXT PRIMARY KEY)"],
 ///     mysql: &[
@@ -911,7 +912,8 @@ pub(crate) fn canonical_checksum(canonical_text: &str) -> String {
 /// fn shipped_migrations() -> Vec<Box<dyn MigrationEntry>> {
 ///     vec![
 ///         Box::new(MigrationEntryV001(v001_initial_schema::V001InitialSchema)),
-///         sql_migration_entry(V002_ADD_EXAMPLE),
+///         sql_migration_entry(v002_config_changes_type_index::V002_CONFIG_CHANGES_TYPE_INDEX),
+///         sql_migration_entry(V003_ADD_EXAMPLE),
 ///     ]
 /// }
 /// ```
@@ -1003,8 +1005,8 @@ pub struct MigrationRunner {
     db_type: String,
     /// Forward migrations appended after the shipped list. Always empty in
     /// shipped builds; only the `test-support`-gated `_test_support` seam sets
-    /// it, so tests drive a real `V002` through this runner without shipping a
-    /// fake migration.
+    /// it, so tests drive an extra forward migration through this runner without
+    /// shipping a fake one.
     test_only_migrations: Vec<SqlMigration>,
 }
 
@@ -1032,9 +1034,10 @@ impl MigrationRunner {
     /// `sql_migration_entry(V00N_NAME)` for a declarative [`SqlMigration`];
     /// shipped entries are never edited, reordered, or removed.
     fn shipped_migrations() -> Vec<Box<dyn MigrationEntry>> {
-        vec![Box::new(MigrationEntryV001(
-            v001_initial_schema::V001InitialSchema,
-        ))]
+        vec![
+            Box::new(MigrationEntryV001(v001_initial_schema::V001InitialSchema)),
+            sql_migration_entry(v002_config_changes_type_index::V002_CONFIG_CHANGES_TYPE_INDEX),
+        ]
     }
 
     /// Versions of the core migrations this binary ships, in order.

@@ -18,10 +18,12 @@ use ferrum_edge::_test_support::{
     request_deduplication_redis_payload_for_test,
     request_deduplication_redis_record_payload_is_valid,
     request_deduplication_redis_requires_no_eviction_for_test,
+    request_deduplication_registry_work_for_test,
     request_deduplication_replay_stored_response_for_test,
     request_deduplication_request_identity_for_test,
     request_deduplication_set_cleanup_hook_for_test,
     request_deduplication_set_request_state_for_test,
+    request_deduplication_takeover_attempts_for_test,
     request_deduplication_with_instance_id_for_test,
     request_deduplication_with_policy_identity_for_test, set_request_headers_to_redact_for_test,
     set_response_presentation_policy_digest_for_test,
@@ -5757,6 +5759,20 @@ async fn cleanup_visits_only_expired_entries_and_removes_them_all() {
     assert_completed_size_exact(&plugin);
 }
 
+/// Resolving the shared state of many policies prunes a bounded number of other
+/// policies each time, and still drops every dead one in the end.
+#[test]
+fn shared_state_registry_work_stays_linear_in_policies() {
+    const POLICIES: usize = 1_000;
+    let (checks, held) = request_deduplication_registry_work_for_test(POLICIES);
+    assert!(
+        checks <= 6 * POLICIES,
+        "{checks} liveness checks for {} resolutions",
+        2 * POLICIES
+    );
+    assert_eq!(held, 1, "dead policies must not accumulate");
+}
+
 /// Enough markers that index stripes hold more than one batch each: one cleanup
 /// still removes them all, and visits each once.
 #[tokio::test]
@@ -6005,6 +6021,154 @@ async fn the_sole_protected_replay_survives_an_expiry_burst() {
     assert_replayed_body(admit_keyed(&plugin, "protected").await.1, b"executed");
     assert_eq!(plugin.tracked_keys_count(), Some(2));
     assert_completed_size_exact(&plugin);
+}
+
+/// An interval cleanup keeps the only protected completion replayable while the
+/// cache is over its target only because of active work.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn an_interval_cleanup_keeps_the_sole_protected_replay() {
+    let _policy = pinned_policy_guard();
+    let plugin = make_plugin(json!({
+        "ttl_seconds": 300,
+        "max_entries": 1,
+        "max_inflight_entries": 2
+    }));
+    let mut protected_ctx = admit_fresh(&plugin, "protected").await;
+    admit_fresh(&plugin, "active").await;
+    complete_external_operation(&plugin, &mut protected_ctx, b"executed").await;
+
+    // Ageing the active marker by less than its lease only makes cleanup due.
+    request_deduplication_backdate_inflight_for_test(&plugin, std::time::Duration::from_secs(1));
+    assert_replayed_body(admit_keyed(&plugin, "protected").await.1, b"executed");
+    assert_eq!(plugin.tracked_keys_count(), Some(2));
+    assert_completed_size_exact(&plugin);
+}
+
+/// A marker that has left the cache must already be off the counters. Eviction
+/// reads them, and would drop a live replay to free a slot that is free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_released_marker_is_never_counted_after_it_left_the_cache() {
+    const WORKERS: usize = 4;
+    const PER_WORKER: usize = 1_000;
+    for round in 0..10 {
+        let plugin = Arc::new(make_plugin(json!({ "ttl_seconds": 300 })));
+        let mut releases = Vec::new();
+        for worker in 0..WORKERS {
+            let mut owners = Vec::new();
+            for index in 0..PER_WORKER {
+                owners.push(admit_fresh(&plugin, &format!("owner-{worker}-{index}")).await);
+            }
+            releases.push((Arc::clone(&plugin), owners));
+        }
+        let tasks: Vec<_> = releases
+            .into_iter()
+            .map(|(plugin, mut owners)| {
+                tokio::spawn(async move {
+                    for ctx in &mut owners {
+                        release_marker(&plugin, ctx).await;
+                    }
+                })
+            })
+            .collect();
+        // Nothing is admitted meanwhile, so both numbers only go down, and the
+        // one read second can never be the larger one.
+        while tasks.iter().any(|task| !task.is_finished()) {
+            let held = plugin.tracked_keys_count().expect("local entry count");
+            let counted = request_deduplication_inflight_count_snapshot_for_test(&plugin);
+            let live = request_deduplication_live_inflight_count_snapshot_for_test(&plugin);
+            assert!(
+                counted <= held && live <= held,
+                "round {round}: {counted} counted and {live} live of {held} markers"
+            );
+        }
+        for task in tasks {
+            task.await.expect("release task");
+        }
+        assert_eq!(plugin.tracked_keys_count(), Some(0));
+        assert_eq!(
+            request_deduplication_inflight_count_snapshot_for_test(&plugin),
+            0
+        );
+        assert_completed_size_exact(&plugin);
+    }
+}
+
+/// A takeover that waited for a running cleanup gets its whole lease: counting
+/// the wait would let a duplicate execute while the new owner still runs.
+///
+/// Every request blocks its own thread, so none of them can hold up another one
+/// or the clock.
+#[test]
+fn waiting_for_a_cleanup_does_not_shorten_the_lease() {
+    const LEASE_SECONDS: u64 = 3;
+    const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(30);
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime")
+            .block_on(future)
+    }
+    let _policy = pinned_policy_guard();
+    let plugin = Arc::new(make_plugin(json!({
+        "ttl_seconds": 300,
+        "inflight_ttl_seconds": LEASE_SECONDS
+    })));
+    block_on(async {
+        let mut ctx = admit_fresh(&plugin, "taken-over").await;
+        complete_response(&plugin, &mut ctx).await;
+    });
+    request_deduplication_expire_completed_entries_for_test(&plugin);
+
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    let (resumed_tx, resumed_rx) = std::sync::mpsc::channel();
+    request_deduplication_set_cleanup_hook_for_test(
+        &plugin,
+        Box::new(move || {
+            let _ = paused_tx.send(());
+            let _ = resumed_tx.send(resume_rx.recv_timeout(GIVE_UP).is_ok());
+        }),
+    );
+    let admit_on_thread = |key: &'static str| {
+        let plugin = Arc::clone(&plugin);
+        std::thread::spawn(move || {
+            block_on(admit_fresh(&plugin, key));
+        })
+    };
+    let cleaner = admit_on_thread("cleaner");
+    paused_rx
+        .recv_timeout(GIVE_UP)
+        .expect("the cleanup must reach the hook");
+
+    // The cleanup holds the accounting lock until it is resumed, so a takeover
+    // that got this far waits for it.
+    let successor = admit_on_thread("taken-over");
+    let started = std::time::Instant::now();
+    while request_deduplication_takeover_attempts_for_test(&plugin) == 0 {
+        assert!(
+            started.elapsed() < GIVE_UP / 2,
+            "the successor must reach the accounting lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(
+        LEASE_SECONDS * 1_000 + 100,
+    ));
+    let _ = resume_tx.send(());
+    assert!(
+        resumed_rx
+            .recv_timeout(GIVE_UP)
+            .expect("the hook must finish"),
+        "the cleanup must be resumed by the test, not by its fallback"
+    );
+    successor.join().expect("successor thread");
+
+    match block_on(admit_keyed(&plugin, "taken-over")).1 {
+        PluginResult::Reject { status_code, .. } => assert_eq!(status_code, 409),
+        other => panic!("the new owner must still hold its lease, got {other:?}"),
+    }
+    cleaner.join().expect("cleanup thread");
 }
 
 /// Every local transition moves the expiry index together with the cache:
