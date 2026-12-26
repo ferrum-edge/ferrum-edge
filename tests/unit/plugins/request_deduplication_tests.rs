@@ -6093,6 +6093,52 @@ async fn a_released_marker_is_never_counted_after_it_left_the_cache() {
     }
 }
 
+/// A takeover that waited for a running cleanup gets its whole lease: counting
+/// the wait would let a duplicate execute while the new owner still runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state
+async fn waiting_for_a_cleanup_does_not_shorten_the_lease() {
+    let _policy = pinned_policy_guard();
+    let plugin = Arc::new(make_plugin(json!({
+        "ttl_seconds": 300,
+        "inflight_ttl_seconds": 2
+    })));
+    let mut ctx = admit_fresh(&plugin, "taken-over").await;
+    complete_response(&plugin, &mut ctx).await;
+    request_deduplication_expire_completed_entries_for_test(&plugin);
+
+    let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+    request_deduplication_set_cleanup_hook_for_test(
+        &plugin,
+        Box::new(move || {
+            let _ = paused_tx.send(());
+            let _ = resume_rx.recv_timeout(std::time::Duration::from_secs(30));
+        }),
+    );
+    let cleaner = {
+        let plugin = Arc::clone(&plugin);
+        tokio::spawn(async move {
+            admit_fresh(&plugin, "cleaner").await;
+        })
+    };
+    paused_rx.await.expect("the cleanup must reach the hook");
+    let successor = {
+        let plugin = Arc::clone(&plugin);
+        tokio::spawn(async move { admit_fresh(&plugin, "taken-over").await })
+    };
+    // Longer than the lease.
+    tokio::time::sleep(std::time::Duration::from_millis(2_200)).await;
+    let _ = resume_tx.send(());
+    successor.await.expect("successor task");
+
+    match admit_keyed(&plugin, "taken-over").await.1 {
+        PluginResult::Reject { status_code, .. } => assert_eq!(status_code, 409),
+        other => panic!("the new owner must still hold its lease, got {other:?}"),
+    }
+    cleaner.await.expect("cleanup task");
+}
+
 /// Every local transition moves the expiry index together with the cache:
 /// insert, complete, skip, release, barrier, takeover of each expired variant,
 /// eviction to a barrier, eviction, and expiry. The generations share one state.

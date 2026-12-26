@@ -2296,7 +2296,7 @@ impl RequestDeduplication {
                     }
                 }
                 drop(entry);
-                self.replace_expired_entry_with_inflight(key, fingerprint, now, owner_token)
+                self.replace_expired_entry_with_inflight(key, fingerprint, owner_token)
             }
         }
     }
@@ -2336,10 +2336,11 @@ impl RequestDeduplication {
         &self,
         key: &str,
         fingerprint: &str,
-        now: Instant,
         owner_token: &str,
     ) -> LocalDeduplicationAction {
         let _guard = self.accounting_guard();
+        // Read under the guard: the wait for it must not shorten the lease.
+        let now = Instant::now();
         match self.local.local_cache.entry(key.to_string()) {
             Entry::Vacant(entry) => {
                 if !self.try_reserve_live_inflight_slot() {
