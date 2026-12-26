@@ -4634,6 +4634,72 @@ async fn compact_config_changes_fires_on_per_namespace_counter_for_odd_sequences
     );
 }
 
+/// Compaction can remove the last change of a resource type. The admin list
+/// revision of that type is then the oldest retained change: newer than any
+/// value it had before. A type that keeps its newest change keeps its revision.
+#[tokio::test]
+async fn collection_revision_after_compaction_falls_back_to_the_oldest_retained_change() {
+    use sqlx::Row;
+
+    let directory = tempfile::TempDir::new().unwrap();
+    let db_url = format!(
+        "sqlite:{}?mode=rwc",
+        directory.path().join("compact-revision.db").display()
+    );
+    let store = DatabaseStore::connect_with_pool_config("sqlite", &db_url, DbPoolConfig::default())
+        .await
+        .unwrap();
+    store
+        .create_consumer(&make_consumer("compacted", "compacted"))
+        .await
+        .unwrap();
+    for i in 0..6 {
+        let mut upstream = make_upstream(&format!("kept-{i}"));
+        upstream.name = Some(format!("kept-{i}"));
+        store.create_upstream(&upstream).await.unwrap();
+    }
+    let consumer_before = store
+        .config_collection_revision("ferrum", &["consumer"])
+        .await
+        .unwrap();
+    let upstream_before = store
+        .config_collection_revision("ferrum", &["upstream"])
+        .await
+        .unwrap();
+
+    store
+        .compact_config_changes_with_limits_for_test("ferrum", 4, 4)
+        .await
+        .unwrap();
+
+    let row = sqlx::query(
+        "SELECT MIN(sequence) AS oldest, \
+         SUM(CASE WHEN resource_type = 'consumer' THEN 1 ELSE 0 END) AS consumers \
+         FROM config_changes WHERE namespace = 'ferrum'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .unwrap();
+    assert_eq!(row.try_get::<i64, _>("consumers").unwrap(), 0);
+    let oldest = u64::try_from(row.try_get::<i64, _>("oldest").unwrap()).unwrap();
+    let consumer_after = store
+        .config_collection_revision("ferrum", &["consumer"])
+        .await
+        .unwrap();
+    assert_eq!(consumer_after, oldest);
+    assert!(consumer_after > consumer_before);
+    for types in [&["upstream"][..], &["consumer", "upstream"][..]] {
+        assert_eq!(
+            store
+                .config_collection_revision("ferrum", types)
+                .await
+                .unwrap(),
+            upstream_before,
+            "{types:?}"
+        );
+    }
+}
+
 #[test]
 fn mongo_standalone_route_bucket_candidates_scope_by_listen_port() {
     let source = include_str!("../../../src/config/mongo_store.rs");

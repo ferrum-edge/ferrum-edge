@@ -6181,10 +6181,12 @@ paths:
                           type: string
                           description: >-
                             Id of the stored resource, as `restore_errors`
-                            quotes it. Absent when it is unknown. MongoDB
-                            reports the document `_id`, which is
-                            `<namespace>:<id>` for proxies, consumers, plugin
-                            configs and upstreams.
+                            quotes it, without the namespace. Absent when it is
+                            unknown. The MongoDB document `_id` is
+                            `<namespace>:<id>`, and for a gateway trust bundle
+                            the namespace. A proxy, consumer, plugin config or
+                            upstream document whose `_id` is not
+                            `<namespace>:<id>` is reported with its whole `_id`.
                     description: >-
                       The stored resource that could not be decoded, as fields.
                       Present only together with `failure_class: data_integrity`.

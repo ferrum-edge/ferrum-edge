@@ -315,6 +315,27 @@ pub(crate) const MYSQL_PROXY_ROUTE_LOCK_INSERT_SQL: &str = "INSERT INTO proxy_ro
 /// incremental loaders match on this exact string.
 pub(crate) const GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE: &str = "gateway_trust_bundle";
 
+/// The newest retained change sequence of each of `resource_types` types in a
+/// namespace. Binds `(namespace, resource_type)` once per type.
+///
+/// One `ORDER BY sequence DESC LIMIT 1` seek per type on the `(namespace,
+/// resource_type, sequence)` index. A single `IN` over several types has no
+/// index order to stop early on: the engine would sort every retained change of
+/// those types, or walk back over newer changes of the others. One statement
+/// keeps the types on one snapshot.
+pub(crate) fn newest_config_changes_sql(resource_types: usize) -> String {
+    let seeks: Vec<String> = (0..resource_types)
+        .map(|index| {
+            format!(
+                "SELECT sequence FROM (SELECT sequence FROM config_changes \
+                 WHERE namespace = ? AND resource_type = ? \
+                 ORDER BY sequence DESC LIMIT 1) AS newest_{index}"
+            )
+        })
+        .collect();
+    seeks.join(" UNION ALL ")
+}
+
 const GATEWAY_TRUST_BUNDLE_SELECT_BY_NAMESPACE_SQL: &str =
     "SELECT * FROM gateway_trust_bundles WHERE namespace = ?";
 const GATEWAY_TRUST_BUNDLE_SELECT_BY_ID_SQL: &str =
@@ -3150,9 +3171,18 @@ impl DatabaseStore {
         // Captured WITHOUT validation, like every other resource on this path:
         // an invalid-but-present bundle is exactly what an operator runs restore
         // to repair, so it must still snapshot for rollback.
+        // Only the row-decode marker means a corrupt row. A query failure has
+        // none and stays an availability failure.
         let gateway_trust_bundles = self
             .load_gateway_trust_bundle_tx(namespace, &mut tx)
-            .await?
+            .await
+            .map_err(|error| {
+                let resource_id = match error.downcast_ref::<RowDecodeRejection>() {
+                    Some(rejection) => rejection.resource_id.clone(),
+                    None => return error,
+                };
+                purpose.map_row_error(GATEWAY_TRUST_BUNDLE_RESOURCE_TYPE, resource_id, error)
+            })?
             .into_iter()
             .collect::<Vec<_>>();
         tx.commit().await?;
@@ -5985,23 +6015,9 @@ impl DatabaseStore {
         resource_types: &[&str],
         pool: &AnyPool,
     ) -> Result<u64, anyhow::Error> {
-        // One `ORDER BY sequence DESC LIMIT 1` seek per type on the
-        // `(namespace, resource_type, sequence)` index. A single `IN` over
-        // several types has no index order to stop early on: the engine would
-        // sort every retained change of those types, or walk back over newer
-        // changes of the others. One statement keeps the types on one snapshot.
         let mut newest: Option<i64> = None;
         if !resource_types.is_empty() {
-            let seeks: Vec<String> = (0..resource_types.len())
-                .map(|index| {
-                    format!(
-                        "SELECT sequence FROM (SELECT sequence FROM config_changes \
-                         WHERE namespace = ? AND resource_type = ? \
-                         ORDER BY sequence DESC LIMIT 1) AS newest_{index}"
-                    )
-                })
-                .collect();
-            let sql = self.q(&seeks.join(" UNION ALL "));
+            let sql = self.q(&newest_config_changes_sql(resource_types.len()));
             let mut query = sqlx::query(&sql);
             for resource_type in resource_types {
                 query = query.bind(namespace).bind(*resource_type);

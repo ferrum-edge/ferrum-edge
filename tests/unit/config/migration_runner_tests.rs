@@ -233,23 +233,18 @@ async fn test_v002_collection_revision_seeks_each_type_on_its_index() {
     let runner = MigrationRunner::new(pool.clone(), "sqlite".to_string());
     runner.run_pending().await.unwrap();
 
-    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(
-        "EXPLAIN QUERY PLAN \
-         SELECT sequence FROM (SELECT sequence FROM config_changes \
-         WHERE namespace = ? AND resource_type = ? \
-         ORDER BY sequence DESC LIMIT 1) AS newest_0 \
-         UNION ALL \
-         SELECT sequence FROM (SELECT sequence FROM config_changes \
-         WHERE namespace = ? AND resource_type = ? \
-         ORDER BY sequence DESC LIMIT 1) AS newest_1",
-    )
-    .bind("ferrum")
-    .bind("plugin_config")
-    .bind("ferrum")
-    .bind("proxy")
-    .fetch_all(&pool)
-    .await
-    .unwrap();
+    let sql = format!(
+        "EXPLAIN QUERY PLAN {}",
+        ferrum_edge::_test_support::newest_config_changes_sql_for_test(2)
+    );
+    let rows: Vec<sqlx::any::AnyRow> = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind("ferrum")
+        .bind("plugin_config")
+        .bind("ferrum")
+        .bind("proxy")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
     let plan: Vec<String> = rows
         .iter()
         .filter_map(|r| r.try_get::<String, _>("detail").ok())

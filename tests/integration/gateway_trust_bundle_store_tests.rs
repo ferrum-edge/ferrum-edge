@@ -433,6 +433,36 @@ async fn a_corrupted_stored_bundle_rejects_the_load_without_leaking_material() {
     );
 }
 
+/// The runtime load keeps the row-decode marker, which the poll loops read to
+/// keep the last good config and leave the Admin API writable.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_undecodable_stored_bundle_keeps_the_row_decode_marker_on_the_runtime_load() {
+    let (store, _temp_dir) = sqlite_store().await;
+    store
+        .create_gateway_trust_bundle(&record(
+            "ferrum",
+            "cluster.local",
+            vec![root_ca_der_base64("root")],
+        ))
+        .await
+        .expect("create");
+    sqlx::query("UPDATE gateway_trust_bundles SET bundle = ? WHERE namespace = ?")
+        .bind("not-json")
+        .bind("ferrum")
+        .execute(&store.pool())
+        .await
+        .expect("out-of-band corruption applies");
+
+    let error = store
+        .load_full_config_for_purpose("ferrum", FullConfigLoadPurpose::ControlPlane)
+        .await
+        .expect_err("an undecodable stored bundle must reject the load");
+    assert!(
+        ferrum_edge::_test_support::is_row_decode_rejection(&error),
+        "{error:#}"
+    );
+}
+
 // ── ConfigSync projection ───────────────────────────────────────────────────
 
 fn config_with_records(records: Vec<GatewayTrustBundleRecord>) -> GatewayConfig {

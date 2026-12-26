@@ -4788,39 +4788,106 @@ async fn test_mongodb_restore_snapshot_error_names_the_undecodable_document() {
         return;
     }
     let (store, observer) = expected_ids_mongo_store(&url, None).await;
-    let proxies = observer.collection::<Document>("proxies");
-    for (document, text, detail) in [
+    // `_id` is `<namespace>:<id>` in these four collections. The error names the
+    // bare id, as the Admin API does.
+    let undecodable = |doc_id: Bson, field: &str| {
+        doc! { "_id": doc_id, "id": "broken", "namespace": "ferrum", field: 7 }
+    };
+    let composite = || Bson::from("ferrum:broken");
+    for (collection, document, resource_type, resource_id) in [
         (
-            doc! { "_id": "ferrum:broken", "id": "broken", "namespace": "ferrum", "hosts": 7 },
-            r#"data-integrity failure decoding proxy resource "ferrum:broken""#,
-            json!({"resource_type": "proxy", "resource_id": "ferrum:broken"}),
+            "proxies",
+            undecodable(composite(), "hosts"),
+            "proxy",
+            Some("broken"),
+        ),
+        (
+            "consumers",
+            undecodable(composite(), "username"),
+            "consumer",
+            Some("broken"),
+        ),
+        (
+            "plugin_configs",
+            undecodable(composite(), "plugin_name"),
+            "plugin_config",
+            Some("broken"),
+        ),
+        (
+            "upstreams",
+            undecodable(composite(), "targets"),
+            "upstream",
+            Some("broken"),
+        ),
+        // An `_id` that is not built from this namespace is reported whole.
+        (
+            "proxies",
+            undecodable(Bson::from("other:broken"), "hosts"),
+            "proxy",
+            Some("other:broken"),
+        ),
+        (
+            "proxies",
+            undecodable(Bson::from("broken"), "hosts"),
+            "proxy",
+            Some("broken"),
         ),
         // A document whose `_id` is not text has no id to report.
         (
-            doc! { "_id": 7, "id": "broken", "namespace": "ferrum", "hosts": 7 },
-            "data-integrity failure decoding proxy resource (id unavailable)",
-            json!({"resource_type": "proxy"}),
+            "proxies",
+            undecodable(Bson::Int32(7), "hosts"),
+            "proxy",
+            None,
+        ),
+        // The `_id` of a trust bundle is its namespace; its id is a field.
+        (
+            "gateway_trust_bundles",
+            doc! { "_id": "ferrum", "id": "roots", "namespace": "ferrum" },
+            "gateway_trust_bundle",
+            Some("roots"),
+        ),
+        (
+            "api_specs",
+            doc! { "_id": "ferrum:broken", "id": "broken", "namespace": "ferrum" },
+            "api_spec",
+            Some("broken"),
         ),
     ] {
-        proxies
+        let documents = observer.collection::<Document>(collection);
+        documents
             .insert_one(document)
             .await
-            .expect("insert an undecodable proxy");
-        let error = store
-            .load_namespace_snapshot("ferrum")
-            .await
-            .expect_err("an undecodable document must stop the snapshot");
+            .expect("insert an undecodable document");
+        // A rollback snapshot reads the API specs separately.
+        let error = if collection == "api_specs" {
+            store.list_api_specs_with_content("ferrum").await.err()
+        } else {
+            store.load_namespace_snapshot("ferrum").await.err()
+        }
+        .expect("an undecodable document must stop the snapshot");
         let body = restore_data_integrity_body_for_test(
             error
                 .downcast_ref::<SnapshotDataIntegrityError>()
                 .expect("a data-integrity error"),
         );
+        let (text, detail) = match resource_id {
+            Some(id) => (
+                format!("data-integrity failure decoding {resource_type} resource {id:?}"),
+                json!({"resource_type": resource_type, "resource_id": id}),
+            ),
+            None => (
+                format!(
+                    "data-integrity failure decoding {resource_type} resource (id unavailable)"
+                ),
+                json!({"resource_type": resource_type}),
+            ),
+        };
         assert_eq!(body["restore_errors"], json!([text]));
         assert_eq!(body["restore_error_details"], json!([detail]));
-        proxies
+        documents
             .delete_many(doc! {})
             .await
-            .expect("remove the undecodable proxy");
+            .expect("remove the undecodable document");
     }
 
     observer.drop().await.expect("drop per-run database");
@@ -4888,6 +4955,19 @@ async fn test_mongodb_collection_revision_seeks_each_resource_type() {
                 keys < 100,
                 "{types:?}: examined {keys} index keys: {operation}"
             );
+            // A collection scan examines no keys but every document.
+            let documents = profiled_count(operation, "docsExamined");
+            assert!(
+                documents < 100,
+                "{types:?}: examined {documents} documents: {operation}"
+            );
+            let plan = operation.get_str("planSummary").expect("planSummary");
+            assert!(plan.contains("IXSCAN"), "{types:?}: {plan}");
+        }
+        // Types whose newest change is old need the index on the type.
+        if expected <= 2 {
+            let plan = operations[0].get_str("planSummary").expect("planSummary");
+            assert!(plan.contains("resource_type: 1"), "{types:?}: {plan}");
         }
     }
 
