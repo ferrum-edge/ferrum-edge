@@ -29384,6 +29384,22 @@ pre_build = []
             )
     if scheduled_fuzz_lane_errors({}, "self-test workflows"):
         failures.append("the scheduled fuzz lane rule refused a collection without ci.yml")
+    # Both production entry points must apply the rule, not only the helper.
+    gate_alone = {"ci.yml": fuzz_generation_workflows[-1]}
+    for entry_point, entry_errors in (
+        ("validation", validate_workflow_collection(gate_alone, "self-test workflows")),
+        (
+            "comparison",
+            compare_pr_workflow_collection(
+                gate_alone, gate_alone, "self-test workflows"
+            ),
+        ),
+    ):
+        if not any("the only sanitizer lane" in error for error in entry_errors):
+            failures.append(
+                f"workflow-collection {entry_point} accepted the property-only "
+                "gate without the scheduled fuzz lane"
+            )
 
     # ------------------------------------------------------------------
     # Nested Cargo configuration

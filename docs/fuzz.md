@@ -43,8 +43,12 @@ value, and an authenticated-shape envelope (freshness + tag TLVs).
 hand-rolled parsers and admission rules for hostile ASN.1, PEM, and JSON input.
 Stapled OCSP responses and TLS material arrive from files, provider URIs,
 Kubernetes Secrets, and the admin API. JWT-SVIDs and federated JWKS bundles
-arrive through the Workload API. All three run at the 64 KiB fuzz input budget,
-which covers their size bounds (64 KiB OCSP, 8 KiB token, larger PEM).
+arrive through the Workload API. All three run at the 64 KiB fuzz input budget.
+That covers the 64 KiB OCSP and 8 KiB token bounds, but not the PEM ones: the
+parser accepts up to 4 MiB and 4096 certificate records. `tls_material` uses one
+byte as its selector, so it reaches PEM inputs of at most 65,535 bytes. The
+deterministic smoke checks the record limit on its own (4096 accepted, 4097
+refused). No fuzz lane reaches the 4 MiB limit.
 `jwt_svid` validates against a fixed bundle holding the public half of the
 repository's synthetic `tests/fixtures/test_rsa_*.pem` test key. The deterministic
 smoke proves that bundle is admitted and verifies a correctly signed token, so

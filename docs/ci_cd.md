@@ -2574,8 +2574,9 @@ signal"). Main pushes 2026-11-13..16:
   variable, so the `fuzz-property-smoke` cache key is unchanged.
 - The push-to-main sanitizer run (removed on 2026-12-26, #8255): 8 of 30 runs lost
   the runner at 58-60 minutes, even with a 12 GiB swap file. Fewer build jobs and
-  a lower optimization level did not stop the losses. The compile needs 26 to
-  29 GiB of memory plus swap at every setting tried; see
+  a lower optimization level did not stop the losses. The trial builds
+  that finished peaked at 26 to 29 GiB of memory plus swap. The two trials with
+  `-Zhint-mostly-unused` went over 30 GiB and were killed; see
   [fuzz.md](fuzz.md#sanitizer-build-profile).
 
 The suspected cause is a swap file with unwritten blocks on a host with a snapshot
