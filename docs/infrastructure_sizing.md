@@ -339,13 +339,23 @@ To build for arm64 with 4 KiB pages, set `JEMALLOC_SYS_WITH_LG_PAGE=12` where `c
 
 **Thread-cache size (`tcache_max`).** The binary compiles in the jemalloc option `tcache_max:131072`, which raises the largest size class jemalloc's per-thread cache serves from the default 32 KiB to 128 KiB. Each proxied request boxes its handler future, which is about 90 KiB. With the default cap, every request allocates and frees that buffer through the arena's extent path; with 128 KiB it comes from the thread cache.
 
-- **Effect:** on the hosted HTTPS/1.1 benchmark, throughput at 10 KiB payloads rose by about 2% averaged over two runs (+2.5% and +1.6%). That is inside the benchmark's ±3% resolution. Throughput was neutral at 70 KiB to 1 MiB. At 5 MiB, the first run had one outlier pair at 0.86 and the re-run was neutral (0.997).
-- **Memory cost, measured:** gateway RSS rose by 0–11 MiB at steady state and at most 15 MiB at peak, under a 200-connection load on a 4-vCPU runner. This was measured with jemalloc 5.3.
-- **Memory cost, theoretical bound:** jemalloc caches at most 20 objects of each of these size classes per thread, and an object enters the cache when it is freed. From jemalloc 5.4 on, a thread keeps fewer when it needs fewer. The newly cacheable classes are the eight from 40 to 128 KiB (40, 48, 56, 64, 80, 96, 112 and 128 KiB; 624 KiB in total). So each thread that frees objects in those classes can cache at most 20 × 624 KiB = 12,480 KiB, about 12.2 MiB, more than with the default cap. The classes and the limit are the same for every page size. Which threads count:
+**Limit since jemalloc 5.4.** `tcache_max` cannot be larger than 8 allocator pages. jemalloc cuts a larger value without a warning, so the compiled-in 128 KiB does not take effect everywhere:
+
+| Build | Allocator page | Largest `tcache_max` | Value in effect |
+|-------|----------------|----------------------|-----------------|
+| x86_64 Linux | 4 KiB | 32 KiB | 32 KiB (the jemalloc default) |
+| arm64 Linux | 64 KiB | 512 KiB | 128 KiB |
+| macOS on Apple Silicon | 16 KiB | 128 KiB | 128 KiB |
+
+On x86_64 the handler futures use the arena's extent path again, so the effect and the memory cost below do not apply there.
+
+- **Effect:** measured with jemalloc 5.3 on x86_64. On the hosted HTTPS/1.1 benchmark, throughput at 10 KiB payloads rose by about 2% averaged over two runs (+2.5% and +1.6%). That is inside the benchmark's ±3% resolution. Throughput was neutral at 70 KiB to 1 MiB. At 5 MiB, the first run had one outlier pair at 0.86 and the re-run was neutral (0.997).
+- **Memory cost, measured:** gateway RSS rose by 0–11 MiB at steady state and at most 15 MiB at peak, under a 200-connection load on a 4-vCPU runner. This was also measured with jemalloc 5.3 on x86_64.
+- **Memory cost, theoretical bound:** jemalloc caches at most 20 objects of each of these size classes per thread, and an object enters the cache when it is freed. From jemalloc 5.4 on, a thread keeps fewer when it needs fewer. The newly cacheable classes are the eight from 40 to 128 KiB (40, 48, 56, 64, 80, 96, 112 and 128 KiB; 624 KiB in total). So each thread that frees objects in those classes can cache at most 20 × 624 KiB = 12,480 KiB, about 12.2 MiB, more than with the default cap. This applies to builds with 16 KiB or 64 KiB allocator pages. With 4 KiB pages, none of these classes is cached. Which threads count:
   - **Expected case:** the Tokio worker threads, `FERRUM_WORKER_THREADS`, which defaults to the CPU count. The worst case is about `12.2 MiB × worker threads`.
   - **Additional contributors:** the blocking pool (`FERRUM_BLOCKING_THREADS`, default 512) and the side `current_thread` runtimes, when they free objects in these classes.
   - **Trimming:** jemalloc's incremental thread-cache GC runs on a thread's own allocation activity, so an idle thread keeps its cache until it is active again or exits.
-- **Override or revert:** the runtime environment variable `_RJEM_MALLOC_CONF` overrides compiled-in options. Set `_RJEM_MALLOC_CONF=tcache_max:32768` to restore the jemalloc default, or another value to tune it.
+- **Override or revert:** the runtime environment variable `_RJEM_MALLOC_CONF` overrides compiled-in options. Set `_RJEM_MALLOC_CONF=tcache_max:32768` to restore the jemalloc default, or another value up to the limit above to tune it.
 
 ## Scaling Strategies
 
