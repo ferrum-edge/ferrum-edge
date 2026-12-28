@@ -28,6 +28,11 @@ static GLOBAL: h1_profile::ForwardingAllocator<tikv_jemallocator::Jemalloc> =
 /// resolution) and was neutral at larger sizes. The cache holds only size
 /// classes a thread actually uses and is trimmed by jemalloc's incremental
 /// thread-cache GC. `_RJEM_MALLOC_CONF` still overrides any option at runtime.
+///
+/// Those numbers are from jemalloc 5.3. Since 5.4, jemalloc silently cuts
+/// `tcache_max` to 8 allocator pages: 32 KiB with 4 KiB pages (x86_64), so the
+/// 128 KiB cap takes effect only on builds with 16 KiB or larger allocator
+/// pages, such as arm64 Linux (64 KiB). See docs/infrastructure_sizing.md.
 #[cfg(not(windows))]
 #[repr(transparent)]
 pub struct JemallocConf(*const std::ffi::c_char);

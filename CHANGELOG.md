@@ -33,6 +33,23 @@ not restarting the old binary. See [docs/migrations.md](docs/migrations.md).
   (#8097).
 - Reloading many local `request_deduplication` policies no longer checks every
   live policy for each one (#8266).
+- **The bundled jemalloc moves from 5.3 to 5.4. Small HTTP bodies cost slightly more
+  on x86_64.** With 10 KiB bodies, throughput was about 2% lower in our benchmark and
+  CPU per request 2.5% higher; with 1 MiB bodies, throughput was about 1% lower. TCP,
+  UDP and WebSocket showed no clear change, and memory stayed within about 12 MiB.
+  jemalloc 5.4 no longer accepts a `tcache_max` above 32 KiB on x86_64 and cuts a
+  larger value without a warning. The 128 KiB that the gateway sets by default
+  therefore has no effect there.
+- **The gateway's memory use shifts on arm64 Linux.** The allocator now uses 64 KiB
+  pages instead of 4 KiB. Check your memory limits before you upgrade. In our test,
+  compared with jemalloc 5.3, HTTP/3 used 27 to 83 MiB more, HTTPS/1.1 used 4 to
+  31 MiB more, and HTTP/2 and gRPC with 1 MiB bodies used 45 to 60 MiB less. See the
+  memory allocator section of
+  [docs/infrastructure_sizing.md](docs/infrastructure_sizing.md).
+- **jemalloc 5.4 ignores seven old settings.** If you set `_RJEM_MALLOC_CONF`, remove
+  `lg_tcache_nslots_mul`, `tcache_nslots_small_min`, `tcache_nslots_small_max`,
+  `tcache_nslots_large`, `tcache_gc_delay_bytes`, `lg_tcache_flush_small_div` and
+  `lg_tcache_flush_large_div`. They have no effect, and jemalloc does not warn.
 
 ### Fixed
 
@@ -61,6 +78,9 @@ not restarting the old binary. See [docs/migrations.md](docs/migrations.md).
 - The lockfile of the vendored `h2` copy, used only to run that copy's own tests,
   moves to releases without open advisories. The gateway's lockfile already had
   them.
+- The unmaintained crate `paste` is no longer a dependency, and the exception for
+  RUSTSEC-2024-0436 is retired. It ran only at compile time; released binaries and
+  images never contained it.
 
 ## [1.4.0] - 2026-12-25
 

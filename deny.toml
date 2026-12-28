@@ -72,6 +72,11 @@ unused-ignored-advisory = "deny"
 # patched release or a released parent that drops it, so each is re-affirmed
 # to 2027-03-31 with the evidence in its entry.
 #
+# Retired 2026-12-28: RUSTSEC-2024-0436 (paste, unmaintained).
+# tikv-jemalloc-ctl 0.8.0 dropped it (tikv/jemallocator#189) and the test
+# matrix macro moved to `pastey`, so the crate left the root, fuzz/ and
+# tests/performance/mesh/ lockfiles.
+#
 # Retired 2026-12-28: RUSTSEC-2026-0440 (astral-tokio-tar, unmaintained).
 # testcontainers 0.29 replaced it with `tar` (testcontainers-rs#1006), so the
 # crate left the root lockfile, the only one that had it.
@@ -88,20 +93,6 @@ unused-ignored-advisory = "deny"
 # off, and cargo-deny's feature-resolved graph does not include chrono. See
 # docs/dependency-policy.md.
 ignore = [
-    # ── paste 1.0.15 — RUSTSEC-2024-0436, unmaintained (repository archived).
-    # A proc-macro only: it runs at compile time and has no runtime or network
-    # surface. Parents: tikv-jemalloc-ctl (0.6.1 locked; root, fuzz/ and
-    # tests/performance/mesh/ lockfiles) and our own test matrix macro
-    # (tests/scaffolding/matrix.rs, dev-dependency). Dropping our dev-dependency
-    # alone would not remove the crate while tikv-jemalloc-ctl keeps it.
-    # Re-reviewed 2026-11-27: RustSec still lists `patched = []`; paste 1.0.15
-    # is the last release. The latest tikv-jemalloc-ctl on crates.io, 0.7.0,
-    # still declares `paste ^1`. Upstream removed the dependency on its main
-    # branch (tikv/jemallocator#189, merged 2026-09-25) but has not released
-    # it. Retire once a tikv-jemalloc-ctl release without paste ships and the
-    # test matrix moves to a maintained alternative (e.g. pastey).
-    { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 unmaintained (patched = []); proc-macro only, no runtime or network surface. Parents: tikv-jemalloc-ctl (latest release 0.7.0 still paste ^1; removed on upstream main by tikv/jemallocator#189 but unreleased, checked 2026-11-27) and the test matrix dev-dependency. Retire when a tikv-jemalloc-ctl release drops paste and the test matrix migrates. [expires:2027-03-31]" },
-
     # ── unsafe-libyaml 0.2.11 — RUSTSEC-2024-0449, unmaintained (repository
     # archived 2024-03-25; `patched = []`, 0.2.11 is the last release). An
     # informational advisory, not a known vulnerability: the crate is a c2rust

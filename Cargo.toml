@@ -434,8 +434,8 @@ ferrum-ebpf-common = { path = "ebpf/ferrum-ebpf-common" }
 # Memory allocator — jemalloc reduces fragmentation and improves throughput
 # under high concurrency (50k+ connections). Not available on Windows.
 [target.'cfg(not(windows))'.dependencies]
-tikv-jemallocator = "0.6"
-tikv-jemalloc-ctl = { version = "0.6", features = ["stats"] }
+tikv-jemallocator = "0.8"
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -698,7 +698,7 @@ time = "0.3"
 # Phase 6 cross-protocol matrix macro: concatenates idents at macro
 # expansion to generate one #[tokio::test] per (frontend, backend)
 # combination. Pure proc-macro, zero runtime cost.
-paste = "1"
+pastey = "0.2"
 # Simple HTTP server dependencies
 tokio = { version = "1", features = ["net", "io-util", "time", "rt", "test-util"] }
 # Self dev-dependency (issue #7122): every test, bench and example build gets
