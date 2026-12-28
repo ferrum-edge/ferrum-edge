@@ -20,11 +20,12 @@ release with a database migration. Read these points before you upgrade:
 - The admin list endpoints find the revision of a collection in less than 1 ms,
   also with a full change log.
 - `request_deduplication` no longer drops stored responses that it should keep.
-- The `500` answer of `POST /restore` names a stored resource that cannot be
-  decoded in the new field `restore_error_details`.
+- The `500` answer of an unconditional `POST /restore` names a stored resource that
+  cannot be decoded in the new field `restore_error_details`.
 
-There are no new settings and no default changes, and 1.5.0 refuses nothing that
-1.4.0 accepted. The frozen `V001` core database schema is unchanged. ConfigSync
+There are no new settings and no default changes, and 1.5.0 refuses no
+configuration or backup that 1.4.0 accepted. The frozen `V001` core database schema
+is unchanged. ConfigSync
 revision `12` is unchanged; the build identity becomes `1.5.0+configsync.r12`, so
 mixed `1.4.0`/`1.5.0` CP/DP peers refuse to sync and must be upgraded together.
 Consumers pair Edge `v1.5.0` with `contracts-edge-1.5.0`. See
@@ -33,9 +34,9 @@ Consumers pair Edge `v1.5.0` with `contracts-edge-1.5.0`. See
 
 ### Added
 
-- The `500` answer of `POST /restore` for a stored resource that cannot be
-  decoded has a new field, `restore_error_details`. It names the resource as
-  `resource_type` and, when it is known, `resource_id`
+- The `500` answer of an unconditional `POST /restore` for a stored resource that
+  cannot be decoded has a new field, `restore_error_details`. It names the resource
+  as `resource_type` and, when it is known, `resource_id`
   (ferrum-edge/ferrum-edge-git-forge-ops#867).
 
 ### Changed
@@ -58,12 +59,13 @@ Consumers pair Edge `v1.5.0` with `contracts-edge-1.5.0`. See
 - The revision of the admin list endpoints no longer reads every newer change of
   other resource types. With a full change log the lookup took up to 40 ms on SQL
   and 68 ms on MongoDB in our test; it now takes less than 1 ms (#8270).
-- On SQL stores, a restore that stops because the stored gateway trust bundle
-  cannot be decoded answers `500` with `failure_class: "data_integrity"` and names
-  the bundle. Before, it answered `503` as if the database were unavailable.
-- On MongoDB, when a restore stops because a stored resource cannot be decoded,
-  `restore_errors` names the resource by its id. Before, it printed the document
-  `_id`: `<namespace>:<id>`, or the namespace for a gateway trust bundle.
+- On SQL stores, an unconditional restore that stops because the stored gateway
+  trust bundle cannot be decoded answers `500` with
+  `failure_class: "data_integrity"` and names the bundle. Before, it answered `503`
+  as if the database were unavailable.
+- On MongoDB, when an unconditional restore stops because a stored resource cannot
+  be decoded, `restore_errors` names the resource by its id. Before, it printed the
+  document `_id`: `<namespace>:<id>`, or the namespace for a gateway trust bundle.
 - `request_deduplication` keeps the only stored response of a completed external
   operation replayable through a periodic cleanup when only active requests hold
   the cache over `max_entries`, as documented (#8266).

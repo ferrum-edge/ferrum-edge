@@ -44,7 +44,9 @@ the verified `v1.5.0` release commit after the Edge release is published; move
 downstream contract pins when each consumer adopts 1.5.0.
 
 **There are no new settings, and no default changes.** 1.5.0 refuses no
-configuration, request or backup that 1.4.0 accepted.
+configuration or backup that 1.4.0 accepted. As with every minor release, control
+planes, data planes and mesh peers of the two versions refuse each other, so upgrade them
+together.
 
 - **Before you upgrade a database or control-plane deployment:** Back up the
   database itself, with the tools of your database, and test that you can restore
@@ -102,9 +104,11 @@ writes wait during that time. Proxy traffic does not wait.
 details for each database.
 
 **With many namespaces or a slow disk on PostgreSQL,** run `migrate up` before you
-start the new gateways. At `database` and `cp` startup,
+start the new gateways. On PostgreSQL, at `database` and `cp` startup,
 `FERRUM_DB_POOL_STATEMENT_TIMEOUT_SECONDS` (default 30) also limits the index build,
-and startup fails when the build takes longer. `migrate up` has no such limit.
+and startup fails when the build takes longer. `migrate up` has no such limit. On
+MySQL and SQLite the setting does not limit the index build, so a gateway waits at
+startup until the index is there.
 
 **1.4.0 gateways that share the database.** A 1.4.0 gateway that is already running
 goes on working, because the index changes no data that it reads or writes. It cannot
@@ -117,9 +121,9 @@ Replace all gateways that share a database in one maintenance window.
 
 | Change | You are affected if | What to do |
 |---|---|---|
-| The `500` answer of `POST /restore` for a stored resource that cannot be decoded has the new field `restore_error_details` | your client refuses unknown fields in this answer | Accept the field. It names the resource, so the client no longer has to parse `restore_errors` |
-| On SQL stores, a restore that stops because the stored gateway trust bundle cannot be decoded answers `500` with `failure_class: "data_integrity"`. 1.4.0 answered `503` | your client retries a restore on `503` | Repair the bundle that the answer names; a retry does not help |
-| On MongoDB, `restore_errors` names a resource by its id. 1.4.0 printed the document `_id` | a script reads the text of `restore_errors` | Read `restore_error_details` instead |
+| The `500` answer of an unconditional `POST /restore` for a stored resource that cannot be decoded has the new field `restore_error_details`. A conditional restore (`If-Match`) still answers `503` and names no resource | your client refuses unknown fields in this answer | Accept the field. It names the resource, so the client no longer has to parse `restore_errors` |
+| On SQL stores, an unconditional restore that stops because the stored gateway trust bundle cannot be decoded answers `500` with `failure_class: "data_integrity"`. 1.4.0 answered `503`, and a conditional restore still does | your client retries a restore on `503` | Repair the bundle that the answer names; a retry does not help |
+| On MongoDB, `restore_errors` in that `500` answer names a resource by its id. 1.4.0 printed the document `_id` | a script reads the text of `restore_errors` | Read `restore_error_details` instead |
 | `request_deduplication` keeps stored responses that 1.4.0 could drop during a cleanup | you use the plugin with a cache close to `max_entries` | Nothing. Repeated requests get the stored response more reliably |
 
 ## Upgrading to 1.4.0
