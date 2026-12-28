@@ -82,7 +82,7 @@ unused-ignored-advisory = "deny"
 # compiled. The root Cargo.lock still records a chrono entry under serde_with
 # 3.21.0 because serde_with's `std`/`alloc` features carry weak
 # `chrono_0_4?/...` references, which Cargo's resolver always locks
-# (rust-lang/cargo#10801). Those features are enabled by testcontainers 0.28.0
+# (rust-lang/cargo#10801). Those features are enabled by testcontainers 0.29.2
 # (dev-dependency, default features) and by the google-cloud-* crates behind
 # the optional `secrets-gcp` feature. serde_with's `chrono_0_4` feature stays
 # off, and cargo-deny's feature-resolved graph does not include chrono. See
