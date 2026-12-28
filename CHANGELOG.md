@@ -41,9 +41,9 @@ not restarting the old binary. See [docs/migrations.md](docs/migrations.md).
   `tcache_nslots_large`, `tcache_gc_delay_bytes`, `lg_tcache_flush_small_div` and
   `lg_tcache_flush_large_div`. `tcache_max` still works.
 - On arm64 Linux, the allocator now uses 64 KiB pages instead of 4 KiB. Check your
-  memory limits before you upgrade: in our test, HTTP/3 used 27 to 83 MiB more,
-  HTTPS/1.1 used 4 to 31 MiB more, and HTTP/2 and gRPC with 1 MiB bodies used 45 to
-  60 MiB less. See the memory allocator section of
+  memory limits before you upgrade. In our test, compared with jemalloc 5.3, HTTP/3
+  used 27 to 83 MiB more, HTTPS/1.1 used 4 to 31 MiB more, and HTTP/2 and gRPC with
+  1 MiB bodies used 45 to 60 MiB less. See the memory allocator section of
   [docs/infrastructure_sizing.md](docs/infrastructure_sizing.md).
 
 ### Fixed
