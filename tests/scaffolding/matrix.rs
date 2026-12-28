@@ -685,7 +685,7 @@ macro_rules! __gateway_matrix_one_front {
     };
 }
 
-/// Innermost: emit the actual `#[tokio::test]`. Uses `paste::paste!`
+/// Innermost: emit the actual `#[tokio::test]`. Uses `pastey::paste!`
 /// to concatenate the test-name idents at macro-expansion time.
 ///
 /// The skip filter is implemented as a runtime `matches!` against
@@ -747,7 +747,7 @@ macro_rules! __gateway_matrix_test_emit {
         back  = $back:ident,
         skip_pairs = ( $( ($skip_front:ident, $skip_back:ident) ),* $(,)? ),
     ) => {
-        ::paste::paste! {
+        ::pastey::paste! {
             #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             #[ignore]
             // Generated names use a double-underscore separator
