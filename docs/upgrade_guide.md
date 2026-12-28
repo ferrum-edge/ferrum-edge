@@ -33,6 +33,95 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to 1.5.0
+
+1.5.0 is a minor release on the 1.x line and the first 1.x release with a
+database migration. The frozen `V001` core database schema is unchanged; the
+forward migration `V002` (on MongoDB: index plan version 2) adds one index to
+`config_changes`. ConfigSync revision `12` is unchanged; the build identity is now
+`1.5.0+configsync.r12`. The matching `contracts-edge-1.5.0` release is cut from
+the verified `v1.5.0` release commit after the Edge release is published; move
+downstream contract pins when each consumer adopts 1.5.0.
+
+**There are no new settings, and no default changes.** 1.5.0 refuses no
+configuration, request or backup that 1.4.0 accepted.
+
+- **Before you upgrade a database or control-plane deployment:** Back up the
+  database itself, with the tools of your database, and test that you can restore
+  it. Also export every namespace with `GET /backup`. File-mode gateways and data
+  planes have no database and need no backup for this migration.
+- **Upgrading from 1.4.0:** In-place binary/image replacement on the same
+  database. First run the 1.5.0 `ferrum-edge validate` with the production
+  settings. The first 1.5.0 gateway in `database` or `cp` mode applies the
+  migration when it starts; `migrate up` applies it without starting a gateway.
+  See [The database migration](#the-database-migration-v002). Rebuild and test
+  custom plugins against 1.5.0. Upgrade every CP first, then every DP immediately
+  afterwards, in one maintenance window
+  ([support policy](support_policy.md#control-plane--data-plane-version-skew),
+  [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build
+  identity match (`1.5.0+configsync.r12`): an upgraded CP refuses a 1.4.0 DP,
+  which keeps serving its last applied configuration while it has no
+  authoritative CP (bounded by `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and
+  `FERRUM_DP_CONFIG_STALE_ACTION`; see
+  [Bounded last-known-good configuration age](cp_dp_mode.md#bounded-last-known-good-configuration-age)),
+  so replace the DPs right after the CPs, behind a load balancer that honours
+  readiness. Native mesh data planes are upgraded in the same order:
+  `MeshSubscribe` refuses a peer on another major.minor version, so a 1.4.0 mesh
+  data plane does not accept a 1.5.0 control plane's slices (it keeps serving
+  its last accepted slice) until it is upgraded too.
+- **Upgrading from 1.3.0 or 1.2.x:** Follow these steps with the 1.5.0 artifacts,
+  and review the [1.4.0](#upgrading-to-140) notes as well. From 1.2.x, also review
+  the [1.3.0](#upgrading-to-130) notes, and from 1.2.0 the
+  [1.2.1](#upgrading-to-121) notes.
+- **Upgrading from an earlier release:** Follow
+  [Upgrading to 1.2.0](#upgrading-to-120) with the 1.5.0 artifacts. Read every
+  `1.2.0`, `v1.2.0`, `1.2.0+configsync.r12` and `contracts-edge-1.2.0` in its
+  steps as the 1.5.0 one. Then review the [1.2.1](#upgrading-to-121),
+  [1.3.0](#upgrading-to-130) and [1.4.0](#upgrading-to-140) notes and the changes
+  below.
+- **After the upgrade:** Check that every DP and mesh data plane is connected
+  again. `migrate status` lists `V2: config_changes_type_index` as applied.
+- **Rolling back to 1.4.0:** Stop every 1.5.0 gateway, restore the database backup
+  from before the upgrade, and start 1.4.0 on it. Configuration changes made after
+  the backup are lost unless you apply them again. Do not start 1.4.0 on the
+  migrated database: it refuses it. Roll back every CP and DP together. File-mode
+  gateways only need the old binary.
+
+### The database migration (`V002`)
+
+The migration adds the index `idx_config_changes_ns_type_sequence` on
+`config_changes (namespace, resource_type, sequence)`. It changes no column, row or
+document. The admin list endpoints use the index to find the revision of a
+collection.
+
+**How long it takes.** Ferrum keeps about 100,000 change records per namespace, so
+the table is small: in our test the index took well under a second for one full
+namespace, and up to 0.8 seconds for ten. On PostgreSQL and SQLite, configuration
+writes wait during that time. Proxy traffic does not wait.
+[migrations.md](migrations.md#when-v002-migrations-start-the-schema-freeze) has the
+details for each database.
+
+**With many namespaces or a slow disk on PostgreSQL,** run `migrate up` before you
+start the new gateways. At `database` and `cp` startup,
+`FERRUM_DB_POOL_STATEMENT_TIMEOUT_SECONDS` (default 30) also limits the index build,
+and startup fails when the build takes longer. `migrate up` has no such limit.
+
+**1.4.0 gateways that share the database.** A 1.4.0 gateway that is already running
+goes on working, because the index changes no data that it reads or writes. It cannot
+start again on the migrated database: on SQL databases it stops with
+`kind=unknown_applied_version`. On MongoDB, a running 1.4.0 gateway also does not
+reconnect to a database that 1.5.0 has migrated. It keeps its current connection.
+Replace all gateways that share a database in one maintenance window.
+
+### Other changes: 1.5.0
+
+| Change | You are affected if | What to do |
+|---|---|---|
+| The `500` answer of `POST /restore` for a stored resource that cannot be decoded has the new field `restore_error_details` | your client refuses unknown fields in this answer | Accept the field. It names the resource, so the client no longer has to parse `restore_errors` |
+| On SQL stores, a restore that stops because the stored gateway trust bundle cannot be decoded answers `500` with `failure_class: "data_integrity"`. 1.4.0 answered `503` | your client retries a restore on `503` | Repair the bundle that the answer names; a retry does not help |
+| On MongoDB, `restore_errors` names a resource by its id. 1.4.0 printed the document `_id` | a script reads the text of `restore_errors` | Read `restore_error_details` instead |
+| `request_deduplication` keeps stored responses that 1.4.0 could drop during a cleanup | you use the plugin with a cache close to `max_entries` | Nothing. Repeated requests get the stored response more reliably |
+
 ## Upgrading to 1.4.0
 
 1.4.0 is a minor release on the 1.x line. The frozen `V001` core database schema

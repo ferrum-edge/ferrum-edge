@@ -7,10 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-**Back up the database before you upgrade.** This release adds an index to
-`config_changes` (SQL migration `V002`, MongoDB index plan version 2). An older
-binary refuses the migrated database, so going back means restoring that backup,
-not restarting the old binary. See [docs/migrations.md](docs/migrations.md).
+## [1.5.0] - 2026-12-28
+
+1.5.0 is a minor release of Ferrum Edge on the 1.x line. It is the first 1.x
+release with a database migration. Read these points before you upgrade:
+
+- **Back up the database before you upgrade.** The first 1.5.0 gateway that
+  starts on a database adds an index to `config_changes` (SQL migration `V002`,
+  MongoDB index plan version 2). 1.4.0 refuses to start on the migrated database,
+  so going back means restoring that backup, not restarting the old binary. File
+  mode and data planes have no database and are not affected.
+- The admin list endpoints find the revision of a collection in less than 1 ms,
+  also with a full change log.
+- `request_deduplication` no longer drops stored responses that it should keep.
+- The `500` answer of `POST /restore` names a stored resource that cannot be
+  decoded in the new field `restore_error_details`.
+
+There are no new settings and no default changes, and 1.5.0 refuses nothing that
+1.4.0 accepted. The frozen `V001` core database schema is unchanged. ConfigSync
+revision `12` is unchanged; the build identity becomes `1.5.0+configsync.r12`, so
+mixed `1.4.0`/`1.5.0` CP/DP peers refuse to sync and must be upgraded together.
+Consumers pair Edge `v1.5.0` with `contracts-edge-1.5.0`. See
+[Upgrading to 1.5.0](docs/upgrade_guide.md#upgrading-to-150) for the steps and
+[docs/migrations.md](docs/migrations.md) for the migration.
 
 ### Added
 
