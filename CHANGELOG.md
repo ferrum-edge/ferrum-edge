@@ -53,6 +53,15 @@ not restarting the old binary. See [docs/migrations.md](docs/migrations.md).
 - A `request_deduplication` in-flight lease no longer starts before a wait for a
   running cleanup (#8266).
 
+### Security
+
+- The test dependency `testcontainers` moves to `0.29.2`, which no longer uses the
+  unmaintained `astral-tokio-tar`. The exception for RUSTSEC-2026-0440 is
+  retired. Released binaries and images never contained the crate.
+- The lockfile of the vendored `h2` copy, used only to run that copy's own tests,
+  moves to releases without open advisories. The gateway's lockfile already had
+  them.
+
 ## [1.4.0] - 2026-12-25
 
 1.4.0 is a minor release of Ferrum Edge on the 1.x line. It lowers the cost of
