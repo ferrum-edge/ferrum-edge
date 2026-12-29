@@ -442,9 +442,9 @@ OpenAPI 3.1 cannot express safely — notably
 cumulative inter-attempt delay budget, and
 `snapshot.stale_entry_ttl_secs >= snapshot.interval_secs` — plus shape checks
 that need no I/O: ClickHouse egress screening of a literal-IP `clickhouse.url`,
-that a nonempty `password_ref` *is spelled* `FERRUM_*`, that `spool.dir` is a
-nonempty NUL-free path that neither starts with a `.` component nor contains
-any `..` component when spooling is enabled
+that a nonempty `password_ref` *is spelled* `FERRUM_PLUGIN_SECRET_<NAME>`, that
+`spool.dir` is a nonempty NUL-free path that neither starts with a `.`
+component nor contains any `..` component when spooling is enabled
 (an absolute path is recommended; a plain relative path such as `spool` resolves
 against the gateway's working directory), that
 `clickhouse.tls.client_cert_file` and `client_key_file` are either both set or
@@ -1372,7 +1372,7 @@ Prometheus counters are cumulative. Metrics:
 
 - `chargeback_sink_events_enqueued_total`
 - `chargeback_sink_events_exported_total`
-- `chargeback_sink_export_failures_total{reason}`
+- `chargeback_sink_export_failures_total{reason}` (see [Export failure reasons](#export-failure-reasons))
 - `chargeback_sink_queue_depth`
 - `chargeback_sink_queue_outstanding`
 - `chargeback_sink_per_event_received_total`
@@ -1409,6 +1409,33 @@ from the authenticated status endpoint. Prometheus deliberately does not add a
 generation label: repeated reloads therefore cannot create an unbounded stream
 of historical time series, and ordinary sums cannot double-count aggregate plus
 component samples.
+
+### Export failure reasons
+
+`chargeback_sink_export_failures_total` counts failures, not rows. Each failed
+insert attempt counts once, so a batch that is retried or split can count several
+times. `reason` is one of six values:
+
+| `reason` | Recorded when |
+|---|---|
+| `network` | The request did not reach ClickHouse or its response was lost, for example on a DNS failure or a refused connection. Also recorded when the acknowledgement could not be read in full or was not empty, and when ClickHouse answered with a status outside `200`, `204`, `4xx`, and `5xx`. |
+| `timeout` | The request, or reading its acknowledgement, timed out. |
+| `tls` | The TLS session with ClickHouse failed, for example on an untrusted certificate, or the gateway could not build its HTTP client. |
+| `http_4xx` | ClickHouse answered with a `4xx` status, or with `200` or `204` and an exception that a retry cannot fix. An exception whose code cannot be read counts here. |
+| `http_5xx` | ClickHouse answered with a `5xx` status, or with `200` or `204` and an exception that is known to be transient. |
+| `serialize` | The gateway failed before or after the HTTP exchange. The causes are listed below. |
+
+`serialize` rarely means a data-format error. It covers these cases:
+
+- A batch could not be encoded, or its body did not fit in the retained-byte
+  ceiling.
+- A snapshot could not be prepared or written to the spool, no spool was
+  available for it, or its worker did not complete.
+- Replay could not claim, read, or release a spool file, the file changed or was
+  replaced during replay, or the retained-byte ceiling left no room to read it.
+
+Alert on `reason="serialize"` together with `chargeback_sink_spool_available`,
+because it can mean that billing rows are not being spooled or replayed.
 
 ## Security Notes
 
