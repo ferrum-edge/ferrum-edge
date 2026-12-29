@@ -10614,6 +10614,59 @@ async fn coalesced_clean_sse_events_are_inspected_and_delivered() {
     }
 }
 
+/// One event counts three times toward `max_window_bytes` in block mode: raw
+/// bytes, parsed frame, and reassembled text. The closing event of a Responses
+/// API stream repeats the answer, so it is the event that meets this limit.
+#[tokio::test]
+async fn one_event_can_use_a_third_of_the_window_budget() {
+    let server = MockServer::start().await;
+    mount_orthogonal_embedding_mock(&server).await;
+    let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
+    config["streaming_response"] = json!("inspect");
+    let defaults = plugin(&config);
+
+    // A `response.completed` event of exactly `len` bytes.
+    let completed = |answer: &str, len: usize| {
+        let event = |padding: usize| {
+            let event = json!({"type": "response.completed", "response": {
+                "object": "response",
+                "instructions": "a".repeat(padding),
+                "output": [output_message(answer)]
+            }});
+            format!("data: {event}\n\n").into_bytes()
+        };
+        let bytes = event(len - event(0).len());
+        assert_eq!(bytes.len(), len);
+        bytes
+    };
+
+    let largest = completed("The garden is green.", 4096 / 3);
+    assert_eq!(
+        drive_inspector(&defaults, &largest, None).await.as_deref(),
+        Some(largest.as_slice()),
+        "the largest event that fits the default budget"
+    );
+    let too_large = completed("The garden is green.", 4096 / 3 + 1);
+    assert!(drive_inspector(&defaults, &too_large, None).await.is_none());
+
+    // A short answer in fragments, then the closing event that repeats it.
+    let sentence = "The garden is green and the river runs past it. ";
+    let mut body: Vec<u8> = (0..40)
+        .flat_map(|_| format!("data: {}\n\n", output_text_delta(0, sentence)).into_bytes())
+        .collect();
+    let closing = 3000;
+    body.extend_from_slice(&completed(&sentence.repeat(40), closing));
+    assert!(drive_inspector(&defaults, &body, None).await.is_none());
+
+    config["streaming"] = json!({"max_window_bytes": 3 * closing + 256});
+    let sized = plugin(&config);
+    assert_eq!(
+        drive_inspector(&sized, &body, None).await.as_deref(),
+        Some(body.as_slice()),
+        "three times the closing event plus the overlap is enough"
+    );
+}
+
 /// Issue #8287: thousands of tiny deltas fit in one large byte window. They are
 /// held whole, inspected once at the end, and delivered unchanged.
 #[tokio::test]
