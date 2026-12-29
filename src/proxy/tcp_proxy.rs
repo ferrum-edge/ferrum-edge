@@ -4156,8 +4156,9 @@ async fn handle_tcp_connection_inner(
     let shared_port_sni = if shared_port_uses_sni {
         // One bounded, non-consuming ClientHello peek shared with passthrough,
         // mesh inbound, and the kTLS gate — `peek()` leaves every inspected
-        // byte queued, so the chosen backend still receives the client's
-        // ClientHello verbatim and TLS is never terminated here.
+        // byte queued. On an opaque listener the chosen backend still receives
+        // the client's ClientHello verbatim; a terminating one hands it to
+        // rustls.
         let outcome = super::sni::peek_client_hello_sni(&client_stream, sni_peek_timeout).await;
         stream_ctx.sni_hostname = outcome.hostname().map(str::to_string);
         // Never honor plaintext fallback on a TLS-terminating listener — check

@@ -12148,7 +12148,9 @@ components:
             resolve in a fixed tier order (exact host, wildcard, then the single
             empty-`hosts` catch-all); admission rejects a tie inside one tier,
             more than one catch-all, mixed `passthrough`, mixed
-            `frontend_tls`, and mixed `backend_scheme` on a port.
+            `frontend_tls`, and mixed `backend_scheme` on a port. Two
+            proxies that both set a non-empty `stream_match` may tie. When all
+            of them set one, the first declared match wins instead.
           examples:
             - ["api.example.com", "*.internal.example.com"]
         backend_scheme:

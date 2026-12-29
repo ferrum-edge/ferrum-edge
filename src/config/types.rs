@@ -6748,8 +6748,9 @@ impl GatewayConfig {
     ///   `hosts`) or an L4 `stream_match` group.
     /// - HTTP-family proxies may set `listen_port` as a port-scoped routing
     ///   identity; those ports do not participate in stream bind sharing.
-    /// - SNI-routed proxies sharing a port must have non-overlapping `hosts`
-    ///   and at most one may have empty `hosts` (catch-all/default).
+    /// - SNI-routed proxies sharing a port must not tie on `hosts`, unless both
+    ///   set a non-empty `stream_match`, and at most one may have empty `hosts`
+    ///   (catch-all/default).
     /// - `hosts` on a stream proxy that cannot SNI-route (`tcps` without
     ///   `frontend_tls`, or `udp`/`dtls`, unless `passthrough: true`) is
     ///   rejected with a field-specific error rather than silently ignored.
@@ -7272,10 +7273,10 @@ fn validate_hostname_labels(hostname: &str, original: &str) -> Result<(), String
 /// Whether two SNI route candidates on one stream listener claim the same
 /// hostname at the same **tier**, making route selection ambiguous.
 ///
-/// Stream SNI routing resolves in a fixed tier order — exact host, then
-/// wildcard, then the single empty-`hosts` catch-all — so "these two host lists
-/// can both match some name" is NOT the right conflict test. Only a tie inside
-/// one tier is ambiguous:
+/// Without `stream_match`, stream SNI routing resolves in tier order — exact
+/// host, then wildcard, then the single empty-`hosts` catch-all — so "these two
+/// host lists can both match some name" is NOT the right conflict test. Only a
+/// tie inside one tier is ambiguous:
 ///
 /// * exact vs exact — the same hostname would have two owners: **conflict**.
 /// * wildcard vs wildcard — two patterns that can both match some name (equal,
