@@ -1662,8 +1662,8 @@ Ships transaction logs to Grafana Loki via the push API (`POST /loki/api/v1/push
 | `authorization_header` | string | (none) | `Authorization` header value (Bearer/Basic); leading/trailing whitespace is rejected |
 | `custom_headers` | object | `{}` | Extra HTTP headers (e.g., `X-Scope-OrgID`); names use HTTP token syntax and are at most 65,535 bytes; values may be UTF-8 (`café`) but cannot contain NUL/CR/LF |
 | `labels` | object | `{"service":"ferrum-edge"}` | Static labels; names beginning `__` and reserved `ferrum_emitter` are rejected; names are at most 1,024 characters and values at most 2,048 characters |
-| `include_proxy_id_label` | bool | `true` | Add `proxy_id` as a label |
-| `include_status_class_label` | bool | `true` | Add `status_class` (2xx/3xx/4xx/5xx) as a label |
+| `include_proxy_id_label` | bool | `true` | Add `proxy_id` as a label on HTTP-family entries with a matched proxy and on every stream (TCP/UDP) entry |
+| `include_status_class_label` | bool | `true` | Add `status_class` (`2xx`/`3xx`/`4xx`/`5xx`/`other`) as a label on HTTP-family entries. `other` is every status outside 200–599, including the `101` of an HTTP/1.1 WebSocket upgrade |
 | `gzip` | bool | `true` | Gzip-compress request bodies |
 | `batch_size` | integer | `100` | Max entries per batch (1–10,000) |
 | `max_entry_bytes` | integer | `65536` | Maximum retained bytes for one JSON line plus labels (1,024–1,048,576); the configured serializer's minimum HTTP and stream lines plus static, reserved, and worst-case dynamic label values must fit. A larger line is [shortened](#long-records) |
@@ -1673,6 +1673,15 @@ Ships transaction logs to Grafana Loki via the push API (`POST /loki/api/v1/push
 Also accepts the [common batching sink options](#common-batching-sink-options): `batch_size`, `flush_interval_ms`, `max_retries`, `retry_delay_ms`, `buffer_capacity`, `max_entry_bytes`, `buffer_max_bytes` (hard max 268435456 / 256 MiB), and `schema` / `schema_ref` (see [docs/log_schema.md](log_schema.md)). The rows above override the shared defaults and bounds; Loki retries use exponential backoff.
 
 HTTP **204 No Content** is Loki's canonical delivery success. A received 204 is treated as committed even if the best-effort response drain is incomplete, because retrying after the sink accepted the batch can duplicate entries. Other 2xx responses from Loki-compatible receivers or intermediaries are accepted only when their response drains completely and is empty. Loki's blocked-ingestion status **260**, non-empty or anomalously drained compatible-success responses, 3xx, and non-retryable 4xx responses are terminal; transport failures, 408, 429, and 5xx retry with capped exponential backoff and full jitter. Response bodies are never logged or retained: they are discarded with a 1 MiB cap and a one-second timeout, and diagnostics contain only status and bounded size/drain classifications. Loki-compatible receivers should return the standard 204.
+
+Every entry carries the static `labels` and `ferrum_emitter`. The labels added per entry depend on its record type:
+
+| Record | Added labels |
+|---|---|
+| HTTP, gRPC, and WebSocket (upgrade handshake and session end) | `proxy_id`, `status_class` |
+| Stream (TCP/UDP) | `proxy_id`, `protocol` (`tcp`, `tcps`, `udp`, or `dtls`) |
+
+`protocol` has no option to turn it off. An added label replaces a static label of the same name, so a static `protocol` label survives only on HTTP-family entries.
 
 The outer Loki timestamp is assigned in the plugin's single flush order and is strictly increasing across batches. The original request/session timestamps remain in the structured JSON line, so completion-order batching does not invent event chronology. Ferrum Edge adds a unique `ferrum_emitter` label to each plugin instance; independently ordered replicas and reload generations therefore do not share a Loki stream. Reusing an emitter across generations would be unsafe because old and new cache generations can flush concurrently. Consequently, every replica and every rebuilt Loki plugin generation creates one active Loki stream per remaining label combination until the prior stream ages out. Operators with frequent file/DP/mesh/global reloads should monitor tenant stream utilization, avoid unnecessary rebuilds, and size Loki `max_streams_per_user` (or equivalent compatible-receiver limits) for replica count × generation overlap × label combinations; 429 responses are retried but sustained limit pressure still drops batches after the configured attempts.
 

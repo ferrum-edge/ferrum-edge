@@ -24211,7 +24211,10 @@ components:
             ordered emitters never share a Loki stream. Each replica and each
             rebuilt plugin generation therefore consumes a distinct active
             stream for every other label combination; size Loki
-            max_streams_per_user limits and reload cadence accordingly.
+            max_streams_per_user limits and reload cadence accordingly. Stream
+            (TCP/UDP) entries also always carry a protocol label (tcp, tcps, udp,
+            or dtls). A label that Ferrum Edge adds replaces a static label of
+            the same name.
         include_proxy_id_label:
           type: boolean
           default: true
@@ -24219,7 +24222,10 @@ components:
         include_status_class_label:
           type: boolean
           default: true
-          description: Add status_class (2xx/3xx/4xx/5xx) as a Loki label
+          description: >-
+            Add status_class (2xx/3xx/4xx/5xx/other) as a Loki label on
+            HTTP-family entries. `other` is every status outside 200-599,
+            including the 101 of an HTTP/1.1 WebSocket upgrade.
         gzip:
           type: boolean
           default: true
