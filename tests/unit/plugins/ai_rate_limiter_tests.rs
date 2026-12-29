@@ -11040,28 +11040,30 @@ fn media_outside_direct_parts(payload: &str) -> [(&'static str, serde_json::Valu
     ]
 }
 
+/// One limiter per case: an admitted reservation stays charged to its window.
+fn media_limiter(media_token_estimate: u64) -> AiRateLimiter {
+    AiRateLimiter::new(
+        &json!({
+            "token_limit": 100_000,
+            "window_seconds": 60,
+            "count_mode": "prompt_tokens",
+            "limit_by": "ip",
+            "media_token_estimate": media_token_estimate
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap()
+}
+
 #[tokio::test]
 async fn media_outside_direct_parts_is_reserved_as_media() {
-    let limiter = |media_token_estimate: u64| {
-        AiRateLimiter::new(
-            &json!({
-                "token_limit": 100_000,
-                "window_seconds": 60,
-                "count_mode": "prompt_tokens",
-                "limit_by": "ip",
-                "media_token_estimate": media_token_estimate
-            }),
-            PluginHttpClient::default(),
-        )
-        .unwrap()
-    };
     // Counted as text, one payload alone would exceed the whole budget.
     let payload = "A".repeat(900_000);
     for (label, body, items) in media_outside_direct_parts(&payload) {
-        let text = admitted_reservation(&limiter(0), &body).await;
+        let text = admitted_reservation(&media_limiter(0), &body).await;
         assert!(text > 0 && text < 150, "{label}: {text}");
         assert_eq!(
-            admitted_reservation(&limiter(500), &body).await,
+            admitted_reservation(&media_limiter(500), &body).await,
             text + 500 * items,
             "{label}"
         );
@@ -11084,18 +11086,7 @@ async fn text_in_media_places_is_counted() {
     let converse_text = json!({"modelId": "m", "messages": [{"role": "user", "content": [
         {"document": {"format": "txt", "name": "d", "source": {"text": prose}}}
     ]}]});
-    let plugin = AiRateLimiter::new(
-        &json!({
-            "token_limit": 100_000,
-            "window_seconds": 60,
-            "count_mode": "prompt_tokens",
-            "limit_by": "ip",
-            "media_token_estimate": 50_000
-        }),
-        PluginHttpClient::default(),
-    )
-    .unwrap();
-    let reserved = admitted_reservation(&plugin, &converse_text).await;
+    let reserved = admitted_reservation(&media_limiter(50_000), &converse_text).await;
     assert!((1300..50_000).contains(&reserved), "{reserved}");
 }
 
@@ -11124,17 +11115,6 @@ async fn media_in_a_wrong_parent_or_family_is_counted_as_text() {
             {"toolResult": {"toolUseId": "t1", "content": [part]}}
         ]}]})
     };
-    let plugin = AiRateLimiter::new(
-        &json!({
-            "token_limit": 100_000,
-            "window_seconds": 60,
-            "count_mode": "prompt_tokens",
-            "limit_by": "ip",
-            "media_token_estimate": 50_000
-        }),
-        PluginHttpClient::default(),
-    )
-    .unwrap();
     for (label, body) in [
         (
             "output of a message",
@@ -11170,8 +11150,37 @@ async fn media_in_a_wrong_parent_or_family_is_counted_as_text() {
                 {"type": "text", "text": "hi", "toolResult": {"content": [converse_image]}}
             ]}]}),
         ),
+        (
+            "toolResult beside another block",
+            json!({"modelId": "m", "messages": [{"role": "user", "content": [
+                {"text": "hi", "toolResult": {"content": [converse_image]}}
+            ]}]}),
+        ),
+        (
+            "Converse image beside another block",
+            json!({"modelId": "m", "messages": [{"role": "user", "content": [
+                {"text": "hi", "image": {"format": "png", "source": {"bytes": payload}}}
+            ]}]}),
+        ),
+        (
+            "Converse block with two media",
+            converse_result(&json!({
+                "image": {"format": "png", "source": {"bytes": payload}},
+                "document": {"format": "pdf", "name": "d", "source": {"bytes": payload}}
+            })),
+        ),
+        (
+            "parts of a chat message",
+            json!({"modelId": "m", "messages": [{"role": "user", "parts": [converse_image]}]}),
+        ),
+        (
+            "content of a Gemini message",
+            json!({"contents": [{"role": "user", "content": [
+                {"inline_data": {"mime_type": "image/png", "data": payload}}
+            ]}]}),
+        ),
     ] {
-        let reserved = admitted_reservation(&plugin, &body).await;
+        let reserved = admitted_reservation(&media_limiter(50_000), &body).await;
         assert!((2_000..50_000).contains(&reserved), "{label}: {reserved}");
     }
 }
@@ -11196,26 +11205,20 @@ async fn media_and_text_payloads_are_told_apart() {
         }}]}]})
     };
     let stored = json!({"type": "image", "source": {"type": "file", "file_id": "file_1"}});
-    let plugin = AiRateLimiter::new(
-        &json!({
-            "token_limit": 100_000,
-            "window_seconds": 60,
-            "count_mode": "prompt_tokens",
-            "limit_by": "ip",
-            "media_token_estimate": 50_000
-        }),
-        PluginHttpClient::default(),
-    )
-    .unwrap();
+    let input = |item: serde_json::Value| json!({"model": "m", "input": [item]});
     for (label, body) in [
         ("text document", anthropic(text_document.clone())),
         ("text document in a tool result", in_result(text_document)),
         ("Converse text", converse(json!({"text": prose}))),
         ("Converse prose as bytes", converse(json!({"bytes": prose}))),
     ] {
-        let reserved = admitted_reservation(&plugin, &body).await;
+        let reserved = admitted_reservation(&media_limiter(50_000), &body).await;
         assert!((1_300..50_000).contains(&reserved), "{label}: {reserved}");
     }
+    // Too short to be told from a word.
+    let short = converse(json!({"bytes": "aGVsbG8="}));
+    let reserved = admitted_reservation(&media_limiter(50_000), &short).await;
+    assert!(reserved < 200, "{reserved}");
     for (label, body) in [
         ("stored file", anthropic(stored.clone())),
         ("stored file in a tool result", in_result(stored)),
@@ -11223,8 +11226,27 @@ async fn media_and_text_payloads_are_told_apart() {
             "S3 object",
             converse(json!({"s3Location": {"uri": "s3://bucket/key"}})),
         ),
+        (
+            "Responses image",
+            input(json!({"role": "user", "content": [
+                {"type": "input_image", "file_id": "file_1"}
+            ]})),
+        ),
+        (
+            "Responses file in a function call result",
+            input(
+                json!({"type": "function_call_output", "call_id": "c", "output": [
+                    {"type": "input_file", "file_id": "file_1"}
+                ]}),
+            ),
+        ),
+        (
+            "Responses screenshot",
+            input(json!({"type": "computer_call_output", "call_id": "c",
+                "output": {"type": "computer_screenshot", "file_id": "file_1"}})),
+        ),
     ] {
-        let reserved = admitted_reservation(&plugin, &body).await;
+        let reserved = admitted_reservation(&media_limiter(50_000), &body).await;
         assert!((50_000..50_200).contains(&reserved), "{label}: {reserved}");
     }
 }

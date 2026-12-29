@@ -2890,8 +2890,19 @@ fn is_image_list_payload(ctx: PromptWalkCtx, value: &str) -> bool {
 fn is_media_content_part(family: ContentFamily, part: &serde_json::Map<String, Value>) -> bool {
     let part_type = part.get("type").and_then(Value::as_str);
     part.iter().any(|(key, value)| match value {
+        // A Responses part names a stored file directly.
+        Value::String(_) if key == "file_id" => matches!(
+            (family, part_type),
+            (
+                ContentFamily::ResponsesInput,
+                Some("input_image" | "input_file")
+            ) | (
+                ContentFamily::ComputerCallOutput,
+                Some("computer_screenshot")
+            )
+        ),
         Value::String(text) => content_part_string_leaf_excluded(family, part_type, key, text),
-        Value::Object(object) => content_part_binary_kind(family, part_type, key, value)
+        Value::Object(object) => content_part_binary_kind(family, part, key, value)
             .is_some_and(|kind| holds_medium(kind, object)),
         _ => false,
     })
@@ -3037,7 +3048,7 @@ enum PromptLocation {
     ProviderMessages { family: ContentFamily },
     /// One element of a provider messages array (a message / content object).
     MessageObject { family: ContentFamily },
-    /// A `content` / `parts` array under a message object.
+    /// The `content` (Gemini: `parts`) array under a message object.
     ContentArray { family: ContentFamily },
     /// One multimodal/text content-part object.
     ContentPart { family: ContentFamily },
@@ -3184,7 +3195,10 @@ fn child_context_for_member(
             }
         }
         PromptLocation::MessageObject { family } => match (family, key) {
-            (_, "content" | "parts") => PromptWalkCtx::at(PromptLocation::ContentArray { family }),
+            (ContentFamily::GeminiContents, "parts")
+            | (ContentFamily::Messages | ContentFamily::ResponsesInput, "content") => {
+                PromptWalkCtx::at(PromptLocation::ContentArray { family })
+            }
             (ContentFamily::ResponsesInput, "output") => match parent_type() {
                 Some("function_call_output" | "custom_tool_call_output") => {
                     PromptWalkCtx::at(PromptLocation::ContentArray { family })
@@ -3203,7 +3217,9 @@ fn child_context_for_member(
             (Some("tool_result"), "content") => PromptWalkCtx::at(PromptLocation::ContentArray {
                 family: ContentFamily::AnthropicToolResult,
             }),
-            (None, "toolResult") => PromptWalkCtx::at(PromptLocation::ConverseToolResult),
+            (None, "toolResult") if parent.len() == 1 => {
+                PromptWalkCtx::at(PromptLocation::ConverseToolResult)
+            }
             _ => PromptWalkCtx::at(PromptLocation::Nested),
         },
         PromptLocation::ConverseToolResult if key == "content" => {
@@ -3220,31 +3236,31 @@ fn child_context_for_member(
 /// Unknown / malformed / wrong-family parts return `None` (count fail-closed).
 fn content_part_binary_kind(
     family: ContentFamily,
-    part_type: Option<&str>,
+    part: &serde_json::Map<String, Value>,
     key: &str,
     value: &Value,
 ) -> Option<BinaryObjectKind> {
     if !value.is_object() {
         return None;
     }
+    let part_type = part.get("type").and_then(Value::as_str);
+    // Converse names a block by its only key.
+    let is_converse_media = || part.len() == 1 && matches!(key, "image" | "document" | "video");
     match family {
         ContentFamily::Messages => match (part_type, key) {
             (Some("image_url"), "image_url") => Some(BinaryObjectKind::ImageUrl),
             (Some("input_audio"), "input_audio") => Some(BinaryObjectKind::InputAudio),
             (Some("file"), "file") => Some(BinaryObjectKind::File),
             (Some("image") | Some("document"), "source") => Some(BinaryObjectKind::AnthropicSource),
-            // Converse names the block by its only key.
-            (None, "image" | "document" | "video") => Some(BinaryObjectKind::ConverseMedia),
-            _ => None,
+            _ => is_converse_media().then_some(BinaryObjectKind::ConverseMedia),
         },
         ContentFamily::AnthropicToolResult => match (part_type, key) {
             (Some("image" | "document"), "source") => Some(BinaryObjectKind::AnthropicSource),
             _ => None,
         },
-        ContentFamily::ConverseToolResult => match (part_type, key) {
-            (None, "image" | "document" | "video") => Some(BinaryObjectKind::ConverseMedia),
-            _ => None,
-        },
+        ContentFamily::ConverseToolResult => {
+            is_converse_media().then_some(BinaryObjectKind::ConverseMedia)
+        }
         ContentFamily::ResponsesInput => match (part_type, key) {
             (Some("input_image"), "image_url") => Some(BinaryObjectKind::ImageUrl),
             (Some("input_audio"), "input_audio") => Some(BinaryObjectKind::InputAudio),
@@ -3422,7 +3438,7 @@ fn count_content_part_object(family: ContentFamily, part: &serde_json::Map<Strin
         }
 
         if let (Some(kind), Some(obj)) = (
-            content_part_binary_kind(family, part_type, key, value),
+            content_part_binary_kind(family, part, key, value),
             value.as_object(),
         ) {
             return count_binary_object_members(
