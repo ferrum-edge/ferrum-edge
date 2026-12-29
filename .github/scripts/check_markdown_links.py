@@ -222,7 +222,7 @@ def iter_inline_links(content: str, source: Path) -> Iterable[LinkRef]:
 
 
 def table_cells(row: str) -> list[str]:
-    return row.replace("\\|", "").removeprefix("|").removesuffix("|").split("|")
+    return row.replace("\\|", "\\").removeprefix("|").removesuffix("|").split("|")
 
 
 def iter_table_row_errors(content: str, source: Path) -> Iterable[TableRowError]:
@@ -444,6 +444,7 @@ def run_self_test(root: Path = REPO_ROOT) -> None:
     row_cases: tuple[tuple[str, str, list[int]], ...] = (
         ("split row", split, [3]),
         ("escaped pipe", "| `a\\|b` | escaped |\n", []),
+        ("escaped pipe in an extra cell", "| a | b | \\| |\n", [3]),
         ("empty extra cell", "| a | b | |\n", []),
         ("row after a one-cell row", "short\n" + split, [4]),
         ("block quote after the table", "> a | b | c\n" + split, []),
