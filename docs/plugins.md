@@ -6060,7 +6060,7 @@ The local name is admitted against the XML `NCName` grammar — the XML `Name` p
 
 **Unknown protobuf fields are rejected at every nesting level.** When `protobuf_reject_unknown_fields` is enabled, the strict-schema policy is applied to the decoded outer message *and* to every present nested, repeated, map-value, oneof, and extension message value, sharing the same bounded 32-level / 50000-message walk as the initialization check. (The reflection API reports only the fields the decoder could not place in one specific message, so an outer-message-only check would leave nested unknown fields unexamined.) The rejection carries a count only — never a field number, wire type, or payload byte. With the default (`false`), unknown fields are permitted at every level. Both directions — gRPC request bodies and gRPC responses — run the same walk.
 
-**Supported JSON Schema `format` values**: the `jsonschema` crate's format vocabulary for the configured draft, which includes `email`, `ipv4`, `ipv6`, `uri`, `uri-reference`, `date-time`, `date`, `time`, `hostname`, `json-pointer`, `regex`, and `uuid`.
+**Supported JSON Schema `format` values**: the `jsonschema` crate's format vocabulary for the configured draft, which includes `email`, `ipv4`, `ipv6`, `uri`, `uri-reference`, `date-time`, `date`, `time`, `hostname`, `json-pointer`, `regex`, and `uuid`. `uuid` is checked only under `draft2020-12`; under `draft7` it is an unknown format, so use a `pattern` instead.
 
 ### `openapi_validator`
 
