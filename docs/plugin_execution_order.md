@@ -1095,8 +1095,9 @@ CUSTOM check's `headersToDownstreamOnAllow` result, and `rate_limiting` uses it
 to publish the charged handshake's `x-ratelimit-*` headers (under
 `expose_headers`) and strip `x-ratelimit-identity`.
 
-Plugins that opt into `on_ws_disconnect` receive exactly one terminal callback
-after both relay directions finish, including clean closes, typed errors, drain
+Plugins that opt into `on_ws_disconnect` by returning `true` from
+`requires_ws_disconnect_hooks()` receive exactly one terminal callback after
+both relay directions finish, including clean closes, typed errors, drain
 timeouts, and upgrades that never establish frame flow. The disconnect-plugin
 list is cloned from the same request-generation snapshot that accepted the
 upgrade, so a configuration reload cannot mix plugin generations within a live

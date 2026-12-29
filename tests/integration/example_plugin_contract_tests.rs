@@ -274,3 +274,28 @@ fn guide_example_plugins_each_declare_never_response_body_production() {
         assert!(examples > 0, "{guide_name} has no plugin example to check");
     }
 }
+
+/// A hook behind a `requires_*_hooks()` flag compiles and is silently never
+/// called when the author does not learn about the flag from the guide.
+#[test]
+fn guide_names_every_hook_opt_in_flag_of_the_plugin_trait() {
+    let mut flags = Vec::new();
+    for declaration in TRAIT_SOURCE.split("    fn requires_").skip(1) {
+        let Some((name, _)) = declaration.split_once("(&self) -> bool") else {
+            continue;
+        };
+        if name.ends_with("_hook") || name.ends_with("_hooks") {
+            flags.push(format!("requires_{name}()"));
+        }
+    }
+    assert!(
+        flags.contains(&"requires_ws_disconnect_hooks()".to_string()),
+        "the trait scan must find the opt-in flags, found {flags:?}"
+    );
+    for flag in flags {
+        assert!(
+            CUSTOM_PLUGIN_GUIDE.contains(&flag),
+            "CUSTOM_PLUGINS.md must name {flag}"
+        );
+    }
+}

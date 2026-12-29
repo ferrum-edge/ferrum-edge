@@ -443,6 +443,7 @@ Every plugin implements the `Plugin` trait from `src/plugins/mod.rs`. All method
 | `on_ws_frame(proxy_id, connection_id, direction, &message)` | WebSocket frame | Close* | Inspect/transform per-frame WebSocket traffic |
 | `on_ws_reassembly_frames(proxy_id, connection_id, direction, fragment_frames)` | WebSocket physical fragments | Close** | Charge/observe the wire frames a fragmented message consumed before it reassembled |
 | `prepare_ws_frame_delivery(&message)` / `emit_ws_frame_delivery(...)` | After successful WS sink accept | — | Delivery-accurate observation (final post-guard message); default no-op |
+| `on_ws_disconnect(&ws_disconnect_ctx)` | WebSocket session end | No | Session logging and cleanup of per-connection state. Called once per accepted upgrade, after both relay directions finish. Opt in with `requires_ws_disconnect_hooks()`; without it the hook is never called. |
 
 \*`on_ws_frame` cannot return `PluginResult::Reject`. Instead, return `Some(Message::Close(...))` to close the connection in both directions. Return `None` for passthrough, or `Some(transformed_message)` to replace the frame. The first terminal Close from a priority-ordered admission/mutating hook is preserved: later mutating plugins are skipped for that frame (so they cannot charge budget or overwrite the Close), while observational hooks that return `true` from `observes_ws_frame_decisions()` still see the final Close. Delivery-accurate loggers should emit from `prepare_ws_frame_delivery` / `emit_ws_frame_delivery` (after the control-frame guard and successful sink accept), not from `on_ws_frame`, so cancelled/failed writes are not presented as delivered frames.
 
@@ -516,6 +517,7 @@ must not claim lossless shutdown merely because it uses a background task.
 |--------|-------|-------------|-------------|
 | `on_stream_connect(&mut stream_ctx)` | Connection established | Yes | Auth, authz, throttling, rate limiting for stream proxies |
 | `on_stream_disconnect(&stream_summary)` | Connection closed | No | Logging, metrics for stream proxies |
+| `on_udp_datagram(&datagram_ctx)` | Each UDP datagram, in both directions | Drops only | Datagram rate limiting or payload inspection. Returns `UdpDatagramVerdict::Forward` or `UdpDatagramVerdict::Drop`, not `PluginResult`. Opt in with `requires_udp_datagram_hooks()`; without it the hook is never called. |
 
 For TCP+TLS proxies, `on_stream_connect` runs **after** the frontend TLS handshake, so client cert data is available in `StreamConnectionContext`.
 
@@ -561,6 +563,11 @@ For TCP+TLS proxies, `on_stream_connect` runs **after** the frontend TLS handsha
 | `fn requires_ws_frame_hooks(&self) -> bool` | `false` | Set to `true` if your plugin implements `on_ws_frame()` or `on_ws_reassembly_frames()`. Pre-computed per proxy for zero overhead when unused. |
 | `fn requires_websocket_framing(&self) -> bool` | `requires_ws_frame_hooks() \|\| websocket_size_limits().is_some()` | Declares that the plugin needs the parsed WebSocket relay (it inspects, counts, or bounds WebSocket messages). This is the capability config admission checks for `websocket_permessage_deflate: passthrough`: a proxy where any effective plugin returns `true` is refused, because a negotiated `permessage-deflate` session is relayed as compressed raw bytes the plugin could never see. Admission constructs custom plugins with their configured `config` and asks this method, so return `true` whenever that config can make the plugin look at message bodies; a constructor error also refuses passthrough. |
 | `fn observes_ws_frame_decisions(&self) -> bool` | `false` | Set to `true` for observe-only frame hooks. After an earlier admission plugin returns a terminal Close, the shared relay still invokes observational hooks with that Close while skipping later mutating plugins. The relay always ignores an observational hook's return value. |
+| `fn requires_ws_disconnect_hooks(&self) -> bool` | `false` | Set to `true` if your plugin implements `on_ws_disconnect()`. |
+| `fn requires_udp_datagram_hooks(&self) -> bool` | `false` | Set to `true` if your plugin implements `on_udp_datagram()`. `supported_protocols()` must include `Udp`. |
+| `fn requires_stream_first_bytes(&self) -> bool` | `false` | Set to `true` if `on_stream_connect()` reads the opening client bytes of a plain or TLS-passthrough TCP connection from `StreamConnectionContext.first_bytes`. The gateway peeks at them without consuming them. `first_bytes` stays `None` when the client sends nothing in time; `first_bytes_kind` tells plaintext from encrypted bytes. |
+| `fn requires_stream_first_bytes_decrypted(&self) -> bool` | `false` | The same for the decrypted bytes on a TCP listener that terminates TLS. The gateway waits for the client to send data before it runs `on_stream_connect()`, and kernel TLS is not used for the connection, so set it only when the plugin reads the bytes. |
+| `fn stream_first_bytes_min_len(&self) -> usize` | `0` | How many opening bytes the plugin needs before it can decide. The gateway keeps peeking until it has that many or the wait times out. `0` accepts the first readable chunk. Used only when `requires_stream_first_bytes()` is `true`. |
 | `fn warmup_hostnames(&self) -> Vec<String>` | `[]` | Hostnames your plugin connects to (for DNS pre-warming at startup). |
 | `fn tracked_keys_count(&self) -> Option<usize>` | `None` | Number of tracked rate-limit keys (for admin API diagnostics). |
 
@@ -1895,6 +1902,9 @@ Use the gateway's test infrastructure in `tests/` to create end-to-end tests wit
 - [ ] Streaming response plugins declare `requires_response_stream_hooks()` and return a bounded, state-owning `ResponseStreamInspector`
 - [ ] A plugin that relabels response `Content-Type` declares `may_modify_response_content_type()` with the same conditions as `after_proxy()`
 - [ ] `requires_ws_frame_hooks()` returns `true` if it implements `on_ws_frame()` or `on_ws_reassembly_frames()`
+- [ ] `requires_ws_disconnect_hooks()` returns `true` if it implements `on_ws_disconnect()`
+- [ ] `requires_udp_datagram_hooks()` returns `true` if it implements `on_udp_datagram()`
+- [ ] `requires_stream_first_bytes()` or `requires_stream_first_bytes_decrypted()` returns `true` if `on_stream_connect()` reads `first_bytes`
 - [ ] Any plugin that inspects, counts, or bounds WebSocket messages reports `requires_websocket_framing() == true` (the default derives it from the two WebSocket capabilities above), so `websocket_permessage_deflate: passthrough` is refused on its proxies
 - [ ] Per-frame budget plugins implement `on_ws_reassembly_frames()` too, or a peer can fragment-flood past them
 - [ ] Mutating `on_ws_frame` hooks treat an inbound `Message::Close` as already-final (no budget charge / no replacement) unless they intentionally observe-only via `observes_ws_frame_decisions()`
