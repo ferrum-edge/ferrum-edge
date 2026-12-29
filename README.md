@@ -545,7 +545,7 @@ See [`comparison/README.md`](comparison/README.md) and [`comparison/run_comparis
 | Issue | Solution |
 |---|---|
 | `FERRUM_MODE is not set` | Set `FERRUM_MODE` (or pass `--mode`). File mode is inferred only when a spec path is available; see [docs/cli.md](docs/cli.md) |
-| `route conflict(s) found` | The log lines above the summary name the conflicting proxies. Change the `hosts`, `listen_path`, or `listen_port` of one of each pair; see [docs/routing.md](docs/routing.md) |
+| `route conflict(s) found` | The log lines above the summary give the kind of each conflict, without proxy IDs or paths. Find the pair in your configuration and change the `hosts`, `listen_path`, or `listen_port` of one of them; see [docs/routing.md](docs/routing.md) |
 | Startup fails with a database error | Verify `FERRUM_DB_TYPE` and `FERRUM_DB_URL` |
 | `401 on Admin API` | Check JWT is signed with `FERRUM_ADMIN_JWT_SECRET` |
 | `404 on proxy request` | Verify request path matches a configured `listen_path` |

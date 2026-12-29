@@ -234,7 +234,7 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 - **jemalloc** memory allocator (Linux/macOS) for reduced fragmentation at scale
 - **Exclusive multi-accept** — N parallel accept loops per proxy port on duplicated fds of one exclusive listen socket (auto-detects CPU cores via `FERRUM_ACCEPT_THREADS`). A second process cannot bind the same TCP proxy address/port; `SO_REUSEPORT` is never used for this fan-out
 - Configurable TCP listen backlog (default 2048) for burst absorption
-- Connection limit (`FERRUM_MAX_CONNECTIONS`, default 100k): connections over the limit are closed immediately, not queued, and the overload manager closes new ones from 95% of the limit by default
+- Connection limit (`FERRUM_MAX_CONNECTIONS`, default 100k): connections over the limit are closed, not queued: at once by each HTTP/HTTPS listener, and across the process by sampled pressure; see [infrastructure sizing](docs/infrastructure_sizing.md#connection-limits)
 - Server-side HTTP/2 `max_concurrent_streams` (default 1000) to bound per-connection resource usage
 - Configurable tokio worker and blocking thread counts with auto-detection
 - **CPU-scaled DashMap shard counts** for hot pool/cache maps — connection pools (HTTP/H2/gRPC/H3), DNS cache, per-IP request counters, and router prefix/regex caches all size their internal shard arrays to `next_power_of_two(max(64, num_cpus * 16))` (`FERRUM_POOL_SHARD_AMOUNT=0` auto, or operator-set). The DashMap default of `4 * num_cpus` shards starves on writes at high cardinality (1K+ unique pool keys, distinct client IPs); larger shard counts give concurrent inserts/removals enough independent locks to actually parallelise
