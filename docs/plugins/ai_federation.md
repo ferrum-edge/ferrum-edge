@@ -101,6 +101,40 @@ Transport fallback is replay-safe by default. DNS, connect, and TLS failures pro
 
 **Buffered provider errors use a fixed envelope.** On the buffered path a provider non-2xx response body is never relayed to the client. Whether the status is final or a fallback-eligible status on the last attempt, the client receives `{"error":{"message":"Upstream provider returned status <N>","type":"upstream_error","param":null,"code":"upstream_error"}}` with the provider's real status and the bounded safe provider headers (`Retry-After`, request IDs, rate-limit fields). The provider's own machine-readable error (`context_length_exceeded`, `insufficient_quota`, an Anthropic `invalid_request_error` detail, a Bedrock `ValidationException` message) is deliberately discarded, because provider error bodies can echo request content or internal detail. Clients that branch on `error.code` should branch on the HTTP status (and `Retry-After`) instead behind buffered federation. A claimed stream differs: its non-2xx response is relayed as the provider's own error envelope.
 
+**Error codes.** Every error that the plugin writes itself has the OpenAI shape `{"error":{"message","type","param","code"}}`. "Stream" means a request claimed by the `streaming` block.
+
+| Status | `error.code` | Meaning |
+| --- | --- | --- |
+| `400` | `missing_request_body` | There is no final UTF-8 body to route. |
+| `400` | `invalid_json` | The body is not valid JSON. |
+| `400` | `missing_model` | The body has no `model`. For a stream also: `model` is empty or not a string. |
+| `400` | `invalid_model` | `model` is not a string, is too long, or has a character that is not allowed. For `google_gemini`, `google_vertex`, and `aws_bedrock` the model is part of the URL, so after `model_mapping` it may have only letters, digits, `.`, `_`, `-`, and `:`. |
+| `400` | `invalid_request` | The messages, tools, or another checked field have a wrong shape. |
+| `400` | `provider_translation_failed` | No provider was called, because the request cannot be translated for it or its `multimodal_mode` refuses the content. |
+| `400` | `model_policy_violation` | Stream: the final body is ambiguous, for example because of a duplicate member name, or a later plugin changed it so that it no longer fits the selected model. |
+| `400` | `multimodal_policy_violation` | Stream: the final body has content that the `multimodal_mode` of the selected provider refuses. |
+| `404` | `model_not_found` | No provider matches the model. |
+| `500` | `provider_policy_violation` | Stream: the selected provider or its destination changed after the selection. |
+| `501` | `streaming_not_supported` | The request has `"stream": true`, but the plugin did not claim it, for example because `streaming` is not enabled. |
+| `501` | `streaming_provider_representation_unsupported` | No matching provider can stream: its native stream is not in the OpenAI format. |
+| `501` | `streaming_provider_auth_unsupported` | No matching provider can stream: it needs request signing or an OAuth2 token. |
+| `501` | `streaming_provider_endpoint_unsupported` | No matching provider can stream: its endpoint cannot be used as a streaming destination. |
+| `502` | `provider_request_failed` | The call failed before the provider received the request. |
+| `502` | `ambiguous_provider_outcome` | The call failed after the provider may have received it. A retry can run the model twice. |
+| `502` | `provider_response_too_large` | The provider response, or its normalized form, is over `max_response_body_bytes`. |
+| `502` | `response_normalization_failed` | The provider answered `2xx` with a body that does not have its documented shape. |
+| `502` | `response_serialization_failed` | The normalized response could not be written. |
+| `502` | `unsupported_content_type` | Stream: the provider answered `2xx` without an event stream. |
+| `502` | `unsupported_content_encoding` | Stream: the provider answered `2xx` with a compressed stream. |
+| `502` | `provider_error` | No matching provider could serve the request, and no other code applies. |
+| `503` | `provider_circuit_open` | The circuit of the selected provider is open and `fallback_enabled` is `false`, or no matching provider could be called because of open circuits. |
+| `503` | `provider_concurrency_exhausted` | `max_concurrent_requests` requests are already being served. |
+| The provider's status | `upstream_error` | A provider that is called without streaming answered with a status other than `2xx`. |
+
+When several providers were called and all failed, the client gets the error of the last one. `fail_on_missing_model: false` passes a request on instead of answering `missing_request_body`, `invalid_json`, `missing_model`, or an `invalid_model` for a `model` that is not a string; `fail_on_no_matching_provider: false` does the same for `model_not_found`.
+
+A stream that fails after it has started keeps its status. It ends with one `event: error` whose `error.code` is `provider_stream_failed`, and no `data: [DONE]` follows.
+
 **Generation-control support matrix.** OpenAI-compatible providers and Cohere receive the client body unchanged, so every OpenAI field reaches them (and the provider validates it). The translating adapters build the native request from an explicit field set, so every other semantic control is either mapped or refused — never silently dropped:
 
 | OpenAI field | `google_gemini` / `google_vertex` | `anthropic` | `aws_bedrock` |
