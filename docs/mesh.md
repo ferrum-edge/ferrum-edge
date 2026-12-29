@@ -6192,6 +6192,8 @@ rules:
 
 If the gateway runs in a different trust boundary from `istio-system` and cannot easily grant cross-namespace ConfigMap access, set `FERRUM_K8S_WATCH_MESH_CONFIG=false`. Telemetry name-only provider references then resolve as unknown (with an operator-visible warning), but inline-provider Telemetry continues to work.
 
+With the watch disabled, every `AuthorizationPolicy` with `action: CUSTOM` is also rejected at translation, because its external authorization provider cannot be resolved. A rejected CUSTOM policy denies all requests in its scope (see "Provider resolution is root-namespace only" above), so do not disable the watch in a cluster that uses CUSTOM policies.
+
 ### Locality-Aware Load Balancing
 
 Ferrum consumes Istio-style `WorkloadEntry.locality` and auto-discovered Pod locality in `region/zone/subzone` form. Mesh slice application projects the selected source workload locality onto generated upstreams and projects target workload locality onto each upstream target. Projection requires consensus among label-compatible same-SPIFFE local candidates: when those siblings disagree on locality, `source_locality` is left unset and locality-first preference is off for that slice (fail closed), rather than picking an ordering-dependent sibling. The load balancer then prefers healthy targets in this order: exact `region/zone/subzone`, same `region/zone`, same `region`, then the ordinary upstream candidate set. If every target in a preferred tier is unhealthy, selection falls through to the next tier without widening across unhealthy targets.
