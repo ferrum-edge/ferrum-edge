@@ -812,3 +812,27 @@ fn svid_expiry_alert_defaults_fit_one_hour_svids() {
         assert_eq!(threshold(panel, "orange"), Some(critical), "{panel}");
     }
 }
+
+/// The control plane does not resend an unchanged slice, so on a quiet mesh the
+/// freshness gauge moves only when the config stream is renewed.
+#[test]
+fn stale_config_alert_default_outlasts_the_config_stream() {
+    let stale = default_alert_seconds("cpStaleConfigSeconds");
+    let lifetime = ferrum_edge::grpc::auth::DEFAULT_GRPC_MAX_STREAM_LIFETIME_SECONDS;
+    assert!(
+        stale > lifetime,
+        "cpStaleConfigSeconds={stale} fires on a healthy quiet mesh: a config stream lives {lifetime}s"
+    );
+
+    let panels = dashboard_panels("mesh-overview.json");
+    let freshness = panels
+        .iter()
+        .find(|panel| {
+            panel["targets"][0]["expr"].as_str().is_some_and(|expr| {
+                expr.contains("ferrum_mesh_config_last_received_timestamp_seconds")
+            })
+        })
+        .expect("mesh-overview must chart config freshness");
+    assert_eq!(threshold(freshness, "red"), Some(stale), "{freshness}");
+    assert_eq!(threshold(freshness, "yellow"), None, "{freshness}");
+}

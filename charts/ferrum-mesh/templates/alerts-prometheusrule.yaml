@@ -72,7 +72,7 @@ spec:
             severity: warning
           annotations:
             summary: Ferrum mesh data plane has stale control-plane config
-            description: "No fresh mesh config has been observed within the configured freshness window. Data plane {{ "{{ $labels.instance }}" }} namespace {{ "{{ $labels.namespace }}" }}. This alert is silent (no-data) until a scraped data plane emits ferrum_mesh_config_last_received_timestamp_seconds — it does not fire when that optional mesh series has never been scraped."
+            description: "Data plane {{ "{{ $labels.instance }}" }} namespace {{ "{{ $labels.namespace }}" }} has installed no mesh config for {{ "{{ $value }}" }}s and keeps serving the last one. A connected data plane installs its config again at least once per config stream lifetime, so it has probably lost its control plane or refuses what it receives: check config_stream on the authenticated /health. This alert is silent (no-data) until a scraped data plane emits ferrum_mesh_config_last_received_timestamp_seconds — it does not fire when that optional mesh series has never been scraped."
     - name: ferrum.mesh.security
       rules:
         - alert: FerrumMeshMtlsHandshakeFailureSpike

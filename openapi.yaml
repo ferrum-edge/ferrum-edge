@@ -4574,7 +4574,10 @@ paths:
                           `now - last_received_at` in seconds. Omitted
                           when `last_received_at` is absent. A slice
                           installed in the future (clock skew) clamps to
-                          zero rather than wrapping around.
+                          zero rather than wrapping around. The control
+                          plane does not resend an unchanged slice, so a
+                          large value is normal up to the config stream
+                          lifetime.
                       version:
                         type: string
                         description: |

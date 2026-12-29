@@ -763,7 +763,12 @@ observability:
     # Default 600s (10m) is comfortably below the half-life rotation point for
     # SPIRE's default 1h workload SVID TTL.
     svidExpiringCriticalSeconds: 600
-    cpStaleConfigSeconds: 300
+    # Warning alert when a data plane has installed no mesh slice for this long,
+    # for 10 minutes. The control plane does not resend an unchanged slice, so on
+    # a quiet mesh the age grows until the config stream is renewed. Keep this
+    # above FERRUM_CP_GRPC_MAX_STREAM_LIFETIME_SECONDS (default 3600), or the
+    # alert fires on a healthy mesh whose configuration does not change.
+    cpStaleConfigSeconds: 5400
     policyDenyRatePerSecond: 1
     mtlsHandshakeFailureRatePerSecond: 0
     injectorFailureRatePerSecond: 0

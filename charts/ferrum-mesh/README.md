@@ -428,7 +428,10 @@ credential (`observability.metrics.allowedCidrs` or
 `bearerToken.existingSecret.name`). Inline `bearerToken.value` wires pod env
 only. Optional Prometheus Operator CRDs stay gated on `observability.enabled`.
 `FerrumMeshControlPlaneConfigStale` does not use `absent()` — it is silent
-no-data until a scraped data plane emits the freshness timestamp.
+no-data until a scraped data plane emits the freshness timestamp. Keep
+`observability.alerts.cpStaleConfigSeconds` (default `5400`) above
+`FERRUM_CP_GRPC_MAX_STREAM_LIFETIME_SECONDS` (default `3600`): an unchanged slice
+is installed again only when the config stream is renewed.
 
 Scraping alone does not record mesh request traffic. The mesh request, latency
 and mTLS families behind the bundled dashboards and the policy-deny alert are
