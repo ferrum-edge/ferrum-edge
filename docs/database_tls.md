@@ -86,6 +86,11 @@ last value of a parameter wins. They read these TLS parameters:
 | CA certificate | `sslrootcert`, `ssl-root-cert`, `ssl-ca` | `ssl-ca`, `sslca` |
 | Client certificate | `sslcert`, `ssl-cert` | `ssl-cert`, `sslcert` |
 | Client key | `sslkey`, `ssl-key` | `ssl-key`, `sslkey` |
+| Server name for SNI and the hostname check | none | `tls-sni-servername` |
+
+`tls-sni-servername` replaces the URL host in the TLS handshake. Use it with
+`verify-full` when the URL reaches MySQL through a proxy, a tunnel or an IP
+address and the certificate carries another name.
 
 A driver skips a name it does not know. For a TLS parameter that would leave the
 connection without the setting the URL asks for, so startup and
