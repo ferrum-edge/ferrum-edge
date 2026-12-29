@@ -3925,7 +3925,7 @@ pub struct EnvConfig {
     ///          ECDHE-ECDSA-CHACHA20-POLY1305, ECDHE-RSA-CHACHA20-POLY1305,
     ///          ECDHE-ECDSA-AES256-GCM-SHA384, ECDHE-RSA-AES256-GCM-SHA384
     pub tls_cipher_suites: Option<String>,
-    /// Prefer server cipher order for TLS 1.2 (default: true)
+    /// Prefer server cipher order for TLS 1.2 and 1.3 (default: true)
     pub tls_prefer_server_cipher_order: bool,
     /// Comma-separated ECDH curves/groups: X25519, secp256r1, secp384r1 (default: "X25519,secp256r1")
     pub tls_curves: Option<String>,
