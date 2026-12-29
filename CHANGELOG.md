@@ -55,7 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrum-mesh` chart: `observability.alerts.certExpiringSeconds` defaults to `1200` (was `604800`)
   and the alert waits 5 minutes (was 15). The old default fired all the time with 1-hour SVIDs. If
   your SVIDs live longer, set a higher value: the new default warns only about 15 minutes before
-  expiry. The certificate dashboard uses the same limits (#8353).
+  expiry. The certificate dashboard shows the default limits and does not follow the setting: if you
+  change it, edit the dashboard too (#8353).
 - `ferrum-mesh` chart: `FerrumMeshControlPlaneConfigStale` fires when a data plane has had no
   connected config stream for `observability.alerts.cpStaleConfigSeconds`. Before, it fired on the
   age of the last slice, also on a healthy mesh whose configuration did not change. The default
@@ -93,6 +94,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ai_federation`, `ai_stream_router`: values that cannot change the answer are accepted for
   translated providers: `verbosity: "medium"`, `functions: []`, `function_call: "none"`, strict
   tools with `tool_choice: "none"`, and any `prediction`. `ai_federation` refused them (#8440).
+- The payload benchmark, `tests/performance/payload_size/run_payload_test.sh`, prints one JSON
+  document, `{"results":[...]}`, on stdout with `--json` and sends tables and progress to stderr.
+  It ignored the flag before. A run that fails because a measurement is missing prints the document
+  too. With and without the flag, a report that is not a JSON object, or that holds a non-finite
+  number, is replaced by one with `"valid": false` (#8350).
+- The Markdown check that CI requires also refuses a table row with text in more cells than its
+  header, because GitHub hides that text. Write a literal `|` inside a cell as `\|` (#8314).
 
 ### Fixed
 
