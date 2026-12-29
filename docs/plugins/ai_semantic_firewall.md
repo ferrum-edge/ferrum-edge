@@ -303,9 +303,36 @@ builtins:
 
 `examples_mode: append` keeps Ferrum's default examples and adds customer examples to the same built-in rule ID and pack metadata. `examples_mode: replace` uses only the supplied semantic examples for that pack. Built-in lexical fast paths remain active while a built-in pack is enabled; disable the pack and use `custom_rules` when the goal is a fully customer-owned rule.
 
-**Metadata keys:** `ai_semantic_firewall.enabled`, `.mode`, `.direction`, `.decision`, `.action`, `.rule_ids`, `.rule_packs`, `.max_score`, `.max_severity`, `.segment_kinds`, `.matcher_type`, and `.snippet_hashes`. Dry-run decisions also emit `.would_action`; provider failures emit `.provider_error`. When the plugin inspects **both** directions in the same transaction (request and response inspection both active with applicable rules), the per-decision keys are scoped by direction — `ai_semantic_firewall.request.*` and `ai_semantic_firewall.response.*` — so the response pass does not overwrite the request-side audit record; only `.enabled` and `.mode` stay unscoped. Single-direction configurations keep the unscoped `ai_semantic_firewall.*` keys. When **several** firewall instances run in one transaction (a global and a proxy-scoped one), a later instance **merges** into an earlier instance's record instead of overwriting it: the most severe decision wins (reject > warn > allow), the rule/pack/kind/path/hash lists are unioned, `max_score` and `max_severity` keep the maximum, and the first `provider_error` is kept — so a clean sibling cannot erase a warn. An instance re-deciding its own record (the final-body pass after a transform) still replaces it. The `.response_inspection_skipped=streaming` marker for `stream: true` requests is written from the request path when request-side inspection or an explicit streaming policy (`skip`, `reject`, `buffer`, or `inspect`) makes the request body available. The embedding provider round-trip time is added to `ctx.plugin_http_call_ns` and surfaces as `latency_plugin_external_io_ms` in transaction logs.
+**Metadata keys:** `ai_semantic_firewall.enabled`, `.mode`, `.direction`, `.decision`, `.action`, `.rule_ids`, `.rule_packs`, `.rule_descriptions`, `.match_directions`, `.max_score`, `.max_severity`, `.segment_kinds`, `.roles`, `.json_paths`, `.matcher_type`, and `.snippet_hashes`. The lists are comma-separated. Dry-run decisions also emit `.would_action`; provider failures emit `.provider_error`. When the plugin inspects **both** directions in the same transaction (request and response inspection both active with applicable rules), the per-decision keys are scoped by direction — `ai_semantic_firewall.request.*` and `ai_semantic_firewall.response.*` — so the response pass does not overwrite the request-side audit record; only `.enabled` and `.mode` stay unscoped. Single-direction configurations keep the unscoped `ai_semantic_firewall.*` keys. When **several** firewall instances run in one transaction (a global and a proxy-scoped one), a later instance **merges** into an earlier instance's record instead of overwriting it: the most severe decision wins (reject > warn > allow), the rule/pack/kind/path/hash lists are unioned, `max_score` and `max_severity` keep the maximum, and the first `provider_error` is kept — so a clean sibling cannot erase a warn. An instance re-deciding its own record (the final-body pass after a transform) still replaces it. The `.response_inspection_skipped=streaming` marker for `stream: true` requests is written from the request path when request-side inspection or an explicit streaming policy (`skip`, `reject`, `buffer`, or `inspect`) makes the request body available. The embedding provider round-trip time is added to `ctx.plugin_http_call_ns` and surfaces as `latency_plugin_external_io_ms` in transaction logs.
 
 Final-request decisions survive the buffered HTTP/1.1 and HTTP/2 hook-context handback, so a later response-only sibling also merges against the final request verdict. A transformed request replaces that instance's earlier verdict while preserving sibling records; native HTTP/3 keeps these records directly on the live request context.
+
+**Marker values.** The markers tell you whether a call was inspected at all. `.uninspectable_body` is scoped by direction like the per-decision keys above (`ai_semantic_firewall.request.uninspectable_body`); the other two are never scoped.
+
+| Key | Value | Meaning |
+|---|---|---|
+| `ai_semantic_firewall.response_inspection` | `streaming_buffered` | The request declares a stream, and `streaming_response: buffer` collects the response to inspect it whole |
+| | `streaming_windowed` | The request declares a stream, and `streaming_response: inspect` inspects the response window by window |
+| | `streaming_uninspectable` | A buffered stream could not be read or held no text to inspect; `.uninspectable_body` is `streaming_body` |
+| `ai_semantic_firewall.response_inspection_skipped` | `streaming` | The request declares a stream, and a streamed response passes uninspected (`streaming_response: skip`, or `reject` in `dry_run`) |
+| | `streaming_rejected` | `streaming_response: reject` refused the request with `400`, so there is no response to inspect |
+
+`.uninspectable_body` says why a body could not be inspected. `on_error` and `fail_on_uninspectable_body` decide what happens to the call:
+
+| Reason | Body | Meaning |
+|---|---|---|
+| `ambiguous_json` | Request, response | A member name occurs twice. In a request also a member name in another letter case, or a template argument that replaces a member |
+| `body_too_large` | Request, response | The body is above the 10 MiB inspection ceiling |
+| `empty_body` | Request, response | The body is empty |
+| `encoded_body` | Request, response | The body still has a `Content-Encoding`, or could not be decoded within the limits |
+| `malformed_json` | Request, response | The body does not parse as JSON |
+| `missing_buffered_body` | Request | The body was not available to the plugin |
+| `no_extractable_content` | Request, response | The body looks like an AI body, or the instance has `allow_topics` and this is a request, but no active extraction path finds text in it |
+| `non_utf8_body` | Request | The body is not UTF-8 |
+| `streaming_body` | Response | A buffered stream could not be read completely, or held no text to inspect |
+| `too_many_segments` | Request, response | The body yields more than 1024 text segments |
+| `transformed_body_not_inspectable` | Request, response | The body was inspected before, and no text to inspect is left after a later transform |
+| `unsupported_charset` | Request | `Content-Type` declares a `charset` other than UTF-8 |
 
 **Basic protection:**
 
