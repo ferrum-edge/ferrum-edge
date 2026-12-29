@@ -1293,9 +1293,8 @@ pub(crate) struct BridgeRebuildContext {
 /// JSON-RPC envelope an earlier transform changed.
 #[derive(Debug)]
 pub(crate) enum BridgeTransformOutcome {
-    /// Only the tool's JSON body changed (for example a prompt-guard
-    /// redaction): the REST body rebuilt from the transformed envelope, whose
-    /// arguments were validated again.
+    /// Only the tool's JSON body changed: the REST body rebuilt from the
+    /// transformed envelope.
     Rebuilt(Vec<u8>),
     /// The transformed envelope no longer describes the admitted call. The
     /// final request-body hook refuses the request with this reason.

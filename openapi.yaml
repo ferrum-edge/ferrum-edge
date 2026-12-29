@@ -43482,9 +43482,9 @@ components:
                 (result.isError true with array content) and upstream JSON-RPC
                 errors are preserved; non-boolean or bare isError values,
                 event-stream, and non-JSON tool results fail closed.
-                The response headers are checked before the body is validated:
-                an upstream answer that is encoded (a Content-Encoding other
-                than identity), or whose Content-Length is missing, not a
+                For a tool with an outputSchema, the response headers are
+                checked before the body is validated: an upstream answer that is
+                encoded (a Content-Encoding other than identity), or whose Content-Length is missing, not a
                 number, or above max_upstream_response_bytes, is refused with
                 HTTP 200 and JSON-RPC -32012, tool errors and JSON-RPC errors
                 included. An upstream that answers with chunked
