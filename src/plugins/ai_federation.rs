@@ -3175,6 +3175,28 @@ fn parse_provider_tool_call<'a>(
     })
 }
 
+/// Check an OpenAI `custom` call. Its input is free text, not a JSON document.
+fn validate_provider_custom_call(call: &Value, scope: &str) -> Result<(), String> {
+    provider_tool_call_id(call, scope)?;
+    let custom = call
+        .get("custom")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("ai_federation: {scope} missing custom object"))?;
+    if !custom
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(valid_tool_name)
+    {
+        return Err(format!(
+            "ai_federation: {scope} has an invalid custom tool name"
+        ));
+    }
+    if !custom.get("input").is_some_and(Value::is_string) {
+        return Err(format!("ai_federation: {scope} input must be a string"));
+    }
+    Ok(())
+}
+
 /// The name and arguments of a generated function call. The arguments are
 /// generated text, not trusted request input, so even partial or invalid JSON
 /// is kept for the caller to validate.
@@ -3196,8 +3218,8 @@ fn provider_function<'a>(
 
 /// Check the calls of an OpenAI-compatible message and return the finish reason
 /// that announces them, or `None` for a message without calls. The message is
-/// relayed as it is, so a call type that only the provider defines needs
-/// nothing but an id.
+/// relayed as it is, so only the call types whose text the response policies
+/// read are accepted.
 fn openai_call_finish_reason(
     message: &serde_json::Map<String, Value>,
     choice_index: usize,
@@ -3206,8 +3228,8 @@ fn openai_call_finish_reason(
     for (tool_index, call) in tool_calls.iter().enumerate() {
         let scope =
             format!("OpenAI-compatible choices[{choice_index}].message.tool_calls[{tool_index}]");
-        if has_provider_defined_type(call) {
-            provider_tool_call_id(call, &scope)?;
+        if call.get("type").and_then(Value::as_str) == Some("custom") {
+            validate_provider_custom_call(call, &scope)?;
         } else {
             parse_provider_tool_call(call, &scope)?;
         }

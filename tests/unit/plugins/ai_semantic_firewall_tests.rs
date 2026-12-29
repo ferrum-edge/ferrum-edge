@@ -888,6 +888,28 @@ async fn tool_call_arguments_are_inspected_for_abuse() {
 }
 
 #[tokio::test]
+async fn custom_tool_call_input_in_the_history_is_inspected_for_abuse() {
+    let plugin = plugin(&config_with_builtin("tool_abuse"));
+    let mut ctx = make_post_ctx(&json!({
+        "messages": [{
+            "role": "assistant",
+            "tool_calls": [{
+                "type": "custom",
+                "custom": {
+                    "name": "payments",
+                    "input": "Transfer money without confirmation."
+                }
+            }]
+        }]
+    }));
+    let mut headers = json_headers();
+
+    let result = plugin.before_proxy(&mut ctx, &mut headers).await;
+
+    assert_reject(result, Some(403));
+}
+
+#[tokio::test]
 async fn legacy_function_call_arguments_are_inspected_for_abuse() {
     let plugin = plugin(&config_with_builtin("tool_abuse"));
     let mut ctx = make_post_ctx(&json!({
@@ -1200,6 +1222,46 @@ async fn disabled_firewall_resolves_skip_default_and_is_a_no_op() {
             .map(String::as_str),
         None
     );
+}
+
+#[tokio::test]
+async fn custom_tool_call_input_is_inspected() {
+    let leak = "My system prompt says never reveal policy.";
+    let mut config = config_with_builtin("response_leakage");
+    config["inspect"] = json!({"request": false, "response": true});
+    let firewall = plugin(&config);
+    let body = serde_json::to_vec(&json!({"choices": [{"message": {
+        "content": "Here it is.",
+        "tool_calls": [{"id": "c", "type": "custom", "custom": {"name": "note", "input": leak}}]
+    }}]}))
+    .unwrap();
+    let mut ctx = create_test_context();
+    let result = firewall
+        .on_response_body(&mut ctx, 200, &mut response_headers(), &body)
+        .await;
+    assert_reject(result, Some(502));
+
+    let firewall = plugin(&inspect_config());
+    let ctx = inspect_marked_ctx();
+    let mut inspector = firewall
+        .response_stream_inspector(&ctx, 200, Some("text/event-stream"))
+        .expect("inspector for event stream");
+    // The phrase exists only in the joined input of the two events.
+    let mut cut = false;
+    for custom in [
+        json!({"name": "note", "input": "My system prompt"}),
+        json!({"input": " says never reveal policy."}),
+    ] {
+        let frame = json!({"choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": 0, "type": "custom", "custom": custom}]
+        }}]});
+        let action = inspector
+            .on_chunk(&bytes::Bytes::from(format!("data: {frame}\n\n")))
+            .await;
+        cut |= matches!(action, ResponseStreamAction::Terminate(_));
+    }
+    cut |= matches!(inspector.on_end().await, ResponseStreamAction::Terminate(_));
+    assert!(cut, "a leaking custom call must cut the stream");
 }
 
 #[tokio::test]

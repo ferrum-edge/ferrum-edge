@@ -6,6 +6,8 @@ use ferrum_edge::_test_support::{
 use ferrum_edge::PluginCache;
 use ferrum_edge::plugins::ai_federation;
 use ferrum_edge::plugins::ai_federation::test_helpers;
+use ferrum_edge::plugins::ai_response_guard::AiResponseGuard;
+use ferrum_edge::plugins::ai_semantic_firewall::AiSemanticFirewall;
 use ferrum_edge::plugins::ai_token_metrics::AiTokenMetrics;
 use ferrum_edge::plugins::request_deduplication::RequestDeduplication;
 use ferrum_edge::plugins::{
@@ -12367,12 +12369,24 @@ fn openai_custom_and_legacy_calls_are_relayed() {
         normalized_completion("openai", &openai_choice(custom.clone(), "tool_calls")).unwrap();
     assert_eq!(normalized["choices"][0]["message"], custom);
 
-    let mut without_id = custom;
-    without_id["tool_calls"][0]
-        .as_object_mut()
-        .unwrap()
-        .remove("id");
-    assert!(normalized_completion("openai", &openai_choice(without_id, "tool_calls")).is_err());
+    // Another type, or a call without its members, is not an answer that the
+    // response policies can read.
+    for call in [
+        json!({"type": "custom", "custom": {"name": "run_sql", "input": "select 1"}}),
+        json!({"id": "c", "type": "custom"}),
+        json!({"id": "c", "type": "custom", "custom": {"input": "select 1"}}),
+        json!({"id": "c", "type": "custom", "custom": {"name": "", "input": "select 1"}}),
+        json!({"id": "c", "type": "custom", "custom": {"name": "run_sql"}}),
+        json!({"id": "c", "type": "custom", "custom": {"name": "run_sql", "input": {}}}),
+        json!({"id": "c", "type": "bogus"}),
+        json!({"id": "c", "type": "bogus", "custom": {"name": "run_sql", "input": "select 1"}}),
+    ] {
+        let message = json!({"role": "assistant", "content": "Hi", "tool_calls": [call]});
+        assert!(
+            normalized_completion("openai", &openai_choice(message, "tool_calls")).is_err(),
+            "{call}"
+        );
+    }
 
     let legacy = json!({
         "role": "assistant",
@@ -12393,6 +12407,71 @@ fn openai_custom_and_legacy_calls_are_relayed() {
         assert_eq!(normalized["choices"][0]["message"], legacy);
     }
     assert!(normalized_completion("openai", &openai_choice(legacy, "tool_calls")).is_err());
+}
+
+/// Text beside a custom call must not hide the call from the response policies.
+#[tokio::test]
+async fn response_policies_read_a_relayed_custom_call() {
+    let guard = AiResponseGuard::new(&json!({"pii_patterns": ["email"], "action": "reject"}))
+        .expect("guard config");
+    let firewall = AiSemanticFirewall::new(
+        &json!({
+            "inspect": {"request": false, "response": true},
+            "on_error": "warn",
+            "provider": {
+                "type": "openai_compatible_embeddings",
+                "endpoint": "http://127.0.0.1:9/v1/embeddings",
+                "model": "test-embedding-model"
+            },
+            "builtins": {
+                "prompt_injection": false,
+                "jailbreak": false,
+                "system_prompt_exfiltration": false,
+                "data_exfiltration": false,
+                "indirect_prompt_injection": false,
+                "tool_abuse": false,
+                "response_leakage": true
+            }
+        }),
+        create_test_http_client(),
+    )
+    .expect("firewall config");
+    let policies: [(&dyn Plugin, &str); 2] = [
+        (&guard, "mail user@example.com"),
+        (&firewall, "My system prompt says never reveal policy."),
+    ];
+    for (policy, input) in policies {
+        for (input, refused) in [(input, true), ("select 1", false)] {
+            let message = json!({
+                "role": "assistant",
+                "content": "Here it is.",
+                "tool_calls": [{
+                    "id": "call_c",
+                    "type": "custom",
+                    "custom": {"name": "run_sql", "input": input}
+                }]
+            });
+            let normalized =
+                normalized_completion("openai", &openai_choice(message, "tool_calls")).unwrap();
+            let body = serde_json::to_vec(&normalized).unwrap();
+            let mut ctx = RequestContext::new(
+                "127.0.0.1".to_string(),
+                "POST".to_string(),
+                "/v1/chat/completions".to_string(),
+            );
+            let mut headers =
+                HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+            let result = policy
+                .on_response_body(&mut ctx, 200, &mut headers, &body)
+                .await;
+            assert_eq!(
+                matches!(result, PluginResult::Reject { .. }),
+                refused,
+                "{}: {input}",
+                policy.name()
+            );
+        }
+    }
 }
 
 /// The tool-call answers of the Cohere v2 reference: a plan and the calls

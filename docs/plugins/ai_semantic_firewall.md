@@ -150,7 +150,7 @@ Request paths:
 |---|---|
 | `$.messages[*].content` | OpenAI chat content, and — because content-block arrays are recursed — Anthropic Messages and Bedrock Converse `messages[].content[].text`, plus the documents, search results, and tool results attached to a message (see [Attached and tool text](../plugins.md#attached-and-tool-text)) |
 | `$.messages[*].function_call.name`, `$.messages[*].function_call.arguments` | Legacy OpenAI function call in message history |
-| `$.messages[*].tool_calls[*].function.name`, `$.messages[*].tool_calls[*].function.arguments` | OpenAI tool calls in message history |
+| `$.messages[*].tool_calls[*].function.name`, `$.messages[*].tool_calls[*].function.arguments` | OpenAI tool calls in message history, and the `name` and `input` of a `custom` call |
 | `$.prompt` | Legacy Completions prompt |
 | `$.input` | Responses API / embeddings input, including structured message arrays and the input and output of tool items (`function_call`, `function_call_output`, `mcp_call`, …) |
 | `$.instructions` | Responses API developer instructions |
@@ -191,7 +191,7 @@ To exclude any of these paths, list `extraction.response_json_paths` without the
 | Path | Shape |
 |---|---|
 | `$.choices[*].text`, `$.choices[*].message.content`, `$.choices[*].delta.content` | OpenAI-compatible completion and streamed delta text |
-| `$.choices[*].message.tool_calls[*].function.name`, `$.choices[*].message.tool_calls[*].function.arguments`, `$.choices[*].delta.tool_calls[*].function.name`, `$.choices[*].delta.tool_calls[*].function.arguments` | OpenAI-compatible response tool calls |
+| `$.choices[*].message.tool_calls[*].function.name`, `$.choices[*].message.tool_calls[*].function.arguments`, `$.choices[*].delta.tool_calls[*].function.name`, `$.choices[*].delta.tool_calls[*].function.arguments` | OpenAI-compatible response tool calls, and the `name` and `input` of a `custom` call |
 | `$.choices[*].message.function_call.name`, `$.choices[*].message.function_call.arguments`, `$.choices[*].delta.function_call.name`, `$.choices[*].delta.function_call.arguments` | Legacy Chat Completions `function_call` (the pre-`tool_calls` shape), buffered and streamed |
 | `$.choices[*].message.refusal`, `$.choices[*].delta.refusal` | Refusal text: the message's `refusal`, and the `refusal` parts of a `content` array |
 | `$.choices[*].message.reasoning`, `$.choices[*].delta.reasoning` | Reasoning text in every spelling OpenAI-compatible servers use: `reasoning_content` (DeepSeek, vLLM), `reasoning` and `reasoning_details[]` (OpenRouter), `thinking`, `tool_plan`, and `content[].thinking` parts (Mistral) |

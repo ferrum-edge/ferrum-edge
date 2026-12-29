@@ -3848,6 +3848,8 @@ async fn test_common_buffered_output_shapes_are_detected_and_redacted() {
         json!({"choices": [{"message": {"content": [{"type": "text", "text": secret}]}}]}),
         json!({"choices": [{"message": {"function_call": {"name": "lookup", "arguments": secret}}}]}),
         json!({"choices": [{"message": {"tool_calls": [{"function": {"name": "lookup", "arguments": secret}}]}}]}),
+        json!({"choices": [{"message": {"tool_calls": [{"type": "custom", "custom": {"name": "run", "input": secret}}]}}]}),
+        json!({"choices": [{"message": {"tool_calls": [{"type": "custom", "custom": {"name": secret, "input": ""}}]}}]}),
         json!({"output_text": secret}),
         json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": secret}]}]}),
         json!({"output": [{"type": "function_call", "name": "lookup", "arguments": secret}]}),
@@ -3919,10 +3921,28 @@ async fn test_tool_arguments_participate_in_completion_length_enforcement() {
     ));
 }
 
+/// No frame of this stream holds the whole address, so only the reassembled
+/// input of the custom call shows it.
+#[tokio::test]
+async fn test_custom_call_input_split_across_frames_is_detected() {
+    let body = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_c\",\"type\":\"custom\",\"custom\":{\"name\":\"run\",\"input\":\"mail tool@exa\"}}]}}]}\n\n\
+                data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"custom\":{\"input\":\"mple.com\"}}]}}]}\n\n\
+                data: [DONE]\n\n";
+    let plugin = make_plugin(json!({"pii_patterns": ["email"], "action": "reject"}));
+    let mut ctx = ctx_with_content_type("POST", "text/event-stream");
+    assert!(matches!(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut sse_headers(), body.as_bytes())
+            .await,
+        PluginResult::Reject { .. }
+    ));
+}
+
 #[tokio::test]
 async fn test_streaming_tool_and_responses_deltas_are_governed() {
     let bodies = [
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"tool@example.com\"}}]}}]}\n\ndata: [DONE]\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"type\":\"custom\",\"custom\":{\"name\":\"run\",\"input\":\"tool@example.com\"}}]}}]}\n\ndata: [DONE]\n\n",
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"function_call\":{\"arguments\":\"tool@example.com\"}}}]}\n\ndata: [DONE]\n\n",
         "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":\"tool@example.com\"}\n\ndata: [DONE]\n\n",
     ];
