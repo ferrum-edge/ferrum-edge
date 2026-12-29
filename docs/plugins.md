@@ -229,7 +229,7 @@ Use `priority_override` to control the relative execution order of instances tha
 
 ### Per-Instance Execution Triggers
 
-Every `PluginConfig` also accepts an optional `trigger` block that decides
+A `PluginConfig` can also have an optional `trigger` block that decides
 whether that one instance executes for a given request or stream connection.
 Without a `trigger`, the instance always runs. Some plugins, `cors` and
 `compression` among them, [cannot carry a trigger](#plugins-that-cannot-carry-a-trigger).
@@ -315,7 +315,7 @@ An enabled instance of these built-in plugins is refused when it has a
 | `ai_stream_router` | Unless `enabled: false` |
 | `response_caching` | With `add_cache_status_header: true` (the default) |
 | `rate_limiting`, `ai_rate_limiter` | With `expose_headers: true` |
-| `workload_metrics` | When it handles trace context: `sampling_percentage` is set, `tracing_providers` is not empty, or `span_reporting_disabled: true` |
+| `workload_metrics` | When it handles trace context: `sampling_percentage` is set, `tracing_providers` is not empty (or is absent and `tracing_provider` is set), or `span_reporting_disabled: true` |
 
 To apply such a plugin to some requests only, attach it to a separate proxy that
 serves those requests.

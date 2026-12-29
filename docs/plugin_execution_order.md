@@ -1363,7 +1363,7 @@ Both plain UDP and DTLS frontend paths support per-datagram hooks.
 
 ## Per-Instance Execution Triggers
 
-Every `PluginConfig` accepts an optional `trigger` block that decides whether
+A `PluginConfig` can have an optional `trigger` block that decides whether
 **that one instance** executes for a given request or stream connection. It is a
 generic layer shared by built-in and custom plugins — it does not replace route
 selection, mesh routing, or a plugin's own business-policy matchers (for example
