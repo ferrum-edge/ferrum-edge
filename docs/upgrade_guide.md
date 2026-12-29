@@ -33,6 +33,44 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Unreleased changes
+
+These changes are on `main` and move into the section of the next minor release.
+
+### Mesh chart: the stale-config alert needs upgraded data planes
+
+`FerrumMeshControlPlaneConfigStale` of the `ferrum-mesh` chart fires on a new
+gauge, `ferrum_mesh_config_stream_connected`, and no longer on the age of the last
+slice. Images up to 1.5.0 do not export the gauge, and 1.5.0 is still the default
+image of the chart. The alert stays silent for a data plane on such an image, also
+when it loses its control plane.
+
+**Operator action:** upgrade every mesh data plane, injected sidecars included,
+before you rely on the alert. This query lists the instances that export the gauge:
+
+```promql
+group by (instance) (ferrum_mesh_config_stream_connected)
+```
+
+This one lists the scraped data planes that do not. Only data planes with
+`FERRUM_MESH_CONFIG_PROTOCOL=file` may remain, because they have no config stream:
+
+```promql
+ferrum_mesh_config_last_received_timestamp_seconds
+  unless on (instance) ferrum_mesh_config_stream_connected
+```
+
+`observability.alerts.cpStaleConfigSeconds` (default `300`) is now the hold time of
+the alert. If you raised it to silence a quiet mesh, set it back.
+
+### Mesh chart: the SVID expiry warning fires later
+
+`observability.alerts.certExpiringSeconds` of the `ferrum-mesh` chart defaults to
+`1200` (was `604800`), which fits 1-hour SVIDs.
+
+**Operator action:** if your SVIDs live longer and you use the default, set a higher
+value. The [alerting reference](spire_deployment.md#alerting-reference) has examples.
+
 ## Upgrading to 1.5.0
 
 1.5.0 is a minor release on the 1.x line and the first 1.x release with a

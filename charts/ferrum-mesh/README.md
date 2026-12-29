@@ -432,7 +432,15 @@ only. Optional Prometheus Operator CRDs stay gated on `observability.enabled`.
 `FerrumMeshControlPlaneConfigStale` fires when
 `ferrum_mesh_config_stream_connected` stays `0` for
 `observability.alerts.cpStaleConfigSeconds` (default `300`). It does not use
-`absent()` — it is silent no-data until a scraped data plane emits that gauge.
+`absent()`: it stays silent for a data plane that does not export the gauge.
+Images up to 1.5.0 do not export it, so upgrade every data plane, injected
+sidecars included, before you rely on the alert. With
+`FERRUM_MESH_CONFIG_PROTOCOL=file` there is no stream and no gauge. This query
+lists the instances that export it:
+
+```promql
+group by (instance) (ferrum_mesh_config_stream_connected)
+```
 
 Scraping alone does not record mesh request traffic. The mesh request, latency
 and mTLS families behind the bundled dashboards and the policy-deny alert are

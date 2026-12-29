@@ -72,7 +72,7 @@ spec:
             severity: warning
           annotations:
             summary: Ferrum mesh data plane has lost its control-plane config stream
-            description: "Data plane {{ "{{ $labels.instance }}" }} has no connected config stream and keeps serving the last configuration it accepted. Check config_stream on its authenticated /health. This alert is silent (no-data) until a scraped data plane emits ferrum_mesh_config_stream_connected."
+            description: "Data plane {{ "{{ $labels.instance }}" }} has no connected config stream and keeps serving the last configuration it accepted. Check config_stream on its authenticated /health. This alert is silent for a data plane that does not export ferrum_mesh_config_stream_connected, such as one on an image up to 1.5.0."
     - name: ferrum.mesh.security
       rules:
         - alert: FerrumMeshMtlsHandshakeFailureSpike
