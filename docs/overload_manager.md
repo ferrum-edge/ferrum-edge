@@ -178,7 +178,7 @@ The authenticated snapshot also includes `node_waypoint_drops` (per-reason fail-
 
 ## Port Exhaustion Monitoring
 
-The `port_exhaustion_events` counter in the authenticated `/overload` detail tier is a monotonic count of EADDRNOTAVAIL errors (OS error 99 on Linux, 49 on macOS) encountered across all outbound connection paths. This counter never resets and indicates that the gateway ran out of ephemeral ports for outbound connections.
+The `port_exhaustion_events` counter in the authenticated `/overload` detail tier is a monotonic count of EADDRNOTAVAIL errors (OS error 99 on Linux, 49 on macOS) on backend connections for proxied HTTP, gRPC, WebSocket, and TCP traffic. This counter never resets and indicates that the gateway ran out of ephemeral ports for outbound connections. UDP and DTLS sessions, CONNECT-UDP tunnels, captured mesh TCP connections, and health probes are not counted.
 
 **When this counter increases:**
 - Widen the kernel ephemeral port range: `sysctl net.ipv4.ip_local_port_range="1024 65535"`
@@ -186,7 +186,13 @@ The `port_exhaustion_events` counter in the authenticated `/overload` detail tie
 - Reduce pool idle timeout: `FERRUM_POOL_IDLE_TIMEOUT_SECONDS=30`
 - Reduce max idle connections per host: `FERRUM_POOL_MAX_IDLE_PER_HOST=16`
 
-All port exhaustion events are also logged at `error` level with the message prefix `PORT EXHAUSTION` and include remediation guidance.
+The log text depends on the path:
+
+- The direct HTTP/1.1, direct HTTP/2, and gRPC pools and the TCP stream proxy log `PORT EXHAUSTION` at `error` level with remediation guidance. The text follows a component name, for example `tcp_proxy: PORT EXHAUSTION connecting to backend`, so match it anywhere in the message, not as a prefix.
+- HTTP, TCP, and gRPC health probes log `PORT EXHAUSTION` too, without the guidance.
+- Other paths (the reqwest pool, HTTP/3, WebSocket, and the mesh transports) log an ordinary connection failure. The transaction log carries `error_class: "port_exhaustion"`.
+
+Alert on the counter (`ferrum_overload_port_exhaustion_events_total` in Prometheus) rather than on the log text.
 
 ## DTLS Pre-Handshake Monitoring
 

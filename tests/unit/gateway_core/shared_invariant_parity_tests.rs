@@ -6500,3 +6500,58 @@ fn every_unpumped_upload_dispatcher_releases_the_body_when_it_gives_up() {
         "an HTTP/1.1 response to a released upload must carry Connection: close"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Ephemeral-port exhaustion is counted on every WebSocket and gRPC bridge dial
+// ---------------------------------------------------------------------------
+//
+// `/overload` `port_exhaustion_events` is only as complete as the dispatchers
+// that report to it. A failed dial that skips
+// `record_port_exhaustion_if_class` leaves the counter at zero while requests
+// fail, so each failure arm must report the class right after deriving it.
+
+/// `(path, source file, classification, class expression, sites)`.
+const PORT_EXHAUSTION_DIAL_SITES: &[(&str, &str, &str, &str, usize)] = &[
+    (
+        "H1/H2 WebSocket",
+        "src/proxy/mod.rs",
+        "letws_transport_class=retry::classify_boxed_setup_error(e.as_ref());",
+        "record_port_exhaustion_if_class(&state.overload,ws_transport_class);",
+        1,
+    ),
+    (
+        "H3 WebSocket",
+        "src/http3/websocket.rs",
+        "letws_transport_class=retry::classify_boxed_setup_error(e.as_ref());",
+        "crate::proxy::record_port_exhaustion_if_class(&state.overload,ws_transport_class);",
+        1,
+    ),
+    (
+        "H3 to gRPC bridge",
+        "src/http3/cross_protocol.rs",
+        "letdispatch_error=result.as_ref().err().map(crate::retry::classify_grpc_proxy_error);",
+        "ifletSome(error_class)=dispatch_error{\
+         crate::proxy::record_port_exhaustion_if_class(&state.overload,error_class);}",
+        2,
+    ),
+];
+
+#[test]
+fn every_websocket_and_grpc_bridge_dial_failure_counts_port_exhaustion() {
+    for (path, file, classification, record, sites) in PORT_EXHAUSTION_DIAL_SITES {
+        let text = without_whitespace(&source(file));
+        let arms: Vec<&str> = text.split(classification).skip(1).collect();
+        assert_eq!(
+            arms.len(),
+            *sites,
+            "{path}: `{file}` must classify a failed dial at the enumerated sites"
+        );
+        for arm in arms {
+            assert!(
+                arm.starts_with(record),
+                "{path}: `{file}` must report the class to `port_exhaustion_events` \
+                 right after deriving it"
+            );
+        }
+    }
+}

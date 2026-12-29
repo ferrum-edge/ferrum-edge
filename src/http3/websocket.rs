@@ -1361,6 +1361,7 @@ pub(crate) async fn handle_h3_websocket(
                 // backend-side upgrade rejection (post-wire) does NOT retry
                 // and does NOT charge the breaker as a connect-class failure.
                 let ws_transport_class = retry::classify_boxed_setup_error(e.as_ref());
+                crate::proxy::record_port_exhaustion_if_class(&state.overload, ws_transport_class);
                 // As on the H1/H2 path: the upgrade is an HTTP/1.1 request, so a
                 // backend that serves only HTTP/2 cannot answer it.
                 let ws_error_class =

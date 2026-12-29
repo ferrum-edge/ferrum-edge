@@ -18971,6 +18971,7 @@ async fn handle_websocket_request_authenticated(
                 // `retry_on_connect_failure` and do NOT charge passive
                 // health as a connect-class failure.
                 let ws_transport_class = retry::classify_boxed_setup_error(e.as_ref());
+                record_port_exhaustion_if_class(&state.overload, ws_transport_class);
                 // The upgrade is an HTTP/1.1 request, so a backend that serves
                 // only HTTP/2 cannot answer it. The wire facts below stay those
                 // of the transport class.
@@ -74370,7 +74371,8 @@ fn classify_h3_error(err: &(dyn std::error::Error + 'static)) -> (&'static str, 
 /// Used by the native HTTP/3 dispatch sites (
 /// [`proxy_to_backend_http3`] / [`proxy_to_backend_http3_retry`] in this
 /// module, plus the H3 frontend → H3 backend fast paths in
-/// [`crate::http3::server`]) to bring the H3 native paths in line with
+/// [`crate::http3::server`]), both WebSocket handshake loops, and the H3 →
+/// gRPC bridge to bring them in line with
 /// the reqwest path ([`mod@crate::proxy`] line 8113-style sites), the
 /// gRPC pool, the H2 pool, the TCP backend connect, and the H3
 /// cross-protocol bridge — all of which already record port exhaustion
