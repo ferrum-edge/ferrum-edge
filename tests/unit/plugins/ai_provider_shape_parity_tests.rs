@@ -109,7 +109,7 @@ fn responses_item(item: Value) -> Value {
 /// search results, tool results, tool history, and batch envelopes.
 ///
 /// Every string beside [`MARKER`] is short enough to stay under
-/// [`PROMPT_CHARACTER_CAP`] (see `context_shapes_pass_without_the_marker`).
+/// [`PROMPT_CHARACTER_CAP`] (see `context_shapes_are_caught_for_the_marker_only`).
 fn context_shapes() -> Vec<ProviderShape> {
     let text_source = json!({"type": "text", "media_type": "text/plain", "data": MARKER});
     vec![
@@ -384,6 +384,30 @@ fn context_shapes() -> Vec<ProviderShape> {
                 {"model": "m", "content": {"parts": [{"text": "hi"}]}},
                 {"model": "m", "content": {"parts": [{"text": MARKER}]}}
             ]}),
+        ),
+        // OpenAI Chat Completions calls in the history.
+        read_by_all(
+            "openai tool_calls[].function.arguments",
+            json!({"messages": [{"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": json!({"query": MARKER}).to_string()}
+            }]}]}),
+        ),
+        read_by_all(
+            "openai tool_calls[].custom.input",
+            json!({"messages": [{"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1",
+                "type": "custom",
+                "custom": {"name": "lookup", "input": MARKER}
+            }]}]}),
+        ),
+        read_by_all(
+            "openai function_call.arguments",
+            json!({"messages": [{"role": "assistant", "content": null, "function_call": {
+                "name": "lookup",
+                "arguments": json!({"query": MARKER}).to_string()
+            }}]}),
         ),
         // OpenAI Responses tool items.
         read_by_all(
@@ -942,6 +966,10 @@ fn provider_shapes() -> Vec<ProviderShape> {
             prompt_shield: Coverage::Extracts,
             request_guard: Coverage::Extracts,
         },
+        read_by_all(
+            "messages[].content[] plain strings",
+            json!({"messages": [{"role": "user", "content": [MARKER]}]}),
+        ),
         ProviderShape {
             name: "bedrock converse messages[].content[] blocks",
             body: json!({
@@ -1245,13 +1273,20 @@ async fn prompt_shield_redacts_every_shape_it_reads() {
     }
 }
 
-/// Positive rows above must be caught for the marker and nothing else.
+/// Positive rows above must be caught for the marker and nothing else. The
+/// firewall also reads a tool's name, so its refusal has to come from a match and
+/// not from the failed provider call that such a name causes.
 #[tokio::test]
-async fn context_shapes_pass_without_the_marker() {
+async fn context_shapes_are_caught_for_the_marker_only() {
     for shape in context_shapes() {
-        let body = shape.body.to_string().replace(MARKER, "ok");
-        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_refused(
+            "ai_semantic_firewall",
+            shape.name,
+            semantic_firewall_match(&shape.body).await,
+        );
+        let body = without_marker(&shape.body);
         for (plugin, result) in [
+            ("ai_semantic_firewall", semantic_firewall_match(&body).await),
             ("ai_prompt_shield", prompt_shield_result(&body).await),
             ("ai_request_guard", request_guard_result(&body).await),
         ] {

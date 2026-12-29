@@ -139,6 +139,14 @@ fn members_below_the_request_are_compared_too() {
             "role": "assistant",
             "tool_calls": [{"type": "function", "function": {"Name": "a", "arguments": "{}"}}]
         }]}),
+        json!({"messages": [{
+            "role": "assistant",
+            "tool_calls": [{"type": "custom", "Custom": {"name": "a", "input": "x"}}]
+        }]}),
+        json!({"messages": [{
+            "role": "assistant",
+            "tool_calls": [{"type": "custom", "custom": {"name": "a", "Input": "x"}}]
+        }]}),
         with_member(
             "tools",
             json!([{"type": "function", "function": {"name": "a", "Description": "x"}}]),

@@ -10,7 +10,8 @@ use ferrum_edge::plugin_cache::PluginCache;
 use ferrum_edge::plugins::udp_logging::{UDP_LOGGING_CONFIG_KEYS, UdpLogging};
 use ferrum_edge::plugins::{ALL_PROTOCOLS, Plugin, PluginHttpClient, validate_plugin_config};
 use rcgen::{
-    CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_RSA_SHA256,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PKCS_RSA_SHA256,
 };
 use serde_json::{Value, json};
 use tokio::net::UdpSocket;
@@ -40,14 +41,20 @@ where
 }
 
 async fn spawn_dtls_server() -> (Arc<ferrum_edge::dtls::DtlsServer>, SocketAddr) {
-    ensure_crypto_provider();
     let server_cert = dimpl::certificate::generate_self_signed_certificate().expect("server cert");
+    spawn_dtls_server_with(server_cert.into()).await
+}
+
+async fn spawn_dtls_server_with(
+    certificate: dimpl::DtlsCertificateChain,
+) -> (Arc<ferrum_edge::dtls::DtlsServer>, SocketAddr) {
+    ensure_crypto_provider();
     let server_config = dimpl::Config::builder()
         .build()
         .expect("build server config");
     let frontend = ferrum_edge::dtls::FrontendDtlsConfig {
         dimpl_config: Arc::new(server_config),
-        certificate: server_cert.into(),
+        certificate,
         client_cert_verifier: None,
         client_trust: None,
     };
@@ -110,6 +117,77 @@ fn mint_ecdsa_p256_pair() -> (tempfile::NamedTempFile, tempfile::NamedTempFile) 
 
 fn mint_rsa_pair() -> (tempfile::NamedTempFile, tempfile::NamedTempFile) {
     mint_cert_key_pair(&PKCS_RSA_SHA256)
+}
+
+/// A CA file and a server chain that CA issued for `127.0.0.1`.
+fn mint_ca_and_loopback_server() -> (tempfile::NamedTempFile, dimpl::DtlsCertificateChain) {
+    ensure_crypto_provider();
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("CA key");
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages.push(KeyUsagePurpose::KeyCertSign);
+    let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign CA");
+    let issuer = Issuer::new(ca_params, ca_key);
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+    let leaf_cert = CertificateParams::new(vec!["127.0.0.1".to_string()])
+        .expect("leaf params")
+        .signed_by(&leaf_key, &issuer)
+        .expect("sign leaf");
+
+    let leaf_file = write_temp_pem(&leaf_cert.pem());
+    let leaf_key_file = write_temp_pem(&leaf_key.serialize_pem());
+    let chain = ferrum_edge::dtls::load_dtls_certificate(
+        leaf_file.path().to_str().expect("utf-8 path"),
+        leaf_key_file.path().to_str().expect("utf-8 path"),
+    )
+    .expect("load server chain");
+    (write_temp_pem(&ca_cert.pem()), chain)
+}
+
+/// A plugin client whose gateway has `FERRUM_TLS_CA_BUNDLE_PATH` set.
+fn client_with_gateway_ca(ca_path: &str) -> PluginHttpClient {
+    use ferrum_edge::config::types::DEFAULT_NAMESPACE;
+    use ferrum_edge::config::{BackendEgressPolicy, PoolConfig};
+    use ferrum_edge::dns::{DnsCache, DnsConfig};
+
+    PluginHttpClient::new(
+        &PoolConfig::default(),
+        DnsCache::new(DnsConfig::default()),
+        1000,
+        0,
+        100,
+        false,
+        Some(ca_path),
+        Arc::new(Vec::new()),
+        DEFAULT_NAMESPACE,
+        BackendEgressPolicy::unrestricted(),
+        Arc::new(Vec::new()),
+        0,
+    )
+}
+
+/// Connect to `addr` over verified DTLS, as the first flush does.
+async fn dtls_connect(
+    addr: SocketAddr,
+    dtls_ca_cert_path: Option<&str>,
+    client: PluginHttpClient,
+) -> Result<(), String> {
+    let mut config = json!({ "host": "127.0.0.1", "port": addr.port(), "dtls": true });
+    if let Some(path) = dtls_ca_cert_path {
+        config["dtls_ca_cert_path"] = json!(path);
+    }
+    UdpLogging::new(&config, client)
+        .expect("construct dtls logger")
+        .try_connect_for_test()
+        .await
+}
+
+fn assert_certificate_refused(result: Result<(), String>) {
+    let error = result.expect_err("the collector's certificate must be refused");
+    assert!(
+        error.contains("DTLS server certificate verification failed"),
+        "got: {error}"
+    );
 }
 
 fn write_temp_pem(contents: &str) -> tempfile::NamedTempFile {
@@ -1081,6 +1159,87 @@ async fn test_udp_logging_dtls_validates_configured_ca_when_no_verify_is_true() 
         err.contains("DTLS CA materialization failed") || err.contains("No valid certificates"),
         "got: {err}"
     );
+}
+
+#[tokio::test]
+async fn test_udp_logging_dtls_trusts_the_gateway_ca_bundle() {
+    let (ca, chain) = mint_ca_and_loopback_server();
+    let (other_ca, _other_chain) = mint_ca_and_loopback_server();
+    let (_server, addr) = spawn_dtls_server_with(chain).await;
+    let ca_path = ca.path().to_str().unwrap();
+    let other_ca_path = other_ca.path().to_str().unwrap();
+
+    dtls_connect(addr, None, client_with_gateway_ca(ca_path))
+        .await
+        .expect("a collector issued by the gateway bundle's CA must be accepted");
+    assert_certificate_refused(
+        dtls_connect(addr, None, client_with_gateway_ca(other_ca_path)).await,
+    );
+}
+
+#[tokio::test]
+async fn test_udp_logging_dtls_plugin_ca_replaces_the_gateway_ca_bundle() {
+    let (ca, chain) = mint_ca_and_loopback_server();
+    let (other_ca, _other_chain) = mint_ca_and_loopback_server();
+    let (_server, addr) = spawn_dtls_server_with(chain).await;
+    let ca_path = ca.path().to_str().unwrap();
+    let other_ca_path = other_ca.path().to_str().unwrap();
+
+    dtls_connect(addr, Some(ca_path), client_with_gateway_ca(other_ca_path))
+        .await
+        .expect("the plugin's own CA decides when it is set");
+    assert_certificate_refused(
+        dtls_connect(addr, Some(other_ca_path), client_with_gateway_ca(ca_path)).await,
+    );
+}
+
+#[test]
+fn test_udp_logging_dtls_trust_anchors_are_exclusive() {
+    use ferrum_edge::_test_support::udp_logging_select_dtls_root_store_for_test as select;
+    use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+    let (plugin_ca, _chain) = mint_ca_and_loopback_server();
+    let (gateway_ca, _chain) = mint_ca_and_loopback_server();
+    let only = |ca: &tempfile::NamedTempFile| {
+        let mut store = rustls::RootCertStore::empty();
+        store
+            .add(CertificateDer::from_pem_file(ca.path()).expect("read CA"))
+            .expect("the CA is a trust anchor");
+        store
+    };
+    let gateway_ca_path = gateway_ca.path().to_str().unwrap();
+
+    let selected = select(Some(only(&plugin_ca)), Some(gateway_ca_path)).expect("plugin CA");
+    assert_eq!(selected.roots, only(&plugin_ca).roots);
+
+    let selected = select(None, Some(gateway_ca_path)).expect("gateway bundle");
+    assert_eq!(selected.roots, only(&gateway_ca).roots);
+
+    let selected = select(None, None).expect("public roots");
+    assert_eq!(selected.roots, webpki_roots::TLS_SERVER_ROOTS);
+}
+
+#[tokio::test]
+async fn test_udp_logging_dtls_rejects_unusable_gateway_ca_bundle_at_construction() {
+    ensure_crypto_provider();
+    let bundle = write_temp_pem("not-a-ca");
+    let bundle_path = bundle.path().to_str().unwrap();
+    let config = json!({ "host": "127.0.0.1", "port": 9515, "dtls": true });
+
+    let err = UdpLogging::new(&config, client_with_gateway_ca(bundle_path))
+        .err()
+        .expect("an unusable gateway bundle must not fall back to the public roots");
+    assert!(err.contains("`FERRUM_TLS_CA_BUNDLE_PATH`"), "got: {err}");
+    assert!(!err.contains(bundle_path), "got: {err}");
+
+    // Neither of these verifies a collector against the gateway bundle.
+    for unaffected in [
+        json!({ "host": "127.0.0.1", "port": 9515, "dtls": true, "dtls_no_verify": true }),
+        json!({ "host": "127.0.0.1", "port": 9515 }),
+    ] {
+        UdpLogging::new(&unaffected, client_with_gateway_ca(bundle_path))
+            .expect("the gateway bundle is not read");
+    }
 }
 
 #[test]

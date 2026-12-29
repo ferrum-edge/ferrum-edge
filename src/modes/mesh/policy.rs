@@ -64,7 +64,8 @@ pub enum MeshAuthzProtocol {
     /// that reads an HTTP-only field is the upstream's to apply and does not
     /// match here. Every other field keeps [`Self::L4`] semantics. Only
     /// `mesh_authz` sets it, and only for an honored assertion from an
-    /// assertor whose explicit grant fronts the asserted identity.
+    /// assertor whose explicit grant fronts the asserted identity and which
+    /// the slice's NodeWaypoint inventory lists as fronting it.
     UpstreamEnforcedL7,
 }
 
@@ -408,7 +409,7 @@ fn request_scope_method_path_host_may_apply(
         && !match_
             .methods
             .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(method))
+            .any(|pattern| method_pattern_matches(pattern, method))
     {
         return false;
     }
@@ -416,7 +417,7 @@ fn request_scope_method_path_host_may_apply(
         && match_
             .not_methods
             .iter()
-            .any(|denied| denied.eq_ignore_ascii_case(method))
+            .any(|pattern| method_pattern_matches(pattern, method))
     {
         return false;
     }
@@ -842,7 +843,7 @@ fn request_match(
                 if match_
                     .methods
                     .iter()
-                    .any(|allowed| allowed.eq_ignore_ascii_case(method)) => {}
+                    .any(|pattern| method_pattern_matches(pattern, method)) => {}
             None if missing_http_attribute_matches(action, request) => {}
             _ => return false,
         }
@@ -853,7 +854,7 @@ fn request_match(
                 if match_
                     .not_methods
                     .iter()
-                    .any(|denied| denied.eq_ignore_ascii_case(method)) =>
+                    .any(|pattern| method_pattern_matches(pattern, method)) =>
             {
                 return false;
             }
@@ -1424,6 +1425,21 @@ fn matches_prefix_u128(network: u128, addr: u128, prefix_len: u8) -> bool {
     }
     let mask = u128::MAX.checked_shl(128 - prefix_len as u32).unwrap_or(0);
     (network & mask) == (addr & mask)
+}
+
+/// Match one `methods` / `notMethods` value: an exact method, `*` for any
+/// method, `<prefix>*`, or `*<suffix>`. A prefix or suffix is compared with
+/// case, as in Istio and in `when: request.headers[:method]`; an exact method is
+/// ASCII case-insensitive. A `*` anywhere else is refused when the policy is
+/// loaded.
+fn method_pattern_matches(pattern: &str, method: &str) -> bool {
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        method.starts_with(prefix)
+    } else if let Some(suffix) = pattern.strip_prefix('*') {
+        method.ends_with(suffix)
+    } else {
+        pattern.eq_ignore_ascii_case(method)
+    }
 }
 
 fn wildcard_match(pattern: &str, value: &str) -> bool {

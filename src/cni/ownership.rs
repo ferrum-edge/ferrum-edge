@@ -77,58 +77,59 @@ pub struct DurableCniCleanupSnapshot {
     pub inbound_redirect_ports: Vec<u16>,
 }
 
-/// A per-attachment bound that a [`DurableCniCleanupSnapshot`] exceeds. Holds
-/// fixed text and counts only, so it is safe to log.
+/// A cleanup list longer than one durable record may hold. Holds fixed text and
+/// counts only, so it is safe to log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExceededCniBound {
-    /// What is counted.
-    pub bound: &'static str,
+pub struct CniCleanupLimitExceeded {
+    /// Fixed description of the list, never pod-supplied text.
+    pub entries: &'static str,
     pub count: usize,
     pub limit: usize,
 }
 
-impl std::fmt::Display for ExceededCniBound {
+impl std::fmt::Display for CniCleanupLimitExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "pod has {} {}, above the limit of {}",
-            self.count, self.bound, self.limit
+            self.count, self.entries, self.limit
         )
     }
 }
 
 impl DurableCniCleanupSnapshot {
-    /// The first per-attachment bound this snapshot exceeds, or `None` when it
-    /// fits. A pod's own spec can exceed a bound, so the refusal has to say
-    /// which part of the pod to change; the store's fixed "invalid record" text
-    /// cannot.
-    pub fn exceeded_bound(&self) -> Option<ExceededCniBound> {
+    /// The first list that is too long for one durable record, if any.
+    ///
+    /// The store is one document and holds valid records only. Callers check a
+    /// pod's snapshot here first, so the refusal stays with that pod and says
+    /// which part of its spec to change.
+    pub fn exceeded_limit(&self) -> Option<CniCleanupLimitExceeded> {
         [
             (
+                "distinct TCP container ports to redirect",
                 self.inbound_redirect_ports.len(),
                 MAX_CNI_OWNERSHIP_INBOUND_PORTS,
-                "distinct TCP container ports to redirect",
             ),
             (
+                "distinct probe ports",
                 self.node_probe_ports.len(),
                 MAX_CNI_OWNERSHIP_PROBE_PORTS,
-                "distinct probe ports",
             ),
             (
+                "include-ports cgroup IDs",
                 self.include_ports_cgroup_ids.len(),
                 MAX_CNI_OWNERSHIP_CGROUP_IDS,
-                "include-ports cgroup IDs",
             ),
             (
+                "workload-identity cgroup IDs",
                 self.workload_identity_cgroup_ids.len(),
                 MAX_CNI_OWNERSHIP_CGROUP_IDS,
-                "workload-identity cgroup IDs",
             ),
         ]
         .into_iter()
-        .find(|(count, limit, _)| count > limit)
-        .map(|(count, limit, bound)| ExceededCniBound {
-            bound,
+        .find(|(_, count, limit)| count > limit)
+        .map(|(entries, count, limit)| CniCleanupLimitExceeded {
+            entries,
             count,
             limit,
         })
@@ -280,7 +281,7 @@ fn validate_cleanup(cleanup: &DurableCniCleanupSnapshot) -> Result<(), CniOwners
     if !cleanup.attached {
         return Err(CniOwnershipStoreError::InvalidRecord);
     }
-    if cleanup.exceeded_bound().is_some() {
+    if cleanup.exceeded_limit().is_some() {
         return Err(CniOwnershipStoreError::InvalidRecord);
     }
     Ok(())

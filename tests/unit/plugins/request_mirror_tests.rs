@@ -836,8 +836,7 @@ fn test_invalid_protocol_is_error() {
 
 /// GHSA-gcwp-xp94-4pcv: the mirror replays the backend-visible request (body
 /// by default, plus any allowlisted credentials), so cleartext `http` is
-/// admitted without an explicit opt-in only to a loopback IP literal — the
-/// rule every other plugin egress already follows.
+/// admitted without an explicit opt-in only to a loopback IP literal.
 #[test]
 fn cleartext_mirror_to_non_loopback_host_requires_allow_plaintext() {
     for config in [

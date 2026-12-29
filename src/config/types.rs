@@ -11418,6 +11418,18 @@ pub(crate) fn hash_credential_passwords(
 }
 
 impl Upstream {
+    /// Whether a DestinationRule the control plane refused closed this
+    /// upstream: no target may be selected, for TLS or for plaintext. The name
+    /// in the allow-list tells it from the other refusals, which close backend
+    /// TLS only.
+    pub(crate) fn refuses_every_connection(&self) -> bool {
+        self.backend_tls_refused
+            && matches!(
+                self.backend_tls_san_allow_list.as_slice(),
+                [name] if name == crate::modes::mesh::config::REFUSED_CLIENT_TLS_SERVER_NAME
+            )
+    }
+
     /// Screen this upstream's literal-IP target hosts against the backend
     /// egress policy. Hostname targets are screened at DNS-resolution time.
     /// Returns prefix-free messages so each caller can attribute them.

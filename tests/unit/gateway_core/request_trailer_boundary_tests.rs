@@ -56,6 +56,9 @@ fn hostile_request_trailers() -> Vec<(&'static str, &'static str)> {
         // Forwarding identity the gateway regenerates or forbids in trailers.
         ("x-forwarded-for", "10.0.0.1"),
         ("x-forwarded-proto", "https"),
+        ("x-forwarded-port", "8443"),
+        ("x-forwarded-prefix", "/internal"),
+        ("x_forwarded_ssl", "on"),
         ("forwarded", "for=10.0.0.1"),
         ("x-real-ip", "203.0.113.55"),
         ("via", "1.1 attacker"),

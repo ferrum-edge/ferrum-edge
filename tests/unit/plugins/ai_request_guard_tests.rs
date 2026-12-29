@@ -1510,6 +1510,53 @@ async fn max_prompt_characters_counts_tools_arguments_and_rag_document_fields() 
 }
 
 #[tokio::test]
+async fn max_prompt_characters_counts_the_input_of_every_chat_tool_call() {
+    let input = "SELECT name FROM customers";
+    let limit = input.len();
+    let refusing = AiRequestGuard::new(&json!({"max_prompt_characters": limit - 1})).unwrap();
+    let passing = AiRequestGuard::new(&json!({"max_prompt_characters": limit})).unwrap();
+
+    for (member, call) in [
+        (
+            "tool_calls",
+            json!([{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "run_sql", "arguments": input}
+            }]),
+        ),
+        (
+            "tool_calls",
+            json!([{
+                "id": "call_1",
+                "type": "custom",
+                "custom": {"name": "run_sql", "input": input}
+            }]),
+        ),
+        (
+            "function_call",
+            json!({"name": "run_sql", "arguments": input}),
+        ),
+    ] {
+        let mut message = json!({"role": "assistant", "content": null});
+        message[member] = call;
+        let body = json!({"model": "gpt-4", "messages": [message]});
+
+        let mut ctx = make_post_ctx(&body);
+        let result = refusing
+            .before_proxy(&mut ctx, &mut make_post_headers())
+            .await;
+        assert_reject(result, Some(400));
+
+        let mut ctx = make_post_ctx(&body);
+        let result = passing
+            .before_proxy(&mut ctx, &mut make_post_headers())
+            .await;
+        assert_continue(result);
+    }
+}
+
+#[tokio::test]
 async fn max_prompt_characters_counts_anthropic_text_document_sources() {
     let plugin = AiRequestGuard::new(&json!({"max_prompt_characters": 10})).unwrap();
 

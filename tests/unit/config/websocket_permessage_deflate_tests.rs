@@ -299,6 +299,7 @@ fn passthrough_fails_closed_for_unevaluable_plugins() {
 /// row needs no relay and must not refuse the configuration.
 #[test]
 fn passthrough_ignores_optional_custom_plugin_that_the_cache_omits() {
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
     // The example is compiled in only when `FERRUM_CUSTOM_PLUGINS` names it.
     let name = "example_audit_plugin";
     if !ferrum_edge::custom_plugins::custom_plugin_names().contains(&name) {

@@ -7,8 +7,8 @@ use ferrum_edge::plugins::utils::ai_message_shapes::{
     for_each_gemini_content_mut, for_each_request_document, for_each_request_document_mut,
     has_prompt_side_text, is_context_block, is_request_batch, one_or_many, request_batches,
     rewrite_cohere_tools, rewrite_context_block, rewrite_prompt_side_texts, rewrite_rag_document,
-    visit_cohere_tools, visit_context_block, visit_context_block_parts, visit_prompt_side_texts,
-    visit_rag_document,
+    rewrite_tool_output, visit_cohere_tools, visit_context_block, visit_context_block_parts,
+    visit_prompt_side_texts, visit_rag_document, visit_tool_output,
 };
 use serde_json::{Value, json};
 
@@ -144,6 +144,46 @@ fn a_context_block_is_rewritten_exactly_where_it_is_read() {
             |block, rewrite| {
                 rewrite_context_block(block, rewrite);
             },
+        );
+    }
+}
+
+/// Of the same shapes, an answer is read for what a tool returned and for the
+/// code that a model ran.
+#[test]
+fn a_tool_output_is_rewritten_exactly_where_it_is_read() {
+    // The other members of the last block must not hide either of its results.
+    let mut blocks = context_blocks();
+    blocks.push(json!({
+        "type": "mcp_tool_result",
+        "content": "typed",
+        "document": {"name": "outside"},
+        "searchResult": {"title": "outside"},
+        "toolResult": {"content": [{"text": "wrapped"}]}
+    }));
+    for block in &blocks {
+        let mut strings = Vec::new();
+        visit_tool_output(block, &mut |_, _, value| {
+            value.each_string(&mut |text| strings.push(text.to_string()));
+        });
+        let is_tool_output = block["type"]
+            .as_str()
+            .is_some_and(|block_type| block_type.ends_with("tool_result"))
+            || ["toolResult", "codeExecutionResult", "executable_code"]
+                .iter()
+                .any(|member| block.get(*member).is_some());
+        assert_eq!(!strings.is_empty(), is_tool_output, "{block}");
+        assert!(!strings.iter().any(|text| text == "outside"), "{block}");
+
+        assert_twins(
+            &block.to_string(),
+            block,
+            |block, strings| {
+                visit_tool_output(block, &mut |_, _, value| {
+                    value.each_string(&mut |text| strings.push(text.to_string()));
+                });
+            },
+            rewrite_tool_output,
         );
     }
 }

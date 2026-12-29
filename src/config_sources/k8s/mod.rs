@@ -104,6 +104,8 @@ pub(crate) use istio::{SidecarOutboundPolicy, classify_sidecar_outbound_traffic_
 // The status writer reports a rejected Sidecar's fail-closed marker from the
 // same constructor the translation publishes (GHSA-2r85-85hh-23mw).
 pub(crate) use istio::refused_sidecar;
+// And a rejected DestinationRule's, the same way.
+pub(crate) use istio::refused_destination_rule;
 // Shared with the Istio status writer the same way: the ServiceEntry UDP-port
 // classification used by translation/materialization (a `protocol: UDP` port is
 // classified `AppProtocol::Udp`; external UDP egress materializes only on the
@@ -636,6 +638,10 @@ pub struct K8sTranslation {
     /// The `tcp[]` / `tls[]` bindings to a named gateway that are not served,
     /// by VirtualService. The Istio status writer reports them.
     pub virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
+    /// How many hosts of each VirtualService this translation left out have a
+    /// route that keeps them closed. A VirtualService without such a host is
+    /// not listed. The Istio status writer reports it.
+    pub closed_virtual_service_hosts: HashMap<K8sResourceKey, usize>,
     /// Telemetry tracing providers this translation skipped, keyed by the
     /// Telemetry's `(namespace, name)` (issue #7814): a name-only reference
     /// that `meshConfig.extensionProviders` does not declare as a supported
@@ -1308,6 +1314,8 @@ pub(crate) struct K8sAccumulator {
     istio_gateways: istio_gateway::IstioGatewayIndex,
     /// See [`K8sTranslation::virtual_service_gateway_refusals`].
     virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
+    /// See [`K8sTranslation::closed_virtual_service_hosts`].
+    closed_virtual_service_hosts: HashMap<K8sResourceKey, usize>,
     /// Live materialization credit per attachment: the proxies that currently
     /// serve that exact claim. A merged claim is credited to the proxy it
     /// collapsed into, so withdrawing that proxy withdraws the merged claim
@@ -1469,6 +1477,7 @@ impl K8sAccumulator {
             istio_virtual_service_upstream_owners: HashMap::new(),
             istio_gateways: istio_gateway::IstioGatewayIndex::default(),
             virtual_service_gateway_refusals: HashMap::new(),
+            closed_virtual_service_hosts: HashMap::new(),
             gateway_api_materialized_route_attachments: HashMap::new(),
             gateway_api_refused_route_attachments: HashSet::new(),
             gateway_api_overlap_refusals: Vec::new(),
@@ -2332,6 +2341,7 @@ impl K8sAccumulator {
             gamma_route_parents: self.gamma_route_parents,
             gamma_route_scoped_conflicts: self.gamma_route_scoped_conflicts,
             virtual_service_gateway_refusals: self.virtual_service_gateway_refusals,
+            closed_virtual_service_hosts: self.closed_virtual_service_hosts,
             telemetry_skipped_tracing_providers: self.telemetry_skipped_tracing_providers,
             // Filled by `translate_k8s_objects_with_filter` once the
             // accumulator's inventory is complete.
@@ -2744,6 +2754,18 @@ where
         return Err(refusals);
     }
 
+    // Keep the hosts of the VirtualServices this pass leaves out closed, before
+    // arbitration, which then keeps these routes over any that claim the same.
+    let refused_virtual_services: Vec<&K8sObject> = objects
+        .iter()
+        .filter(|object| {
+            object.kind == "VirtualService"
+                && !include(object)
+                && includes_object_namespace(&acc.options, object)
+        })
+        .collect();
+    istio::close_refused_virtual_service_hosts(&mut acc, &refused_virtual_services);
+
     // Refuse every object a mesh data plane would refuse, before arbitration:
     // a data plane rejects its whole slice, so one such object would hold back
     // every other object's configuration.
@@ -3092,12 +3114,13 @@ pub fn translate_k8s_objects_collecting_skips_with_pass_count(
 /// validating JWTs; AuthorizationPolicy, PeerAuthentication and Sidecar
 /// (GHSA-2r85-85hh-23mw) would stop denying, stop delegating to an external
 /// authorizer, lose the ALLOW implicit-deny floor, fall back from `STRICT`
-/// mTLS, or widen egress. Each kind's marker never grants more than the
-/// refused resource did; see [`istio::refused_request_authentication`],
+/// mTLS, or widen egress. A DestinationRule refused for a field Ferrum does not
+/// enforce closes its destination. Each kind's marker never grants more than
+/// the refused resource did; see [`istio::refused_request_authentication`],
 /// [`istio::refused_authorization_policy`],
-/// [`istio::refused_peer_authentication`] and [`istio::refused_sidecar`]. The
-/// skip map still carries the translation error, so status keeps reporting
-/// the resource as rejected.
+/// [`istio::refused_peer_authentication`], [`istio::refused_sidecar`] and
+/// [`istio::refused_destination_rule`]. The skip map still carries the
+/// translation error, so status keeps reporting the resource as rejected.
 fn carry_refused_security_resources(
     translation: &mut K8sTranslation,
     objects: &[K8sObject],
@@ -3113,10 +3136,15 @@ fn carry_refused_security_resources(
     let mut mesh_policies = Vec::new();
     let mut peer_authentications = Vec::new();
     let mut sidecars = Vec::new();
+    let mut destination_rules = Vec::new();
     for object in objects {
         if !matches!(
             object.kind.as_str(),
-            "RequestAuthentication" | "AuthorizationPolicy" | "PeerAuthentication" | "Sidecar"
+            "RequestAuthentication"
+                | "AuthorizationPolicy"
+                | "PeerAuthentication"
+                | "Sidecar"
+                | "DestinationRule"
         ) || !skipped_identities.contains_object(object)
         {
             continue;
@@ -3136,6 +3164,9 @@ fn carry_refused_security_resources(
             "PeerAuthentication" => {
                 peer_authentications.push(istio::refused_peer_authentication(options, object));
             }
+            "DestinationRule" => {
+                destination_rules.extend(istio::refused_destination_rule(options, object));
+            }
             _ => sidecars.push(istio::refused_sidecar(object)),
         }
     }
@@ -3143,6 +3174,7 @@ fn carry_refused_security_resources(
         && mesh_policies.is_empty()
         && peer_authentications.is_empty()
         && sidecars.is_empty()
+        && destination_rules.is_empty()
     {
         return;
     }
@@ -3154,6 +3186,8 @@ fn carry_refused_security_resources(
     peer_authentications
         .sort_by(|left, right| (&left.namespace, &left.name).cmp(&(&right.namespace, &right.name)));
     sidecars
+        .sort_by(|left, right| (&left.namespace, &left.name).cmp(&(&right.namespace, &right.name)));
+    destination_rules
         .sort_by(|left, right| (&left.namespace, &left.name).cmp(&(&right.namespace, &right.name)));
     let mesh = translation.config.mesh.get_or_insert_with(|| {
         // Every mesh-producing object was skipped: keep the configured
@@ -3167,6 +3201,7 @@ fn carry_refused_security_resources(
     mesh.mesh_policies.extend(mesh_policies);
     mesh.peer_authentications.extend(peer_authentications);
     mesh.sidecars.extend(sidecars);
+    mesh.destination_rules.extend(destination_rules);
 }
 
 /// Keep the mesh-wide outbound traffic policy of a refused root `istio`
@@ -3820,11 +3855,17 @@ pub(crate) fn route_response_transformer_plugin_for_proxy(
 pub(crate) const VIRTUAL_SERVICE_UNSUPPORTED_MATCH_TERMINATION_MESSAGE: &str =
     "unsupported Istio VirtualService match predicate";
 
+/// The message of the `request_termination` instance that answers for the hosts
+/// of a refused VirtualService with 500. Mesh slice decode pins it the same way.
+pub(crate) const VIRTUAL_SERVICE_REFUSED_TERMINATION_MESSAGE: &str =
+    "the Istio VirtualService of this host was refused";
+
 /// Build a `request_termination` plugin config for a translated route that
 /// cannot safely be represented by Ferrum's current routing dimensions.
 pub(crate) fn request_termination_plugin_for_proxy(
     proxy_id: &str,
     namespace: &str,
+    status_code: u16,
     message: &str,
 ) -> PluginConfig {
     let now = UtcTimestamp::now();
@@ -3834,7 +3875,7 @@ pub(crate) fn request_termination_plugin_for_proxy(
         plugin_name: "request_termination".to_string(),
         namespace: namespace.to_string(),
         config: serde_json::json!({
-            "status_code": 404,
+            "status_code": status_code,
             "message": message,
         }),
         scope: PluginScope::Proxy,

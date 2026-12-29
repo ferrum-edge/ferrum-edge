@@ -18,6 +18,7 @@ use crate::modes::mesh::config::{
     TelemetryTracingMode, TracingProvider, VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST,
     VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT, Workload, WorkloadPort, WorkloadSelector,
     admit_request_match_port_pattern, egress_host_is_unresolvable_wildcard,
+    is_valid_request_match_host_pattern, is_valid_request_match_method_pattern,
     normalize_mesh_condition_values, validate_mesh_condition, validate_mesh_export_to,
 };
 use crate::modes::mesh::metric_tag_cel::{
@@ -26,6 +27,7 @@ use crate::modes::mesh::metric_tag_cel::{
 
 use super::gateway_api::{compare_creation_timestamps, parse_k8s_timestamp};
 use super::route_resource_admission::admit_route_resources;
+use super::route_table_admission::dot_ancestors;
 use super::{
     K8sAccumulator, K8sObject, K8sTranslateError, K8sTranslationOptions,
     MeshRouteDispatchDestination, MeshRouteDispatchPolicy, ProxyUpsert, RouteBackend,
@@ -43,11 +45,11 @@ use super::{
 };
 use crate::config::types::{
     BackendScheme, MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRIES,
-    MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRY_LENGTH, MAX_ID_LENGTH, MAX_PLUGIN_CONFIG_SIZE,
-    MAX_RETRIES, MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, MAX_TIMEOUT_MS, PluginConfig, Proxy,
-    RetryConfig, digest_bound_resource_id, validate_backend_tls_san_allow_list_entry,
-    validate_backend_tls_sni, validate_system_trust_roots_skip_verify_pairing,
-    validate_tls_material_source_field,
+    MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRY_LENGTH, MAX_HOSTS_PER_PROXY, MAX_ID_LENGTH,
+    MAX_PLUGIN_CONFIG_SIZE, MAX_RETRIES, MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM,
+    MAX_TIMEOUT_MS, PluginConfig, Proxy, RetryConfig, digest_bound_resource_id,
+    validate_backend_tls_san_allow_list_entry, validate_backend_tls_sni, validate_host_entry,
+    validate_system_trust_roots_skip_verify_pairing, validate_tls_material_source_field,
 };
 use crate::plugins::mesh::workload_metrics::validate_istio_telemetry_config;
 use crate::startup::sanitize_startup_cause;
@@ -93,6 +95,7 @@ pub(super) fn translate(
             Ok(true)
         }
         "VirtualService" => {
+            require_routable_virtual_service(object)?;
             // Issue #7499: a mesh-bound VirtualService's destinations in other
             // namespaces are admitted (ReferenceGrant, existing non-ExternalName
             // Service and port, EndpointSlice attribution) before anything is
@@ -1056,14 +1059,15 @@ fn mesh_rules(
     }
     let mut to = Vec::new();
     let mut has_unconstrained_to = false;
-    for request in rule
+    for (index, entry) in rule
         .get("to")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|to| request_match(object, to.get("operation").unwrap_or(&Value::Null)))
+        .enumerate()
     {
-        let request = request?;
+        let request = request_match(object, entry.get("operation").unwrap_or(&Value::Null))?;
+        validate_operation_patterns(object, index, &request)?;
         if request_match_is_unconstrained(&request) {
             has_unconstrained_to = true;
         } else {
@@ -1330,6 +1334,45 @@ fn request_match(object: &K8sObject, operation: &Value) -> Result<RequestMatch, 
     })
 }
 
+/// Check the patterns of one `to[].operation`, before an operation without
+/// constraints can remove it from the translated rule.
+fn validate_operation_patterns(
+    object: &K8sObject,
+    index: usize,
+    request: &RequestMatch,
+) -> Result<(), K8sTranslateError> {
+    const METHOD: &str = "method pattern (expected a method, `*`, `<prefix>*`, or `*<suffix>`)";
+    const PATH: &str = "path pattern (path templates and braces are not supported)";
+    const HOST: &str = "host pattern (expected hostname, [ipv6], or host:port/host:* with u16 \
+                        numeric or `*` port)";
+    // Istio reads `{*}` and `{**}` as path templates and refuses every other
+    // brace. The native check refuses only the templates.
+    let has_no_brace: fn(&str) -> bool = |pattern| !pattern.contains(['{', '}']);
+    let is_method: fn(&str) -> bool = is_valid_request_match_method_pattern;
+    let is_host: fn(&str) -> bool = is_valid_request_match_host_pattern;
+    for (field, patterns, is_valid, expected) in [
+        ("methods", &request.methods, is_method, METHOD),
+        ("notMethods", &request.not_methods, is_method, METHOD),
+        ("paths", &request.paths, has_no_brace, PATH),
+        ("notPaths", &request.not_paths, has_no_brace, PATH),
+        ("hosts", &request.hosts, is_host, HOST),
+        ("notHosts", &request.not_hosts, is_host, HOST),
+    ] {
+        for (k, pattern) in patterns.iter().enumerate() {
+            if !is_valid(pattern) {
+                return Err(invalid_resource(
+                    object,
+                    format!(
+                        "rules[].to[{index}].operation.{field}[{k}] {pattern:?} is not a valid \
+                         {expected}"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_supported_operation_fields(
     object: &K8sObject,
     operation: &Value,
@@ -1452,8 +1495,9 @@ fn condition_match(
         ));
     }
     // Normalize `connection.sni` values (one trailing dot stripped, ASCII
-    // lowercased, U-labels converted to A-labels), as every other load surface
-    // does, so the translated policy compares directly with the received SNI.
+    // lowercased, U-labels converted to A-labels) and `destination.port` values
+    // (plain decimal), as every other load surface does, so the translated
+    // policy compares directly with the received SNI and the connection's port.
     // Validation above admitted every value this can convert.
     normalize_mesh_condition_values(&mut condition);
     Ok(condition)
@@ -1966,13 +2010,24 @@ fn translate_jwt_rule(object: &K8sObject, rule: &Value) -> Result<MeshJwtRule, K
 
     let output_claim_to_headers = jwt_output_claim_to_headers(object, rule)?;
 
+    refuse_unsupported_space_delimited_claims(object, rule)?;
+    let presence_is_permissive = jwt_presence_is_permissive(object, rule)?;
+
     // Recognized-but-unenforced JWT-rule fields. Warn by FIELD NAME only —
     // a `fromCookies` entry names the cookie a token rides in, so echoing the
     // value would log a credential location. The same fields are surfaced in
     // the resource's `deferred_fields` status block
     // (`request_authentication_deferred_fields`); keep the two in sync.
-    for field in ["outputPayloadToHeader", "fromCookies", "timeout"] {
-        if rule.get(field).is_some() {
+    for (field, present) in [
+        (
+            "outputPayloadToHeader",
+            rule.get("outputPayloadToHeader").is_some(),
+        ),
+        ("fromCookies", rule.get("fromCookies").is_some()),
+        ("timeout", rule.get("timeout").is_some()),
+        ("presence", presence_is_permissive),
+    ] {
+        if present {
             tracing::warn!(
                 namespace = %sanitize_startup_cause(
                     format!("{:?}", object.metadata.namespace.to_string()),
@@ -1999,6 +2054,57 @@ fn translate_jwt_rule(object: &K8sObject, rule: &Value) -> Result<MeshJwtRule, K
         forward_original_token,
         output_claim_to_headers,
     })
+}
+
+/// Refuse `jwtRules[].spaceDelimitedClaims` entries Ferrum cannot honour.
+///
+/// Only `scope` and `permission` are read as space-delimited lists, as in Istio
+/// with or without the field. An entry for any other claim is refused.
+fn refuse_unsupported_space_delimited_claims(
+    object: &K8sObject,
+    rule: &Value,
+) -> Result<(), K8sTranslateError> {
+    let claims = optional_string_array(
+        object,
+        rule,
+        "spaceDelimitedClaims",
+        "RequestAuthentication jwtRules[].spaceDelimitedClaims",
+    )?;
+    for (index, claim) in claims.iter().enumerate() {
+        if !crate::modes::mesh::config::MESH_SPACE_DELIMITED_CLAIMS.contains(&claim.as_str()) {
+            return Err(invalid_resource(
+                object,
+                format!(
+                    "RequestAuthentication jwtRules[].spaceDelimitedClaims[{index}] {claim:?} is \
+                     not supported (only `scope` and `permission` are split on spaces)"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read `jwtRules[].presence`: whether it is `PERMISSIVE`.
+///
+/// Ferrum implements Istio's default, `OPTIONAL`: a request without a token is
+/// allowed and an invalid token is refused. `PERMISSIVE` would also allow an
+/// invalid token, so keeping the default only refuses more. `REQUIRED` would
+/// refuse a request without the token, which Ferrum does not do, so that value
+/// and any unknown one refuse the resource.
+fn jwt_presence_is_permissive(object: &K8sObject, rule: &Value) -> Result<bool, K8sTranslateError> {
+    match rule.get("presence") {
+        None | Some(Value::Null) => Ok(false),
+        Some(presence) => match presence.as_str() {
+            Some("OPTIONAL") => Ok(false),
+            Some("PERMISSIVE") => Ok(true),
+            _ => Err(invalid_resource(
+                object,
+                "RequestAuthentication jwtRules[].presence supports only `OPTIONAL` and \
+                 `PERMISSIVE`; to require a token, remove the field and add a DENY \
+                 AuthorizationPolicy with `notRequestPrincipals: [\"*\"]` for the HTTP ports",
+            )),
+        },
+    }
 }
 
 /// Translate `jwtRules[].outputClaimToHeaders` (issue #4277).
@@ -2321,6 +2427,9 @@ fn destination_rule(
     } else {
         host_stripped
     };
+    if let Some(message) = unenforced_destination_rule_field(object) {
+        return Err(invalid_resource(object, message));
+    }
 
     let traffic_policy = object
         .spec
@@ -2394,6 +2503,106 @@ fn destination_rule(
         subsets,
         export_to,
     })
+}
+
+/// Every client TLS block of a DestinationRule: its top-level policy, its
+/// ports, its subsets, and their ports.
+fn destination_rule_client_tls(object: &K8sObject) -> Vec<&Value> {
+    let subsets = object.spec.get("subsets").and_then(Value::as_array);
+    std::iter::once(&object.spec)
+        .chain(subsets.into_iter().flatten())
+        .filter_map(|scope| scope.get("trafficPolicy"))
+        .flat_map(|policy| {
+            let ports = policy.get("portLevelSettings").and_then(Value::as_array);
+            std::iter::once(policy).chain(ports.into_iter().flatten())
+        })
+        .filter_map(|policy| policy.get("tls"))
+        .filter(|tls| tls.is_object())
+        .collect()
+}
+
+/// Whether a client TLS block asks the client to originate TLS. An omitted
+/// `mode` is `SIMPLE`.
+fn client_tls_originates(tls: &Value) -> bool {
+    string_field(tls, "mode") != Some("DISABLE")
+}
+
+/// Why a DestinationRule cannot be translated: it names a field that limits
+/// which clients it applies to, how the server is verified, or which
+/// certificate the client presents, and that Ferrum does not enforce. A
+/// `DISABLE` block never uses its TLS material, so `caCrl` and `credentialName`
+/// limit nothing there.
+fn unenforced_destination_rule_field(object: &K8sObject) -> Option<&'static str> {
+    if object
+        .spec
+        .get("workloadSelector")
+        .is_some_and(|selector| !selector.is_null())
+    {
+        return Some(
+            "DestinationRule spec.workloadSelector is not supported: Ferrum applies a rule to \
+             every client workload that can see it. Remove workloadSelector to apply the rule to \
+             all of them",
+        );
+    }
+    let is_set = |tls: &Value, field: &str| {
+        tls.get(field)
+            .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+    };
+    destination_rule_client_tls(object)
+        .into_iter()
+        .filter(|tls| client_tls_originates(tls))
+        .find_map(|tls| {
+            if is_set(tls, "caCrl") {
+                Some(
+                    "trafficPolicy.tls.caCrl is not supported: Ferrum does not check the server \
+                     certificate against a per-rule revocation list. Remove caCrl to apply the \
+                     rule without one",
+                )
+            } else if is_set(tls, "credentialName") {
+                Some(
+                    "trafficPolicy.tls.credentialName is not supported: Ferrum does not load TLS \
+                     material from it. Name the material with caCertificates, and with \
+                     clientCertificate and privateKey for MUTUAL; for ISTIO_MUTUAL only remove it",
+                )
+            } else {
+                None
+            }
+        })
+}
+
+/// Fail-closed stand-in for a DestinationRule refused for a field Ferrum does
+/// not enforce ([`unenforced_destination_rule_field`]).
+///
+/// A refused rule that originates TLS keeps governing its destination: the
+/// stand-in keeps only the rule's host and `exportTo`, with a client TLS block
+/// that closes the whole destination ([`MeshTrafficPolicyTls::refused`]). The
+/// skip map still carries the translation error, so status keeps reporting the
+/// resource as rejected.
+///
+/// `None` leaves the rule out like any other refused DestinationRule: it names
+/// no such field, originates no TLS, or has no readable host or `exportTo`.
+pub(crate) fn refused_destination_rule(
+    options: &K8sTranslationOptions,
+    object: &K8sObject,
+) -> Option<MeshDestinationRule> {
+    unenforced_destination_rule_field(object)?;
+    if !destination_rule_client_tls(object)
+        .into_iter()
+        .any(client_tls_originates)
+    {
+        return None;
+    }
+    let mut visible = object.clone();
+    visible
+        .spec
+        .as_object_mut()?
+        .retain(|field, _| matches!(field.as_str(), "host" | "exportTo"));
+    let mut rule = destination_rule(&mut K8sAccumulator::new(options.clone()), &visible).ok()?;
+    rule.traffic_policy = Some(MeshTrafficPolicy {
+        tls: Some(MeshTrafficPolicyTls::refused()),
+        ..MeshTrafficPolicy::default()
+    });
+    Some(rule)
 }
 
 /// Parse Istio `trafficPolicy.portLevelSettings` into a per-port
@@ -3833,6 +4042,23 @@ fn service_entry(object: &K8sObject) -> Result<ServiceEntry, K8sTranslateError> 
     if hosts.is_empty() {
         return Err(invalid_resource(object, "ServiceEntry requires spec.hosts"));
     }
+    // Ferrum does not check server certificates against this list, so only an
+    // absent or empty one is accepted.
+    if !optional_string_array(
+        object,
+        &object.spec,
+        "subjectAltNames",
+        "ServiceEntry spec.subjectAltNames",
+    )?
+    .is_empty()
+    {
+        return Err(invalid_resource(
+            object,
+            "ServiceEntry spec.subjectAltNames is not supported: Ferrum does not check the \
+             server certificate against it. Set trafficPolicy.tls.subjectAltNames in a \
+             DestinationRule for the host instead",
+        ));
+    }
 
     // Istio's omitted or explicitly empty `spec.exportTo` is public. Preserve
     // that at the Kubernetes boundary as an explicit `["*"]`, because the native
@@ -4514,6 +4740,7 @@ fn materialize_route_candidate(
         route_plugins.push(request_termination_plugin_for_proxy(
             &proxy.id,
             namespace,
+            404,
             super::VIRTUAL_SERVICE_UNSUPPORTED_MATCH_TERMINATION_MESSAGE,
         ));
     }
@@ -6269,6 +6496,259 @@ fn check_virtual_service_cross_namespace_destination(
         return Err(refuse(reason.to_string()));
     }
     Ok(())
+}
+
+/// Refuse a VirtualService that cannot be routed as a whole.
+fn require_routable_virtual_service(object: &K8sObject) -> Result<(), K8sTranslateError> {
+    // A route needs at least one host.
+    if string_array(&object.spec, "hosts").is_empty() {
+        return Err(invalid_resource(
+            object,
+            "VirtualService spec.hosts is required: a VirtualService without hosts is only the \
+             target of another one's http[].delegate, which Ferrum does not follow. Set \
+             spec.hosts, or put its routes in the VirtualService that delegates to it",
+        ));
+    }
+    let Some(action) = unsupported_http_action(object) else {
+        return Ok(());
+    };
+    let mut message = format!("VirtualService {action} is not supported");
+    if virtual_service_hosts(object).len() > MAX_HOSTS_PER_PROXY {
+        message.push_str(&format!(
+            ". Its hosts are not kept closed either: spec.hosts has more than \
+             {MAX_HOSTS_PER_PROXY} entries, which no route can have"
+        ));
+    }
+    Err(invalid_resource(object, message))
+}
+
+/// The first `http[]` action of a VirtualService that Ferrum does not carry
+/// out, as `http[<index>].<field>`. The entries are matched in order, so one
+/// such entry refuses the whole VirtualService.
+fn unsupported_http_action(object: &K8sObject) -> Option<String> {
+    let entries = object.spec.get("http")?.as_array()?;
+    entries.iter().enumerate().find_map(|(index, entry)| {
+        ["directResponse", "delegate"]
+            .into_iter()
+            .find(|field| entry.get(field).is_some_and(|value| !value.is_null()))
+            .map(|field| format!("http[{index}].{field}"))
+    })
+}
+
+/// The distinct `spec.hosts` of a VirtualService.
+fn virtual_service_hosts(object: &K8sObject) -> BTreeSet<String> {
+    string_array(&object.spec, "hosts")
+        .into_iter()
+        .map(|host| host.to_lowercase())
+        .collect()
+}
+
+/// The hosts to keep closed while a VirtualService is refused for an
+/// [`unsupported_http_action`]; none for any other VirtualService. A host that
+/// no data plane accepts, such as `*`, never had a route and is left out, and
+/// so are more hosts than a route can have.
+fn hosts_to_close(object: &K8sObject) -> BTreeSet<String> {
+    let mut hosts = virtual_service_hosts(object);
+    if unsupported_http_action(object).is_none() || hosts.len() > MAX_HOSTS_PER_PROXY {
+        return BTreeSet::new();
+    }
+    hosts.retain(|host| validate_host_entry(host).is_ok());
+    hosts
+}
+
+/// Where the routes of a VirtualService apply: its gateways, and the `exportTo`
+/// of its mesh binding.
+#[derive(PartialEq, Eq, Hash)]
+struct ClosedHostScope {
+    gateways: Option<BTreeSet<String>>,
+    mesh_export_to: Option<Vec<String>>,
+}
+
+impl ClosedHostScope {
+    fn of(object: &K8sObject) -> Self {
+        Self {
+            gateways: parse_l4_virtual_service_gateways(object)
+                .ok()
+                .map(BTreeSet::from_iter),
+            // An `exportTo` that cannot be read closes the hosts for the
+            // VirtualService's own namespace.
+            mesh_export_to: virtual_service_mesh_http_route_export_to(object)
+                .unwrap_or_else(|_| Some(vec![".".to_string()])),
+        }
+    }
+}
+
+/// The broadest wildcard that `scope` keeps among `*.{suffix}` and those above it.
+fn broadest_kept_wildcard<'a>(
+    kept: &HashMap<(&str, &str), HashSet<&ClosedHostScope>>,
+    namespace: &str,
+    scope: &ClosedHostScope,
+    suffix: &'a str,
+) -> Option<&'a str> {
+    std::iter::once(suffix)
+        .chain(dot_ancestors(suffix))
+        .filter(|wildcard| {
+            kept.get(&(namespace, *wildcard))
+                .is_some_and(|scopes| scopes.contains(scope))
+        })
+        .last()
+}
+
+/// Publish the routes that keep the [`hosts_to_close`] of the `refused`
+/// VirtualServices closed, and record how many hosts of each are.
+///
+/// Each host gets one route on `/` that answers every request with 500, bound
+/// to the mesh as the VirtualService is. The routes have no owner, so route
+/// admission never refuses them: it refuses the object whose route claims the
+/// same host and path instead.
+///
+/// Two wildcards of which one covers the other cannot share a path. In
+/// different [`ClosedHostScope`]s one route for both would close hosts where no
+/// VirtualService names them, so the older VirtualService keeps its route and
+/// the other has none, as if both had been accepted. In one scope the broader
+/// route, if there is one, closes both.
+pub(super) fn close_refused_virtual_service_hosts(
+    acc: &mut K8sAccumulator,
+    refused: &[&K8sObject],
+) {
+    let mut closed: Vec<(&K8sObject, ClosedHostScope, BTreeSet<String>)> = refused
+        .iter()
+        .map(|object| (*object, ClosedHostScope::of(object), hosts_to_close(object)))
+        .filter(|(_, _, hosts)| !hosts.is_empty())
+        .collect();
+    let created = |object: &K8sObject| {
+        let created = object.metadata.creation_timestamp.as_deref();
+        created.and_then(parse_k8s_timestamp)
+    };
+    closed.sort_by(|(left, ..), (right, ..)| {
+        compare_creation_timestamps(&created(left), &created(right)).then_with(|| {
+            (&left.metadata.namespace, &left.metadata.name)
+                .cmp(&(&right.metadata.namespace, &right.metadata.name))
+        })
+    });
+
+    // Wildcards are read as their suffix, so that the ones covering a host are
+    // found among its `dot_ancestors`.
+    let wildcards = || {
+        closed.iter().flat_map(|(object, scope, hosts)| {
+            hosts
+                .iter()
+                .filter_map(|host| host.strip_prefix("*."))
+                .map(move |wildcard| (object.metadata.namespace.as_str(), scope, wildcard))
+        })
+    };
+
+    // The scopes that keep each wildcard, judged by age against the wildcards of
+    // other scopes only.
+    let mut kept: HashMap<(&str, &str), HashSet<&ClosedHostScope>> = HashMap::new();
+    let mut above_kept: HashMap<(&str, &str), HashSet<&ClosedHostScope>> = HashMap::new();
+    for (namespace, scope, wildcard) in wildcards() {
+        let other_scope =
+            |scopes: &HashSet<&ClosedHostScope>| scopes.iter().any(|other| *other != scope);
+        let conflicts = above_kept
+            .get(&(namespace, wildcard))
+            .is_some_and(other_scope)
+            || dot_ancestors(wildcard)
+                .any(|ancestor| kept.get(&(namespace, ancestor)).is_some_and(other_scope));
+        if conflicts {
+            continue;
+        }
+        kept.entry((namespace, wildcard)).or_default().insert(scope);
+        for ancestor in dot_ancestors(wildcard) {
+            above_kept
+                .entry((namespace, ancestor))
+                .or_default()
+                .insert(scope);
+        }
+    }
+
+    // A wildcard that gets a route is closed by it in every scope that names it,
+    // also where it conflicted with an older one, which that route closes too.
+    let routed: HashSet<(&str, &str)> = wildcards()
+        .filter_map(|(namespace, scope, wildcard)| {
+            broadest_kept_wildcard(&kept, namespace, scope, wildcard)
+                .map(|broadest| (namespace, broadest))
+        })
+        .collect();
+    for (namespace, scope, wildcard) in wildcards() {
+        if routed.contains(&(namespace, wildcard)) {
+            kept.entry((namespace, wildcard)).or_default().insert(scope);
+        }
+    }
+
+    let mut published: HashSet<(&str, String)> = HashSet::new();
+    for (object, scope, hosts) in &closed {
+        let namespace = object.metadata.namespace.as_str();
+        let mut closed_hosts = 0;
+        let mut proxy_ids: BTreeSet<String> = BTreeSet::new();
+        for host in hosts {
+            let mut route_host = host.clone();
+            if let Some(suffix) = host.strip_prefix("*.") {
+                let Some(wildcard) = broadest_kept_wildcard(&kept, namespace, scope, suffix) else {
+                    continue;
+                };
+                route_host = format!("*.{wildcard}");
+            }
+            closed_hosts += 1;
+            let id = digest_bound_resource_id(
+                super::resource_id(
+                    "istio-vs-closed",
+                    namespace,
+                    route_host.trim_start_matches("*."),
+                    "",
+                ),
+                &format!(
+                    "closed|{}|{namespace}|{}|{route_host}",
+                    namespace.len(),
+                    route_host.len()
+                ),
+                super::gateway_api::GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN,
+            );
+            if published.insert((namespace, route_host.clone())) {
+                let mut proxy = proxy_for_route(RouteProxySpec {
+                    id: id.clone(),
+                    namespace: namespace.to_string(),
+                    hosts: vec![route_host],
+                    listen_path: Some("/".to_string()),
+                    strip_listen_path: false,
+                    preserve_host_header: false,
+                    backend_host: VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST.to_string(),
+                    backend_port: VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT,
+                    upstream_id: None,
+                    backend_scheme: BackendScheme::Http,
+                    listen_port: None,
+                    retry: None,
+                    backend_read_timeout_ms: None,
+                });
+                let plugin = request_termination_plugin_for_proxy(
+                    &id,
+                    namespace,
+                    500,
+                    super::VIRTUAL_SERVICE_REFUSED_TERMINATION_MESSAGE,
+                );
+                attach_route_plugins_to_proxy(&mut proxy, std::slice::from_ref(&plugin));
+                acc.upsert_proxy(proxy, SourceKind::Istio);
+                acc.config.plugin_configs.push(plugin);
+            }
+            proxy_ids.insert(id);
+        }
+        if closed_hosts == 0 {
+            continue;
+        }
+        acc.closed_virtual_service_hosts
+            .insert(super::K8sResourceKey::from_object(object), closed_hosts);
+        if let Some(export_to) = &scope.mesh_export_to {
+            acc.mesh.virtual_service_http_routes.push(
+                crate::modes::mesh::config::MeshVirtualServiceHttpRoutes {
+                    name: object.metadata.name.clone(),
+                    namespace: namespace.to_string(),
+                    export_to: export_to.clone(),
+                    proxy_ids: proxy_ids.into_iter().collect(),
+                    authorized_cross_namespace_targets: Default::default(),
+                },
+            );
+        }
+    }
 }
 
 fn virtual_service_routes(

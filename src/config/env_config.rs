@@ -3540,8 +3540,9 @@ pub struct EnvConfig {
 
     /// Admin API TLS client CA bundle for mTLS verification
     pub admin_tls_client_ca_bundle_path: Option<String>,
-    /// Disable outbound TLS certificate verification for all outbound connections
-    /// (backend proxy, service discovery, plugin HTTP calls). For testing only.
+    /// Disable outbound TLS certificate verification for clients that inherit this
+    /// setting (backend proxy, service discovery, plugin HTTP calls). For testing only.
+    /// `load_testing` has its own switch, and the email channel always verifies.
     pub tls_no_verify: bool,
     /// Admin API read-only mode (default: false, always true in DP mode)
     pub admin_read_only: bool,
@@ -4278,7 +4279,8 @@ pub struct EnvConfig {
     /// Any other value is from 32 KiB to 1 GiB. Default: 64 MiB.
     pub jwks_verified_token_cache_max_bytes: u64,
     /// Maximum entries in the circuit breaker cache. Entries are keyed by
-    /// proxy_id::host:port. Stale entries from removed upstream targets are
+    /// `namespace|proxy_id::host:port`, or by `namespace|proxy_id` for a stream
+    /// proxy without an upstream. Stale entries from removed upstream targets are
     /// pruned during config reload. This cap prevents unbounded growth from
     /// target churn in dynamic environments (e.g., Kubernetes pod cycling).
     /// Default: 10000.

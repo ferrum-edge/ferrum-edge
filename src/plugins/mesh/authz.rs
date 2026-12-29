@@ -217,6 +217,11 @@ pub struct MeshAuthz {
     /// [`TrustedAssertorIndex`] and [`AssertionGrant`] for matching and grant
     /// semantics.
     trusted_hbone_assertors: TrustedAssertorIndex,
+    /// `node_waypoint_assertors` of the slice in this plugin's config: each
+    /// NodeWaypoint SVID with the identities it fronts. Only a relay from one of
+    /// these assertors, for an identity it fronts, counts as judged at Layer 7
+    /// by its source. Empty without `per_pod_policy_scoping`.
+    node_waypoint_inventory: HashMap<SpiffeId, HashSet<SpiffeId>>,
     /// When `true`, the construction-time slice-level scope filter is
     /// skipped and policies are filtered per-request using
     /// [`RequestContext::node_waypoint_policy_scope`] instead. Used in
@@ -3288,9 +3293,9 @@ fn normalize_authz_policies(policies: &mut [MeshPolicy]) {
         normalize_mesh_policy_header_names(policy);
         for rule in &mut policy.rules {
             // A slice arriving over xDS / MeshSubscribe never passed
-            // `MeshConfig::normalize()`, so normalize `connection.sni` values
-            // here too, to the spelling of the received SNI they are compared
-            // with.
+            // `MeshConfig::normalize()`, so normalize `connection.sni` and
+            // `destination.port` values here too, to the spelling of the
+            // received SNI and the port they are compared with.
             for condition in &mut rule.when {
                 normalize_mesh_condition_values(condition);
             }
@@ -3739,6 +3744,15 @@ impl MeshAuthz {
         // Parsed (and refused when malformed) on every topology; only a
         // NodeWaypoint resolves it into per-route candidate tables.
         let route_branch_configs = parse_node_waypoint_route_branches(config)?;
+        let mut node_waypoint_inventory: HashMap<SpiffeId, HashSet<SpiffeId>> = HashMap::new();
+        if per_pod_policy_scoping {
+            for assertor in &slice.node_waypoint_assertors {
+                node_waypoint_inventory
+                    .entry(assertor.spiffe_id.clone())
+                    .or_default()
+                    .extend(assertor.asserts.iter().cloned());
+            }
+        }
 
         let mut authz = Self {
             slice,
@@ -3781,6 +3795,7 @@ impl MeshAuthz {
             relay_policy_superset_header_rule_names,
             equivalent_trust_domains,
             trusted_hbone_assertors,
+            node_waypoint_inventory,
             per_pod_policy_scoping,
             has_scoped_policies,
             has_scoped_capture_destination_policies,
@@ -5582,12 +5597,20 @@ impl Plugin for MeshAuthz {
         // (or as a strict Layer-4 session for a raw stream). The tunnel stays
         // opaque here, but its HTTP-only predicates are the upstream's
         // decision, not an unobservable attribute that refuses every ALLOW.
+        // The slice's NodeWaypoint inventory decides that; an `asserts` list
+        // alone trusts only the asserted identity. The mesh runtime embeds the
+        // slice it applied. A `mesh_slice` written in plugin config brings its
+        // own inventory, and whoever writes that also chooses the policies.
         let upstream_enforced_l7 = connect_relay
             && self.per_pod_policy_scoping
             && baggage_outcome == BaggageOutcome::Honored
             && match (ctx.peer_spiffe_id.as_ref(), source_principal.as_ref()) {
                 (Some(peer), Some(asserted)) => {
                     hbone_assertor_fronts_identity(&self.trusted_hbone_assertors, peer, asserted)
+                        && self
+                            .node_waypoint_inventory
+                            .get(peer)
+                            .is_some_and(|fronted| fronted.contains(asserted))
                 }
                 _ => false,
             };
@@ -7053,9 +7076,10 @@ pub(crate) fn hbone_assertion_verdict(
 
 /// Whether `peer`'s exact-SPIFFE entry carries an explicit grant fronting
 /// `asserted` (a CP-derived NodeWaypoint assertor, or an operator object entry
-/// `{"assertor": "spiffe://…", "asserts": [...]}`): an assertor that
-/// terminates the asserted source's traffic itself, as opposed to a
-/// same-namespace or mesh-wide relay grant (review F2, round 5).
+/// `{"assertor": "spiffe://…", "asserts": [...]}`), as opposed to a
+/// same-namespace or mesh-wide relay grant (review F2, round 5). It does not
+/// say that the assertor is a NodeWaypoint; the caller checks the slice's
+/// inventory for that.
 pub(crate) fn hbone_assertor_fronts_identity(
     assertors: &TrustedAssertorIndex,
     peer: &SpiffeId,

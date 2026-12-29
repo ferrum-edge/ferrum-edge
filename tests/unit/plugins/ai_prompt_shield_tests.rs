@@ -1446,6 +1446,109 @@ async fn test_structured_responses_input_detects_cross_part_match() {
     assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
 }
 
+/// A plain string in a content array is a text part of the message.
+#[tokio::test]
+async fn test_plain_strings_in_a_content_array_are_scanned_and_redacted() {
+    let request = json!({
+        "model": "gpt-4o",
+        "messages": [
+            {"role": "system", "content": ["SSN 123-45-6789"]},
+            {"role": "user", "content": [
+                "hello",
+                "SSN 987-65-4321",
+                {"type": "text", "text": "SSN 123-45-6788"}
+            ]}
+        ]
+    });
+
+    let reject = AiPromptShield::new(&json!({"patterns": ["ssn"]})).unwrap();
+    let user_strings = json!({
+        "messages": [{"role": "user", "content": ["hello", "SSN 987-65-4321"]}]
+    });
+    for body in [&request, &user_strings] {
+        let mut ctx = make_post_ctx(body);
+        assert_reject(
+            reject
+                .before_proxy(&mut ctx, &mut make_post_headers())
+                .await,
+            Some(400),
+        );
+    }
+
+    let redact = AiPromptShield::new(&json!({
+        "action": "redact",
+        "patterns": ["ssn"],
+        "exclude_roles": ["system"]
+    }))
+    .unwrap();
+    let redacted = redact
+        .transform_request_body(
+            &serde_json::to_vec(&request).unwrap(),
+            Some("application/json"),
+            &make_transform_headers(),
+        )
+        .await
+        .expect("the user message holds a match");
+    let redacted: serde_json::Value = serde_json::from_slice(&redacted).unwrap();
+    assert_eq!(
+        redacted["messages"],
+        json!([
+            {"role": "system", "content": ["SSN 123-45-6789"]},
+            {"role": "user", "content": [
+                "hello",
+                "SSN [REDACTED:ssn]",
+                {"type": "text", "text": "SSN [REDACTED:ssn]"}
+            ]}
+        ])
+    );
+}
+
+/// Neighbouring entries of one content array are one text, whichever way each of
+/// them is written. The strings of a top-level list are texts of their own.
+#[tokio::test]
+async fn test_cross_part_scan_joins_plain_strings_of_one_content_array() {
+    let user = |content: serde_json::Value| json!({"role": "user", "content": content});
+    let split = json!(["alice@", "example.com"]);
+    let mixed = json!(["alice@", {"type": "text", "text": "example.com"}]);
+    let tool_result =
+        json!([{"type": "tool_result", "tool_use_id": "toolu_1", "content": split.clone()}]);
+    for scan_fields in ["content", "all"] {
+        let plugin = AiPromptShield::new(&json!({
+            "patterns": ["email"],
+            "scan_fields": scan_fields
+        }))
+        .unwrap();
+        for request in [
+            json!({"messages": [user(split.clone())]}),
+            json!({"messages": [user(mixed.clone())]}),
+            json!({"messages": [user(tool_result.clone())]}),
+            json!({"input": [user(split.clone())]}),
+        ] {
+            let mut ctx = make_post_ctx(&request);
+            let result = plugin
+                .before_proxy(&mut ctx, &mut make_post_headers())
+                .await;
+            assert_reject(result, Some(400));
+        }
+        for request in [
+            json!({"input": split.clone()}),
+            json!({"prompt": split.clone()}),
+            json!({"messages": [user(json!([
+                "alice@",
+                {"type": "image_url", "image_url": {"url": "https://example.invalid/x"}},
+                "example.com"
+            ]))]}),
+        ] {
+            let mut ctx = make_post_ctx(&request);
+            assert_continue(
+                plugin
+                    .before_proxy(&mut ctx, &mut make_post_headers())
+                    .await,
+            );
+        }
+    }
+}
+
 // ─── Custom redaction placeholder ───────────────────────────────────────
 
 #[tokio::test]
@@ -6366,6 +6469,14 @@ async fn content_mode_scans_and_redacts_tool_call_arguments_in_every_provider_sp
             "openai tool_calls[] object arguments",
             json!({"messages": [{"role": "assistant", "tool_calls": [{
                 "function": {"name": "lookup", "arguments": {"ssn": "123-45-6789"}}
+            }]}]}),
+        ),
+        (
+            "openai tool_calls[].custom.input",
+            json!({"messages": [{"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1",
+                "type": "custom",
+                "custom": {"name": "lookup", "input": "find 123-45-6789"}
             }]}]}),
         ),
         (

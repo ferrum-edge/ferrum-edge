@@ -17187,7 +17187,7 @@ fn admin_metrics_openapi_accepts_typed_mode_breaker_and_health_fixtures() {
     assert!(breaker.get("type").is_some());
     // HTTP-family direct-backend breakers are keyed by the dispatched backend
     // `host:port` and report it as `target`; only direct-backend stream
-    // proxies (and an upstream with no selected target) are per-proxy (#7695).
+    // proxies are per-proxy (#7695).
     let target_description = breaker["description"]
         .as_str()
         .expect("circuit breaker target description");
@@ -21320,6 +21320,98 @@ fn mesh_authz_component_matches_runtime_admission() {
         ])),
     ] {
         assert_component_validity(&spec, "MeshAuthzConfig", &invalid, false);
+    }
+}
+
+/// The matcher patterns of `MeshAuthzConfig` agree with the constructor, for a
+/// positive field and its negation. Only the positive identity globs restrict
+/// repeated `*`.
+#[test]
+fn mesh_authz_matcher_patterns_match_constructor_admission() {
+    use ferrum_edge::plugins::mesh::authz::MeshAuthz;
+
+    let spec: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
+    let methods = [
+        ("GET", true),
+        ("M-SEARCH", true),
+        ("*", true),
+        ("P*", true),
+        ("*ET", true),
+        ("", false),
+        ("**", false),
+        ("P*T", false),
+        ("GET POST", false),
+        ("P *", false),
+    ];
+    let paths = [
+        ("/api/*", true),
+        ("/a{b", true),
+        ("/users/{id}", true),
+        ("/tenants/{*}/admin", false),
+        ("/files/{**}", false),
+    ];
+    // The value, whether a positive glob accepts it, and whether a negated one
+    // does.
+    let identities = [
+        ("*", true, true),
+        ("prod-*", true, true),
+        ("*prod*", true, true),
+        ("**", true, true),
+        ("**/sa/api", true, true),
+        ("td/**/api", true, true),
+        ("td/ns/**", true, true),
+        ("a**b", false, true),
+        ("a**", false, true),
+        ("**b", false, true),
+        ("td/**b/api", false, true),
+        ("***", false, true),
+        ("prod-?", false, false),
+        ("[ab]", false, false),
+        ("prod]", false, false),
+    ];
+    let mut cases = Vec::new();
+    for field in ["methods", "not_methods"] {
+        for (value, valid) in methods {
+            cases.push((json!({"to": [{field: [value]}]}), valid));
+        }
+    }
+    for field in ["paths", "not_paths"] {
+        for (value, valid) in paths {
+            cases.push((json!({"to": [{field: [value]}]}), valid));
+        }
+    }
+    for (value, valid, negated_valid) in identities {
+        for field in [
+            "spiffe_id_pattern",
+            "namespace_pattern",
+            "trust_domain_pattern",
+        ] {
+            cases.push((json!({"from": [{field: value}]}), valid));
+        }
+        for field in [
+            "not_spiffe_id_patterns",
+            "not_namespace_patterns",
+            "not_trust_domain_patterns",
+        ] {
+            cases.push((json!({"source_negation": {field: [value]}}), negated_valid));
+        }
+    }
+
+    for (mut rule, expected_valid) in cases {
+        rule["action"] = json!("deny");
+        let config = json!({"mesh_policies": [{
+            "name": "patterns",
+            "namespace": "default",
+            "scope": {"kind": "mesh_wide"},
+            "rules": [rule],
+        }]});
+        assert_component_validity(&spec, "MeshAuthzConfig", &config, expected_valid);
+        assert_eq!(
+            MeshAuthz::new(&config).is_ok(),
+            expected_valid,
+            "mesh_authz constructor disagrees with the schema for {config}"
+        );
     }
 }
 

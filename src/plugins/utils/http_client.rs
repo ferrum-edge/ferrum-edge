@@ -873,9 +873,9 @@ impl PluginTlsPosture {
         if tls_no_verify {
             if tls_ca_bundle_path.is_some() || !crls.is_empty() {
                 tracing::warn!(
-                    "FERRUM_TLS_NO_VERIFY disables plugin HTTP certificate verification; the \
-                     configured FERRUM_TLS_CA_BUNDLE_PATH / FERRUM_TLS_CRL_FILE_PATH are not \
-                     applied to plugin egress"
+                    "FERRUM_TLS_NO_VERIFY disables certificate verification for the plugin HTTP \
+                     clients that inherit it; they do not apply the configured \
+                     FERRUM_TLS_CA_BUNDLE_PATH / FERRUM_TLS_CRL_FILE_PATH"
                 );
             }
             return Self::SkipVerification;

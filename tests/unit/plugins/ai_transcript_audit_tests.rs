@@ -13,6 +13,7 @@ use ferrum_edge::_test_support::{
 use ferrum_edge::config::types::DEFAULT_NAMESPACE;
 use ferrum_edge::config::{BackendAllowIps, BackendEgressPolicy, PoolConfig};
 use ferrum_edge::dns::{DnsCache, DnsConfig};
+use ferrum_edge::plugins::ai_tool_governor::AiToolGovernor;
 use ferrum_edge::plugins::ai_transcript_audit::{
     AI_TRANSCRIPT_AUDIT_CAPTURE_KEYS, AI_TRANSCRIPT_AUDIT_CONFIG_KEYS,
     AI_TRANSCRIPT_AUDIT_CUSTOM_PATTERN_KEYS, AI_TRANSCRIPT_AUDIT_LIMITS_KEYS,
@@ -5371,10 +5372,8 @@ impl Plugin for TerminalToolGovernorDecision {
         _response_status: u16,
         _outcome: &BodyOutcome,
     ) {
-        ctx.metadata.insert(
-            "ai_tool_governor.decision".to_string(),
-            "redact_args".to_string(),
-        );
+        ctx.metadata
+            .insert("ai_tool_governor.decision".to_string(), "deny".to_string());
     }
 }
 
@@ -5463,7 +5462,7 @@ async fn tool_governor_buffered_and_terminal_stream_decisions_force_capture_but_
     assert_eq!(stream_records[0]["capture_reason"], "guardrail");
     assert_eq!(
         stream_records[0]["guardrails"]["ai_tool_governor.decision"],
-        "redact_args"
+        "deny"
     );
 
     let allow_server = mock_sink().await;
@@ -5503,6 +5502,237 @@ async fn tool_governor_buffered_and_terminal_stream_decisions_force_capture_but_
             .is_empty(),
         "an ordinary allow decision must not override a losing sampling roll"
     );
+}
+
+/// A governor config whose policy for `policy_key` redacts `TICKET-` references.
+fn ticket_governor_config(policy_key: &str) -> Value {
+    let policy = json!({
+        "action": "redact_args",
+        "blocked_arg_patterns": [{"name": "ticket", "regex": "TICKET-[0-9]+"}]
+    });
+    json!({ "tools": { policy_key: policy } })
+}
+
+/// Run one buffered response with a call to each of `tools` through a governor
+/// built from `governor`, and return its unsampled audit record. The backend sends
+/// the reference `governed`; another transform turns it into `delivered` before
+/// the governor redacts the body. `redaction` is the audit's own `redaction` block.
+async fn governor_redacted_record(
+    governor: Value,
+    tools: &[&str],
+    redaction: Value,
+    governed: &str,
+    delivered: &str,
+) -> Value {
+    let server = mock_sink().await;
+    let endpoint = format!("{}/ingest", server.uri());
+    let audit = AiTranscriptAudit::new(
+        &config_with_sink(
+            &endpoint,
+            json!({
+                "redaction": redaction,
+                "sampling": {
+                    "rate": 0.0,
+                    "always_capture_on_guardrail": true,
+                    "always_capture_on_error": false
+                }
+            }),
+        ),
+        loopback_http_client(),
+    )
+    .unwrap();
+    audit.start_background_tasks().expect("live start");
+    audit.commit_background_tasks();
+    let dry_run = governor["mode"] == "dry_run";
+    let governor = AiToolGovernor::new(&governor, loopback_http_client()).expect("governor config");
+    let response = |reference: &str| {
+        let calls: Vec<Value> = tools
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| {
+                json!({
+                    "id": format!("call_{index}"),
+                    "type": "function",
+                    "function": {
+                        "name": tool,
+                        "arguments": json!({ "ref": reference }).to_string()
+                    }
+                })
+            })
+            .collect();
+        json!({
+            "id": "chatcmpl-1",
+            "object": "chat.completion",
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": calls
+                },
+                "finish_reason": "tool_calls"
+            }]
+        })
+        .to_string()
+    };
+
+    let mut headers = json_headers();
+    let mut ctx = make_ctx();
+    audit
+        .on_final_request_body_with_context(&mut ctx, &headers, ai_request_body())
+        .await;
+    let result = governor
+        .on_response_body(&mut ctx, 200, &mut headers, response(governed).as_bytes())
+        .await;
+    assert!(matches!(result, PluginResult::Continue), "{result:?}");
+    let redacted = governor
+        .transform_response_body_with_context(
+            &mut ctx,
+            response(delivered).as_bytes(),
+            Some("application/json"),
+            &headers,
+        )
+        .await;
+    assert_eq!(
+        redacted.is_some(),
+        !dry_run,
+        "only an enforcing governor rewrites the matched argument"
+    );
+    let sent = redacted.unwrap_or_else(|| response(delivered).into_bytes());
+    let result = governor
+        .on_final_response_body(&mut ctx, 200, &headers, &sent)
+        .await;
+    assert!(matches!(result, PluginResult::Continue), "{result:?}");
+    audit
+        .capture_final_response_body(&mut ctx, 200, &headers, &sent)
+        .await;
+    let records = wait_for_records(&server).await;
+    assert_eq!(records.len(), 1, "{tools:?}");
+    records[0].clone()
+}
+
+#[tokio::test]
+async fn arguments_redacted_by_the_tool_governor_force_capture() {
+    for (tool, governed) in [
+        ("lookup", "TICKET-4711"),
+        // The list holds names, so no name reads as "not fired".
+        ("false", "TICKET-4711"),
+        // Only the governor's transform sees the matching argument.
+        ("lookup", "none"),
+    ] {
+        let governor = ticket_governor_config(tool);
+        let record =
+            governor_redacted_record(governor, &[tool], json!({}), governed, "TICKET-4711").await;
+        assert_eq!(record["sampled"], false, "{record}");
+        assert_eq!(record["capture_reason"], "guardrail", "{record}");
+        let guardrails = &record["guardrails"];
+        assert_eq!(guardrails["ai_tool_governor.decision"], "allow", "{record}");
+        assert_eq!(
+            guardrails["ai_tool_governor.redacted_tools"], tool,
+            "{record}"
+        );
+    }
+}
+
+/// A global `dry_run` reports the match without rewriting the arguments, and that
+/// report forces capture like a redaction does.
+#[tokio::test]
+async fn arguments_a_dry_run_governor_would_redact_force_capture() {
+    let mut governor = ticket_governor_config("lookup");
+    governor["mode"] = json!("dry_run");
+    let record =
+        governor_redacted_record(governor, &["lookup"], json!({}), "TICKET-1", "TICKET-1").await;
+    assert_eq!(record["sampled"], false, "{record}");
+    assert_eq!(record["capture_reason"], "guardrail", "{record}");
+    let guardrails = &record["guardrails"];
+    assert_eq!(guardrails["ai_tool_governor.decision"], "allow", "{record}");
+    assert_eq!(
+        guardrails["ai_tool_governor.redacted_tools"], "lookup",
+        "{record}"
+    );
+    let response = record["response_body"].as_str().expect("response excerpt");
+    assert!(response.contains("TICKET-1"), "{response}");
+}
+
+#[tokio::test]
+async fn governor_tool_names_are_redacted_in_the_exported_guardrails() {
+    // The governor keeps 256 bytes of a name, which cuts the second number.
+    let shortened = format!("lookup-{}-123-45-6789", "a".repeat(239));
+    for (tool, exported) in [
+        ("lookup-123-45-6789", "lookup-[REDACTED"),
+        (shortened.as_str(), "[REDACTED]"),
+    ] {
+        // An exact policy key would put the name into the configuration.
+        let governor = ticket_governor_config("lookup-*");
+        let record =
+            governor_redacted_record(governor, &[tool], json!({}), "TICKET-1", "TICKET-1").await;
+        for key in [
+            "ai_tool_governor.tool_names",
+            "ai_tool_governor.redacted_tools",
+        ] {
+            let names = record["guardrails"][key].as_str().expect("tool names");
+            assert!(names.starts_with(exported), "{key}: {names}");
+        }
+        assert_eq!(
+            record["guardrails"]["ai_tool_governor.policy_ids"], "lookup-*",
+            "{record}"
+        );
+        assert!(!record.to_string().contains("123-45-67"), "{record}");
+    }
+}
+
+#[tokio::test]
+async fn each_governor_tool_name_is_redacted_by_itself() {
+    let redaction = json!({
+        "builtins": [],
+        "custom_patterns": [{ "name": "customer", "regex": "^CUST-[0-9]{8}$" }]
+    });
+    let tools = ["CUST-12345678", "lookup", "CUST-87654321"];
+    let governor = ticket_governor_config("*");
+    let record =
+        governor_redacted_record(governor, &tools, redaction, "TICKET-1", "TICKET-1").await;
+    for key in [
+        "ai_tool_governor.tool_names",
+        "ai_tool_governor.redacted_tools",
+    ] {
+        let ledger = record["guardrails"][key].as_str().expect("tool names");
+        let names: Vec<&str> = ledger.split(',').collect();
+        assert_eq!(names.len(), 3, "{key}: {ledger}");
+        assert!(names[0].starts_with("[REDACTED"), "{key}: {ledger}");
+        assert_eq!(names[1], "lookup", "{key}: {ledger}");
+        assert!(names[2].starts_with("[REDACTED"), "{key}: {ledger}");
+    }
+}
+
+/// A comma separates the names of a ledger, so a name that contains one is not
+/// listed: its parts would match no pattern written for the whole name.
+#[tokio::test]
+async fn governor_values_with_a_comma_are_withheld() {
+    let redaction = json!({
+        "builtins": [],
+        "custom_patterns": [{ "name": "customer", "regex": "^CUST,[0-9]{8}$" }]
+    });
+    let named = "CUST,12345678";
+    let mut governor = ticket_governor_config(named);
+    governor["default_action"] = json!("allow");
+    let record = governor_redacted_record(
+        governor,
+        &[named, "lookup"],
+        redaction,
+        "TICKET-1",
+        "TICKET-1",
+    )
+    .await;
+    let guardrails = &record["guardrails"];
+    for (key, ledger) in [
+        ("ai_tool_governor.tool_names", "[WITHHELD:comma],lookup"),
+        ("ai_tool_governor.policy_ids", "[WITHHELD:comma]"),
+        ("ai_tool_governor.redacted_tools", "[WITHHELD:comma]"),
+    ] {
+        assert_eq!(guardrails[key], ledger, "{key}: {record}");
+    }
+    assert!(!guardrails.to_string().contains("12345678"), "{record}");
 }
 
 #[tokio::test]
@@ -6436,12 +6666,22 @@ async fn malformed_optional_sse_fields_do_not_bypass_split_pii_redaction() {
 /// response excerpt. Shared by the malformed-field regressions below, which all
 /// differ only in the frames they feed.
 async fn reassembled_sse_excerpt(frames: &[&str]) -> String {
+    let record = sse_stream_record(json!({}), frames).await;
+    record["response_body"]
+        .as_str()
+        .expect("response excerpt")
+        .to_string()
+}
+
+/// The record of a streamed response that sent `frames`, captured under
+/// `limits`.
+async fn sse_stream_record(limits: Value, frames: &[&str]) -> Value {
     let server = mock_sink().await;
     let endpoint = format!("{}/ingest", server.uri());
     let plugin = AiTranscriptAudit::new(
         &config_with_sink(
             &endpoint,
-            json!({ "capture": { "streaming_response": true } }),
+            json!({ "capture": { "streaming_response": true }, "limits": limits }),
         ),
         loopback_http_client(),
     )
@@ -6468,11 +6708,7 @@ async fn reassembled_sse_excerpt(frames: &[&str]) -> String {
     plugin
         .on_response_stream_terminated(&mut ctx, 200, &BodyOutcome::success(total))
         .await;
-    let records = wait_for_records(&server).await;
-    records[0]["response_body"]
-        .as_str()
-        .expect("response excerpt")
-        .to_string()
+    wait_for_records(&server).await[0].clone()
 }
 
 #[tokio::test]
@@ -7302,6 +7538,117 @@ async fn malformed_fields_never_carry_provider_values() {
             "unexpected diagnostic entry {field}: {excerpt}"
         );
     }
+}
+
+#[tokio::test]
+async fn delta_members_the_excerpt_does_not_hold_are_listed() {
+    let excerpt = reassembled_sse_excerpt(&[
+        r#"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hello","reasoning_content":"side words","tool_plan":"side words","audio":{"transcript":"side words"},"function_call":{"name":"side words"}}}]}"#,
+        r#"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning":"side words","thinking":["side words"],"refusal":{"why":"side words"},"reasoning_details":[{"text":"side words"}]}}]}"#,
+        r#"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"vendor_note":"side words","tool_calls":[{"index":0,"id":"call_c","type":"custom","custom":{"input":"side words"},"vendor_note":1,"function":{"name":"lookup","vendor_note":true}}]}}]}"#,
+        "[DONE]",
+    ])
+    .await;
+    let parsed: Value = serde_json::from_str(&excerpt).expect("excerpt JSON");
+    assert_eq!(parsed["completion_text"]["0"], "hello", "{excerpt}");
+    assert_eq!(
+        parsed["unread_fields"],
+        json!([
+            "choices[].delta.*",
+            "choices[].delta.audio",
+            "choices[].delta.function_call",
+            "choices[].delta.reasoning",
+            "choices[].delta.reasoning_content",
+            "choices[].delta.reasoning_details",
+            "choices[].delta.refusal",
+            "choices[].delta.thinking",
+            "choices[].delta.tool_calls[].*",
+            "choices[].delta.tool_calls[].custom",
+            "choices[].delta.tool_calls[].function.*",
+            "choices[].delta.tool_plan",
+        ]),
+        "{excerpt}"
+    );
+    for provider_text in ["vendor_note", "side words"] {
+        assert!(
+            !excerpt.contains(provider_text),
+            "{provider_text}: {excerpt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn empty_delta_members_are_not_listed_as_unread() {
+    let excerpt = reassembled_sse_excerpt(&[
+        r#"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"hello","refusal":null,"reasoning":"","reasoning_details":[],"audio":{}}}]}"#,
+        r#"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}"#,
+        "[DONE]",
+    ])
+    .await;
+    let parsed: Value = serde_json::from_str(&excerpt).expect("excerpt JSON");
+    assert_eq!(parsed["completion_text"]["0"], "hello", "{excerpt}");
+    assert!(parsed.get("unread_fields").is_none(), "{excerpt}");
+}
+
+/// Two reasoning details share one member name, so a joined text would no longer
+/// parse as the JSON whose keys the redaction reads.
+#[tokio::test]
+async fn reasoning_details_never_show_a_value_under_a_sensitive_key() {
+    let details = r#""reasoning_details":[{"type":"reasoning.text","index":0,"text":"{\"password\":\"orchid\"}"},{"type":"reasoning.text","index":1,"text":"Done."}]"#;
+    let frame = |delta: &str| {
+        format!(
+            r#"{{"object":"chat.completion.chunk","choices":[{{"index":0,"delta":{{{delta}}}}}]}}"#
+        )
+    };
+    let beside_the_answer = frame(&format!(r#""content":"hello",{details}"#));
+    let alone = frame(details);
+
+    let excerpt = reassembled_sse_excerpt(&[beside_the_answer.as_str(), "[DONE]"]).await;
+    assert!(!excerpt.contains("orchid"), "{excerpt}");
+    let parsed: Value = serde_json::from_str(&excerpt).expect("excerpt JSON");
+    assert_eq!(parsed["completion_text"]["0"], "hello", "{excerpt}");
+    assert_eq!(
+        parsed["unread_fields"],
+        json!(["choices[].delta.reasoning_details"]),
+        "{excerpt}"
+    );
+
+    // Without an answer the redacted frames are the excerpt.
+    let excerpt = reassembled_sse_excerpt(&[alone.as_str(), "[DONE]"]).await;
+    assert!(!excerpt.contains("orchid"), "{excerpt}");
+    assert!(!excerpt.contains("sse_reassembled"), "{excerpt}");
+    assert!(excerpt.contains("Done."), "{excerpt}");
+}
+
+/// The stream itself fits the limit; only its longer excerpt is cut.
+#[tokio::test]
+async fn reassembled_excerpt_over_the_capture_limit_is_reported_as_truncated() {
+    let frame = r#"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"x","reasoning":"y"}}]}"#;
+    let stream_bytes = format!("data: {frame}\n\n").len();
+    for (limit, truncated) in [(stream_bytes, true), (4096, false)] {
+        let record =
+            sse_stream_record(json!({ "max_stream_capture_bytes": limit }), &[frame]).await;
+        let excerpt = record["response_body"].as_str().expect("response excerpt");
+        assert!(excerpt.contains("sse_reassembled"), "{excerpt}");
+        assert!(excerpt.len() <= limit, "{excerpt}");
+        assert_eq!(record["response_body_truncated"], truncated, "{excerpt}");
+        assert_eq!(
+            serde_json::from_str::<Value>(excerpt).is_err(),
+            truncated,
+            "{excerpt}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stream_without_any_text_keeps_its_raw_frames() {
+    let excerpt = reassembled_sse_excerpt(&[
+        r#"{"object":"chat.completion.chunk","choices":[{"index":0,"delta":{"vendor_note":"provider words"}}]}"#,
+        "[DONE]",
+    ])
+    .await;
+    assert!(!excerpt.contains("sse_reassembled"), "{excerpt}");
+    assert!(excerpt.contains("provider words"), "{excerpt}");
 }
 
 #[tokio::test]

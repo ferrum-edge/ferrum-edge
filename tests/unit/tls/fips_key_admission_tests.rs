@@ -15,6 +15,8 @@ use ferrum_edge::config::env_config::{DbTlsMode, EnvConfig};
 use ferrum_edge::config::types::{GatewayConfig, PluginConfig, PluginScope, Proxy, Upstream};
 use ferrum_edge::fips::keys;
 use ferrum_edge::fips::policy;
+use ferrum_edge::modes::mesh::config::TracingProvider;
+use ferrum_edge::plugins::mesh::workload_metrics::WorkloadMetrics;
 use ferrum_edge::time_compat::UtcTimestamp;
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
@@ -563,6 +565,26 @@ fn every_plugin_owned_verification_opt_out_is_refused() {
             "ai_stream_router",
             json!({ "providers": [{ "allow_plaintext": true }] }),
         ),
+        ("serverless_function", json!({ "allow_plaintext": true })),
+        ("request_mirror", json!({ "allow_plaintext": true })),
+        ("otel_tracing", json!({ "allow_plaintext": true })),
+        ("opa", json!({ "allow_plaintext": true })),
+        (
+            "ai_tool_governor",
+            json!({ "approval": { "allow_plaintext": true } }),
+        ),
+        ("load_testing", json!({ "allow_plaintext": true })),
+        (
+            "ai_semantic_firewall",
+            json!({ "provider": { "allow_plaintext": true } }),
+        ),
+        (
+            "ai_semantic_cache",
+            json!({
+                "semantic_similarity_enabled": true,
+                "semantic_embedding_allow_plaintext": true,
+            }),
+        ),
         (
             "rate_limiting",
             json!({
@@ -714,11 +736,125 @@ fn load_testing_insecure_default_is_refused_even_when_the_key_is_absent() {
 }
 
 #[test]
+fn a_plaintext_opt_in_that_is_off_or_inert_is_admitted() {
+    let document = config_with_plugins(vec![
+        plugin("serverless_function", json!({ "allow_plaintext": false })),
+        plugin("request_mirror", json!({ "allow_plaintext": false })),
+        plugin("otel_tracing", json!({ "allow_plaintext": false })),
+        plugin("opa", json!({ "allow_plaintext": false })),
+        plugin(
+            "ai_tool_governor",
+            json!({ "approval": { "allow_plaintext": false } }),
+        ),
+        plugin("load_testing", json!({ "allow_plaintext": false })),
+        plugin(
+            "ai_semantic_firewall",
+            json!({ "provider": { "allow_plaintext": false } }),
+        ),
+        // No embedding endpoint is dialed while semantic similarity is off.
+        plugin(
+            "ai_semantic_cache",
+            json!({ "semantic_embedding_allow_plaintext": true }),
+        ),
+    ]);
+    policy::check_gateway_config_enforced(&document)
+        .expect("an opt-in that admits no cleartext destination is not a violation");
+}
+
+#[test]
+fn a_plaintext_opt_in_follows_the_inner_enabled_switch() {
+    // These plugins default `config.enabled` to `true` and dial nothing while it
+    // is `false`, so only an explicit `false` makes the opt-in inert.
+    for (name, opt_in) in [
+        (
+            "ai_stream_router",
+            json!({ "providers": [{ "allow_plaintext": true }] }),
+        ),
+        (
+            "ai_tool_governor",
+            json!({ "approval": { "allow_plaintext": true } }),
+        ),
+        (
+            "ai_semantic_firewall",
+            json!({ "provider": { "allow_plaintext": true } }),
+        ),
+    ] {
+        let verdict = |enabled: Option<serde_json::Value>| {
+            let mut config = opt_in.clone();
+            if let Some(enabled) = enabled {
+                config["enabled"] = enabled;
+            }
+            policy::check_gateway_config_enforced(&config_with_plugins(vec![plugin(name, config)]))
+        };
+        verdict(Some(json!(false)))
+            .unwrap_or_else(|error| panic!("{name} is switched off: {error}"));
+        for engaged in [None, Some(json!(true)), Some(json!(null))] {
+            let error = verdict(engaged.clone()).expect_err(&format!(
+                "{name} with `enabled` {engaged:?} must be refused"
+            ));
+            assert!(error.contains(name), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_mesh_written_workload_metrics_plaintext_opt_in_is_admitted() {
+    // Mesh injection writes this key itself for an `http://` trace provider,
+    // and the injected document passes the same gate. Refusing it would refuse
+    // generated configuration.
+    let config = json!({
+        "allow_plaintext": true,
+        "tracing_providers": [TracingProvider::Zipkin {
+            url: "http://zipkin.internal:9411/api/v2/spans".to_string(),
+        }],
+    });
+    WorkloadMetrics::new(&config).expect("the plugin accepts the generated configuration");
+    let document = config_with_plugins(vec![plugin("workload_metrics", config)]);
+    policy::check_gateway_config_enforced(&document)
+        .expect("a generated telemetry export is a documented exception");
+}
+
+#[test]
 fn a_disabled_plugin_instance_is_not_reported() {
     let mut disabled = plugin("spec_expose", json!({ "tls_no_verify": true }));
     disabled.enabled = false;
     policy::check_gateway_config_enforced(&config_with_plugins(vec![disabled]))
         .expect("a disabled plugin performs no cryptography");
+}
+
+#[test]
+fn a_single_plugin_configuration_gets_the_verdict_of_the_whole_document() {
+    let violating = [
+        plugin("otel_tracing", json!({ "allow_plaintext": true })),
+        plugin("udp_logging", json!({ "dtls": true })),
+        plugin("kafka_logging", json!({})),
+        plugin("jwks_auth", json!({ "algorithms": ["EdDSA"] })),
+        plugin(
+            "soap_ws_security",
+            json!({ "x509_signature": { "allowed_algorithms": ["rsa-sha1"] } }),
+        ),
+    ];
+    for mut row in violating {
+        let name = row.plugin_name.clone();
+        policy::check_gateway_config_enforced(&config_with_plugins(vec![row.clone()]))
+            .expect_err(&format!("{name}: the document must be refused"));
+        policy::check_plugin_config_enforced(&row)
+            .expect_err(&format!("{name}: the single configuration must be refused"));
+        row.enabled = false;
+        policy::check_plugin_config_enforced(&row)
+            .unwrap_or_else(|error| panic!("{name}: a disabled configuration is inert: {error}"));
+    }
+
+    let error =
+        policy::check_plugin_config_enforced(&plugin("udp_logging", json!({ "dtls": true })))
+            .expect_err("DTLS is refused");
+    assert!(error.contains("[udp_logging.dtls]"), "{error}");
+
+    policy::check_plugin_config_enforced(&plugin(
+        "otel_tracing",
+        json!({ "endpoint": "https://collector.example/v1/traces" }),
+    ))
+    .expect("a verified exporter is admitted");
 }
 
 #[test]
@@ -949,6 +1085,8 @@ fn gated_wrappers_are_inert_without_bootstrap() {
         ..GatewayConfig::default()
     };
     policy::check_gateway_config(&config).expect("inert when FIPS mode is off");
+    policy::check_plugin_config(&plugin("otel_tracing", json!({ "allow_plaintext": true })))
+        .expect("inert when FIPS mode is off");
     policy::check_env_config(&env_with(|c| c.tls_no_verify = true))
         .expect("inert when FIPS mode is off");
 }

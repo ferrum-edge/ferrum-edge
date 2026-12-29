@@ -199,6 +199,54 @@ const JSONRPC_METHODS: &[&str] = &[
     "agent/getAuthenticatedExtendedCard",
 ];
 
+/// The PascalCase names that also mean a canonical method. The gRPC binding,
+/// policy keys, and JSON-RPC detection share them, so they cannot drift.
+const METHOD_ALIASES: &[(&str, &[&str])] = &[
+    ("message/send", &["SendMessage"]),
+    ("message/stream", &["SendStreamingMessage"]),
+    ("tasks/get", &["GetTask"]),
+    ("tasks/list", &["ListTasks"]),
+    ("tasks/cancel", &["CancelTask"]),
+    (
+        "tasks/resubscribe",
+        &["SubscribeToTask", "TaskSubscription"],
+    ),
+    (
+        "tasks/pushNotificationConfig/set",
+        &[
+            "SetTaskPushNotificationConfig",
+            "CreateTaskPushNotificationConfig",
+            "CreateTaskPushNotification",
+        ],
+    ),
+    (
+        "tasks/pushNotificationConfig/get",
+        &["GetTaskPushNotificationConfig", "GetTaskPushNotification"],
+    ),
+    (
+        "tasks/pushNotificationConfig/list",
+        &[
+            "ListTaskPushNotificationConfigs",
+            "ListTaskPushNotificationConfig",
+            "ListTaskPushNotification",
+        ],
+    ),
+    (
+        "tasks/pushNotificationConfig/delete",
+        &[
+            "DeleteTaskPushNotificationConfig",
+            "DeleteTaskPushNotification",
+        ],
+    ),
+    // The gRPC/PascalCase `GetAgentCard` RPC is the authenticated extended
+    // card, so `agent/getCard` has no other name.
+    (
+        "agent/getAuthenticatedExtendedCard",
+        &["GetAgentCard", "GetAuthenticatedExtendedCard"],
+    ),
+    ("agent/getExtendedAgentCard", &["GetExtendedAgentCard"]),
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum A2aBinding {
     JsonRpc,
@@ -3639,13 +3687,7 @@ fn grpc_service_and_method(path: &str) -> Option<(&str, &str)> {
 }
 
 fn grpc_operation(method: &str) -> Option<(&'static str, bool)> {
-    match method {
-        "SetTaskPushNotificationConfig" => Some(("tasks/pushNotificationConfig/set", false)),
-        // GetAgentCard resolves through canonical_a2a_method() below so gRPC
-        // detection and policy-key normalization share one mapping and cannot
-        // drift (the gRPC card RPC is the authenticated extended card).
-        _ => canonical_a2a_method(method).map(|method| (method, is_streaming_method(method))),
-    }
+    canonical_a2a_method(method).map(|method| (method, is_streaming_method(method)))
 }
 
 fn is_streaming_method(method: &str) -> bool {
@@ -3675,33 +3717,18 @@ pub(crate) fn canonical_a2a_method(method: &str) -> Option<&'static str> {
     {
         return Some(canonical);
     }
-    match method {
-        "SendMessage" => Some("message/send"),
-        "SendStreamingMessage" => Some("message/stream"),
-        "GetTask" => Some("tasks/get"),
-        "ListTasks" => Some("tasks/list"),
-        "CancelTask" => Some("tasks/cancel"),
-        "SubscribeToTask" | "TaskSubscription" => Some("tasks/resubscribe"),
-        "CreateTaskPushNotificationConfig" | "CreateTaskPushNotification" => {
-            Some("tasks/pushNotificationConfig/set")
-        }
-        "GetTaskPushNotificationConfig" | "GetTaskPushNotification" => {
-            Some("tasks/pushNotificationConfig/get")
-        }
-        "ListTaskPushNotificationConfigs"
-        | "ListTaskPushNotificationConfig"
-        | "ListTaskPushNotification" => Some("tasks/pushNotificationConfig/list"),
-        "DeleteTaskPushNotificationConfig" | "DeleteTaskPushNotification" => {
-            Some("tasks/pushNotificationConfig/delete")
-        }
-        // The gRPC/PascalCase `GetAgentCard` RPC is the authenticated extended
-        // card; keep this aligned with `grpc_operation()` so a `GetAgentCard`
-        // policy key targets the same method the gRPC binding detects.
-        "GetAgentCard" => Some("agent/getAuthenticatedExtendedCard"),
-        "GetExtendedAgentCard" => Some("agent/getExtendedAgentCard"),
-        "GetAuthenticatedExtendedCard" => Some("agent/getAuthenticatedExtendedCard"),
-        _ => None,
-    }
+    METHOD_ALIASES
+        .iter()
+        .find(|(_, aliases)| aliases.contains(&method))
+        .map(|(canonical, _)| *canonical)
+}
+
+/// The other names of a canonical method; empty for any other name.
+pub(crate) fn a2a_method_aliases(canonical: &str) -> &'static [&'static str] {
+    METHOD_ALIASES
+        .iter()
+        .find(|(method, _)| *method == canonical)
+        .map_or(&[], |(_, aliases)| *aliases)
 }
 
 fn extract_task_id_from_request(value: &Value) -> Option<String> {

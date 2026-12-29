@@ -916,6 +916,23 @@ fn authz_rejects_malformed_and_unbounded_when_conditions() {
         "out-of-range destination.port must fail closed: {out_of_range}"
     );
 
+    let signed = condition_translation_error("destination.port", json!(["+443"]));
+    assert!(
+        signed.contains("rules[].when[0].values[0]")
+            && signed.contains("must be a numeric port in 0..=65535"),
+        "a signed destination.port must fail closed: {signed}"
+    );
+
+    // Istio reads `0443` as port 443, so the translated value is plain decimal.
+    let leading_zeros = condition_policy(
+        "DENY",
+        "destination.port",
+        json!(["0443"]),
+        json!(["00080"]),
+    );
+    assert_eq!(leading_zeros.rules[0].when[0].values, vec!["443"]);
+    assert_eq!(leading_zeros.rules[0].when[0].not_values, vec!["80"]);
+
     let bad_cidr = condition_translation_error("destination.ip", json!(["10.0.0.0/40"]));
     assert!(
         bad_cidr.contains("rules[].when[0].values[0]") && bad_cidr.contains("prefix length"),

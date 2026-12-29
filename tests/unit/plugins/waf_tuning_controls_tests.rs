@@ -1036,6 +1036,21 @@ async fn encoding_specials_judge_the_url_without_excluded_parameters() {
     let (result, request) = query(&plugin, "code=ok&next=SAVE50%2525").await;
     assert!(matches!(result, PluginResult::Reject { .. }));
     assert!(listed(&request, "waf.rule_hits", "FE-ENCODING-001"));
+
+    // An encoding stacked deeper than the decode cap follows the same
+    // exclusion.
+    let deep = "%26amp%3Bamp%3Bamp%3Blt%3Bb";
+    let (result, request) = query(&strict, &format!("code={deep}")).await;
+    assert!(matches!(result, PluginResult::Reject { .. }));
+    assert!(listed(&request, "waf.rule_hits", "FE-ENCODING-001"));
+    let (result, request) = query(&plugin, &format!("code={deep}")).await;
+    assert!(
+        matches!(result, PluginResult::Continue),
+        "{:?}",
+        meta(&request, "waf.rule_hits")
+    );
+    let (result, _) = query(&plugin, &format!("code=ok&next={deep}")).await;
+    assert!(matches!(result, PluginResult::Reject { .. }));
 }
 
 #[tokio::test]

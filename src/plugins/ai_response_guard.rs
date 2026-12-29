@@ -46,6 +46,9 @@ use tracing::debug;
 
 use crate::plugins::utils::log_sampling::warn_sampled;
 
+use super::utils::ai_message_shapes::{
+    one_or_many, one_or_many_mut, rewrite_tool_output, tool_output_contents, visit_tool_output,
+};
 use super::utils::ai_response_shapes::{
     CONTENT_PART_TEXT_MEMBERS, MessageField, OutputItemField, RecordTextAssembler,
     ResponsesEventField, carries_unread_text, cohere_v1_event_type, embedded_response_document,
@@ -1964,6 +1967,18 @@ impl AiResponseGuard {
         }
     }
 
+    /// Redact what a tool that the provider ran returned in one content block or
+    /// part. Mirror of `collect_block_side_texts`.
+    fn redact_block_side_texts(&self, block: &mut Value, budget: &RedactionBudget) {
+        rewrite_tool_output(block, &mut |text| {
+            let mut value = Value::String(std::mem::take(text));
+            self.redact_tool_result_string(&mut value, budget);
+            if let Value::String(redacted) = value {
+                *text = redacted;
+            }
+        });
+    }
+
     /// [`Self::redact_text`] for the parts of `text` between placeholders.
     fn redact_text_between_placeholders(&self, text: &str, budget: &RedactionBudget) -> String {
         let patterns = self.pii_patterns.iter().chain(self.blocked_phrases.iter());
@@ -2124,7 +2139,7 @@ impl AiResponseGuard {
     }
 
     /// Redact content in supported AI response JSON shapes. Field-for-field
-    /// mirror of `collect_document_texts`.
+    /// mirror of `collect_document_texts` and `collect_side_texts`.
     ///
     /// A document that is one JSON array of stream frames is rewritten frame by
     /// frame. A match that exists only ACROSS frames is not rewritable in any
@@ -2192,6 +2207,7 @@ impl AiResponseGuard {
                     {
                         self.redact_string_value(text, budget);
                     }
+                    self.redact_block_side_texts(block, budget);
                 }
             }
         }
@@ -2219,6 +2235,7 @@ impl AiResponseGuard {
                 if let Some(thinking) = block.get_mut("thinking") {
                     self.redact_string_value(thinking, budget);
                 }
+                self.redact_block_side_texts(block, budget);
             }
         }
 
@@ -2227,24 +2244,22 @@ impl AiResponseGuard {
         // three fields `redact_sse_frame` rewrites on the streamed form.
         if let Some(candidates) = json.get_mut("candidates").and_then(Value::as_array_mut) {
             for candidate in candidates {
-                if let Some(parts) = candidate
+                let parts = candidate
                     .get_mut("content")
-                    .and_then(|c| c.get_mut("parts"))
-                    .and_then(|p| p.as_array_mut())
-                {
-                    for part in parts {
-                        if let Some(text) = part.get_mut("text") {
-                            self.redact_string_value(text, budget);
-                        }
-                        let Some(call) = part.get_mut("functionCall") else {
-                            continue;
-                        };
-                        if let Some(name) = call.get_mut("name") {
-                            self.redact_string_value(name, budget);
-                        }
-                        if let Some(args) = call.get_mut("args") {
-                            self.redact_decoded_arguments_value(args, budget);
-                        }
+                    .and_then(|content| content.get_mut("parts"));
+                for part in one_or_many_mut(parts) {
+                    if let Some(text) = part.get_mut("text") {
+                        self.redact_string_value(text, budget);
+                    }
+                    self.redact_block_side_texts(part, budget);
+                    let Some(call) = part.get_mut("functionCall") else {
+                        continue;
+                    };
+                    if let Some(name) = call.get_mut("name") {
+                        self.redact_string_value(name, budget);
+                    }
+                    if let Some(args) = call.get_mut("args") {
+                        self.redact_decoded_arguments_value(args, budget);
                     }
                 }
             }
@@ -6508,29 +6523,24 @@ fn collect_document_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     // Google Gemini: candidates[].content.parts[].text, joined per candidate.
     if let Some(candidates) = json.get("candidates").and_then(|c| c.as_array()) {
         for candidate in candidates {
-            if let Some(parts) = candidate
-                .get("content")
-                .and_then(|c| c.get("parts"))
-                .and_then(|p| p.as_array())
-            {
-                push_joined_adjacent_texts(
-                    parts
-                        .iter()
-                        .map(|part| part.get("text").and_then(|t| t.as_str())),
-                    texts,
-                );
-                // Gemini's spelling of a tool call: the invoked name plus
-                // the `args` document, which arrives already decoded rather
-                // than as the serialized string OpenAI and Anthropic use.
-                // The streamed path has reassembled both since #4905; this
-                // is the buffered `generateContent` counterpart.
-                for part in parts {
-                    let Some(call) = part.get("functionCall") else {
-                        continue;
-                    };
-                    collect_string_value(call.get("name"), texts);
-                    collect_decoded_argument_value(call.get("args"), texts);
-                }
+            let parts = one_or_many(candidate.get("content").and_then(|c| c.get("parts")));
+            push_joined_adjacent_texts(
+                parts
+                    .iter()
+                    .map(|part| part.get("text").and_then(|t| t.as_str())),
+                texts,
+            );
+            // Gemini's spelling of a tool call: the invoked name plus
+            // the `args` document, which arrives already decoded rather
+            // than as the serialized string OpenAI and Anthropic use.
+            // The streamed path has reassembled both since #4905; this
+            // is the buffered `generateContent` counterpart.
+            for part in parts {
+                let Some(call) = part.get("functionCall") else {
+                    continue;
+                };
+                collect_string_value(call.get("name"), texts);
+                collect_decoded_argument_value(call.get("args"), texts);
             }
         }
     }
@@ -6583,9 +6593,9 @@ fn collect_output_item<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     });
 }
 
-/// The texts beside the completion, in a Responses API document or in one event
-/// of its stream: what the tools the provider ran returned, the tools a server
-/// offers, the sources an answer cites, and why a response failed.
+/// The texts beside the completion, in a response document or in one event of a
+/// Responses API stream: what the tools the provider ran returned, the tools a
+/// server offers, the sources an answer cites, and why a response failed.
 ///
 /// Kept apart from the completion texts, because they are not part of the
 /// completion that `max_completion_length` limits.
@@ -6595,6 +6605,7 @@ fn collect_side_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
         for item in items.into_iter().flatten() {
             collect_item_side_texts(item, texts);
         }
+        collect_block_side_texts(document, texts);
         collect_string_value(response_error_message(document), texts);
     }
     visit_responses_event_fields(json, &mut |field, _, value| match field {
@@ -6605,11 +6616,45 @@ fn collect_side_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     });
 }
 
+/// What the tools that the provider ran returned, and the code that Gemini ran,
+/// in the dialects that answer in blocks or parts: Anthropic `content[]`,
+/// Bedrock Converse `output.message.content[]`, and Gemini
+/// `candidates[].content.parts[]`.
+fn collect_block_side_texts<'a>(document: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    let converse = document
+        .get("output")
+        .and_then(|output| output.get("message"))
+        .and_then(|message| message.get("content"));
+    let gemini = document
+        .get("candidates")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|candidate| candidate.get("content"))
+        .flat_map(|content| one_or_many(content.get("parts")));
+    for block in [document.get("content"), converse]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .chain(gemini)
+    {
+        visit_tool_output(block, &mut |_, _, value| {
+            // Often a JSON document in a string, like tool input.
+            value.each_string(&mut |text| collect_argument_text(text, texts));
+        });
+        for content in tool_output_contents(block) {
+            collect_joined_result_parts(content, texts);
+        }
+    }
+}
+
 fn collect_item_side_texts<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     visit_output_item_fields(item, &mut |field, _, value| match field {
         // Often a JSON document in a string, like tool input.
         OutputItemField::ToolResult => {
             visit_tool_result_strings(value, &mut |text| collect_argument_text(text, texts));
+            collect_joined_result_parts(value, texts);
         }
         OutputItemField::ToolDefinitions => {
             visit_tool_descriptions(value, &mut |text| texts.push(Cow::Borrowed(text)));
@@ -6621,6 +6666,69 @@ fn collect_item_side_texts<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
         }
         OutputItemField::ToolName | OutputItemField::ToolInput => {}
     });
+}
+
+/// Push each run of adjacent text parts in one list of a tool result as one
+/// text, as the parts of an answer are joined, so that a match across two parts
+/// is found. Redaction cannot rewrite such a match, so the residual re-scan
+/// refuses the response.
+///
+/// The parts are also read one by one, by the callers of this function. Only the
+/// members in which a provider puts parts are entered: the `content` of a typed
+/// object or of its `source`, and that of Bedrock's `document` and `searchResult`.
+/// Everything else is the tool's own JSON, in which the entries of a list are
+/// separate records.
+fn collect_joined_result_parts<'a>(value: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    match value {
+        Value::Array(items) => {
+            let mut runs = Vec::new();
+            push_joined_adjacent_texts(items.iter().map(result_part_text), &mut runs);
+            for run in runs {
+                // A borrowed run is a single part.
+                if let Cow::Owned(joined) = run {
+                    collect_decoded_text(&joined, texts);
+                    texts.push(Cow::Owned(joined));
+                }
+            }
+            for item in items {
+                collect_joined_result_parts(item, texts);
+            }
+        }
+        Value::Object(members) => {
+            let content = |holder: &'a Value| holder.get("content");
+            let typed = members.get("type").is_some_and(Value::is_string);
+            let parts = [
+                members.get("content").filter(|_| typed),
+                members.get("source").filter(|_| typed).and_then(content),
+                members
+                    .get("document")
+                    .and_then(|document| document.get("source"))
+                    .and_then(content),
+                members.get("searchResult").and_then(content),
+            ];
+            for content in parts.into_iter().flatten() {
+                collect_joined_result_parts(content, texts);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+/// The text of one text part in a tool result: a part of a text `type`, or the
+/// Bedrock Converse part whose only member is `text`. An entry with other members
+/// and no `type`, such as a file search hit, is a result of its own.
+fn result_part_text(part: &Value) -> Option<&str> {
+    let is_text_part = match part.get("type") {
+        Some(part_type) => matches!(
+            part_type.as_str(),
+            Some("text" | "input_text" | "output_text")
+        ),
+        None => part.as_object().is_some_and(|part| part.len() == 1),
+    };
+    if !is_text_part {
+        return None;
+    }
+    part.get("text").and_then(Value::as_str)
 }
 
 fn collect_part_annotations<'a>(part: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
@@ -6811,6 +6919,11 @@ fn collect_argument_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, 
 
 fn collect_argument_text<'a>(text: &'a str, texts: &mut Vec<Cow<'a, str>>) {
     texts.push(Cow::Borrowed(text));
+    collect_decoded_text(text, texts);
+}
+
+/// Every decoded token of a text that is a JSON document.
+fn collect_decoded_text(text: &str, texts: &mut Vec<Cow<'_, str>>) {
     if let Ok(decoded) = serde_json::from_str::<Value>(text) {
         let mut decoded_texts: Vec<Cow<'_, str>> = Vec::new();
         collect_decoded_json_strings(&decoded, &mut decoded_texts);

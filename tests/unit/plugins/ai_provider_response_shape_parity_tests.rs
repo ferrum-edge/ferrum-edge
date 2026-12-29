@@ -249,10 +249,164 @@ fn converse_content_with(block: Value) -> Value {
     })
 }
 
+/// An Anthropic response with an unremarkable answer and `block` beside it.
+fn anthropic_content_with(block: Value) -> Value {
+    json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "text", "text": ANSWER}, block]
+    })
+}
+
+/// A Gemini response with an unremarkable answer and `part` beside it.
+fn gemini_parts_with(part: Value) -> Value {
+    json!({"candidates": [{"content": {"role": "model", "parts": [{"text": ANSWER}, part]}}]})
+}
+
+/// Two Gemini candidates: an unremarkable answer, and one whose `parts` is one
+/// bare object in place of a list.
+fn gemini_single_part_with(part: Value) -> Value {
+    json!({"candidates": [
+        {"content": {"role": "model", "parts": [{"text": ANSWER}]}},
+        {"content": {"role": "model", "parts": part}}
+    ]})
+}
+
+/// Responses of the providers that answer in blocks or parts, with the marker in
+/// what a tool that the provider ran returned.
+fn tool_result_blocks() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "anthropic mcp_tool_result block",
+            anthropic_content_with(json!({
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcptoolu_1",
+                "is_error": false,
+                "content": [{"type": "text", "text": MARKER}]
+            })),
+        ),
+        (
+            "anthropic mcp_tool_result block with a text member",
+            anthropic_content_with(json!({
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcptoolu_1",
+                "text": ANSWER,
+                "content": [{"type": "text", "text": MARKER}]
+            })),
+        ),
+        (
+            "anthropic web_search_tool_result block",
+            anthropic_content_with(json!({
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{
+                    "type": "web_search_result",
+                    "url": "https://example.com",
+                    "title": MARKER,
+                    "encrypted_content": "c2VjcmV0",
+                    "page_age": null
+                }]
+            })),
+        ),
+        (
+            "anthropic web_fetch_tool_result block",
+            anthropic_content_with(json!({
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "web_fetch_result",
+                    "url": "https://example.com",
+                    "content": {
+                        "type": "document",
+                        "source": {"type": "text", "media_type": "text/plain", "data": MARKER}
+                    }
+                }
+            })),
+        ),
+        (
+            "anthropic code_execution_tool_result block",
+            anthropic_content_with(json!({
+                "type": "code_execution_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "code_execution_result",
+                    "stdout": MARKER,
+                    "stderr": "",
+                    "return_code": 0,
+                    "content": []
+                }
+            })),
+        ),
+        (
+            "anthropic bash_code_execution_tool_result block",
+            anthropic_content_with(json!({
+                "type": "bash_code_execution_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "bash_code_execution_result",
+                    "stdout": "",
+                    "stderr": MARKER,
+                    "return_code": 1,
+                    "content": []
+                }
+            })),
+        ),
+        (
+            "bedrock converse toolResult text",
+            converse_content_with(json!({
+                "toolResult": {"toolUseId": "tooluse_1", "content": [{"text": MARKER}]}
+            })),
+        ),
+        (
+            "bedrock converse toolResult json",
+            converse_content_with(json!({
+                "toolResult": {
+                    "toolUseId": "tooluse_1",
+                    "content": [{"json": {"rows": [{"note": MARKER}]}}]
+                }
+            })),
+        ),
+        (
+            "gemini codeExecutionResult.output",
+            gemini_parts_with(json!({
+                "codeExecutionResult": {"outcome": "OUTCOME_OK", "output": MARKER}
+            })),
+        ),
+        (
+            "gemini code_execution_result.output",
+            gemini_parts_with(json!({
+                "code_execution_result": {"outcome": "OUTCOME_OK", "output": MARKER}
+            })),
+        ),
+        (
+            "gemini executableCode.code",
+            gemini_parts_with(json!({
+                "executableCode": {"language": "PYTHON", "code": MARKER}
+            })),
+        ),
+        (
+            "gemini codeExecutionResult.output, one part without a list",
+            gemini_single_part_with(json!({
+                "codeExecutionResult": {"outcome": "OUTCOME_OK", "output": MARKER}
+            })),
+        ),
+    ]
+}
+
 /// The fields a client shows apart from the answer, the tool calls it runs, and
 /// the text generation documents with a completion field of their own.
 fn response_shapes_beside_the_answer() -> Vec<ResponseShape> {
     vec![
+        read_by_both(
+            "gemini text, one part without a list",
+            gemini_single_part_with(json!({"text": MARKER})),
+        ),
+        read_by_both(
+            "gemini functionCall.args, one part without a list",
+            gemini_single_part_with(json!({
+                "functionCall": {"name": "lookup", "args": {"note": MARKER}}
+            })),
+        ),
         read_by_both(
             "openai completions choices[].text",
             json!({"object": "text_completion", "choices": [{"index": 0, "text": MARKER}]}),
@@ -529,6 +683,11 @@ fn response_shapes() -> Vec<ResponseShape> {
             .chain(output_items_with_text())
             .map(|(name, item)| read_by_both(name, responses_output_with(item))),
     );
+    shapes.extend(
+        tool_result_blocks()
+            .into_iter()
+            .map(|(name, body)| read_by_both(name, body)),
+    );
     shapes.push(read_by_both(
         "openai responses error.message",
         failed_response(),
@@ -789,7 +948,8 @@ fn assert_coverage(plugin: &str, shape: &str, coverage: Coverage, result: Plugin
 /// The embedding endpoint is unreachable on purpose: every shape carries
 /// [`MARKER`], which the `response_leakage` lexical fast path catches without a
 /// provider round-trip, so a shape that silently stops extracting cannot be
-/// masked by a provider call.
+/// masked by a provider call. No other pack is on, so a row also proves that this
+/// one applies to the text of its shape.
 ///
 /// `fail_on_uninspectable_body` is disabled so a passing row proves the marker
 /// was actually extracted, rather than that the fail-closed admission refused
@@ -911,6 +1071,54 @@ async fn non_ai_body_is_not_enforced_by_any_plugin_in_the_table() {
             matches!(result, PluginResult::Continue),
             "{plugin} must not enforce on a non-AI response body, got {result:?}"
         );
+    }
+}
+
+/// A list called `content` is not only a model's answer. A document, a search
+/// result or an unknown block in one is read inside a tool result and nowhere
+/// else.
+#[tokio::test]
+async fn context_shapes_outside_a_tool_result_are_not_read_as_an_answer() {
+    let blocks = [
+        json!({"document": {"title": MARKER}}),
+        json!({"type": "document", "title": MARKER}),
+        json!({"type": "document", "source": {"type": "text", "data": MARKER}}),
+        json!({"searchResult": {"title": MARKER}}),
+        json!({"type": "search_result", "source": "https://example.com", "title": MARKER}),
+        json!({"functionResponse": {"name": "lookup", "response": {"note": MARKER}}}),
+        json!({"type": "phone_call", "reason": MARKER}),
+        json!({"type": "shell_call_output", "stdout": MARKER}),
+    ];
+    for block in &blocks {
+        let body = json!({"id": 7, "content": [block]});
+        for (plugin, result) in [
+            (
+                "ai_semantic_firewall",
+                semantic_firewall_result(&body).await,
+            ),
+            ("ai_response_guard", response_guard_result(&body).await),
+        ] {
+            assert!(
+                matches!(result, PluginResult::Continue),
+                "{plugin} must not read {body}, got {result:?}"
+            );
+        }
+    }
+
+    // A document that a tool returned is read.
+    let body = json!({"type": "message", "role": "assistant", "content": [{
+        "type": "mcp_tool_result", "tool_use_id": "mcptoolu_1", "content": [
+            {"type": "document", "title": MARKER, "source": {"type": "text", "data": "ok"}}
+        ]
+    }]});
+    for (plugin, result) in [
+        (
+            "ai_semantic_firewall",
+            semantic_firewall_result(&body).await,
+        ),
+        ("ai_response_guard", response_guard_result(&body).await),
+    ] {
+        assert_coverage(plugin, "nested document", Coverage::Extracts, result);
     }
 }
 

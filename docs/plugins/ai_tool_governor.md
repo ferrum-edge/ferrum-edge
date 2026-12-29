@@ -44,10 +44,29 @@ Each is toggled independently under `inspect`; at least one must be enabled.
 | Surface | Default | What it governs |
 | --- | --- | --- |
 | `request_tool_definitions` | `false` | Tool definitions the client exposes to the model, in every shape listed under [Tool definitions](../plugins.md#tool-definitions): OpenAI `tools[].function.name`, `tools[].custom.name`, and legacy `functions[].name`; OpenAI Responses `tools[].name`, namespaces with the tools in them, and the tools that an `mcp_list_tools` or `tool_search_output` input item replays; Anthropic `tools[].name`; Google `tools[].functionDeclarations[].name` and built-in tools such as `tools[].googleSearch`; Bedrock `toolConfig.tools[].toolSpec.name` and `systemTool.name`. An entry with several shapes is checked under the name of each. The definitions of every request in a batch envelope (Anthropic `requests[].params`, Gemini `batch.input_config.requests.requests[].request`) are read the same way. A provider built-in that carries a `type` but no name of its own (`{"type": "code_interpreter"}`) is governed under its `type`, and a `type` beside a name is checked as well unless the name belongs to it. A disallowed definition is rejected/dry-run; `require_approval` counts as disallowed here, because a definition has no arguments to approve. An entry no shape can name is ungovernable. See [Names in tool definitions](#names-in-tool-definitions). |
-| `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, Google `candidates[].content.parts[].functionCall`, Cohere v2 and Ollama `/api/chat` `message.tool_calls[]` (Ollama `arguments` is an object), Bedrock Converse `output.message.content[].toolUse`. |
-| `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` item) plus `response.function_call_arguments.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (`content_block.type: "tool_use"`) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Streams that are not SSE are covered as well: see [Streams that are not SSE](#streams-that-are-not-sse). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
+| `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, `"server_tool_use"`, or `"mcp_tool_use"` (see [Tools that Anthropic runs](#tools-that-anthropic-runs)), Google `candidates[].content.parts[].functionCall`, Cohere v2 and Ollama `/api/chat` `message.tool_calls[]` (Ollama `arguments` is an object), Bedrock Converse `output.message.content[].toolUse`. |
+| `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` item) plus `response.function_call_arguments.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (a `content_block` of the types in the row above) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Streams that are not SSE are covered as well: see [Streams that are not SSE](#streams-that-are-not-sse). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
 | `mcp_tool_calls` | `false` | MCP JSON-RPC `tools/call` request bodies (`params.name` + `params.arguments`), including calls inside JSON-RPC **batch arrays**. Omitted `params.arguments` normalizes to `{}` before evaluation (MCP zero-argument calls); provider response `function.arguments` omissions are not normalized. |
 | `a2a_methods` | `false` | A2A JSON-RPC method names (governed against the `tools` map), including batch arrays. |
+
+### Tools that Anthropic runs
+
+Anthropic can run a tool itself: a server tool such as web search, or a tool of an
+MCP server that the request connects. Its answer has such calls as
+`server_tool_use` and `mcp_tool_use` blocks. They are governed like the calls that
+the client runs.
+
+- **The key is the `name` in the block.** For a tool of an MCP server that is the
+  tool's own name, without the name of the server. A server tool can be called
+  under other names than its definition has: code execution also appears as
+  `bash_code_execution` and `text_editor_code_execution`, and a web search that
+  filters its results with code adds such calls. With `default_action: deny`,
+  every one of these names needs a key, such as
+  `tools: {web_search: {action: allow}}`.
+- **A refusal keeps the call from the client.** A buffered answer is withheld. A
+  live stream is cut at the first held call, and the client keeps what came
+  before it. Anthropic has usually run the tool by then. To keep a server tool
+  from running, refuse its definition with `request_tool_definitions`.
 
 ### Streaming behavior
 
@@ -82,6 +101,11 @@ Each is toggled independently under `inspect`; at least one must be enabled.
   complete call. Approval correlation reads the model from the
   `response.model` that Responses lifecycle events embed and identifies the
   provider as OpenAI, unless request or routing metadata already supplied them.
+- **Anthropic events.** The type of an event is read from its JSON `type`, or from
+  its `event:` line if the JSON has none. A tool block that `message_start` already
+  has in `message.content` is governed like one that `content_block_start` opens.
+  A second tool block at the same content-block index makes the batch
+  ungovernable.
 - **Uninspectable events.** An SSE event whose bytes are not valid UTF-8 (even
   in an ignored comment line — a WHATWG client still decodes the event's intact
   `data:` lines), or whose `data:` payload is well-formed JSON nested past the
@@ -239,8 +263,9 @@ exists to prevent.
 The plugin therefore scans every governed payload for a live **tool-call
 marker**: an object member named `tool_calls`, `toolCalls`, `tool_call`,
 `toolCall`, `tool_use`, `toolUse`, `function_call`, `functionCall`,
-`function_calls`, or `functionCalls` whose value is non-`null` and non-empty,
-or a block tagged `"type": "tool_use"` / `"toolUse"` / `"function_call"` / `"tool-call"`.
+`function_calls`, `functionCalls`, or `tool_call_delta` whose value is
+non-`null` and non-empty, or a block tagged `"type": "tool_use"` / `"toolUse"` /
+`"server_tool_use"` / `"mcp_tool_use"` / `"function_call"` / `"tool-call"`.
 A payload that carries such a marker but from which **no call could be
 extracted** is ungovernable. When calls **were** extracted, the scan still runs
 over every location the extractors did not read: a second call placed in an
@@ -515,9 +540,22 @@ both ends. Precedence for one call name:
 
 So `github.*: allow` plus `github.delete*: deny` allows `github.create_pr` and
 denies `github.delete_repo`, and an exact `github.read_secret: deny` beats both.
-At most 256 glob keys are admitted, each at most 256 UTF-8 bytes. Glob keys are
-never A2A aliases. `ai_tool_governor.policy_ids` records the governing key (the
+At most 256 glob keys are admitted, each at most 256 UTF-8 bytes.
+`ai_tool_governor.policy_ids` records the governing key (the
 glob itself for a glob match).
+
+Most A2A methods have one or more PascalCase names beside the canonical one, such
+as `SendMessage` for `message/send`; `agent/getCard` has none. With
+`inspect.a2a_methods`, a key governs a method by any of its names, whichever of
+them the client sends: `Send*` and `message/*` both match `message/send`, and the
+rules above decide between them. A key does not match a tool that is only called
+like a method by the other names of that method.
+
+With `inspect.a2a_methods`, two exact keys for one method under different names are
+refused at load. To give a method and a tool that is called like it different
+policies, use two instances of the same scope on the route: one that inspects only
+`a2a_methods` (set `response_tool_calls: false`), and one that inspects the other
+surfaces. Each applies its keys and its `default_action` only to what it inspects.
 
 ### Caller identity scopes
 
@@ -819,7 +857,7 @@ flight complete and are recorded), and cancels in-flight approval HTTP calls
 when the governing future is dropped (client cancel). Identical calls reuse the
 cached decision for `cache_ttl_seconds` — within one batch they share a single
 resolution, like a cache hit; the cache key covers consumer, **principal**,
-proxy, model, **provider**, tool name, and arguments (every field the webhook
+proxy, model, **provider**, tool name, arguments, and risk (every field the webhook
 receives that can change its decision), so equal subject strings verified by
 different authorities never share a decision. For streamed and buffered-SSE responses the model/provider come from
 request/routing metadata or, when absent, from the SSE frames themselves — a
@@ -878,7 +916,11 @@ When `observability.emit_metadata` is on (default), the plugin writes
 `tool_names`, `risk` (the maximum within the winning decision rank; see
 below), `policy_ids` (the governing `tools` key — the glob itself for a glob
 match), `approval_id`, `arguments_hashes`
-(SHA-256, when `hash_arguments` is on), `redacted_tools`, and
+(SHA-256, when `hash_arguments` is on), `redacted_tools` (the tools whose
+arguments a `redact_args` policy redacts, also when another transform changed
+them after the first check; under global `mode: dry_run` it lists the tools of a
+buffered response whose arguments would be redacted, while a match in a request or
+a stream, where nothing can be redacted, is recorded as `decision = deny`), and
 `uninspectable_reason` (fixed values only, never raw body bytes):
 
 - `ambiguous_json` — recorded when global `mode: dry_run` observes duplicate
@@ -923,7 +965,9 @@ risk was higher. Each ledger is explicitly
 bounded: at most **64 distinct values** (matching the 64-call per-batch
 governable limit) and at most **8192 UTF-8 bytes** per field, with each
 individual value retained to at most **256 UTF-8 bytes** plus a trailing `…`
-when it was shortened. The entry and byte ceilings are **independent**, so even
+when it was shortened. A value that contains a comma is recorded as
+`[WITHHELD:comma]`, so that every comma separates two values.
+The entry and byte ceilings are **independent**, so even
 one admissible 64-call batch can exhaust the 8192-byte budget: 64 tool names at
 the full 256-byte per-value width plus the 63 delimiter bytes total 16,447 CSV
 bytes, so the ledger retains only the first 31 names and counts the remaining 33

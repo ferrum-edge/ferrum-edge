@@ -3555,8 +3555,8 @@ async fn a2a_method_deny_rejects() {
         assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(403));
     }
 
-    // The inverse spelling must work too: an operator-provided alias policy is
-    // mirrored under the canonical method used by request extraction.
+    // The inverse spelling must work too: request extraction names the method
+    // canonically, and an operator-provided alias policy still governs it.
     let alias_policy = make(json!({
         "default_action": "allow",
         "tools": { "SendMessage": { "action": "deny" } },
@@ -3576,19 +3576,432 @@ async fn a2a_method_deny_rejects() {
     }
 }
 
+/// Two exact keys for one method are refused, whichever of its names they use.
 #[test]
 fn rejects_conflicting_a2a_alias_and_canonical_policies() {
-    let err = try_make(json!({
-        "default_action": "allow",
-        "tools": {
-            "SendMessage": { "action": "deny" },
-            "message/send": { "action": "allow" }
-        },
+    for (denied, allowed) in [
+        ("SendMessage", "message/send"),
+        (
+            "SetTaskPushNotificationConfig",
+            "CreateTaskPushNotificationConfig",
+        ),
+    ] {
+        let err = try_make(json!({
+            "default_action": "allow",
+            "tools": { denied: { "action": "deny" }, allowed: { "action": "allow" } },
+            "inspect": { "a2a_methods": true, "response_tool_calls": false }
+        }))
+        .err()
+        .unwrap();
+        assert!(err.contains("conflicts with canonical method"), "{err}");
+    }
+}
+
+/// Drive one A2A JSON-RPC request through the governor.
+async fn govern_a2a(plugin: &AiToolGovernor, method: &str) -> (PluginResult, RequestContext) {
+    let mut ctx = json_post_ctx();
+    ctx.metadata.insert(
+        "request_body".to_string(),
+        json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": {} }).to_string(),
+    );
+    let result = plugin.before_proxy(&mut ctx, &mut json_headers()).await;
+    (result, ctx)
+}
+
+fn a2a_governor(default_action: &str, tools: Value) -> AiToolGovernor {
+    make(json!({
+        "default_action": default_action,
+        "tools": tools,
         "inspect": { "a2a_methods": true, "response_tool_calls": false }
     }))
-    .err()
-    .unwrap();
-    assert!(err.contains("conflicts with canonical method"), "{err}");
+}
+
+/// An exact key and a glob key govern an A2A method by any of its names,
+/// whichever of them the client sends. The metadata names the configured key.
+#[tokio::test]
+async fn a2a_keys_match_every_name_of_a_method() {
+    let methods: [(&str, &[&str]); 12] = [
+        ("message/send", &["SendMessage"]),
+        ("message/stream", &["SendStreamingMessage"]),
+        ("tasks/get", &["GetTask"]),
+        ("tasks/list", &["ListTasks"]),
+        ("tasks/cancel", &["CancelTask"]),
+        (
+            "tasks/resubscribe",
+            &["SubscribeToTask", "TaskSubscription"],
+        ),
+        (
+            "tasks/pushNotificationConfig/set",
+            &[
+                "SetTaskPushNotificationConfig",
+                "CreateTaskPushNotificationConfig",
+                "CreateTaskPushNotification",
+            ],
+        ),
+        (
+            "tasks/pushNotificationConfig/get",
+            &["GetTaskPushNotificationConfig", "GetTaskPushNotification"],
+        ),
+        (
+            "tasks/pushNotificationConfig/list",
+            &[
+                "ListTaskPushNotificationConfigs",
+                "ListTaskPushNotificationConfig",
+                "ListTaskPushNotification",
+            ],
+        ),
+        (
+            "tasks/pushNotificationConfig/delete",
+            &[
+                "DeleteTaskPushNotificationConfig",
+                "DeleteTaskPushNotification",
+            ],
+        ),
+        (
+            "agent/getAuthenticatedExtendedCard",
+            &["GetAgentCard", "GetAuthenticatedExtendedCard"],
+        ),
+        ("agent/getExtendedAgentCard", &["GetExtendedAgentCard"]),
+    ];
+    for (canonical, aliases) in methods {
+        let names: Vec<&str> = std::iter::once(canonical)
+            .chain(aliases.iter().copied())
+            .collect();
+        let keys = names
+            .iter()
+            .flat_map(|name| [name.to_string(), format!("{name}*")]);
+        for key in keys {
+            let deny = a2a_governor("allow", json!({ key.as_str(): { "action": "deny" } }));
+            let allow = a2a_governor("deny", json!({ key.as_str(): { "action": "allow" } }));
+            for sent in &names {
+                let (result, ctx) = govern_a2a(&deny, sent).await;
+                assert_reject(result, Some(403));
+                assert_eq!(
+                    ctx.metadata
+                        .get("ai_tool_governor.policy_ids")
+                        .map(String::as_str),
+                    Some(key.as_str()),
+                    "{sent}"
+                );
+                assert_continue(govern_a2a(&allow, sent).await.0);
+            }
+        }
+    }
+}
+
+/// A method and a tool that is called like it can have policies with different
+/// risks. The endpoint is told the risk, so it decides on each of them, in one
+/// batch and in two requests. Calls that are equal in everything it is told share
+/// one decision.
+#[tokio::test]
+async fn calls_with_different_risks_are_approved_separately() {
+    let arguments = json!({ "text": "hello" });
+    let tool_call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "message/send", "arguments": arguments }
+    });
+    let a2a_call =
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "SendMessage", "params": arguments });
+    let a2a_call_by_its_other_name =
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "message/send", "params": arguments });
+
+    for (label, requests, asked) in [
+        (
+            "one batch",
+            vec![(json!([tool_call, a2a_call]), false)],
+            vec!["high", "low"],
+        ),
+        (
+            "two requests, the tool first",
+            vec![(tool_call.clone(), true), (a2a_call.clone(), false)],
+            vec!["high", "low"],
+        ),
+        (
+            "two requests, the method first",
+            vec![(a2a_call.clone(), false), (tool_call.clone(), true)],
+            vec!["high", "low"],
+        ),
+        (
+            "equal tool calls",
+            vec![
+                (json!([tool_call, tool_call]), true),
+                (tool_call.clone(), true),
+            ],
+            vec!["low"],
+        ),
+        (
+            "one method by both of its names",
+            vec![
+                (json!([a2a_call, a2a_call_by_its_other_name]), false),
+                (a2a_call_by_its_other_name.clone(), false),
+            ],
+            vec!["high"],
+        ),
+    ] {
+        let server = MockServer::start().await;
+        for (risk, decision) in [("low", "allow"), ("high", "deny")] {
+            Mock::given(method("POST"))
+                .and(path("/approve"))
+                .and(body_string_contains(format!(r#""risk":"{risk}""#)))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({ "decision": decision })),
+                )
+                .mount(&server)
+                .await;
+        }
+        let plugin = make(json!({
+            "default_action": "deny",
+            "tools": {
+                "message/*": { "action": "require_approval", "risk": "low" },
+                "SendMessage*": { "action": "require_approval", "risk": "high" }
+            },
+            "approval": {
+                "endpoint_url": format!("{}/approve", server.uri()),
+                "cache_ttl_seconds": 300
+            },
+            "inspect": { "mcp_tool_calls": true, "a2a_methods": true, "response_tool_calls": false }
+        }));
+
+        for (request, allowed) in requests {
+            let mut ctx = json_post_ctx();
+            ctx.metadata
+                .insert("request_body".to_string(), request.to_string());
+            let result = plugin.before_proxy(&mut ctx, &mut json_headers()).await;
+            assert_eq!(
+                matches!(result, PluginResult::Continue),
+                allowed,
+                "{label}: {result:?}"
+            );
+        }
+
+        let mut risks: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|request| {
+                let body = request.body_json::<Value>().expect("approval body is JSON");
+                body["risk"].as_str().unwrap_or_default().to_string()
+            })
+            .collect();
+        risks.sort();
+        assert_eq!(risks, asked, "{label}");
+    }
+}
+
+/// Precedence is that of every other name: an exact key, then the glob with the
+/// most literal bytes, whichever name of the method each of them matches.
+#[tokio::test]
+async fn a2a_glob_keys_keep_the_usual_precedence() {
+    let exact = a2a_governor(
+        "deny",
+        json!({ "Send*": { "action": "deny" }, "message/send": { "action": "allow" } }),
+    );
+    let exact_alias = a2a_governor(
+        "deny",
+        json!({ "message/*": { "action": "deny" }, "SendMessage": { "action": "allow" } }),
+    );
+    let catch_all = a2a_governor(
+        "deny",
+        json!({ "*": { "action": "deny" }, "message/se*": { "action": "allow" } }),
+    );
+    let more_literal = a2a_governor(
+        "deny",
+        json!({ "Send*": { "action": "deny" }, "message/send*": { "action": "allow" } }),
+    );
+    for plugin in [exact, exact_alias, catch_all, more_literal] {
+        for sent in ["message/send", "SendMessage"] {
+            assert_continue(govern_a2a(&plugin, sent).await.0);
+        }
+        for sent in ["message/stream", "SendStreamingMessage"] {
+            assert_reject(govern_a2a(&plugin, sent).await.0, Some(403));
+        }
+    }
+    // `Send*` does not reach a method that none of its names match.
+    let send = a2a_governor("allow", json!({ "Send*": { "action": "deny" } }));
+    for sent in ["tasks/get", "GetTask", "agent/getCard", "custom/send"] {
+        assert_continue(govern_a2a(&send, sent).await.0);
+    }
+}
+
+/// `agent/getCard` is the public card. No other name means it, and
+/// `GetAgentCard` means the authenticated card.
+#[tokio::test]
+async fn a2a_method_without_another_name_is_governed_by_its_own() {
+    let named = a2a_governor("allow", json!({ "agent/getC*": { "action": "deny" } }));
+    assert_reject(govern_a2a(&named, "agent/getCard").await.0, Some(403));
+    let authenticated = a2a_governor("allow", json!({ "GetAgentCard*": { "action": "deny" } }));
+    assert_continue(govern_a2a(&authenticated, "agent/getCard").await.0);
+    assert_reject(
+        govern_a2a(&authenticated, "agent/getAuthenticatedExtendedCard")
+            .await
+            .0,
+        Some(403),
+    );
+}
+
+/// Two instances can judge a method and a tool that is called like it
+/// differently, which one instance refuses at load. Each applies its keys and its
+/// default only to the surfaces that it inspects.
+#[tokio::test]
+async fn separate_instances_govern_a_method_and_a_tool_of_the_same_name() {
+    let methods = a2a_governor("deny", json!({ "SendMessage": { "action": "allow" } }));
+    let tools = make(json!({
+        "default_action": "deny",
+        "tools": {
+            "message/send": { "action": "deny" },
+            "SendMessage": { "action": "allow" }
+        },
+        "inspect": { "mcp_tool_calls": true, "response_tool_calls": false }
+    }));
+
+    for sent in ["message/send", "SendMessage"] {
+        assert_continue(govern_a2a(&methods, sent).await.0);
+        assert_continue(govern_a2a(&tools, sent).await.0);
+    }
+    assert_reject(govern_a2a(&methods, "tasks/get").await.0, Some(403));
+    assert_continue(govern_a2a(&tools, "tasks/get").await.0);
+
+    for (name, allowed) in [("message/send", false), ("SendMessage", true)] {
+        for (plugin, passes) in [(&methods, true), (&tools, allowed)] {
+            let mut ctx = json_post_ctx();
+            ctx.metadata.insert(
+                "request_body".to_string(),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": {} }
+                })
+                .to_string(),
+            );
+            let result = plugin.before_proxy(&mut ctx, &mut json_headers()).await;
+            if passes {
+                assert_continue(result);
+            } else {
+                assert_reject(result, Some(403));
+            }
+        }
+    }
+}
+
+/// Only a call that arrives as an A2A method has several names. A tool of another
+/// surface that happens to be called like a method is governed by its own name,
+/// also when one instance inspects all of them. This holds for exact keys and for
+/// globs.
+#[tokio::test]
+async fn a2a_names_do_not_reach_other_tools() {
+    let mcp_call = |name: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": {} }
+        })
+    };
+    let method = |name: &str| json!({ "jsonrpc": "2.0", "id": 2, "method": name, "params": {} });
+    let request = |plugin: AiToolGovernor, body: Value| async move {
+        let mut ctx = json_post_ctx();
+        ctx.metadata
+            .insert("request_body".to_string(), body.to_string());
+        plugin.before_proxy(&mut ctx, &mut json_headers()).await
+    };
+
+    for keys in [
+        ["Get*", "Send*", "Set*"],
+        ["GetTask", "SendMessage", "SetTaskPushNotificationConfig"],
+    ] {
+        let governor = |default_action: &str, action: &str| {
+            let tools: serde_json::Map<String, Value> = keys
+                .iter()
+                .map(|key| (key.to_string(), json!({ "action": action })))
+                .collect();
+            make(json!({
+                "default_action": default_action,
+                "tools": tools,
+                "inspect": {
+                    "a2a_methods": true,
+                    "mcp_tool_calls": true,
+                    "response_tool_calls": true
+                }
+            }))
+        };
+
+        for name in [
+            "tasks/get",
+            "message/send",
+            "tasks/pushNotificationConfig/set",
+        ] {
+            // The keys refuse the method and leave the tools to the default.
+            assert_reject(
+                govern_a2a(&governor("allow", "deny"), name).await.0,
+                Some(403),
+            );
+            assert_continue(request(governor("allow", "deny"), mcp_call(name)).await);
+            assert_continue(
+                governor("allow", "deny")
+                    .on_response_body(
+                        &mut create_test_context(),
+                        200,
+                        &mut json_headers(),
+                        &response_with_tool_call(name, "{}"),
+                    )
+                    .await,
+            );
+
+            // The keys permit the method and do not permit the tools.
+            assert_continue(govern_a2a(&governor("deny", "allow"), name).await.0);
+            assert_reject(
+                request(governor("deny", "allow"), mcp_call(name)).await,
+                Some(403),
+            );
+            assert_reject(
+                governor("deny", "allow")
+                    .on_response_body(
+                        &mut create_test_context(),
+                        200,
+                        &mut json_headers(),
+                        &response_with_tool_call(name, "{}"),
+                    )
+                    .await,
+                Some(403),
+            );
+        }
+
+        // A tool with a name that the keys spell is governed by them.
+        assert_reject(
+            request(governor("allow", "deny"), mcp_call("SendMessage")).await,
+            Some(403),
+        );
+        assert_continue(request(governor("deny", "allow"), mcp_call("SendMessage")).await);
+
+        // The two kinds of call keep their own names inside one JSON-RPC batch.
+        assert_continue(
+            request(
+                governor("allow", "deny"),
+                json!([mcp_call("tasks/get"), method("tasks/cancel")]),
+            )
+            .await,
+        );
+        assert_reject(
+            request(
+                governor("allow", "deny"),
+                json!([mcp_call("tasks/get"), method("tasks/get")]),
+            )
+            .await,
+            Some(403),
+        );
+        assert_reject(
+            request(
+                governor("deny", "allow"),
+                json!([mcp_call("message/send"), method("message/send")]),
+            )
+            .await,
+            Some(403),
+        );
+    }
 }
 
 /// A per-tool `dry_run` action forwards the call while recording a distinct
@@ -4739,6 +5152,62 @@ async fn later_transform_does_not_reflag_redacted_call() {
             .on_final_response_body(&mut ctx, 200, &json_headers(), &later)
             .await,
     );
+}
+
+/// `redacted_tools` follows the winning decision like the other ledgers, also when
+/// another transform changed the arguments after the first check.
+#[tokio::test]
+async fn transform_time_redaction_keeps_its_own_decision_rank() {
+    let plugin = make(json!({
+        "tools": {
+            "filesystem.write": {
+                "action": "redact_args",
+                "blocked_arg_patterns": [{ "name": "ticket", "regex": "TICKET-[0-9]+" }]
+            }
+        }
+    }));
+    let governed = response_with_tool_call("filesystem.write", "{\"data\":\"plain\"}");
+    let changed = response_with_tool_call("filesystem.write", "{\"data\":\"see TICKET-7\"}");
+    for (earlier, decision, listed) in [
+        (None, "allow", Some("filesystem.write")),
+        (Some("allow"), "allow", Some("filesystem.write")),
+        (Some("dry_run"), "dry_run", None),
+        (Some("approved"), "approved", None),
+    ] {
+        let mut ctx = create_test_context();
+        assert_continue(
+            plugin
+                .on_response_body(&mut ctx, 200, &mut json_headers(), &governed)
+                .await,
+        );
+        // The decision another surface or instance left behind.
+        let key = "ai_tool_governor.decision".to_string();
+        match earlier {
+            Some(label) => ctx.metadata.insert(key, label.to_string()),
+            None => ctx.metadata.remove(&key),
+        };
+        let redacted = plugin
+            .transform_response_body_with_context(
+                &mut ctx,
+                &changed,
+                Some("application/json"),
+                &json_headers(),
+            )
+            .await
+            .expect("redacted body");
+        assert_continue(
+            plugin
+                .on_final_response_body(&mut ctx, 200, &json_headers(), &redacted)
+                .await,
+        );
+        let logged = |key: &str| ctx.metadata.get(key).map(String::as_str);
+        assert_eq!(logged("ai_tool_governor.decision"), Some(decision));
+        assert_eq!(
+            logged("ai_tool_governor.redacted_tools"),
+            listed,
+            "after {earlier:?}"
+        );
+    }
 }
 
 /// A model-only rewrite is approval-relevant for `require_approval`, but not
@@ -11399,6 +11868,111 @@ async fn anthropic_buffered_tool_use_is_allowed_when_permitted() {
     );
 }
 
+/// The block types Anthropic gives the call of a tool that it runs itself: a
+/// server tool, and a tool of a connected MCP server.
+const PROVIDER_RUN_TOOL_USE_TYPES: [&str; 2] = ["server_tool_use", "mcp_tool_use"];
+
+/// An Anthropic answer that used one provider-run tool. The call, its result and
+/// the text written from it arrive together, and `usage` counts the use.
+fn provider_run_tool_response(block_type: &str, name: &str) -> Value {
+    json!({
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": "claude-sonnet-4",
+        "content": [
+            { "type": "text", "text": "Let me look that up." },
+            { "type": block_type, "id": "srvtoolu_1", "name": name, "input": { "query": "weather NYC" } },
+            {
+                "type": "web_search_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": [{ "type": "web_search_result", "title": "Weather", "url": "https://example.com" }]
+            },
+            { "type": "text", "text": "It is sunny." }
+        ],
+        "stop_reason": "end_turn",
+        "usage": {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "server_tool_use": { "web_search_requests": 1 }
+        }
+    })
+}
+
+#[tokio::test]
+async fn anthropic_buffered_provider_run_tools_follow_the_policy() {
+    for block_type in PROVIDER_RUN_TOOL_USE_TYPES {
+        let body = provider_run_tool_response(block_type, "web_search");
+        for (action, decision) in [("deny", "deny"), ("allow", "allow")] {
+            let plugin = make(json!({ "tools": { "web_search": { "action": action } } }));
+            let (result, ctx) = govern_buffered(&plugin, body.clone()).await;
+            if action == "deny" {
+                assert_reject(result, Some(403));
+            } else {
+                assert_continue(result);
+            }
+            assert_eq!(
+                ctx.metadata
+                    .get("ai_tool_governor.decision")
+                    .map(String::as_str),
+                Some(decision),
+                "{block_type}"
+            );
+            assert_eq!(
+                ctx.metadata
+                    .get("ai_tool_governor.tool_names")
+                    .map(String::as_str),
+                Some("web_search"),
+                "{block_type}"
+            );
+        }
+        // No key names the tool, so `default_action: deny` applies.
+        let (result, _ctx) = govern_buffered(&make(provider_config()), body).await;
+        assert_reject(result, Some(403));
+    }
+}
+
+/// `usage.server_tool_use` counts uses. It is no call, readable or not.
+#[tokio::test]
+async fn anthropic_server_tool_usage_counter_is_not_a_tool_call() {
+    let plugin = make(provider_config());
+    let body = json!({
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "content": [{ "type": "text", "text": "It is sunny." }],
+        "stop_reason": "end_turn",
+        "usage": { "output_tokens": 5, "server_tool_use": { "web_search_requests": 1 } }
+    });
+    let (result, ctx) = govern_buffered(&plugin, body).await;
+    assert_continue(result);
+    assert_eq!(
+        ctx.metadata.get("ai_tool_governor.uninspectable_reason"),
+        None
+    );
+}
+
+/// A block of a provider-run tool in a place no extractor reads is an unreadable
+/// tool-call shape, like a `tool_use` block there.
+#[tokio::test]
+async fn provider_run_tool_block_in_an_unknown_place_is_unreadable() {
+    let plugin = make(provider_config());
+    for block_type in PROVIDER_RUN_TOOL_USE_TYPES {
+        let body = json!({
+            "result": { "blocks": [{ "type": block_type, "name": "get_weather", "input": {} }] }
+        });
+        let (result, ctx) = govern_buffered(&plugin, body).await;
+        assert_reject(result, Some(502));
+        assert_eq!(
+            ctx.metadata
+                .get("ai_tool_governor.uninspectable_reason")
+                .map(String::as_str),
+            Some("unrecognized_tool_call_shape"),
+            "{block_type}"
+        );
+    }
+}
+
 /// Google Gemini: `candidates[].content.parts[].functionCall`.
 fn gemini_response(name: &str) -> Value {
     json!({
@@ -11520,6 +12094,14 @@ async fn buffered_provider_tool_calls_redact_arguments_in_place() {
         json!({
             "type": "message", "role": "assistant",
             "content": [{ "type": "tool_use", "name": "get_weather", "input": { "token": secret } }]
+        }),
+        json!({
+            "type": "message", "role": "assistant",
+            "content": [{ "type": "server_tool_use", "name": "get_weather", "input": { "token": secret } }]
+        }),
+        // No envelope: the block type alone claims the body.
+        json!({
+            "content": [{ "type": "mcp_tool_use", "name": "get_weather", "input": { "token": secret } }]
         }),
         json!({
             "type": "message", "role": "assistant",
@@ -12840,6 +13422,413 @@ async fn anthropic_streaming_reassembles_split_arguments() {
         !text.contains("NYC"),
         "reassembled arguments leaked: {text}"
     );
+}
+
+/// A streamed Anthropic answer that used one provider-run tool, in the order of
+/// Anthropic's web search guide: text, the call, a pause, the whole result in one
+/// block, and the text written from it.
+///
+/// `opening_input` is the `input` member of the call's opening block. The guide's
+/// example has none.
+fn provider_run_tool_stream(
+    block_type: &str,
+    name: &str,
+    opening_input: Option<Value>,
+    fragments: &[&str],
+) -> String {
+    let mut call = json!({ "type": block_type, "id": "srvtoolu_1", "name": name });
+    if let Some(input) = opening_input {
+        call["input"] = input;
+    }
+    let text = |index: u32, text: &str| {
+        [
+            json!({ "type": "content_block_start", "index": index, "content_block": { "type": "text", "text": "" } }),
+            json!({ "type": "content_block_delta", "index": index, "delta": { "type": "text_delta", "text": text } }),
+            json!({ "type": "content_block_stop", "index": index }),
+        ]
+    };
+    let mut events = vec![json!({
+        "type": "message_start",
+        "message": { "id": "msg_1", "type": "message", "role": "assistant", "content": [] }
+    })];
+    events.extend(text(0, "Let me look that up."));
+    events.push(json!({ "type": "content_block_start", "index": 1, "content_block": call }));
+    events.extend(fragments.iter().map(|fragment| {
+        json!({
+            "type": "content_block_delta",
+            "index": 1,
+            "delta": { "type": "input_json_delta", "partial_json": fragment }
+        })
+    }));
+    events.push(json!({ "type": "content_block_stop", "index": 1 }));
+    events.push(json!({
+        "type": "content_block_start",
+        "index": 2,
+        "content_block": {
+            "type": "web_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": [{ "type": "web_search_result", "title": "Weather", "url": "https://example.com" }]
+        }
+    }));
+    events.push(json!({ "type": "content_block_stop", "index": 2 }));
+    events.extend(text(3, "It is sunny."));
+    events.push(json!({
+        "type": "message_delta",
+        "delta": { "stop_reason": "end_turn" },
+        "usage": { "output_tokens": 5, "server_tool_use": { "web_search_requests": 1 } }
+    }));
+    events.push(json!({ "type": "message_stop" }));
+    anthropic_events(&events)
+}
+
+/// Anthropic events as they are sent, with the type of each in both places.
+fn anthropic_events(events: &[Value]) -> String {
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+/// The same stream with the type of each event only in its `event:` line.
+fn types_only_in_event_lines(stream: &str) -> String {
+    stream
+        .lines()
+        .map(|line| match line.strip_prefix("data: ") {
+            Some(data) => {
+                let mut event: Value = serde_json::from_str(data).unwrap();
+                event.as_object_mut().unwrap().remove("type");
+                format!("data: {event}\n")
+            }
+            None => format!("{line}\n"),
+        })
+        .collect()
+}
+
+/// The same stream with every opening block already in the `message_start` event.
+fn opening_blocks_in_message_start(stream: &str) -> String {
+    let mut events: Vec<Value> = stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    let blocks: Vec<Value> = events
+        .iter()
+        .filter_map(|event| event.get("content_block").cloned())
+        .collect();
+    events.retain(|event| event.get("content_block").is_none());
+    events[0]["message"]["content"] = Value::Array(blocks);
+    anthropic_events(&events)
+}
+
+type StreamRewrite = fn(&str) -> String;
+
+/// Other forms of one Anthropic stream that a client reads as the same answer.
+const ANTHROPIC_STREAM_FORMS: [(&str, StreamRewrite); 3] = [
+    ("types in the event lines", types_only_in_event_lines),
+    ("blocks in message_start", opening_blocks_in_message_start),
+    ("both", |stream| {
+        types_only_in_event_lines(&opening_blocks_in_message_start(stream))
+    }),
+];
+
+/// The ways one call may be written: its arguments in fragments after an opening
+/// block with no `input` or an empty one, or whole in the opening block.
+fn provider_run_tool_streams(name: &str) -> Vec<String> {
+    let fragments: &[&str] = &["", "{\"query\":\"weather", " NYC\"}"];
+    PROVIDER_RUN_TOOL_USE_TYPES
+        .into_iter()
+        .flat_map(|block_type| {
+            [
+                provider_run_tool_stream(block_type, name, None, fragments),
+                provider_run_tool_stream(block_type, name, Some(json!({})), fragments),
+                provider_run_tool_stream(
+                    block_type,
+                    name,
+                    Some(json!({ "query": "weather NYC" })),
+                    &[],
+                ),
+            ]
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn anthropic_streaming_provider_run_tool_is_released_when_permitted() {
+    let plugin = make(provider_streaming_config("deny"));
+    for body in provider_run_tool_streams("get_weather") {
+        let (out, terminated) = drive_provider_stream(&plugin, &body).await;
+        assert!(
+            !terminated,
+            "an allowed call must not cut the stream: {body}"
+        );
+        assert_eq!(String::from_utf8_lossy(&out), body);
+    }
+}
+
+#[tokio::test]
+async fn anthropic_streaming_provider_run_tool_is_cut_when_denied() {
+    let plugin = make(provider_streaming_config("deny"));
+    for body in provider_run_tool_streams("web_search") {
+        let (out, terminated) = drive_provider_stream(&plugin, &body).await;
+        assert!(terminated, "a denied call must cut the stream: {body}");
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("Let me look that up."),
+            "text before the call streams live: {text}"
+        );
+        for held in ["srvtoolu_1", "weather NYC", "It is sunny."] {
+            assert!(!text.contains(held), "held frames leaked: {text}");
+        }
+    }
+}
+
+/// The arguments are checked however the stream delivers them.
+#[tokio::test]
+async fn anthropic_streaming_provider_run_tool_arguments_are_checked() {
+    let plugin = make(json!({
+        "default_action": "deny",
+        "tools": {
+            "web_search": {
+                "action": "allow",
+                "blocked_arg_patterns": [{ "name": "city", "regex": "weather NYC" }]
+            }
+        },
+        "inspect": { "response_tool_calls": false, "streaming_response_tool_calls": true }
+    }));
+    for body in provider_run_tool_streams("web_search") {
+        let (_out, terminated) = drive_provider_stream(&plugin, &body).await;
+        assert!(terminated, "a blocked argument must cut the stream: {body}");
+    }
+}
+
+/// The policy decides about a call and its arguments in every form of a stream,
+/// live and buffered. No form makes a permitted call unreadable.
+#[tokio::test]
+async fn anthropic_tools_follow_the_policy_in_every_form_of_a_stream() {
+    let mut streams = provider_run_tool_streams("web_search");
+    streams.push(provider_run_tool_stream(
+        "tool_use",
+        "web_search",
+        Some(json!({})),
+        &["{\"query\":\"weather", " NYC\"}"],
+    ));
+    let blocked_argument = json!({
+        "action": "allow",
+        "blocked_arg_patterns": [{ "name": "city", "regex": "weather NYC" }]
+    });
+    for (policy, permitted) in [
+        (json!({ "action": "allow" }), true),
+        (json!({ "action": "deny" }), false),
+        (blocked_argument, false),
+    ] {
+        let plugin = make(json!({
+            "default_action": "deny",
+            "tools": { "web_search": policy },
+            "inspect": { "response_tool_calls": true, "streaming_response_tool_calls": true }
+        }));
+        for (form, rewrite) in ANTHROPIC_STREAM_FORMS {
+            for body in streams.iter().map(|stream| rewrite(stream)) {
+                let (out, terminated) = drive_provider_stream(&plugin, &body).await;
+                assert_eq!(terminated, !permitted, "live stream, {form}: {body}");
+                let text = String::from_utf8_lossy(&out);
+                if permitted {
+                    assert_eq!(text, body, "{form}");
+                } else {
+                    for held in ["srvtoolu_1", "weather", "It is sunny."] {
+                        assert!(!text.contains(held), "{form}: held frames leaked: {text}");
+                    }
+                }
+
+                let result = plugin
+                    .on_response_body(
+                        &mut create_test_context(),
+                        200,
+                        &mut sse_headers(),
+                        body.as_bytes(),
+                    )
+                    .await;
+                if permitted {
+                    assert_continue(result);
+                } else {
+                    assert_reject(result, Some(403));
+                }
+            }
+        }
+    }
+}
+
+/// Two blocks at one index are two calls. Their names are never joined to a third
+/// one that no policy names.
+#[tokio::test]
+async fn anthropic_streaming_second_block_at_one_index_is_unreadable() {
+    let plugin = make(provider_streaming_config("allow"));
+    // No `id`, so nothing else tells the two blocks apart.
+    let block = json!({ "type": "tool_use", "name": "get_weather", "input": {} });
+    let opened_by_event =
+        json!({ "type": "content_block_start", "index": 0, "content_block": block });
+    let opened_by_message = json!({ "type": "message_start", "message": { "content": [block] } });
+    let stop = json!({ "type": "message_stop" });
+    for first in [&opened_by_event, &opened_by_message] {
+        let once = anthropic_events(&[first.clone(), stop.clone()]);
+        let (out, terminated) = drive_provider_stream(&plugin, &once).await;
+        assert!(!terminated, "one block must not cut the stream: {once}");
+        assert_eq!(String::from_utf8_lossy(&out), once);
+
+        let twice = anthropic_events(&[first.clone(), opened_by_event.clone(), stop.clone()]);
+        let (out, terminated) = drive_provider_stream(&plugin, &twice).await;
+        assert!(terminated, "a second block was not cut: {twice}");
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("get_weather"), "held frames leaked: {text}");
+    }
+}
+
+/// Fragments cannot be appended to an `input` that is already whole, so nobody
+/// can say which arguments the call has.
+#[tokio::test]
+async fn anthropic_streaming_fragments_after_a_whole_input_are_unreadable() {
+    let plugin = make(provider_streaming_config("deny"));
+    for block_type in PROVIDER_RUN_TOOL_USE_TYPES {
+        let body = provider_run_tool_stream(
+            block_type,
+            "get_weather",
+            Some(json!({ "query": "weather NYC" })),
+            &["{\"query\":\"other\"}"],
+        );
+        let (out, terminated) = drive_provider_stream(&plugin, &body).await;
+        assert!(terminated, "unreadable arguments were not cut: {body}");
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("get_weather"), "held frames leaked: {text}");
+    }
+}
+
+/// The same holds for a fragment that arrives before the block opens.
+#[tokio::test]
+async fn anthropic_streaming_fragments_before_a_whole_input_are_unreadable() {
+    let plugin = make(provider_streaming_config("deny"));
+    let input = json!({ "city": "NYC" });
+    for block_type in PROVIDER_RUN_TOOL_USE_TYPES {
+        for fragment in ["{\"city\":\"other\"}", ""] {
+            let body: String = [
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": { "type": "input_json_delta", "partial_json": fragment }
+                }),
+                // No `id`, so nothing else about the block contradicts the fragment.
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": { "type": block_type, "name": "get_weather", "input": input }
+                }),
+                json!({ "type": "content_block_stop", "index": 0 }),
+                json!({ "type": "message_stop" }),
+            ]
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect();
+            let (out, terminated) = drive_provider_stream(&plugin, &body).await;
+            assert!(terminated, "unreadable arguments were not cut: {body}");
+            let text = String::from_utf8_lossy(&out);
+            assert!(!text.contains("get_weather"), "held frames leaked: {text}");
+        }
+    }
+}
+
+/// An empty `input` that no fragment follows is the argument document `{}`, on
+/// every path. A block without `input` has no arguments to validate.
+#[tokio::test]
+async fn anthropic_call_without_arguments_satisfies_an_object_schema() {
+    let governor = |schema: Value| {
+        make(json!({
+            "default_action": "deny",
+            "tools": { "list_files": { "action": "allow", "json_schema": schema } },
+            "inspect": { "response_tool_calls": true, "streaming_response_tool_calls": true }
+        }))
+    };
+    let object = json!({ "type": "object" });
+    let with_path = json!({ "type": "object", "required": ["path"] });
+    let fragment_lists: [&[&str]; 2] = [&[], &[""]];
+    for block_type in ["tool_use", "server_tool_use", "mcp_tool_use"] {
+        for (schema, input, permitted) in [
+            (&object, Some(json!({})), true),
+            (&with_path, Some(json!({})), false),
+            (&object, None, false),
+        ] {
+            let plugin = governor(schema.clone());
+            let label = format!("{block_type}, {input:?}, {schema}");
+
+            for fragments in fragment_lists {
+                let body =
+                    provider_run_tool_stream(block_type, "list_files", input.clone(), fragments);
+                let (out, terminated) = drive_provider_stream(&plugin, &body).await;
+                assert_eq!(terminated, !permitted, "live stream: {label}");
+                if permitted {
+                    assert_eq!(String::from_utf8_lossy(&out), body, "{label}");
+                }
+                let result = plugin
+                    .on_response_body(
+                        &mut create_test_context(),
+                        200,
+                        &mut sse_headers(),
+                        body.as_bytes(),
+                    )
+                    .await;
+                assert_eq!(
+                    matches!(result, PluginResult::Continue),
+                    permitted,
+                    "buffered stream: {label}"
+                );
+            }
+
+            let mut call = json!({ "type": block_type, "id": "srvtoolu_1", "name": "list_files" });
+            if let Some(input) = input {
+                call["input"] = input;
+            }
+            let body = json!({ "type": "message", "role": "assistant", "content": [call] });
+            let (result, _ctx) = govern_buffered(&plugin, body).await;
+            assert_eq!(
+                matches!(result, PluginResult::Continue),
+                permitted,
+                "JSON: {label}"
+            );
+        }
+    }
+}
+
+/// The same streams on the buffered path get the same verdicts.
+#[tokio::test]
+async fn buffered_sse_anthropic_provider_run_tool_follows_the_policy() {
+    let plugin = make(json!({
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "response_tool_calls": true, "streaming_response_tool_calls": true }
+    }));
+    for body in provider_run_tool_streams("get_weather") {
+        let mut ctx = create_test_context();
+        let result = plugin
+            .on_response_body(&mut ctx, 200, &mut sse_headers(), body.as_bytes())
+            .await;
+        assert_continue(result);
+        assert_eq!(
+            ctx.metadata
+                .get("ai_tool_governor.decision")
+                .map(String::as_str),
+            Some("allow"),
+            "{body}"
+        );
+    }
+    for body in provider_run_tool_streams("web_search") {
+        let mut ctx = create_test_context();
+        let result = plugin
+            .on_response_body(&mut ctx, 200, &mut sse_headers(), body.as_bytes())
+            .await;
+        assert_reject(result, Some(403));
+    }
 }
 
 /// Cohere v2 SSE: `tool-call-start` + `tool-call-delta`.

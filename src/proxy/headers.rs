@@ -1252,7 +1252,11 @@ define_header_name_set! {
 /// assertions, forwarding identity, framing controls, or initial-only gRPC
 /// call parameters. `Forwarded` is rejected unconditionally because this late
 /// boundary has no route-level `add_forwarded_header` context and failing
-/// closed prevents protocol-path-dependent identity shape.
+/// closed prevents protocol-path-dependent identity shape. The whole
+/// `x-forwarded-*` namespace is rejected, not only the three names the gateway
+/// regenerates: a backend reads the other members (`x-forwarded-port`,
+/// `x-forwarded-prefix`) as forwarding identity too, and that identity belongs
+/// to the initial header block.
 ///
 /// Every arm matches the way a CGI-style backend reads a field name (ASCII
 /// case-insensitive, `_` read as `-`, [`field_names_equivalent_for_backends`]),
@@ -1265,6 +1269,7 @@ define_header_name_set! {
 pub(crate) fn is_forbidden_backend_request_trailer_name(name: &str) -> bool {
     is_backend_request_strip_header(name)
         || is_proxy_owned_forwarding_header(name, true)
+        || has_backend_folded_prefix(name, b"x-forwarded-")
         || field_names_equivalent_for_backends(name, "x-real-ip")
         || has_backend_folded_prefix(name, b"grpc-")
         || is_gateway_assertion_header(name)
@@ -3225,6 +3230,10 @@ mod tests {
             "x-forwarded-for",
             "x-forwarded-proto",
             "x-forwarded-host",
+            "x-forwarded-port",
+            "x-forwarded-prefix",
+            "x-forwarded-client-cert",
+            "X_Forwarded_Port",
             "forwarded",
             "x-real-ip",
             "via",
@@ -3246,9 +3255,12 @@ mod tests {
                 "late request trailer `{name}` must not cross the backend boundary"
             );
         }
-        assert!(!is_forbidden_backend_request_trailer_name(
-            "x-request-checksum"
-        ));
+        for name in ["x-request-checksum", "x-forwarded", "x-forward-hint"] {
+            assert!(
+                !is_forbidden_backend_request_trailer_name(name),
+                "application trailer `{name}` must still reach the backend"
+            );
+        }
     }
 
     #[test]

@@ -5541,7 +5541,8 @@ fn decode_http_route_set(
 ///   when dispatch rules carry header transforms;
 /// * `istio-vs-rt-`: `request_termination`, from
 ///   `request_termination_plugin_for_proxy` (same file), for a route that must
-///   refuse every request;
+///   refuse every request, including the routes
+///   `close_refused_virtual_service_hosts` (`istio.rs`) publishes;
 /// * `istio-vs-mirror-`: `request_mirror`, from `route_mirror_plugin`
 ///   (`src/config_sources/k8s/istio.rs`);
 /// * `istio-vs-cors-`: `cors`, from `route_cors_plugin` (same file).
@@ -5658,11 +5659,13 @@ fn carried_route_plugin_record_is_translator_shaped(
 ///   `{"rules": [], "apply_route_overrides": true}`. No static rules, only
 ///   the dispatch rules' per-request transforms.
 /// * `request_termination` (`request_termination_plugin_for_proxy`, same
-///   file, called from `materialize_route_candidate` in
+///   file, called from `materialize_route_candidate` and
+///   `close_refused_virtual_service_hosts` in
 ///   `src/config_sources/k8s/istio.rs`): exactly `status_code` 404 and
-///   `message` `VIRTUAL_SERVICE_UNSUPPORTED_MATCH_TERMINATION_MESSAGE`. No
-///   plugin-local `trigger` or other key that could make the unconditional
-///   refusal conditional.
+///   `message` `VIRTUAL_SERVICE_UNSUPPORTED_MATCH_TERMINATION_MESSAGE`, or 500
+///   and `VIRTUAL_SERVICE_REFUSED_TERMINATION_MESSAGE`. No plugin-local
+///   `trigger` or other key that could make the unconditional refusal
+///   conditional.
 /// * `request_mirror` (`route_mirror_plugin`, `istio.rs`): exactly
 ///   `mirror_host`, `mirror_port` and `percentage`, as follows.
 ///   - The host is a loopback IP literal, the same
@@ -5715,12 +5718,18 @@ fn carried_route_plugin_body_is_translator_shaped(
             *config == serde_json::json!({"rules": [], "apply_route_overrides": true})
         }
         "request_termination" => {
-            only(&["status_code", "message"])
-                && body.get("status_code").and_then(Value::as_u64) == Some(404)
-                && body.get("message").and_then(Value::as_str)
-                    == Some(
-                        crate::config_sources::k8s::VIRTUAL_SERVICE_UNSUPPORTED_MATCH_TERMINATION_MESSAGE,
-                    )
+            use crate::config_sources::k8s::{
+                VIRTUAL_SERVICE_REFUSED_TERMINATION_MESSAGE,
+                VIRTUAL_SERVICE_UNSUPPORTED_MATCH_TERMINATION_MESSAGE,
+            };
+            [
+                (404, VIRTUAL_SERVICE_UNSUPPORTED_MATCH_TERMINATION_MESSAGE),
+                (500, VIRTUAL_SERVICE_REFUSED_TERMINATION_MESSAGE),
+            ]
+            .into_iter()
+            .any(|(status_code, message)| {
+                *config == serde_json::json!({"status_code": status_code, "message": message})
+            })
         }
         "request_mirror" => {
             only(&["mirror_host", "mirror_port", "percentage"])
@@ -5728,9 +5737,7 @@ fn carried_route_plugin_body_is_translator_shaped(
                     .get("mirror_host")
                     .and_then(Value::as_str)
                     .is_some_and(|host| {
-                        crate::plugins::utils::socket_host::is_loopback_ip_literal_host(
-                            host.trim(),
-                        )
+                        crate::plugins::utils::socket_host::is_loopback_ip_literal_host(host.trim())
                     })
                 && body
                     .get("mirror_port")
@@ -6638,10 +6645,10 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                 && backend_port == config::VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT
                 && virtual_service_proxy_short_circuits_redirect(config, proxy) =>
             {
-                // Redirect-only VirtualService proxy: `mesh_route_dispatch`
-                // redirects or rejects every request before backend dispatch,
-                // so the placeholder host is never dialed and must not trigger
-                // external DestinationRule checks.
+                // VirtualService proxy without a backend: `mesh_route_dispatch`
+                // or `request_termination` answers every request before backend
+                // dispatch, so the placeholder host is never dialed and must not
+                // trigger external DestinationRule checks.
             }
             None if !backend_host.is_empty() && backend_port != 0 => {
                 match hosts.classify(&namespace, &backend_host) {
@@ -8491,9 +8498,9 @@ const REFUSED_SPLIT_BLACKHOLE_HOST: &str = "ferrum-zero-weight.invalid.";
 const REFUSED_SPLIT_BLACKHOLE_PORT: u16 = 80;
 
 /// Whether a carried route answers every request with the translator's
-/// unconditional `request_termination` 404 (`istio-vs-rt-<route id>`, enabled,
-/// no trigger; `decode_http_route_set` pinned its body to the translator's
-/// 404), so it never dials its own upstream.
+/// unconditional `request_termination` (`istio-vs-rt-<route id>`, enabled, no
+/// trigger; `decode_http_route_set` pinned its body to one the translator
+/// writes), so it never dials its own destination.
 fn carried_route_terminates_unconditionally(config: &GatewayConfig, proxy: &Proxy) -> bool {
     proxy.plugins.iter().any(|association| {
         config.plugin_configs.iter().any(|plugin| {
@@ -8526,11 +8533,15 @@ fn gamma_proxy_rejects_unmatched(config: &GatewayConfig, proxy: &Proxy) -> bool 
     })
 }
 
-/// Whether a redirect-only VirtualService proxy's `mesh_route_dispatch` plugin
+/// Whether a VirtualService proxy answers every request itself, proving its
+/// placeholder [`config::VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST`] is never
+/// dialed: it terminates unconditionally, or its `mesh_route_dispatch` plugin
 /// short-circuits every request (either rejecting unmatched requests or
-/// carrying an unconditional catch-all redirect rule), proving its placeholder
-/// [`config::VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST`] is never dialed.
+/// carrying an unconditional catch-all redirect rule).
 fn virtual_service_proxy_short_circuits_redirect(config: &GatewayConfig, proxy: &Proxy) -> bool {
+    if carried_route_terminates_unconditionally(config, proxy) {
+        return true;
+    }
     config.plugin_configs.iter().any(|plugin| {
         plugin.plugin_name == "mesh_route_dispatch"
             && plugin.namespace == proxy.namespace
@@ -16783,6 +16794,8 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
     // those destinations fails while the rest of the slice applies: one rule
     // never decides whether every other destination gets its update.
     let mut tls_refused_upstreams: HashSet<usize> = HashSet::new();
+    // The ones among them that a rule the control plane refused governs.
+    let mut closed_upstreams: HashSet<usize> = HashSet::new();
     // Client TLS modes the winning rules applied, per upstream index, for the
     // EgressGateway origination decision (issue #7236).
     let mut applied_client_tls_modes: HashMap<usize, AppliedClientTlsModes> = HashMap::new();
@@ -16983,6 +16996,9 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
                          backend TLS for the destination is refused and fails closed"
                     );
                     tls_refused_upstreams.insert(idx);
+                    if policy.tls.as_ref().is_some_and(|tls| tls.is_refused()) {
+                        closed_upstreams.insert(idx);
+                    }
                 }
                 // Recorded for a refused posture too: an EgressGateway route
                 // must still originate TLS (and fail) instead of staying
@@ -17511,6 +17527,17 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
     for &idx in &tls_refused_upstreams {
         if let Some(upstream) = config.upstreams.get_mut(idx) {
             fail_closed_upstream_backend_tls(upstream);
+        }
+    }
+    // A plaintext connection never reads the refused TLS, so the load balancer
+    // must not select a target either (`Upstream::refuses_every_connection`).
+    // HBONE and Sidecar mesh-mTLS destinations keep the gateway mesh identity.
+    for idx in closed_upstreams {
+        if let Some(upstream) = config.upstreams.get_mut(idx)
+            && !upstream_uses_mesh_transport(upstream)
+        {
+            upstream.backend_tls_san_allow_list =
+                vec![config::REFUSED_CLIENT_TLS_SERVER_NAME.to_string()];
         }
     }
 
@@ -18456,6 +18483,11 @@ fn apply_traffic_policy_tls_to_backend_config(
     identity: &str,
     presents_dynamic_svid: bool,
 ) -> Result<(), anyhow::Error> {
+    if tls.is_refused() {
+        return Err(anyhow::anyhow!(
+            "the control plane rejected this DestinationRule; its status names the field"
+        ));
+    }
     if let Some(ca_certificates) = tls.ca_certificates.as_deref()
         && let Err(error) = crate::config::types::validate_tls_material_source_field(
             "DestinationRule trafficPolicy.tls.ca_certificates",

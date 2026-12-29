@@ -176,6 +176,7 @@ use super::utils::ai_request_schemas::{
     replaces_request_members, rewrite_structured_texts, rewrite_tool_texts, visit_structured_texts,
     visit_tool_texts,
 };
+use super::utils::ai_response_shapes::TOOL_CALL_WRAPPERS;
 use super::utils::body_transform::{is_framed_grpc_content_type, is_json_content_type};
 use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
@@ -981,7 +982,7 @@ impl AiPromptShield {
                 // not the block also has a `text` of its own.
                 if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
                     for part in parts {
-                        texts.extend(text_content_part_text(part));
+                        texts.extend(content_entry_text(part));
                         collect_content_block_nested_text(part, texts);
                     }
                 }
@@ -1080,11 +1081,11 @@ impl AiPromptShield {
     /// boundary-aware view of adjacent text parts in each logical message.
     ///
     /// Individual fragments preserve the established behavior. The additional
-    /// pass joins only consecutive text-part objects and records their byte
-    /// boundaries; a pattern is added only when one concrete regex occurrence
-    /// crosses a recorded boundary. Different messages, independent embedding
-    /// strings, and text runs separated by an image/non-text part are never
-    /// joined.
+    /// pass joins only the consecutive text parts of one content array, plain
+    /// strings included, and records their byte boundaries; a pattern is added
+    /// only when one concrete regex occurrence crosses a recorded boundary.
+    /// Different messages, independent embedding strings, and text runs
+    /// separated by an image/non-text part are never joined.
     fn detect_pii_content_mode(&self, json: &Value) -> Vec<String> {
         let mut hit = vec![false; self.patterns.len()];
         let texts = self.extract_scan_text(json);
@@ -1150,7 +1151,7 @@ impl AiPromptShield {
                     continue;
                 }
                 if let Some(content) = message.get("content") {
-                    self.mark_cross_part_hits_in_value(content, hit, exclude_roles);
+                    self.mark_cross_part_hits_in_value(content, true, hit, exclude_roles);
                 }
             }
         }
@@ -1159,8 +1160,10 @@ impl AiPromptShield {
             if is_system_prompt_scan_field(field) && exclude_roles.contains("system") {
                 continue;
             }
+            // The strings of `input` or `prompt` are texts of their own: a batch
+            // of embeddings or completions.
             if let Some(value) = json.get(field) {
-                self.mark_cross_part_hits_in_value(value, hit, exclude_roles);
+                self.mark_cross_part_hits_in_value(value, false, hit, exclude_roles);
             }
         }
 
@@ -1169,7 +1172,7 @@ impl AiPromptShield {
         // them the same boundary-crossing pass — otherwise a value split across
         // two adjacent `parts` entries would evade the scan.
         for_each_gemini_parts(json, exclude_roles, &mut |parts| {
-            self.mark_adjacent_text_part_hits(parts, hit);
+            self.mark_adjacent_text_part_hits(parts, false, hit);
         });
         if let Some(documents) = json.get("documents").and_then(Value::as_array) {
             for document in documents {
@@ -1183,20 +1186,23 @@ impl AiPromptShield {
     /// value is one of those shapes.
     fn mark_context_block_hits(&self, block: &Value, hit: &mut [bool]) -> bool {
         visit_context_block_parts(block, &mut |parts| {
-            self.mark_adjacent_text_part_hits(parts, hit);
+            self.mark_adjacent_text_part_hits(parts, true, hit);
         })
     }
 
     /// Find adjacent content-part runs recursively within one prompt field.
+    /// `strings_are_parts` is that of [`Self::mark_adjacent_text_part_hits`] for
+    /// `value` itself; a `content` below it is always one text.
     fn mark_cross_part_hits_in_value(
         &self,
         value: &Value,
+        strings_are_parts: bool,
         hit: &mut [bool],
         exclude_roles: &HashSet<String>,
     ) {
         match value {
             Value::Array(items) => {
-                self.mark_adjacent_text_part_hits(items, hit);
+                self.mark_adjacent_text_part_hits(items, strings_are_parts, hit);
                 for item in items {
                     let Value::Object(object) = item else {
                         continue;
@@ -1214,7 +1220,7 @@ impl AiPromptShield {
                         continue;
                     }
                     if let Some(content) = object.get("content") {
-                        self.mark_cross_part_hits_in_value(content, hit, exclude_roles);
+                        self.mark_cross_part_hits_in_value(content, true, hit, exclude_roles);
                     }
                 }
             }
@@ -1230,7 +1236,7 @@ impl AiPromptShield {
                     return;
                 }
                 if let Some(content) = object.get("content") {
-                    self.mark_cross_part_hits_in_value(content, hit, exclude_roles);
+                    self.mark_cross_part_hits_in_value(content, true, hit, exclude_roles);
                 }
             }
             _ => {}
@@ -1241,13 +1247,26 @@ impl AiPromptShield {
     /// retaining byte offsets for every part boundary. Matches wholly contained
     /// in one part are already handled by the ordinary fragment scan; only
     /// boundary-crossing occurrences are added here.
-    fn mark_adjacent_text_part_hits(&self, items: &[Value], hit: &mut [bool]) {
+    ///
+    /// `strings_are_parts` says whether a plain string in `items` continues the
+    /// text of its neighbours, as in a content array, or stands alone.
+    fn mark_adjacent_text_part_hits(
+        &self,
+        items: &[Value],
+        strings_are_parts: bool,
+        hit: &mut [bool],
+    ) {
         let mut joined = String::new();
         let mut boundaries = Vec::new();
         let mut part_count = 0usize;
 
         for item in items {
-            let Some(text) = text_content_part_text(item) else {
+            let text = if strings_are_parts {
+                content_entry_text(item)
+            } else {
+                text_content_part_text(item)
+            };
+            let Some(text) = text else {
                 if part_count > 1 {
                     self.mark_joined_boundary_hits(&joined, &boundaries, hit);
                 }
@@ -1987,14 +2006,19 @@ impl AiPromptShield {
                 }
 
                 // Array content (multimodal, and Bedrock Converse content
-                // blocks). Mirrors the `collect_document_text` walk exactly,
-                // via the shared `text_content_part_text` gate, then the text
-                // the block carries further down.
+                // blocks). Mirrors the `collect_document_text` walk exactly: a
+                // plain string, or the text of a part via the shared
+                // `text_content_part_text` gate, then the text the block
+                // carries further down.
                 if let Some(parts) = msg.get_mut("content").and_then(|c| c.as_array_mut()) {
                     let redact = |text: &str| self.redact_text(text, budget);
                     for part in parts.iter_mut() {
-                        redact_content_part_text(part, &redact);
-                        redact_content_block_nested_text(part, &redact);
+                        if let Value::String(text) = part {
+                            redact_string_in_place(text, &redact);
+                        } else {
+                            redact_content_part_text(part, &redact);
+                            redact_content_block_nested_text(part, &redact);
+                        }
                     }
                 }
 
@@ -3616,6 +3640,13 @@ fn text_content_part_text(part: &Value) -> Option<&str> {
     }
 }
 
+/// The text of one entry of a content array: that of a content part, or the
+/// entry itself when it is a plain string, which some OpenAI-compatible servers
+/// read as a text part.
+fn content_entry_text(entry: &Value) -> Option<&str> {
+    entry.as_str().or_else(|| text_content_part_text(entry))
+}
+
 /// Rewrite one content part's `text` through `redact`. The part's text is what
 /// [`text_content_part_text`] answers, so the redactor can never leave a part
 /// alone that the detector scanned.
@@ -3700,22 +3731,22 @@ fn is_anthropic_tool_use_block(block: &Value) -> bool {
     )
 }
 
-/// OpenAI Chat Completions `messages[].tool_calls[].function.arguments` and the
-/// legacy `messages[].function_call.arguments` of one message. A client replays
-/// the assistant's earlier calls in its history, so those arguments are
-/// model-visible on the next turn. The documented spelling is a JSON-encoded
-/// string, scanned as opaque text; an object spelling (Ollama and several
-/// OpenAI-compatible servers) goes through the bounded argument walk. Function
-/// names and call ids are plumbing and are not read. The mutating counterpart
-/// is [`redact_message_tool_call_arguments`].
+/// OpenAI Chat Completions `messages[].tool_calls[]` (`function.arguments` or
+/// `custom.input`) and the legacy `messages[].function_call.arguments` of one
+/// message. A client replays the assistant's earlier calls in its history, so
+/// those arguments are model-visible on the next turn. The documented spelling
+/// is a string (JSON-encoded, or free text for a `custom` call), scanned as
+/// opaque text; an object spelling (Ollama and several OpenAI-compatible
+/// servers) goes through the bounded argument walk. Function names and call ids
+/// are plumbing and are not read. The mutating counterpart is
+/// [`redact_message_tool_call_arguments`].
 fn collect_message_tool_call_arguments<'a>(message: &'a Value, texts: &mut Vec<&'a str>) {
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         for call in calls {
-            if let Some(arguments) = call
-                .get("function")
-                .and_then(|function| function.get("arguments"))
-            {
-                collect_tool_argument_text(arguments, texts);
+            for (wrapper, input) in TOOL_CALL_WRAPPERS {
+                if let Some(input) = call.get(wrapper).and_then(|held| held.get(input)) {
+                    collect_tool_argument_text(input, texts);
+                }
             }
         }
     }
@@ -3731,11 +3762,10 @@ fn collect_message_tool_call_arguments<'a>(message: &'a Value, texts: &mut Vec<&
 fn redact_message_tool_call_arguments(message: &mut Value, redact: &impl Fn(&str) -> String) {
     if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
         for call in calls.iter_mut() {
-            if let Some(arguments) = call
-                .get_mut("function")
-                .and_then(|function| function.get_mut("arguments"))
-            {
-                redact_tool_argument_text(arguments, redact);
+            for (wrapper, input) in TOOL_CALL_WRAPPERS {
+                if let Some(input) = call.get_mut(wrapper).and_then(|held| held.get_mut(input)) {
+                    redact_tool_argument_text(input, redact);
+                }
             }
         }
     }

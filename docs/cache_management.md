@@ -99,7 +99,7 @@ Caches are divided into two categories: **gateway core caches** (controlled by `
 
 ### Circuit Breaker Cache
 
-**What it stores:** Circuit breaker state (Closed/Open/Half-Open) per `proxy_id::host:port` combination. Tracks connection errors and status code failures independently.
+**What it stores:** Circuit breaker state (Closed/Open/Half-Open) per [breaker key](load_balancing.md#breaker-keys). Tracks connection errors and status code failures independently.
 
 **Default limit:** 10,000 entries.
 

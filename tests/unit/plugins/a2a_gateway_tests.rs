@@ -494,6 +494,60 @@ async fn jsonrpc_pascalcase_method_is_detected_and_policy_normalized() {
     );
 }
 
+/// JSON-RPC reads `SetTaskPushNotificationConfig` as the canonical method, and a
+/// policy under either name governs both.
+#[tokio::test]
+async fn jsonrpc_push_notification_set_names_share_one_policy() {
+    const CANONICAL: &str = "tasks/pushNotificationConfig/set";
+    const ALIAS: &str = "SetTaskPushNotificationConfig";
+    let request = |method: &str| {
+        jsonrpc_ctx(json!({
+            "jsonrpc": "2.0",
+            "id": "req-push",
+            "method": method,
+            "params": { "id": "task-1" }
+        }))
+    };
+
+    let detecting = plugin(json!({}));
+    for sent in [CANONICAL, ALIAS] {
+        let (mut ctx, mut headers) = request(sent);
+        let result = detecting.before_proxy(&mut ctx, &mut headers).await;
+        assert!(matches!(result, PluginResult::Continue), "{sent}");
+        assert_eq!(
+            ctx.metadata.get("a2a.method").map(String::as_str),
+            Some(CANONICAL),
+            "{sent}"
+        );
+    }
+
+    for key in [CANONICAL, ALIAS] {
+        let denying = plugin(json!({ "policy": { "methods": { key: { "action": "deny" } } } }));
+        let allowing = plugin(json!({
+            "policy": {
+                "default_action": "deny",
+                "methods": { key: { "action": "allow" } }
+            }
+        }));
+        for sent in [CANONICAL, ALIAS] {
+            let (mut ctx, mut headers) = request(sent);
+            let result = denying.before_proxy(&mut ctx, &mut headers).await;
+            let PluginResult::Reject { body, .. } = result else {
+                panic!("a deny policy for {key} must refuse {sent}");
+            };
+            let body: Value = serde_json::from_str(&body).expect("body should be JSON");
+            assert_eq!(body["error"]["data"]["method"], CANONICAL);
+
+            let (mut ctx, mut headers) = request(sent);
+            let result = allowing.before_proxy(&mut ctx, &mut headers).await;
+            assert!(
+                matches!(result, PluginResult::Continue),
+                "an allow policy for {key} must permit {sent}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn jsonrpc_detection_accepts_case_insensitive_json_suffix() {
     let plugin = plugin(json!({}));
@@ -1245,6 +1299,10 @@ async fn rest_operation_table_emits_expected_metadata() {
 async fn grpc_standard_push_rpc_names_are_detected() {
     let cases = [
         (
+            "SetTaskPushNotificationConfig",
+            "tasks/pushNotificationConfig/set",
+        ),
+        (
             "CreateTaskPushNotification",
             "tasks/pushNotificationConfig/set",
         ),
@@ -1302,6 +1360,65 @@ async fn grpc_get_agent_card_maps_to_authenticated_card() {
         ctx.metadata.get("a2a.method").map(String::as_str),
         Some("agent/getAuthenticatedExtendedCard")
     );
+}
+
+/// The mapping table in `docs/plugins/a2a_gateway.md`: each card spelling
+/// selects one of three separate policy entries.
+#[tokio::test]
+async fn card_operations_select_their_documented_policy_entry() {
+    const DISCOVERY: &str = "agent/getCard";
+    const EXTENDED: &str = "agent/getExtendedAgentCard";
+    const AUTHENTICATED: &str = "agent/getAuthenticatedExtendedCard";
+
+    let jsonrpc =
+        |method: &str| jsonrpc_ctx(json!({"jsonrpc": "2.0", "id": "req-1", "method": method}));
+    for denied in [DISCOVERY, EXTENDED, AUTHENTICATED] {
+        let plugin = plugin(json!({
+            "discovery": { "rewrite_agent_card_urls": false },
+            "policy": { "methods": { denied: { "action": "deny" } } }
+        }));
+        for (case, method, (mut ctx, mut headers)) in [
+            (
+                "discovery document",
+                DISCOVERY,
+                rest_ctx("GET", "/.well-known/agent-card.json"),
+            ),
+            ("jsonrpc agent/getCard", DISCOVERY, jsonrpc(DISCOVERY)),
+            (
+                "GET /extendedAgentCard",
+                EXTENDED,
+                rest_ctx("GET", "/a2a/extendedAgentCard"),
+            ),
+            (
+                "grpc GetExtendedAgentCard",
+                EXTENDED,
+                grpc_ctx("GetExtendedAgentCard", "application/grpc"),
+            ),
+            ("GET /card", AUTHENTICATED, rest_ctx("GET", "/a2a/v1/card")),
+            (
+                "grpc GetAgentCard",
+                AUTHENTICATED,
+                grpc_ctx("GetAgentCard", "application/grpc"),
+            ),
+            (
+                "jsonrpc GetAgentCard",
+                AUTHENTICATED,
+                jsonrpc("GetAgentCard"),
+            ),
+        ] {
+            let result = plugin.before_proxy(&mut ctx, &mut headers).await;
+            assert_eq!(
+                matches!(result, PluginResult::Reject { .. }),
+                method == denied,
+                "{case} under a deny rule for {denied}"
+            );
+            assert_eq!(
+                ctx.metadata.get("a2a.method").map(String::as_str),
+                Some(method),
+                "{case}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

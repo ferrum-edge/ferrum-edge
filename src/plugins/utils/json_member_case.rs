@@ -221,6 +221,7 @@ const CALL_MEMBERS: &[&str] = &[
     "name",
     "arguments",
     "function",
+    "custom",
     "type",
     "args",
     "input",
@@ -394,7 +395,7 @@ impl Shape {
                 | "code_execution_result" => Some(Self::Call),
                 _ => None,
             },
-            Self::Call => (name == "function").then_some(Self::Call),
+            Self::Call => matches!(name, "function" | "custom").then_some(Self::Call),
             Self::Tool => matches!(
                 name,
                 "function"

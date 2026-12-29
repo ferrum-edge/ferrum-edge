@@ -413,6 +413,51 @@ async fn json_path_values_are_not_json_unescaped_twice() {
 }
 
 #[tokio::test]
+async fn residual_encoding_in_a_query_name_or_value_is_reported() {
+    let plugin = Waf::new(&json!({
+        "mode": "monitor",
+        "scan_budget_ms": 0,
+        "rule_modes": { "FE-ENCODING-001": "enforce" }
+    }))
+    .unwrap();
+
+    // Entity and backslash stacks carry no double-encoded percent marker, so
+    // only the residual of the layered decode reports them.
+    let deep_unicode = format!("q={}u003cscript", "%5C".repeat(8));
+    for query in [
+        "q=%26amp%3Bamp%3Bamp%3Blt%3Bscript",
+        "%26amp%3Bamp%3Bamp%3Blt%3Bscript=1",
+        "a=1;q=%26amp%3Bamp%3Bamp%3Blt%3Bscript",
+        deep_unicode.as_str(),
+    ] {
+        let request = scan_query(&plugin, query).await;
+        assert!(
+            hit(&request, "FE-ENCODING-001"),
+            "{query:?} must be flagged; hits={:?}",
+            hits(&request)
+        );
+    }
+
+    // Values that decode completely within the cap, and text whose only
+    // remaining layer is a run of backslashes, are not flagged.
+    let share = format!("q={}host", "%5C".repeat(16));
+    for query in [
+        "q=hello+world",
+        "q=a%26b",
+        "q=%26amp%3Blt%3Bb",
+        "q=C%3A%5Cnew",
+        share.as_str(),
+    ] {
+        let request = scan_query(&plugin, query).await;
+        assert!(
+            !hit(&request, "FE-ENCODING-001"),
+            "{query:?} must not be flagged; hits={:?}",
+            hits(&request)
+        );
+    }
+}
+
+#[tokio::test]
 async fn code_point_escapes_behind_any_backslash_run_stay_residual() {
     let plugin = Waf::new(&json!({
         "mode": "monitor",
@@ -484,6 +529,16 @@ fn custom_rule_waf(rules: serde_json::Value) -> Waf {
     .unwrap()
 }
 
+fn contains_rule_at_path(id: &str, path: &str, pattern: &str) -> serde_json::Value {
+    json!({
+        "id": id,
+        "category": "custom",
+        "target": { "type": "body_json_path", "path": path },
+        "match_kind": "contains",
+        "pattern": pattern
+    })
+}
+
 fn contains_rule(id: &str, target: &str, pattern: &str) -> serde_json::Value {
     json!({
         "id": id,
@@ -492,6 +547,43 @@ fn contains_rule(id: &str, target: &str, pattern: &str) -> serde_json::Value {
         "match_kind": "contains",
         "pattern": pattern
     })
+}
+
+#[tokio::test]
+async fn numeric_json_path_segments_select_elements_and_members() {
+    let plugin = custom_rule_waf(json!([contains_rule_at_path(
+        "JP-ITEM",
+        "items.0.name",
+        "marker"
+    )]));
+
+    for body in [
+        r#"{"items":[{"name":"marker"}]}"#,
+        r#"{"items":{"0":{"name":"marker"}}}"#,
+        // Every member of that name is followed, as for any other segment.
+        r#"{"items":{"0":{"name":"ok"},"0":{"name":"marker"}}}"#,
+    ] {
+        let request = scan_body(&plugin, "application/json", body.as_bytes()).await;
+        assert!(
+            hit(&request, "JP-ITEM"),
+            "{body} must be selected; hits={:?}",
+            hits(&request)
+        );
+    }
+
+    for body in [
+        r#"{"items":[{"name":"ok"},{"name":"marker"}]}"#,
+        r#"{"items":{"1":{"name":"marker"}}}"#,
+        // A member name is compared as text, not as a number.
+        r#"{"items":{"00":{"name":"marker"}}}"#,
+    ] {
+        let request = scan_body(&plugin, "application/json", body.as_bytes()).await;
+        assert!(
+            !hit(&request, "JP-ITEM"),
+            "{body} must not be selected; hits={:?}",
+            hits(&request)
+        );
+    }
 }
 
 #[tokio::test]

@@ -535,8 +535,9 @@ pub struct BpfCaptureConfig {
     pub outbound_capture_port: u32,
     pub hbone_redirect_port: u32,
     /// `SO_MARK` value trusted by the pod-veth tc guard for destination
-    /// NodeWaypoint relay backend dials. Packets to enrolled pod IPs without
-    /// this mark are direct pod traffic and are dropped fail-closed.
+    /// NodeWaypoint relay backend dials. A new TCP connection to an enrolled
+    /// pod IP without this mark is direct pod traffic and is dropped, unless a
+    /// trusted node source dials a probe port (see `tc_inbound.rs`).
     pub node_waypoint_inbound_auth_mark: u32,
     /// `skb->mark` the tc ingress redirect program stamps on a packet it has
     /// steered to the local NodeWaypoint inbound listener with

@@ -11,6 +11,7 @@ use tracing::{debug, info, warn};
 use url::{Host, Url};
 
 use crate::consumer_index::ConsumerIndex;
+use crate::modes::mesh::config::MESH_SPACE_DELIMITED_CLAIMS;
 
 use super::utils::PluginHttpClient;
 use super::utils::auth_attempt::AuthenticationAttempt;
@@ -4115,9 +4116,40 @@ fn stage_mesh_request_principal_metadata(claims: &Value, attempt: &mut Authentic
             if claim_path_segment_is_ambiguous(name) {
                 continue;
             }
+            if let Some(values) = space_delimited_claim_values(name, value) {
+                attempt.stage_mesh_request_auth_claim(
+                    name.clone(),
+                    JwtAuthAttributeValue::StringList(values),
+                );
+                continue;
+            }
             stage_mesh_claim_attribute(name, value, attempt);
         }
     }
+}
+
+/// The space-delimited values of a top-level `scope` or `permission` string
+/// claim, or `None` for any other claim.
+///
+/// Mesh policy matches each value on its own, as Istio does. The whole string
+/// follows them when it contains a space, so a condition value with a space
+/// still matches it. A condition value without a space matches the whole string
+/// only when it also matches one of the values. A claim that holds no value
+/// gives an empty list, which no condition value matches, not even `*`.
+fn space_delimited_claim_values(name: &str, value: &Value) -> Option<Vec<String>> {
+    if !MESH_SPACE_DELIMITED_CLAIMS.contains(&name) {
+        return None;
+    }
+    let text = value.as_str()?;
+    let mut values: Vec<String> = text
+        .split(' ')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !values.is_empty() && text.contains(' ') {
+        values.push(text.to_string());
+    }
+    Some(values)
 }
 
 /// Render a single JWT claim leaf into the string form Istio uses for
