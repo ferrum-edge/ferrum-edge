@@ -6120,116 +6120,41 @@ mod inner {
             &self,
             namespace: &str,
             previously_associated: &[String],
-            session: Option<&mut ClientSession>,
+            mut session: Option<&mut ClientSession>,
         ) -> Result<Vec<(String, String)>, anyhow::Error> {
-            if previously_associated.is_empty() {
-                return Ok(Vec::new());
-            }
-            let candidates = doc! {
-                "_id": { "$in": namespaced_doc_ids(namespace, previously_associated) },
-                "scope": "proxy_group",
-                "namespace": namespace,
-            };
-            if let Some(s) = session {
-                let plugin_configs = self.plugin_configs();
-                let mut cursor = plugin_configs
-                    .find(candidates)
-                    // `_id` is composite (issue #4627); the bare plugin
-                    // config id lives in `id`.
-                    .projection(doc! { "_id": 0, "id": 1, "namespace": 1 })
-                    .session(&mut *s)
-                    .await?;
-                let mut group_plugins: Vec<(String, String)> = Vec::new();
-                while cursor.advance(&mut *s).await? {
-                    let doc = cursor.deserialize_current()?;
-                    if let Ok(id) = doc.get_str("id") {
-                        let namespace = doc
-                            .get_str("namespace")
-                            .map(str::to_string)
-                            .unwrap_or_else(|_| crate::config::types::default_namespace());
-                        group_plugins.push((id.to_string(), namespace));
-                    }
-                }
-                drop(cursor);
-
-                let mut deleted = Vec::new();
-                for (id, namespace) in &group_plugins {
-                    let count = self
-                        .proxies()
-                        .count_documents(doc! {
-                            "namespace": namespace,
-                            "plugins.plugin_config_id": id,
-                        })
-                        .session(&mut *s)
-                        .await?;
-                    if count == 0 {
-                        info!(
-                            "Cascade-deleting orphaned proxy_group plugin config {}",
-                            crate::startup::sanitize_startup_scalar(id)
-                        );
-                        let result = self
-                            .plugin_configs()
-                            .delete_one(doc! {
-                                "_id": namespaced_doc_id(namespace, id),
-                                "namespace": namespace,
-                            })
-                            .session(&mut *s)
-                            .await?;
-                        if result.deleted_count > 0 {
-                            deleted.push((id.clone(), namespace.clone()));
-                        }
-                    }
-                }
-                return Ok(deleted);
-            }
-
+            let proxies = self.proxies();
             let plugin_configs = self.plugin_configs();
-            let mut cursor = plugin_configs
-                .find(candidates)
-                // `_id` is composite (issue #4627); the bare plugin config id
-                // lives in `id`.
-                .projection(doc! { "_id": 0, "id": 1, "namespace": 1 })
-                .await?;
-            let mut group_plugins: Vec<(String, String)> = Vec::new();
-            while cursor.advance().await? {
-                let doc = cursor.deserialize_current()?;
-                if let Ok(id) = doc.get_str("id") {
-                    let namespace = doc
-                        .get_str("namespace")
-                        .map(str::to_string)
-                        .unwrap_or_else(|_| crate::config::types::default_namespace());
-                    group_plugins.push((id.to_string(), namespace));
-                }
-            }
-
             let mut deleted = Vec::new();
-            for (id, namespace) in &group_plugins {
-                // Check if any proxy still references this plugin config
-                let count = self
-                    .proxies()
-                    .count_documents(doc! {
-                        "namespace": namespace,
-                        "plugins.plugin_config_id": id,
-                    })
-                    .await?;
-                if count == 0 {
+            for id in previously_associated {
+                let mut references = proxies.count_documents(doc! {
+                    "namespace": namespace,
+                    "plugins.plugin_config_id": id,
+                });
+                if let Some(session) = session.as_deref_mut() {
+                    references = references.session(session);
+                }
+                if references.await? > 0 {
+                    continue;
+                }
+                // The association names the config, so its `_id` is known. A
+                // stored `id` that disagrees with `_id` must not choose what is
+                // deleted.
+                let mut deletion = plugin_configs.delete_one(doc! {
+                    "_id": namespaced_doc_id(namespace, id),
+                    "namespace": namespace,
+                    "scope": "proxy_group",
+                });
+                if let Some(session) = session.as_deref_mut() {
+                    deletion = deletion.session(session);
+                }
+                if deletion.await?.deleted_count > 0 {
                     info!(
                         "Cascade-deleting orphaned proxy_group plugin config {}",
                         crate::startup::sanitize_startup_scalar(id)
                     );
-                    let result = self
-                        .plugin_configs()
-                        .delete_one(doc! {
-                            "_id": namespaced_doc_id(namespace, id),
-                            "namespace": namespace,
-                        })
-                        .await?;
-                    if result.deleted_count > 0 {
-                        deleted.push((id.clone(), namespace.clone()));
-                    }
+                    deleted.push((id.clone(), namespace.to_string()));
                 }
             }
-
             Ok(deleted)
         }
 

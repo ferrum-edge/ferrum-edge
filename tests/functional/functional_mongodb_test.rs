@@ -2434,7 +2434,52 @@ async fn assert_group_plugin_cleanup(url: &str, replica_set: Option<&str>) {
     let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
     crate::common::proxy_group_cleanup::assert_only_detached_group_plugins_are_deleted(&store)
         .await;
+    assert_group_cleanup_deletes_by_document_key(&store, &observer).await;
     observer.drop().await.unwrap();
+}
+
+/// A document whose stored `id` disagrees with its `_id` must not redirect the
+/// cleanup to the config that the `id` names.
+async fn assert_group_cleanup_deletes_by_document_key(
+    store: &ferrum_edge::config::mongo_store::MongoStore,
+    observer: &MongoDatabase,
+) {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::{PluginConfig, Proxy};
+
+    for id in ["detached", "unattached"] {
+        let plugin: PluginConfig =
+            serde_json::from_value(expected_ids_plugin(id, "proxy_group", "https://a.example"))
+                .expect("plugin fixture");
+        store
+            .create_plugin_config(&plugin)
+            .await
+            .expect("create group plugin config");
+    }
+    let mut proxy: Proxy = serde_json::from_value(expected_ids_proxy("identity", &["detached"]))
+        .expect("proxy fixture");
+    store.create_proxy(&proxy).await.expect("create proxy");
+    let plugin_configs = observer.collection::<Document>("plugin_configs");
+    let damaged = plugin_configs
+        .update_one(
+            doc! { "_id": mongo_doc_id("ferrum", "detached") },
+            doc! { "$set": { "id": "unattached" } },
+        )
+        .await
+        .expect("damage the stored id");
+    assert_eq!(damaged.modified_count, 1, "fixture document");
+
+    proxy.plugins.clear();
+    assert!(store.update_proxy(&proxy).await.expect("update proxy"));
+
+    let mut stored = Vec::new();
+    for id in ["detached", "unattached"] {
+        let key = doc! { "_id": mongo_doc_id("ferrum", id) };
+        if plugin_configs.find_one(key).await.unwrap().is_some() {
+            stored.push(id);
+        }
+    }
+    assert_eq!(stored, ["unattached"], "group configs after the detach");
 }
 
 #[tokio::test]
