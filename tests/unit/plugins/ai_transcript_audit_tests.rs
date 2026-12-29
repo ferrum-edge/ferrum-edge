@@ -4495,6 +4495,52 @@ async fn log_fallback_emits_from_summary_envelope() {
     assert!(records[0].get("response_body").is_none());
 }
 
+#[tokio::test]
+async fn log_fallback_template_path_uses_the_matched_route_identifier() {
+    // (proxy `listen_path`, proxy name, exported `path`). The rule is the one
+    // the response hooks apply: `listen_path`, else the proxy name.
+    let cases = [
+        (Some("/test"), Some("Test Proxy"), Some("/test")),
+        (Some("/test"), None, Some("/test")),
+        (None, Some("Test Proxy"), Some("Test Proxy")),
+        (None, None, None),
+    ];
+    for (listen_path, name, expected) in cases {
+        let server = mock_sink().await;
+        let endpoint = format!("{}/ingest", server.uri());
+        let plugin = AiTranscriptAudit::new(
+            &config_with_sink(&endpoint, json!({ "privacy": { "path_mode": "template" } })),
+            loopback_http_client(),
+        )
+        .unwrap();
+        plugin.start_background_tasks().expect("live start");
+        plugin.commit_background_tasks();
+        let mut proxy = create_test_proxy();
+        proxy.listen_path = listen_path.map(str::to_string);
+        proxy.name = name.map(str::to_string);
+        let mut ctx = ctx_with_path(SENSITIVE_PATH, false);
+        ctx.matched_proxy = Some(Arc::new(proxy));
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &json_headers(), ai_request_body())
+            .await;
+        // A provider error answered without a response-body hook: `log` is the
+        // only hook left that can export the record.
+        let mut summary = create_test_transaction_summary();
+        summary.request_path = SENSITIVE_PATH.to_string();
+        summary.proxy_name = name.map(str::to_string);
+        summary.response_status_code = 502;
+        summary.metadata = ctx.metadata.clone();
+        plugin.log(&summary).await;
+        let records = wait_for_records(&server).await;
+        assert_eq!(records.len(), 1, "{listen_path:?} {name:?}");
+        assert_eq!(
+            records[0].get("path").and_then(Value::as_str),
+            expected,
+            "{listen_path:?} {name:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Review round 2: staging retention, provider precedence, sampled field,
 // per-instance stream sampling
