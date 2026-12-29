@@ -2216,6 +2216,8 @@ impl Plugin for MyPlugin {
 }
 ```
 
+A custom plugin that never replaces a response body must also return `ResponseBodyProduction::Never` from `response_body_production()`. Without it, the gateway refuses every buffered response on the route with a `503`. See [Streaming-safe response plugins](../CUSTOM_PLUGINS.md#streaming-safe-response-plugins).
+
 ### Response Body Buffering
 
 If your plugin needs access to the full response body (e.g., for body-level transformation or inspection), override `requires_response_body_buffering()` to return `true`. This is the config-time upper bound — the gateway uses a two-tier check:

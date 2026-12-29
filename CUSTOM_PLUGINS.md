@@ -630,6 +630,10 @@ use crate::consumer_index::ConsumerIndex;
 impl Plugin for MyCustomAuth {
     fn name(&self) -> &str { "my_custom_auth" }
 
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     fn is_auth_plugin(&self) -> bool { true }
 
     fn priority(&self) -> u16 { 1500 }
@@ -706,6 +710,10 @@ If your plugin needs to inspect or transform the request body, use the body buff
 impl Plugin for MyBodyValidator {
     fn name(&self) -> &str { "my_body_validator" }
 
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     fn requires_request_body_buffering(&self) -> bool {
         true  // Tells the gateway to buffer the request body
     }
@@ -734,6 +742,10 @@ impl Plugin for MyBodyValidator {
 #[async_trait]
 impl Plugin for MyBodyTransformer {
     fn name(&self) -> &str { "my_body_transformer" }
+
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
 
     fn modifies_request_body(&self) -> bool {
         true  // Implies requires_request_body_buffering() = true
@@ -777,6 +789,10 @@ See the [response-body streaming guide](docs/response_body_streaming.md) for the
 #[async_trait]
 impl Plugin for MyJsonResponseInspector {
     fn name(&self) -> &str { "my_json_response_inspector" }
+
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
 
     fn requires_response_body_buffering(&self) -> bool {
         true
@@ -921,6 +937,10 @@ impl ResponseStreamInspector for SseInspector {
 impl Plugin for MySseInspector {
     fn name(&self) -> &str { "my_sse_inspector" }
 
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     fn requires_response_stream_hooks(&self) -> bool {
         true
     }
@@ -1012,13 +1032,17 @@ Stream plugins handle raw TCP and UDP proxy connections. They use `StreamConnect
 
 ```rust
 use crate::plugins::{
-    Plugin, PluginResult, StreamConnectionContext, StreamTransactionSummary,
-    ProxyProtocol, ALL_PROTOCOLS,
+    Plugin, PluginResult, ResponseBodyProduction, StreamConnectionContext,
+    StreamTransactionSummary, ProxyProtocol, ALL_PROTOCOLS,
 };
 
 #[async_trait]
 impl Plugin for MyStreamPlugin {
     fn name(&self) -> &str { "my_stream_plugin" }
+
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
 
     fn supported_protocols(&self) -> &'static [ProxyProtocol] {
         ALL_PROTOCOLS  // Must include Tcp and/or Udp
@@ -1114,6 +1138,10 @@ impl MyLogger {
 
 #[async_trait]
 impl Plugin for MyLogger {
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     async fn log(&self, summary: &TransactionSummary) {
         let json = match self.schema.as_ref().filter(|s| s.applies_to_http()) {
             Some(schema) => serde_json::to_string(&SchemaView { summary, schema }),

@@ -12,6 +12,7 @@ const TRAIT_SOURCE: &str = include_str!("../../src/plugins/mod.rs");
 const EXAMPLE_SOURCE: &str = include_str!("../../custom_plugins/examples/example_plugin.rs");
 const CUSTOM_PLUGIN_GUIDE: &str = include_str!("../../CUSTOM_PLUGINS.md");
 const EXECUTION_ORDER_GUIDE: &str = include_str!("../../docs/plugin_execution_order.md");
+const RESPONSE_STREAMING_GUIDE: &str = include_str!("../../docs/response_body_streaming.md");
 
 fn assert_markers_in_order(source: &str, surface: &str, markers: &[&str]) {
     let mut offset = 0;
@@ -238,4 +239,38 @@ fn shipped_example_plugins_declare_never_response_body_production() {
             && CUSTOM_PLUGIN_GUIDE.contains("refused rather than installed"),
         "CUSTOM_PLUGINS.md must teach the fail-closed custom producer contract"
     );
+}
+
+/// An author copies one example, not the whole guide, so each example has to
+/// carry the declaration itself: the gateway refuses every buffered response on
+/// a route with an undeclared custom plugin.
+#[test]
+fn guide_example_plugins_each_declare_never_response_body_production() {
+    for (guide_name, guide) in [
+        ("CUSTOM_PLUGINS.md", CUSTOM_PLUGIN_GUIDE),
+        ("docs/response_body_streaming.md", RESPONSE_STREAMING_GUIDE),
+    ] {
+        let mut examples = 0;
+        for example in guide.split("impl Plugin for ").skip(1) {
+            let name = example.split_whitespace().next().unwrap_or_default();
+            let body = example
+                .split("\n}")
+                .next()
+                .expect("split yields at least one part");
+            assert!(
+                body.contains(
+                    "fn response_body_production(&self) -> ResponseBodyProduction {\n        \
+                     ResponseBodyProduction::Never\n"
+                ),
+                "{guide_name}: {name} must declare ResponseBodyProduction::Never"
+            );
+            assert!(
+                !body.contains("fn transform_response_body")
+                    && !body.contains("fn normalize_response_body"),
+                "{guide_name}: Never must stay truthful for {name}"
+            );
+            examples += 1;
+        }
+        assert!(examples > 0, "{guide_name} has no plugin example to check");
+    }
 }
