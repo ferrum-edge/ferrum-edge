@@ -77,6 +77,40 @@ pub struct DurableCniCleanupSnapshot {
     pub inbound_redirect_ports: Vec<u16>,
 }
 
+impl DurableCniCleanupSnapshot {
+    /// Names the first per-attachment bound this snapshot exceeds, with the
+    /// count and the bound, or `None` when it fits. A pod's own spec can exceed
+    /// a bound, so the refusal has to say which part of the pod to change; the
+    /// store's fixed "invalid record" text cannot.
+    pub fn exceeded_bound(&self) -> Option<String> {
+        [
+            (
+                self.inbound_redirect_ports.len(),
+                MAX_CNI_OWNERSHIP_INBOUND_PORTS,
+                "distinct TCP container ports to redirect",
+            ),
+            (
+                self.node_probe_ports.len(),
+                MAX_CNI_OWNERSHIP_PROBE_PORTS,
+                "distinct probe ports",
+            ),
+            (
+                self.include_ports_cgroup_ids.len(),
+                MAX_CNI_OWNERSHIP_CGROUP_IDS,
+                "include-ports cgroup IDs",
+            ),
+            (
+                self.workload_identity_cgroup_ids.len(),
+                MAX_CNI_OWNERSHIP_CGROUP_IDS,
+                "workload-identity cgroup IDs",
+            ),
+        ]
+        .into_iter()
+        .find(|(count, bound, _)| count > bound)
+        .map(|(count, bound, what)| format!("pod has {count} {what}, above the limit of {bound}"))
+    }
+}
+
 /// One Ferrum-owned CNI attachment identity plus its cleanup snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -222,14 +256,7 @@ fn validate_cleanup(cleanup: &DurableCniCleanupSnapshot) -> Result<(), CniOwners
     if !cleanup.attached {
         return Err(CniOwnershipStoreError::InvalidRecord);
     }
-    if cleanup.include_ports_cgroup_ids.len() > MAX_CNI_OWNERSHIP_CGROUP_IDS
-        || cleanup.workload_identity_cgroup_ids.len() > MAX_CNI_OWNERSHIP_CGROUP_IDS
-    {
-        return Err(CniOwnershipStoreError::InvalidRecord);
-    }
-    if cleanup.node_probe_ports.len() > MAX_CNI_OWNERSHIP_PROBE_PORTS
-        || cleanup.inbound_redirect_ports.len() > MAX_CNI_OWNERSHIP_INBOUND_PORTS
-    {
+    if cleanup.exceeded_bound().is_some() {
         return Err(CniOwnershipStoreError::InvalidRecord);
     }
     Ok(())
