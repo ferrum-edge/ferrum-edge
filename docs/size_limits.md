@@ -455,6 +455,10 @@ DNS/Kubernetes/Consul name syntax) can independently restrict valid values.
 | `config` (JSON size) | 1 MiB | Maximum serialized config size (14 MiB for `openapi_validator` and for an `mcp_gateway` that declares an OpenAPI bridge server — an object-valued `servers.*.openapi` block; upstream-only `mcp_gateway` configs and `mcp_gateway` configs without such a block keep the ordinary budget) |
 | `config` (nesting depth) | 10 levels | Maximum JSON nesting (64 for `openapi_validator` and for an `mcp_gateway` with the same OpenAPI bridge-server shape). `body_validator`'s `json_schema` and `response_json_schema` are bounded by the plugin's own 32-level schema audit instead (34 levels counted from `config`); its other fields keep 10 |
 
+The API-spec importer has a lower limit of its own for the schemas it reads: 32
+levels, where every schema object, map of schemas and list of schemas counts as
+one. See [api_specs.md](api_specs.md#x-ferrum-validate-optional).
+
 ### Circuit Breaker Fields
 
 | Field | Limit | Description |

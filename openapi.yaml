@@ -47311,7 +47311,11 @@ components:
             - `InvalidTagName` — a `tags[].name` contains a forbidden character (`"`, `%`, `_`, or `\`) that would break the SQL `has_tag` LIKE filter
             - `UnsupportedExternalRef` — an external / cross-document `$ref` was encountered while process policy and/or `x-ferrum-external-refs` leave resolution disabled (fail-closed default); only local refs are resolved into generated plugin config when external refs stay off
             - `SchemaReference` — a local schema `$id`, `$anchor`, URI fragment, or `$ref` is malformed, duplicated, or unresolved
-            - `SchemaTooDeep` — `x-ferrum-validate` schema refs exceed the resolver depth limit
+            - `SchemaTooDeep` — a schema or `$ref` chain is deeper than the importer's 32 levels.
+              Every Schema Object (one that holds only a `$ref` included), map of schemas
+              (`properties`) and list of schemas (`allOf`, `anyOf`, `oneOf`) counts as one level,
+              so plain nesting without any `$ref` can exceed it. Also returned when external
+              `$ref` documents nest deeper than `FERRUM_ADMIN_SPEC_EXTERNAL_REFS_MAX_NESTING`
             - `SchemaReferenceCycle` — a local `$ref` chain re-enters a target that is still being
               expanded (self-cycle, mutual cycle, or a longer ref loop). Rejected immediately on
               re-entry rather than after exhausting the depth limit; `details` carries the chain of
