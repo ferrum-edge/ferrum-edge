@@ -19126,6 +19126,7 @@ mod tests {
     /// `select!` polls no timer during an inspector call, so without a bound of
     /// its own that call would hold the stream open past both deadlines.
     mod inspected_relay_deadlines {
+        use std::collections::HashMap;
         use std::time::Duration;
 
         use async_trait::async_trait;
@@ -19134,7 +19135,9 @@ mod tests {
         use tokio::time::Instant;
 
         use super::pool_client_failure_terminal::{ClientStream, H3Exchange, h3_exchange};
-        use crate::http3::cross_protocol::stream_inspected_reqwest_response;
+        use crate::http3::cross_protocol::{
+            send_response_headers, stream_inspected_reqwest_response,
+        };
         use crate::plugins::{ResponseStreamAction as Action, ResponseStreamInspector};
         use crate::proxy::auth_lifetime::{
             StreamAuthDeadline, StreamAuthTermination, StreamAuthTerminationLatch,
@@ -19224,13 +19227,8 @@ mod tests {
                 client_stream,
                 ..
             } = &mut exchange;
-            let head = http::Response::builder()
-                .status(200)
-                .header("content-type", "text/event-stream")
-                .body(())
-                .expect("response head");
-            server_stream
-                .send_response(head)
+            let head = HashMap::from([("content-type".into(), "text/event-stream".into())]);
+            send_response_headers(server_stream, "POST", 200, &head)
                 .await
                 .expect("send the response head");
             // Read before the relay runs: a reset discards what the client has
