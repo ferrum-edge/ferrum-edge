@@ -8779,7 +8779,7 @@ paths:
 
         Supports the following optional filters: `proxy_id`, `spec_version`
         (prefix match), `title_contains` (case-insensitive substring),
-        `updated_since` (ISO-8601 timestamp), and `has_tag` (exact tag name).
+        `updated_since` (ISO-8601 timestamp), and `has_tag` (whole tag name).
 
         This read-only metadata endpoint requires at least the `viewer` role.
 
@@ -8848,9 +8848,9 @@ paths:
           schema:
             type: string
           description: |
-            Exact tag membership filter. Returns only specs whose `tags` array
-            contains this tag name. That array holds at most 64 names per spec,
-            so a tag dropped from it does not match.
+            Tag membership filter. Returns only specs whose `tags` array, which
+            holds at most 64 names per spec, contains this whole tag name.
+            MySQL and SQLite can ignore letter case.
         - name: sort_by
           in: query
           required: false
