@@ -27,7 +27,7 @@
 //! check still streams the body via the existing escape hatch. This helper
 //! covers the request-side case.
 use super::super::RequestContext;
-use super::ai_response_shapes::{MessageSideText, visit_message_side_texts};
+use super::ai_response_shapes::{MessageSideText, TOOL_CALL_WRAPPERS, visit_message_side_texts};
 use super::responses_finished::KnownTexts;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -2397,22 +2397,24 @@ impl SseReassembler {
                     // later argument fragments back to the call announced earlier;
                     // fall back to position only when it is absent.
                     let tool_index = index_field(tool_call, "index").unwrap_or(tc_positional);
-                    let function = tool_call.get("function");
-                    if let Some(name) = function
-                        .and_then(|function| function.get("name"))
-                        .and_then(Value::as_str)
-                    {
-                        self.tool_call_mut(choice_index, tool_index)
-                            .name
-                            .push_str(name);
-                    }
-                    if let Some(arguments) = function
-                        .and_then(|function| function.get("arguments"))
-                        .and_then(Value::as_str)
-                    {
-                        self.tool_call_mut(choice_index, tool_index)
-                            .arguments
-                            .push_str(arguments);
+                    for (wrapper, input) in TOOL_CALL_WRAPPERS {
+                        let call = tool_call.get(wrapper);
+                        if let Some(name) = call
+                            .and_then(|call| call.get("name"))
+                            .and_then(Value::as_str)
+                        {
+                            self.tool_call_mut(choice_index, tool_index)
+                                .name
+                                .push_str(name);
+                        }
+                        if let Some(input) = call
+                            .and_then(|call| call.get(input))
+                            .and_then(Value::as_str)
+                        {
+                            self.tool_call_mut(choice_index, tool_index)
+                                .arguments
+                                .push_str(input);
+                        }
                     }
                 }
             }

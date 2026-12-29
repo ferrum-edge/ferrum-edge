@@ -17,7 +17,9 @@
 //!   [`openai_max_output_tokens`]) and the sampling numbers (`temperature`,
 //!   `top_p`, [`openai_sampling_number`]) are read, with JSON `null` treated
 //!   as absent and any other mistyped value rejected rather than forwarded,
-//!   dropped, or replaced by a default.
+//!   dropped, or replaced by a default;
+//! - which request controls no translated provider can represent
+//!   ([`refuse_untranslatable_controls`]).
 //!
 //! Buffered vs streaming protocol handling, error envelopes, and each plugin's
 //! own error prefix stay in the plugins. Diagnostics here name the offending
@@ -406,6 +408,106 @@ pub(crate) fn openai_sampling_number<'a>(
     }
 }
 
+// ── Controls without a translation ────────────────────────────────────────
+
+/// Generation-affecting request fields that no translated provider can
+/// represent, apart from their [`is_neutral_control`] values. `verbosity` and
+/// `reasoning` have no native control that keeps the client's meaning, and the
+/// legacy `functions` / `function_call` pair declares tools the adapters only
+/// accept as `tools` / `tool_choice`. `reasoning_effort` is not listed: the
+/// streaming Anthropic adapter maps it, and every other adapter refuses it for
+/// itself. Neither is `prediction`, which only makes the same answer faster.
+const UNTRANSLATABLE_FIELDS: &[&str] = &[
+    "reasoning",
+    "verbosity",
+    "audio",
+    "web_search_options",
+    "functions",
+    "function_call",
+];
+
+/// Why [`refuse_untranslatable_controls`] refused a request. `param` is the
+/// top-level request member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ControlRefusal {
+    /// The control is well formed and has no translation. `field` is its path.
+    Unrepresentable {
+        param: &'static str,
+        field: String,
+        detail: &'static str,
+    },
+    /// The control has the wrong type.
+    Malformed {
+        param: &'static str,
+        message: String,
+    },
+}
+
+/// Whether leaving out this value of an [`UNTRANSLATABLE_FIELDS`] member gives
+/// the same answer: OpenAI's own default, no functions, or no function call.
+fn is_neutral_control(field: &str, value: &Value) -> bool {
+    match field {
+        "verbosity" => value.as_str() == Some("medium"),
+        "functions" => value.as_array().is_some_and(Vec::is_empty),
+        "function_call" => value.as_str() == Some("none"),
+        _ => false,
+    }
+}
+
+/// Refuse the request controls that no translated provider can represent. A
+/// translation is built from a fixed field set and would leave them out. JSON
+/// `null` is absent. `strict: false`, a strict tool that `tool_choice` `none`
+/// keeps from being called, and text-only `modalities` ask for nothing.
+pub(crate) fn refuse_untranslatable_controls(openai_body: &Value) -> Result<(), ControlRefusal> {
+    let present = |field: &str| openai_body.get(field).filter(|value| !value.is_null());
+    for &param in UNTRANSLATABLE_FIELDS {
+        if present(param).is_some_and(|value| !is_neutral_control(param, value)) {
+            return Err(ControlRefusal::Unrepresentable {
+                param,
+                field: param.to_string(),
+                detail: "no translated equivalent",
+            });
+        }
+    }
+    if let Some(modalities) = present("modalities") {
+        let text_only = modalities
+            .as_array()
+            .is_some_and(|values| values.iter().all(|value| value.as_str() == Some("text")));
+        if !text_only {
+            return Err(ControlRefusal::Unrepresentable {
+                param: "modalities",
+                field: "modalities".to_string(),
+                detail: "only text output is translated",
+            });
+        }
+    }
+    let tools_disabled = openai_body.get("tool_choice").and_then(Value::as_str) == Some("none");
+    let tools = openai_body.get("tools").and_then(Value::as_array);
+    for (index, tool) in tools.into_iter().flatten().enumerate() {
+        match tool
+            .get("function")
+            .and_then(|function| function.get("strict"))
+        {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) if tools_disabled => {}
+            Some(Value::Bool(true)) => {
+                return Err(ControlRefusal::Unrepresentable {
+                    param: "tools",
+                    field: format!("tools[{index}].function.strict"),
+                    detail: "strict function-schema adherence has no native equivalent",
+                });
+            }
+            Some(_) => {
+                return Err(ControlRefusal::Malformed {
+                    param: "tools",
+                    message: format!("tools[{index}].function.strict must be a boolean"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 // ── Tool calls and tool results ───────────────────────────────────────────
 
 /// Upper bound on a tool-call or tool-result id (bytes).
@@ -540,6 +642,23 @@ pub(crate) fn openai_tool_call_entries(
     Ok(tool_calls)
 }
 
+/// Read the [`valid_tool_call_id`] of one `tool_calls[tool_index]` entry.
+/// Errors carry no plugin prefix; callers add their own.
+pub(crate) fn openai_tool_call_id(
+    call: &Value,
+    message_index: usize,
+    tool_index: usize,
+) -> Result<&str, String> {
+    read_tool_call_id(call.get("id")).map_err(|error| match error {
+        ToolCallIdError::Missing => {
+            format!("messages[{message_index}].tool_calls[{tool_index}] missing id")
+        }
+        ToolCallIdError::InvalidLength => format!(
+            "messages[{message_index}].tool_calls[{tool_index}] id must be 1-{MAX_TOOL_CALL_ID_BYTES} bytes"
+        ),
+    })
+}
+
 /// Parse and validate one `tool_calls[tool_index]` entry:
 /// `{"type":"function","id":..,"function":{"name":..,"arguments":"<JSON
 /// object>"}}` with a [`valid_tool_call_id`] and a [`valid_tool_name`].
@@ -557,14 +676,7 @@ pub(crate) fn parse_openai_tool_call(
             "messages[{message_index}].tool_calls[{tool_index}] must have type 'function'"
         ));
     }
-    let id = read_tool_call_id(call_object.get("id")).map_err(|error| match error {
-        ToolCallIdError::Missing => {
-            format!("messages[{message_index}].tool_calls[{tool_index}] missing id")
-        }
-        ToolCallIdError::InvalidLength => format!(
-            "messages[{message_index}].tool_calls[{tool_index}] id must be 1-{MAX_TOOL_CALL_ID_BYTES} bytes"
-        ),
-    })?;
+    let id = openai_tool_call_id(call, message_index, tool_index)?;
     let function = call_object
         .get("function")
         .and_then(Value::as_object)
