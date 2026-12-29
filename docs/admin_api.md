@@ -3157,7 +3157,7 @@ Response shape: `{ "items": [...], "limit": N, "offset": N, "next_offset": N|nul
 
 `limit` defaults to 50 with a maximum of 200 here — stricter than the 100/1000 used by the other list endpoints — and `offset` is a 32-bit value. As elsewhere, malformed or negative `limit`/`offset` values are rejected with 400 rather than coerced to a default.
 
-Supports filter and sort query parameters: `proxy_id` (exact), `spec_version` (prefix), `title_contains` (case-insensitive substring), `updated_since` (ISO-8601), `has_tag` (whole tag name), `sort_by` (`updated_at`, `title`, `operation_count`, `created_at`; default `updated_at`), and `order` (`asc`/`desc`; default `desc`). Unknown `sort_by` or `order` values return 400.
+Supports filter and sort query parameters: `proxy_id` (exact), `spec_version` (prefix), `title_contains` (case-insensitive substring), `updated_since` (ISO-8601), `has_tag` (tag name), `sort_by` (`updated_at`, `title`, `operation_count`, `created_at`; default `updated_at`), and `order` (`asc`/`desc`; default `desc`). Unknown `sort_by` or `order` values return 400.
 
 ```bash
 curl "https://gateway/api-specs?limit=20&offset=0" \

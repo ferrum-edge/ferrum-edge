@@ -8775,7 +8775,7 @@ paths:
 
         Supports the following optional filters: `proxy_id`, `spec_version`
         (prefix match), `title_contains` (case-insensitive substring),
-        `updated_since` (ISO-8601 timestamp), and `has_tag` (whole tag name).
+        `updated_since` (ISO-8601 timestamp), and `has_tag` (tag name).
 
         This read-only metadata endpoint requires at least the `viewer` role.
 
@@ -8844,9 +8844,9 @@ paths:
           schema:
             type: string
           description: |
-            Tag membership filter. Returns only specs whose `tags` array, which
-            holds at most 64 names per spec, contains this whole tag name.
-            MySQL and SQLite can ignore letter case.
+            Filter by tag name in the `tags` array, which holds at most 64 names
+            per spec. SQL backends match it as text, and MySQL and SQLite can
+            ignore letter case.
         - name: sort_by
           in: query
           required: false
@@ -47343,7 +47343,8 @@ components:
             - `InvalidTagName` — a `tags[].name` contains a forbidden character (`"`, `%`, `_`, or `\`) that would break the SQL `has_tag` LIKE filter
             - `UnsupportedExternalRef` — an external / cross-document `$ref` was encountered while process policy and/or `x-ferrum-external-refs` leave resolution disabled (fail-closed default); only local refs are resolved into generated plugin config when external refs stay off
             - `SchemaReference` — a local schema `$id`, `$anchor`, URI fragment, or `$ref` is malformed, duplicated, or unresolved
-            - `SchemaTooDeep` — a schema or `$ref` chain is deeper than the importer's 32 levels.
+            - `SchemaTooDeep` — a schema or `$ref` chain has more than 32 levels, or an inline
+              schema under `paths` has 25 or more nested Schema Objects.
               Every Schema Object (one that holds only a `$ref` included), map of schemas
               (`properties`) and list of schemas (`allOf`, `anyOf`, `oneOf`) counts as one level,
               so plain nesting without any `$ref` can exceed it. Also returned when external
