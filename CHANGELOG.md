@@ -227,7 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - HTTP/3 clients: a streamed response now ends at its route deadline (`request_timeout_ms`,
   `attempt_timeout_ms`) or authorization lifetime while a plugin that inspects the stream is still
   waiting. With `ai_semantic_firewall` and no `max_hold_ms`, a slow provider verdict kept the
-  stream open past both. HTTP/1.1 and HTTP/2 already ended it.
+  stream open past both. HTTP/1.1 and HTTP/2 already ended it; there, a route deadline still waits
+  for a client that has stopped reading.
 - `ai_rate_limiter`: base64 images and files in tool results (Anthropic, Bedrock Converse, OpenAI
   Responses), in Bedrock Converse blocks, and in Ollama `images` lists are no longer counted as
   prompt text. Each one reserves `media_token_estimate`, and so does a stored file that an OpenAI
