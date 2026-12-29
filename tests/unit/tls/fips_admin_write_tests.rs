@@ -175,6 +175,7 @@ fn admin_writes_refuse_what_the_next_load_refuses() {
 
 async fn refused_writes_leave_the_store_unchanged() {
     const STORED: &str = "/plugins/config/stored";
+    const REPLACE_STORED: &str = "/plugins/config/stored?expected_proxy_ids=";
     let temp_dir = TempDir::new().unwrap();
     let (base, _shutdown) = start_admin(&temp_dir).await;
 
@@ -192,7 +193,7 @@ async fn refused_writes_leave_the_store_unchanged() {
         "plugin_configs": [addition],
     });
     for (method, path, body) in [
-        (Method::PUT, STORED, &replacement),
+        (Method::PUT, REPLACE_STORED, &replacement),
         (Method::POST, "/plugins/config", &addition),
         (Method::POST, "/batch", &batch),
         (Method::POST, "/restore?confirm=true", &restore),
@@ -211,7 +212,7 @@ async fn refused_writes_leave_the_store_unchanged() {
     }
 
     let disabled = tracing_row("stored", false, true);
-    let (status, body) = send(Method::PUT, &base, STORED, Some(&disabled)).await;
+    let (status, body) = send(Method::PUT, &base, REPLACE_STORED, Some(&disabled)).await;
     assert_eq!(status, 200, "a disabled row is accepted: {body}");
     let (status, after) = send(Method::GET, &base, STORED, None).await;
     assert_eq!(status, 200, "{after}");

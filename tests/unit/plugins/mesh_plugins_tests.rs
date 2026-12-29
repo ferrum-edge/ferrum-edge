@@ -8723,6 +8723,7 @@ async fn mesh_authz_relay_http_fields_need_a_node_waypoint_inventory_entry() {
             .expect("plugin config");
             let mut ctx =
                 capture_relay_request(CAPTURE_RELAY_PEER, CAPTURE_FRONTEND, "10.244.1.7", 8080);
+            ctx.mark_hbone_connect_relay();
             let result = plugin.authorize(&mut ctx).await;
             assert_eq!(
                 matches!(result, PluginResult::Continue),
