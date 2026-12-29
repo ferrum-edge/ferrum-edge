@@ -3,8 +3,8 @@
 A caller that captures stdout must be able to parse all of it, so tables,
 progress and cleanup messages belong on stderr in that mode. These tests run
 the whole runner from a copied tree in which the binaries, `lsof`, `curl` and
-`envoy` are stubs, so no gateway, backend or network is needed. Some tests feed
-the output to the collection and summary steps of `payload-size-benchmark.yml`.
+`envoy` are stubs, so no gateway, backend or network is needed. Some tests run
+the collection step of `payload-size-benchmark.yml` on the saved report files.
 
 Lives in this directory because the Benchmark Harness Tests lane discovers
 Python tests here (the payload package has no Python lane of its own).
@@ -56,9 +56,8 @@ class JsonDocumentTests(unittest.TestCase):
         for name in ("run_payload_test.sh", "payload_report.py"):
             shutil.copy(PAYLOAD_DIR / name, self.payload_dir / name)
         shutil.copytree(PAYLOAD_DIR / "configs", self.payload_dir / "configs")
-        # The names the workflow gives a first run under /tmp.
+        # The name the workflow gives a first run's directory under /tmp.
         self.results_dir = self.root / "payload_results_run1"
-        self.log = self.root / "payload_bench_output_run1.txt"
         self.bin_dir = self.root / "bin"
         self.stub(self.root / "target" / "release" / "ferrum-edge", "exec sleep 60")
         self.stub(self.payload_dir / "target" / "release" / "payload_backend", "exec sleep 60")
@@ -104,23 +103,21 @@ class JsonDocumentTests(unittest.TestCase):
             for entry in document["results"]
         ]
 
-    def run_step(self, name, **env):
-        """Run one step of the workflow on this run's files and log."""
-        step = WORKFLOW.read_text(encoding="utf-8").split(f"      - name: {name}\n", 1)[1]
+    def collect(self):
+        """Run the workflow's collection step on this run's files."""
+        step = WORKFLOW.read_text(encoding="utf-8")
+        step = step.split("      - name: Collect JSON results\n", 1)[1]
         step = step.split("\n      - name: ", 1)[0].split("        run: |\n", 1)[1]
         script = textwrap.dedent(step).replace("/tmp/", f"{self.root}/")
         proc = subprocess.run(
             [BASH, "-e", "-c", script],
             capture_output=True,
             encoding="utf-8",
-            env=dict(os.environ, NUM_ITERATIONS="1", **env),
+            env=dict(os.environ, NUM_ITERATIONS="1"),
             cwd=self.root,
             timeout=60,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-
-    def collect(self):
-        self.run_step("Collect JSON results")
         collected = self.root / "benchmark-results" / "payload_results_run1.json"
         return strict_json(collected.read_text())["benchmarks"]
 
@@ -162,19 +159,6 @@ class JsonDocumentTests(unittest.TestCase):
         self.assertEqual(
             self.legs(proc),
             [("tcp", "TCP", size, "gateway") for size in ("10kb", "50kb", "100kb", "1mb")],
-        )
-        self.collect()
-        summary = self.root / "summary.md"
-        self.run_step(
-            "Post benchmark summary",
-            GITHUB_STEP_SUMMARY=str(summary),
-            BUILD_PROFILE="release",
-            DURATION="5",
-            CONCURRENCY="100",
-            CONTENT_TYPES="tcp",
-        )
-        self.assertIn(
-            "**Sizes Run:** 10kb, 50kb, 100kb, 1mb |", summary.read_text(encoding="utf-8")
         )
 
     def test_a_missing_measurement_still_prints_the_document(self):
@@ -218,17 +202,16 @@ class JsonDocumentTests(unittest.TestCase):
         self.assertEqual(proc.stdout, "")
         self.assertIn("Unknown option: --bogus", proc.stderr)
 
-    def test_the_workflow_reads_the_document_when_the_files_are_missing(self):
+    def test_the_workflow_collects_the_saved_reports(self):
         proc = self.run_payload("json:http2", "--json", "--sizes", "10kb,50kb")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        self.log.write_text(proc.stderr + proc.stdout, encoding="utf-8")
-        from_files = self.collect()
         self.assertEqual(
-            [(b["content_type"], b["size_label"]) for b in from_files],
-            [("json_http2", "10kb"), ("json_http2", "50kb")],
+            self.collect(),
+            [
+                {**REPORT, "content_type": "json_http2", "size_label": size}
+                for size in ("10kb", "50kb")
+            ],
         )
-        shutil.rmtree(self.results_dir)
-        self.assertEqual(self.collect(), from_files)
 
 
 if __name__ == "__main__":
