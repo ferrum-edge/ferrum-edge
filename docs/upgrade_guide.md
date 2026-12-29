@@ -60,17 +60,22 @@ and serves the other matches. A Service parent refuses the route with
 `UnsupportedValue`.
 
 **You are affected if** an HTTPRoute has `type: RegularExpression` for a header or a
-query parameter. Path matches with `RegularExpression` still work. The Gateway API
-CRDs do not allow the other values, so only routes that did not pass the Kubernetes
-API server can have them.
+query parameter, in the first entry for its name. Path matches with
+`RegularExpression` still work. The Gateway API CRDs do not allow the other values,
+so only routes that did not pass the Kubernetes API server can have them.
 
-**How to find the routes:** this command lists the affected HTTPRoutes of a cluster:
+**How to find the routes:** this command lists the HTTPRoutes of a cluster with such
+a `type`:
 
 ```bash
 kubectl get httproutes -A -o json | jq -r '.items[]
   | select(any(.spec.rules[]?.matches[]? | .headers[]?, .queryParams[]?; .type != "Exact"))
   | "\(.metadata.namespace)/\(.metadata.name)"'
 ```
+
+It can also list a route in which only a later entry for the same name has this
+`type`, for example `x-env` after `X-Env`. Ferrum ignores that entry and still serves
+the route, so check each route before you change it.
 
 For manifests that do not pass the API server, search for `null` under `matches`, and
 run `kubectl apply --dry-run=server`, which rejects the other wrong types.
