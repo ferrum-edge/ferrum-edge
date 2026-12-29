@@ -89,16 +89,25 @@ Input: dict "env" <component env> "name" <env var>.
 {{- end -}}
 
 {{/*
+Renders "true" when ambient.env turns the NodeWaypoint UDP/DTLS listeners on,
+else nothing. Only `true` and `1` do, as in the binary. A flag from an external
+source counts as on, because the chart cannot read it.
+Input: ambient.env of a NodeWaypoint install.
+*/}}
+{{- define "ferrum-mesh.nodeWaypointUdpListeners" -}}
+{{- $flag := "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED" -}}
+{{- if or (has (lower (trim (toString (index . $flag)))) (list "true" "1")) (include "ferrum-mesh.envHasExternalSource" (dict "env" . "name" $flag)) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
 Renders "true" when ambient.env turns the outbound listener off (port 0) while
-the NodeWaypoint UDP/DTLS listeners are on, else nothing. A flag from an
-external source counts as on, because the chart cannot read it. Those listeners
+the NodeWaypoint UDP/DTLS listeners are on, else nothing. Those listeners
 need the pod registry, which a NodeWaypoint node-agent publishes only with
 outbound capture on, so the chart does not pass port 0 to the node-agent then.
 Input: ambient.env of a NodeWaypoint install.
 */}}
 {{- define "ferrum-mesh.udpListenersWithOutboundPortZero" -}}
-{{- $flag := "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED" -}}
-{{- $udp := or (has (lower (trim (toString (index . $flag)))) (list "true" "1")) (include "ferrum-mesh.envHasExternalSource" (dict "env" . "name" $flag)) -}}
+{{- $udp := include "ferrum-mesh.nodeWaypointUdpListeners" . -}}
 {{- $port := include "ferrum-mesh.ambientListenPort" (dict "env" . "name" "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" "default" "127.0.0.1:15001") -}}
 {{- if and $udp (eq $port "") -}}true{{- end -}}
 {{- end -}}

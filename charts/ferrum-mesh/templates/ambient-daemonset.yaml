@@ -20,12 +20,8 @@
 {{- end -}}
 {{- $nodeWaypointRegistryEnabled := eq $ambientTopology "node_waypoint" -}}
 {{- /* NodeWaypoint UDP/DTLS Service-path steering shells out to
-       iptables/ip6tables/ip (`HostNamespaceSteerBackend`). Only `true`/`1`
-       enable it — matches `node_waypoint_udp_listeners_enabled_from_env`. */ -}}
-{{- $nodeWaypointUdpListeners := false -}}
-{{- if and $nodeWaypointRegistryEnabled (hasKey $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED") -}}
-{{- $nodeWaypointUdpListeners = has (lower (trim (toString (index $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED")))) (list "true" "1") -}}
-{{- end -}}
+       iptables/ip6tables/ip (`HostNamespaceSteerBackend`). */ -}}
+{{- $nodeWaypointUdpListeners := and $nodeWaypointRegistryEnabled (include "ferrum-mesh.nodeWaypointUdpListeners" $ambientEnv) -}}
 {{- $nodeWaypointRegistryMountPath := toString .Values.nodeAgent.podRegistryDir -}}
 {{- if hasKey $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR" -}}
 {{- $nodeWaypointRegistryMountPath = toString (index $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR") -}}
