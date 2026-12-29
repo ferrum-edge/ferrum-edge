@@ -1561,6 +1561,28 @@ fn production_type_literals_are_inventoried_with_matching_types() {
             "api_chargeback family missing production # TYPE literal: {name}"
         );
     }
+    // The sink writes every family as a complete literal, which is what lets
+    // this scan notice one that the inventory lacks. A name assembled at run
+    // time is invisible to it.
+    let inventoried_sink: BTreeSet<&str> = contract
+        .keys()
+        .map(String::as_str)
+        .filter(|name| name.starts_with("chargeback_sink_"))
+        .collect();
+    let literal_sink: BTreeSet<&str> = found
+        .keys()
+        .map(String::as_str)
+        .filter(|name| name.starts_with("chargeback_sink_"))
+        .collect();
+    assert_eq!(literal_sink, inventoried_sink);
+    let sink = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plugins/api_chargeback_sink.rs"),
+    )
+    .expect("read src/plugins/api_chargeback_sink.rs");
+    assert!(
+        !sink.contains("# TYPE chargeback_sink_{") && !sink.contains("# TYPE {"),
+        "write chargeback sink # TYPE lines as complete literals"
+    );
 }
 
 #[test]

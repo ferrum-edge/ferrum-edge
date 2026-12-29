@@ -426,6 +426,10 @@ Sorted by family name. Optional namespace labels are listed when the emitter sup
 | `chargeback_sink_events_exported_total` | counter | — | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | Chargeback sink events successfully exported to ClickHouse. |
 | `chargeback_sink_export_failures_total` | counter | `reason` | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | Chargeback sink export failures by bounded reason. |
 | `chargeback_sink_export_latency_seconds` | histogram | `le` | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | Chargeback sink ClickHouse export latency in seconds. |
+| `chargeback_sink_per_event_dropped_total` | counter | — | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | New per-event rows whose last memory owner was lost before acknowledgement or spooling. |
+| `chargeback_sink_per_event_pending` | gauge | — | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | New per-event rows still awaiting acknowledgement or spooling, including retired workers. |
+| `chargeback_sink_per_event_persisted_total` | counter | — | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | New per-event rows acknowledged by ClickHouse or written to spool at least once. |
+| `chargeback_sink_per_event_received_total` | counter | — | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | New per-event rows presented to bounded sink admission, including refusals. |
 | `chargeback_sink_queue_byte_budget_exhausted_total` | counter | — | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | Chargeback sink export admissions rejected by the retained-byte budget. |
 | `chargeback_sink_queue_depth` | gauge | — | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | Chargeback sink in-memory queue depth. |
 | `chargeback_sink_queue_full_drops_total` | counter | — | `api_chargeback_sink` | `documented_only` | `when_plugin_enabled` | Chargeback sink events dropped because the bounded in-memory queue was full and no durable overflow path accepted ownership. Shutdown/unavailable admission is not counted here. |

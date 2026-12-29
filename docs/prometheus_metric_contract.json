@@ -44,6 +44,46 @@
     "emission": "when_plugin_enabled"
   },
   {
+    "name": "chargeback_sink_per_event_dropped_total",
+    "type": "counter",
+    "help": "New per-event rows whose last memory owner was lost before acknowledgement or spooling.",
+    "labels": [],
+    "subsystem": "api_chargeback_sink",
+    "export_surface": "/metrics",
+    "bundled": "documented_only",
+    "emission": "when_plugin_enabled"
+  },
+  {
+    "name": "chargeback_sink_per_event_pending",
+    "type": "gauge",
+    "help": "New per-event rows still awaiting acknowledgement or spooling, including retired workers.",
+    "labels": [],
+    "subsystem": "api_chargeback_sink",
+    "export_surface": "/metrics",
+    "bundled": "documented_only",
+    "emission": "when_plugin_enabled"
+  },
+  {
+    "name": "chargeback_sink_per_event_persisted_total",
+    "type": "counter",
+    "help": "New per-event rows acknowledged by ClickHouse or written to spool at least once.",
+    "labels": [],
+    "subsystem": "api_chargeback_sink",
+    "export_surface": "/metrics",
+    "bundled": "documented_only",
+    "emission": "when_plugin_enabled"
+  },
+  {
+    "name": "chargeback_sink_per_event_received_total",
+    "type": "counter",
+    "help": "New per-event rows presented to bounded sink admission, including refusals.",
+    "labels": [],
+    "subsystem": "api_chargeback_sink",
+    "export_surface": "/metrics",
+    "bundled": "documented_only",
+    "emission": "when_plugin_enabled"
+  },
+  {
     "name": "chargeback_sink_queue_byte_budget_exhausted_total",
     "type": "counter",
     "help": "Chargeback sink export admissions rejected by the retained-byte budget.",
