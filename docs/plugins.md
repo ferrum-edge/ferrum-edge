@@ -2379,10 +2379,11 @@ mechanisms or authorities never share a `consumer_id` or a snapshot row
 control whether the exported row carries the transaction's `request_id` and
 `trace_id`. They apply to per-event rows only — snapshot deltas aggregate many
 transactions and always omit both. A disabled or unavailable value omits the
-JSON key entirely rather than writing an empty string. `currency` and
-`pricing_version` are required operator labels copied verbatim into every row;
-each is admitted up to 512 UTF-8 bytes and is rejected rather than truncated,
-because truncation would merge two distinct billing identities.
+JSON key entirely rather than writing an empty string. `currency` (default
+`USD`) and `pricing_version` (default `default`) are optional operator labels
+copied verbatim into every row; each must not be blank, is admitted up to 512
+UTF-8 bytes, and is rejected rather than truncated, because truncation would
+merge two distinct billing identities.
 
 Admission runs in three phases. The OpenAPI component covers shape and every
 bound JSON Schema can express; the runtime-free constructor (what
