@@ -13250,7 +13250,7 @@ async fn handle_restore(
         .is_some_and(|section| section.name == namespace);
     let admission_unavailable = |error: Option<&anyhow::Error>| {
         warn_persistence_failure_redacted("restore_namespace_admission_acquire");
-        // Another writer holding the lease is retryable contention, not the
+        // A lease that could not be acquired in time is retryable, not the
         // database outage `failure_class: connectivity` reports.
         if error.is_some_and(is_mtls_dns_admission_unavailable) {
             return mtls_dns_admission_unavailable_response();
