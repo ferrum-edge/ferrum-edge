@@ -854,6 +854,7 @@ const LIFECYCLE_HOOKS: &[&str] = &[
     "transform_response_body_with_context",
     "on_response_body_transformed",
     "on_final_response_body",
+    "on_response_committed",
     "response_stream_inspector",
     "on_response_stream_terminated",
     "log",
@@ -971,6 +972,48 @@ const OPERATIONAL_PHASE_DECLARATIONS: &[OperationalPhaseDeclaration] = &[
             ("prepare_ws_frame_delivery", "prepare_ws_frame_delivery"),
             ("emit_ws_frame_delivery", "emit_ws_frame_delivery"),
             ("on_ws_disconnect", "on_ws_disconnect"),
+        ],
+    },
+    OperationalPhaseDeclaration {
+        plugin: "rate_limiting",
+        source: include_str!("../../../src/plugins/rate_limiting.rs"),
+        hooks: &[
+            ("on_request_received", "on_request_received (IP mode)"),
+            ("authorize", "authorize (consumer mode)"),
+            ("before_proxy", "before_proxy"),
+            // `mcp_tool_calls` over a coded body `before_proxy` cannot read.
+            (
+                "on_final_request_body_with_context",
+                "on_final_request_body",
+            ),
+            ("after_proxy", "after_proxy"),
+            (
+                "apply_websocket_handshake_response_headers",
+                "apply_websocket_handshake_response_headers",
+            ),
+            ("on_stream_connect", "on_stream_connect"),
+        ],
+    },
+    OperationalPhaseDeclaration {
+        plugin: "ai_transcript_audit",
+        source: include_str!("../../../src/plugins/ai_transcript_audit.rs"),
+        hooks: &[
+            ("before_proxy", "before_proxy"),
+            // Enrollment of native gRPC calls with a `grpc` block.
+            ("on_backend_path_resolved", "on_backend_path_resolved"),
+            (
+                "on_final_request_body_with_context",
+                "on_final_request_body",
+            ),
+            ("after_proxy", "after_proxy"),
+            ("on_final_response_body", "on_final_response_body"),
+            ("on_response_committed", "on_response_committed"),
+            ("response_stream_inspector", "response_stream_inspector"),
+            (
+                "on_response_stream_terminated",
+                "on_response_stream_terminated",
+            ),
+            ("log", "log"),
         ],
     },
 ];

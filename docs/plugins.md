@@ -4765,7 +4765,7 @@ config:
 
 ### `rate_limiting`
 
-**Priority:** 2900 · **Phases:** on_request_received (IP mode), authorize (consumer mode), `before_proxy`, `after_proxy`, `apply_websocket_handshake_response_headers`, `on_stream_connect` · **Protocols:** HTTP, gRPC, WebSocket, TCP, UDP · **Failure policy:** `FailClosed`
+**Priority:** 2900 · **Phases:** on_request_received (IP mode), authorize (consumer mode), `before_proxy`, `on_final_request_body`, `after_proxy`, `apply_websocket_handshake_response_headers`, `on_stream_connect` · **Protocols:** HTTP, gRPC, WebSocket, TCP, UDP · **Failure policy:** `FailClosed`
 
 Enforces request rate limits per time window. Supports limiting by client IP, authenticated consumer identity, peer SPIFFE identity, or one aggregate budget per policy shared by every caller (`limit_by: service`).
 
@@ -7042,7 +7042,7 @@ a previous rank's higher risk — are unaffected. See the guide's
 
 ### `ai_transcript_audit`
 
-**Priority:** 2740 · **Phases:** `before_proxy`, `on_final_request_body`, `after_proxy`, `on_final_response_body`, `on_response_committed`, `response_stream_inspector`, `on_response_stream_terminated`, `log` · **Protocols:** HTTP, gRPC · **Failure policy:** `KeepLastKnownGood`
+**Priority:** 2740 · **Phases:** `before_proxy`, `on_backend_path_resolved`, `on_final_request_body`, `after_proxy`, `on_final_response_body`, `on_response_committed`, `response_stream_inspector`, `on_response_stream_terminated`, `log` · **Protocols:** HTTP, gRPC · **Failure policy:** `KeepLastKnownGood`
 
 Controlled AI payload capture for compliance review, incident response, support debugging, and evaluation datasets. It captures redacted AI requests and responses, keyed body hashes, model/provider, token, guardrail, tool, and cache metadata, and exports them asynchronously in batches to an HTTP collector. It observes and redacts; it does not enforce policy.
 
