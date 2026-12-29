@@ -1065,6 +1065,55 @@ fn serving_mode_quarantine_keeps_rows_that_a_proxy_association_references() {
 }
 
 #[test]
+fn serving_mode_quarantine_covers_schema_ref_plugins() {
+    // A plugin with a `schema_ref` is constructed in the staged schema graph,
+    // so a refusal there must reach the quarantine too. A reference that does
+    // not resolve is a graph error and still rejects the snapshot.
+    let mut config = GatewayConfig {
+        plugin_configs: vec![
+            plugin_config_for_gate(
+                "schemas",
+                "transaction_log_schema",
+                json!({"schemas": {"audit": {}}}),
+            ),
+            plugin_config_for_gate(
+                "referrer-typo",
+                "transaction_debugger",
+                json!({"schema_ref": "audit", "filtr": {}}),
+            ),
+            plugin_config_for_gate(
+                "dangling",
+                "transaction_debugger",
+                json!({"schema_ref": "missing"}),
+            ),
+        ],
+        ..GatewayConfig::default()
+    };
+    config.normalize_fields();
+
+    let quarantined =
+        ferrum_edge::_test_support::quarantine_unconstructible_plugin_configs_for_test(&mut config);
+
+    assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+    assert!(
+        quarantined[0].contains("referrer-typo"),
+        "the message names the refused row: {quarantined:?}"
+    );
+    let surviving: Vec<&str> = config
+        .plugin_configs
+        .iter()
+        .map(|pc| pc.id.as_str())
+        .collect();
+    assert_eq!(surviving, vec!["schemas", "dangling"]);
+    let errors =
+        ferrum_edge::_test_support::collect_rejecting_runtime_config_errors_for_test(&config);
+    assert!(
+        errors.len() == 1 && errors[0].contains("dangling"),
+        "only the dangling reference rejects the snapshot: {errors:?}"
+    );
+}
+
+#[test]
 fn database_mode_quarantines_instead_of_exiting_before_the_admin_listener() {
     // The defect was an ordering one: `ProxyState::new` ran before the admin
     // listener bound, so a row no serving mode could construct exited the

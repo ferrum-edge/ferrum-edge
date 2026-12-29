@@ -2482,6 +2482,24 @@ async fn assert_group_cleanup_deletes_by_document_key(
     assert_eq!(stored, ["unattached"], "group configs after the detach");
 }
 
+/// The loader is the same for a replica set.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_store_quarantines_refused_schema_ref_plugins() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    let (store, observer) = expected_ids_mongo_store(&url, None).await;
+    crate::common::plugin_quarantine::assert_refused_schema_referrers_are_quarantined(&store).await;
+    observer.drop().await.unwrap();
+}
+
 #[tokio::test]
 #[ignore]
 async fn test_mongodb_standalone_store_group_plugin_cleanup() {

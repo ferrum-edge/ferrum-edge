@@ -168,19 +168,73 @@ pub(crate) fn is_enabled_config_graph_participant(
     plugin_config.enabled && participates_in_config_graph(plugin_config)
 }
 
+/// One refusal found while the named-schema graph was validated.
+struct ConfigGraphError {
+    message: String,
+    /// The `plugin_configs` index of a row that may be omitted: its reference
+    /// resolved, its constructor refused it, and its plugin is
+    /// `OptionalFailOpen`. `None` for every other refusal.
+    omissible_row: Option<usize>,
+}
+
+impl ConfigGraphError {
+    fn fatal(message: String) -> Self {
+        Self {
+            message,
+            omissible_row: None,
+        }
+    }
+}
+
 /// Validate enabled named schemas and all of their enabled referrers against
 /// the supplied prospective configuration, without publishing anything to the
 /// live registry.
-///
-/// Each namespace is staged independently because CP admin snapshots are
-/// distributed to namespace-scoped DPs. Within a namespace, definitions are
-/// always staged before referrers so declaration order is irrelevant. The
-/// staging bracket is aborted after validation, preserving the live registry.
 pub(crate) fn validate_config_graph(
     config: &crate::config::types::GatewayConfig,
     http_client: &crate::plugins::PluginHttpClient,
     optional_failures_are_errors: bool,
 ) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for error in collect_config_graph_errors(config, http_client) {
+        if error.omissible_row.is_some() && !optional_failures_are_errors {
+            warn!(
+                "Optional plugin config validation warning: {}",
+                crate::startup::sanitize_startup_cause(error.message, &[])
+            );
+        } else {
+            errors.push(error.message);
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// The schema referrers whose `OptionalFailOpen` constructor refused them, as
+/// `plugin_configs` index to message. Graph-fatal refusals are left out: they
+/// must reject the configuration, not omit one row.
+pub(crate) fn unconstructible_optional_referrers(
+    config: &crate::config::types::GatewayConfig,
+    http_client: &crate::plugins::PluginHttpClient,
+) -> HashMap<usize, String> {
+    collect_config_graph_errors(config, http_client)
+        .into_iter()
+        .filter_map(|error| Some((error.omissible_row?, error.message)))
+        .collect()
+}
+
+/// The refusals behind [`validate_config_graph`].
+///
+/// Each namespace is staged independently because CP admin snapshots are
+/// distributed to namespace-scoped DPs. Within a namespace, definitions are
+/// always staged before referrers so declaration order is irrelevant. The
+/// staging bracket is aborted after validation, preserving the live registry.
+fn collect_config_graph_errors(
+    config: &crate::config::types::GatewayConfig,
+    http_client: &crate::plugins::PluginHttpClient,
+) -> Vec<ConfigGraphError> {
     let namespaces: BTreeSet<&str> = config
         .plugin_configs
         .iter()
@@ -197,9 +251,9 @@ pub(crate) fn validate_config_graph(
         let _validation_bracket = match registry::begin_reload_guarded() {
             Ok(guard) => guard,
             Err(error) => {
-                errors.push(format!(
+                errors.push(ConfigGraphError::fatal(format!(
                     "transaction-log schema registry could not begin validation for namespace {namespace:?}: {error}"
-                ));
+                )));
                 continue;
             }
         };
@@ -210,26 +264,31 @@ pub(crate) fn validate_config_graph(
                 && plugin.plugin_name == "transaction_log_schema"
         }) {
             if plugin.scope != crate::config::types::PluginScope::Global {
-                errors.push(format!(
+                errors.push(ConfigGraphError::fatal(format!(
                     "Plugin {:?} (`id`={:?}, `namespace`={:?}): transaction_log_schema must have scope `global`",
                     plugin.plugin_name, plugin.id, namespace
-                ));
+                )));
                 continue;
             }
             if let Err(error) = TransactionLogSchema::new(&plugin.config) {
-                errors.push(format!(
+                errors.push(ConfigGraphError::fatal(format!(
                     "Plugin {:?} (`id`={:?}, `namespace`={:?}): {}",
                     plugin.plugin_name, plugin.id, namespace, error
-                ));
+                )));
             }
         }
 
-        for plugin in config.plugin_configs.iter().filter(|plugin| {
-            plugin.enabled
-                && plugin.namespace == namespace
-                && plugin.plugin_name != "transaction_log_schema"
-                && plugin.config.get("schema_ref").is_some()
-        }) {
+        for (index, plugin) in config
+            .plugin_configs
+            .iter()
+            .enumerate()
+            .filter(|(_, plugin)| {
+                plugin.enabled
+                    && plugin.namespace == namespace
+                    && plugin.plugin_name != "transaction_log_schema"
+                    && plugin.config.get("schema_ref").is_some()
+            })
+        {
             // Reference integrity is graph-fatal even for optional logging
             // plugins: fail-open applies to a malformed sink/filter, not to a
             // dangling or ambiguous prospective graph. BASE resolution checks
@@ -241,10 +300,10 @@ pub(crate) fn validate_config_graph(
                 &format!("plugin {:?}", plugin.plugin_name),
                 SchemaCapabilities::BASE,
             ) {
-                errors.push(format!(
+                errors.push(ConfigGraphError::fatal(format!(
                     "Plugin {:?} (`id`={:?}, `namespace`={:?}): {}",
                     plugin.plugin_name, plugin.id, namespace, error
-                ));
+                )));
                 continue;
             }
             if let Err(error) = pattern_budgets.run(namespace, || {
@@ -254,36 +313,26 @@ pub(crate) fn validate_config_graph(
                     http_client.clone(),
                 )
             }) {
-                let message = format!(
-                    "Plugin {:?} (`id`={:?}, `namespace`={:?}): {}",
-                    plugin.plugin_name, plugin.id, namespace, error
-                );
-                if !optional_failures_are_errors
-                    && super::plugin_failure_policy(&plugin.plugin_name)
-                        == Some(super::PluginFailurePolicy::OptionalFailOpen)
-                {
-                    warn!(
-                        "Optional plugin config validation warning: {}",
-                        crate::startup::sanitize_startup_cause(message, &[])
-                    );
-                } else {
-                    errors.push(message);
-                }
+                let optional = super::plugin_failure_policy(&plugin.plugin_name)
+                    == Some(super::PluginFailurePolicy::OptionalFailOpen);
+                errors.push(ConfigGraphError {
+                    message: format!(
+                        "Plugin {:?} (`id`={:?}, `namespace`={:?}): {}",
+                        plugin.plugin_name, plugin.id, namespace, error
+                    ),
+                    omissible_row: optional.then_some(index),
+                });
             }
         }
 
         if let Err(error) = registry::abort_reload() {
-            errors.push(format!(
+            errors.push(ConfigGraphError::fatal(format!(
                 "transaction-log schema registry could not discard validation for namespace {namespace:?}: {error}"
-            ));
+            )));
         }
     }
 
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
+    errors
 }
 
 #[async_trait]

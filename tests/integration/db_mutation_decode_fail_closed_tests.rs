@@ -557,6 +557,13 @@ async fn serving_load_quarantines_unconstructible_plugin_rows_attached_to_a_prox
     );
 }
 
+/// The MongoDB cell is in `functional_mongodb_test.rs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn serving_load_quarantines_refused_schema_ref_plugins() {
+    let (store, _temp_dir) = sqlite_store().await;
+    crate::common::plugin_quarantine::assert_refused_schema_referrers_are_quarantined(&store).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn serving_load_does_not_quarantine_retired_fail_closed_auth_plugin() {
     let (store, _temp_dir) = sqlite_store().await;

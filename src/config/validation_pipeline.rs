@@ -2,7 +2,7 @@ use crate::config::BackendEgressPolicy;
 use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::config::types::{CountryMmdbValidationGeneration, GatewayConfig};
 use crate::startup::sanitize_startup_cause;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tracing::{error, warn};
 
 pub(crate) enum ValidationAction<'a> {
@@ -196,6 +196,16 @@ fn collect_plugin_config_errors(
     // Unrestricted for the reason on `validation_http_client`.
     let backend_allow_ips = BackendEgressPolicy::unrestricted();
 
+    // The rejecting sweep's caller reports graph refusals itself; the
+    // quarantine sweep needs the rows among them that may be omitted.
+    let mut unconstructible_referrers = if optional_fail_open_only {
+        crate::plugins::transaction_log_schema::unconstructible_optional_referrers(
+            config,
+            http_client,
+        )
+    } else {
+        HashMap::new()
+    };
     let mut rejected = Vec::new();
     for (index, plugin_config) in config.plugin_configs.iter().enumerate() {
         // Disabled rows skip construction, but a native librdkafka key is
@@ -224,11 +234,15 @@ fn collect_plugin_config_errors(
         {
             continue;
         }
-        // `validate_config_graph` (run by the caller) already validated schema
-        // definitions and their referrers in definition-first order against an
-        // isolated staged registry. Re-validating a participant here would
-        // consult the live registry after that bracket was aborted, so only the
-        // policy-only admission checks apply.
+        if let Some(message) = unconstructible_referrers.remove(&index) {
+            rejected.push(RejectedPluginConfig { index, message });
+            continue;
+        }
+        // The schema graph pass already validated schema definitions and their
+        // referrers in definition-first order against an isolated staged
+        // registry. Re-validating a participant here would consult the live
+        // registry after that bracket was aborted, so only the policy-only
+        // admission checks apply.
         let result = if crate::plugins::transaction_log_schema::participates_in_config_graph(
             plugin_config,
         ) {
