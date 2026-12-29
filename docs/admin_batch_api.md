@@ -93,8 +93,9 @@ Content-Type: application/json
 The request body is a JSON object with optional arrays for each resource type.
 Unknown top-level keys are rejected with `400` — there is no `updates`,
 `deletes`, or `dry_run`. `GET /backup` metadata (`version`, `ferrum_version`,
-`exported_at`, `source`, `counts`) and the backup-only `api_specs` /
-`gateway_trust_bundles` sections are accepted and ignored so a backup file
+`exported_at`, `source`, `counts`, and a conditional export's `conditional`)
+and the backup-only `api_specs` / `gateway_trust_bundles` /
+`namespace_registry` sections are accepted and ignored so a backup file
 remains a valid additive import. Batch does not persist those backup-only
 sections; use `POST /restore` or the dedicated endpoints.
 

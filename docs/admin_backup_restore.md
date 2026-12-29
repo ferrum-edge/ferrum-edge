@@ -170,7 +170,8 @@ snapshot and the clear:
 - **Unknown top-level keys are rejected.** A misspelled collection
   (`{"proxise": [ ... ]}`) is `400`, not "restore zero proxies". The accepted
   keys are `version`, `proxies`, `consumers`, `plugin_configs`, `upstreams`,
-  `api_specs`, `gateway_trust_bundles`, and the `GET /backup` metadata members
+  `api_specs`, `gateway_trust_bundles`, `namespace_registry`, and the
+  `GET /backup` metadata members
   `ferrum_version`, `exported_at`, `source`, and `counts`, which are accepted
   and ignored so an unmodified backup artifact round-trips. A conditional
   export's `conditional` object is accepted and ignored as well (see
@@ -228,8 +229,11 @@ values in a conditional export may need repair before restore admits them.
 
 The namespace tag covers all four resource families, proxy/plugin associations,
 API-spec documents and ownership, gateway trust bundles, namespace registry
-metadata, and the durable namespace change watermark. The registry metadata is
-covered but is not exported or restored. Delete/recreate and reverted resource
+metadata, and the durable namespace change watermark. The export carries the
+registry row's `name` and `description`, and a restore into that namespace
+writes them back; only its timestamps are left out (see
+[The namespace registry row](#namespace-metadata-is-not-part-of-a-backup)).
+Delete/recreate and reverted resource
 mutations invalidate old namespace tags. Read timestamps, lease maintenance,
 audit events, and missing-resource no-ops do not. Tokens use keyed HMACs under
 the admin JWT secret, so replicas need the same secret to share tokens; tags

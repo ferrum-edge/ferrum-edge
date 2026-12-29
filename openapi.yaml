@@ -5540,8 +5540,9 @@ paths:
 
         The envelope is closed: unknown top-level keys return `400`. There is
         no `updates`, `deletes`, or `dry_run`. `GET /backup` metadata
-        (`version`, `ferrum_version`, `exported_at`, `source`, `counts`) and
-        the backup-only `api_specs` / `gateway_trust_bundles` sections are
+        (`version`, `ferrum_version`, `exported_at`, `source`, `counts`,
+        `conditional`) and the backup-only `api_specs` /
+        `gateway_trust_bundles` / `namespace_registry` sections are
         accepted and ignored so a backup file remains a valid additive import.
 
         ### Backend support
@@ -21960,8 +21961,8 @@ components:
         (`400`); there is no `updates`, `deletes`, or `dry_run`. Backup
         metadata and backup-only sections are accepted and ignored so
         `GET /backup` output remains a valid additive import. Batch does not
-        persist `api_specs` or `gateway_trust_bundles` — use `POST /restore`
-        or the dedicated endpoints.
+        persist `api_specs`, `gateway_trust_bundles` or `namespace_registry` —
+        use `POST /restore` or the dedicated endpoints.
       properties:
         conditional:
           type: object
@@ -22272,7 +22273,9 @@ components:
         same complete primary snapshot as the exported rows. Tokens are keyed
         HMACs, never unkeyed credential digests. Read timestamps and audit events
         do not advance the namespace revision. Real resource mutations, including
-        delete/recreate, do. Namespace registry metadata is covered but not exported.
+        delete/recreate, do. The namespace token also covers the namespace
+        registry row, whose `name` and `description` the export carries in
+        `namespace_registry`; its timestamps are covered but not exported.
       properties:
         namespace_etag:
           type: string
