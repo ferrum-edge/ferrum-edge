@@ -5856,11 +5856,11 @@ Istio `VirtualService` resources are translated at the Kubernetes translation la
 
 ### Unsupported actions and missing hosts
 
-A VirtualService with `directResponse` or `delegate` in any `http[]` entry is refused as a whole. The status names the entry and the field. Until the VirtualService is fixed or deleted, each of its hosts gets one route on `/` that answers every request with `500` (a native gRPC client gets HTTP `200` with `grpc-status` `INTERNAL`). Details and limits:
+A VirtualService with `directResponse` or `delegate` in any `http[]` entry is refused as a whole. The status names the entry and the field. Until the VirtualService is fixed or deleted, each of its hosts gets one route on `/` that answers requests with `500` (a native gRPC client gets HTTP `200` with `grpc-status` `INTERNAL`), unless a more specific route serves them. Details and limits:
 
 - The route is served [wherever the VirtualService's own `http[]` routes would be](#where-a-refused-resource-applies), so on a mesh data plane it takes the place of the plain Service route. It also has their limits: another VirtualService that names the same Service in a different spelling keeps that spelling, and a Sidecar leaves out a route whose host covers a Service of its own workload.
 - Another VirtualService, or an HTTPRoute or GRPCRoute, whose route conflicts with it in that namespace is refused or withdrawn. Unlike between accepted routes, its age does not matter. On the same host, exact paths and longer literal prefixes keep serving. `regex` paths and paths with `ignoreUriCase` do not, because the router tries every prefix first.
-- Wildcard hosts of which one covers the other cannot both have a route. If two refused VirtualServices with the same `gateways` and `exportTo` name such hosts, the broader one closes both. Otherwise the older VirtualService keeps its route, and the host of the other gets none.
+- In one namespace, wildcard hosts of which one covers the other cannot both have a route. If two refused VirtualServices with different `gateways` or `exportTo` name such hosts, the older VirtualService keeps its route, and the host of the other gets none of its own. If both have the same `gateways` and `exportTo`, the broader route, if there is one, closes both.
 - A host that no data plane accepts, such as `*`, gets no route, and neither does any host of a VirtualService with more than 100.
 - The status reports `enforcement: fail_closed` and the number of `closed_hosts` once the routes are published. While the namespace keeps its last accepted configuration, the condition message says so instead.
 - The `tcp[]` and `tls[]` routes of the VirtualService are not served.

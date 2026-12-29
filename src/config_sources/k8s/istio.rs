@@ -6586,11 +6586,11 @@ impl ClosedHostScope {
 /// admission never refuses them: it refuses the object whose route claims the
 /// same host and path instead.
 ///
-/// Two wildcards of which one covers the other cannot share a path. In one
-/// [`ClosedHostScope`] the broader one closes both. In different ones that
-/// would close hosts where no VirtualService names them, so the older
-/// VirtualService keeps its route and the other has none, as if both had been
-/// accepted.
+/// Two wildcards of which one covers the other cannot share a path. In
+/// different [`ClosedHostScope`]s one route for both would close hosts where no
+/// VirtualService names them, so the older VirtualService keeps its route and
+/// the other has none, as if both had been accepted. In one scope the broader
+/// route, if there is one, closes both.
 pub(super) fn close_refused_virtual_service_hosts(
     acc: &mut K8sAccumulator,
     refused: &[&K8sObject],
@@ -6611,44 +6611,56 @@ pub(super) fn close_refused_virtual_service_hosts(
         })
     });
 
-    // Wildcards are kept as their suffix, so that the ones covering a host are
-    // found among its `dot_ancestors`.
-    let mut requested: HashMap<(&str, &ClosedHostScope), HashSet<&str>> = HashMap::new();
-    for (object, scope, hosts) in &closed {
-        requested
-            .entry((object.metadata.namespace.as_str(), scope))
-            .or_default()
-            .extend(hosts.iter().filter_map(|host| host.strip_prefix("*.")));
-    }
-    let mut published: HashSet<(&str, String)> = HashSet::new();
-    let mut published_wildcards: HashSet<(&str, &str)> = HashSet::new();
-    let mut above_published_wildcards: HashSet<(&str, &str)> = HashSet::new();
+    // The scopes that keep each wildcard, judged by age against the wildcards of
+    // other scopes only. Wildcards are stored as their suffix, so that the ones
+    // covering a host are found among its `dot_ancestors`.
+    let mut kept: HashMap<(&str, &str), HashSet<&ClosedHostScope>> = HashMap::new();
+    let mut above_kept: HashMap<(&str, &str), HashSet<&ClosedHostScope>> = HashMap::new();
     for (object, scope, hosts) in &closed {
         let namespace = object.metadata.namespace.as_str();
-        let requested = &requested[&(namespace, scope)];
+        let other_scope =
+            |scopes: &HashSet<&ClosedHostScope>| scopes.iter().any(|other| *other != scope);
+        for wildcard in hosts.iter().filter_map(|host| host.strip_prefix("*.")) {
+            let conflicts = above_kept
+                .get(&(namespace, wildcard))
+                .is_some_and(other_scope)
+                || dot_ancestors(wildcard)
+                    .any(|ancestor| kept.get(&(namespace, ancestor)).is_some_and(other_scope));
+            if conflicts {
+                continue;
+            }
+            kept.entry((namespace, wildcard)).or_default().insert(scope);
+            for ancestor in dot_ancestors(wildcard) {
+                above_kept
+                    .entry((namespace, ancestor))
+                    .or_default()
+                    .insert(scope);
+            }
+        }
+    }
+
+    let mut published: HashSet<(&str, String)> = HashSet::new();
+    for (object, scope, hosts) in &closed {
+        let namespace = object.metadata.namespace.as_str();
         let mut closed_hosts = 0;
         let mut proxy_ids: BTreeSet<String> = BTreeSet::new();
         for host in hosts {
             let mut route_host = host.clone();
             if let Some(suffix) = host.strip_prefix("*.") {
-                let mut wildcards: Vec<&str> = dot_ancestors(suffix)
-                    .filter(|ancestor| requested.contains(ancestor))
-                    .collect();
-                wildcards.reverse();
-                wildcards.push(suffix);
-                let conflicts = |wildcard: &str| {
-                    above_published_wildcards.contains(&(namespace, wildcard))
-                        || dot_ancestors(wildcard)
-                            .any(|ancestor| published_wildcards.contains(&(namespace, ancestor)))
-                };
-                let Some(wildcard) = wildcards.into_iter().find(|wildcard| !conflicts(wildcard))
-                else {
-                    continue;
-                };
-                published_wildcards.insert((namespace, wildcard));
-                above_published_wildcards
-                    .extend(dot_ancestors(wildcard).map(|ancestor| (namespace, ancestor)));
-                route_host = format!("*.{wildcard}");
+                let broadest = std::iter::once(suffix)
+                    .chain(dot_ancestors(suffix))
+                    .filter(|wildcard| {
+                        kept.get(&(namespace, *wildcard))
+                            .is_some_and(|scopes| scopes.contains(scope))
+                    })
+                    .last();
+                match broadest {
+                    Some(wildcard) => route_host = format!("*.{wildcard}"),
+                    // The older wildcard that this one conflicts with may be
+                    // closed by a route for this same host, which closes both.
+                    None if published.contains(&(namespace, route_host.clone())) => {}
+                    None => continue,
+                }
             }
             closed_hosts += 1;
             let id = digest_bound_resource_id(

@@ -293,8 +293,9 @@ section is canonical for the detail.
   **Deferred**. See [RequestAuthentication](mesh.md#requestauthentication).
 - **VS `http[].directResponse` / `http[].delegate`** — **Rejected** with the
   whole VirtualService. Until it is fixed, a catch-all route answers requests to
-  its hosts with `500` (gRPC `INTERNAL`). A VirtualService without `spec.hosts`
-  is **Rejected** too, and gets no route. For the hosts that get none, see
+  its hosts with `500` (gRPC `INTERNAL`), unless a more specific route serves
+  them. A VirtualService without `spec.hosts` is **Rejected** too, and gets no
+  route. For the hosts that get none, see
   [Unsupported actions and missing hosts](mesh.md#unsupported-actions-and-missing-hosts).
 - **VS `http[].route[].headers` on a weighted multi-destination route** —
   **Deferred** (issue #4304): a weighted split has no per-destination rule to
