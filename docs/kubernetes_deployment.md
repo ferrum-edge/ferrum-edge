@@ -773,8 +773,9 @@ controlPlane:
 ```
 
 Example: disable control-plane probes, and set the injector readiness handler
-explicitly. The injector answers only `POST /mutate`, so an `httpGet` probe gets
-a `404` and fails; use `tcpSocket`, which is also the default:
+explicitly. An `httpGet` probe always fails there: plain HTTP does not get past
+the TLS handshake, and with `scheme: HTTPS` the injector answers `404`, because
+it serves only `POST /mutate`. Use `tcpSocket`, which is also the default:
 
 ```yaml
 controlPlane:

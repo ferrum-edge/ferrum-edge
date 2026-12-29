@@ -167,7 +167,7 @@ controlPlane:
   # FERRUM_ADMIN_ALLOWED_CIDRS: bare IPv4/IPv6 addresses or CIDRs, no brackets.
   # A full-family allowlist (0.0.0.0/0, ::/0, an IPv4-mapped /96, or a union
   # that covers a whole family) does NOT count as plaintext protection for
-  # control-plane/CA mode. While the computed exec probes are enabled the
+  # control-plane mode. While the computed exec probes are enabled the
   # allowlist must also cover the exact source address the admin accept loop
   # observes (127.0.0.1 for an IPv4 or wildcard bind, ::1 for an IPv6 wildcard).
   admin:
@@ -340,8 +340,9 @@ injector:
     FERRUM_MODE: injector
   # Injector mode has no admin /live|/health surface. Defaults use a TCP probe
   # against the webhook listen port (TLS listener accept = process up). Overrides
-  # may supply tcpSocket/exec; an httpGet probe fails, because the webhook answers
-  # everything except POST /mutate with 404. Keep liveness process-only.
+  # may supply tcpSocket/exec. An httpGet probe always fails: plain HTTP does not
+  # get past the TLS handshake, and an HTTPS GET is answered with 404. Keep
+  # liveness process-only.
   probes:
     startup:
       enabled: true
@@ -786,13 +787,13 @@ nodeAgent:
   env: {}
   # Empty repository/tag inherit the top-level image repository/tag. When
   # captureMode=ebpf, the template automatically appends "-ebpf" to the
-  # resolved tag unless it is already present, selecting the real capture image
-  # instead of the default mock/no-op image. A tag that pins a digest is not
-  # changed and must name the variant: <tag>-ebpf@sha256:<digest>. The CNI
-  # uninstall hook uses the same image. The node-agent always uses the
-  # DISTROLESS "-ebpf" variant; only the ambient proxy's UDP lifecycle and
-  # NodeWaypoint UDP/DTLS Service-path steering select the tools-capable
-  # "-ebpf-tools" superset (see ambient-daemonset.yaml).
+  # resolved tag, selecting the real capture image instead of the default
+  # mock/no-op image. A tag that already names "-ebpf" or its shell-capable
+  # superset "-ebpf-tools" is not changed. A tag that pins a digest must name one
+  # of the two: <tag>-ebpf@sha256:<digest>. The CNI uninstall hook uses the same
+  # image. The node-agent needs only the DISTROLESS "-ebpf" variant. If image.tag
+  # names "-ebpf-tools" for the ambient proxy, set the tag here to "<tag>-ebpf"
+  # to keep the node-agent distroless.
   image:
     repository: ""
     tag: ""

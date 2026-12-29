@@ -4463,7 +4463,7 @@ These complement the existing boundary checks: the body-size limit (returns `413
 
 **Self-exclusion (bootstrap deadlock).** A self-hosted mutating webhook with `failurePolicy: Fail` must not intercept its own replacement pods: when every injector replica is down, admission calls fail and pod `CREATE` in the release namespace is rejected until an operator deletes the `MutatingWebhookConfiguration`. The `charts/ferrum-mesh` chart therefore renders two guards on `sidecar-injector.ferrum.io`:
 
-1. **`namespaceSelector`** — user `injector.namespaceSelector` matchExpressions are preserved, but the chart **always** appends `kubernetes.io/metadata.name NotIn [<Helm release namespace>]` at render time so overrides cannot drop it. Pods in the release namespace (injector, control plane, mesh CA, east-west gateway) are never gated on the webhook.
+1. **`namespaceSelector`** — user `injector.namespaceSelector` matchExpressions are preserved, but the chart **always** appends `kubernetes.io/metadata.name NotIn [<Helm release namespace>]` at render time so overrides cannot drop it. Pods in the release namespace (injector, control plane, east-west gateway) are never gated on the webhook.
 2. **`objectSelector`** — `app.kubernetes.io/name NotIn [ferrum-mesh-injector]` excludes injector pods by label regardless of namespace.
 
 Raising `injector.replicas` reduces the chance that all endpoints disappear at once; self-exclusion ensures a total outage still does not block injector recovery. Workloads in other namespaces continue to receive admission calls, with the usual opt-in/out semantics.

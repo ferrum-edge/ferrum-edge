@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
   "title": "ferrum-mesh values",
-  "description": "Values for the ferrum-mesh chart (control plane, injector, ambient, east-west, CA, observability, node-agent). Core gateway database/file/cp/dp modes belong in the ferrum-gateway chart.",
+  "description": "Values for the ferrum-mesh chart (control plane, injector, ambient, east-west, observability, node-agent). Core gateway database/file/cp/dp modes belong in the ferrum-gateway chart.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -847,7 +847,7 @@
             },
             "tag": {
               "type": "string",
-              "description": "Node-agent image tag; empty inherits image.tag. With captureMode=ebpf a plain tag gains -ebpf; a tag that pins a digest must already name the variant (<tag>-ebpf@sha256:<digest>)."
+              "description": "Node-agent image tag; empty inherits image.tag. With captureMode=ebpf a plain tag gains -ebpf, and an -ebpf or -ebpf-tools tag is used as it is. A tag that pins a digest must already name one of the two (<tag>-ebpf@sha256:<digest>)."
             }
           }
         },

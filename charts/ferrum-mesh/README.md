@@ -113,7 +113,9 @@ it:
 | Ambient DaemonSet in the `node_waypoint` topology without those listeners, or in another topology with `ambient.captureMode: ebpf` | `-ebpf` or `-ebpf-tools` | `image.tag` |
 | Injected sidecar with `injector.env.FERRUM_MESH_CAPTURE_MODE: iptables` | `-ebpf-tools` | `injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE`, else `image.tag` |
 
-Every variant has its own digest. For example, to pin the node agent only:
+Every variant has its own digest. A shared `-ebpf-tools` pin also reaches the
+node agent, which needs only the distroless `-ebpf` image. To pin the node agent
+on its own:
 
 ```bash
 helm install ferrum ./charts/ferrum-mesh --namespace ferrum \

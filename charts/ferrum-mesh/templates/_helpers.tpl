@@ -1209,7 +1209,7 @@ Component admin validation.
 
 1. The bind must be an IP literal and the allowlist must parse strictly, in
    EVERY component — the runtime parses both the same way regardless of mode.
-2. CP/CA (`hardFail`) additionally refuse a non-loopback PLAINTEXT admin bind
+2. The CP (`hardFail`) additionally refuses a non-loopback PLAINTEXT admin bind
    without an EFFECTIVE allowlist or the explicit insecure opt-in. "Effective"
    means it does not cover a whole IP family: `0.0.0.0/0`, an IPv4-mapped `/96`,
    and a full-coverage union all restrict nothing, so none of them count as
@@ -1240,7 +1240,7 @@ Dict: component, resolved, hardFail, probes.
 {{- if $permitsAll -}}
 {{- fail (printf "%s.admin.allowedCidrs permits every address in an IP family (for example via /0, an IPv4-mapped /96, or a full-coverage CIDR union), which does not restrict the non-loopback plaintext admin listener on bind %q. Use a narrower allowlist, keep the loopback default, or set %s.admin.allowInsecureHttp=true (insecure development only)." $component $resolved.bind $component) -}}
 {{- end -}}
-{{- fail (printf "%s admin bind %q is a non-loopback plaintext listener. Set %s.admin.allowedCidrs to a narrower allowlist, set %s.admin.allowInsecureHttp=true (insecure development only), or keep the loopback default. Control-plane/CA mode refuses to start otherwise." $component $resolved.bind $component $component) -}}
+{{- fail (printf "%s admin bind %q is a non-loopback plaintext listener. Set %s.admin.allowedCidrs to a narrower allowlist, set %s.admin.allowInsecureHttp=true (insecure development only), or keep the loopback default. Control-plane mode refuses to start otherwise." $component $resolved.bind $component $component) -}}
 {{- end -}}
 {{- end -}}
 {{- $startup := $probes.startup | default dict -}}

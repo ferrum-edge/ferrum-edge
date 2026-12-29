@@ -310,7 +310,15 @@ fn standalone_mesh_ca_component_is_gone() {
                 && !text.contains("\nca:\n"),
             "{rel} must not reference the removed standalone CA"
         );
+        assert!(
+            !text.contains("plane/CA mode"),
+            "{rel} must not describe a CA mode the chart cannot deploy"
+        );
     }
+    assert!(
+        !values.contains("plane/CA mode") && !schema.contains("east-west, CA,"),
+        "the values and their schema must not list a CA component"
+    );
 }
 
 /// Every shipped example must render under the control-plane CP gRPC guard
@@ -601,6 +609,20 @@ fn helm_selects_the_ambient_image_variant_without_rewriting_a_pin() {
     let manifest = rendered.expect("a pinned tools image satisfies every workload");
     for name in ["ferrum-mesh-ambient", "ferrum-mesh-node-agent"] {
         assert_images(&manifest, "DaemonSet", name, &pinned("v1-ebpf-tools"));
+    }
+
+    // A separate node-agent tag keeps the node-agent distroless.
+    let mut split = ambient(pinned("v1-ebpf-tools"));
+    split["nodeAgent"]["image"]["tag"] = pinned("v1-ebpf").into();
+    let Some(rendered) = helm_template(&split) else {
+        return;
+    };
+    let manifest = rendered.expect("the node agent may use its own variant");
+    for (name, tag) in [
+        ("ferrum-mesh-ambient", "v1-ebpf-tools"),
+        ("ferrum-mesh-node-agent", "v1-ebpf"),
+    ] {
+        assert_images(&manifest, "DaemonSet", name, &pinned(tag));
     }
 
     for tag in [pinned("v1"), pinned("v1-ebpf")] {
