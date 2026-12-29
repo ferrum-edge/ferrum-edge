@@ -697,6 +697,43 @@ render_chart_assertions() {
     exit 1
   fi
 
+  rendered="$(helm template "$RELEASE" "$CHART_DIR" \
+    --namespace "$MESH_NS" \
+    --set ambient.enabled=true \
+    --set ambient.captureMode=ebpf \
+    --set ambient.env.FERRUM_MESH_TOPOLOGY=node_waypoint \
+    --set-string ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:15101 \
+    "${CHART_METRICS_HELM_ARGS[@]}" \
+    --set nodeAgent.enabled=true \
+    --set nodeAgent.captureMode=ebpf \
+    --set nodeAgent.proxyMode=node_waypoint)"
+  if [[ "$(grep -A1 "name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR" <<<"$rendered" | grep -c 'value: "127.0.0.1:15101"' || true)" -ne 2 ]]; then
+    echo "NodeWaypoint render did not give the proxy and the node-agent the same outbound capture address" >&2
+    grep -nA1 'FERRUM_MESH_OUTBOUND_LISTEN_ADDR' <<<"$rendered" >&2 || true
+    exit 1
+  fi
+
+  if helm template "$RELEASE" "$CHART_DIR" \
+    --namespace "$MESH_NS" \
+    --set ambient.enabled=true \
+    --set ambient.captureMode=ebpf \
+    --set ambient.env.FERRUM_MESH_TOPOLOGY=node_waypoint \
+    --set-string ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:15101 \
+    "${CHART_METRICS_HELM_ARGS[@]}" \
+    --set nodeAgent.enabled=true \
+    --set nodeAgent.captureMode=ebpf \
+    --set nodeAgent.proxyMode=node_waypoint \
+    --set-string nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:15001 >/tmp/ferrum-node-waypoint-outbound-port-render.out 2>&1; then
+    echo "NodeWaypoint render accepted different outbound capture ports for the proxy and the node-agent" >&2
+    cat /tmp/ferrum-node-waypoint-outbound-port-render.out >&2 || true
+    exit 1
+  fi
+  if ! grep -q "nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR uses port 15001 but the NodeWaypoint proxy uses port 15101" /tmp/ferrum-node-waypoint-outbound-port-render.out; then
+    echo "NodeWaypoint render rejected different outbound capture ports without a clear error" >&2
+    cat /tmp/ferrum-node-waypoint-outbound-port-render.out >&2 || true
+    exit 1
+  fi
+
   if ! helm template "$RELEASE" "$CHART_DIR" \
     --namespace "$MESH_NS" \
     --set ambient.enabled=true \

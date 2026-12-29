@@ -391,6 +391,11 @@ ambient:
   # FERRUM_MESH_HBONE_LISTEN_ADDR, default 0.0.0.0:15008). The container ports
   # `outbound`, `inbound` and `hbone` are derived from those addresses (a port
   # of 0 disables the listener and omits its container port).
+  # With nodeAgent.proxyMode=node_waypoint the chart also passes the outbound
+  # address to the node-agent, whose connect hooks redirect to its port (0 turns
+  # outbound capture off). In local_pod mode the hooks redirect to the proxy
+  # inside each pod: if that proxy does not listen on 15001, set the same address
+  # in nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR.
   captureMode: iptables
   # Privileged one-shot preflight for the SETTLED host-netns UDP placement
   # (issue #3809). The installed placement ConfigMap is release desired state

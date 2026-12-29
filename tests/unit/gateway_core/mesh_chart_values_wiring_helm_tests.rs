@@ -197,6 +197,55 @@ fn ambient_container_ports_follow_the_listen_addresses() {
     );
 }
 
+/// In NodeWaypoint mode the connect hooks redirect to the port of
+/// `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` in the node-agent, and the proxy listens
+/// on the port of the same variable in its own container. The chart must give
+/// both the `ambient.env` value and refuse a node-agent value with another port.
+#[test]
+fn node_waypoint_node_agent_gets_the_ambient_outbound_listen_address() {
+    let template = read_chart("templates/node-agent-daemonset.yaml");
+    assert!(
+        template.contains(
+            "{{- if and $nodeWaypointRegistryEnabled \
+             (hasKey $ambientEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\") \
+             (not (hasKey $nodeAgentEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\")) }}\n            \
+             - name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR\n              \
+             value: {{ index $ambientEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\" | quote }}\n"
+        ),
+        "the node-agent must get ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR, once, \
+         in NodeWaypoint mode"
+    );
+
+    let guard = &template[template
+        .find("{{- if $nodeWaypointRegistryEnabled -}}")
+        .expect("the template must validate NodeWaypoint mode")..];
+    let guard = &guard[..guard
+        .find("apiVersion: apps/v1")
+        .expect("the guards must precede the DaemonSet")];
+    for needle in [
+        "{{- if hasKey $nodeAgentEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\" -}}",
+        "include \"ferrum-mesh.ambientListenPort\" (dict \"env\" $ambientEnv \
+         \"name\" \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\" \"default\" \"127.0.0.1:15001\")",
+        "{{- if ne $nodeAgentOutboundPort $ambientOutboundPort -}}",
+        "nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR uses port %d but the NodeWaypoint \
+         proxy uses port %d",
+    ] {
+        assert!(
+            guard.contains(needle),
+            "NodeWaypoint mode must refuse different outbound capture ports: missing {needle}"
+        );
+    }
+
+    let node_agent = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/modes/node_agent.rs"),
+    )
+    .expect("read src/modes/node_agent.rs");
+    assert!(
+        node_agent.contains("resolve_ferrum_var(\"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\")"),
+        "the node-agent must still take its redirect port from the variable the chart renders"
+    );
+}
+
 /// The control plane refuses a non-loopback plaintext CP gRPC bind at boot
 /// (`EnvConfig::validate_cp_dp_grpc_transport_security`), so the chart fails the
 /// render instead, accepting the same three escapes the runtime accepts
