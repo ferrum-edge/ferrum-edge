@@ -6673,7 +6673,9 @@ fn collect_item_side_texts<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
 /// is found. Redaction cannot rewrite such a match, so the residual re-scan
 /// refuses the response.
 ///
-/// The parts are also read one by one, by the callers of this function.
+/// The parts are also read one by one, by the callers of this function. A `json`
+/// member, as in Bedrock's `{"json": ...}`, is the tool's own data: the entries of
+/// a list in it are separate records.
 fn collect_joined_result_parts<'a>(value: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     match value {
         Value::Array(items) => {
@@ -6691,8 +6693,10 @@ fn collect_joined_result_parts<'a>(value: &'a Value, texts: &mut Vec<Cow<'a, str
             }
         }
         Value::Object(members) => {
-            for member in members.values() {
-                collect_joined_result_parts(member, texts);
+            for (name, member) in members {
+                if name != "json" {
+                    collect_joined_result_parts(member, texts);
+                }
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}

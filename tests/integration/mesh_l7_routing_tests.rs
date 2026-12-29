@@ -3575,7 +3575,8 @@ fn mesh_l7_routing_closed_wildcards_keep_their_scope() {
 /// A closing route covers the narrower wildcards of its own scope only if its
 /// VirtualService is older than every one of another scope that it conflicts
 /// with. So the narrow ones of both scopes keep their routes before a younger
-/// broad one, and the same wildcard in two scopes shares one route.
+/// broad one. The same wildcard in two scopes shares one route, which covers the
+/// narrower wildcards of both.
 #[test]
 fn mesh_l7_routing_closed_wildcards_keep_their_age_across_scopes() {
     let private = serde_json::json!({"exportTo": ["."]});
@@ -3586,24 +3587,29 @@ fn mesh_l7_routing_closed_wildcards_keep_their_age_across_scopes() {
     let other_broad = ("other-broad", "*.example.com", &public);
     let separate = [("narrow", "*.a.example.com"), ("other", "*.b.example.com")];
     let shared = [("broad", "*.example.com"), ("narrow", "*.example.com")];
+    let all_shared =
+        ["broad", "narrow", "other", "other-broad"].map(|name| (name, "*.example.com"));
 
     for (oldest_first, expected) in [
-        ([narrow, other, broad], separate.to_vec()),
-        ([other, narrow, broad], separate.to_vec()),
-        ([other, broad, narrow], separate.to_vec()),
-        ([narrow, broad, other], shared.to_vec()),
-        ([broad, narrow, other], shared.to_vec()),
-        ([broad, other, narrow], shared.to_vec()),
+        (vec![narrow, other, broad], separate.to_vec()),
+        (vec![other, narrow, broad], separate.to_vec()),
+        (vec![other, broad, narrow], separate.to_vec()),
+        (vec![narrow, broad, other], shared.to_vec()),
+        (vec![broad, narrow, other], shared.to_vec()),
+        (vec![broad, other, narrow], shared.to_vec()),
         (
-            [narrow, other_broad, broad],
+            vec![narrow, other_broad, broad],
             vec![
                 ("broad", "*.example.com"),
                 ("narrow", "*.example.com"),
                 ("other-broad", "*.example.com"),
             ],
         ),
+        (vec![broad, narrow, other_broad, other], all_shared.to_vec()),
+        (vec![narrow, other_broad, broad, other], all_shared.to_vec()),
     ] {
-        let case = oldest_first.map(|(name, ..)| name).join(", ");
+        let names: Vec<&str> = oldest_first.iter().map(|(name, ..)| *name).collect();
+        let case = names.join(", ");
         let objects: Vec<K8sObject> = oldest_first
             .iter()
             .zip(1..)
@@ -3612,7 +3618,7 @@ fn mesh_l7_routing_closed_wildcards_keep_their_age_across_scopes() {
             })
             .collect();
         let (config, refused) = translate_with_refusals(&objects);
-        assert_eq!(refused.len(), 3, "{case}: {refused:?}");
+        assert_eq!(refused.len(), names.len(), "{case}: {refused:?}");
         config
             .validate_unique_listen_paths()
             .expect("a data plane accepts the route table");

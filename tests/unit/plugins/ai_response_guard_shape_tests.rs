@@ -974,6 +974,7 @@ async fn a_value_in_one_part_of_a_tool_result_is_redacted() {
 }
 
 /// A part of another kind separates two texts, and so does the end of a result.
+/// The records in the tool's own JSON are no parts.
 #[tokio::test]
 async fn texts_that_are_not_adjacent_parts_of_one_tool_result_are_not_joined() {
     let [first, second] = HALVES.map(|text| json!({"type": "text", "text": text}));
@@ -995,6 +996,16 @@ async fn texts_that_are_not_adjacent_parts_of_one_tool_result_are_not_joined() {
             JSON,
             json!({"output": {"message": {"role": "assistant", "content": [converse(&first), converse(&second)]}}})
                 .to_string(),
+        ),
+        (
+            "two records in the JSON of a toolResult",
+            JSON,
+            json!({"output": {"message": {"role": "assistant", "content": [
+                {"toolResult": {"toolUseId": "t", "content": [
+                    {"json": {"rows": [{"text": HALVES[0]}, {"text": HALVES[1]}]}}
+                ]}}
+            ]}}})
+            .to_string(),
         ),
         (
             "two hits of a file search",

@@ -182,10 +182,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   buffered answer, both now read every Anthropic content block whose `type` ends in `tool_result` (for example
   `mcp_tool_result`, `web_search_tool_result`, `code_execution_tool_result`) and the `executableCode` and
   `codeExecutionResult` parts of Gemini. The guard now also reads Bedrock Converse `toolResult` blocks, redacts a match
-  in any of these results in place, and does not count them toward `max_completion_length`. It joins adjacent text parts
-  of one tool result, also in a Responses API answer. A match that exists only across them cannot be redacted, so
-  `action: redact` answers `502`. The firewall pack `response_leakage` now applies to tool results and to documents in
-  them.
+  in any of these results in place, and does not count them toward `max_completion_length`. With `scan_fields: content`
+  it joins adjacent text parts of one tool result, also in a Responses API answer. A match that exists only across them
+  cannot be redacted, so `action: redact` answers `502`. The firewall pack `response_leakage` now applies to tool results
+  and to documents in them.
 - **A Gemini stream part with `text` and other known content is uninspectable (Breaking).** If one part of a stream
   holds `text` and one of `inlineData`, `fileData`, `executableCode`, `codeExecutionResult`, `functionResponse`,
   `toolCall` or `toolResponse`, `ai_semantic_firewall` and `ai_response_guard` treat the stream as they already treat
