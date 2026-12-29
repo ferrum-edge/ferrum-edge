@@ -1,6 +1,6 @@
 ---
 version: "1"
-# Gateway configuration for the daily CI HTTP overhead gate. The "Start
+# Gateway configuration for the scheduled CI HTTP overhead gate. The "Start
 # gateway" step of .github/workflows/performance-regression.yml loads it with
 # FERRUM_MODE=file, and ci_overhead_bench.py drives /health and /api/users
 # through it against backend_server on 127.0.0.1:3001.
