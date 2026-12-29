@@ -4199,6 +4199,10 @@ fn append_family_semantic_role_scope(
 /// canonical JSON (object key order normalized, string bytes preserved), the
 /// same representation the exact key binds. Only the user/prompt text that
 /// feeds the embedding keeps the lossy semantic normalization.
+///
+/// Chat tool results are bound the same way: they are data that the answer
+/// reports, so a similar conversation with another result needs another answer.
+/// In the other families a tool result is not prompt text to begin with.
 fn append_family_instruction_scope(
     family: CacheRequestFamily,
     body: &Value,
@@ -4208,9 +4212,18 @@ fn append_family_instruction_scope(
     match family {
         CacheRequestFamily::Messages => {
             if let Some(messages) = body.get("messages").and_then(|m| m.as_array()) {
-                append_instruction_items_scope(
+                append_role_items_scope(
                     messages,
+                    is_instruction_role_item,
                     "instructions:",
+                    "content",
+                    key_input,
+                    has_part,
+                );
+                append_role_items_scope(
+                    messages,
+                    is_tool_result_message,
+                    "tool_results:",
                     "content",
                     key_input,
                     has_part,
@@ -4232,8 +4245,9 @@ fn append_family_instruction_scope(
             // Their text is excluded from the embedding input, so bind it here.
             match body.get("input") {
                 Some(Value::Array(items)) => {
-                    append_instruction_items_scope(
+                    append_role_items_scope(
                         items,
+                        is_instruction_role_item,
                         "input_instructions:",
                         "item",
                         key_input,
@@ -4241,8 +4255,9 @@ fn append_family_instruction_scope(
                     );
                 }
                 Some(item) if item.is_object() => {
-                    append_instruction_items_scope(
+                    append_role_items_scope(
                         std::slice::from_ref(item),
+                        is_instruction_role_item,
                         "input_instructions:",
                         "item",
                         key_input,
@@ -4313,12 +4328,24 @@ fn is_instruction_role_item(item: &Value) -> bool {
         })
 }
 
-/// Bind every instruction-role item of `items` in order under one `label`
-/// part, by its exact role string and the SHA-256 of `field`'s canonical JSON
-/// (`"item"` hashes the whole item). Positions are bound so moving an
-/// instruction is a new scope.
-fn append_instruction_items_scope(
+/// Whether a chat message is a tool result: the `tool` role, or the legacy
+/// `function` role (ASCII case-insensitive).
+fn is_tool_result_message(message: &Value) -> bool {
+    message
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| {
+            role.eq_ignore_ascii_case("tool") || role.eq_ignore_ascii_case("function")
+        })
+}
+
+/// Bind every item of `items` that `selected` accepts, in order, under one
+/// `label` part, by its exact role string and the SHA-256 of `field`'s
+/// canonical JSON (`"item"` hashes the whole item). Positions are bound so
+/// moving an item is a new scope.
+fn append_role_items_scope(
     items: &[Value],
+    selected: fn(&Value) -> bool,
     label: &str,
     field: &str,
     key_input: &mut String,
@@ -4326,7 +4353,7 @@ fn append_instruction_items_scope(
 ) {
     let mut wrote = false;
     for (index, item) in items.iter().enumerate() {
-        if !is_instruction_role_item(item) {
+        if !selected(item) {
             continue;
         }
         if !wrote {
@@ -4358,7 +4385,8 @@ fn build_family_semantic_input(family: CacheRequestFamily, body: &Value) -> Opti
                     .get("role")
                     .and_then(|r| r.as_str())
                     .unwrap_or("unknown");
-                if matches!(role.to_ascii_lowercase().as_str(), "system" | "developer") {
+                // Instructions and tool results are exact scope, never similarity.
+                if is_instruction_role_item(msg) || is_tool_result_message(msg) {
                     continue;
                 }
                 let content = extract_message_content(msg, PromptTextCanon::Semantic);
