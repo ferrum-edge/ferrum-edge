@@ -1871,8 +1871,8 @@ rows add an optional `error_class` label using granular `ErrorClass::as_str`
 multiplied. `X-Gateway-Error` stays on the coarser nine-token header set.
 `ferrum_stream_disconnects_total` adds the same optional
 `error_class` from `ErrorClass::as_str` (omitted when unset). The
-`ferrum_rate_limit_exceeded_total` process counter aggregates each rejection,
-UDP drop, and WebSocket policy close produced by `rate_limiting`,
+`ferrum_rate_limit_exceeded_total` process counter aggregates each rate-limit
+rejection, UDP drop, and WebSocket policy close produced by `rate_limiting`,
 `ai_rate_limiter`, `graphql`, `grpc_method_router`, `ws_rate_limiting`, and
 `udp_rate_limiting`; the refusals, closes, and drops of these plugins caused by
 unavailable centralized enforcement under

@@ -54,6 +54,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::{debug, warn};
 
+use super::prometheus_metrics::{MetricsRegistry, global_registry};
 use super::utils::ai_message_shapes::{
     RequestBatch, for_each_request_document, has_prompt_side_text, is_request_batch, one_or_many,
     request_batches,
@@ -482,6 +483,7 @@ pub struct AiRateLimiter {
     /// and take their own terminal usage.
     stream_usage_handoff_key: u64,
     limiter: RateLimitBackend<String, AiTokenRateAlgorithm>,
+    metrics: Arc<MetricsRegistry>,
     request_counter: AtomicU64,
     epoch_base: Instant,
     last_periodic_sweep_secs: AtomicU64,
@@ -699,10 +701,18 @@ impl AiRateLimiter {
                 &semantics,
             )
             .map_err(|error| format!("ai_rate_limiter: {error}"))?,
+            metrics: global_registry(),
             request_counter: AtomicU64::new(0),
             epoch_base: Instant::now(),
             last_periodic_sweep_secs: AtomicU64::new(0),
         })
+    }
+
+    /// Give external metric tests their own registry instead of racing other
+    /// plugins' process-wide counter updates. Production uses the global registry.
+    pub(crate) fn with_metrics_registry_for_test(mut self, registry: Arc<MetricsRegistry>) -> Self {
+        self.metrics = registry;
+        self
     }
 
     /// Whether this instance enforces on the same live local state as `other`.
@@ -1194,7 +1204,7 @@ impl AiRateLimiter {
             "AI request token reservation exceeds the token limit"
         );
         // Still a rate-limit rejection for dashboards that count them.
-        super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
+        self.metrics.record_rate_limit_exceeded();
         Err(self.reject_reservation_over_limit(estimate, limit))
     }
 
@@ -1206,16 +1216,19 @@ impl AiRateLimiter {
     /// and the body names no endpoint, key, credential, or consumer identity —
     /// a caller must not learn that a centralized store exists, let alone its
     /// state.
-    ///
-    /// Build it only for a refusal the client receives: it is counted here, as
-    /// every rate-limit plugin counts its own.
-    fn reject_enforcement_unavailable(&self) -> PluginResult {
-        super::prometheus_metrics::global_registry().record_rate_limit_enforcement_unavailable();
+    fn enforcement_unavailable_refusal() -> PluginResult {
         PluginResult::Reject {
             status_code: ENFORCEMENT_UNAVAILABLE_STATUS,
             body: ENFORCEMENT_UNAVAILABLE_BODY.to_string(),
             headers: HashMap::new(),
         }
+    }
+
+    /// [`Self::enforcement_unavailable_refusal`] for a client that receives it,
+    /// counted as every rate-limit plugin counts its own refusals.
+    fn reject_enforcement_unavailable(&self) -> PluginResult {
+        self.metrics.record_rate_limit_enforcement_unavailable();
+        Self::enforcement_unavailable_refusal()
     }
 
     fn reject_unmetered(&self) -> PluginResult {
@@ -1230,7 +1243,7 @@ impl AiRateLimiter {
         // The metric is deliberately the only operational signal here. A
         // warning per attacker-selected new key would turn fail-closed
         // admission into log amplification.
-        super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
+        self.metrics.record_rate_limit_exceeded();
         // Idle identity state becomes reclaimable once it has been inactive
         // for a window, but it is only reclaimed by the next sampled sweep, so
         // the window is the retry interval here rather than a bound.
@@ -1287,8 +1300,7 @@ impl AiRateLimiter {
         // as every rate-limit plugin does (issue #7663). Post-response usage
         // adjustments are accounting, not admission, and are not counted.
         if decision.served_on_local_fallback() {
-            super::prometheus_metrics::global_registry()
-                .record_rate_limit_local_fallback_decision();
+            self.metrics.record_rate_limit_local_fallback_decision();
         }
         let Some(outcome) = decision.outcome else {
             return Err(self.reject_capacity());
@@ -1302,7 +1314,7 @@ impl AiRateLimiter {
                 // refusal has its own counter.
                 return Err(self.reject_enforcement_unavailable());
             }
-            super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
+            self.metrics.record_rate_limit_exceeded();
             let usage = outcome.usage.unwrap_or(0);
             // The rate-limit key embeds the identity dimension (consumer,
             // authenticated identity, SPIFFE ID, or client IP) and is never
@@ -2054,16 +2066,17 @@ impl AiRateLimiter {
 
     /// Reconcile the reservation with the call's actual usage.
     ///
-    /// `response_committed` means the response headers already left the gateway,
-    /// so an unavailable centralized store can be accounted for but no longer
-    /// answered with a refusal.
+    /// `refusal_reaches_client` is `false` when the proxy ignores a refusal from
+    /// the calling hook: the headers of a streamed response already left, and a
+    /// rejection-context `after_proxy` cannot replace the selected response (see
+    /// [`Plugin::may_replace_rejection_response`]). Such a refusal is not counted.
     async fn reconcile_usage(
         &self,
         ctx: &mut RequestContext,
         response_status: u16,
         actual_tokens: Option<u64>,
         unmetered_detail: &str,
-        response_committed: bool,
+        refusal_reaches_client: bool,
     ) -> PluginResult {
         let reserved_tokens = self.reserved_tokens(ctx);
         let reservation_id = self.reservation_id(ctx);
@@ -2119,26 +2132,27 @@ impl AiRateLimiter {
                         Instant::now(),
                         MAX_STATE_ENTRIES,
                     );
-                    let registry = super::prometheus_metrics::global_registry();
                     if let Some(local) = local {
                         self.store_metadata(ctx, &local);
                         ctx.metadata
                             .insert(self.keys.locally_accounted.clone(), "true".to_string());
-                        registry
+                        self.metrics
                             .ai_rate_limit_local_accounting_tokens
                             .fetch_add(actual_tokens, Ordering::Relaxed);
                     } else {
                         // Keep the hard identity cap even during an outage and
                         // expose any charge it prevents without identity labels.
-                        registry
+                        self.metrics
                             .ai_rate_limit_unaccounted_tokens
                             .fetch_add(actual_tokens, Ordering::Relaxed);
                     }
-                    // Preserve the buffered/federated fail-closed response
-                    // contract; streamed callers cannot replace sent headers,
-                    // so nothing is refused there.
-                    if (200..300).contains(&response_status) && !response_committed {
-                        return self.reject_enforcement_unavailable();
+                    // Preserve the buffered fail-closed response contract.
+                    if (200..300).contains(&response_status) {
+                        return if refusal_reaches_client {
+                            self.reject_enforcement_unavailable()
+                        } else {
+                            Self::enforcement_unavailable_refusal()
+                        };
                     }
                     return PluginResult::Continue;
                 }
@@ -2552,7 +2566,7 @@ impl AiRateLimiter {
         }
 
         let _ = self
-            .reconcile_usage(ctx, response_status, actual_tokens, unmetered_detail, true)
+            .reconcile_usage(ctx, response_status, actual_tokens, unmetered_detail, false)
             .await;
     }
 }
@@ -3989,7 +4003,7 @@ impl Plugin for AiRateLimiter {
                         federation_status,
                         actual_tokens,
                         "ai_federation_metadata",
-                        false,
+                        !in_rejection_context,
                     )
                     .await;
                 if !matches!(result, PluginResult::Continue) {
@@ -3998,7 +4012,7 @@ impl Plugin for AiRateLimiter {
             }
         } else if self.should_release_gateway_rejection(ctx) {
             let result = self
-                .reconcile_usage(ctx, 500, None, "gateway_rejection", false)
+                .reconcile_usage(ctx, 500, None, "gateway_rejection", !in_rejection_context)
                 .await;
             if !matches!(result, PluginResult::Continue) {
                 return result;
@@ -4016,7 +4030,7 @@ impl Plugin for AiRateLimiter {
             // buffered `on_response_body` pass and the streamed terminal hook
             // clean no-ops.
             let result = self
-                .reconcile_usage(ctx, response_status, None, "non_2xx_response", false)
+                .reconcile_usage(ctx, response_status, None, "non_2xx_response", true)
                 .await;
             if !matches!(result, PluginResult::Continue) {
                 return result;
@@ -4348,7 +4362,7 @@ impl Plugin for AiRateLimiter {
                 response_status
             );
             let result = self
-                .reconcile_usage(ctx, response_status, None, "non_2xx_response", false)
+                .reconcile_usage(ctx, response_status, None, "non_2xx_response", true)
                 .await;
             // `after_proxy` already released (or will no-op on the marker) and
             // refreshed expose headers; re-apply so a body-hook-only caller still
@@ -4435,7 +4449,7 @@ impl Plugin for AiRateLimiter {
         }
 
         let result = self
-            .reconcile_usage(ctx, response_status, tokens, unmetered_detail, false)
+            .reconcile_usage(ctx, response_status, tokens, unmetered_detail, true)
             .await;
         // Production ordering is `after_proxy` (admission headers) →
         // `on_response_body` (reconcile). Re-apply so the final client-visible

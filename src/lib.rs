@@ -8569,6 +8569,18 @@ pub mod _test_support {
         .map(|plugin| plugin.with_metrics_registry_for_test(registry))
     }
 
+    /// Construct an AI rate limiter with an isolated metrics registry.
+    pub fn ai_rate_limiter_with_metrics_registry_for_test(
+        config: &serde_json::Value,
+        registry: std::sync::Arc<crate::plugins::prometheus_metrics::MetricsRegistry>,
+    ) -> Result<crate::plugins::ai_rate_limiter::AiRateLimiter, String> {
+        crate::plugins::ai_rate_limiter::AiRateLimiter::new(
+            config,
+            crate::plugins::PluginHttpClient::default(),
+        )
+        .map(|plugin| plugin.with_metrics_registry_for_test(registry))
+    }
+
     /// Construct a GraphQL plugin with an isolated metrics registry.
     pub fn graphql_with_metrics_registry_for_test(
         config: &serde_json::Value,
