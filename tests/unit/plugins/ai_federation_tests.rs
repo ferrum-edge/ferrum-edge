@@ -12844,7 +12844,7 @@ async fn known_shapes_stay_checked_for_openai_compatible_providers() {
 }
 
 /// `text_only_with_warning` drops the same parts from a buffered and from a
-/// streamed request, whatever their type or shape.
+/// streamed request, whatever their type.
 #[tokio::test]
 async fn text_only_provider_drops_the_same_parts_on_both_paths() {
     for part in [
