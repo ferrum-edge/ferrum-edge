@@ -640,15 +640,14 @@ async fn relabelled_json_document_is_collected_and_metered() {
 }
 
 /// A rule that corrects a document's label before this plugin gets it collected.
-/// Behind this plugin, a request that asked for a stream stays live, and the
-/// observer still leaves usage or a reason.
+/// Behind this plugin, a request that asked for a stream stays live: nothing
+/// parses the answer, and the reason says so.
 #[tokio::test]
-async fn document_labelled_json_by_a_header_rule_is_metered_or_labelled() {
+async fn document_labelled_json_by_a_later_rule_is_not_inspected() {
     let metrics = priced_streaming_plugin(json!({}));
     let rule = content_type_rule("application/json");
     let rule_first = vec![rule.clone(), metrics.clone() as Arc<dyn Plugin>];
     let rule_last = vec![metrics.clone() as Arc<dyn Plugin>, rule];
-    let indented = COMPLETION.replace(',', ",\n  ");
     for (label, ctx) in answered_contexts("text/plain") {
         assert_eq!(
             stream_decisions(&rule_first, &ctx, 200, Some("text/plain")),
@@ -660,30 +659,41 @@ async fn document_labelled_json_by_a_header_rule_is_metered_or_labelled() {
             [label != "ordinary"; 2],
             "{label}"
         );
-        if label == "ordinary" {
-            continue;
-        }
-        for (body, metered) in [(COMPLETION, true), (indented.as_str(), false)] {
-            let mut ctx = ctx.clone();
-            let forwarded = drive_token_stream(
-                &metrics,
+    }
+
+    for (coding, final_type) in [
+        ("identity", "application/json"),
+        ("gzip", "application/json"),
+        ("gzip", "text/event-stream"),
+    ] {
+        for (label, mut ctx) in stream_requesting_contexts() {
+            let origin_headers = HashMap::from([
+                ("content-type".to_string(), "text/plain".to_string()),
+                ("content-encoding".to_string(), coding.to_string()),
+            ]);
+            ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
                 &mut ctx,
                 200,
-                "application/json",
-                &[body.as_bytes()],
-                true,
-            )
-            .await
-            .expect("the usage observer attaches");
-            assert_eq!(forwarded.concat(), body.as_bytes(), "{label}");
-            if metered {
-                assert_usage_and_metrics(&ctx, "openai", Some(11), 7, Some(18), "0.000025");
-            } else {
-                assert_eq!(
-                    ctx.metadata["ai_unmetered_reason"], "stream_without_usage",
-                    "{label}"
-                );
-            }
+                &origin_headers,
+            );
+            assert!(
+                drive_token_stream(
+                    &metrics,
+                    &mut ctx,
+                    200,
+                    final_type,
+                    &[COMPLETION.as_bytes()],
+                    true,
+                )
+                .await
+                .is_none(),
+                "{label} {coding} {final_type}"
+            );
+            assert!(ctx.authoritative_ai_usage_export().is_none());
+            assert_eq!(
+                ctx.metadata["ai_unmetered_reason"], "stream_not_inspected",
+                "{label} {coding} {final_type}"
+            );
         }
     }
 }
@@ -712,13 +722,11 @@ fn error_answers_are_released_unless_retries_hold_them() {
     }
 }
 
-/// Gemini can frame its stream as one JSON array. `ai_stream_router` has
-/// committed to rewriting it into SSE, so the first frame is delivered before
-/// the last one arrives, and the usage is observed on the rewritten stream.
-#[tokio::test]
-async fn normalized_gemini_json_stream_stays_live_and_is_metered() {
+/// `ai_stream_router` with a Gemini provider, and a streaming request that it
+/// claimed.
+async fn claimed_gemini_stream(normalize: bool) -> (Arc<dyn Plugin>, RequestContext) {
     let router = AiStreamRouter::new(
-        &json!({"providers": [{
+        &json!({"normalize_response_stream": normalize, "providers": [{
             "name": "gemini",
             "provider_type": "google_gemini",
             "endpoint": "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent",
@@ -729,10 +737,6 @@ async fn normalized_gemini_json_stream_stays_live_and_is_metered() {
         PluginHttpClient::default(),
     )
     .unwrap();
-    let metrics = priced_streaming_plugin(json!({}));
-    let router: Arc<dyn Plugin> = Arc::new(router);
-    let plugins = vec![router.clone(), metrics.clone() as Arc<dyn Plugin>];
-
     let mut ctx = ctx_with_content_type("POST", "application/json");
     ctx.metadata.insert(
         "request_body".to_string(),
@@ -745,6 +749,62 @@ async fn normalized_gemini_json_stream_stays_live_and_is_metered() {
     );
     let mut request_headers = json_headers();
     assert_continue(router.before_proxy(&mut ctx, &mut request_headers).await);
+    (Arc::new(router), ctx)
+}
+
+/// Without normalization the client gets Gemini's own JSON array. It stays live
+/// like the rewritten stream, but no stream parser reads it.
+#[tokio::test]
+async fn native_gemini_json_stream_stays_live_and_is_labelled() {
+    let metrics = priced_streaming_plugin(json!({}));
+    let (router, mut ctx) = claimed_gemini_stream(false).await;
+    let plugins = vec![router.clone(), metrics.clone() as Arc<dyn Plugin>];
+    for content_type in ["application/json", "text/event-stream"] {
+        assert_eq!(
+            stream_decisions(&plugins, &ctx, 200, Some(content_type)),
+            [true; 2],
+            "{content_type}"
+        );
+    }
+    let opt_in = priced_streaming_plugin(json!({"buffer_streaming_responses": true}));
+    assert_eq!(
+        stream_decisions(
+            &[router, opt_in as Arc<dyn Plugin>],
+            &ctx,
+            200,
+            Some("application/json")
+        ),
+        [false; 2]
+    );
+
+    ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
+        &mut ctx,
+        200,
+        &json_headers(),
+    );
+    assert!(
+        drive_token_stream(
+            &metrics,
+            &mut ctx,
+            200,
+            "application/json",
+            &[br#"[{"candidates":[]}]"#.as_slice()],
+            true,
+        )
+        .await
+        .is_none()
+    );
+    assert_eq!(ctx.metadata["ai_unmetered_reason"], "stream_not_inspected");
+}
+
+/// Gemini can frame its stream as one JSON array. `ai_stream_router` has
+/// committed to rewriting it into SSE, so the first frame is delivered before
+/// the last one arrives, and the usage is observed on the rewritten stream.
+#[tokio::test]
+async fn normalized_gemini_json_stream_stays_live_and_is_metered() {
+    let metrics = priced_streaming_plugin(json!({}));
+    let (router, mut ctx) = claimed_gemini_stream(true).await;
+    let plugins = vec![router.clone(), metrics.clone() as Arc<dyn Plugin>];
     for content_type in ["application/json", "text/event-stream"] {
         assert_eq!(
             stream_decisions(&plugins, &ctx, 200, Some(content_type)),

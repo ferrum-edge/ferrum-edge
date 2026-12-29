@@ -8832,8 +8832,8 @@ impl RequestContext {
     ///
     /// Deliberately exposes NOTHING about the claim — not the owner, model,
     /// destination, TLS, DNS decision, query, or credential. Only its existence
-    /// and, through [`Self::provider_stream_is_normalized`], whether the claimed
-    /// provider's answer is rewritten.
+    /// and, through [`Self::is_claimed_provider_stream`], whether an answer is the
+    /// stream it asked for.
     ///
     /// Intentionally UNCLAIMED pass-through (the operator disabled fail-closed
     /// missing/unmatched-model behavior) is a different state with no claim, and
@@ -8843,18 +8843,18 @@ impl RequestContext {
         self.ai_stream_router_claim.is_some()
     }
 
-    /// Whether the claiming `ai_stream_router` instance rewrites this provider
-    /// response into an OpenAI event stream. `content_type` is the provider's
-    /// own label, which a JSON-framed Gemini stream shares with a document.
+    /// Whether this answer is the Anthropic or Gemini stream that
+    /// `ai_stream_router` claimed. `content_type` is the provider's own label,
+    /// which a JSON-framed Gemini stream shares with a document.
     #[inline]
-    pub(crate) fn provider_stream_is_normalized(
+    pub(crate) fn is_claimed_provider_stream(
         &self,
         response_status: u16,
         content_type: Option<&str>,
     ) -> bool {
         self.ai_stream_router_claim
             .as_deref()
-            .is_some_and(|claim| claim.normalizes_response(response_status, content_type))
+            .is_some_and(|claim| claim.is_provider_stream(response_status, content_type))
     }
 
     /// Publish the transport's proof that the complete request body is empty.
@@ -9791,6 +9791,12 @@ impl ResponseStreamCompletion {
         }
     }
 
+    fn has_handoffs(&self) -> bool {
+        self.handoffs
+            .lock()
+            .is_ok_and(|handoffs| !handoffs.is_empty())
+    }
+
     async fn wait(&self) {
         loop {
             if self.completed.load(std::sync::atomic::Ordering::Acquire) {
@@ -9941,7 +9947,7 @@ pub(crate) fn create_response_stream_inspector_for_enabled_plugins(
     let completion = Arc::new(ResponseStreamCompletion::new());
     // Factories receive `&RequestContext`, so publish the request-owned handoff
     // before invoking them. It is cleared again below when every factory
-    // declines the concrete response.
+    // declines the concrete response and none left a value for its terminal hook.
     ctx.response_stream_completion = Some(Arc::clone(&completion));
     let inspectors: Vec<_> = plugins
         .iter()
@@ -9955,7 +9961,12 @@ pub(crate) fn create_response_stream_inspector_for_enabled_plugins(
         }))
     } else {
         ctx.response_stream_id = None;
-        ctx.response_stream_completion = None;
+        if completion.has_handoffs() {
+            // No inspector will wake the terminal hooks.
+            completion.complete();
+        } else {
+            ctx.response_stream_completion = None;
+        }
         None
     }
 }

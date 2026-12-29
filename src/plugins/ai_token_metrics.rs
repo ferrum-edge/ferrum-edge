@@ -255,7 +255,7 @@ impl AiTokenMetrics {
     }
 
     /// The stream framing of a response, by its live or its origin label. A
-    /// provider stream that `ai_stream_router` rewrites counts as SSE: Gemini's
+    /// provider stream that `ai_stream_router` claimed counts as SSE: Gemini's
     /// JSON framing carries the same label as a document.
     fn stream_format(
         ctx: &RequestContext,
@@ -263,7 +263,7 @@ impl AiTokenMetrics {
         response_status: u16,
     ) -> Option<UsageStreamFormat> {
         let origin = Self::origin_content_type(ctx);
-        if ctx.provider_stream_is_normalized(response_status, origin.or(content_type)) {
+        if ctx.is_claimed_provider_stream(response_status, origin.or(content_type)) {
             return Some(UsageStreamFormat::Sse);
         }
         [content_type, origin]
@@ -846,8 +846,7 @@ impl Plugin for AiTokenMetrics {
     }
 
     /// The release does not wait for the label a later `after_proxy` hook may
-    /// write: relabelling does not bound a stream, and a document that only
-    /// then turns out to be JSON is still seen by the stream observer.
+    /// write: relabelling does not bound a stream.
     fn should_release_response_body_before_content_type_rewrite(
         &self,
         ctx: &RequestContext,
@@ -882,8 +881,9 @@ impl Plugin for AiTokenMetrics {
     /// bounded [`UsageStreamExtractor`] parses it, so live delivery is
     /// unaffected. Per-stream retention is one bounded parser carry plus a
     /// fixed-size accumulator, and the process-wide observer count is capped by
-    /// [`MAX_CONCURRENT_STREAM_OBSERVATIONS`]. A content-coded origin stream is
-    /// not a framing the parser can read and is left unobserved.
+    /// [`MAX_CONCURRENT_STREAM_OBSERVATIONS`]. A content-coded origin stream and
+    /// a JSON document are not framings the parser can read and are left
+    /// unobserved.
     fn response_stream_inspector(
         &self,
         ctx: &RequestContext,
@@ -894,28 +894,22 @@ impl Plugin for AiTokenMetrics {
             || ctx
                 .metadata
                 .contains_key(crate::proxy::SYNTHETIC_SHORT_CIRCUIT_METADATA_KEY)
-            || ctx
-                .metadata
-                .contains_key(crate::proxy::ORIGIN_ENCODED_RESPONSE_METADATA_KEY)
         {
             return None;
         }
-        let content_type = content_type?;
-        let format = match UsageStreamFormat::from_content_type(content_type) {
-            Some(format) => format,
-            // A header rule gave a live response the JSON label after the
-            // decision to stream it. Read as records, a one-line document is
-            // metered and any other one gets its unmetered reason.
-            None if is_json_content_type(content_type)
-                && Self::origin_content_type(ctx).is_none_or(|origin| {
-                    UsageStreamFormat::from_content_type(origin).is_none()
-                }) =>
-            {
-                UsageStreamFormat::JsonRecords
-            }
-            None => return None,
-        };
-        let handoff = ctx.response_stream_handoff()?;
+        let content_type = content_type.filter(|ct| names_meterable_representation(ct))?;
+        // Published before anything below declines: the terminal hook cannot see
+        // a label that a header rule wrote.
+        let shared = Arc::new(StreamUsageHandoff::default());
+        ctx.response_stream_handoff()?
+            .publish(self.stream_usage_handoff_key, Arc::clone(&shared));
+        if ctx
+            .metadata
+            .contains_key(crate::proxy::ORIGIN_ENCODED_RESPONSE_METADATA_KEY)
+        {
+            return None;
+        }
+        let format = UsageStreamFormat::from_content_type(content_type)?;
         let Some(permit) = StreamObservationPermit::acquire() else {
             let refused = STREAM_OBSERVATION_REFUSALS.fetch_add(1, Ordering::Relaxed);
             if refused.is_multiple_of(STREAM_OBSERVATION_REFUSAL_LOG_INTERVAL) {
@@ -928,8 +922,6 @@ impl Plugin for AiTokenMetrics {
             }
             return None;
         };
-        let shared = Arc::new(StreamUsageHandoff::default());
-        handoff.publish(self.stream_usage_handoff_key, Arc::clone(&shared));
         Some(Box::new(UsageObserver {
             extractor: UsageStreamExtractor::new(format, self.fixed_provider),
             shared,
@@ -957,15 +949,21 @@ impl Plugin for AiTokenMetrics {
         {
             return;
         }
-        let Some(shared) = captured else {
-            if Self::origin_content_type(ctx).is_some_and(names_meterable_representation) {
+        let accumulated = captured
+            .as_ref()
+            .and_then(|shared| match shared.usage.lock() {
+                Ok(usage) => usage.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            });
+        let Some(accumulated) = accumulated else {
+            // Without a handoff the final label names nothing to meter, or the
+            // transport drives no inspectors; the origin's label still counts.
+            if captured.is_some()
+                || Self::origin_content_type(ctx).is_some_and(names_meterable_representation)
+            {
                 self.record_unmetered(ctx, UNMETERED_STREAM_NOT_INSPECTED);
             }
             return;
-        };
-        let accumulated = match shared.usage.lock() {
-            Ok(usage) => usage.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
         };
         let usage = self.label_stream_usage(accumulated.token_usage());
         // A report that malformed categories invalidated is observed but
@@ -1221,11 +1219,12 @@ impl Drop for StreamObservationPermit {
 
 /// Usage captured by one stream observer, handed to
 /// [`Plugin::on_response_stream_terminated`] through the request-owned stream
-/// handoff. Locked only when the observer publishes at its end and when the
-/// terminal hook reads it — never per chunk.
+/// handoff; `None` when no observer read the response. Locked only when the
+/// observer publishes at its end and when the terminal hook reads it — never
+/// per chunk.
 #[derive(Debug, Default)]
 struct StreamUsageHandoff {
-    usage: std::sync::Mutex<UsageAccumulator>,
+    usage: std::sync::Mutex<Option<UsageAccumulator>>,
 }
 
 /// Pass-through stream inspector that extracts provider usage.
@@ -1244,7 +1243,7 @@ impl UsageObserver {
     /// Idempotent: `finish` only applies bytes already received.
     fn publish(&mut self) {
         self.extractor.finish();
-        let usage = self.extractor.usage().clone();
+        let usage = Some(self.extractor.usage().clone());
         match self.shared.usage.lock() {
             Ok(mut slot) => *slot = usage,
             Err(poisoned) => *poisoned.into_inner() = usage,
