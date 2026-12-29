@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use ferrum_edge::plugins::utils::metadata_redaction::BUILTIN_SAFE_METADATA_KEYS;
 use ferrum_edge::plugins::{
     BUILTIN_PLUGIN_PARITY_META, BUILTIN_PLUGIN_REGISTRATIONS, BuiltinPluginClassification,
     ProxyProtocol, builtin_plugin_parity_meta, create_plugin,
@@ -409,6 +410,84 @@ fn plugin_reference_phase_lines_match_parity_meta() {
             .find_map(reference_phase_cell)
             .unwrap_or_else(|| panic!("docs/plugins/{plugin}.md has no phase line"));
         assert_reference_phases(&format!("docs/plugins/{plugin}.md"), plugin, &phases);
+    }
+}
+
+const MCP_GATEWAY_SOURCE: &str = include_str!("../../../src/plugins/mcp_gateway.rs");
+
+fn mcp_gateway_guide() -> &'static str {
+    PLUGIN_GUIDES
+        .iter()
+        .find_map(|(plugin, guide)| (*plugin == "mcp_gateway").then_some(*guide))
+        .expect("mcp_gateway guide")
+}
+
+/// The text under `heading`, up to the next `## ` heading.
+fn guide_section<'a>(guide: &'a str, heading: &str) -> &'a str {
+    let (_, rest) = guide
+        .split_once(&format!("\n{heading}\n"))
+        .unwrap_or_else(|| panic!("mcp_gateway guide has no section {heading}"));
+    rest.split("\n## ").next().unwrap_or(rest)
+}
+
+#[test]
+fn mcp_gateway_guide_lists_every_json_rpc_code() {
+    let mut codes = BTreeSet::new();
+    for line in MCP_GATEWAY_SOURCE.lines() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        for (start, _) in line.match_indices("-32") {
+            let code: String = line[start + 1..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if code.len() == 5 {
+                codes.insert(format!("-{code}"));
+            }
+        }
+    }
+    assert!(
+        codes.contains("-32600") && codes.contains("-32014"),
+        "the source scan found no JSON-RPC codes: {codes:?}"
+    );
+
+    let section = guide_section(mcp_gateway_guide(), "## JSON-RPC errors");
+    for code in codes {
+        assert!(
+            section
+                .lines()
+                .any(|line| line.starts_with(&format!("| `{code}` |"))),
+            "docs/plugins/mcp_gateway.md does not list JSON-RPC code {code}"
+        );
+    }
+}
+
+#[test]
+fn mcp_gateway_guide_lists_every_transaction_metadata_key() {
+    // Routing state of the gateway itself. The guide names these by prefix.
+    let internal = |key: &str| {
+        key.starts_with("mcp.rewrite.")
+            || key.starts_with("mcp.response_rewrite.")
+            || key.starts_with("mcp.needs_")
+    };
+    let keys: BTreeSet<&str> = BUILTIN_SAFE_METADATA_KEYS
+        .iter()
+        .copied()
+        .filter(|key| key.starts_with("mcp.") && !internal(key))
+        // Allow-listed, but no code writes it.
+        .filter(|key| *key != "mcp.tool_name")
+        .collect();
+    assert!(!keys.is_empty(), "the allowlist has no mcp.* keys");
+
+    let section = guide_section(mcp_gateway_guide(), "## Transaction metadata");
+    for key in keys {
+        assert!(
+            section
+                .lines()
+                .any(|line| line.starts_with("| ") && line.contains(&format!("`{key}`"))),
+            "docs/plugins/mcp_gateway.md does not list transaction metadata key {key}"
+        );
     }
 }
 

@@ -124,7 +124,7 @@ config:
 | `validation.max_batch_bytes` | uint | `1048576` | Greater than 0; must be at least `max_batch_item_bytes`. |
 | `validation.max_batch_item_bytes` | uint | `262144` | Greater than 0; must not exceed `max_batch_bytes`. |
 | `validation.max_batch_response_bytes` | uint | `1048576` | Greater than 0. |
-| `observability.emit_metadata` | bool | `true` | Gates every `mcp.*` transaction metadata key — route and policy decisions, session hashes, protocol versions, and the `mcp.sse.*` delivery tokens included — except `mcp.bridge.upstream_status` / `mcp.bridge.gateway_error` (always recorded, since the client sees `200` either way) and the argument keys, which `log_argument_hash` / `log_raw_arguments` govern on their own. Client-supplied identifiers copied into it — `mcp.method`, `mcp.protocol_version`, `mcp.public_tool_name` / `mcp.item_name`, and `mcp.resource_uri` / `mcp.upstream_resource_uri` — are bounded at 1024 bytes: a longer value is recorded as its first 1024 bytes (cut at a UTF-8 boundary), `...sha256:`, and the hex SHA-256 of the complete value. |
+| `observability.emit_metadata` | bool | `true` | Gates every `mcp.*` transaction metadata key — route and policy decisions, session hashes, protocol versions, and the `mcp.sse.*` delivery tokens included — except `mcp.bridge.upstream_status` / `mcp.bridge.gateway_error` (always recorded, since the client sees `200` either way) and the argument keys, which `log_argument_hash` / `log_raw_arguments` govern on their own. Every key is listed under [Transaction metadata](#transaction-metadata). Client-supplied identifiers copied into it — `mcp.method`, `mcp.protocol_version`, `mcp.public_tool_name` / `mcp.item_name`, and `mcp.resource_uri` / `mcp.upstream_resource_uri` — are bounded at 1024 bytes: a longer value is recorded as its first 1024 bytes (cut at a UTF-8 boundary), `...sha256:`, and the hex SHA-256 of the complete value. |
 | `observability.log_argument_hash` | bool | `true` | Emits `mcp.arguments_hash`. Evaluated independently of `validation.validate_tool_arguments`. |
 | `observability.log_raw_arguments` | bool | `false` | Emits `mcp.arguments` verbatim up to 4096 bytes (a longer value is cut at a UTF-8 boundary and `mcp.arguments_truncated: "true"` is added) — arguments can carry secrets or PII. Also independent of `validation.validate_tool_arguments`. |
 | `servers.<id>.upstream_url` | string | — | **Required unless `openapi` is set** (exactly one of the two). `http://` or `https://`; credentials, query, and fragment are rejected, and literal-IP hosts are screened against the egress policy. |
@@ -355,6 +355,75 @@ In `aggregate_router` mode, only gateway-handled (synthetic) members are execute
 In `transparent_proxy` mode, every member is validated independently; when all members are valid MCP request/notification envelopes the original batch body continues unmodified to the single upstream through the normal proxy/plugin chain. Because the forwarded body is the whole batch rather than any one member, member-scoped `mcp.*` observability is cleared before that forward too: the request is described by `mcp.batch`/`mcp.batch_size`, not by whichever member happened to be validated last. Transparent mode mediates no gateway session state, so `initialize` members are forwarded like any other member. If any member is invalid, forwarding a partially rewritten batch is impossible, so the gateway returns a synthetic per-item error array (invalid members get Invalid Request; valid siblings get a bounded not-forwarded error) and does not dial upstream. Changing these limits on reload/update reconstructs admission; deleting or disabling the plugin removes batch handling with the instance.
 
 **Response reverse mapping.** For routed `resources/read`, `tools/call`, and `prompts/get` requests, buffered JSON-RPC results use the same per-session catalog bindings as request routing to map upstream resource URIs back to public `mcp://{server}/...` URIs. This covers `resources/read` `contents[].uri`, tool-result `resource_link` items, embedded resource content, and resource content returned by prompts. Tool/prompt routing also loads resource-template bindings for the selected resource-exposing upstream on first use so dynamic resource links can be routed back through the gateway without unrelated or tool-only servers delaying the call. Template expansion preserves upstream percent escapes and percent-encodes non-URI bytes when it constructs the public URI, so reserved-operator templates round-trip without decoding an encoded slash or emitting an invalid link. Exact `resources/read` echoes use the request-private routed binding even if the shared catalog refreshes or the session is removed while the request is in flight; catalog-derived tool/prompt mappings still pass through unchanged on version drift. Unknown or ambiguous bindings and malformed JSON also pass through unchanged. Routed calls strip `Accept-Encoding` only when the selected server can return exposed resource bindings that require reverse mapping, or when `validation.validate_tool_results` validates the called tool's result; other tool/prompt-only configurations keep response streaming and content negotiation unchanged. Only origin-identity JSON with a known original `Content-Length` at or below `validation.max_upstream_response_bytes` (default 4 MiB) is eligible for rewriting, even if another policy already buffered the response; origin-encoded, unknown-length, or larger responses are released unchanged. Gateway response compression remains compatible: the rewrite runs over the identity body before the selected gateway encoding is applied. Origin validators and integrity hashes are removed only after a URI rewrite changes the upstream-native body, so unchanged responses retain valid cache metadata. Internal response-rewrite bookkeeping is excluded from transaction metadata even when MCP metadata emission is enabled. `text/event-stream` responses are never buffered or rewritten, including when retries are configured: once headers arrive, the MCP plugin opts SSE out of retry buffering if no other active body plugin needs it.
+
+## JSON-RPC errors
+
+The gateway answers with these codes. The HTTP status is `200` unless the table says otherwise. Errors that an upstream server returns are forwarded unchanged and may use the same codes with another meaning; an error whose `error.data.gateway` is `mcp_gateway` comes from the gateway, but not every gateway error carries that member.
+
+| Code | Message | When |
+| --- | --- | --- |
+| `-32600` | `Invalid MCP JSON-RPC request`, `Invalid Request`, or a message that names the cause | The body is not a valid MCP JSON-RPC message or batch, or a limit was exceeded. HTTP `400` for an unsupported `MCP-Protocol-Version` and for a missing session header; HTTP `404` for a path below `endpoint.path` that is not an endpoint. |
+| `-32601` | `MCP method not found` | The gateway does not handle the method and `capabilities.passthrough_unknown_methods` is `false`. |
+| `-32602` | `Invalid MCP tool call params`, `Invalid MCP prompt params`, `Invalid MCP resource params`, `Invalid MCP tool arguments`, or `OpenAPI bridge path arguments resolve inside the MCP endpoint scope` | The parameters are malformed, the arguments do not match the tool's `inputSchema`, or an OpenAPI bridge call cannot be built from them. |
+| `-32603` | `Invalid upstream MCP response`, `OpenAPI bridge operation path is outside this proxy's route`, `MCP response serialization failed`, or `Internal MCP gateway error` | The upstream answer cannot be passed on safely, the bridged operation lies outside the proxy's route, or the gateway failed internally. |
+| `-32001` | `MCP tool call denied by gateway policy`, `MCP prompt request denied by gateway policy`, or `MCP resource read denied by gateway policy` | Policy, a per-consumer grant, or a discovery gate refused the item. With per-consumer tool grants, an unknown tool gets this answer too. |
+| `-32002` | `Unknown upstream MCP server` or `Unknown OpenAPI bridge operation` | The catalog entry or passthrough method has no usable server. This is not MCP's "resource not found", which the gateway reports as `-32007`. |
+| `-32003` | `Unknown MCP tool` | The tool is not in the session's catalog, or the proxy's `allowed_methods` excludes the bridged method. |
+| `-32004` | `MCP session not found` | A batch member names an unknown or expired session. A single request gets HTTP `404` instead. |
+| `-32005` | `Upstream MCP session unavailable` | The gateway could not initialize the upstream session that the request needs. The reason is in the gateway log. |
+| `-32006` | `MCP catalog unavailable` or `MCP resource template catalog unavailable` | The list requests failed and there is no earlier catalog to serve. The reason is in the gateway log. |
+| `-32007` | `Unknown MCP resource` | No catalog resource or resource template matches the URI. |
+| `-32008` | `Unknown MCP prompt` | The prompt is not in the session's catalog. |
+| `-32009` | `Aggregate JSON-RPC batch member requires singleton upstream routing` or `Aggregate JSON-RPC batch requires singleton upstream routing` | A batch in `aggregate_router` mode contains a message that must go to an upstream. Send it as a single request. |
+| `-32010` | `MCP initialize must be a singleton request, not a JSON-RPC batch member` or `MCP session lifecycle is not supported inside a JSON-RPC batch` | A batch contains `initialize` or another session operation. |
+| `-32011` | `JSON-RPC batch notification member could not be processed` | A notification in a batch failed. |
+| `-32012` | `Invalid MCP tool result` | `validation.validate_tool_results` refused the upstream's tool result. |
+| `-32013` | `MCP session capacity unavailable` | The gateway cannot open another session for this `initialize`. |
+| `-32014` | `MCP request changed after gateway admission` | A later plugin changed a request that the gateway had already admitted. |
+
+`-32015` on the same route comes from `rate_limiting` with `mcp_tool_calls`, not from this plugin.
+
+## Transaction metadata
+
+The gateway adds these keys to the transaction metadata. All values are strings. A key is present only when it applies to the request, and `observability.emit_metadata` turns off all of them except where the table says otherwise.
+
+| Key | Value |
+| --- | --- |
+| `mcp.enabled` | `true` for every request in the scope of `endpoint.path`. |
+| `mcp.mode` | `transparent_proxy` or `aggregate_router`. |
+| `mcp.jsonrpc` | The JSON-RPC version of the message, `2.0`. |
+| `mcp.message.kind` | `request`, `notification`, `response`, or `error_response`. |
+| `mcp.method` | The JSON-RPC method. |
+| `mcp.protocol_version` | The `MCP-Protocol-Version` header, or `params.protocolVersion` when the header is absent. |
+| `mcp.protocol_version_negotiated` | The version the gateway chose because the client asked for an unsupported one in `initialize`. |
+| `mcp.session.downstream` | Hex SHA-256 of the client's session id. |
+| `mcp.server_id` | The `servers` key of the selected server. |
+| `mcp.item_type` | `tool`, `prompt`, or `resource`. |
+| `mcp.item_name`, `mcp.public_tool_name` | The public tool name of a `tools/call`. Both keys carry the same value. |
+| `mcp.upstream_tool_name` | The tool's name on its upstream server. |
+| `mcp.prompt_name`, `mcp.upstream_prompt_name` | The public and the upstream name of a routed `prompts/get`. |
+| `mcp.resource_uri`, `mcp.upstream_resource_uri` | The public and the upstream URI of a routed `resources/read`. |
+| `mcp.arguments_hash` | Hash of the `tools/call` arguments. Governed by `observability.log_argument_hash` only. |
+| `mcp.arguments`, `mcp.arguments_truncated` | The arguments, and `true` when they were cut. Governed by `observability.log_raw_arguments` only. |
+| `mcp.input_schema_hash` | Hash of the called tool's schema. |
+| `mcp.schema_validation` | Argument validation: `skipped`, `pass`, or `fail`. |
+| `mcp.result_schema_validation` | Result validation: `pass` or `fail`. |
+| `mcp.policy_decision` | `not_applicable`, `allow`, `deny`, `hide`, `deny_group`, `deny_no_consumer`, `method_not_allowed` (the proxy's `allowed_methods` excludes the bridged method), or `hidden_schema_changed` (the tool's schema changed while the call was in progress). |
+| `mcp.route_decision` | `not_applicable`, `forward` (sent to a server), `synthetic_response` (answered by the gateway), `deny`, `sse_listener`, `sse_post_stream`, or `sse_cancelled`. |
+| `mcp.catalog_hit` | `true` or `false`: whether the called tool is in the catalog. |
+| `mcp.catalog_version` | On a list answer, the revision of the session's catalog. It increases when the catalog changes. |
+| `mcp.catalog_degraded` | Comma-separated `server:family` pairs whose last refresh failed. The family is `tools`, `prompts`, `resources`, or `resource_templates`. |
+| `mcp.admission_violation` | A fixed token that names what changed when a request is refused with `-32014`. |
+| `mcp.batch`, `mcp.batch_size` | `true` and the number of members for a JSON-RPC batch. |
+| `mcp.bridge.operation` | `METHOD /path/{template}` of a bridged call. |
+| `mcp.bridge.upstream_status`, `mcp.bridge.gateway_error` | The backend's HTTP status, and the failure class of a failed bridged call. Always recorded. |
+| `mcp.sse.stream` | `open` when the request may be answered on an event stream. |
+| `mcp.sse.delivery` | `post_stream`, `inline`, `suppressed` (the client cancelled), or `refused` (the upstream answer was discarded). |
+| `mcp.sse.error` | A fixed token that names why an event-stream operation failed. |
+| `mcp.sse.cancel` | `cancelled`, or a fixed token that names why a cancellation had no effect. |
+| `mcp.sse.resume_requested` | `true` when the client sent `Last-Event-ID`. |
+
+Keys that begin with `mcp.rewrite.`, `mcp.response_rewrite.`, or `mcp.needs_` are internal to the gateway. Do not build alerts or reports on them.
 
 ## Recommended plugin stack for an agent-facing MCP endpoint
 
