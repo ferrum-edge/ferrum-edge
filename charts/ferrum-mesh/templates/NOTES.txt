@@ -38,6 +38,15 @@ Injector webhook is enabled (failurePolicy={{ .Values.injector.failurePolicy }})
 {{- end }}
 {{- end }}
 
+{{- $nodeAgentProxyMode := replace "-" "_" (lower (toString .Values.nodeAgent.proxyMode)) }}
+{{- if and .Values.nodeAgent.enabled (eq $nodeAgentProxyMode "node_waypoint") (not .Values.nodeAgent.trustedKubeletProbeSourceIps) }}
+
+WARNING: nodeAgent.trustedKubeletProbeSourceIps is empty. With
+nodeAgent.proxyMode=node_waypoint the node-agent refuses to start until it names
+the node address used to reach local pods (CNI-specific, for example the CNI
+bridge gateway). See docs/node_agent.md.
+{{- end }}
+
 {{- $obs := .Values.observability | default dict }}
 {{- $dash := $obs.dashboards | default dict }}
 {{- $exporter := ($obs.metrics | default dict).meshExporter | default dict }}

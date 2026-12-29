@@ -491,6 +491,10 @@ spec:
               value: "ebpf"
             - name: FERRUM_NODE_AGENT_PROXY_MODE
               value: "node_waypoint"
+            # Required in this mode (nodeAgent.trustedKubeletProbeSourceIps):
+            # the agent refuses to start without a node source address.
+            - name: FERRUM_NODE_AGENT_NODE_IPS
+              value: "<node addresses used to reach local pods>"
             - name: FERRUM_NODE_AGENT_NODE_NAME
               valueFrom:
                 fieldRef:
@@ -510,6 +514,8 @@ spec:
 
 Notes:
 
+- `FERRUM_NODE_AGENT_NODE_IPS` depends on the CNI and is never detected. See
+  [node_agent.md → Trusted node source address](node_agent.md#trusted-node-source-address).
 - `readOnlyRootFilesystem: true` requires an emptyDir at `/tmp` because
   Rust's `tokio` and `tracing-subscriber` may open temporary files there.
   The chart provisions this automatically when `nodeAgent.security.readOnlyRootFilesystem`

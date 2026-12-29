@@ -5473,6 +5473,10 @@ nodeAgent:
     tag: ""
   captureMode: ebpf
   proxyMode: node_waypoint
+  # Required with proxyMode=node_waypoint, and never detected: the addresses the
+  # nodes use to reach their local pods, comma-separated, for every address
+  # family of the pods.
+  trustedKubeletProbeSourceIps: "<node addresses used to reach local pods>"
   fallbackMode: fail      # "iptables" is deprecated: it only removes stale host rules, then refuses
   resources:
     limits:
@@ -5490,6 +5494,8 @@ ambient:
   env:
     FERRUM_MESH_TOPOLOGY: node_waypoint
 ```
+
+With an empty `trustedKubeletProbeSourceIps` the node-agent refuses to start in NodeWaypoint mode. The address depends on the CNI, for example its bridge gateway on the node, and may differ from the node's `status.hostIP`. See `FERRUM_NODE_AGENT_NODE_IPS` in [configuration.md](configuration.md) and the [trusted node source address](node_agent.md#trusted-node-source-address) section.
 
 Required Linux capabilities: `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON` (kernel >= 5.8), `CAP_SYS_ADMIN` only for kernel-backcompat on 5.7.x (`nodeAgent.security.dropCapSysAdmin=false`; no proxy mode adds it, since veth resolution never enters pod network namespaces). Required volume mounts: `/sys/fs/bpf` (bpffs), `/sys/fs/cgroup` (cgroup v2, read-only). Required host access: `hostNetwork: true`; the node agent takes no `hostPID` (the NodeWaypoint ambient proxy keeps its own). See [`docs/node_agent_security.md`](node_agent_security.md) for the full security posture, including seccomp / AppArmor profiles and the kernel API each capability grants.
 

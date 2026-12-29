@@ -1881,6 +1881,8 @@ order ahead of it (verified only by the rule-shape unit tests). The attach point
 remains operator-supplied; the node-agent proves that exact set or withholds
 readiness, but deliberately does not auto-select or rewrite it.
 
+#### Trusted node source address
+
 Because the relay dials backend pods from a node-local source address, at least
 one trusted node source IP (`FERRUM_NODE_AGENT_NODE_IP` /
 `FERRUM_NODE_AGENT_NODE_IPS`, surfaced as `FERRUM_NODE_IPS` / `FERRUM_NODE_IPS6`)

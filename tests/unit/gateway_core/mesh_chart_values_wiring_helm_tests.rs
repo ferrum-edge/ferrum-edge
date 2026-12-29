@@ -246,6 +246,39 @@ fn node_waypoint_node_agent_gets_the_ambient_outbound_listen_address() {
     );
 }
 
+/// The node-agent refuses to start in NodeWaypoint mode without a trusted node
+/// source address, and the chart cannot derive one, so the install notes must
+/// say that the value is missing.
+#[test]
+fn notes_warn_when_node_waypoint_has_no_trusted_node_source_address() {
+    let notes = read_chart("templates/NOTES.txt");
+    let start = notes
+        .find(
+            "{{- if and .Values.nodeAgent.enabled (eq $nodeAgentProxyMode \"node_waypoint\") \
+             (not .Values.nodeAgent.trustedKubeletProbeSourceIps) }}",
+        )
+        .expect("NOTES.txt must check for the missing NodeWaypoint node source address");
+    let warning = &notes[start..];
+    let warning = &warning[..warning
+        .find("{{- end }}")
+        .expect("the NOTES.txt check must be closed")];
+    assert!(
+        warning.contains("WARNING:")
+            && warning.contains("nodeAgent.trustedKubeletProbeSourceIps")
+            && warning.contains("refuses to start"),
+        "the warning must name the value and the effect of leaving it empty"
+    );
+
+    let node_agent = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/modes/node_agent.rs"),
+    )
+    .expect("read src/modes/node_agent.rs");
+    assert!(
+        node_agent.contains("requires at least one trusted node"),
+        "the warning mirrors the node-agent startup refusal"
+    );
+}
+
 /// The control plane refuses a non-loopback plaintext CP gRPC bind at boot
 /// (`EnvConfig::validate_cp_dp_grpc_transport_security`), so the chart fails the
 /// render instead, accepting the same three escapes the runtime accepts
