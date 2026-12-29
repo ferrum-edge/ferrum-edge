@@ -3727,6 +3727,28 @@ where
     }
 }
 
+/// Await a plain response relay, whose HEADERS are committed, under the
+/// gRPC-Web RPC deadline; `Err` is an expiry.
+///
+/// The matched route's bounds are folded into this deadline, so the relay does
+/// not know it, and a relay that is polled once more at the expiry could still
+/// send what it held. The wait therefore checks the clock before every poll. An
+/// authorization lifetime that ends no later is left to the relay, which races
+/// all its waits against it, resets the stream, and records the termination.
+async fn await_relay_before_rpc_deadline<F>(
+    rpc_deadline_at: Option<tokio::time::Instant>,
+    auth_plan: Option<crate::proxy::auth_lifetime::StreamAuthDeadline>,
+    relay: F,
+) -> Result<F::Output, ()>
+where
+    F: std::future::Future,
+{
+    let deadline = rpc_deadline_at.filter(|at| auth_plan.is_none_or(|plan| *at < plan.at));
+    let timer = None;
+    tokio::pin!(timer, relay);
+    crate::http3::stream_util::await_before_deadline(deadline, timer, relay).await
+}
+
 type PlainDispatchResult = Result<CrossProtocolOutcome, anyhow::Error>;
 type BoxedPlainDispatchFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = PlainDispatchResult> + Send + 'a>>;
@@ -7792,7 +7814,13 @@ where
         }
     };
     let (bytes_streamed, body_completed, client_disconnected, body_error_class, auth_termination) =
-        match crate::plugins::await_grpc_deadline(grpc_web_deadline_at, stream_response).await {
+        match await_relay_before_rpc_deadline(
+            grpc_web_deadline_at,
+            auth_deadline_plan,
+            stream_response,
+        )
+        .await
+        {
             Ok(result) => result,
             Err(()) => {
                 record_plain_grpc_web_client_deadline(
@@ -19136,7 +19164,8 @@ mod tests {
 
         use super::pool_client_failure_terminal::{ClientStream, H3Exchange, h3_exchange};
         use crate::http3::cross_protocol::{
-            send_response_headers, stream_inspected_reqwest_response,
+            await_relay_before_rpc_deadline, send_response_headers,
+            stream_inspected_reqwest_response,
         };
         use crate::plugins::{ResponseStreamAction as Action, ResponseStreamInspector};
         use crate::proxy::auth_lifetime::{
@@ -19376,6 +19405,42 @@ mod tests {
             assert_eq!(end.auth_termination, None);
             assert_eq!(end.latched, None);
             assert!(!end.route_deadline_cut);
+        }
+
+        /// A pass-through gRPC-Web relay that becomes ready together with its RPC
+        /// deadline is not polled again, so it cannot send what it held. An
+        /// authorization lifetime that ends no later belongs to the relay.
+        #[tokio::test(start_paused = true)]
+        async fn a_relay_that_is_ready_at_the_rpc_deadline_is_not_resumed() {
+            for (rpc_after, auth_after, resumed) in [
+                (Some(1), None, false),
+                (Some(1), Some(5), false),
+                (Some(1), Some(1), true),
+                (Some(5), Some(1), true),
+                (None, None, true),
+            ] {
+                let started = Instant::now();
+                let after = |seconds| started + Duration::from_secs(seconds);
+                let relay = async {
+                    tokio::time::sleep_until(after(1)).await;
+                    "sent"
+                };
+                let outcome = await_relay_before_rpc_deadline(
+                    rpc_after.map(after),
+                    auth_after.map(|seconds| StreamAuthDeadline {
+                        at: after(seconds),
+                        termination: StreamAuthTermination::CredentialExpired,
+                    }),
+                    relay,
+                )
+                .await;
+                assert_eq!(
+                    outcome,
+                    if resumed { Ok("sent") } else { Err(()) },
+                    "RPC deadline {rpc_after:?}, authorization {auth_after:?}"
+                );
+                assert_eq!(started.elapsed(), Duration::from_secs(1));
+            }
         }
     }
 }

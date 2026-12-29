@@ -48,7 +48,7 @@ use serde_json::{Value, json};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -781,6 +781,80 @@ async fn an_elapsed_deadline_never_starts_an_inspection() {
     }
 }
 
+/// A wake of the work's own, such as flow-control credit or a granted provider
+/// permit, can arrive after the deadline and before the timer fires. The clock
+/// decides then: the work is not polled again.
+#[tokio::test]
+async fn work_that_wakes_after_the_deadline_is_not_resumed() {
+    let expired = StreamAuthTermination::CredentialExpired;
+    for (authorization, cut) in [
+        (true, H3BoundedWait::AuthorizationExpired(expired)),
+        (false, H3BoundedWait::RouteDeadlineExceeded),
+    ] {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let plan = authorization.then_some(StreamAuthDeadline {
+            at: deadline,
+            termination: expired,
+        });
+        let route_sleep = (!authorization).then(|| tokio::time::sleep_until(deadline));
+        tokio::pin!(route_sleep);
+        let latch = StreamAuthTerminationLatch::default();
+        let mut polls = 0;
+        let work = std::future::poll_fn(|_cx| {
+            polls += 1;
+            if polls == 1 {
+                Poll::Pending
+            } else {
+                Poll::Ready("released")
+            }
+        });
+        let mut wait = Box::pin(await_within_stream_deadlines_for_test(
+            plan,
+            route_sleep.as_mut(),
+            &latch,
+            work,
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+
+        // Blocks the runtime's only thread, so the clock passes the deadline
+        // while the timer has not fired.
+        std::thread::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(5),
+        );
+        let outcome = wait.as_mut().poll(&mut cx);
+        drop(wait);
+
+        assert_eq!(outcome, Poll::Ready(cut));
+        assert_eq!(polls, 1, "the work must not be resumed");
+        assert_eq!(latch.observed(), authorization.then_some(expired));
+    }
+}
+
+/// Most writes and inspections are ready at their first poll, so they arm no
+/// timer. Creating a Tokio timer outside a runtime panics, which is what this
+/// test would do.
+#[test]
+fn work_that_is_ready_at_once_arms_no_timer() {
+    let plan = StreamAuthDeadline {
+        at: Instant::now() + Duration::from_secs(60),
+        termination: StreamAuthTermination::CredentialExpired,
+    };
+    let route_sleep = None;
+    tokio::pin!(route_sleep);
+    let latch = StreamAuthTerminationLatch::default();
+    let mut wait = Box::pin(await_within_stream_deadlines_for_test(
+        Some(plan),
+        route_sleep.as_mut(),
+        &latch,
+        std::future::ready("released"),
+    ));
+    assert_eq!(
+        wait.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+        Poll::Ready(H3BoundedWait::Finished("released"))
+    );
+}
+
 /// A native route cut resets with `H3_REQUEST_CANCELLED` BEFORE
 /// `abort_committed()`: the first reset code is the one on the wire, so the
 /// committed guard's own reset would otherwise replace the route cut's code.
@@ -1320,6 +1394,12 @@ fn native_http3_plain_bridge_resets_after_a_cut_grpc_web_body_write() {
         dispatch.matches("&mut response_write_in_flight,").count(),
         2,
         "both streaming relays report an in-flight write"
+    );
+    // `timeout_at` would poll the relay once more at the expiry, and the relay
+    // could then send what it held.
+    assert!(
+        dispatch.contains("match await_relay_before_rpc_deadline(\n"),
+        "the streaming relays must not be resumed once the RPC deadline has passed"
     );
 
     let bridge = include_str!("../../../src/http3/cross_protocol.rs");
