@@ -12494,7 +12494,7 @@ components:
           description: |
             Terminate encryption on the gateway side for incoming connections.
             For TCP: uses the gateway's TLS certificate.
-            For UDP: uses DTLS with ECDSA P-256 or Ed25519 certificates
+            For UDP: uses DTLS with ECDSA P-256 or P-384 certificates
             (configured via FERRUM_DTLS_CERT_PATH/FERRUM_DTLS_KEY_PATH env vars).
         passthrough:
           type: boolean
