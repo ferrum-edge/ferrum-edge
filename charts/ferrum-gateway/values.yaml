@@ -146,8 +146,9 @@ ports:
 # Stream (raw TCP/UDP) proxy listeners. Ferrum binds these from its config
 # (`listen_port`); Kubernetes only routes to them if the matching container and
 # Service ports exist. Declare each here. `service: true` publishes the port on
-# the proxy Service. networkPolicy.enabled=true opens every port declared here,
-# published or not.
+# the proxy Service and opens it in the chart's NetworkPolicy. When
+# networkPolicy.enabled=true and a port has no `service: true`, that policy blocks
+# it: allow the port with your own NetworkPolicy.
 # Each containerPort must differ from the chart's own ports (ports.proxyHttp,
 # ports.proxyHttps, ports.adminHttp, ports.adminHttps and, in cp mode,
 # ports.cpGrpc), for TCP and UDP alike: the gateway reserves those numbers for
@@ -768,14 +769,17 @@ metrics:
     sidecarLabel: grafana_dashboard
     sidecarLabelValue: "1"
 
-# Optional NetworkPolicy. Default off. When enabled, proxy and stream listener
-# ports stay reachable from any source while admin HTTP/HTTPS and CP gRPC ingress
-# are limited to the configured selectors — pair with admin.allowInsecureHttp or
-# grpc.allowPlaintext when using non-loopback plaintext binds.
+# Optional NetworkPolicy. Default off. When enabled, the proxy ports and the
+# streamPorts entries with `service: true` stay reachable from any source while
+# admin HTTP/HTTPS and CP gRPC ingress are limited to the configured selectors —
+# pair with admin.allowInsecureHttp or grpc.allowPlaintext when using
+# non-loopback plaintext binds.
 networkPolicy:
-  # Renders an Ingress-only NetworkPolicy selecting this release's pods. Proxy and
-  # stream ports stay open to all sources; the admin ports and CP gRPC are
-  # reachable only from the peers named below.
+  # Renders an Ingress-only NetworkPolicy selecting this release's pods. Proxy
+  # ports and streamPorts entries with `service: true` stay open to all sources;
+  # the admin ports and CP gRPC are reachable only from the peers named below. A
+  # streamPorts entry without `service: true` is blocked: allow it with your own
+  # NetworkPolicy.
   #
   # FAIL-CLOSED: if BOTH selector lists are empty, no restricted ingress rule is
   # emitted at all, so the admin ports and CP gRPC are denied to every in-cluster

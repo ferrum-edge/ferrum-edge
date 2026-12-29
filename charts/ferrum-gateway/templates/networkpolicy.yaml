@@ -23,10 +23,9 @@
 {{/* A control plane runs no proxy, so it binds no stream listener either
      (issue #7787): streamPorts are not opened in cp mode. */}}
 {{- $streamPorts := ternary list (.Values.streamPorts | default list) (eq .Values.mode "cp") -}}
-{{/* Every declared stream port is opened, published on the proxy Service or not:
-     `service: false` marks a listener reached through another Service, a load
-     balancer or the pod IP, and this policy would cut that traffic off. */}}
-{{- $hasOpen := or $hasProxyHttp $hasProxyHttps (gt (len $streamPorts) 0) -}}
+{{- $hasStreamSvc := false -}}
+{{- range $streamPorts -}}{{- if .service -}}{{- $hasStreamSvc = true -}}{{- end -}}{{- end -}}
+{{- $hasOpen := or $hasProxyHttp $hasProxyHttps $hasStreamSvc -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -56,8 +55,10 @@ spec:
         {{- end }}
         {{- end }}
         {{- range $streamPorts }}
+        {{- if .service }}
         - protocol: {{ .protocol | default "TCP" }}
           port: {{ .containerPort }}
+        {{- end }}
         {{- end }}
     {{- end }}
     {{- if $hasRestricted }}

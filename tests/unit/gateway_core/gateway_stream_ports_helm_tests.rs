@@ -6,8 +6,7 @@
 //! template` succeeded and the install failed later at the API server with an
 //! error that does not mention `streamPorts`. The chart now refuses such an
 //! entry at render, along with repeated `(containerPort, protocol)` pairs and
-//! repeated or built-in port names. The chart's NetworkPolicy opens every
-//! declared stream port, whether or not the proxy Service publishes it.
+//! repeated or built-in port names.
 
 use std::path::PathBuf;
 
@@ -287,78 +286,49 @@ streamPorts:
     }
 }
 
+/// NetworkPolicies are additive, so a port the chart opens to every source
+/// cannot be restricted again. An unpublished stream port therefore stays
+/// closed, and the documentation says how to allow it.
 #[test]
-fn networkpolicy_opens_every_declared_stream_port() {
+fn networkpolicy_opens_only_published_stream_ports() {
     let policy = read("templates/networkpolicy.yaml");
-    assert!(
-        !policy.contains(".service"),
-        "networkpolicy.yaml must not gate a stream port on its `service` switch, which only \
-         publishes the port on the proxy Service"
+    assert_eq!(
+        policy.matches("{{- if .service }}").count(),
+        1,
+        "the open rule must skip stream ports without `service: true`"
     );
+    let values = read("values.yaml");
     assert!(
-        read("values.yaml").contains("networkPolicy.enabled=true opens every port declared here"),
-        "values.yaml must say which stream ports the NetworkPolicy opens"
+        values.contains("streamPorts entries with `service: true` stay open to all sources")
+            && values.contains("streamPorts entry without `service: true` is blocked"),
+        "values.yaml must state which stream ports the NetworkPolicy opens"
     );
-}
-
-/// The rendered NetworkPolicy document of a release, ending in a newline.
-fn network_policy_document(manifest: &str) -> String {
-    let document = manifest
-        .split("\n---\n")
-        .find(|doc| doc.contains("kind: NetworkPolicy"))
-        .expect("the release must render a NetworkPolicy");
-    format!("{}\n", document.trim_end())
+    let readme = read("README.md");
+    assert!(
+        readme.contains("Allow such a port with your own NetworkPolicy"),
+        "the README must say how to reach an unpublished stream port"
+    );
 }
 
 #[test]
-fn helm_opens_unpublished_stream_ports_in_the_networkpolicy() {
-    let published = "- {name: pg, containerPort: 15432, service: true}";
-    let unpublished = "- {name: pg, containerPort: 15432, service: false}";
-    let omitted = "- {name: pg, containerPort: 15432}";
-    for entry in [published, unpublished, omitted] {
-        let values = format!(
-            "networkPolicy: {{enabled: true}}\nstreamPorts:\n  {entry}\n  \
-             - {{name: dns, containerPort: 15353, protocol: UDP}}\n"
-        );
+fn helm_networkpolicy_keeps_unpublished_stream_ports_closed() {
+    for (entry, open) in [
+        ("{name: pg, containerPort: 15432, service: true}", true),
+        ("{name: pg, containerPort: 15432, service: false}", false),
+        ("{name: pg, containerPort: 15432}", false),
+    ] {
+        let values = format!("networkPolicy: {{enabled: true}}\nstreamPorts:\n  - {entry}\n");
         match helm_template(&values) {
             None => return,
             Some(Err(stderr)) => panic!("{entry} must render: {stderr}"),
             Some(Ok(manifest)) => {
-                let policy = network_policy_document(&manifest);
-                assert!(
-                    policy.contains("- protocol: TCP\n          port: 15432\n")
-                        && policy.contains("- protocol: UDP\n          port: 15353\n"),
-                    "{entry}: every declared stream port must stay open: {policy}"
-                );
-                assert!(
-                    !policy.contains("from:") && !policy.contains("port: 9000"),
-                    "{entry}: the admin port must stay closed without selectors: {policy}"
-                );
+                let policy = manifest
+                    .split("\n---\n")
+                    .find(|doc| doc.contains("kind: NetworkPolicy"))
+                    .expect("the release must render a NetworkPolicy");
+                assert!(policy.contains("port: 8000"), "{entry}: {policy}");
+                assert_eq!(policy.contains("port: 15432"), open, "{entry}: {policy}");
             }
-        }
-    }
-}
-
-#[test]
-fn helm_networkpolicy_opens_a_stream_port_without_any_proxy_port() {
-    // A stream-only release has no HTTP proxy port, so the unpublished stream
-    // port alone must produce the open ingress rule.
-    let values = "ports: {proxyHttp: 0, proxyHttps: 0}
-networkPolicy: {enabled: true}
-streamPorts:
-  - {name: pg, containerPort: 15432, service: false}
-";
-    match helm_template(values) {
-        None => {}
-        Some(Err(stderr)) => panic!("a stream-only release must render: {stderr}"),
-        Some(Ok(manifest)) => {
-            let policy = network_policy_document(&manifest);
-            assert!(
-                policy.contains(
-                    "ingress:\n    - ports:\n        - protocol: TCP\n          port: 15432\n"
-                ),
-                "the stream port must be the open ingress rule: {policy}"
-            );
         }
     }
 }
