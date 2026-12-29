@@ -15,16 +15,16 @@ pub(crate) struct ConsumerIndexInner {
     identity_index: HashMap<String, Option<Arc<Consumer>>>,
     /// Namespace-scoped identity index for HMAC authentication. HMAC secrets
     /// may be reused across namespaces, so the verifier must never resolve a
-    /// signed identity through the process-global JWT/JWKS identity map.
+    /// signed identity through the process-global `identity_index`.
     hmac_identity_index: HashMap<String, HashMap<String, Arc<Consumer>>>,
     /// mTLS identity index: maps `mtls_auth.identity` -> Consumer for O(1) cert-based auth.
     mtls_index: HashMap<String, Arc<Consumer>>,
     /// DNS SAN identities use RFC case-insensitive matching. Keys are normalized at reload time.
     mtls_dns_index: HashMap<String, Arc<Consumer>>,
-    /// Full consumer list for plugins that need iteration (jwt_auth, jwks_auth).
+    /// Full consumer list for callers that need to iterate.
     /// Wrapped in `Arc` so `consumers()` can return a cheap clone without O(n) Vec cloning.
     all_consumers: Arc<Vec<Arc<Consumer>>>,
-    /// Pre-computed credential counts for auth types that share the identity index.
+    /// Pre-computed JWT and HMAC credential entry counts for metrics.
     jwt_credential_count: usize,
     hmac_credential_count: usize,
 }
@@ -126,7 +126,8 @@ impl ConsumerIndex {
         self.with_inner(|inner| inner.find_by_username(username))
     }
 
-    /// O(1) lookup by username or ID for `jwt_auth`. Ambiguous values return `None`.
+    /// O(1) lookup by username, ID, or custom ID for `jwt_auth`. Ambiguous values
+    /// return `None`.
     pub fn find_by_identity(&self, identity: &str) -> Option<Arc<Consumer>> {
         self.with_inner(|inner| inner.find_by_identity(identity))
     }
@@ -147,7 +148,7 @@ impl ConsumerIndex {
         self.with_inner(|inner| inner.find_by_mtls_dns_identity(identity))
     }
 
-    /// Returns the full consumer list for custom plugins that need to iterate.
+    /// Returns the full consumer list for callers that need to iterate.
     ///
     /// Returns `Arc<Vec<…>>` — cheap pointer clone, no O(n) Vec copy.
     pub fn consumers(&self) -> Arc<Vec<Arc<Consumer>>> {
@@ -396,7 +397,8 @@ impl ConsumerIndex {
     /// Returns (keyauth, basic, mtls, jwt, hmac, identity, total_consumers).
     /// - keyauth/basic/mtls: index entry counts (O(1) lookup targets)
     /// - jwt/hmac: credential entry counts (consumers with those credential types)
-    /// - identity: shared identity index size (serves jwt, jwks, hmac, ldap lookups)
+    /// - identity: identity index size (serves `jwt_auth`, and custom plugins that
+    ///   call [`Self::find_by_identity`])
     /// - total_consumers: total consumer count
     pub fn auth_type_counts(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
         self.with_inner(|inner| inner.auth_type_counts())
@@ -655,7 +657,8 @@ impl ConsumerIndexInner {
         self.basic_index.get(username).cloned()
     }
 
-    /// O(1) lookup by username or ID for `jwt_auth`. Ambiguous values return `None`.
+    /// O(1) lookup by username, ID, or custom ID for `jwt_auth`. Ambiguous values
+    /// return `None`.
     pub fn find_by_identity(&self, identity: &str) -> Option<Arc<Consumer>> {
         self.identity_index.get(identity).and_then(Clone::clone)
     }

@@ -13661,8 +13661,8 @@ components:
       description: >-
         HMAC auth credential for the `hmac_auth` plugin. The `username` or
         RFC 9421 `keyid` that a client sends may be the Consumer's `username`,
-        `id`, or `custom_id` within the matched proxy namespace; all secrets
-        are tried until one verifies the namespace-bound signature.
+        `id`, or `custom_id` within the matched proxy namespace. Any one of
+        its secrets can verify the signature.
 
     MtlsAuthCredential:
       type: object
@@ -26648,9 +26648,9 @@ components:
                   nonblank exact issuer (the replay realm) and
                   dpop_replay_scope, because an accepted proof must be made
                   single-use against a declared replay authority. The access
-                  token must carry a sub or client_id claim, whatever
-                  consumer_identity_claim says; a token with neither is
-                  refused with 401. The access
+                  token must carry a sub or client_id claim that is a
+                  nonblank string, whatever consumer_identity_claim says; a
+                  token with neither is refused with 401. The access
                   token is accepted under either the DPoP (RFC 9449 7.1) or
                   Bearer authorization scheme, and the DPoP scheme is matched
                   only against providers that set this flag. Validated proof
