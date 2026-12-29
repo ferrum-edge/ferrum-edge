@@ -1,7 +1,7 @@
 //! ferrum-mesh chart contracts for values that must reach the rendered workload
-//! exactly once (issues #7297 and #7299). The static tests need no `helm`
-//! binary. The `helm_*` tests at the end render the chart: helm is preinstalled
-//! on the CI runners, and they fail on CI without it.
+//! exactly once (issues #7297 and #7299), and for the alert defaults. The static
+//! tests need no `helm` binary. The `helm_*` tests render the chart: helm is
+//! preinstalled on the CI runners, and they fail on CI without it.
 
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -724,4 +724,91 @@ fn helm_mounts_the_east_west_gateway_identity_volumes() {
         Some("csi.spiffe.io")
     );
     assert_eq!(mounts[2]["mountPath"].as_str(), Some("/run/spire/sockets"));
+}
+
+fn default_alert_seconds(key: &str) -> u64 {
+    let values: serde_yaml::Value =
+        serde_yaml::from_str(&read_chart("values.yaml")).expect("parse values.yaml");
+    values["observability"]["alerts"][key]
+        .as_u64()
+        .unwrap_or_else(|| panic!("observability.alerts.{key} must be a whole number"))
+}
+
+fn dashboard_panels(file: &str) -> Vec<serde_json::Value> {
+    let dashboard: serde_json::Value =
+        serde_json::from_str(&read_chart(&format!("dashboards/{file}"))).expect("dashboard JSON");
+    dashboard["panels"].as_array().expect("panels").clone()
+}
+
+fn threshold(panel: &serde_json::Value, color: &str) -> Option<u64> {
+    panel["fieldConfig"]["defaults"]["thresholds"]["steps"]
+        .as_array()?
+        .iter()
+        .find(|step| step["color"] == color)?["value"]
+        .as_u64()
+}
+
+/// SPIRE and the internal CA issue 1h SVIDs by default and replace them at
+/// about half that lifetime, so a warning threshold above 1800s fires on every
+/// healthy identity. The warning must also come before the critical alert.
+#[test]
+fn svid_expiry_alert_defaults_fit_one_hour_svids() {
+    let warning = default_alert_seconds("certExpiringSeconds");
+    let critical = default_alert_seconds("svidExpiringCriticalSeconds");
+    assert!(
+        warning < 1800,
+        "certExpiringSeconds={warning} fires on a healthy 1h SVID"
+    );
+
+    let rules = read_chart("templates/alerts-prometheusrule.yaml");
+    let hold_seconds = |alert: &str| -> u64 {
+        rules
+            .split("- alert: ")
+            .find(|rule| rule.starts_with(alert))
+            .and_then(|rule| {
+                rule.lines()
+                    .find_map(|line| line.trim().strip_prefix("for: "))
+            })
+            .and_then(|hold| hold.strip_suffix('m'))
+            .and_then(|minutes| minutes.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("{alert} must hold for whole minutes"))
+            * 60
+    };
+    assert!(
+        warning - hold_seconds("FerrumMeshCertificateExpiringSoon")
+            > critical - hold_seconds("FerrumMeshSvidExpiringCritical"),
+        "the expiry warning must fire before the critical alert"
+    );
+
+    // The dashboard cannot read chart values, so its numbers are pinned here.
+    let panels = dashboard_panels("certificate-posture.json");
+    let queries: Vec<&str> = panels
+        .iter()
+        .filter_map(|panel| panel["targets"][0]["expr"].as_str())
+        .collect();
+    for seconds in [warning, critical] {
+        assert!(
+            queries.contains(
+                &format!(
+                    "count(ferrum_mesh_cert_expiry_seconds{{source=~\"$source\"}} < {seconds})"
+                )
+                .as_str()
+            ),
+            "certificate-posture must count the SVIDs below {seconds}s"
+        );
+    }
+    let remaining: Vec<&serde_json::Value> = panels
+        .iter()
+        .filter(|panel| {
+            panel["fieldConfig"]["defaults"]["unit"] == "s"
+                && panel["targets"][0]["expr"]
+                    .as_str()
+                    .is_some_and(|expr| expr.contains("ferrum_mesh_cert_expiry_seconds"))
+        })
+        .collect();
+    assert_eq!(remaining.len(), 2, "the expiry table and the minimum stat");
+    for panel in remaining {
+        assert_eq!(threshold(panel, "green"), Some(warning), "{panel}");
+        assert_eq!(threshold(panel, "orange"), Some(critical), "{panel}");
+    }
 }

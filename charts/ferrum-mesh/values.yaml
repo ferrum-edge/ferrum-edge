@@ -753,7 +753,12 @@ observability:
     # configMapName: ferrum-mesh-dashboards
   alerts:
     enabled: true
-    certExpiringSeconds: 604800
+    # Warning alert when an SVID has had less than this long until expiry for 5
+    # minutes. SPIRE and Ferrum's internal CA replace an SVID at about half its
+    # lifetime, so a healthy 1h SVID stays above about 1800s. Default 1200s (20m)
+    # is below that point and above svidExpiringCriticalSeconds. Scale both to
+    # your SVID lifetime: a value above half the lifetime fires all the time.
+    certExpiringSeconds: 1200
     # Critical alert when an SVID has less than this long until expiry.
     # Default 600s (10m) is comfortably below the half-life rotation point for
     # SPIRE's default 1h workload SVID TTL.

@@ -14,12 +14,13 @@ spec:
       rules:
         - alert: FerrumMeshCertificateExpiringSoon
           expr: min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < {{ .Values.observability.alerts.certExpiringSeconds }}
-          for: 15m
+          # Short enough to fire before FerrumMeshSvidExpiringCritical does.
+          for: 5m
           labels:
             severity: warning
           annotations:
             summary: Ferrum mesh certificate is expiring soon
-            description: "SVID {{ "{{ $labels.spiffe_id }}" }} from {{ "{{ $labels.source }}" }} expires in {{ "{{ $value }}" }} seconds."
+            description: "SVID {{ "{{ $labels.spiffe_id }}" }} from {{ "{{ $labels.source }}" }} expires in {{ "{{ $value }}" }} seconds and has not been replaced. An SVID is normally replaced at about half its lifetime."
         - alert: FerrumMeshSvidExpiringCritical
           expr: min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < {{ .Values.observability.alerts.svidExpiringCriticalSeconds }}
           for: 2m

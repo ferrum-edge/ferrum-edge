@@ -870,12 +870,21 @@ that includes the identity / federation alerts when `observability.enabled=true`
 
 | Alert | Severity | Expression |
 |---|---|---|
-| `FerrumMeshCertificateExpiringSoon` | warning | `min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < observability.alerts.certExpiringSeconds` (default 7d) |
+| `FerrumMeshCertificateExpiringSoon` | warning | `min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < observability.alerts.certExpiringSeconds` (default 1200s, i.e. 20m) |
 | `FerrumMeshSvidExpiringCritical` | critical | `min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < observability.alerts.svidExpiringCriticalSeconds` (default 10m) |
 | `FerrumMeshCertificateRotationFailures` | critical | `sum by (spiffe_id, source) (increase(ferrum_mesh_cert_rotation_failures_total[10m])) > 0` |
 | `FerrumMeshCaUnhealthy` | critical | `min by (ca_type) (ferrum_mesh_ca_health) == 0` |
 | `FerrumMeshFederationBundleStale` | warning | `max by (trust_domain) (ferrum_mesh_federation_bundle_age_seconds) > observability.alerts.federationBundleStaleSeconds` (default 600s, i.e. `2 * poll_interval`) |
 | `FerrumMeshFederationPollFailures` | warning | `sum by (trust_domain) (increase(ferrum_mesh_federation_poll_failures_total[10m])) > 0` |
+
+The two expiry thresholds are sized for 1-hour SVIDs. An SVID is replaced at
+about half its lifetime, so a healthy 1-hour SVID stays above about 1800
+seconds. If you use another lifetime, set `certExpiringSeconds` below half of it
+and above `svidExpiringCriticalSeconds`: about a third of the lifetime for the
+warning and a sixth for the critical alert keeps the default proportions. A
+threshold above half the lifetime fires all the time on a healthy mesh. The
+`certificate-posture.json` dashboard has the default values in its panels; edit
+them to match.
 
 `FerrumMeshCaUnhealthy` is your single-best signal that the SPIRE Agent UDS
 is unreachable — it derives from the same `ferrum_mesh_ca_health{ca_type="spire_agent"}`

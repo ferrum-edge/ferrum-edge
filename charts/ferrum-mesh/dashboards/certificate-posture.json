@@ -84,9 +84,8 @@
             "mode": "absolute",
             "steps": [
               {"color": "red", "value": null},
-              {"color": "orange", "value": 86400},
-              {"color": "yellow", "value": 604800},
-              {"color": "green", "value": 2592000}
+              {"color": "orange", "value": 600},
+              {"color": "green", "value": 1200}
             ]
           }
         }
@@ -135,9 +134,8 @@
             "mode": "absolute",
             "steps": [
               {"color": "red", "value": null},
-              {"color": "orange", "value": 86400},
-              {"color": "yellow", "value": 604800},
-              {"color": "green", "value": 2592000}
+              {"color": "orange", "value": 600},
+              {"color": "green", "value": 1200}
             ]
           }
         }
@@ -149,7 +147,7 @@
     },
     {
       "id": 3,
-      "title": "Certs expiring < 7 days",
+      "title": "Certs expiring < 20 minutes",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -158,7 +156,7 @@
       "gridPos": {"h": 6, "w": 6, "x": 6, "y": 10},
       "targets": [
         {
-          "expr": "count(ferrum_mesh_cert_expiry_seconds{source=~\"$source\"} < 604800)",
+          "expr": "count(ferrum_mesh_cert_expiry_seconds{source=~\"$source\"} < 1200)",
           "legendFormat": "expiring",
           "refId": "A"
         }
@@ -184,7 +182,7 @@
     },
     {
       "id": 4,
-      "title": "Certs expiring < 24 hours",
+      "title": "Certs expiring < 10 minutes",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -193,7 +191,7 @@
       "gridPos": {"h": 6, "w": 6, "x": 12, "y": 10},
       "targets": [
         {
-          "expr": "count(ferrum_mesh_cert_expiry_seconds{source=~\"$source\"} < 86400)",
+          "expr": "count(ferrum_mesh_cert_expiry_seconds{source=~\"$source\"} < 600)",
           "legendFormat": "expiring",
           "refId": "A"
         }
