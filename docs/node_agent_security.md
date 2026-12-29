@@ -83,7 +83,8 @@ mesh-mode topology see [`docs/mesh.md`](mesh.md).
   With the deprecated `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, every start
   first runs `sh -c` commands that remove the host capture rules an earlier
   release may have left behind (`remove_stale_fallback_host_rules`). A start
-  that refuses its configuration does not get that far and leaves them.
+  that already fails while it parses its settings, up to and including
+  `NodeAgentConfig::from_env_config`, does not get that far and leaves them.
 - Optionally exposes a read-only admin listener for `/metrics` and `/health`
   (loopback-only by default — see [`docs/node_agent.md`](node_agent.md)).
 
