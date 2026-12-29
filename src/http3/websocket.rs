@@ -101,10 +101,12 @@
 //! accounting as the H1/H2 path so backend isolation and target-level
 //! connection counts stay consistent across frontends:
 //!
-//! - Backend connect failure → `settle(ticket, Failure { 502, is_pre_wire })`
-//!   using the same `request_reached_wire` boundary as the H1/H2 retry
-//!   loop. A backend that received the upgrade and rejected it (post-wire)
-//!   does NOT charge passive health as a connect-class failure.
+//! - Backend dial or handshake failure → `settle(ticket, Failure { 502 or 504,
+//!   is_pre_wire })` using the same `request_reached_wire` boundary as the
+//!   H1/H2 retry loop. A class without a backend-health signal (the
+//!   `maxConnections` ceiling, egress policy) settles `Neutral`.
+//! - A backend's own `3xx`-`5xx` answer to the upgrade is settled by its status
+//!   and does NOT charge passive health as a connect-class failure.
 //! - Successful 200 upgrade response → `settle(ticket, Success)`
 //!   so a half-open probe that bootstraps a WebSocket counts as a
 //!   recovery sample.
