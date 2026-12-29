@@ -408,6 +408,52 @@ repeated ambiguous frames do not grow metadata cardinality. Generic
 uninspectable causes (encoding, size, non-UTF-8) keep their prior forward-only
 dry-run posture and are not relabeled as ambiguity.
 
+## Refusal responses
+
+In `mode: enforce` a refusal has one of these forms. The body is JSON, except
+for a stream that has already started.
+
+**A tool call was blocked.** The status is `response.deny_status_code` (default
+`403`). It is `502` when the plugin failed closed: no approval decision was
+reached, a batch has more than 64 calls, or a `redact_args` match cannot be
+redacted.
+
+```json
+{"error":"AI tool call blocked by ai_tool_governor policy","decision":"deny","detail":"tool 'kubectl.apply' is denied by policy"}
+```
+
+`decision` is `deny` or `approval_denied`. `detail` is a text for people.
+
+**A body cannot be inspected.** The status is always `502`. The error names the
+`request body` or the `response body`.
+
+```json
+{"error":"ai_tool_governor: request body cannot be inspected","decision":"deny","detail":"<reason>"}
+```
+
+**A request offers a tool that policy refuses.** The status is
+`response.deny_status_code`. `tools` has every refused name once.
+
+```json
+{"error":"ai_tool_governor: request exposes disallowed tool definitions","decision":"deny","tools":["kubectl.apply"]}
+```
+
+**A stream was cut.** The client already has the status of the response, so the
+stream ends with this event. With `response.streaming_deny_event: false` it ends
+without it.
+
+```text
+event: error
+data: {"error":{"code":"ai_tool_governor_tool_blocked","message":"Tool call blocked by ai_tool_governor policy."}}
+
+data: [DONE]
+```
+
+`error` is a string in the JSON bodies and an object in the stream event. A `502`
+from this plugin does not mean that the backend failed: look for
+`ai_tool_governor` in `error`, or for `ai_tool_governor.decision` in the
+transaction log.
+
 ## Actions
 
 Per tool (`tools.<name>.action`): `allow`, `deny`, `redact_args`,
