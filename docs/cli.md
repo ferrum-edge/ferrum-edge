@@ -562,7 +562,7 @@ When using CLI subcommands, the configuration resolution order is (highest prece
 4. **Smart path defaults** (see below)
 5. **Hardcoded defaults**
 
-Logging has one exception: a valid `RUST_LOG` in the process environment replaces both `--verbose` and `FERRUM_LOG_LEVEL`, and no message says so. An empty `RUST_LOG` counts as set and selects `error`. Unset `RUST_LOG` when `-v` or `FERRUM_LOG_LEVEL` has no effect.
+Logging has one exception: a valid `RUST_LOG` in the process environment replaces both `--verbose` and `FERRUM_LOG_LEVEL`, and no message says so. An empty `RUST_LOG` counts as set and turns off every runtime log line, errors included. Unset `RUST_LOG` when `-v` or `FERRUM_LOG_LEVEL` has no effect.
 
 ## Smart Path Defaults
 
