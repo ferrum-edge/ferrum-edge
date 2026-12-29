@@ -27,11 +27,13 @@
 # Options:
 #   --duration <SECS>       Test duration per size (default: 15)
 #   --concurrency <N>       Concurrent connections (default: 100)
-#   --sizes <S1,S2,...>     Comma-separated sizes (default: 10kb,50kb,100kb,1mb,5mb,9mb)
+#   --sizes <S1,S2,...>     Comma-separated sizes (default: 10kb,50kb,100kb,1mb,5mb,9mb);
+#                           tcp and udp always use their own fixed lists
 #   --skip-build            Skip cargo build step
 #   --skip-direct           Skip direct-to-backend baseline tests
 #   --envoy                 Run Envoy comparison (requires envoy in PATH)
-#   --json                  Output machine-readable JSON results
+#   --json                  Print one JSON document {"results":[...]} on stdout;
+#                           tables and progress go to stderr
 #   --results-dir <DIR>     Directory for JSON result files (default: ./results)
 #
 set -euo pipefail
@@ -74,6 +76,9 @@ ENVOY_PID=""
 # automated caller cannot mistake a missing measurement for success (#7617).
 MISSING_MEASUREMENTS=()
 
+# Comma-separated JSON objects, one per measured leg, for the --json document.
+JSON_REPORTS=""
+
 # ── Parse args ────────────────────────────────────────────────────────────────
 
 if [ $# -lt 1 ]; then
@@ -88,11 +93,12 @@ if [ $# -lt 1 ]; then
     echo "Options:"
     echo "  --duration <SECS>       Test duration per size (default: 15)"
     echo "  --concurrency <N>       Concurrent connections (default: 100)"
-    echo "  --sizes <S1,S2,...>     Comma-separated sizes (default: 10kb,50kb,100kb,1mb,5mb,9mb)"
+    echo "  --sizes <S1,S2,...>     Comma-separated sizes (default: 10kb,50kb,100kb,1mb,5mb,9mb);"
+    echo "                          tcp and udp always use their own fixed lists"
     echo "  --skip-build            Skip cargo build step"
     echo "  --skip-direct           Skip direct-to-backend baseline tests"
     echo "  --envoy                 Compare against Envoy (requires envoy in PATH)"
-    echo "  --json                  Output JSON results"
+    echo "  --json                  Print one JSON document on stdout; tables go to stderr"
     echo "  --results-dir <DIR>     Directory for results (default: ./results)"
     exit 1
 fi
@@ -113,6 +119,12 @@ while [ $# -gt 0 ]; do
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
 done
+
+# With --json, stdout carries only the final document: keep the real stdout on
+# fd 3 and send tables, progress and cleanup messages to stderr.
+if [ "$JSON_OUTPUT" = true ]; then
+    exec 3>&1 1>&2
+fi
 
 # Convert sizes to arrays
 IFS=',' read -ra SIZE_ARRAY <<< "$SIZES"
@@ -474,6 +486,13 @@ note_missing_samples() {
     fi
 }
 
+# Add one leg's report to the --json document.
+record_report() {
+    local entry
+    entry=$(printf '{"content_type":"%s","protocol":"%s","size":"%s","leg":"%s","report":%s}' "$@")
+    JSON_REPORTS="${JSON_REPORTS:+$JSON_REPORTS,}$entry"
+}
+
 # Whether a bench report is a valid measurement (prints true/false).
 bench_valid() {
     echo "$1" | python3 -c "import sys,json; print(str(json.load(sys.stdin).get('valid', False)).lower())" 2>/dev/null || echo "false"
@@ -609,6 +628,7 @@ run_standard_test() {
             local gw_result
             gw_result=$(run_bench "$ct_spec" "$size" "$gw_target" "$extra_flags")
             note_missing_samples "$ct_spec $size gateway" "$gw_result"
+            record_report "$ct" "$protocol" "$size" gateway "$gw_result"
 
             local gw_rps gw_p50 gw_p99 gw_throughput gw_errors
             gw_rps=$(extract_json_field "$gw_result" "rps")
@@ -624,6 +644,7 @@ run_standard_test() {
                 local direct_result
                 direct_result=$(run_bench "$ct_spec" "$size" "$direct_target" "$extra_flags")
                 note_missing_samples "$ct_spec $size direct" "$direct_result"
+                record_report "$ct" "$protocol" "$size" direct "$direct_result"
                 direct_rps=$(extract_json_field "$direct_result" "rps")
                 overhead=$(direct_overhead "$direct_rps" "$gw_rps")
                 direct_rps=$(format_rps "$direct_rps")
@@ -703,6 +724,7 @@ run_envoy_comparison() {
             local fe_result
             fe_result=$(run_bench "$ct_spec" "$size" "$gw_target" "$extra_flags")
             note_missing_samples "$ct_spec $size ferrum" "$fe_result"
+            record_report "$ct" "$protocol" "$size" ferrum "$fe_result"
 
             local fe_rps fe_p50 fe_p99 fe_tp
             fe_rps=$(extract_json_field "$fe_result" "rps")
@@ -718,6 +740,7 @@ run_envoy_comparison() {
             local ev_result
             ev_result=$(run_bench "$ct_spec" "$size" "$gw_target" "$extra_flags")
             note_missing_samples "$ct_spec $size envoy" "$ev_result"
+            record_report "$ct" "$protocol" "$size" envoy "$ev_result"
 
             local ev_rps ev_p50 ev_p99 ev_tp
             ev_rps=$(extract_json_field "$ev_result" "rps")
@@ -831,6 +854,11 @@ main() {
         run_envoy_comparison
     else
         run_standard_test
+    fi
+
+    # Before the missing-measurement exit, so a failed run still has its document.
+    if [ "$JSON_OUTPUT" = true ]; then
+        printf '{"results":[%s]}\n' "$JSON_REPORTS" >&3
     fi
 
     echo ""

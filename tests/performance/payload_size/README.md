@@ -89,12 +89,19 @@ tier or protocol group; run it explicitly with `bash run_payload_test.sh sse`.
 |---|---|---|
 | `--duration <SECS>` | 15 | Test duration per size point |
 | `--concurrency <N>` | 100 | Concurrent connections |
-| `--sizes <S1,S2,...>` | 10kb,50kb,100kb,1mb,5mb,9mb | Comma-separated size list |
+| `--sizes <S1,S2,...>` | 10kb,50kb,100kb,1mb,5mb,9mb | Comma-separated size list. `tcp` and `udp` ignore it and always use the fixed lists above |
 | `--envoy` | false | Compare Ferrum Edge against Envoy side-by-side |
 | `--skip-build` | false | Skip cargo build step |
 | `--skip-direct` | false | Skip direct-to-backend baseline |
-| `--json` | false | Machine-readable JSON output |
-| `--results-dir <DIR>` | ./results | Where to write JSON results |
+| `--json` | false | Print one JSON document on stdout; tables and progress go to stderr |
+| `--results-dir <DIR>` | ./results | Where to write the per-leg JSON files, with or without `--json` |
+
+With `--json`, stdout carries exactly one document, `{"results":[...]}`. Each
+entry has `content_type`, `protocol`, `size`, `leg` (`gateway` and `direct`, or
+`ferrum` and `envoy` with `--envoy`) and `report`, the `payload_bench` report
+for that leg. A run that exits 1 because of a missing measurement still prints
+the document. A run that stops earlier, for example on a port conflict, prints
+none.
 
 ### Run validity
 
