@@ -111,7 +111,8 @@ those get the parameters unchanged.
 matching provider. Otherwise, or if none takes the request, the answer is `400` with
 the code `invalid_request` or `provider_translation_failed`. It is `503`
 (`provider_circuit_open`) if no provider was called and one that would take the
-request was skipped for its open circuit. For this refusal the `error.message` of a
+request was skipped for its open circuit, or if `fallback_enabled` is `false` and the
+circuit of the selected provider is open. For this refusal the `error.message` of a
 `400` says `uses the legacy function_call; use tool_calls`.
 
 Earlier releases dropped the member for the first four types, so the model did not
