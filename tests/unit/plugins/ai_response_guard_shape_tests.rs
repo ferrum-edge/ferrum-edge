@@ -997,7 +997,9 @@ async fn texts_that_are_not_adjacent_parts_of_one_tool_result_are_not_joined() {
     let anthropic = |part: &Value| json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": [part]});
     let converse = |part: &Value| json!({"toolResult": {"toolUseId": "t", "content": [part]}});
     let hit = |id: &str, text: &str| json!({"file_id": id, "text": text, "score": 0.5});
-    let records = json!({"rows": [{"text": HALVES[0]}, {"text": HALVES[1]}]});
+    let list = json!([{"text": HALVES[0]}, {"text": HALVES[1]}]);
+    let typed_records = json!({"type": "table", "json": list, "rows": list});
+    let records = json!({"rows": list});
     let own_json = |content: Value| {
         json!({"output": {"message": {"role": "assistant", "content": [
             {"toolResult": {"toolUseId": "t", "content": [content]}}
@@ -1021,6 +1023,11 @@ async fn texts_that_are_not_adjacent_parts_of_one_tool_result_are_not_joined() {
             "two records in the wrapped JSON of a tool",
             JSON,
             own_json(json!({"json": records})),
+        ),
+        (
+            "two records in the JSON of a tool that has a type",
+            JSON,
+            own_json(typed_records),
         ),
         (
             "two records in the JSON of a tool",
