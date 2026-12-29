@@ -18238,12 +18238,17 @@ components:
             `true` when the admin API will accept **config-database** mutations
             (proxies/upstreams/consumers/plugins/credentials/API specs/batch/
             restore). `false` when the admin API is in read-only mode, when the
-            database is currently unavailable, or when the active config-store
+            database is currently unavailable, when the active config-store
             pool is on a `FERRUM_DB_FAILOVER_URLS` topology without
-            `FERRUM_DB_FAILOVER_ALLOW_WRITES=true`. This signal does **not** gate
+            `FERRUM_DB_FAILOVER_ALLOW_WRITES=true`, or when admin audit is
+            enabled with `FERRUM_ADMIN_AUDIT_UNAVAILABLE_POLICY=fail_closed` and
+            the audit pipeline last failed to record an event durably
+            (`audit_pipeline.last_unavailable_reason` says why). A mutation sent
+            in that last case still tries its audit record again, and a success
+            sets this field back to `true`. This signal does **not** gate
             managed TLS / ACME store mutations, which use independent stores and
-            only the read-only / database-unavailable gates. When `false` and
-            read-only mode is not configured, `status` is forced to
+            only the read-only, database-unavailable and audit gates. When
+            `false` and read-only mode is not configured, `status` is forced to
             `degraded`.
         timestamp:
           type: string

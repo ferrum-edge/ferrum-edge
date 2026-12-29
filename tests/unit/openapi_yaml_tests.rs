@@ -12170,6 +12170,11 @@ fn health_failover_topology_and_admin_writes_openapi_parity() {
             || admin_writes.contains("managed TLS"),
         "admin_writes_enabled must clarify it is the config-database mutation signal, not managed TLS/ACME"
     );
+    assert!(
+        admin_writes.contains("FERRUM_ADMIN_AUDIT_UNAVAILABLE_POLICY=fail_closed")
+            && admin_writes.contains("audit_pipeline.last_unavailable_reason"),
+        "admin_writes_enabled must document the fail_closed audit condition"
+    );
 
     let topology_desc = spec["components"]["schemas"]["DatabaseFailoverTopology"]["description"]
         .as_str()
