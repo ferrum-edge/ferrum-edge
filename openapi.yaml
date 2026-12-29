@@ -12160,7 +12160,8 @@ components:
             omitted. Plaintext backends must set `backend_scheme: http`;
             otherwise an HTTPS dial of an HTTP origin fails with a generic
             502. **Required for stream-family proxies** (`tcp`, `tcps`,
-            `udp`, `dtls`); validation rejects stream proxies that omit it.
+            `udp`, `dtls`) and for any proxy that sets `listen_port` without
+            `listen_path`; validation rejects these proxies when they omit it.
 
             gRPC and WebSocket are no longer schemes — they are detected
             per-request from the incoming traffic (content-type,

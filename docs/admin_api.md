@@ -1345,7 +1345,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 ```
 
 Plaintext backends need `backend_scheme: http`. Omitting `backend_scheme` on
-`POST /proxies` stores `https` (the HTTP-family default).
+`POST /proxies` stores `https` (the HTTP-family default). An HTTP proxy that
+sets `listen_port` without `listen_path` must set `backend_scheme`: a stream
+proxy has the same shape, so no default is applied and the request is rejected.
 
 HTTP proxies require non-empty `hosts` and/or a non-empty `listen_path`.
 `listen_path: ""` is rejected even when hosts are present. Use `null` or omit

@@ -877,6 +877,37 @@ plugin_configs: []
     assert_eq!(config.proxies[0].dispatch_kind, DispatchKind::HttpsPool);
 }
 
+/// A `listen_path` marks an HTTP proxy, so a `listen_port` next to it does not
+/// turn off the default.
+#[test]
+fn test_backend_scheme_defaults_to_https_for_port_scoped_http_proxy() {
+    let yaml = r#"
+version: "1"
+proxies:
+  - id: "test-proxy"
+    listen_path: "/test"
+    listen_port: 18443
+    backend_host: "localhost"
+    backend_port: 8443
+consumers: []
+plugin_configs: []
+"#;
+
+    let mut file = NamedTempFile::with_suffix(".yaml").unwrap();
+    write!(file, "{}", yaml).unwrap();
+    let config = load_config_from_file(
+        file.path().to_str().unwrap(),
+        30,
+        &ferrum_edge::config::BackendEgressPolicy::unrestricted(),
+        "ferrum",
+    )
+    .unwrap();
+
+    assert_eq!(config.proxies[0].listen_port, Some(18443));
+    assert_eq!(config.proxies[0].backend_scheme, Some(BackendScheme::Https));
+    assert_eq!(config.proxies[0].dispatch_kind, DispatchKind::HttpsPool);
+}
+
 #[test]
 fn test_h3_scheme_rejected_by_file_loader() {
     let yaml = r#"

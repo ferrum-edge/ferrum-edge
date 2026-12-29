@@ -308,6 +308,27 @@ fn test_shared_l4_listener_rejects_incompatible_listener_behavior() {
     );
 }
 
+/// A `listen_port` without a `listen_path` fits a stream proxy and a host-only
+/// HTTP proxy, so the gateway must ask for the scheme instead of guessing.
+#[test]
+fn test_listen_port_without_listen_path_needs_an_explicit_scheme() {
+    for hosts in [vec![], vec!["api.example.com".to_string()]] {
+        let mut proxy = make_stream_proxy("port-only", BackendScheme::Tcp, 5432);
+        proxy.hosts = hosts;
+        proxy.backend_scheme = None;
+        proxy.normalize_fields();
+        assert_eq!(proxy.backend_scheme, None);
+        let errors = proxy.validate_fields().unwrap_err();
+        assert!(
+            errors.iter().any(|error| {
+                error.contains("must set backend_scheme explicitly")
+                    && error.contains("http, https for an HTTP proxy")
+            }),
+            "{errors:?}"
+        );
+    }
+}
+
 #[test]
 fn test_stream_match_is_rejected_for_unimplemented_datagram_path() {
     for scheme in [BackendScheme::Udp, BackendScheme::Dtls] {

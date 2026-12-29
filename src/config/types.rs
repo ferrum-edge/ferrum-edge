@@ -3228,8 +3228,9 @@ pub struct Proxy {
     #[serde(default)]
     pub listen_path: Option<String>,
     /// Backend wire scheme. Optional on HTTP-family proxies (defaults to
-    /// `Https` during normalization if absent), REQUIRED on stream proxies
-    /// (validation rejects missing scheme when `listen_port` is set).
+    /// `Https` during normalization if absent), REQUIRED on stream proxies.
+    /// Only an HTTP-family proxy may set `listen_path`, so validation rejects
+    /// a missing scheme when `listen_port` is set and `listen_path` is not.
     ///
     /// WebSocket and gRPC are no longer schemes — they are detected per-request
     /// from the incoming traffic (`HttpFlavor`). HTTP/3 is learned per backend
@@ -9542,8 +9543,8 @@ impl Proxy {
         self.dispatch_kind = DispatchKind::from(scheme);
         // Canonicalize the stored field for HTTP-family proxies so logging,
         // pool keys, and incremental serialization read a concrete scheme.
-        // Stream proxies without an explicit scheme are deliberately left
-        // as `None` so validation can emit a clear "missing scheme" error.
+        // Proxies that need an explicit scheme are deliberately left as
+        // `None` so validation can emit a clear "missing scheme" error.
         if self.backend_scheme.is_none() && !self.dispatch_kind.is_stream() {
             self.backend_scheme = Some(scheme);
         }
@@ -9653,8 +9654,8 @@ impl Proxy {
     }
 
     /// Effective wire scheme — returns the operator-set scheme, or the
-    /// normalization default (`Https` for HTTP family, `Tcp` sentinel for
-    /// stream family when missing — validation will reject the latter).
+    /// normalization default (`Https` for HTTP family, `Tcp` sentinel when
+    /// the family is unknown — validation will reject the latter).
     ///
     /// Called by `GatewayConfig::resolve_dispatch_kind()`; also usable by
     /// admin API preview logic that needs the effective scheme before the
@@ -9662,14 +9663,22 @@ impl Proxy {
     #[inline]
     pub fn effective_scheme(&self) -> BackendScheme {
         self.backend_scheme.unwrap_or_else(|| {
-            if self.listen_port.is_some() {
-                // Sentinel — validation rejects stream proxies that omit
+            if self.needs_explicit_scheme() {
+                // Sentinel — validation rejects these proxies when they omit
                 // the scheme, so this value is never actually dispatched on.
                 BackendScheme::Tcp
             } else {
                 BackendScheme::Https
             }
         })
+    }
+
+    /// Whether only `backend_scheme` can tell which family this proxy belongs
+    /// to. A `listen_port` is valid on both families and a `listen_path` only
+    /// on HTTP proxies, so a port without a path could be either.
+    #[inline]
+    fn needs_explicit_scheme(&self) -> bool {
+        self.listen_port.is_some() && self.listen_path.is_none()
     }
 
     /// Whether this stream proxy participates in the **opaque-TLS SNI routing
@@ -10390,11 +10399,12 @@ impl Proxy {
             }
         }
 
-        // Stream proxies must declare an explicit scheme (no HTTP default).
-        if self.listen_port.is_some() && self.backend_scheme.is_none() {
+        // Without a listen_path the family is unknown, so no default applies.
+        if self.needs_explicit_scheme() && self.backend_scheme.is_none() {
             errors.push(format!(
-                "Stream proxy {:?} must set backend_scheme explicitly (tcp, tcps, udp, dtls) — no \
-                 default is applied to stream proxies",
+                "Proxy {:?} sets listen_port without listen_path and must set backend_scheme \
+                 explicitly (tcp, tcps, udp, dtls for a stream proxy; http, https for an HTTP \
+                 proxy) — no default is applied",
                 self.id
             ));
         }
