@@ -631,6 +631,9 @@ pub(crate) struct AiStreamRouterClaim {
     /// normalizer's fail-closed tool-use guard. Always `false` for providers
     /// whose responses this instance does not translate.
     tool_choice_none: bool,
+    /// Provider whose stream the owning instance rewrites into an OpenAI event
+    /// stream; `None` when the provider's own bytes reach the client.
+    normalized_provider_type: Option<ProviderType>,
     /// Set by this instance's own `transform_request_body` hook once the
     /// Anthropic or Gemini representation was produced. Read by
     /// `on_final_request_body_with_context`, which runs on the SAME context
@@ -758,6 +761,21 @@ impl AiStreamRouterClaim {
         &self.authority
     }
 
+    /// Whether the owning instance rewrites this provider response into an
+    /// OpenAI event stream. `content_type` is the provider's own label.
+    #[inline]
+    pub(crate) fn normalizes_response(
+        &self,
+        response_status: u16,
+        content_type: Option<&str>,
+    ) -> bool {
+        (200..300).contains(&response_status)
+            && self.normalized_provider_type.is_some_and(|provider_type| {
+                classify_provider_stream_media(provider_type, content_type)
+                    == ProviderStreamMediaDecision::Normalize
+            })
+    }
+
     /// Whether the request context still targets exactly what this claim
     /// committed (`GHSA-xhp5-hqj8-3mwg`). Shared with every non-`ai_stream_router`
     /// owner so the destination witness cannot drift between claim owners.
@@ -813,10 +831,10 @@ pub(crate) struct ExternalProviderClaimParts {
 /// compares `claim.owner` against its own instance id and stands down on a
 /// mismatch, which is exactly the behavior an externally owned claim needs.
 ///
-/// `tool_choice_none` and `request_translated` are deliberately fixed to
-/// `false`: they gate `ai_stream_router`'s own Anthropic/Gemini translation
-/// witnesses, and an external owner that performs no translation must not be
-/// able to set either.
+/// `tool_choice_none`, `normalized_provider_type` and `request_translated` are
+/// deliberately fixed: they gate `ai_stream_router`'s own Anthropic/Gemini
+/// translation witnesses, and an external owner that performs no translation
+/// must not be able to set any of them.
 pub(crate) fn mint_external_provider_claim(
     parts: ExternalProviderClaimParts,
 ) -> AiStreamRouterClaim {
@@ -825,6 +843,7 @@ pub(crate) fn mint_external_provider_claim(
         provider_index: parts.provider_index,
         model: parts.model,
         tool_choice_none: false,
+        normalized_provider_type: None,
         request_translated: false,
         scheme: parts.scheme,
         host: parts.host,
@@ -3998,6 +4017,7 @@ impl Plugin for AiStreamRouter {
             provider_index,
             model: model.clone(),
             tool_choice_none,
+            normalized_provider_type: normalizes.then_some(provider.provider_type),
             // The transform hook has not run yet; it sets this on the same
             // context the final body hook reads.
             request_translated: false,

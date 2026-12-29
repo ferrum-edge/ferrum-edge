@@ -5,8 +5,9 @@ use ferrum_edge::_test_support::{
     refine_stream_response_for_content_type_for_test, retry_response_decision_context_for_test,
 };
 use ferrum_edge::plugins::{
-    Plugin, PluginResult, ProxyProtocol, RequestContext, ResponseStreamAction,
+    Plugin, PluginHttpClient, PluginResult, ProxyProtocol, RequestContext, ResponseStreamAction,
     ai_response_guard::AiResponseGuard,
+    ai_stream_router::AiStreamRouter,
     ai_token_metrics::AiTokenMetrics,
     create_response_stream_inspector,
     prometheus_metrics::MetricsRegistry,
@@ -576,18 +577,236 @@ fn json_answer_to_a_streaming_request_is_collected() {
     }
 }
 
+/// A header rule that replaces the response `Content-Type`.
+fn content_type_rule(value: &str) -> Arc<dyn Plugin> {
+    let rules = json!({"rules": [{
+        "operation": "update",
+        "target": "header",
+        "key": "content-type",
+        "value": value
+    }]});
+    Arc::new(ResponseTransformer::new(&rules).unwrap())
+}
+
+/// Streaming and ordinary request contexts whose origin labelled its 200 answer
+/// `content_type`, as the live response phase stamps it.
+fn answered_contexts(content_type: &str) -> [(&'static str, RequestContext); 3] {
+    let [accept, marker] = stream_requesting_contexts();
+    let ordinary = (
+        "ordinary",
+        ctx_with_content_type("POST", "application/json"),
+    );
+    let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+    [accept, marker, ordinary].map(|(label, mut ctx)| {
+        ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
+            &mut ctx, 200, &headers,
+        );
+        (label, ctx)
+    })
+}
+
+const COMPLETION: &str = concat!(
+    "{\"object\":\"chat.completion\",\"model\":\"m\",",
+    "\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}],",
+    "\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}",
+);
+
+/// The origin's JSON label keeps a document collected and metered when a header
+/// rule hides it, whichever plugin runs first.
+#[tokio::test]
+async fn relabelled_json_document_is_collected_and_metered() {
+    let metrics = priced_streaming_plugin(json!({}));
+    let rule = content_type_rule("text/plain");
+    for plugins in [
+        vec![rule.clone(), metrics.clone() as Arc<dyn Plugin>],
+        vec![metrics.clone() as Arc<dyn Plugin>, rule],
+    ] {
+        for (label, mut ctx) in answered_contexts("application/json") {
+            assert_eq!(
+                stream_decisions(&plugins, &ctx, 200, Some("application/json")),
+                [false; 2],
+                "{label}"
+            );
+            let mut headers =
+                HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+            assert_continue(
+                metrics
+                    .on_response_body(&mut ctx, 200, &mut headers, COMPLETION.as_bytes())
+                    .await,
+            );
+            assert_usage_and_metrics(&ctx, "openai", Some(11), 7, Some(18), "0.000025");
+        }
+    }
+}
+
+/// A rule that corrects a document's label before this plugin gets it collected.
+/// Behind this plugin, a request that asked for a stream stays live, and the
+/// observer still leaves usage or a reason.
+#[tokio::test]
+async fn document_labelled_json_by_a_header_rule_is_metered_or_labelled() {
+    let metrics = priced_streaming_plugin(json!({}));
+    let rule = content_type_rule("application/json");
+    let rule_first = vec![rule.clone(), metrics.clone() as Arc<dyn Plugin>];
+    let rule_last = vec![metrics.clone() as Arc<dyn Plugin>, rule];
+    let indented = COMPLETION.replace(',', ",\n  ");
+    for (label, ctx) in answered_contexts("text/plain") {
+        assert_eq!(
+            stream_decisions(&rule_first, &ctx, 200, Some("text/plain")),
+            [false; 2],
+            "{label}"
+        );
+        assert_eq!(
+            stream_decisions(&rule_last, &ctx, 200, Some("text/plain")),
+            [label != "ordinary"; 2],
+            "{label}"
+        );
+        if label == "ordinary" {
+            continue;
+        }
+        for (body, metered) in [(COMPLETION, true), (indented.as_str(), false)] {
+            let mut ctx = ctx.clone();
+            let forwarded = drive_token_stream(
+                &metrics,
+                &mut ctx,
+                200,
+                "application/json",
+                &[body.as_bytes()],
+                true,
+            )
+            .await
+            .expect("the usage observer attaches");
+            assert_eq!(forwarded.concat(), body.as_bytes(), "{label}");
+            if metered {
+                assert_usage_and_metrics(&ctx, "openai", Some(11), 7, Some(18), "0.000025");
+            } else {
+                assert_eq!(
+                    ctx.metadata["ai_unmetered_reason"], "stream_without_usage",
+                    "{label}"
+                );
+            }
+        }
+    }
+}
+
+/// Without retries an error answer is never collected for this plugin. With
+/// retries only a request that asked for a stream releases it.
+#[test]
+fn error_answers_are_released_unless_retries_hold_them() {
+    let metrics: Arc<dyn Plugin> = Arc::new(AiTokenMetrics::new(&json!({})).unwrap());
+    for plugins in [
+        vec![metrics.clone()],
+        vec![metrics.clone(), content_type_rule("text/plain")],
+    ] {
+        for (label, ctx) in stream_requesting_contexts() {
+            assert_eq!(
+                stream_decisions(&plugins, &ctx, 400, Some("application/json")),
+                [true; 2],
+                "{label}"
+            );
+        }
+        let ordinary = ctx_with_content_type("POST", "application/json");
+        assert_eq!(
+            stream_decisions(&plugins, &ordinary, 400, Some("application/json")),
+            [true, false]
+        );
+    }
+}
+
+/// Gemini can frame its stream as one JSON array. `ai_stream_router` has
+/// committed to rewriting it into SSE, so the first frame is delivered before
+/// the last one arrives, and the usage is observed on the rewritten stream.
+#[tokio::test]
+async fn normalized_gemini_json_stream_stays_live_and_is_metered() {
+    let router = AiStreamRouter::new(
+        &json!({"providers": [{
+            "name": "gemini",
+            "provider_type": "google_gemini",
+            "endpoint": "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent",
+            "api_key": "test-key",
+            "model_patterns": ["gemini-*"],
+            "priority": 1
+        }]}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let metrics = priced_streaming_plugin(json!({}));
+    let router: Arc<dyn Plugin> = Arc::new(router);
+    let plugins = vec![router.clone(), metrics.clone() as Arc<dyn Plugin>];
+
+    let mut ctx = ctx_with_content_type("POST", "application/json");
+    ctx.metadata.insert(
+        "request_body".to_string(),
+        json!({
+            "model": "gemini-1.5-flash",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string(),
+    );
+    let mut request_headers = json_headers();
+    assert_continue(router.before_proxy(&mut ctx, &mut request_headers).await);
+    for content_type in ["application/json", "text/event-stream"] {
+        assert_eq!(
+            stream_decisions(&plugins, &ctx, 200, Some(content_type)),
+            [true; 2],
+            "{content_type}"
+        );
+    }
+
+    let mut response_headers = json_headers();
+    ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
+        &mut ctx,
+        200,
+        &response_headers,
+    );
+    assert_continue(
+        router
+            .after_proxy(&mut ctx, 200, &mut response_headers)
+            .await,
+    );
+    assert_eq!(response_headers["content-type"], "text/event-stream");
+    let mut inspector =
+        create_response_stream_inspector(&plugins, &mut ctx, 200, Some("text/event-stream"))
+            .expect("the normalizer and the usage observer attach");
+    let first = concat!(
+        "[{\"responseId\":\"r\",\"candidates\":[{\"index\":0,\"content\":",
+        "{\"role\":\"model\",\"parts\":[{\"text\":\"first\"}]}}]},",
+    );
+    let last = concat!(
+        "{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":",
+        "[{\"text\":\" last\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":",
+        "{\"promptTokenCount\":11,\"candidatesTokenCount\":7,\"totalTokenCount\":18}}]",
+    );
+    for (chunk, text) in [
+        (first, "\"content\":\"first\""),
+        (last, "\"content\":\" last\""),
+    ] {
+        let ResponseStreamAction::Forward(bytes) = inspector
+            .on_chunk(&bytes::Bytes::from_static(chunk.as_bytes()))
+            .await
+        else {
+            panic!("a well-formed stream must not be cut");
+        };
+        let sent = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(sent.contains(text), "{sent}");
+    }
+    assert!(matches!(
+        inspector.on_end().await,
+        ResponseStreamAction::Forward(_)
+    ));
+    drop(inspector);
+    metrics
+        .on_response_stream_terminated(&mut ctx, 200, &BodyOutcome::success(0))
+        .await;
+    assert_eq!(ctx.metadata["ai_streaming"], "true");
+    assert_usage_and_metrics(&ctx, "openai", Some(11), 7, Some(18), "0.000025");
+}
+
 #[test]
 fn content_type_rewrite_does_not_pin_a_stream_to_collection() {
     for relabel in ["text/plain", "application/json"] {
-        let transformer = ResponseTransformer::new(&json!({"rules": [{
-            "operation": "update",
-            "target": "header",
-            "key": "content-type",
-            "value": relabel
-        }]}))
-        .unwrap();
         let plugins: Vec<Arc<dyn Plugin>> = vec![
-            Arc::new(transformer),
+            content_type_rule(relabel),
             Arc::new(AiTokenMetrics::new(&json!({})).unwrap()),
         ];
         for (label, ctx) in stream_requesting_contexts() {
@@ -2257,9 +2476,11 @@ async fn default_config_meters_a_live_sse_stream_without_buffering() {
         let mut ctx = create_test_context();
         ctx.headers
             .insert("accept".to_string(), "text/event-stream".to_string());
-        assert!(
-            !plugin.should_buffer_response_body(&ctx),
-            "a streamed request must stay unbuffered"
+        let chain: Vec<Arc<dyn Plugin>> = vec![plugin.clone()];
+        assert_eq!(
+            stream_decisions(&chain, &ctx, 200, Some("text/event-stream")),
+            [true; 2],
+            "a streamed answer must stay unbuffered"
         );
         let (first, rest) = body.split_at(split);
         let forwarded = drive_token_stream(

@@ -8831,7 +8831,9 @@ impl RequestContext {
     /// forged or erased from outside `ai_stream_router`.
     ///
     /// Deliberately exposes NOTHING about the claim — not the owner, model,
-    /// destination, TLS, DNS decision, query, or credential. Only its existence.
+    /// destination, TLS, DNS decision, query, or credential. Only its existence
+    /// and, through [`Self::provider_stream_is_normalized`], whether the claimed
+    /// provider's answer is rewritten.
     ///
     /// Intentionally UNCLAIMED pass-through (the operator disabled fail-closed
     /// missing/unmatched-model behavior) is a different state with no claim, and
@@ -8839,6 +8841,20 @@ impl RequestContext {
     #[inline]
     pub(crate) fn has_ai_stream_router_claim(&self) -> bool {
         self.ai_stream_router_claim.is_some()
+    }
+
+    /// Whether the claiming `ai_stream_router` instance rewrites this provider
+    /// response into an OpenAI event stream. `content_type` is the provider's
+    /// own label, which a JSON-framed Gemini stream shares with a document.
+    #[inline]
+    pub(crate) fn provider_stream_is_normalized(
+        &self,
+        response_status: u16,
+        content_type: Option<&str>,
+    ) -> bool {
+        self.ai_stream_router_claim
+            .as_deref()
+            .is_some_and(|claim| claim.normalizes_response(response_status, content_type))
     }
 
     /// Publish the transport's proof that the complete request body is empty.
