@@ -951,7 +951,7 @@ refusal: HTTP **502** with the existing `Response body too large` JSON error
 and numeric `limit`, plus the existing
 gateway-owned `overload` header token. It uses `DispatchPolicyRejected`, not
 `GatewayBufferCapacity` or `ResponseBodyTooLarge`, so the closed sets stay at
-nine header tokens and nineteen error classes. Private request provenance restores
+nine header tokens and 21 error classes. Private request provenance restores
 the header after mutable hooks and stamps the class in the shared transaction-log
 funnel, including native H3 and cross-protocol paths.
 

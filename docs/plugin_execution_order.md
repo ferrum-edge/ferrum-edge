@@ -368,7 +368,7 @@ Body-aware plugins such as `graphql`, request-side `body_validator`, `openapi_va
 
 Priority ordering inside `before_proxy` only protects a plugin from the plugins
 that run *before* it. A plugin that strips client credentials and installs a
-third-party credential there — today only `ai_stream_router` (2984) — is still
+third-party credential there — for example `ai_stream_router` (2984) — is still
 followed by the generic `request_transformer` (3000), by a deferred
 routing-header hook, and by a `pre_proxy` function's backend header overlay, any
 of which can add, overwrite, or rename that header afterwards (advisory
@@ -394,13 +394,19 @@ which has rejection plumbing on every dispatcher. The whole pass is gated on the
 precomputed `ENFORCES_FINAL_BACKEND_HEADER_POLICY` capability bit, so chains
 without such a plugin do no extra work.
 
+Three built-in plugins declare `enforces_final_backend_header_policy()` when
+enabled: `ai_stream_router`, `ai_federation` with `streaming.enabled: true`, and
+`mcp_gateway` in `aggregate_router` mode. The first two re-assert the provider
+credential boundary; `mcp_gateway` re-asserts the upstream session header and,
+for an MCP upstream, that server's credential headers.
+
 Because the mutation happens after every `before_proxy` hook, no fingerprint
 taken during that phase can witness it. Plugin-cache construction therefore
 fails closed on `request_deduplication` composed with a plugin declaring this
-capability. `response_caching` needs no separate rule: today's only declarer is
+capability. `response_caching` needs no separate rule: all three declarers are
 already refused by its deferred-request-body-transformer rule, and its lookup
-population (GET/HEAD with a transport-proven empty upload) cannot overlap a POST
-JSON claim.
+population (GET/HEAD with a transport-proven empty upload) cannot overlap the
+`POST` JSON requests they claim.
 
 ### The rest of the provider boundary
 
@@ -571,6 +577,10 @@ its own rule for encoded bodies. `ai_tool_governor` claims every `POST` while it
 enforces a request surface. A guard or firewall configured to forward what it
 cannot inspect, and a `dry_run` governor, claim nothing. Each reads the staged
 plaintext in its final hook and leaves the body alone when it is not JSON.
+`ai_prompt_shield` (unless `action` is `warn`), `a2a_gateway`, `mcp_gateway` in
+`aggregate_router` mode, and `ai_prompt_compressor` with `preserve_tag` claim
+only requests that their configured policy inspects and can refuse;
+`ai_prompt_shield` does not limit this to JSON labels.
 
 - **Nothing claims the request, or the finalized bytes are identity-coded.**
   Nothing changes. Ordinary compressed uploads keep flowing to backends that

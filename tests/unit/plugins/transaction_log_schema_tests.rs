@@ -610,9 +610,16 @@ fn cookbook_yaml_blocks() -> Vec<String> {
         .split("\n## ")
         .next()
         .expect("cookbook body");
+    let blocks = yaml_blocks(cookbook);
+    assert!(!blocks.is_empty(), "no cookbook YAML blocks found");
+    blocks
+}
+
+/// Every fenced YAML block in `markdown`, with LF or CRLF line endings.
+fn yaml_blocks(markdown: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut current: Option<String> = None;
-    for line in cookbook.lines() {
+    for line in markdown.lines() {
         let trimmed = line.trim_end();
         if current.is_none() {
             if trimmed == "```yaml" {
@@ -631,8 +638,7 @@ fn cookbook_yaml_blocks() -> Vec<String> {
             buffer.push('\n');
         }
     }
-    assert!(current.is_none(), "unterminated YAML cookbook block");
-    assert!(!blocks.is_empty(), "no cookbook YAML blocks found");
+    assert!(current.is_none(), "unterminated YAML block");
     blocks
 }
 
@@ -681,6 +687,41 @@ fn test_every_published_cookbook_schema_passes_admission() {
         compiled_any,
         "no cookbook block carried a schema definition"
     );
+}
+
+#[test]
+fn test_published_allowlist_recipe_emits_only_its_listed_fields() {
+    let section = LOG_SCHEMA_DOC
+        .split("### Strict JSON shape (minimal allowlist)")
+        .nth(1)
+        .expect("allowlist recipe section");
+    let recipe = yaml_blocks(section)
+        .into_iter()
+        .next()
+        .expect("allowlist recipe block");
+    let doc: Value = serde_yaml::from_str(&recipe).expect("recipe is valid YAML");
+    let schema = doc.get("schema").expect("recipe has a schema").clone();
+    let listed: BTreeSet<String> = schema["order"]
+        .as_array()
+        .expect("recipe has an order")
+        .iter()
+        .map(|entry| entry.as_str().expect("order entry is a string").to_string())
+        .collect();
+
+    let summary = TransactionSummary {
+        consumer_username: Some("alice".into()),
+        backend_resolved_ip: Some("10.5.0.10".into()),
+        request_user_agent: Some("curl/8.0".into()),
+        ..grpc_summary()
+    };
+    let projected = project(&summary, schema);
+    let emitted: BTreeSet<String> = projected
+        .as_object()
+        .expect("record is an object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(emitted, listed);
 }
 
 #[test]

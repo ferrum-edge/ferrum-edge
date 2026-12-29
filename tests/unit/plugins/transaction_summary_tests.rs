@@ -534,6 +534,27 @@ fn test_error_class_serializes_all_variants() {
 }
 
 #[test]
+fn test_error_class_reference_lists_every_value() {
+    use ferrum_edge::retry::ErrorClass;
+
+    const PLUGINS_DOC: &str = include_str!("../../../docs/plugins.md");
+    let reference = PLUGINS_DOC
+        .split("**`error_class` values**")
+        .nth(1)
+        .and_then(|rest| rest.split("Only set when the gateway itself").next())
+        .expect("error_class value list in docs/plugins.md");
+
+    for class in ErrorClass::ALL {
+        let value = class.as_str();
+        assert!(
+            reference.contains(&format!("`{value}` — "))
+                || reference.contains(&format!("- `{value}` / ")),
+            "docs/plugins.md does not list the `{value}` error class"
+        );
+    }
+}
+
+#[test]
 fn test_summary_with_error_class_roundtrip() {
     use ferrum_edge::retry::ErrorClass;
 

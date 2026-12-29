@@ -342,7 +342,7 @@ that relays that `508` labels its own row `backend_error` (see
 [Proxy hop limit](routing.md#proxy-hop-limit)).
 A backend 5xx with neither a class nor a gateway phase carries
 `backend_error`, matching its `X-Gateway-Error` header so the two can be
-joined. 2xx/3xx/4xx omit the label. Cardinality bound is **25** compiled-in
+joined. 2xx/3xx/4xx omit the label. Cardinality bound is **27** compiled-in
 tokens.
 
 `X-Gateway-Error` stays on the coarser nine-token header vocabulary
@@ -351,7 +351,7 @@ gateway tokens and the header-only `request_timeout`; a route-deadline `504`
 that token covers is labelled `dispatch_policy_rejected` here). Access-log
 `error_class` stays granular `ErrorClass::as_str` on every status. Mapping: [error_classification.md](error_classification.md#http-observability-vocabulary-x-gateway-error).
 
-`ferrum_stream_disconnects_total{error_class}` uses the same 19
+`ferrum_stream_disconnects_total{error_class}` uses the same 21
 `ErrorClass::as_str` values as stream logs and omits the label when unset.
 
 ### Per-plugin logging-sink record loss

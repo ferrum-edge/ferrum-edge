@@ -8257,7 +8257,7 @@ async fn run_finalized_request_egress_hooks_inner(
 /// Re-assert every configured backend-boundary header policy over the finalized
 /// outbound header map (`GHSA-xhp5-hqj8-3mwg`).
 ///
-/// A plugin that installs a third-party credential from `before_proxy` (today:
+/// A plugin that installs a third-party credential from `before_proxy` (such as
 /// `ai_stream_router`) is only protected against plugins ordered before it. The
 /// generic `request_transformer` runs later and can add, overwrite, or rename
 /// any header; a `pre_proxy` function's backend overlay and the deferred

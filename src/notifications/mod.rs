@@ -10,8 +10,9 @@
 //!   subsystem that wants to expose a `channels: { name -> def }` block to
 //!   operators.
 //! - [`templating`] — `${var}` substitution with dry-run validation.
-//! - [`dispatch`] — bounded-concurrency fire-and-forget fan-out with classified
-//!   retries, generation tracking, and delivery metrics.
+//! - [`dispatch`] — bounded-concurrency fire-and-forget delivery to one channel
+//!   per call, with classified retries, generation tracking, and delivery
+//!   metrics.
 //! - [`metrics`] — process-wide, bounded-cardinality delivery counters/gauges.
 //! - [`outcome`] — permanent vs transient failure classification.
 //! - [`generation`] — per-plugin-generation admission and drain.

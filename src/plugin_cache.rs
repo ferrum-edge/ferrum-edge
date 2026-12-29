@@ -1181,10 +1181,11 @@ pub(crate) fn validate_plugin_security_composition(
                 ));
             }
             // No separate `enforces_final_backend_header_policy` rule here
-            // (`GHSA-xhp5-hqj8-3mwg`): today's declarers — `ai_stream_router` and
-            // a streaming-enabled `ai_federation` — are already refused by the
-            // deferred request-body transformer rule above (both rewrite the
-            // provider-visible body), and response caching admits only GET/HEAD
+            // (`GHSA-xhp5-hqj8-3mwg`): today's declarers — `ai_stream_router`,
+            // a streaming-enabled `ai_federation`, and an aggregate-mode
+            // `mcp_gateway` — are already refused by the deferred request-body
+            // transformer rule above (all three rewrite the backend-visible
+            // body), and response caching admits only GET/HEAD
             // with a transport-proven empty upload — a population no POST JSON
             // claim can reach. Add one if a body-less plugin ever declares the
             // capability.
@@ -10192,7 +10193,8 @@ impl PluginCache {
         (inner.adaptive_concurrency_instances.len(), totals)
     }
 
-    /// Total number of tracked rate-limiter keys across all plugin instances.
+    /// Total number of keys tracked across all plugin instances that report a
+    /// count: rate limiters and other stateful plugins such as caches.
     pub fn total_rate_limiter_keys(&self) -> usize {
         let mut total = 0usize;
         let mut seen = std::collections::HashSet::new();

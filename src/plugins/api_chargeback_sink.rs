@@ -5796,7 +5796,7 @@ fn validate_config(config: &ApiChargebackSinkConfig) -> Result<(), String> {
     if config.currency.trim().is_empty() {
         return Err(format!("{PLUGIN_NAME}: `currency` must not be empty"));
     }
-    // Both labels are copied verbatim into every exported row and count
+    // Both labels are copied verbatim into exported rows and count
     // against `MAX_CHARGE_EVENT_BYTES`. An unbounded label therefore admits a
     // configuration in which every per-event charge is refused after the
     // request already succeeded, silently disabling billing export. Reject the

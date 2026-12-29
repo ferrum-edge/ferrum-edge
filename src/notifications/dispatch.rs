@@ -1,7 +1,8 @@
 //! Bounded-concurrency notification dispatch with classified retries.
 //!
-//! `dispatch` / `dispatch_one` fan a [`Notification`] out under a caller-supplied
-//! `Semaphore`. Each channel send runs on a detached task admitted through
+//! [`dispatch_one`] sends a [`Notification`] to one channel under a
+//! caller-supplied `Semaphore`; callers loop over their channels to fan out.
+//! Each channel send runs on a detached task admitted through
 //! [`crate::observability_delivery`] so process shutdown can drain it under the
 //! global budget. When the semaphore is exhausted the alert is dropped with a
 //! `warn!` (and a backpressure metric) rather than queued.

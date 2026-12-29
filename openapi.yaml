@@ -2701,7 +2701,7 @@ paths:
         Returns a comprehensive snapshot of the gateway's runtime state including
         request throughput, connection pool sizes, circuit breaker states, health
         check results, load balancer active connections, cache statistics, consumer
-        index breakdowns, rate limiter tracked keys, and database rejected-delta
+        index breakdowns, tracked plugin keys, and database rejected-delta
         polling state in `database` and `cp` modes. The `tcp_connection_throttle` status
         object states that its configured concurrent-connection limit is
         process-local and independently enforced per replica.
@@ -21541,16 +21541,23 @@ components:
     AdminMetricsRateLimiting:
       type: object
       description: |
-        Rate limiter state across all plugin instances. Each tracked key
-        represents a unique client (by IP or consumer) with an active
-        rate-limit window. Bounded to 100K entries per plugin instance.
+        Tracked-key state across all plugin instances that report a key count:
+        rate limiters plus other state/cache plugins. The capacity depends on
+        each contributing plugin; a `rate_limiting` instance admits no new local
+        or Redis-fallback key at its `max_state_entries` (default 100,000).
       required: [tracked_key_count]
       properties:
         tracked_key_count:
           type: integer
           description: |
-            Total number of rate-limit keys currently tracked across all
-            rate_limiting plugin instances (deduplicated by plugin identity)
+            Total keys currently tracked across deduplicated plugin instances
+            that report a tracked-key count: rate limiters (`rate_limiting` and
+            the other rate-limiting plugins) plus other state/cache plugins such
+            as `request_deduplication`, `ai_semantic_cache`, and
+            `adaptive_concurrency`. For `rate_limiting`, each key is one
+            rate-limit budget, for example that of one client IP or consumer.
+            Idle keys count until they are evicted; with Redis, only local
+            fallback keys count.
 
     AdminMetricsAdaptiveConcurrency:
       type: object
@@ -23935,11 +23942,11 @@ components:
             # is still bound-checked at admission.
             queue.buffering.max.messages:
               type: string
-              description: "librdkafka producer queue depth, 1-100000."
+              description: "librdkafka producer queue depth, 1-100000. Ferrum Edge sets 10000 when omitted, not librdkafka's own default."
               pattern: '^([1-9][0-9]{0,4}|100000)$'
             queue.buffering.max.kbytes:
               type: string
-              description: "librdkafka producer queue size in KiB, 1-262144."
+              description: "librdkafka producer queue size in KiB, 1-262144. Ferrum Edge sets 65536 when omitted, not librdkafka's own default."
               pattern: '^([1-9][0-9]{0,4}|1[0-9]{5}|2[0-5][0-9]{4}|26[01][0-9]{3}|2620[0-9]{2}|2621[0-3][0-9]|26214[0-4])$'
             message.max.bytes:
               type: string
@@ -24247,7 +24254,10 @@ components:
             ordered emitters never share a Loki stream. Each replica and each
             rebuilt plugin generation therefore consumes a distinct active
             stream for every other label combination; size Loki
-            max_streams_per_user limits and reload cadence accordingly.
+            max_streams_per_user limits and reload cadence accordingly. Stream
+            (TCP/UDP) entries also always carry a protocol label (tcp, tcps, udp,
+            or dtls). A label that Ferrum Edge adds replaces a static label of
+            the same name.
         include_proxy_id_label:
           type: boolean
           default: true
@@ -24255,7 +24265,10 @@ components:
         include_status_class_label:
           type: boolean
           default: true
-          description: Add status_class (2xx/3xx/4xx/5xx) as a Loki label
+          description: >-
+            Add status_class (2xx/3xx/4xx/5xx/other) as a Loki label on
+            HTTP-family entries. `other` is every status outside 200-599,
+            including the 101 of an HTTP/1.1 WebSocket upgrade.
         gzip:
           type: boolean
           default: true
@@ -24426,6 +24439,7 @@ components:
             `[A-Za-z_][A-Za-z0-9_.-]*` (max 64 ASCII bytes) and cannot
             override reserved runtime tags or effective schema-renamed runtime
             keys (enforced at construction).
+            Values are cut to at most 64 bytes.
             Encoded global_tags (+ authoritative namespace) are capped at
             400 bytes.
         flush_interval_ms:
@@ -25051,7 +25065,9 @@ components:
             Number of re-attempts after the initial send for transient
             transport/HTTP failures (408/429/5xx and connect/timeout errors).
             Retries hold the dispatch semaphore permit and never enqueue extra
-            work. Permanent failures (other 4xx) are not retried.
+            work. Permanent failures (other 4xx) are not retried. The email
+            channel retries temporary SMTP failures, for example a `4yz` reply
+            or a timeout, but not permanent ones, for example a `5yz` reply.
         delivery_retry_base_ms:
           type: integer
           format: uint32
@@ -25480,7 +25496,7 @@ components:
           minimum: 100
           maximum: 120000
           default: 10000
-          description: Bounds each SMTP command/reply exchange, including DATA.
+          description: Applied independently to each SMTP command write and each reply read, so one command/reply exchange can take up to two times this value. After the `DATA` reply, the message write, the terminator write, and the final reply read each get their own budget, so completing a message can take up to three times this value.
 
     ProxyAlertsPagerDutyChannel:
       type: object
@@ -26151,6 +26167,8 @@ components:
           description: >-
             Max retained bytes per request-derived string span attribute (consumer,
             user agent, route, namespace, addresses, url.path, mesh attributes).
+            url.path also has a fixed 512-byte cap, which this option can lower
+            but not raise.
             Configured identity — service_name and deployment_environment, in both the
             span and resource attribute sets — is retained as configured.
         max_retries:
@@ -26198,7 +26216,9 @@ components:
         include_url_path:
           type: boolean
           default: true
-          description: Include bounded url.path attribute (never used as span name)
+          description: >-
+            Include the url.path attribute (never used as span name), cut at 512
+            bytes or at max_attribute_bytes, whichever is smaller.
         compression:
           type: string
           pattern: '^\s*([Nn][Oo][Nn][Ee]|[Gg][Zz][Ii][Pp])\s*$'
@@ -32699,7 +32719,13 @@ components:
           items:
             type: string
           default: [result]
-          description: JSON object-key path to the decision value in OPA's response.
+          description: >-
+            JSON object-key path to the decision value in OPA's response. OPA
+            returns the value found at policy_path in `result`, so keep the
+            default when policy_path names the decision rule itself
+            (ferrum/authz/allow) and use [result, allow] when it names the
+            package (ferrum/authz). A path that finds nothing denies the
+            request.
         include_method:
           type: boolean
           default: true
@@ -44516,7 +44542,7 @@ components:
           description: >-
             Currency label written to each charge event. Runtime also rejects
             whitespace-only values after trim, and bounds the label at 512
-            UTF-8 bytes: it is copied verbatim into every exported row and
+            UTF-8 bytes: it is copied verbatim into exported rows and
             counts against the bounded charge-event budget, so a longer label
             would make every per-event export fail admission. `maxLength`
             counts characters, so the runtime byte bound is the stricter of the

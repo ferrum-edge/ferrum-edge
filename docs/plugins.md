@@ -836,7 +836,7 @@ Sends transaction metrics to a StatsD-compatible server (StatsD, Datadog DogStat
 | `host` | String | *(required)* | StatsD server hostname or IP address (non-empty; no scheme, path, query, fragment, credentials, or `host:port`) |
 | `port` | Integer | `8125` | StatsD server UDP port (1–65535) |
 | `prefix` | String | `FERRUM_NAMESPACE` | Metric name prefix (e.g., `ferrum.request.count`). Defaults to the gateway's `FERRUM_NAMESPACE` value (default: `"ferrum"`). Leading/trailing whitespace is trimmed; empty after trim is rejected. Sanitized for line-protocol safety; max 256 bytes after sanitization. |
-| `global_tags` | Object | *(none)* | Extra DogStatsD tags appended to every metric. Keys cannot override reserved runtime tags (`namespace`, `method`, `status`, `status_class`, `grpc_status`, `proxy`, `protocol`, `error`, `cause`, `direction`, `body_outcome`, `body_error`, `result`, `io_side`, `error_class`) or any effective key introduced by a schema rename. Encoded `global_tags` + authoritative `namespace` tag are capped at 400 bytes. |
+| `global_tags` | Object | *(none)* | Extra DogStatsD tags appended to every metric. Keys cannot override reserved runtime tags (`namespace`, `method`, `status`, `status_class`, `grpc_status`, `proxy`, `protocol`, `error`, `cause`, `direction`, `body_outcome`, `body_error`, `result`, `io_side`, `error_class`) or any effective key introduced by a schema rename. Each value is cut to at most 64 bytes. Encoded `global_tags` + authoritative `namespace` tag are capped at 400 bytes. |
 | `flush_interval_ms` | Integer | `500` | Max milliseconds before flushing buffered metrics (50–600000) |
 | `buffer_capacity` | Integer | `10000` | Channel capacity — new entries are dropped when full (1–1000000) |
 | `max_batch_lines` | Integer | `50` | Max transaction records to batch before flushing (1–10000). Each record renders several newline-separated metric lines; the threshold counts records, not metric lines. |
@@ -851,7 +851,7 @@ Records are flushed when `max_batch_lines` transaction records are queued **or**
 
 **DNS handling.** The StatsD endpoint is resolved through the gateway's shared `DnsCache` at startup (pre-warmed via `warmup_hostnames()`) and re-resolved every 60 seconds by the background flush task. If the resolved address changes (DNS flip, service discovery update), the UDP socket is rebound to the new address without a gateway restart.
 
-**Tag sanitization and reserved identity.** Tag *values* (proxy name/id, protocol, configured global-tag values, and the authoritative namespace) replace `,` `|` `#` `:` whitespace and every Unicode control character with `_`. Empty values become the literal `none`. Request-derived values are capped at 64 bytes; the authoritative `namespace` tag preserves the full validated Ferrum namespace (up to 254 bytes) so distinct tenants cannot collide through silent truncation. Configured tag *keys* and schema rename targets are fail-closed validated (not rewritten). The gateway `namespace` tag is always appended and cannot be overridden by `global_tags`; `global_tags` also cannot duplicate an effective schema-renamed runtime key.
+**Tag sanitization and reserved identity.** Tag *values* (proxy name/id, protocol, configured global-tag values, and the authoritative namespace) replace `,` `|` `#` `:` whitespace and every Unicode control character with `_`. Empty values become the literal `none`. Request-derived values and configured `global_tags` values are cut to at most 64 bytes without an error or a warning, so long values that differ only near the end can become one tag value. The authoritative `namespace` tag preserves the full validated Ferrum namespace (up to 254 bytes) so distinct tenants cannot collide through silent truncation. Configured tag *keys* and schema rename targets are fail-closed validated (not rewritten). The gateway `namespace` tag is always appended and cannot be overridden by `global_tags`; `global_tags` also cannot duplicate an effective schema-renamed runtime key.
 
 **Mirror accounting.** Summaries with `mirror: true` are excluded from all `request.*` families. Shadow/mirror probes must not inflate client request counts, latency timers, or status-class series.
 
@@ -871,7 +871,7 @@ Records are flushed when `max_batch_lines` transaction records are queued **or**
 | `{prefix}.request.client_disconnect` | Counter | Emitted only when the terminal HTTP summary records `client_disconnected: true` |
 | `{prefix}.request.body_incomplete` | Counter | Emitted when terminal body delivery did not complete (`body_outcome:incomplete`) |
 
-Tags: `method`, `status`, `status_class`, `grpc_status` (gRPC only), `proxy`, `body_outcome`, `body_error`, `namespace` (plus any `global_tags`).
+Tags: `method`, `status`, `status_class`, `grpc_status` (gRPC only), `proxy`, `body_outcome`, `body_error`, `namespace` (plus any `global_tags`). `method` (the default key, which a schema can rename or omit) is one of `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`, or `PATCH`; every other method is sent as `other`, which keeps request-controlled tag cardinality bounded.
 
 **`grpc_status` composition.** Native gRPC RPCs normally complete with HTTP `200` and carry the application outcome in trailers. StatsD keeps HTTP `status` / `status_class` as the transport dimension and adds a separate bounded `grpc_status` tag (and matching `request.grpc_status.{code}` counter) from the authoritative terminal summary value:
 
@@ -950,7 +950,7 @@ config:
 
 #### DogStatsD / Datadog Integration
 
-The `global_tags` config maps directly to DogStatsD tag format (`|#key:value,key:value`). Per-request tags (method, status, proxy, body outcome) and the authoritative `namespace` tag are always included. To route metrics to Datadog:
+The `global_tags` config maps directly to DogStatsD tag format (`|#key:value,key:value`). The authoritative `namespace` tag is always included, and so are the per-request tags (method, status, proxy, body outcome) unless a schema omits them. To route metrics to Datadog:
 
 1. Point `host` at your Datadog Agent or DogStatsD server
 2. Set `global_tags` with environment and service metadata (not reserved keys)
@@ -1156,7 +1156,7 @@ images; no runtime `libssl` is needed. FIPS enforcement still rejects
 
 Hot-path admission is lock-free: Ferrum reserves a bounded channel slot and a worst-case `max_entry_bytes` lease from the `buffer_max_bytes` budget before serializing or cloning attacker-shaped summary fields, enforces the exact per-entry limit, then shrinks the lease to the queued payload/key record's retained size. Local `ThreadedProducer::send` success only means librdkafka admitted its own copy of the record to its in-memory queue, so Ferrum does **not** release the lease at that handoff: the lease moves into the record's librdkafka delivery opaque, keeping a stalled broker's queue charged to both the per-instance `buffer_max_bytes` budget and the process-wide retained-byte ceiling. The lease is released exactly once — by the delivery callback (terminal delivery, terminal failure, or purge-on-destroy) or by the immediate-`send`-rejection path that hands the opaque back. Terminal broker acknowledgement (including the local completion semantics of `acks: 0`) is observed through that callback and exported as authenticated `kafka_logging` diagnostics/metrics (fixed labels/counters only). Graceful shutdown and reload stop admission, wait for already-reserved admits and the batching worker, then run one producer flush bounded (including blocking-pool scheduling) by `flush_timeout_seconds`. When a reload drops the last handle to a still-live generation, that ordered finalize runs on a tracked background task rather than in whichever request released the handle, so a buffered response is never held for the flush budget; graceful shutdown still joins it.
 
-The Ferrum worker hands librdkafka up to 256 records per turn (a partially filled batch waits at most 10 ms). If librdkafka's own queue (`queue.buffering.max.messages` / `queue.buffering.max.kbytes`) is full, the worker backs off (10 ms doubling to 500 ms) for up to 5 seconds per record waiting for space instead of dropping the record at once, so Ferrum's `buffer_capacity` channel keeps absorbing a short broker stall. A record that exhausts that budget is counted as `queue_rejected`, and later queue-full records drop immediately until an enqueue succeeds again; no backoff runs once admission is closed. The `healthy` gauge also clears (with `last_failure.operation` `admission`) when records are shed because the Ferrum channel or the retained-byte budget is saturated, and recovers on the next terminal delivery.
+The Ferrum worker hands librdkafka up to 256 records per turn (a partially filled batch waits at most 10 ms). If librdkafka's own queue (`queue.buffering.max.messages` / `queue.buffering.max.kbytes`, by default `10000` messages / `65536` KiB) is full, the worker backs off (10 ms doubling to 500 ms) for up to 5 seconds per record waiting for space instead of dropping the record at once, so Ferrum's `buffer_capacity` channel keeps absorbing a short broker stall. A record that exhausts that budget is counted as `queue_rejected`, and later queue-full records drop immediately until an enqueue succeeds again; no backoff runs once admission is closed. The `healthy` gauge also clears (with `last_failure.operation` `admission`) when records are shed because the Ferrum channel or the retained-byte budget is saturated, and recovers on the next terminal delivery.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -1178,7 +1178,7 @@ The Ferrum worker hands librdkafka up to 256 records per turn (a partially fille
 | `ssl_no_verify` | Boolean | *(gateway default)* | Skip broker TLS certificate verification. Falls back to `FERRUM_TLS_NO_VERIFY` |
 | `ssl_certificate_location` | String | *(none)* | Path to client certificate for mTLS |
 | `ssl_key_location` | String | *(none)* | Path to client private key for mTLS |
-| `producer_config` | Object | *(none)* | Escape hatch: additional librdkafka producer properties as string key-value pairs. Cannot override `bootstrap.servers` or top-level TLS/SASL controls, including official aliases (`sasl.mechanisms`), PEM/keystore identity alternatives, or hostname-verification disablement. Keys that load native code, run a command on the gateway host, or make librdkafka read or write a gateway file (`plugin.library.paths`, `ssl.engine.location`, `ssl.engine.id`, `ssl.providers`, `sasl.kerberos.kinit.cmd`, `sasl.kerberos.keytab`, `sasl.oauthbearer.assertion.private.key.file`, `sasl.oauthbearer.assertion.file`, `sasl.oauthbearer.assertion.jwt.template.file`, `https.ca.location`, `offset.store.path`) are refused for every token, `admin` included, unless the node sets `FERRUM_KAFKA_ALLOW_NATIVE_CONFIG=true`; namespace-claimed `operator` tokens cannot introduce or change them even then (a value already stored is left alone). `transactional.id` is refused outright: the logging lifecycle never calls `init_transactions`/`begin_transaction`/`commit_transaction`, so a transactional producer would reject every record — refusing it at admission avoids publishing a permanently unusable sink. Properties owned by `acks`, `message_timeout_ms`, and `compression` are refused in every spelling (including librdkafka aliases and the `topic.` prefix), and two keys naming the same librdkafka property (for example `linger.ms` and `queue.buffering.max.ms`, matched case-insensitively and through `topic.`) are refused, because rust-rdkafka applies its config map in hash order and the effective value would change between process starts. TLS-namespace properties require `ssl`/`sasl_ssl`; SASL/HTTPS-auth properties require `sasl_plaintext`/`sasl_ssl`. Queue/message byte budgets cannot exceed Ferrum hard maxima and are accepted only under their own names (`topic.`-prefixed spellings such as `topic.message.max.bytes` are refused). `ssl.crl.location` cannot conflict with the gateway CRL baseline when verification is enabled. Values carrying inline PEM private-key material are rejected regardless of property name — use `ssl_key_location` or an external secret reference; the rejection names only the property, never the material. In admin projections every property outside a compiled-in safe-tuning allow-list is replaced by `[REDACTED]`, so librdkafka properties that are (or become) sensitive upstream are covered by default |
+| `producer_config` | Object | *(none)* | Escape hatch: additional librdkafka producer properties as string key-value pairs. Cannot override `bootstrap.servers` or top-level TLS/SASL controls, including official aliases (`sasl.mechanisms`), PEM/keystore identity alternatives, or hostname-verification disablement. Keys that load native code, run a command on the gateway host, or make librdkafka read or write a gateway file (`plugin.library.paths`, `ssl.engine.location`, `ssl.engine.id`, `ssl.providers`, `sasl.kerberos.kinit.cmd`, `sasl.kerberos.keytab`, `sasl.oauthbearer.assertion.private.key.file`, `sasl.oauthbearer.assertion.file`, `sasl.oauthbearer.assertion.jwt.template.file`, `https.ca.location`, `offset.store.path`) are refused for every token, `admin` included, unless the node sets `FERRUM_KAFKA_ALLOW_NATIVE_CONFIG=true`; namespace-claimed `operator` tokens cannot introduce or change them even then (a value already stored is left alone). `transactional.id` is refused outright: the logging lifecycle never calls `init_transactions`/`begin_transaction`/`commit_transaction`, so a transactional producer would reject every record — refusing it at admission avoids publishing a permanently unusable sink. Properties owned by `acks`, `message_timeout_ms`, and `compression` are refused in every spelling (including librdkafka aliases and the `topic.` prefix), and two keys naming the same librdkafka property (for example `linger.ms` and `queue.buffering.max.ms`, matched case-insensitively and through `topic.`) are refused, because rust-rdkafka applies its config map in hash order and the effective value would change between process starts. TLS-namespace properties require `ssl`/`sasl_ssl`; SASL/HTTPS-auth properties require `sasl_plaintext`/`sasl_ssl`. librdkafka's queue defaults to `10000` messages (`queue.buffering.max.messages`, hard maximum `100000`) and `65536` KiB (`queue.buffering.max.kbytes`, hard maximum `262144`) instead of librdkafka's own larger defaults; records in that queue also stay charged to `buffer_max_bytes`, so raise that budget too when you size for a longer broker stall. Queue/message byte budgets cannot exceed Ferrum hard maxima and are accepted only under their own names (`topic.`-prefixed spellings such as `topic.message.max.bytes` are refused). `ssl.crl.location` cannot conflict with the gateway CRL baseline when verification is enabled. Values carrying inline PEM private-key material are rejected regardless of property name — use `ssl_key_location` or an external secret reference; the rejection names only the property, never the material. In admin projections every property outside a compiled-in safe-tuning allow-list is replaced by `[REDACTED]`, so librdkafka properties that are (or become) sensitive upstream are covered by default |
 
 Delivery reporting is plugin-owned: `producer_config.delivery.report.only.error`
 is rejected regardless of value or casing, and Ferrum always enables successful
@@ -1310,6 +1310,7 @@ independently attributable without logging request credentials.
 - `read_write_timeout` — backend read or write exceeded the configured watermark
 - `protocol_error` — HTTP/2 or HTTP/3 protocol-level error after a stream is opened (RST_STREAM, GOAWAY, RFC 6455 WS protocol violation)
 - `response_body_too_large` / `request_body_too_large` — body exceeded the configured maximum
+- `request_header_too_large` — the client's request headers or request trailers exceeded the field-section limit an HTTP/3 backend advertises (`SETTINGS_MAX_FIELD_SECTION_SIZE`); health-neutral, never retried, surfaced as `431` / gRPC `RESOURCE_EXHAUSTED` when the response has not started
 - `gateway_buffer_capacity` — the gateway's aggregate budget for retained (buffered) response bodies refused this response; gateway-local transient capacity, health-neutral, surfaced as `503` / gRPC `RESOURCE_EXHAUSTED`
 - `connection_pool_error` — could not acquire/create an HTTP client from the pool, or an HTTP/3 backend refused the request without processing it (`H3_REQUEST_REJECTED`)
 - `port_exhaustion` — EADDRNOTAVAIL — all ephemeral ports in use
@@ -1662,8 +1663,8 @@ Ships transaction logs to Grafana Loki via the push API (`POST /loki/api/v1/push
 | `authorization_header` | string | (none) | `Authorization` header value (Bearer/Basic); leading/trailing whitespace is rejected |
 | `custom_headers` | object | `{}` | Extra HTTP headers (e.g., `X-Scope-OrgID`); names use HTTP token syntax and are at most 65,535 bytes; values may be UTF-8 (`café`) but cannot contain NUL/CR/LF |
 | `labels` | object | `{"service":"ferrum-edge"}` | Static labels; names beginning `__` and reserved `ferrum_emitter` are rejected; names are at most 1,024 characters and values at most 2,048 characters |
-| `include_proxy_id_label` | bool | `true` | Add `proxy_id` as a label |
-| `include_status_class_label` | bool | `true` | Add `status_class` (2xx/3xx/4xx/5xx) as a label |
+| `include_proxy_id_label` | bool | `true` | Add `proxy_id` as a label on HTTP-family entries with a matched proxy and on every stream (TCP/UDP) entry |
+| `include_status_class_label` | bool | `true` | Add `status_class` (`2xx`/`3xx`/`4xx`/`5xx`/`other`) as a label on HTTP-family entries. `other` is every status outside 200–599, including the `101` of an HTTP/1.1 WebSocket upgrade |
 | `gzip` | bool | `true` | Gzip-compress request bodies |
 | `batch_size` | integer | `100` | Max entries per batch (1–10,000) |
 | `max_entry_bytes` | integer | `65536` | Maximum retained bytes for one JSON line plus labels (1,024–1,048,576); the configured serializer's minimum HTTP and stream lines plus static, reserved, and worst-case dynamic label values must fit. A larger line is [shortened](#long-records) |
@@ -1673,6 +1674,15 @@ Ships transaction logs to Grafana Loki via the push API (`POST /loki/api/v1/push
 Also accepts the [common batching sink options](#common-batching-sink-options): `batch_size`, `flush_interval_ms`, `max_retries`, `retry_delay_ms`, `buffer_capacity`, `max_entry_bytes`, `buffer_max_bytes` (hard max 268435456 / 256 MiB), and `schema` / `schema_ref` (see [docs/log_schema.md](log_schema.md)). The rows above override the shared defaults and bounds; Loki retries use exponential backoff.
 
 HTTP **204 No Content** is Loki's canonical delivery success. A received 204 is treated as committed even if the best-effort response drain is incomplete, because retrying after the sink accepted the batch can duplicate entries. Other 2xx responses from Loki-compatible receivers or intermediaries are accepted only when their response drains completely and is empty. Loki's blocked-ingestion status **260**, non-empty or anomalously drained compatible-success responses, 3xx, and non-retryable 4xx responses are terminal; transport failures, 408, 429, and 5xx retry with capped exponential backoff and full jitter. Response bodies are never logged or retained: they are discarded with a 1 MiB cap and a one-second timeout, and diagnostics contain only status and bounded size/drain classifications. Loki-compatible receivers should return the standard 204.
+
+Every entry carries the static `labels` and `ferrum_emitter`. The labels added per entry depend on its record type:
+
+| Record | Added labels |
+|---|---|
+| HTTP, gRPC, and WebSocket (upgrade handshake and session end) | `proxy_id`, `status_class` |
+| Stream (TCP/UDP) | `proxy_id`, `protocol` (`tcp`, `tcps`, `udp`, or `dtls`) |
+
+`protocol` has no option to turn it off. An added label replaces a static label of the same name, so a static `protocol` label survives only on HTTP-family entries.
 
 The outer Loki timestamp is assigned in the plugin's single flush order and is strictly increasing across batches. The original request/session timestamps remain in the structured JSON line, so completion-order batching does not invent event chronology. Ferrum Edge adds a unique `ferrum_emitter` label to each plugin instance; independently ordered replicas and reload generations therefore do not share a Loki stream. Reusing an emitter across generations would be unsafe because old and new cache generations can flush concurrently. Consequently, every replica and every rebuilt Loki plugin generation creates one active Loki stream per remaining label combination until the prior stream ages out. Operators with frequent file/DP/mesh/global reloads should monitor tenant stream utilization, avoid unnecessary rebuilds, and size Loki `max_streams_per_user` (or equivalent compatible-receiver limits) for replica count × generation overlap × label combinations; 429 responses are retried but sustained limit pressure still drops batches after the configured attempts.
 
@@ -1865,7 +1875,7 @@ cardinality bounded. gRPC transactions retain the HTTP transport status and add
 the terminal numeric `grpc_status` (`0`–`16`, or `OTHER` for malformed/future
 codes), so application failures under HTTP 200 are distinguishable. HTTP 5xx
 rows add an optional `error_class` label using granular `ErrorClass::as_str`
-(19 variants) or a gateway-authored token (`circuit_breaker_open`,
+(21 variants) or a gateway-authored token (`circuit_breaker_open`,
 `overload`, `config_stale`, `concurrency_limit`, `loop_detected`, `backend_error`) when the rejection has no
 `ErrorClass`; 2xx/3xx/4xx omit the label so the common series is not
 multiplied. `X-Gateway-Error` stays on the coarser nine-token header set.
@@ -2369,10 +2379,11 @@ mechanisms or authorities never share a `consumer_id` or a snapshot row
 control whether the exported row carries the transaction's `request_id` and
 `trace_id`. They apply to per-event rows only — snapshot deltas aggregate many
 transactions and always omit both. A disabled or unavailable value omits the
-JSON key entirely rather than writing an empty string. `currency` and
-`pricing_version` are required operator labels copied verbatim into every row;
-each is admitted up to 512 UTF-8 bytes and is rejected rather than truncated,
-because truncation would merge two distinct billing identities.
+JSON key entirely rather than writing an empty string. `currency` (default
+`USD`) and `pricing_version` (default `default`) are optional operator labels
+copied verbatim into exported rows; each must not be blank, is admitted up to
+512 UTF-8 bytes, and is rejected rather than truncated, because truncation would
+merge two distinct billing identities.
 
 Admission runs in three phases. The OpenAPI component covers shape and every
 bound JSON Schema can express; the runtime-free constructor (what
@@ -2541,14 +2552,14 @@ With tracing absent, the request unsampled, or propagation-only mode, every atte
 | `trace_context_trust` | String | `untrusted` | `untrusted` or `trusted` inbound parent policy |
 | `root_sampling` | String | `always_on` | `always_on`, `always_off`, or `ratio` for locally created roots |
 | `root_sampling_ratio` | Number | _(required for ratio)_ | Fraction in `[0.0, 1.0]` when `root_sampling=ratio`; rejected if set with any other `root_sampling` mode |
-| `include_url_path` | Boolean | `true` | Include bounded `url.path` attribute |
+| `include_url_path` | Boolean | `true` | Include the `url.path` attribute, cut at 512 bytes or at `max_attribute_bytes`, whichever is smaller |
 | `headers` | Object | `{}` | Custom HTTP headers sent with exports (values treated as secrets). Field names must be HTTP tokens and values must be legal HTTP header values. Names are case-insensitive, so two keys differing only in case are rejected; exporter-managed names (`Content-Type`, `Content-Length`, `Content-Encoding`, `Transfer-Encoding`, `Host`) are rejected, as is `Authorization` when `authorization` is set |
 | `authorization` | String | _(none)_ | `Authorization` header value for OTLP exports (secret). Rejected at construction — including in propagation-only mode — when it is not a legal HTTP header value |
 | `batch_size` | Integer | `50` | Spans per export batch (`1`–`10000`) |
 | `flush_interval_ms` | Integer | `5000` | Max delay before flushing a partial batch (`100`–`600000`) |
 | `buffer_capacity` | Integer | `10000` | Span-queue capacity; **new** spans are dropped when that queue is full (`1`–`100000`). The flush worker holds its in-flight batch outside the queue, so total pending spans can reach `buffer_capacity + batch_size` |
 | `buffer_max_bytes` | Integer | `16777216` | Aggregate queued span byte budget (`65536`–`268435456`) |
-| `max_attribute_bytes` | Integer | `2048` | Max retained bytes (`64`–`16384`) per **request-derived** string attribute (consumer, user agent, route, namespace, addresses, `url.path`, mesh attributes). Configured `service_name` / `deployment_environment` are not bounded by it |
+| `max_attribute_bytes` | Integer | `2048` | Max retained bytes (`64`–`16384`) per **request-derived** string attribute (consumer, user agent, route, namespace, addresses, `url.path`, mesh attributes). `url.path` also has a fixed 512-byte cap, which this option can lower but not raise. Configured `service_name` / `deployment_environment` are not bounded by it |
 | `max_retries` | Integer | `2` | Retry attempts on export failure (`0`–`10`) |
 | `retry_delay_ms` | Integer | `1000` | Base delay before the first retry (`0`–`60000`); later retries double it with ±25% jitter, capped at 60000 ms. A collector `Retry-After` overrides it for that attempt |
 | `compression` | String | `none` | `none` or `gzip`. With `gzip`, each OTLP/HTTP JSON batch is sent gzip-compressed with `Content-Encoding: gzip`. The compressed copy is charged to the process observability byte ceiling; if it cannot be reserved the batch is sent uncompressed and counted on `ferrum_observability_batch_materialization_fallbacks_total` |
@@ -4445,7 +4456,7 @@ Delegates HTTP-family request authorization to [Open Policy Agent](https://www.o
 | `fail_closed_status` | Integer | `503` | HTTP 4xx/5xx status returned when fail-closed handles OPA unavailability, timeouts, non-2xx responses, malformed JSON, or oversized responses. |
 | `fail_closed_body` | String | `{"error":"authorization service unavailable"}` | Response body returned on fail-closed OPA errors. |
 | `fail_closed_headers` | Object | `{}` | Headers added to fail-closed OPA error responses. Same validation and protocol-managed destination rejection as `deny_headers`. |
-| `decision_pointer` | String[] | `["result"]` | Path inside the OPA JSON response to evaluate. Use `["result","allow"]` for `{ "result": { "allow": true } }`. |
+| `decision_pointer` | String[] | `["result"]` | Path inside the OPA JSON response to evaluate. OPA returns the value found at `policy_path` in `result`, so the two options must match. Keep the default when `policy_path` names the decision rule itself: `ferrum/authz/allow` returns `{ "result": true }`. Use `["result","allow"]` when `policy_path` names the package: `ferrum/authz` returns `{ "result": { "allow": true } }`. A pointer that finds nothing denies the request with `opa.reason` `decision_undefined`. |
 | `include_method` | Boolean | `true` | Include `input.method`. |
 | `include_path` | Boolean | `true` | Include `input.path`. |
 | `include_query` | Boolean | `true` | Include the request query as `input.query` (flat decoded map), `input.query_pairs` (ordered occurrence-complete pairs), and `input.query_ambiguity`. All three are decoded from the backend-bound query bytes as they stand at the OPA hook (a later `request_transformer` is outside the decision; see [What the decision binds](#what-the-decision-binds)). Query credentials are omitted by default. |
@@ -4549,7 +4560,7 @@ plugin_name: opa
 config:
   opa_host: "http://opa.opa-system.svc.cluster.local:8181"
   allow_plaintext: true   # in-cluster OPA over http; prefer https off-node
-  policy_path: "ferrum/authz/allow"
+  policy_path: "ferrum/authz"   # the package; its `allow` rule is selected below
   timeout_ms: 500
   fail_open: false
   decision_pointer: ["result", "allow"]
