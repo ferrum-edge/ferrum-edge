@@ -4969,49 +4969,19 @@ fn http_route_match_signature(entry: &Value) -> String {
         parts.push(format!("method={}", json_string(method)));
     }
 
-    let mut headers = Vec::new();
-    if let Some(headers_array) = entry.get("headers").and_then(Value::as_array) {
-        for header in headers_array {
-            if !gateway_match_type_is_exact(header) {
-                continue;
-            }
-            let Some(name) = string_field(header, "name") else {
-                continue;
-            };
-            let Some(value) = string_field(header, "value") else {
-                continue;
-            };
-            headers.push(format!(
-                "{}={}",
-                name.to_ascii_lowercase(),
-                json_string(value)
-            ));
-        }
-    }
+    let mut headers: Vec<String> = exact_route_predicates(entry, "headers")
+        .into_iter()
+        .map(|(name, value)| format!("header:{name}={}", json_string(value)))
+        .collect();
     headers.sort();
-    for header in headers {
-        parts.push(format!("header:{header}"));
-    }
+    parts.extend(headers);
 
-    let mut query_params = Vec::new();
-    if let Some(params_array) = entry.get("queryParams").and_then(Value::as_array) {
-        for param in params_array {
-            if !gateway_match_type_is_exact(param) {
-                continue;
-            }
-            let Some(name) = string_field(param, "name") else {
-                continue;
-            };
-            let Some(value) = string_field(param, "value") else {
-                continue;
-            };
-            query_params.push(format!("{}={}", json_string(name), json_string(value)));
-        }
-    }
+    let mut query_params: Vec<String> = exact_route_predicates(entry, "queryParams")
+        .into_iter()
+        .map(|(name, value)| format!("query:{}={}", json_string(&name), json_string(value)))
+        .collect();
     query_params.sort();
-    for param in query_params {
-        parts.push(format!("query:{param}"));
-    }
+    parts.extend(query_params);
 
     if parts.is_empty() {
         "{}".to_string()
@@ -5174,10 +5144,10 @@ fn grpc_route_match(entry: &Value) -> Result<GrpcRouteMatch, String> {
         if headers_value.is_null() {
             return Err(GRPC_EXPLICIT_NULL_HEADERS.to_string());
         }
-        let headers_array = headers_value
-            .as_array()
-            .ok_or_else(|| "matches[].headers must be an array".to_string())?;
-        for header in headers_array {
+        if !headers_value.is_array() {
+            return Err("matches[].headers must be an array".to_string());
+        }
+        for (_, header) in effective_route_predicates(entry, "headers") {
             if !gateway_match_type_is_exact(header) {
                 return Err(
                     "matches[].headers[].type is not supported; only Exact header matches are \
@@ -5190,18 +5160,16 @@ fn grpc_route_match(entry: &Value) -> Result<GrpcRouteMatch, String> {
             let value = string_field(header, "value")
                 .ok_or_else(|| "matches[].headers[].value is required".to_string())?;
             let name = name.to_ascii_lowercase();
-            if !headers.iter().any(|(existing, _)| existing == &name) {
-                // A route-authored `content-type` predicate replaces the
-                // canonical gRPC gate (see `grpc_dispatch_match_criteria_for`),
-                // so it must itself be a gRPC media type. Otherwise a
-                // `text/plain` header match would widen the GRPCRoute onto
-                // plain HTTP. The value is not echoed into the warning — it is
-                // unbounded operator input.
-                if name == "content-type" && !is_grpc_media_type(value) {
-                    return Err(GRPC_CONTENT_TYPE_MUST_NARROW.to_string());
-                }
-                headers.push((name, value.to_string()));
+            // A route-authored `content-type` predicate replaces the
+            // canonical gRPC gate (see `grpc_dispatch_match_criteria_for`),
+            // so it must itself be a gRPC media type. Otherwise a
+            // `text/plain` header match would widen the GRPCRoute onto
+            // plain HTTP. The value is not echoed into the warning — it is
+            // unbounded operator input.
+            if name == "content-type" && !is_grpc_media_type(value) {
+                return Err(GRPC_CONTENT_TYPE_MUST_NARROW.to_string());
             }
+            headers.push((name, value.to_string()));
         }
     }
 
@@ -5217,14 +5185,14 @@ fn grpc_route_extension_path_plan(path: &Value) -> Result<GrpcRouteMatchPlan, St
     let value = string_field(path, "value")
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "matches[].path.value is required and must not be empty".to_string())?;
-    match string_field(path, "type").unwrap_or("PathPrefix") {
-        "Exact" => Ok(GrpcRouteMatchPlan::PathOnly {
+    match path.get("type").map_or(Some("PathPrefix"), Value::as_str) {
+        Some("Exact") => Ok(GrpcRouteMatchPlan::PathOnly {
             listen_path: exact_path_listen_path(value),
         }),
-        "PathPrefix" => Ok(GrpcRouteMatchPlan::PathOnly {
+        Some("PathPrefix") => Ok(GrpcRouteMatchPlan::PathOnly {
             listen_path: value.to_string(),
         }),
-        "RegularExpression" => Ok(GrpcRouteMatchPlan::PathOnly {
+        Some("RegularExpression") => Ok(GrpcRouteMatchPlan::PathOnly {
             listen_path: format!("~{value}"),
         }),
         _ => Err(
@@ -5266,8 +5234,8 @@ fn grpc_route_method_plan(method: &Value) -> Result<GrpcRouteMatchPlan, String> 
         return Err("matches[].method requires at least one of service / method".to_string());
     }
 
-    match string_field(method, "type").unwrap_or("Exact") {
-        "Exact" => {
+    match method.get("type").map_or(Some("Exact"), Value::as_str) {
+        Some("Exact") => {
             let service = service.map(validate_grpc_service_literal).transpose()?;
             let name = name.map(validate_grpc_method_literal).transpose()?;
             match (service, name) {
@@ -5311,7 +5279,7 @@ fn grpc_route_method_plan(method: &Value) -> Result<GrpcRouteMatchPlan, String> 
         // regex predicate could therefore widen a route across service and
         // method boundaries, so it is refused instead of compiled into a
         // request-path matcher.
-        "RegularExpression" => Err(GRPC_REGEX_METHOD_UNSUPPORTED.to_string()),
+        Some("RegularExpression") => Err(GRPC_REGEX_METHOD_UNSUPPORTED.to_string()),
         _ => Err("matches[].method.type is not supported; expected Exact".to_string()),
     }
 }
@@ -6938,6 +6906,9 @@ fn ensure_http_route_features(object: &K8sObject) -> Result<(), K8sTranslateErro
                 ),
             ));
         }
+        if http_rule_fields_supported && let Some(matches) = rule.get("matches") {
+            ensure_http_route_matches(object, rule_index, matches)?;
+        }
         if http_rule_fields_supported && let Some(timeouts) = rule.get("timeouts") {
             ensure_http_route_timeouts(object, rule_index, timeouts)?;
         }
@@ -7087,6 +7058,76 @@ fn ensure_http_route_features(object: &K8sObject) -> Result<(), K8sTranslateErro
         }
     }
     Ok(())
+}
+
+/// Refuse an HTTPRoute with a match that [`route_match_descriptor_for_entry`]
+/// cannot represent.
+///
+/// That function returns nothing for a header or query parameter match it does
+/// not support, and reads a value of the wrong JSON type as absent. Without
+/// this check the route would be programmed without the match or with a wider
+/// one, and nothing would tell the operator. A GRPCRoute keeps its other
+/// matches instead; see [`warn_unrepresentable_grpc_route_matches`].
+fn ensure_http_route_matches(
+    object: &K8sObject,
+    rule_index: usize,
+    matches: &Value,
+) -> Result<(), K8sTranslateError> {
+    let matches = matches.as_array().ok_or_else(|| {
+        invalid_resource(
+            object,
+            format!("rules[{rule_index}].matches must be an array"),
+        )
+    })?;
+    for (match_index, entry) in matches.iter().enumerate() {
+        let location = format!("rules[{rule_index}].matches[{match_index}]");
+        if let Some(problem) = http_route_match_problem(entry) {
+            return Err(invalid_resource(object, format!("{location}{problem}")));
+        }
+    }
+    Ok(())
+}
+
+/// Why an HTTPRoute match cannot be represented, starting with the field path
+/// relative to the match. `path: null` means no path match.
+fn http_route_match_problem(entry: &Value) -> Option<String> {
+    if !entry.is_object() {
+        return Some(" must be an object".to_string());
+    }
+    let is_not_string =
+        |parent: &Value, field: &str| parent.get(field).is_some_and(|value| !value.is_string());
+    if is_not_string(entry, "method") {
+        return Some(".method must be a string".to_string());
+    }
+    if let Some(path) = entry.get("path").filter(|path| !path.is_null()) {
+        if !path.is_object() {
+            return Some(".path must be an object".to_string());
+        }
+        for field in ["type", "value"] {
+            if is_not_string(path, field) {
+                return Some(format!(".path.{field} must be a string"));
+            }
+        }
+    }
+    for field in ["headers", "queryParams"] {
+        if entry.get(field).is_some_and(|value| !value.is_array()) {
+            return Some(format!(".{field} must be an array"));
+        }
+        for (index, predicate) in effective_route_predicates(entry, field) {
+            if is_not_string(predicate, "type") {
+                return Some(format!(".{field}[{index}].type must be a string"));
+            }
+            if !gateway_match_type_is_exact(predicate) {
+                return Some(format!(
+                    ".{field}[{index}].type {UNSUPPORTED_SHAPE_MARKER}: the supported type is Exact"
+                ));
+            }
+            if gateway_header_query_match_is_untranslated(predicate) {
+                return Some(format!(".{field}[{index}] must set name and value"));
+            }
+        }
+    }
+    None
 }
 
 /// Refuse a route whose materialized listen path a data plane would refuse.
@@ -8909,47 +8950,13 @@ fn http_route_dispatch_match_criteria(entry: &Value) -> serde_json::Map<String, 
         match_criteria.insert("methods".to_string(), serde_json::json!([method]));
     }
 
-    if let Some(headers_array) = entry.get("headers").and_then(Value::as_array) {
-        let mut headers = serde_json::Map::new();
-        for header in headers_array {
-            if !gateway_match_type_is_exact(header) {
-                continue;
-            }
-            let Some(name) = string_field(header, "name") else {
-                continue;
-            };
-            let Some(value) = string_field(header, "value") else {
-                continue;
-            };
-            let name = name.to_ascii_lowercase();
-            if !headers.contains_key(&name) {
-                headers.insert(name, Value::String(value.to_string()));
-            }
-        }
-        if !headers.is_empty() {
-            match_criteria.insert("headers".to_string(), Value::Object(headers));
-        }
-    }
-
-    if let Some(params_array) = entry.get("queryParams").and_then(Value::as_array) {
-        let mut params = serde_json::Map::new();
-        for param in params_array {
-            if !gateway_match_type_is_exact(param) {
-                continue;
-            }
-            let Some(name) = string_field(param, "name") else {
-                continue;
-            };
-            let Some(value) = string_field(param, "value") else {
-                continue;
-            };
-            let name = name.to_string();
-            if !params.contains_key(&name) {
-                params.insert(name, Value::String(value.to_string()));
-            }
-        }
-        if !params.is_empty() {
-            match_criteria.insert("query_params".to_string(), Value::Object(params));
+    for (field, criterion) in [("headers", "headers"), ("queryParams", "query_params")] {
+        let predicates: serde_json::Map<String, Value> = exact_route_predicates(entry, field)
+            .into_iter()
+            .map(|(name, value)| (name, Value::String(value.to_string())))
+            .collect();
+        if !predicates.is_empty() {
+            match_criteria.insert(criterion.to_string(), Value::Object(predicates));
         }
     }
 
@@ -9556,11 +9563,11 @@ fn gateway_api_dispatch_rule_precedence(
     precedence.insert("method_match".to_string(), Value::Bool(method_match));
     precedence.insert(
         "header_count".to_string(),
-        serde_json::json!(translated_header_match_count(entry)),
+        serde_json::json!(exact_route_predicates(entry, "headers").len()),
     );
     precedence.insert(
         "query_param_count".to_string(),
-        serde_json::json!(translated_query_param_match_count(entry)),
+        serde_json::json!(exact_route_predicates(entry, "queryParams").len()),
     );
     if let Some(creation_timestamp) = object.metadata.creation_timestamp.as_deref() {
         precedence.insert(
@@ -9581,83 +9588,61 @@ fn gateway_api_dispatch_rule_precedence(
     Value::Object(precedence)
 }
 
-fn translated_header_match_count(entry: &Value) -> usize {
+/// The entries of a match's `headers` or `queryParams` that take effect, with
+/// their index.
+///
+/// Gateway API uses only the first entry for a name and ignores the rest.
+/// Header names compare case-insensitively, query parameter names exactly. An
+/// entry without a name is kept so that admission can refuse it.
+fn effective_route_predicates<'a>(entry: &'a Value, field: &str) -> Vec<(usize, &'a Value)> {
     let mut names = HashSet::new();
-    if let Some(headers) = entry.get("headers").and_then(Value::as_array) {
-        for header in headers {
-            if !gateway_match_type_is_exact(header) {
-                continue;
-            }
-            let Some(name) = string_field(header, "name") else {
-                continue;
-            };
-            if string_field(header, "value").is_some() {
-                names.insert(name.to_ascii_lowercase());
-            }
-        }
-    }
-    names.len()
+    entry
+        .get(field)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, predicate)| {
+            string_field(predicate, "name")
+                .is_none_or(|name| names.insert(route_predicate_name(field, name)))
+        })
+        .collect()
 }
 
-fn translated_query_param_match_count(entry: &Value) -> usize {
-    let mut names = HashSet::new();
-    if let Some(params) = entry.get("queryParams").and_then(Value::as_array) {
-        for param in params {
-            if !gateway_match_type_is_exact(param) {
-                continue;
-            }
-            let Some(name) = string_field(param, "name") else {
-                continue;
-            };
-            if string_field(param, "value").is_some() {
-                names.insert(name.to_string());
-            }
-        }
+/// Name and value of each entry that takes effect and that Ferrum supports.
+fn exact_route_predicates<'a>(entry: &'a Value, field: &str) -> Vec<(String, &'a str)> {
+    effective_route_predicates(entry, field)
+        .into_iter()
+        .filter(|(_, predicate)| gateway_match_type_is_exact(predicate))
+        .filter_map(|(_, predicate)| {
+            let name = string_field(predicate, "name")?;
+            let value = string_field(predicate, "value")?;
+            Some((route_predicate_name(field, name), value))
+        })
+        .collect()
+}
+
+fn route_predicate_name(field: &str, name: &str) -> String {
+    if field == "headers" {
+        name.to_ascii_lowercase()
+    } else {
+        name.to_string()
     }
-    names.len()
 }
 
 fn http_route_match_has_supported_non_path_predicate(entry: &Value) -> bool {
     string_field(entry, "method").is_some()
-        || entry
-            .get("headers")
-            .and_then(Value::as_array)
-            .is_some_and(|headers| {
-                headers.iter().any(|header| {
-                    gateway_match_type_is_exact(header)
-                        && string_field(header, "name").is_some()
-                        && string_field(header, "value").is_some()
-                })
-            })
-        || entry
-            .get("queryParams")
-            .and_then(Value::as_array)
-            .is_some_and(|params| {
-                params.iter().any(|param| {
-                    gateway_match_type_is_exact(param)
-                        && string_field(param, "name").is_some()
-                        && string_field(param, "value").is_some()
-                })
-            })
+        || ["headers", "queryParams"]
+            .into_iter()
+            .any(|field| !exact_route_predicates(entry, field).is_empty())
 }
 
 fn http_route_match_has_untranslated_non_path_predicate(entry: &Value) -> bool {
-    entry
-        .get("headers")
-        .and_then(Value::as_array)
-        .is_some_and(|headers| {
-            headers
-                .iter()
-                .any(gateway_header_query_match_is_untranslated)
-        })
-        || entry
-            .get("queryParams")
-            .and_then(Value::as_array)
-            .is_some_and(|params| {
-                params
-                    .iter()
-                    .any(gateway_header_query_match_is_untranslated)
-            })
+    ["headers", "queryParams"].into_iter().any(|field| {
+        effective_route_predicates(entry, field)
+            .into_iter()
+            .any(|(_, predicate)| gateway_header_query_match_is_untranslated(predicate))
+    })
 }
 
 fn gateway_header_query_match_is_untranslated(value: &Value) -> bool {
@@ -9666,8 +9651,9 @@ fn gateway_header_query_match_is_untranslated(value: &Value) -> bool {
         || string_field(value, "value").is_none()
 }
 
+/// An omitted `type` means `Exact`. A `type` that is not a string does not.
 fn gateway_match_type_is_exact(value: &Value) -> bool {
-    matches!(string_field(value, "type"), None | Some("Exact"))
+    value.get("type").map_or(Some("Exact"), Value::as_str) == Some("Exact")
 }
 
 fn route_backends(
@@ -15238,56 +15224,172 @@ mod tests {
     }
 
     #[test]
-    fn http_route_dispatch_skips_partially_supported_predicate_matches() {
-        let result = translate_k8s_objects(
-            &[object(
+    fn http_route_refuses_header_and_query_matches_it_cannot_represent() {
+        let regex = serde_json::json!({
+            "type": "RegularExpression", "name": "x-scope", "value": "prod|dev"
+        });
+        let no_value = serde_json::json!({"name": "x-scope"});
+        for (field, predicate, expected, unsupported) in [
+            ("headers", &regex, ".type is not implemented", true),
+            ("queryParams", &regex, ".type is not implemented", true),
+            ("headers", &no_value, " must set name and value", false),
+            ("queryParams", &no_value, " must set name and value", false),
+        ] {
+            // The first match and the first predicate of the second match are
+            // supported. Neither may keep the route programmed.
+            let mut second_match =
+                serde_json::json!({"path": {"type": "PathPrefix", "value": "/api"}});
+            second_match[field] =
+                serde_json::json!([{"name": "x-tenant", "value": "a"}, predicate]);
+            let message = translate_route_error(
                 "HTTPRoute",
-                serde_json::json!({
-                    "hostnames": ["api.example.com"],
-                    "rules": [{
-                        "matches": [
-                            {
-                                "path": {"type": "PathPrefix", "value": "/api"},
-                                "headers": [
-                                    {"name": "x-tenant", "value": "a"},
-                                    {"type": "RegularExpression", "name": "x-scope", "value": "prod|dev"}
-                                ]
-                            },
-                            {
-                                "path": {"type": "PathPrefix", "value": "/api"},
-                                "headers": [{"name": "x-tenant", "value": "b"}],
-                                "queryParams": [
-                                    {"name": "version", "value": "v2"},
-                                    {"type": "RegularExpression", "name": "debug", "value": "true|false"}
-                                ]
-                            },
-                            {
-                                "path": {"type": "PathPrefix", "value": "/api"},
-                                "headers": [{"name": "x-tenant", "value": "c"}],
-                                "queryParams": [{"name": "version", "value": "v3"}]
-                            }
-                        ],
-                        "backendRefs": [{"name": "api", "port": 8080}]
-                    }]
-                }),
-            )],
-            options(),
-        )
-        .expect("translation succeeds");
+                serde_json::json!([{
+                    "matches": [
+                        {
+                            "path": {"type": "PathPrefix", "value": "/api"},
+                            "headers": [{"name": "x-tenant", "value": "c"}]
+                        },
+                        second_match
+                    ],
+                    "backendRefs": [{"name": "api", "port": 8080}]
+                }]),
+            );
+            assert!(
+                message.contains(&format!("rules[0].matches[1].{field}[1]{expected}")),
+                "{field}: {message}"
+            );
+            assert_eq!(
+                message.contains(UNSUPPORTED_SHAPE_MARKER),
+                unsupported,
+                "{field}: {message}"
+            );
+        }
+    }
 
-        assert_eq!(result.config.proxies.len(), 1);
-        let plugin = result
-            .config
-            .plugin_configs
-            .iter()
-            .find(|p| p.plugin_name == "mesh_route_dispatch")
-            .expect("supported HTTPRoute match emits mesh_route_dispatch");
-        assert_eq!(plugin.config["reject_unmatched"].as_bool(), Some(true));
-        let rules = plugin.config["rules"].as_array().expect("rules array");
-        assert_eq!(rules.len(), 1);
-        let rule_match = &rules[0]["match"];
-        assert_eq!(rule_match["headers"]["x-tenant"].as_str(), Some("c"));
-        assert_eq!(rule_match["query_params"]["version"].as_str(), Some("v3"));
+    #[test]
+    fn http_route_refuses_matches_with_values_of_the_wrong_type() {
+        for (matches, expected) in [
+            (
+                serde_json::json!({"path": {"value": "/api"}}),
+                "rules[0].matches must be an array",
+            ),
+            (Value::Null, "rules[0].matches must be an array"),
+            (
+                serde_json::json!(["/api"]),
+                "rules[0].matches[0] must be an object",
+            ),
+            (
+                serde_json::json!([{"headers": {"name": "x-scope", "value": "prod"}}]),
+                "rules[0].matches[0].headers must be an array",
+            ),
+            (
+                serde_json::json!([{"path": {"value": "/api"}, "headers": null}]),
+                "rules[0].matches[0].headers must be an array",
+            ),
+            (
+                serde_json::json!([{"queryParams": {"name": "scope", "value": "prod"}}]),
+                "rules[0].matches[0].queryParams must be an array",
+            ),
+            (
+                serde_json::json!([{"path": {"value": "/api"}, "queryParams": null}]),
+                "rules[0].matches[0].queryParams must be an array",
+            ),
+            (
+                serde_json::json!([{
+                    "headers": [{"type": 1, "name": "x-scope", "value": "prod"}]
+                }]),
+                "rules[0].matches[0].headers[0].type must be a string",
+            ),
+            (
+                serde_json::json!([{
+                    "queryParams": [{"type": null, "name": "scope", "value": "prod"}]
+                }]),
+                "rules[0].matches[0].queryParams[0].type must be a string",
+            ),
+            (
+                serde_json::json!([{"path": {"value": "/api"}, "method": 1}]),
+                "rules[0].matches[0].method must be a string",
+            ),
+            (
+                serde_json::json!([{"path": "/api", "method": "GET"}]),
+                "rules[0].matches[0].path must be an object",
+            ),
+            (
+                serde_json::json!([{"path": {"type": 1, "value": "/api"}}]),
+                "rules[0].matches[0].path.type must be a string",
+            ),
+            (
+                serde_json::json!([{"path": {"value": 1}, "method": "GET"}]),
+                "rules[0].matches[0].path.value must be a string",
+            ),
+        ] {
+            let message = translate_route_error(
+                "HTTPRoute",
+                serde_json::json!([{
+                    "matches": matches,
+                    "backendRefs": [{"name": "api", "port": 8080}]
+                }]),
+            );
+            assert!(message.contains(expected), "{expected}: {message}");
+            // Malformed, not a valid shape that Ferrum lacks.
+            assert!(!message.contains(UNSUPPORTED_SHAPE_MARKER), "{message}");
+        }
+    }
+
+    #[test]
+    fn http_route_ignores_later_matches_for_the_same_header_or_query_name() {
+        let first_only = serde_json::json!({
+            "headers": [{"name": "X-Tenant", "value": "first"}],
+            "queryParams": [{"name": "version", "value": "v1"}]
+        });
+        // The ignored entries could not be represented on their own.
+        let repeated = serde_json::json!({
+            "headers": [
+                {"name": "X-Tenant", "value": "first"},
+                {"type": "RegularExpression", "name": "x-tenant", "value": "a|b"}
+            ],
+            "queryParams": [
+                {"name": "version", "value": "v1"},
+                {"type": "RegularExpression", "name": "version", "value": "v2|v3"},
+                {"name": "version"}
+            ]
+        });
+        assert_eq!(
+            http_route_match_signature(&repeated),
+            http_route_match_signature(&first_only)
+        );
+
+        let rules_for = |entry: &Value| {
+            dispatch_rules(&translate_route_plugins(
+                "HTTPRoute",
+                serde_json::json!([{
+                    "matches": [entry],
+                    "backendRefs": [{"name": "api", "port": 8080}]
+                }]),
+            ))
+        };
+        let rules = rules_for(&repeated);
+        assert_eq!(rules, rules_for(&first_only));
+        assert_eq!(rules[0]["match"]["headers"]["x-tenant"], "first");
+        assert_eq!(rules[0]["match"]["query_params"]["version"], "v1");
+
+        // Query parameter names are case-sensitive, so this is another name.
+        let message = translate_route_error(
+            "HTTPRoute",
+            serde_json::json!([{
+                "matches": [{
+                    "queryParams": [
+                        {"name": "version", "value": "v1"},
+                        {"type": "RegularExpression", "name": "Version", "value": "v2|v3"}
+                    ]
+                }],
+                "backendRefs": [{"name": "api", "port": 8080}]
+            }]),
+        );
+        assert!(
+            message.contains("rules[0].matches[0].queryParams[1].type is not implemented"),
+            "{message}"
+        );
     }
 
     #[test]
@@ -16371,6 +16473,19 @@ mod tests {
                 serde_json::json!({"headers": [{"name": "x"}]}),
                 "matches[].headers[].value is required",
             ),
+            // Nor may a `type` that is not a string read as the default type.
+            (
+                serde_json::json!({"headers": [{"type": 1, "name": "x", "value": "y"}]}),
+                "matches[].headers[].type is not supported",
+            ),
+            (
+                serde_json::json!({"method": {"type": null, "service": "a.B"}}),
+                "matches[].method.type is not supported",
+            ),
+            (
+                serde_json::json!({"path": {"type": 1, "value": "/a.B"}}),
+                "matches[].path.type is not supported",
+            ),
             // A present non-string operand must not read as an omission: that
             // would silently degrade an exact `=/pkg.Svc/SayHello` listener
             // into the far broader method-only or service-only shape.
@@ -16434,6 +16549,22 @@ mod tests {
                 result.warnings
             );
         }
+    }
+
+    #[test]
+    fn grpc_route_ignores_later_matches_for_the_same_header_name() {
+        let parsed = grpc_route_match(&serde_json::json!({
+            "headers": [
+                {"name": "X-Tenant", "value": "first"},
+                {"type": "RegularExpression", "name": "x-tenant", "value": "a|b"},
+                {"name": "x-tenant"}
+            ]
+        }))
+        .expect("an ignored header match must not drop the match");
+        assert_eq!(
+            parsed.headers,
+            vec![("x-tenant".to_string(), "first".to_string())]
+        );
     }
 
     #[test]

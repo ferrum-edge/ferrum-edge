@@ -1573,7 +1573,7 @@ pub(crate) fn finish_frontend_server_config_capturing_trust(
             .with_cert_resolver(cert_resolver)
     };
 
-    // Prefer server cipher order for TLS 1.2 negotiation
+    // Prefer server cipher order for TLS 1.2 and 1.3 negotiation
     config.ignore_client_order = tls_policy.prefer_server_cipher_order;
 
     // Advertise HTTP/2 and HTTP/1.1 via ALPN so clients can negotiate HTTP/2

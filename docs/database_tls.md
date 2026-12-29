@@ -86,6 +86,11 @@ last value of a parameter wins. They read these TLS parameters:
 | CA certificate | `sslrootcert`, `ssl-root-cert`, `ssl-ca` | `ssl-ca`, `sslca` |
 | Client certificate | `sslcert`, `ssl-cert` | `ssl-cert`, `sslcert` |
 | Client key | `sslkey`, `ssl-key` | `ssl-key`, `sslkey` |
+| Server name for SNI and the hostname check | none | `tls-sni-servername` |
+
+`tls-sni-servername` replaces the URL host in the TLS handshake. Use it with
+`verify-full` when the URL reaches MySQL through a proxy, a tunnel or an IP
+address and the certificate carries another name.
 
 A driver skips a name it does not know. For a TLS parameter that would leave the
 connection without the setting the URL asks for, so startup and
@@ -267,7 +272,7 @@ export FERRUM_DB_TLS_CA_CERT_PATH=/etc/ferrum/certs/ca.crt
 This verifies:
 1. The connection is encrypted (TLS)
 2. The server certificate is signed by a trusted CA
-3. The server hostname matches the certificate's CN or SAN
+3. The server hostname or IP address is in the certificate's SAN (a CN alone is not accepted)
 
 #### Encrypted + CA Verification (No Hostname Check)
 
@@ -839,7 +844,7 @@ cleanup refuses them; delete them manually.
 
 - Verify the CA cert path exists and is readable by the gateway process
 - Ensure the CA cert was used to sign the server's certificate
-- For `verify-full`: ensure the server hostname matches the certificate's CN or SAN
+- For `verify-full`: ensure the server hostname or IP address is in the certificate's SAN. A matching CN alone is not enough
 
 ### "SSL required" from MySQL
 

@@ -1458,6 +1458,8 @@ fn build_h3_rustls_server_config(
             .with_cert_resolver(tls_config.cert_resolver.clone()),
     };
 
+    // The same cipher preference as the HTTPS and mesh listeners.
+    server_tls_config.ignore_client_order = tls_policy.prefer_server_cipher_order;
     server_tls_config.alpn_protocols = vec![b"h3".to_vec()];
     // 0-RTT early data: controlled by FERRUM_TLS_EARLY_DATA_METHODS.
     // When the policy reports 0 (default), 0-RTT is disabled — early data is
@@ -25527,9 +25529,20 @@ mod h3_ocsp_staple_tests {
     /// staple the client's verifier observed. An absent staple is an empty
     /// slice, which is how rustls reports "no `CertificateStatus`".
     fn observed_staple(server_config: Arc<rustls::ServerConfig>, alpn: &[u8]) -> Vec<u8> {
+        completed_handshake(server_config, alpn, crate::fips::base_crypto_provider()).0
+    }
+
+    /// Complete an in-memory handshake against `server_config` with a client on
+    /// `client_provider`. Returns the staple its verifier observed and the
+    /// negotiated cipher suite.
+    fn completed_handshake(
+        server_config: Arc<rustls::ServerConfig>,
+        alpn: &[u8],
+        client_provider: rustls::crypto::CryptoProvider,
+    ) -> (Vec<u8>, rustls::CipherSuite) {
         ensure_crypto_provider();
         let observed = Arc::new(Mutex::new(None));
-        let provider = Arc::new(crate::fips::base_crypto_provider());
+        let provider = Arc::new(client_provider);
         let mut client_config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .expect("client protocol versions")
@@ -25570,11 +25583,16 @@ mod h3_ocsp_staple_tests {
             }
 
             if !client.is_handshaking() && !server.is_handshaking() {
-                return observed
+                let staple = observed
                     .lock()
                     .expect("staple slot")
                     .clone()
                     .expect("the client verifier must have run");
+                let suite = client
+                    .negotiated_cipher_suite()
+                    .expect("a completed handshake has a cipher suite")
+                    .suite();
+                return (staple, suite);
             }
         }
         panic!("in-memory TLS handshake did not converge");
@@ -25582,8 +25600,16 @@ mod h3_ocsp_staple_tests {
 
     /// Run the production H3 conversion over `frontend`.
     fn convert(frontend: &Arc<rustls::ServerConfig>) -> rustls::ServerConfig {
+        convert_with_env(frontend, &EnvConfig::default())
+    }
+
+    /// [`convert`] under the TLS policy that `env_config` selects.
+    fn convert_with_env(
+        frontend: &Arc<rustls::ServerConfig>,
+        env_config: &EnvConfig,
+    ) -> rustls::ServerConfig {
         ensure_crypto_provider();
-        let tls_policy = TlsPolicy::from_env_config(&EnvConfig::default()).expect("tls policy");
+        let tls_policy = TlsPolicy::from_env_config(env_config).expect("tls policy");
         let crls: CrlList = Arc::new(Vec::new());
         let client_trust =
             super::load_configured_h3_client_trust(None, &crls).expect("client trust");
@@ -25648,6 +25674,37 @@ mod h3_ocsp_staple_tests {
             observed_staple(Arc::new(convert(&frontend)), b"h3").is_empty(),
             "an unstapled certificate must not acquire a staple through the H3 conversion"
         );
+    }
+
+    #[test]
+    fn the_h3_conversion_applies_the_server_cipher_order_setting() {
+        let aes128 = rustls::CipherSuite::TLS13_AES_128_GCM_SHA256;
+        let aes256 = rustls::CipherSuite::TLS13_AES_256_GCM_SHA384;
+        let frontend = frontend_config(false);
+        for (prefer_server_order, expected) in [(true, aes256), (false, aes128)] {
+            // The gateway lists AES-256 first and the client AES-128 first.
+            let env_config = EnvConfig {
+                tls_cipher_suites: Some(
+                    "TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256".to_string(),
+                ),
+                tls_prefer_server_cipher_order: prefer_server_order,
+                ..EnvConfig::default()
+            };
+            let converted = convert_with_env(&frontend, &env_config);
+            let mut client_provider = crate::fips::base_crypto_provider();
+            client_provider
+                .cipher_suites
+                .retain(|suite| [aes128, aes256].contains(&suite.suite()));
+            client_provider
+                .cipher_suites
+                .sort_by_key(|suite| suite.suite() != aes128);
+
+            let (_, negotiated) = completed_handshake(Arc::new(converted), b"h3", client_provider);
+            assert_eq!(
+                negotiated, expected,
+                "FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER={prefer_server_order}"
+            );
+        }
     }
 }
 

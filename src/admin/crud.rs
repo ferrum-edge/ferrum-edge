@@ -4254,8 +4254,8 @@ pub(crate) async fn check_port_available(
 /// Validate the exact stream-listener group produced by creating or updating
 /// `resource` in `namespace`.
 ///
-/// Stream ports are no longer unconditionally unique: an opaque-TLS SNI group
-/// or an L4 `stream_match` group deliberately stores multiple proxy rows on one
+/// Stream ports are no longer unconditionally unique: a TLS SNI group or an
+/// L4 `stream_match` group deliberately stores multiple proxy rows on one
 /// port. Persistence therefore cannot use a unique `(namespace, listen_port)`
 /// index as its admission rule. Instead, admin writes load the authoritative
 /// namespace snapshot under the namespace admission lease, replace this
