@@ -23899,11 +23899,11 @@ components:
             # is still bound-checked at admission.
             queue.buffering.max.messages:
               type: string
-              description: "librdkafka producer queue depth, 1-100000."
+              description: "librdkafka producer queue depth, 1-100000. Ferrum Edge sets 10000 when omitted, not librdkafka's own default."
               pattern: '^([1-9][0-9]{0,4}|100000)$'
             queue.buffering.max.kbytes:
               type: string
-              description: "librdkafka producer queue size in KiB, 1-262144."
+              description: "librdkafka producer queue size in KiB, 1-262144. Ferrum Edge sets 65536 when omitted, not librdkafka's own default."
               pattern: '^([1-9][0-9]{0,4}|1[0-9]{5}|2[0-5][0-9]{4}|26[01][0-9]{3}|2620[0-9]{2}|2621[0-3][0-9]|26214[0-4])$'
             message.max.bytes:
               type: string
