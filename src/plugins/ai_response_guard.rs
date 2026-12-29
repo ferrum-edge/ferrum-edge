@@ -6673,9 +6673,10 @@ fn collect_item_side_texts<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
 /// is found. Redaction cannot rewrite such a match, so the residual re-scan
 /// refuses the response.
 ///
-/// The parts are also read one by one, by the callers of this function. A `json`
-/// member, as in Bedrock's `{"json": ...}`, is the tool's own data: the entries of
-/// a list in it are separate records.
+/// The parts are also read one by one, by the callers of this function. An object
+/// without a `type` is the tool's own JSON, wrapped by Bedrock as `{"json": ...}`
+/// or not: the entries of a list in it are separate records. Only Bedrock's
+/// text parts, documents and search results have no `type` either.
 fn collect_joined_result_parts<'a>(value: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     match value {
         Value::Array(items) => {
@@ -6693,10 +6694,21 @@ fn collect_joined_result_parts<'a>(value: &'a Value, texts: &mut Vec<Cow<'a, str
             }
         }
         Value::Object(members) => {
-            for (name, member) in members {
-                if name != "json" {
+            if members.get("type").is_some_and(Value::is_string) {
+                for member in members.values() {
                     collect_joined_result_parts(member, texts);
                 }
+                return;
+            }
+            let document = members
+                .get("document")
+                .and_then(|document| document.get("source"))
+                .and_then(|source| source.get("content"));
+            let search_result = members
+                .get("searchResult")
+                .and_then(|result| result.get("content"));
+            for content in [document, search_result].into_iter().flatten() {
+                collect_joined_result_parts(content, texts);
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}

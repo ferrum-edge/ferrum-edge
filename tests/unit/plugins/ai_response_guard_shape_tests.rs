@@ -883,6 +883,16 @@ fn answers_with_result_parts(parts: &Value) -> Vec<(&'static str, &'static str, 
         })
         .to_string()
     };
+    let converse = |content: Value| {
+        json!({
+            "output": {"message": {"role": "assistant", "content": [
+                {"text": "ok"},
+                {"toolResult": {"toolUseId": "t", "content": content}}
+            ]}},
+            "stopReason": "end_turn"
+        })
+        .to_string()
+    };
     let item = json!({
         "type": "mcp_call",
         "id": "m",
@@ -911,17 +921,20 @@ fn answers_with_result_parts(parts: &Value) -> Vec<(&'static str, &'static str, 
                 }}),
             ),
         ),
+        ("toolResult", JSON, converse(parts.clone())),
         (
-            "toolResult",
+            "a document in a toolResult",
             JSON,
-            json!({
-                "output": {"message": {"role": "assistant", "content": [
-                    {"text": "ok"},
-                    {"toolResult": {"toolUseId": "t", "content": parts}}
-                ]}},
-                "stopReason": "end_turn"
-            })
-            .to_string(),
+            converse(json!([
+                {"document": {"format": "txt", "name": "page", "source": {"content": parts}}}
+            ])),
+        ),
+        (
+            "a search result in a toolResult",
+            JSON,
+            converse(json!([
+                {"searchResult": {"source": "https://example.com", "title": "page", "content": parts}}
+            ])),
         ),
         ("Responses API document", JSON, response.to_string()),
         (
@@ -984,6 +997,13 @@ async fn texts_that_are_not_adjacent_parts_of_one_tool_result_are_not_joined() {
     let anthropic = |part: &Value| json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": [part]});
     let converse = |part: &Value| json!({"toolResult": {"toolUseId": "t", "content": [part]}});
     let hit = |id: &str, text: &str| json!({"file_id": id, "text": text, "score": 0.5});
+    let records = json!({"rows": [{"text": HALVES[0]}, {"text": HALVES[1]}]});
+    let own_json = |content: Value| {
+        json!({"output": {"message": {"role": "assistant", "content": [
+            {"toolResult": {"toolUseId": "t", "content": [content]}}
+        ]}}})
+        .to_string()
+    };
     answers.extend([
         (
             "two mcp_tool_result blocks",
@@ -998,14 +1018,14 @@ async fn texts_that_are_not_adjacent_parts_of_one_tool_result_are_not_joined() {
                 .to_string(),
         ),
         (
-            "two records in the JSON of a toolResult",
+            "two records in the wrapped JSON of a tool",
             JSON,
-            json!({"output": {"message": {"role": "assistant", "content": [
-                {"toolResult": {"toolUseId": "t", "content": [
-                    {"json": {"rows": [{"text": HALVES[0]}, {"text": HALVES[1]}]}}
-                ]}}
-            ]}}})
-            .to_string(),
+            own_json(json!({"json": records})),
+        ),
+        (
+            "two records in the JSON of a tool",
+            JSON,
+            own_json(records),
         ),
         (
             "two hits of a file search",
