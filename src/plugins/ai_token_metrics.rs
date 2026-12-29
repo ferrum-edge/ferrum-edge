@@ -16,9 +16,9 @@
 //! buffering: a pass-through stream inspector feeds every chunk to the shared
 //! bounded [`UsageStreamExtractor`] as it is forwarded, and the terminal
 //! stream hook publishes the observed usage exactly once before the
-//! transaction is logged. A streamed request (client `Accept:
-//! text/event-stream` or a `stream: true` request another AI plugin flagged)
-//! is therefore never buffered by default, on every backend dispatch path.
+//! transaction is logged. The response headers decide which of the two applies,
+//! on every backend dispatch path: a request that asked for a stream and is
+//! answered with one JSON document is metered from that document.
 //! Under retries the plugin also confirms release of every stream framing.
 //! `buffer_streaming_responses: true` instead collects the complete SSE
 //! response before inspection (disabling live delivery); buffered SSE joins
@@ -235,14 +235,49 @@ impl AiTokenMetrics {
         })
     }
 
-    /// Whether the request signals a streamed (SSE) response that must not be
-    /// buffered: either the client sent `Accept: text/event-stream`, or an
-    /// earlier request plugin (e.g. `ai_prompt_shield`) detected `stream: true`
-    /// in the request body and set the shared `ai_request_streaming` marker.
+    /// Whether the request signals a streamed (SSE) response: either the
+    /// client sent `Accept: text/event-stream`, or an earlier request plugin
+    /// (e.g. `ai_prompt_shield`) detected `stream: true` in the request body
+    /// and set the shared `ai_request_streaming` marker. Providers may still
+    /// answer such a request with a JSON document, so this only decides what
+    /// happens to responses that carry nothing to meter.
     #[inline]
     fn request_prefers_streaming(&self, ctx: &RequestContext) -> bool {
         is_sse_request(ctx)
             || ctx.metadata.get("ai_request_streaming").map(String::as_str) == Some("true")
+    }
+
+    /// Whether this instance meters a response from its collected body.
+    fn collects_response(&self, content_type: Option<&str>, response_status: u16) -> bool {
+        // `on_response_body` never inspects a non-2xx body, so collecting one
+        // (an upstream error storm included) would only retain and delay it.
+        (200..300).contains(&response_status)
+            && content_type.is_some_and(|ct| match UsageStreamFormat::from_content_type(ct) {
+                Some(UsageStreamFormat::Sse) => self.buffer_streaming_responses,
+                Some(UsageStreamFormat::AwsEventStream | UsageStreamFormat::JsonRecords) => false,
+                None => is_json_content_type(ct),
+            })
+    }
+
+    /// Whether live delivery wins over collection for this response: every
+    /// framing the stream observer meters (SSE, Bedrock, and JSON record
+    /// streams), also when an earlier `after_proxy` hook relabels it, and, for
+    /// a request that asked for a stream, everything except a JSON document
+    /// that can be metered.
+    fn releases_response(
+        &self,
+        ctx: &RequestContext,
+        response_status: u16,
+        response_headers: &HashMap<String, String>,
+    ) -> bool {
+        if self.buffer_streaming_responses {
+            return false;
+        }
+        let content_type = header_value(response_headers, "content-type");
+        content_type.is_some_and(|ct| UsageStreamFormat::from_content_type(ct).is_some())
+            || Self::origin_stream_is_meterable(ctx)
+            || (self.request_prefers_streaming(ctx)
+                && !self.collects_response(content_type, response_status))
     }
 
     /// Parse an SSE (text/event-stream) response body to extract token usage.
@@ -762,47 +797,47 @@ impl Plugin for AiTokenMetrics {
         true
     }
 
-    fn should_buffer_response_body(&self, ctx: &RequestContext) -> bool {
-        // Request hints avoid buffering before headers. When no hint exists,
-        // the response-header and retry-release hooks also recognize origin SSE.
-        self.buffer_streaming_responses || !self.request_prefers_streaming(ctx)
+    fn should_buffer_response_body(&self, _ctx: &RequestContext) -> bool {
+        // Only the response headers tell a stream from a JSON document. A
+        // client-chosen request hint cannot: skipping collection on it would
+        // leave a JSON answer both uncollected and unobserved. The header-time
+        // hooks below release every response that needs no collection.
+        true
     }
 
-    fn may_release_response_body_under_retries(&self, ctx: &RequestContext) -> bool {
-        !self.buffer_streaming_responses && self.should_buffer_response_body(ctx)
+    fn may_release_response_body_under_retries(&self, _ctx: &RequestContext) -> bool {
+        !self.buffer_streaming_responses
     }
 
     fn should_release_response_body_under_retries(
         &self,
         ctx: &RequestContext,
-        _response_status: u16,
+        response_status: u16,
         response_headers: &HashMap<String, String>,
     ) -> bool {
-        // Confirm every streamed representation the observer meters, so a
-        // retry-enabled route keeps live delivery for Bedrock and JSON record
-        // streams as well as SSE.
-        self.may_release_response_body_under_retries(ctx)
-            && header_value(response_headers, "content-type").is_some_and(|content_type| {
-                UsageStreamFormat::from_content_type(content_type).is_some()
-            })
+        self.releases_response(ctx, response_status, response_headers)
+    }
+
+    /// The release does not depend on the label a later `after_proxy` hook may
+    /// write: relabelling neither bounds a stream nor adds usage to a response
+    /// that has none.
+    fn should_release_response_body_before_content_type_rewrite(
+        &self,
+        ctx: &RequestContext,
+        response_status: u16,
+        response_headers: &HashMap<String, String>,
+    ) -> bool {
+        self.releases_response(ctx, response_status, response_headers)
     }
 
     fn should_buffer_response_body_for_content_type(
         &self,
-        ctx: &RequestContext,
+        _ctx: &RequestContext,
         content_type: Option<&str>,
         response_status: u16,
         _response_headers: &HashMap<String, String>,
     ) -> bool {
-        // `on_response_body` never inspects a non-2xx body, so collecting one
-        // (an upstream error storm included) would only retain and delay it.
-        (200..300).contains(&response_status)
-            && self.should_buffer_response_body(ctx)
-            && content_type.is_some_and(|ct| match UsageStreamFormat::from_content_type(ct) {
-                Some(UsageStreamFormat::Sse) => self.buffer_streaming_responses,
-                Some(UsageStreamFormat::AwsEventStream | UsageStreamFormat::JsonRecords) => false,
-                None => is_json_content_type(ct),
-            })
+        self.collects_response(content_type, response_status)
     }
 
     fn requires_response_stream_hooks(&self) -> bool {

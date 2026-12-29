@@ -1,12 +1,16 @@
 //! Tests for ai_token_metrics plugin
 
 use base64::Engine;
+use ferrum_edge::_test_support::{
+    refine_stream_response_for_content_type_for_test, retry_response_decision_context_for_test,
+};
 use ferrum_edge::plugins::{
     Plugin, PluginResult, ProxyProtocol, RequestContext, ResponseStreamAction,
     ai_response_guard::AiResponseGuard,
     ai_token_metrics::AiTokenMetrics,
     create_response_stream_inspector,
     prometheus_metrics::MetricsRegistry,
+    response_transformer::ResponseTransformer,
     utils::ai_providers::{AiProvider, parse_ai_provider},
     utils::content_encoding::{DecodeLimits, decode_content_encoding},
     validate_plugin_config,
@@ -18,7 +22,9 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
-use super::plugin_utils::{create_test_context, create_test_transaction_summary};
+use super::plugin_utils::{
+    create_test_context, create_test_proxy, create_test_transaction_summary,
+};
 
 // Marker set by the proxy on `ctx.metadata` while the response-body hooks run
 // over a synthetic 2xx plugin short-circuit body (mirrors
@@ -512,39 +518,100 @@ fn retry_release_requires_origin_sse_and_no_buffering_opt_in() {
     }
 }
 
-// The pre-header `should_buffer_response_body` decision drives every backend
-// dispatch path. These tests pin the request-shape gating that avoids buffering
-// before origin headers and the retry-release refinement are available.
+// A request hint cannot tell whether the provider streams its answer, so the
+// decision waits for the response headers on every dispatch path.
 
-#[test]
-fn test_pre_header_decision_streams_sse_accept_requests() {
-    let default_plugin = AiTokenMetrics::new(&json!({})).unwrap();
-    let opt_in_plugin = AiTokenMetrics::new(&json!({"buffer_streaming_responses": true})).unwrap();
-
-    let mut ctx = ctx_with_content_type("POST", "application/json");
-    ctx.headers
+/// Contexts of requests that asked for a stream: through `Accept`, and through
+/// the marker an earlier AI plugin sets for `stream: true`.
+fn stream_requesting_contexts() -> [(&'static str, RequestContext); 2] {
+    let mut accept = ctx_with_content_type("POST", "application/json");
+    accept
+        .headers
         .insert("accept".to_string(), "text/event-stream".to_string());
+    let mut marker = ctx_with_content_type("POST", "application/json");
+    marker
+        .metadata
+        .insert("ai_request_streaming".to_string(), "true".to_string());
+    [("accept", accept), ("marker", marker)]
+}
 
-    // A client asking for a stream must not be buffered by default, even on the
-    // retry / H3-backend paths before the content-type refinement.
-    assert!(!default_plugin.should_buffer_response_body(&ctx));
-    // Opt-in restores buffering for operators who want streamed token metrics.
-    assert!(opt_in_plugin.should_buffer_response_body(&ctx));
+/// The shared header-time decision, with and without retries.
+fn stream_decisions(
+    plugins: &[Arc<dyn Plugin>],
+    ctx: &RequestContext,
+    status: u16,
+    content_type: Option<&str>,
+) -> [bool; 2] {
+    let proxy = create_test_proxy();
+    let headers = content_type
+        .map(|value| HashMap::from([("content-type".to_string(), value.to_string())]))
+        .unwrap_or_default();
+    [ctx.clone(), retry_response_decision_context_for_test(ctx)].map(|ctx| {
+        refine_stream_response_for_content_type_for_test(&proxy, plugins, &ctx, status, &headers)
+    })
 }
 
 #[test]
-fn test_pre_header_decision_streams_request_streaming_marker() {
-    let default_plugin = AiTokenMetrics::new(&json!({})).unwrap();
-    let opt_in_plugin = AiTokenMetrics::new(&json!({"buffer_streaming_responses": true})).unwrap();
+fn json_answer_to_a_streaming_request_is_collected() {
+    let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(AiTokenMetrics::new(&json!({})).unwrap())];
+    for (label, ctx) in stream_requesting_contexts() {
+        // Every dispatch path asks this before the backend request.
+        assert!(plugins[0].should_buffer_response_body(&ctx), "{label}");
+        for (status, content_type, streams) in [
+            (200, Some("application/json"), false),
+            (201, Some("application/json; charset=utf-8"), false),
+            (200, Some("text/event-stream"), true),
+            (200, Some("application/vnd.amazon.eventstream"), true),
+            (200, Some("application/x-ndjson"), true),
+            (200, Some("text/plain"), true),
+            (200, None, true),
+            (503, Some("application/json"), true),
+        ] {
+            assert_eq!(
+                stream_decisions(&plugins, &ctx, status, content_type),
+                [streams; 2],
+                "{label} {status} {content_type:?}"
+            );
+        }
+    }
+}
 
-    let mut ctx = ctx_with_content_type("POST", "application/json");
-    ctx.metadata
-        .insert("ai_request_streaming".to_string(), "true".to_string());
+#[test]
+fn content_type_rewrite_does_not_pin_a_stream_to_collection() {
+    for relabel in ["text/plain", "application/json"] {
+        let transformer = ResponseTransformer::new(&json!({"rules": [{
+            "operation": "update",
+            "target": "header",
+            "key": "content-type",
+            "value": relabel
+        }]}))
+        .unwrap();
+        let plugins: Vec<Arc<dyn Plugin>> = vec![
+            Arc::new(transformer),
+            Arc::new(AiTokenMetrics::new(&json!({})).unwrap()),
+        ];
+        for (label, ctx) in stream_requesting_contexts() {
+            assert_eq!(
+                stream_decisions(&plugins, &ctx, 200, Some("text/event-stream")),
+                [true; 2],
+                "{relabel} {label}"
+            );
+        }
+    }
+}
 
-    // A `stream: true` request flagged by an earlier AI plugin must not be
-    // buffered by default.
-    assert!(!default_plugin.should_buffer_response_body(&ctx));
-    assert!(opt_in_plugin.should_buffer_response_body(&ctx));
+#[test]
+fn opt_in_still_collects_event_streams() {
+    let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(
+        AiTokenMetrics::new(&json!({"buffer_streaming_responses": true})).unwrap(),
+    )];
+    for (label, ctx) in stream_requesting_contexts() {
+        assert_eq!(
+            stream_decisions(&plugins, &ctx, 200, Some("text/event-stream")),
+            [false; 2],
+            "{label}"
+        );
+    }
 }
 
 #[test]
