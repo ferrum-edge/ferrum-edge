@@ -1254,7 +1254,7 @@ This means every WebSocket plugin works on H3 sessions unchanged:
 - All authentication, authorization, and `before_proxy` plugins (run BEFORE the bridge accepts the upgrade)
 - Method policy sees `GET`, the method of the backend WebSocket handshake: route `allowed_methods`, `mesh_authz` `:method`, and `opa` `input.method` evaluate an H3 Extended CONNECT exactly like an H1 `GET` Upgrade or an H2 Extended CONNECT. The `FERRUM_TLS_EARLY_DATA_METHODS` 0-RTT gate still matches the wire method (`CONNECT`): on HTTP/3 it runs before the rewrite, and the HTTP/2 Extended CONNECT gate, which runs after it, reads the request's own wire method; plain CONNECT and CONNECT-UDP keep `CONNECT`
 - Sticky-session cookies on the 200 response (same as H1/H2)
-- All logging plugins. WebSocket session records — the `TransactionSummary` emitted at upgrade time, the `websocket_backend_error` record for a failed backend handshake, and the session-end disconnect context — carry the wire method `http_method = "CONNECT"`, with status `200` for the upgrade and session-end records and `502` for `websocket_backend_error`, matching the H2 Extended CONNECT path (an H1 Upgrade logs `GET`/`101`). A request refused by routing, `allowed_methods`, or a plugin rejection is logged with the policy method `GET`; a gateway egress-policy denial is logged as `websocket_backend_error` with `CONNECT`/`502`
+- All logging plugins. WebSocket session records — the `TransactionSummary` emitted at upgrade time, the `websocket_backend_error` record for a failed backend handshake, and the session-end disconnect context — carry the wire method `http_method = "CONNECT"`, with status `200` for the upgrade and session-end records and `502` (`504` for a connect or handshake timeout) for `websocket_backend_error`, matching the H2 Extended CONNECT path (an H1 Upgrade logs `GET`/`101`). A request refused by routing, `allowed_methods`, or a plugin rejection is logged with the policy method `GET`; a gateway egress-policy denial is logged as `websocket_backend_error` with `CONNECT`/`502`
 
 ### Frame masking — RFC 6455 §5.1 applies unchanged on HTTP/3
 
@@ -1311,8 +1311,9 @@ H3 WebSocket sessions participate in the same backend-isolation +
 session-accounting infrastructure the H1/H2 path uses:
 
 - **Circuit breaker** — backend connect failure settles the admission's
-  probe ticket as `Failure { 502, connection_error: is_pre_wire }` against
-  the resolved target, where `is_pre_wire` follows the unified
+  probe ticket as `Failure { status, connection_error: is_pre_wire }` against
+  the resolved target, where `status` is `504` for a connect or handshake
+  timeout and `502` otherwise, and `is_pre_wire` follows the unified
   `retry::request_reached_wire` boundary (a backend that received the
   upgrade and rejected it post-wire does NOT charge the breaker's
   connect-error counter). Successful 200 upgrades settle the ticket as
