@@ -2870,10 +2870,12 @@ refuse_all`.
 **Rejected AuthorizationPolicy, PeerAuthentication and Sidecar resources fail
 closed too** (GHSA-2r85-85hh-23mw). Dropping any of them would reduce
 enforcement for the workloads it selects, so each is published as a marker under
-its own name and scope (a `targetRef(s)` AuthorizationPolicy covers its
-namespace, or the mesh in the Istio root namespace, because its attachment
-cannot be trusted to resolve). The marker never grants more than the rejected
-resource did:
+its own name and scope. A `targetRef(s)` AuthorizationPolicy normally applies at
+its targets' waypoints only; see "A refused `targetRefs` policy stays
+waypoint-only" under
+[AuthorizationPolicy `targetRef` / `targetRefs`](#authorizationpolicy-targetref--targetrefs-issue-3226).
+`status.ferrum.translation.enforcement_scope` reports the actual reach. The
+marker never grants more than the rejected resource did:
 
 | Rejected resource | Published in its place | `enforcement` |
 | --- | --- | --- |
