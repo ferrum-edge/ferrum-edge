@@ -763,7 +763,7 @@ FERRUM_BACKEND_ALLOW_IPS / FERRUM_BACKEND_DENY_CIDRS."
     /// Record a terminal `Failed` run for a trigger refused by a process-wide
     /// resource budget. A fan-out control request still terminates before
     /// backend dispatch, but with a refusal status the sender reports instead
-    /// of the `204` admission acknowledgment; the initiating application
+    /// of the `204` acknowledgment; the initiating application
     /// request keeps flowing.
     fn refuse_for_resource_budget(&self, is_fanout: bool) -> PluginResult {
         self.state.end_run(RunResult {
@@ -825,7 +825,7 @@ fn declared_body_exceeds_replay_ceiling(headers: &HashMap<String, String>) -> bo
         .is_some_and(|declared| declared > MAX_REPLAY_REQUEST_BODY_BYTES as u64)
 }
 
-/// A peer's admission acknowledgment: the documented status AND the run id
+/// A peer's acknowledgment: the documented status AND the run id
 /// this controller sent, echoed in [`HEADER_FANOUT_ACK`].
 fn is_fanout_acknowledgment(response: &reqwest::Response, run_id: &str) -> bool {
     response.status().as_u16() == FANOUT_ACK_STATUS
