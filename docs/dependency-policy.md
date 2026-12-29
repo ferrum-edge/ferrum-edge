@@ -104,7 +104,9 @@ stay on those releases. To lift them:
 2. Replace each security-only `=version` constraint with the fixed minimum
    version (or remove the direct constraint if Ferrum no longer needs that
    crate directly). Keep the `opentelemetry_sdk`, `aws-smithy-json`, and
-   `xxhash-rust` requirements at or above their applicable fixed floors.
+   `xxhash-rust` requirements at or above their applicable fixed floors. Keep
+   `opentelemetry_sdk` on the 0.x line that `google-cloud-gax-internal`
+   requires, or it resolves a second copy and constrains nothing.
 3. Refresh the root and affected standalone lockfiles from their real manifest
    roots. Inspect Cargo metadata for the root, mesh, and fuzz graphs where they
    consume Ferrum's production dependency path; do not hand-edit lockfile
