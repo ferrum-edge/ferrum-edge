@@ -46446,6 +46446,9 @@ async fn handle_proxy_request_inner(
                     Err(error) => Some(retry::classify_grpc_proxy_error(error)),
                     Ok(_) => None,
                 };
+                if let Some(error_class) = grpc_retry_error_class {
+                    record_port_exhaustion_if_class(&state.overload, error_class);
+                }
                 record_grpc_backend_dispatch_outcome(
                     &state,
                     &proxy,
@@ -47005,6 +47008,11 @@ async fn handle_proxy_request_inner(
             .as_ref()
             .err()
             .map(retry::classify_grpc_proxy_error);
+        if let Some(error_class) = dispatch_error
+            && !grpc_last_attempt_recorded
+        {
+            record_port_exhaustion_if_class(&state.overload, error_class);
+        }
         // A refusal the gateway made before the request was handed to the
         // connection (GHSA-xcg4-wj3x-gjj2) never reached the wire, whatever its
         // health-neutral class.
@@ -49015,9 +49023,6 @@ async fn handle_proxy_request_inner(
                     );
                 }
                 drop(grpc_lb_connection_guard.take());
-                if grpc_error_class == retry::ErrorClass::PortExhaustion {
-                    state.overload.record_port_exhaustion();
-                }
                 // A backend that did not serve HTTP/2 has its own status and
                 // fixed message.
                 let protocol_mismatch = e.protocol_mismatch_status();
@@ -74371,8 +74376,8 @@ fn classify_h3_error(err: &(dyn std::error::Error + 'static)) -> (&'static str, 
 /// Used by the native HTTP/3 dispatch sites (
 /// [`proxy_to_backend_http3`] / [`proxy_to_backend_http3_retry`] in this
 /// module, plus the H3 frontend → H3 backend fast paths in
-/// [`crate::http3::server`]), both WebSocket handshake loops, and the H3 →
-/// gRPC bridge to bring them in line with
+/// [`crate::http3::server`]), both WebSocket handshake loops, and both gRPC
+/// retry loops (one count per settled attempt) to bring them in line with
 /// the reqwest path ([`mod@crate::proxy`] line 8113-style sites), the
 /// gRPC pool, the H2 pool, the TCP backend connect, and the H3
 /// cross-protocol bridge — all of which already record port exhaustion
