@@ -1546,6 +1546,26 @@ impl JwksAuth {
         Err((401, r#"{"error":"Invalid or unrecognized JWT"}"#))
     }
 
+    /// Whether every provider that could have accepted a rejected token
+    /// requires a DPoP proof, so the client must not be told to retry with a
+    /// plain bearer token.
+    ///
+    /// A token that routes to no provider (not a JWT, or an unknown issuer) is
+    /// judged by every provider that reads the location it arrived in.
+    fn only_dpop_providers_accept(&self, token: &str, provider_indices: &[usize]) -> bool {
+        let candidates = self.candidate_provider_indices(token, provider_indices);
+        let considered = match candidates.as_slice() {
+            [] => provider_indices,
+            routed => routed,
+        };
+        !considered.is_empty()
+            && considered.iter().all(|&idx| {
+                self.providers
+                    .get(idx)
+                    .is_some_and(|provider| provider.require_dpop)
+            })
+    }
+
     /// Whether a verified token's `iss` is the exact issuer of a provider in
     /// this instance that requires a sender constraint. See
     /// [`JwksAuth::sender_constrained_issuers`].
@@ -1842,24 +1862,28 @@ impl JwksAuth {
                 provider_indices,
                 dpop_scheme,
             } => {
-                // RFC 9449 §7.1: a token presented under the `DPoP` scheme is
-                // challenged under that scheme.
-                let invalid_token = if dpop_scheme {
-                    auth_flow::DPOP_INVALID_TOKEN_CHALLENGE
-                } else {
-                    auth_flow::BEARER_INVALID_TOKEN_CHALLENGE
-                };
                 let (claims, provider_idx) = match self
                     .validate_token_for_providers(&token, &provider_indices)
                     .await
                 {
                     Ok(result) => result,
                     Err((status, body)) => {
-                        return reject(status, body.to_string(), invalid_token);
+                        let dpop_bound = dpop_scheme
+                            || self.only_dpop_providers_accept(&token, &provider_indices);
+                        return reject(
+                            status,
+                            body.to_string(),
+                            invalid_token_challenge(dpop_bound),
+                        );
                     }
                 };
 
                 let provider = &self.providers[provider_idx];
+                // RFC 9449 §7.1: a token presented under the `DPoP` scheme, or
+                // to a provider that demands a proof whichever scheme presented
+                // it, is challenged under `DPoP`.
+                let dpop_bound = dpop_scheme || provider.require_dpop;
+                let invalid_token = invalid_token_challenge(dpop_bound);
                 // Cryptographic + claim validation first, then authorization,
                 // then the single-use claim. Deferring the claim to last means
                 // a request rejected for insufficient scopes never burns the
@@ -1871,12 +1895,6 @@ impl JwksAuth {
                         Err((status, body, failure)) => {
                             let challenge = match failure {
                                 ConstraintFailure::Proof => auth_flow::DPOP_INVALID_PROOF_CHALLENGE,
-                                // A provider that demands a proof challenges a
-                                // rejected token under `DPoP` whichever scheme
-                                // presented it.
-                                ConstraintFailure::Token if provider.require_dpop => {
-                                    auth_flow::DPOP_INVALID_TOKEN_CHALLENGE
-                                }
                                 ConstraintFailure::Token => invalid_token,
                             };
                             return reject(status, body, challenge);
@@ -1918,9 +1936,8 @@ impl JwksAuth {
                     stage_original_token_stripping(&mut attempt, provider);
                 }
 
-                // RFC 9449 §7.1: a principal admitted on a DPoP-bound token is
-                // re-challenged under `DPoP` when its credential later expires.
-                let dpop_bound = dpop_scheme || provider.require_dpop;
+                // A principal admitted on a DPoP-bound token is re-challenged
+                // under `DPoP` when its credential later expires.
                 match commit_authentication_attempt(
                     ctx,
                     attempt,
@@ -2118,6 +2135,15 @@ enum ConstraintFailure {
     /// The DPoP proof: absent, malformed, invalid, bound to another request,
     /// or replayed (`invalid_dpop_proof`).
     Proof,
+}
+
+/// The `401` challenge for a rejected access token.
+fn invalid_token_challenge(dpop_bound: bool) -> &'static str {
+    if dpop_bound {
+        auth_flow::DPOP_INVALID_TOKEN_CHALLENGE
+    } else {
+        auth_flow::BEARER_INVALID_TOKEN_CHALLENGE
+    }
 }
 
 enum JwksExtractedCredential {

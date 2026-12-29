@@ -6084,7 +6084,8 @@ async fn jwks_dpop_token_failures_answer_invalid_token_under_the_dpop_scheme() {
     plugin.warmup_jwks().await;
     let consumer_index = ConsumerIndex::new(&[create_consumer("idp-user")]);
 
-    // An expired token presented under the `DPoP` authorization scheme.
+    // An expired token, whichever authorization scheme presented it: the only
+    // provider demands a proof, so a plain bearer token is never the remedy.
     let expired = create_rs256_token(
         &json!({
             "sub": "idp-user",
@@ -6094,13 +6095,18 @@ async fn jwks_dpop_token_failures_answer_invalid_token_under_the_dpop_scheme() {
         }),
         private_key_pem,
     );
-    let mut ctx = make_ctx();
-    ctx.headers
-        .insert("authorization".to_string(), format!("DPoP {expired}"));
-    assert_unauthorized_with_challenge(
-        plugin.authenticate(&mut ctx, &consumer_index).await,
-        DPOP_INVALID_TOKEN_CHALLENGE,
-    );
+    for credential in [
+        format!("DPoP {expired}"),
+        format!("Bearer {expired}"),
+        "Bearer not-a-jwt".to_string(),
+    ] {
+        let mut ctx = make_ctx();
+        ctx.headers.insert("authorization".to_string(), credential);
+        assert_unauthorized_with_challenge(
+            plugin.authenticate(&mut ctx, &consumer_index).await,
+            DPOP_INVALID_TOKEN_CHALLENGE,
+        );
+    }
 
     // A well-formed proof whose key is not the key the token is bound to.
     let jwk_value = build_rsa_jwks_from_pem(public_key_pem)["keys"][0].clone();
@@ -6142,6 +6148,62 @@ async fn jwks_dpop_token_failures_answer_invalid_token_under_the_dpop_scheme() {
         assert_unauthorized_with_challenge(
             plugin.authenticate(&mut ctx, &consumer_index).await,
             DPOP_INVALID_TOKEN_CHALLENGE,
+        );
+    }
+}
+
+/// On a route that mixes providers, a rejected `Bearer` token answers the
+/// scheme of the providers its issuer routes to, and `Bearer` when no provider
+/// claims the token and one of them accepts plain bearer tokens.
+#[tokio::test]
+async fn jwks_rejected_bearer_token_answers_the_scheme_of_its_providers() {
+    use super::plugin_utils::assert_unauthorized_with_challenge;
+    use ferrum_edge::plugins::utils::auth_flow::{
+        BEARER_INVALID_TOKEN_CHALLENGE, DPOP_INVALID_TOKEN_CHALLENGE,
+    };
+
+    let private_key_pem = include_bytes!("../../../tests/fixtures/test_rsa_private.pem");
+    let public_key_pem = include_bytes!("../../../tests/fixtures/test_rsa_public.pem");
+    let (_server, jwks_uri) = start_jwks_server(public_key_pem).await;
+    let plugin = JwksAuth::new(
+        &json!({
+            "providers": [
+                {
+                    "jwks_uri": jwks_uri,
+                    "issuer": "https://bound.example.com",
+                    "require_dpop": true,
+                    "dpop_replay_scope": "process"
+                },
+                {
+                    "jwks_uri": jwks_uri,
+                    "issuer": "https://plain.example.com"
+                }
+            ]
+        }),
+        default_client(),
+    )
+    .unwrap();
+    plugin.warmup_jwks().await;
+    let consumer_index = ConsumerIndex::new(&[create_consumer("idp-user")]);
+
+    for (issuer, challenge) in [
+        ("https://bound.example.com", DPOP_INVALID_TOKEN_CHALLENGE),
+        ("https://plain.example.com", BEARER_INVALID_TOKEN_CHALLENGE),
+        (
+            "https://unknown.example.com",
+            BEARER_INVALID_TOKEN_CHALLENGE,
+        ),
+    ] {
+        let expired = create_rs256_token(
+            &json!({"sub": "idp-user", "iss": issuer, "exp": 1}),
+            private_key_pem,
+        );
+        let mut ctx = make_ctx();
+        ctx.headers
+            .insert("authorization".to_string(), format!("Bearer {expired}"));
+        assert_unauthorized_with_challenge(
+            plugin.authenticate(&mut ctx, &consumer_index).await,
+            challenge,
         );
     }
 }
