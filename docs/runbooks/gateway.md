@@ -276,11 +276,35 @@ rotation boundary, or when legitimate clients report handshake failures.
    `ferrum_tls_source_refresh_total` — check whether automatic rotation has
    been attempting and failing.
 
-**Remediation.** Renew and publish the certificate through its configured
-source. Ferrum reloads certificates from watched sources without a restart; a
-restart is not the remedy and does not renew anything. Verify the alert clears
-after the source is updated — if the gauge does not move, the watcher is not
-seeing the new material (check `ferrum_tls_source_fetch_failures_total`).
+**Remediation.** Renew the certificate and publish it through its configured
+source. A restart renews nothing, but it can be needed to install the new
+certificate:
+
+- `surface` `frontend_tls`, `admin_tls` or `dtls`: Ferrum adopts the new
+  certificate without a restart only when
+  `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED=true` and the source is not inline
+  PEM. The default is `false`: publish the certificate first, then restart or
+  roll out the gateway.
+- `surface` `database_tls`: the same, with `FERRUM_DB_TLS_LIVE_RELOAD_ENABLED`
+  (default `false`).
+- Other surfaces reload from a watched source by default.
+
+With live reload on, confirm the installed rotation in
+`GET /admin/tls/events` or `ferrum_tls_cert_rotations_total{outcome="success"}`.
+
+The gauge describes the certificate in the configured source, not the one the
+listener serves. It moves, and this alert clears, once the inventory snapshot
+reads the updated source, even if the gateway still serves the old certificate.
+Check the served chain:
+
+```bash
+openssl s_client -connect <gateway-host>:<https-port> -servername <sni> </dev/null \
+  | openssl x509 -noout -enddate
+```
+
+If the gauge does not move after the source is updated, Ferrum cannot read the
+new material (check `ferrum_tls_source_fetch_failures_total` and
+`GET /admin/tls/inventory`).
 
 **Escalation.** Page the PKI/certificate owner immediately when the remaining
 lifetime is under 24 hours, or when rotation is failing.
