@@ -8420,7 +8420,8 @@ fn waf_custom_rule_path_regex_docs_match_unanchored_runtime() {
         "conditions.paths must mention Rust regex is_match semantics"
     );
     assert!(
-        conditions_row.contains("~^/admin(?:/|$)"),
+        // The pipe is escaped because an unescaped one ends the table cell.
+        conditions_row.contains(r"~^/admin(?:/\|$)"),
         "conditions.paths must include an explicit start-anchored example"
     );
     assert!(
