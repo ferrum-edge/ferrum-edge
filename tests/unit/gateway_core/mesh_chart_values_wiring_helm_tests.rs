@@ -675,3 +675,53 @@ fn helm_keeps_a_shared_pin_for_the_iptables_sidecar_image() {
         "unexpected render error: {error}"
     );
 }
+
+/// Mesh mode refuses to start without a workload identity, and both production
+/// sources (the SPIRE Agent socket, file SVIDs) are mounts, so every mesh data
+/// plane the chart deploys must accept volumes.
+#[test]
+fn helm_mounts_the_east_west_gateway_identity_volumes() {
+    let values = serde_json::json!({
+        "eastWest": {
+            "enabled": true,
+            "env": {
+                "FERRUM_MESH_CA_BACKEND": "spire",
+                "FERRUM_MESH_SPIRE_AGENT_SOCKET": "/run/spire/sockets/agent.sock"
+            },
+            "admin": {
+                "httpsPort": 9443,
+                "tls": {"enabled": true, "secretName": "ew-admin-tls"}
+            },
+            "extraVolumes": [
+                {"name": "spire-agent-socket", "csi": {"driver": "csi.spiffe.io", "readOnly": true}},
+                {"name": "gateway-svid", "secret": {"secretName": "ew-gateway-svid"}}
+            ],
+            "extraVolumeMounts": [
+                {"name": "spire-agent-socket", "mountPath": "/run/spire/sockets", "readOnly": true},
+                {"name": "gateway-svid", "mountPath": "/etc/ferrum/svid", "readOnly": true}
+            ]
+        }
+    });
+    let Some(rendered) = helm_template(&values) else {
+        return;
+    };
+    let manifest = rendered.expect("the east-west gateway must accept identity volumes");
+    let pod = pod_spec(&manifest, "Deployment", "ferrum-mesh-east-west");
+    let names = |list: &serde_yaml::Value| -> Vec<String> {
+        list.as_sequence()
+            .expect("a volume list")
+            .iter()
+            .map(|entry| entry["name"].as_str().expect("volume name").to_string())
+            .collect()
+    };
+    // The chart's own volumes stay in place next to the operator's.
+    let expected = ["tmp", "admin-tls", "spire-agent-socket", "gateway-svid"];
+    assert_eq!(names(&pod["volumes"]), expected);
+    let mounts = &pod["containers"][0]["volumeMounts"];
+    assert_eq!(names(mounts), expected);
+    assert_eq!(
+        pod["volumes"][2]["csi"]["driver"].as_str(),
+        Some("csi.spiffe.io")
+    );
+    assert_eq!(mounts[2]["mountPath"].as_str(), Some("/run/spire/sockets"));
+}

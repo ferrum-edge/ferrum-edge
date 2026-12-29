@@ -636,6 +636,22 @@
             ]
           }
         },
+        "extraVolumes": {
+          "type": "array",
+          "description": "Free-form extra east-west gateway pod volumes (Kubernetes Volume objects), e.g. the SPIRE Agent socket directory or the Secrets with file-based SVID material.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
+        "extraVolumeMounts": {
+          "type": "array",
+          "description": "Free-form extra east-west gateway container volume mounts (Kubernetes VolumeMount objects), e.g. the directory of FERRUM_MESH_SPIRE_AGENT_SOCKET or of the FERRUM_GATEWAY_SVID_*_PATH files.",
+          "items": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        },
         "probes": {
           "$ref": "#/definitions/workloadProbes"
         },

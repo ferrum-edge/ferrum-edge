@@ -584,6 +584,13 @@ eastWest:
   env:
     FERRUM_MODE: mesh
     FERRUM_MESH_TOPOLOGY: east_west_gateway
+  # Free-form extra pod volumes / container mounts, same shape as
+  # controlPlane.extraVolumes. The gateway needs a SPIFFE identity to start:
+  # mount the SPIRE Agent socket directory, or the Secrets behind the
+  # FERRUM_GATEWAY_SVID_*_PATH files, and set the matching env entries above. See
+  # "Workload identity" in the chart README.
+  extraVolumes: []
+  extraVolumeMounts: []
   # Drain-aware admin health exec (issue #4266). tcpSocket on tls-passthru is
   # not drain-aware: /health returns 503 as soon as termination begins while
   # /live stays 200. Admin stays loopback by default so the SNI Service does

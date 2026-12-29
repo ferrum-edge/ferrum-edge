@@ -488,6 +488,12 @@ The ambient DaemonSet runs as the `ferrum-mesh-ambient` ServiceAccount, so SPIRE
 registration entries select `k8s:sa:ferrum-mesh-ambient`, and the conventional
 SPIFFE path segment is `sa/ferrum-mesh-ambient`.
 
+The chart's east-west gateway has no managed mount. Set the variables above in
+`eastWest.env` and add either volume with `eastWest.extraVolumes` and
+`eastWest.extraVolumeMounts`; the
+[chart README](../charts/ferrum-mesh/README.md#workload-identity) has an example.
+It runs as the `ferrum-mesh-east-west` ServiceAccount.
+
 The startup contract is implemented by `start_spire_agent_mesh_svid_source` in
 [`src/modes/mesh/mod.rs`](../src/modes/mesh/mod.rs): Ferrum waits up to 30s for
 the first matching SVID to arrive from the agent. If it does not arrive in

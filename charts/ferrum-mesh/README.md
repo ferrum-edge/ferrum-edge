@@ -41,6 +41,31 @@ of the supported sources, set through the component's `env`:
   `FERRUM_MESH_PRODUCTION_MODE=true`) and process-local, so two processes using
   it cannot mTLS each other.
 
+The first two also need a volume. `ambient.spire` mounts the SPIRE Agent socket
+and sets the `env` entries for the ambient DaemonSet. The injector mounts the
+socket into sidecars when `injector.env` sets
+`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` or
+`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER`. For the east-west gateway, add
+the volume with `eastWest.extraVolumes` and `eastWest.extraVolumeMounts`:
+
+```yaml
+eastWest:
+  enabled: true
+  env:
+    FERRUM_MESH_CA_BACKEND: spire
+    FERRUM_MESH_SPIRE_AGENT_SOCKET: /run/spire/sockets/agent.sock
+    FERRUM_MESH_WORKLOAD_SPIFFE_ID: spiffe://<trust-domain>/ns/<release namespace>/sa/ferrum-mesh-east-west
+  extraVolumes:
+    - name: spire-agent-socket
+      csi:                        # or hostPath: {path: /run/spire/sockets, type: Directory}
+        driver: csi.spiffe.io
+        readOnly: true
+  extraVolumeMounts:
+    - name: spire-agent-socket
+      mountPath: /run/spire/sockets
+      readOnly: true
+```
+
 The earlier standalone `ca` component (`ca.enabled`) was removed: it ran a
 second `FERRUM_MODE=cp` process and issued no certificates. See
 `docs/upgrade_guide.md`.
