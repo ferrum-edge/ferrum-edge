@@ -5397,9 +5397,10 @@ paths:
       description: |
         Returns admin API mutation events for the selected namespace,
         plus unconditional security-sensitive backup export and authenticated
-        backup-attempt records. A mutation that was refused or failed after its
-        audit intent was prepared appears with `resource_type: admin_mutation`
-        and `outcome: failure`, unless its handler recorded an event of its own.
+        backup-attempt records. A mutation that was refused or failed without an
+        event of its own normally appears with `resource_type: admin_mutation`
+        and `outcome: failure`; see "Requests that did not complete" in
+        docs/admin_api.md for exceptions.
         Requires an admin-role JWT. Each event
         includes actor, action, resource identity, timestamp, and a JSON diff.
         The list is filtered by the request `X-Ferrum-Namespace` (the
