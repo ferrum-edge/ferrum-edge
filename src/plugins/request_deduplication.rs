@@ -1939,14 +1939,16 @@ impl RequestDeduplication {
     /// Every dimension the backend could use to decide what a replay means is
     /// bound here, through the shared replay-partition contract:
     ///
-    /// * the caller's *authorization context* (mechanism + identity + consumer
-    ///   + peer SPIFFE identity + digests of the credential headers actually
-    ///     presented), not merely a display subject, so two tokens with equal
-    ///     `sub` and different scopes cannot claim one another's operation;
-    /// * every caller's canonical peer address, which the origin observes
-    ///   through Ferrum's regenerated `X-Forwarded-For`; only an *anonymous*
+    /// * by default, the caller's *authorization context* (mechanism + identity
+    ///   + consumer + peer SPIFFE identity + digests of the credential headers
+    ///     actually presented), not merely a display subject, so two tokens with
+    ///     equal `sub` and different scopes cannot claim one another's operation;
+    /// * by default, the caller's canonical peer address, which the origin
+    ///   observes through Ferrum's regenerated `X-Forwarded-For`; only an *anonymous*
     ///   caller's binding can be relaxed by operator attestation (see
     ///   [`AnonymousCallerScope`]);
+    /// * with [`CallerPartition::AuthenticatedIdentity`], only the verified
+    ///   principal, when there is one, instead of the two dimensions above;
     /// * the effective post-routing destination, so a header-selected upstream
     ///   cannot replay a result produced against a different backend.
     ///
@@ -4052,8 +4054,9 @@ fn canonical_authority(headers: &HashMap<String, String>) -> String {
 /// Header fields that participate in the request fingerprint, lowercased and
 /// deterministically ordered.
 ///
-/// Credential-bearing names are deliberately *retained* — the caller digests
-/// their values (see [`RequestDeduplication::build_request_fingerprint`]) so a
+/// Credential-bearing names are deliberately *retained* — by default the caller
+/// digests their values (see
+/// [`RequestDeduplication::build_request_fingerprint`]) so a
 /// same-subject/different-scope credential cannot reuse another caller's stored
 /// result while the raw secret still never enters a key or a log line.
 ///

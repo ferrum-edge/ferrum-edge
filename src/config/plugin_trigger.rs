@@ -264,7 +264,8 @@ pub struct PluginTriggerIdentityMatch {
 /// Authoritative wire-protocol identity available to a trigger.
 ///
 /// `http1` / `http2` / `http3` are the frontend transport stamped at intake.
-/// `grpc` is a native gRPC request (`content-type: application/grpc*`),
+/// `grpc` is a native gRPC request (`content-type: application/grpc` or
+/// `application/grpc+...`),
 /// `grpc_web` a recognized gRPC-Web request, `websocket` a WebSocket upgrade
 /// (HTTP/1.1 `Upgrade` or RFC 8441 Extended CONNECT). `tcp` / `udp` / `dtls`
 /// are stream-proxy connections.

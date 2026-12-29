@@ -8,7 +8,7 @@ A feature-by-feature summary of Ferrum Edge. Each item links to, or is detailed 
 - **HTTP/2** via ALPN negotiation on TLS connections; H2-capable HTTPS backends use the multiplexed direct-H2 pool with in-path body-size enforcement, so configured body-size limits do not force the slower reqwest path
 - **HTTP/3** (QUIC, opt-in via `FERRUM_ENABLE_HTTP3=true`) on the same port number as HTTPS (UDP) with streaming responses (backpressure-aware adaptive coalescing), configurable idle timeout, max streams, QUIC flow-control windows, and per-backend connection pooling
 - **WebSocket** (`ws`/`wss`) with transparent upgrade handling — HTTP/1.1 Upgrade (RFC 6455), HTTP/2 Extended CONNECT (RFC 8441), and HTTP/3 Extended CONNECT (RFC 9220, `:protocol=websocket` over QUIC). All three frontends share the same plugin pipeline (`on_ws_frame`, `on_ws_disconnect`, sticky-session cookies); the H3 frontend bridges to HTTP/1.1-Upgrade backends (RFC 6455 §5.1 client masking applies on every hop — RFC 9220 / RFC 8441 Extended CONNECT bootstrap the session without changing framing). Gated by `FERRUM_HTTP3_WEBSOCKET_ENABLED` (default `true`)
-- **gRPC** (`grpc`/`grpcs`) with HTTP/2 trailer support and full plugin compatibility
+- **gRPC** with HTTP/2 trailer support, detected per request from the content type on proxies with `backend_scheme: http` (h2c) or `https` (TLS with ALPN); there is no `grpc` or `grpcs` scheme. Not every plugin supports gRPC; see the [protocol matrix](docs/plugin_execution_order.md#per-plugin-protocol-matrix)
 - **TCP** stream proxying with TLS termination, origination, passthrough, and configurable idle timeout
 - **Outbound PROXY protocol v2** on TCP/TCP+TLS stream proxies (`backend_proxy_protocol: v2`) so L4 backends receive the trusted client identity before any relayed bytes (including before backend TLS and splice/kTLS fast paths); see [docs/tcp_udp_proxy.md](docs/tcp_udp_proxy.md)
 - **UDP** datagram proxying with DTLS support (frontend termination, backend origination, passthrough)
@@ -62,7 +62,7 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 
 - **Background polling** — each provider polls on a configurable interval (`poll_interval_seconds`), updating the upstream's target list without blocking request traffic.
 - **Static + dynamic target merging** — statically defined `targets` on an upstream are preserved and merged with dynamically discovered targets. This allows fallback entries that are always present.
-- **Resilience** — if a provider becomes unreachable (DNS timeout, Kubernetes API error, Consul agent down), the upstream retains its last-known target list and continues routing normally. A warning is logged on each failed poll. Normal updates resume automatically when the provider recovers.
+- **Resilience** — when a poll fails, a warning is logged and the upstream keeps its last-known targets. By default, if no poll succeeds for 300 seconds (or three poll intervals, if longer), the discovered targets are withdrawn and the static ones stay; the next successful poll restores them. The time and the action are configurable, also per upstream. See [Bounded staleness and expiry policy](docs/configuration.md#bounded-staleness-and-expiry-policy).
 - **Per-target path override** — each upstream target may specify an optional `path` field that overrides the proxy's `backend_path` when that target is selected by the load balancer, enabling different backend path prefixes per target.
 
 ## Service Mesh
@@ -96,7 +96,6 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 - Multi-authentication mode with first-match consumer identification
 - Multi-credential rotation — consumers can have multiple active credentials of the same type (e.g., two API keys, two JWT secrets) for zero-downtime key rotation, configurable via `FERRUM_MAX_CREDENTIALS_PER_TYPE`
 - Custom plugin database migrations — plugins declare migrations via `plugin_migrations()`, auto-discovered at build time, tracked separately in `_ferrum_plugin_migrations` with per-plugin version scoping. Supports cross-database SQL (PostgreSQL/MySQL/SQLite overrides). MongoDB plugins create their indexes idempotently from their committed background worker instead of SQL migrations
-- MySQL identity-collation startup probe — after core migrations in `database` / `cp` / `migrate`, warns (never refuses startup) when Ferrum identity-bearing columns are not `utf8mb4_0900_bin`, with exact `ALTER TABLE ... CONVERT TO` remediation for upgraded deployments; no-op on PostgreSQL, SQLite, and MongoDB
 
 ### Authentication Plugins
 
@@ -235,7 +234,7 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 - **jemalloc** memory allocator (Linux/macOS) for reduced fragmentation at scale
 - **Exclusive multi-accept** — N parallel accept loops per proxy port on duplicated fds of one exclusive listen socket (auto-detects CPU cores via `FERRUM_ACCEPT_THREADS`). A second process cannot bind the same TCP proxy address/port; `SO_REUSEPORT` is never used for this fan-out
 - Configurable TCP listen backlog (default 2048) for burst absorption
-- Connection limit semaphore (default 100k) with graceful queuing under overload
+- Connection limit (`FERRUM_MAX_CONNECTIONS`, default 100k): connections over the limit are closed, not queued: at once by each HTTP/HTTPS listener, and across the process by sampled pressure; see [infrastructure sizing](docs/infrastructure_sizing.md#connection-limits)
 - Server-side HTTP/2 `max_concurrent_streams` (default 1000) to bound per-connection resource usage
 - Configurable tokio worker and blocking thread counts with auto-detection
 - **CPU-scaled DashMap shard counts** for hot pool/cache maps — connection pools (HTTP/H2/gRPC/H3), DNS cache, per-IP request counters, and router prefix/regex caches all size their internal shard arrays to `next_power_of_two(max(64, num_cpus * 16))` (`FERRUM_POOL_SHARD_AMOUNT=0` auto, or operator-set). The DashMap default of `4 * num_cpus` shards starves on writes at high cardinality (1K+ unique pool keys, distinct client IPs); larger shard counts give concurrent inserts/removals enough independent locks to actually parallelise
@@ -249,7 +248,6 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 
 - **Frequency-aware router cache eviction** — Count-Min Sketch tracks access frequency for cached route lookups, with TinyLFU-inspired eviction that samples entries and removes the least frequently accessed. Prevents scanner traffic and one-off paths from evicting hot route entries
 - **RED-style adaptive load shedding** — Random Early Detection probability ramping between pressure and critical thresholds in the overload manager. Instead of a hard cliff from "accept all" to "reject all", drop probability increases smoothly as resource pressure rises, giving the system time to recover gracefully
-- **UDP jitter-based adaptive buffering** — tracks inter-arrival jitter (EWMA) for UDP datagrams per proxy. High jitter (>10ms) indicates lossy/variable real-time traffic and bumps the buffer tier up for a safety margin, improving reliability for VoIP, gaming, and media streams
 - **Cacheability predictor for response caching** — learns which cache keys consistently produce uncacheable responses (no-store, private, non-2xx) and short-circuits cache lookups for those keys, avoiding wasted DashMap reads on the hot path.
 
 ## Bounded In-Memory Caches
@@ -329,7 +327,7 @@ All in-memory caches are bounded to prevent unbounded memory growth under advers
 - API Spec import — submit OpenAPI/Swagger documents to atomically provision proxy + upstream + plugins as a bundle (`POST /api-specs`); see [docs/api_specs.md](docs/api_specs.md)
 - Zero-downtime config reload via DB polling (database/cp modes), CP push over gRPC (dp mode), or SIGHUP (file mode, and mesh mode with a local file/xDS config source). Modes without a SIGHUP reload path log the signal and ignore it
 - Atomic config swap via ArcSwap (no partial config visible to requests)
-- Incremental database polling with indexed `updated_at` queries and full config validation
+- Incremental database polling from a durable, indexed change log, with full config validation
 
 ## Resilience
 

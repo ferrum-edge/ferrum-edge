@@ -25,6 +25,9 @@
 //!   observes it regardless of whether the caller authenticated. Operators whose
 //!   origins provably ignore caller address may opt one plugin instance out for
 //!   *anonymous* callers only, with [`AnonymousCallerScope::Shared`].
+//!   They may also opt `request_deduplication` into
+//!   [`append_verified_principal_partition`], which binds the verified
+//!   principal, when there is one, instead of this and the previous dimension.
 //! * **Effective destination** — the post-routing upstream / host / port /
 //!   scheme / authority and rewritten path, not the originally matched proxy,
 //!   plus the matched route's response-header policy, which a finalized replay
@@ -182,8 +185,8 @@ pub enum AnonymousCallerScope {
     /// retained result. This deliberately re-opens cross-caller replay for
     /// address-sensitive origins and must only be set when that is known-safe.
     ///
-    /// It applies to anonymous callers only. An authenticated caller always
-    /// binds its canonical address, because the origin receives Ferrum's
+    /// It applies to anonymous callers only. It never relaxes the address
+    /// binding of an authenticated caller, because the origin receives Ferrum's
     /// regenerated forwarding identity for that caller too and may vary policy
     /// or content by it independently of the credential.
     Shared,
@@ -1036,11 +1039,12 @@ pub fn append_request_context_partition(
 /// state is omitted under the same private-provenance rule
 /// `response_caching` uses (`RequestContext::is_gateway_minted_request_header`):
 /// a `correlation_id` value this request's instance generated because the
-/// client sent none (issue #7130), the `traceparent` the gateway trace owner
+/// client sent no valid one or `inbound_policy: generate` replaced it
+/// (issue #7130), the `traceparent` the gateway trace owner
 /// minted with a fresh span id, and the `x-ratelimit-*` counters a
 /// `rate_limiting` instance with `expose_headers` forwards while their live
-/// value still matches that limiter's staging. All change on every request,
-/// so binding them makes every entry unreachable. Client-supplied or rewritten
+/// value still matches that limiter's staging. Binding state that changes on
+/// every request makes every entry unreachable. Client-supplied or rewritten
 /// values stay bound. Keep every other origin input and the independent
 /// caller/destination partitions intact.
 pub fn append_semantic_request_context_partition(
@@ -1083,8 +1087,9 @@ pub fn append_semantic_request_context_partition(
 ///
 /// A gateway-minted correlation header is omitted only when private request
 /// provenance says this instance generated the live value because the client
-/// omitted a valid inbound field. Client-supplied values remain origin-visible
-/// dimensions. This is not a global `x-request-id` exemption and does not read
+/// omitted a valid inbound field or `inbound_policy: generate` replaced it.
+/// Client-supplied values remain origin-visible dimensions. This is not a
+/// global `x-request-id` exemption and does not read
 /// public metadata. Rate-limit telemetry follows the same rule: a client-sent,
 /// rewritten, or metadata-laundered `x-ratelimit-*` value stays bound unless it
 /// is the exact lowercase key and value the owning limiter staged and the

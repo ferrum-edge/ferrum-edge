@@ -99,6 +99,10 @@ FERRUM_OVERLOAD_LOOP_WARN_US=10000            # log warning (10ms)
 FERRUM_OVERLOAD_LOOP_CRITICAL_US=500000       # reject connections (500ms)
 ```
 
+In each FD, connection, and request pair, the critical threshold must be greater
+than the pressure threshold. Equal thresholds are rejected at startup; inverted
+ones are swapped with a warning.
+
 Each monitor tick spawns one `yield_now()` probe per main runtime worker and
 per active relay shard and waits for them for at most
 `FERRUM_OVERLOAD_LOOP_CRITICAL_US`, bounded by
@@ -320,6 +324,7 @@ fails closed, because that is a bug signal rather than a load signal.
 The concurrent io_uring splice relay cap is derived from
 `FERRUM_BLOCKING_THREADS`: at most a quarter of the pool in relays, so at most
 half of it in blocking threads, leaving the other half for the monitor, config
-reload, and every other `spawn_blocking` user. At the default 512-thread pool
+reload, and every other `spawn_blocking` user. A pool smaller than 4 has no such
+reserve, because one relay is always admitted. At the default 512-thread pool
 that is 128 concurrent relays; relays beyond the cap fall back to the async
 splice path rather than queueing.

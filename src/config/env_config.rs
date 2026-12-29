@@ -3210,7 +3210,8 @@ pub struct EnvConfig {
     /// (`k8s_watch_gateway_api_crds`), which reads every ConfigMap in the
     /// watched namespaces: the providers are still used when these include the
     /// istio root namespace. When neither watch reads the ConfigMap, Telemetry
-    /// provider references resolve as unknown.
+    /// provider references resolve as unknown, and every `AuthorizationPolicy`
+    /// with `action: CUSTOM` is rejected because its provider cannot be resolved.
     /// Default: true (only effective when `FERRUM_K8S_WATCH_ISTIO_CRDS=true`).
     pub k8s_watch_mesh_config: bool,
     /// Enable watching Gateway API CRDs (gateway.networking.k8s.io).
@@ -3373,8 +3374,8 @@ pub struct EnvConfig {
     /// before flushing to the underlying transport. Larger values reduce syscalls
     /// for large WS frames but increase per-connection memory. The default (128 KB)
     /// is optimal for 10KB-100KB payloads. Increase to 4 MB+ for workloads with
-    /// large WS frames (1 MB+). Only applies when frame-level plugins are active;
-    /// tunnel mode uses raw copy_bidirectional which bypasses tungstenite entirely.
+    /// large WS frames (1 MB+). Applies to every frame-parsed session, with or
+    /// without frame-level plugins; the raw relay bypasses tungstenite entirely.
     pub websocket_write_buffer_size: usize,
     /// When true AND no frame-level plugins are configured on a proxy, bypass
     /// WebSocket frame parsing entirely and use raw TCP bidirectional copy after
@@ -3830,17 +3831,18 @@ pub struct EnvConfig {
     ///
     /// # Bidirectional-relay performance modes
     ///
-    /// When **both** `tcp_idle_timeout_seconds` and
-    /// `tcp_half_close_max_wait_seconds` are `0` and the selected proxy's
-    /// `backend_read_timeout_ms` / `backend_write_timeout_ms` are also `0`,
-    /// the relay selects a **fast path** that delegates to
-    /// `tokio::io::copy_bidirectional_with_sizes` directly. Any non-zero
-    /// relay timeout selects the **direction-tracking path**:
+    /// When the effective idle timeout, `tcp_half_close_max_wait_seconds`, and
+    /// the selected proxy's `backend_read_timeout_ms` /
+    /// `backend_write_timeout_ms` are all `0` and the session has no
+    /// authorization deadline or revocation bound, the userspace relay selects a
+    /// **fast path** that delegates to
+    /// `tokio::io::copy_bidirectional_with_sizes` directly. Any active bound
+    /// selects the **direction-tracking path**:
     ///
     /// | Mode | Trigger | Benefits | Downsides |
     /// |------|---------|----------|-----------|
-    /// | Fast path | all four relay timeouts == 0 | no Phase 1/2 loop, max TCP throughput, per-direction bytes preserved on clean completion | no idle watchdog (OS TCP timers only), no half-close hard cap, `disconnect_direction` reported as `unknown` on error |
-    /// | Direction-tracking | any relay timeout != 0 (default) | idle timeout, half-close cap, per-direction byte counts, first-failure direction attribution in logs/metrics | manual relay state machine plus watchdog timer work |
+    /// | Fast path | no active bound | no Phase 1/2 loop, max TCP throughput, per-direction bytes preserved on clean completion | no idle timeout, no half-close hard cap, `disconnect_direction` reported as `unknown` on error |
+    /// | Direction-tracking | any active bound (default) | idle timeout, half-close cap, per-direction byte counts, first-failure direction attribution in logs/metrics | manual relay state machine plus watchdog timer work |
     ///
     /// Pick the fast path only when an external L4 load balancer already
     /// enforces per-connection timeouts and per-direction failure attribution
