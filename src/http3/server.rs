@@ -11215,6 +11215,7 @@ async fn handle_h3_request(
                 None
             },
             response_trailer_governance,
+            stream_hooks_enabled,
             route,
         )
         .await?
@@ -11264,6 +11265,7 @@ async fn handle_h3_request(
                 &mut plugin_execution_ns,
                 backend_admission_start,
                 response_trailer_governance,
+                stream_hooks_enabled,
                 route,
             )
             .await;
@@ -14164,6 +14166,7 @@ async fn proxy_to_backend_h3_refined_response(
     backend_admission_start: std::time::Instant,
     retry_config: Option<&crate::config::types::RetryConfig>,
     trailer_governance: ResponseTrailerGovernance<'_>,
+    stream_hooks_enabled: bool,
     // The matched route rule's deadlines (#5646). This first attempt runs
     // under both; its budget then bounds the committed response body.
     route: crate::http3::route_deadline::H3RouteDeadlines,
@@ -14403,6 +14406,7 @@ async fn proxy_to_backend_h3_refined_response(
                 plugin_execution_ns,
                 backend_admission_elapsed,
                 trailer_governance,
+                stream_hooks_enabled,
                 route_body_deadline,
             )
             .await?;
@@ -14751,6 +14755,9 @@ async fn stream_h3_open_response_to_client(
     plugin_execution_ns: &mut u64,
     backend_admission_elapsed: std::time::Duration,
     trailer_governance: ResponseTrailerGovernance<'_>,
+    // The PluginCache's capability: whether any plugin may attach a response
+    // stream inspector.
+    stream_hooks_enabled: bool,
     // The matched route rule's body deadline (#5646): the earlier of its total
     // request deadline and the committed attempt's budget, or `None`.
     route_body_deadline: Option<tokio::time::Instant>,
@@ -14869,6 +14876,17 @@ async fn stream_h3_open_response_to_client(
         sticky_cookie_needed,
         &mut response_headers,
     );
+
+    let mut response_inspector = if stream_hooks_enabled && !response_omits_body {
+        crate::plugins::create_response_stream_inspector_for_enabled_plugins(
+            plugins,
+            ctx,
+            response_status,
+            response_headers.get("content-type").map(String::as_str),
+        )
+    } else {
+        None
+    };
 
     // Final protocol-aware strip after after_proxy (RFC 9114 §4.2). Ordinary
     // streaming framing removes Content-Length; only HEAD keeps a valid
@@ -15087,6 +15105,52 @@ async fn stream_h3_open_response_to_client(
             }
         };
     }
+    // Sends the bytes that an inspector released; `false` ends the relay loop.
+    // An inspector may release more than it received, so they are charged
+    // against the response ceiling on their own, as in the native H3 streaming
+    // loop.
+    macro_rules! send_inspected {
+        ($released:expr) => {{
+            let released: Bytes = $released;
+            let released_len = released.len();
+            if released.is_empty() {
+                true
+            } else if crate::proxy::body::response_output_crosses_ceiling(
+                effective_max_response_body_size_bytes,
+                bytes_streamed,
+                released_len,
+            ) {
+                warn!(
+                    proxy_id = %proxy.id,
+                    max_response_body_size_bytes = effective_max_response_body_size_bytes,
+                    "Inspected HTTP/3 response exceeded the body size limit while streaming"
+                );
+                h3_stream.abort_committed();
+                terminal_error_class = Some(crate::retry::ErrorClass::ResponseBodyTooLarge);
+                body_error_class = Some(crate::retry::ErrorClass::ResponseBodyTooLarge);
+                false
+            } else {
+                if let Some(observer) = grpc_web_passthrough.as_mut() {
+                    observer.push(&released);
+                }
+                let sent = authorized_send!(h3_stream.send_data(released));
+                if sent {
+                    bytes_streamed += released_len as u64;
+                }
+                sent
+            }
+        }};
+    }
+    // Ends the response where an inspector ended it: a normal end, not a backend
+    // fault, and without the backend's trailers.
+    macro_rules! finish_inspected {
+        ($released:expr) => {
+            if send_inspected!($released) && authorized_send!(h3_stream.finish()) {
+                body_completed = true;
+                h3_stream.record_clean_finish();
+            }
+        };
+    }
 
     'outer: loop {
         if response_omits_body {
@@ -15178,6 +15242,24 @@ async fn stream_h3_open_response_to_client(
                             terminal_error_class = Some(crate::retry::ErrorClass::ProtocolError);
                             body_error_class = Some(crate::retry::ErrorClass::ProtocolError);
                             break 'outer;
+                        }
+                        // An inspector decides when bytes are released, so they
+                        // bypass the coalescing buffer.
+                        if let Some(inspector) = response_inspector.as_mut() {
+                            let data =
+                                crate::http3::config::copy_remaining_response_chunk(&mut chunk);
+                            match inspector.on_chunk(&data).await {
+                                ResponseStreamAction::Forward(released) => {
+                                    if !send_inspected!(released) {
+                                        break 'outer;
+                                    }
+                                }
+                                ResponseStreamAction::Terminate(released) => {
+                                    finish_inspected!(released.unwrap_or_default());
+                                    break 'outer;
+                                }
+                            }
+                            continue;
                         }
                         if crate::http3::config::should_direct_send_response_chunk(
                             coalesce_buf.len(),
@@ -15313,7 +15395,19 @@ async fn stream_h3_open_response_to_client(
                 );
                 break 'outer;
             }
-            if !coalesce_buf.is_empty() {
+            if let Some(inspector) = response_inspector.as_mut() {
+                match inspector.on_end().await {
+                    ResponseStreamAction::Forward(released) => {
+                        if !send_inspected!(released) {
+                            break 'outer;
+                        }
+                    }
+                    ResponseStreamAction::Terminate(released) => {
+                        finish_inspected!(released.unwrap_or_default());
+                        break 'outer;
+                    }
+                }
+            } else if !coalesce_buf.is_empty() {
                 let data = coalesce_buf.take();
                 let data_len = data.len() as u64;
                 if !authorized_send!(h3_stream.send_data(data)) {
@@ -19718,6 +19812,7 @@ fn boxed_proxy_to_backend_h3_refined_response<'a>(
     backend_admission_start: std::time::Instant,
     retry_config: Option<&'a crate::config::types::RetryConfig>,
     trailer_governance: ResponseTrailerGovernance<'a>,
+    stream_hooks_enabled: bool,
     route: crate::http3::route_deadline::H3RouteDeadlines,
 ) -> BoxedH3RefinedDispatchFuture<'a> {
     Box::pin(async move {
@@ -19741,6 +19836,7 @@ fn boxed_proxy_to_backend_h3_refined_response<'a>(
             backend_admission_start,
             retry_config,
             trailer_governance,
+            stream_hooks_enabled,
             route,
         )
         .await
@@ -19789,6 +19885,7 @@ fn boxed_proxy_to_backend_h3_streaming<'a>(
     plugin_execution_ns: &'a mut u64,
     backend_admission_start: std::time::Instant,
     trailer_governance: ResponseTrailerGovernance<'a>,
+    stream_hooks_enabled: bool,
     route: crate::http3::route_deadline::H3RouteDeadlines,
 ) -> BoxedH3StreamingDispatchFuture<'a> {
     Box::pin(async move {
@@ -19810,6 +19907,7 @@ fn boxed_proxy_to_backend_h3_streaming<'a>(
             plugin_execution_ns,
             backend_admission_start,
             trailer_governance,
+            stream_hooks_enabled,
             route,
         )
         .await
@@ -19845,6 +19943,7 @@ async fn proxy_to_backend_h3_streaming(
     plugin_execution_ns: &mut u64,
     backend_admission_start: std::time::Instant,
     trailer_governance: ResponseTrailerGovernance<'_>,
+    stream_hooks_enabled: bool,
     // The matched route rule's deadlines (#5646): the single attempt runs under
     // both, and its budget then bounds the committed response body.
     route: crate::http3::route_deadline::H3RouteDeadlines,
@@ -20043,6 +20142,7 @@ async fn proxy_to_backend_h3_streaming(
         plugin_execution_ns,
         backend_admission_elapsed,
         trailer_governance,
+        stream_hooks_enabled,
         route_body_deadline,
     )
     .await

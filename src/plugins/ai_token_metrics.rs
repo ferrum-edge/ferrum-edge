@@ -874,13 +874,6 @@ impl Plugin for AiTokenMetrics {
         true
     }
 
-    fn forces_reqwest_dispatch(&self, ctx: &RequestContext) -> bool {
-        // The native HTTP/3 relay of a response whose delivery waits for its
-        // headers drives no inspectors, so a requested stream would lose its
-        // usage there.
-        !self.buffer_streaming_responses && self.request_prefers_streaming(ctx)
-    }
-
     /// Attach a pass-through usage observer to a streamed 2xx SSE, AWS
     /// event-stream, or JSON record response.
     ///
@@ -963,8 +956,8 @@ impl Plugin for AiTokenMetrics {
                 Err(poisoned) => poisoned.into_inner().clone(),
             });
         let Some(accumulated) = accumulated else {
-            // Without a handoff the final label names nothing to meter, or the
-            // transport drives no inspectors; the origin's label still counts.
+            // Without a handoff the final label names nothing to meter; the
+            // origin's label still counts.
             if captured.is_some()
                 || Self::origin_content_type(ctx).is_some_and(names_meterable_representation)
             {

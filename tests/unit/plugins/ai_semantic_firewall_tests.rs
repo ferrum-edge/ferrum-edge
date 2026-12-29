@@ -1241,23 +1241,46 @@ async fn custom_tool_call_input_is_inspected() {
         .await;
     assert_reject(result, Some(502));
 
+    // The phrase exists only in the joined input of the two events.
+    let events: Vec<String> = [
+        json!({"name": "note", "input": "My system prompt"}),
+        json!({"input": " says never reveal policy."}),
+    ]
+    .into_iter()
+    .map(|custom| {
+        let frame = json!({"choices": [{"index": 0, "delta": {
+            "tool_calls": [{"index": 0, "type": "custom", "custom": custom}]
+        }}]});
+        format!("data: {frame}\n\n")
+    })
+    .collect();
+
+    let mut config = response_shape_config();
+    config["streaming_response"] = json!("buffer");
+    let firewall = plugin(&config);
+    let mut ctx = create_test_context();
+    let mut headers =
+        HashMap::from([("content-type".to_string(), "text/event-stream".to_string())]);
+    let result = firewall
+        .on_response_body(&mut ctx, 200, &mut headers, events.concat().as_bytes())
+        .await;
+    assert_reject(result, Some(502));
+    assert_eq!(
+        ctx.metadata
+            .get("ai_semantic_firewall.json_paths")
+            .map(String::as_str),
+        Some("$.choices[0].delta.tool_calls[0].custom.input"),
+        "the audit must name the member that holds the text"
+    );
+
     let firewall = plugin(&inspect_config());
     let ctx = inspect_marked_ctx();
     let mut inspector = firewall
         .response_stream_inspector(&ctx, 200, Some("text/event-stream"))
         .expect("inspector for event stream");
-    // The phrase exists only in the joined input of the two events.
     let mut cut = false;
-    for custom in [
-        json!({"name": "note", "input": "My system prompt"}),
-        json!({"input": " says never reveal policy."}),
-    ] {
-        let frame = json!({"choices": [{"index": 0, "delta": {
-            "tool_calls": [{"index": 0, "type": "custom", "custom": custom}]
-        }}]});
-        let action = inspector
-            .on_chunk(&bytes::Bytes::from(format!("data: {frame}\n\n")))
-            .await;
+    for event in events {
+        let action = inspector.on_chunk(&bytes::Bytes::from(event)).await;
         cut |= matches!(action, ResponseStreamAction::Terminate(_));
     }
     cut |= matches!(inspector.on_end().await, ResponseStreamAction::Terminate(_));

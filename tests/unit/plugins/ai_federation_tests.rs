@@ -12317,8 +12317,20 @@ fn null_and_empty_provider_tool_calls_mean_no_calls() {
             });
             let normalized = normalized_completion(provider, &openai_choice(message, "stop"))
                 .unwrap_or_else(|error| panic!("{provider} {tool_calls}: {error}"));
-            assert_eq!(normalized["choices"][0]["message"]["content"], "Hello");
             assert_eq!(normalized["choices"][0]["finish_reason"], "stop");
+            let answer = &normalized["choices"][0]["message"];
+            assert_eq!(answer, &json!({"role": "assistant", "content": "Hello"}));
+
+            // The client can send the answer back as history.
+            test_helpers::validate_openai_request_test(&json!({
+                "model": "model-x",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    answer,
+                    {"role": "user", "content": "Go on"}
+                ]
+            }))
+            .unwrap_or_else(|error| panic!("{provider} {tool_calls}: {error}"));
         }
 
         let cohere = json!({
@@ -12815,6 +12827,147 @@ async fn a_shape_the_first_provider_cannot_translate_falls_through_to_openai() {
         }
     }
     assert!(native.received_requests().await.unwrap().is_empty());
+}
+
+/// A refusal must not hide that the provider which accepts the request is only
+/// unavailable, whichever of the two comes first.
+#[tokio::test]
+async fn open_circuit_of_the_accepting_provider_outranks_a_refusal() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"error": "down"})))
+        .mount(&server)
+        .await;
+    let text = json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    let mut custom_tool = text.clone();
+    custom_tool["tools"] = json!([{"type": "custom", "custom": {"name": "run_sql"}}]);
+    let mut json_schema = text.clone();
+    json_schema["response_format"] = json_schema_response_format();
+    let image = multimodal_image_request("gpt-4o");
+
+    for (label, request, openai_mode, status, code) in [
+        (
+            "shape",
+            &custom_tool,
+            "translate",
+            503,
+            "provider_circuit_open",
+        ),
+        (
+            "translation",
+            &json_schema,
+            "translate",
+            503,
+            "provider_circuit_open",
+        ),
+        ("content", &image, "translate", 503, "provider_circuit_open"),
+        // The unavailable provider refuses this one too.
+        (
+            "refused by both",
+            &image,
+            "reject",
+            400,
+            "provider_translation_failed",
+        ),
+    ] {
+        for openai_priority in [1, 3] {
+            let label = format!("{label}, openai priority {openai_priority}");
+            let openai = json!({
+                "priority": openai_priority,
+                "multimodal_mode": openai_mode,
+                "circuit_breaker": {
+                    "failure_threshold": 1,
+                    "cooldown_seconds": 60,
+                    "success_threshold": 1
+                }
+            });
+            let plugin = ai_federation::AiFederation::new(
+                &json!({"providers": [
+                    dialed_provider("native", "anthropic", &server, json!({"priority": 2})),
+                    dialed_provider("openai", "openai", &server, openai)
+                ]}),
+                create_test_http_client(),
+            )
+            .unwrap();
+
+            // Both providers fail an ordinary request, which opens the circuit.
+            let mut ctx = post_json_ctx(&text);
+            let opened = run_federation_final_body(&plugin, &mut ctx, &json_headers()).await;
+            assert_eq!(
+                reject_status(&opened).map(|(status, _)| status),
+                Some(503),
+                "{label}: {opened:?}"
+            );
+            let calls = server.received_requests().await.unwrap().len();
+
+            let mut ctx = post_json_ctx(request);
+            let result = run_federation_final_body(&plugin, &mut ctx, &json_headers()).await;
+            let (actual, body) = reject_status(&result).expect("a refusal");
+            assert_eq!(actual, status, "{label}: {body}");
+            assert!(body.contains(code), "{label}: {body}");
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                calls,
+                "{label}: no provider may be called"
+            );
+        }
+    }
+}
+
+/// The streaming claim follows the same rule, also beside a provider that
+/// cannot stream.
+#[tokio::test]
+async fn open_circuit_of_the_accepting_provider_outranks_a_streaming_refusal() {
+    for (label, refusing, request) in [
+        (
+            "cannot stream",
+            openai_provider(json!({"name": "refusing", "provider_type": "anthropic"})),
+            streaming_body("gpt-4o"),
+        ),
+        (
+            "refuses the content",
+            openai_provider(json!({"name": "refusing", "multimodal_mode": "reject"})),
+            image_stream_body("gpt-4o"),
+        ),
+    ] {
+        for accepting_index in [0, 1] {
+            let accepting = openai_provider(json!({
+                "circuit_breaker": {
+                    "failure_threshold": 1,
+                    "cooldown_seconds": 30,
+                    "success_threshold": 1
+                }
+            }));
+            let mut providers = vec![refusing.clone()];
+            providers.insert(accepting_index, accepting);
+            let plugin = streaming_plugin_with(json!({
+                "streaming": {"enabled": true},
+                "providers": providers
+            }));
+            assert!(test_helpers::open_and_cool_down_circuit_for_test(
+                &plugin,
+                accepting_index
+            ));
+
+            // The first stream holds the only half-open probe, so the circuit
+            // refuses the second one.
+            let (_held, _headers, first) = claim_stream(&plugin, &request).await;
+            assert!(
+                matches!(first, PluginResult::Continue),
+                "{label}, accepting provider {accepting_index}: {first:?}"
+            );
+            let (_ctx, _headers, second) = claim_stream(&plugin, &request).await;
+            let (status, text) = reject_status(&second).expect("a refusal");
+            assert_eq!(
+                status, 503,
+                "{label}, accepting provider {accepting_index}: {text}"
+            );
+            assert!(text.contains("provider_circuit_open"), "{label}: {text}");
+        }
+    }
 }
 
 #[tokio::test]

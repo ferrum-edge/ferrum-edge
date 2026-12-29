@@ -305,14 +305,12 @@ the guard borrows rather than owns. Every reset site in the committed region
 goes through `abort_committed()`, so no write can reach the send half around
 the guard and a no-op abort cannot skip Drop's retry.
 
-In both borrowing relays the disarm is a SINGLE site, and the invariant that
-makes that safe is stronger than the native relay's: inside the committed region
-neither has an inline `finish()` at all. The only client-facing FIN comes from
-`finish_h3_response_with_backend_trailers`, which returns `Ok(())` exactly when
-its `h3_stream.finish()` produced `H3AuthorizedWrite::Written`, and that one
-match arm is also the relay's only `body_completed = true`. One disarm per
-relay, coinciding with one clean-completion latch, is therefore the complete
-set — locked by
+The borrowing relay disarms at three sites, each together with its
+`body_completed = true`: the ordinary end, where
+`finish_h3_response_with_backend_trailers` returns `Ok(())` exactly when its
+`h3_stream.finish()` produced `H3AuthorizedWrite::Written`; a response without a
+body; and a response that a stream inspector ended. The last two call `finish()`
+through the relay's own authorized write. That set is locked by
 `committed_borrowed_h3_streaming_responses_reset_unless_a_finish_landed` and
 `native_plain_h3_streaming_relays_are_authorization_first_at_backend_eos` in
 `tests/unit/gateway_core/http3_server_dispatch_tests.rs`.

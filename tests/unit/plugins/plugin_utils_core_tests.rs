@@ -3295,6 +3295,41 @@ fn openai_and_responses_stream_indexes_fold_and_flag() {
 }
 
 #[test]
+fn reassembled_calls_keep_the_locator_of_their_type() {
+    let mut reassembler = SseReassembler::new();
+    for calls in [
+        serde_json::json!([
+            {"index": 0, "function": {"name": "f", "arguments": "{"}},
+            {"index": 1, "custom": {"name": "c", "input": "SELECT"}}
+        ]),
+        serde_json::json!([
+            {"index": 0, "function": {"arguments": "}"}},
+            {"index": 1, "custom": {"input": " 1"}}
+        ]),
+    ] {
+        reassembler.push_frame(&serde_json::json!({
+            "choices": [{"index": 0, "delta": {"tool_calls": calls}}]
+        }));
+    }
+
+    let texts = reassembler.texts();
+    assert_eq!(texts, reassembler.clone().into_texts());
+    let located: Vec<(&str, &str)> = texts
+        .iter()
+        .map(|text| (text.json_path.as_str(), text.text.as_str()))
+        .collect();
+    assert_eq!(
+        located,
+        [
+            ("$.choices[0].delta.tool_calls[0].function.name", "f"),
+            ("$.choices[0].delta.tool_calls[0].function.arguments", "{}"),
+            ("$.choices[0].delta.tool_calls[1].custom.name", "c"),
+            ("$.choices[0].delta.tool_calls[1].custom.input", "SELECT 1"),
+        ]
+    );
+}
+
+#[test]
 fn openai_stream_within_the_index_ceiling_stays_inspectable() {
     let mut reassembler = SseReassembler::new();
     reassembler.push_frame(

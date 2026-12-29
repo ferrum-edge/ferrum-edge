@@ -196,13 +196,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a Cohere answer has tool calls and no `content` or has `thinking` blocks, or when an
   OpenAI-compatible provider returns `custom` calls or a legacy `function_call`. In a buffered
   answer a forced call is reported with `finish_reason: tool_calls` (`function_call` for a legacy
-  call) (#8469).
+  call), and a null or empty `tool_calls` is left out (#8469).
 - `ai_federation`: OpenAI-compatible providers receive content parts such as `file` and `refusal`,
   `custom` tools and calls, `tool_choice` types such as `allowed_tools`, and legacy function
-  messages. They were refused with `400`. A provider that cannot translate such a request is
-  skipped for the next matching provider, and gets no weighted share of it. This includes a legacy
-  `function_call` beside text in an assistant message, which a translating provider lost without
-  notice (#8431).
+  messages. They were refused with `400`. A provider that cannot translate such a request gets no
+  weighted share of it, and with `fallback_enabled` the next matching provider is tried. This
+  includes a legacy `function_call` beside text in an assistant message, which a translating
+  provider lost without notice (#8431).
+- `ai_federation`: when a provider refuses a request and another provider that accepts its shapes
+  and content is skipped for its open circuit, the client gets `503` (`provider_circuit_open`). It
+  got the refusal, a `400` or, for a stream, a `501` (#8431).
 - `ai_federation`: a `text_only_with_warning` provider drops the same non-text parts from a
   streamed request as from a buffered one. A streamed request with a `file` part was refused
   (#8432).
@@ -210,9 +213,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text/event-stream`, or `stream: true` found by another AI plugin) is metered. It had no usage
   and no `ai_unmetered_reason`. When only a header rule that runs later labels the answer as JSON,
   it is streamed and gets the reason `stream_not_inspected`. Event streams, and Gemini streams
-  that `ai_stream_router` claimed, are still delivered live. Requests that ask for a stream no
-  longer use the native HTTP/3 backend transport, which could stream an answer without metering it
-  (#8473).
+  that `ai_stream_router` claimed, are still delivered live unless `buffer_streaming_responses` is
+  set (#8473).
+- HTTP/3 clients of a native HTTP/3 backend: a streamed response is also inspected when the
+  gateway reads the whole request body first, or waits for the response headers before it decides
+  to stream. `ai_token_metrics` and `ai_rate_limiter` did not read the usage of such a stream, and
+  `sse` did not add its `retry:` field (#8473).
 - `ai_rate_limiter`: base64 images and files in tool results (Anthropic, Bedrock Converse, OpenAI
   Responses), in Bedrock Converse blocks, and in Ollama `images` lists are no longer counted as
   prompt text. Each one reserves `media_token_estimate`, and so does a stored file that an OpenAI

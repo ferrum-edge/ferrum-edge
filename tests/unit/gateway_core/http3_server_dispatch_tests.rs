@@ -5387,10 +5387,11 @@ fn committed_native_h3_streaming_responses_reset_unless_a_finish_landed() {
 /// backstop for a task dropped while parked in `send_data`, and the same
 /// explicit settle after the relay loop.
 ///
-/// The relay has two authorized FIN-success sites: ordinary completion via
-/// `finish_h3_response_with_backend_trailers` and the bodyless response branch.
-/// Both must pair their successful finish with a clean-completion latch; all
-/// failure, expiry and cancellation exits retain the fail-closed reset.
+/// The relay has three authorized FIN-success sites: ordinary completion via
+/// `finish_h3_response_with_backend_trailers`, the bodyless response branch, and
+/// a response that a stream inspector ended. Each must pair its successful
+/// finish with a clean-completion latch; all failure, expiry and cancellation
+/// exits retain the fail-closed reset.
 #[test]
 fn committed_borrowed_h3_streaming_responses_reset_unless_a_finish_landed() {
     let stream_util = include_str!("../../../src/http3/stream_util.rs");
@@ -5500,8 +5501,8 @@ fn committed_borrowed_h3_streaming_responses_reset_unless_a_finish_landed() {
             .expect("each guarded relay must end at its explicit settle");
         let disarms = guarded.matches("h3_stream.record_clean_finish();").count();
         assert_eq!(
-            disarms, 2,
-            "only the ordinary and bodyless FIN-success sites may disarm the reset"
+            disarms, 3,
+            "only the ordinary, bodyless and inspector FIN-success sites may disarm the reset"
         );
         assert_eq!(
             guarded.matches("body_completed = true;").count(),
