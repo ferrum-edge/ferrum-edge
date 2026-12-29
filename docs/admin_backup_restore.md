@@ -734,8 +734,10 @@ Import such a backup, or one over 1 MiB, with a full `POST /restore` into an
 empty namespace, which `X-Ferrum-Namespace` selects.
 
 If the target must keep its own resources, import additively, but only while the
-target serves **no traffic**, until step 4 is done. A route can go live before
-all of its plugins are imported, for example without its authentication.
+target serves **no traffic**, until step 5 is done. A route can go live before
+all of its plugins are imported, for example without its authentication. First
+take a `GET /backup` of the target. If a step fails, a full restore of it undoes
+the earlier steps.
 
 Do not import additively if a spec's proxy, upstream or plugin configs were
 changed directly after the spec was submitted, for example if the proxy was
@@ -743,18 +745,28 @@ pointed at another upstream or given a `proxy_group` plugin config. The spec
 document does not contain such changes. Use the full restore. Only added
 `proxy`-scoped plugin configs are no obstacle; step 3 imports them.
 
-1. `POST /batch` with the consumers and upstreams, then with the `global` and
-   `proxy_group` plugin configs.
+1. `POST /batch` with all resources that have no `api_spec_id`, except the
+   `proxy`-scoped plugin configs of a spec's proxy. Send the proxies and plugin
+   configs in **one** request, because some need each other: a `global`
+   `tcp_connection_throttle`, for example, is refused when the namespace has
+   proxies but none for TCP. Only consumers and upstreams can go ahead in requests
+   of their own, if the request is over 1 MiB.
 2. `POST /api-specs` with each spec document (`GET /api-specs/{id}` on the source
    returns it), after setting the `id`s in its `x-ferrum-proxy`,
    `x-ferrum-upstream` and `x-ferrum-plugins` to those in the backup.
-3. `POST /batch` with each other proxy, in the same request as its own
-   `proxy`-scoped plugin configs, and with the `proxy`-scoped plugin configs that
-   were added to a spec's proxy by hand.
-4. Compare the resources in `GET /backup` of the target with the original.
+3. `POST /batch` with the plugin configs that step 1 left out.
+4. Batch ignores the gateway trust bundle and the namespace description, so the
+   target keeps its own. To import the trust bundle, send the record in
+   `gateway_trust_bundles` to `POST /gateway-trust-bundles`. If the target already
+   has one, that answers `409`: combine the two with
+   `PUT /gateway-trust-bundles/{id}`. To import the description in
+   `namespace_registry`, send it to `PUT /namespaces/{name}`.
+5. Compare the resources in `GET /backup` of the target with the original.
 
-Send each resource once. Leave resources with an `api_spec_id` out of steps 1 and
-3, because step 2 creates them. A batch request can hold at most 1 MiB.
+Leave the resources with an `api_spec_id` out of steps 1 and 3, because step 2
+creates them. Only the full restore into an empty namespace works if the proxies
+and plugin configs of step 1 are over 1 MiB, or if step 1 needs a resource of a spec,
+for example the upstream that a `mesh_route_dispatch` config names.
 
 ## Backup in File Mode and Data Plane Mode
 
