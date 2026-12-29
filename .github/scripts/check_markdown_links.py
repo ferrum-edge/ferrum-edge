@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate first-party Markdown relative links and GitHub heading slugs.
+"""Validate first-party Markdown relative links, heading slugs, and table rows.
 
 Checks first-party `*.md` files for relative file targets and `#fragment` anchors
 using GitHub's heading-slug algorithm (GFM / html-pipeline TableOfContentsFilter):
@@ -8,6 +8,10 @@ using GitHub's heading-slug algorithm (GFM / html-pipeline TableOfContentsFilter
 2. strip punctuation (keep Unicode word characters, hyphens, spaces, underscores)
 3. spaces → hyphens
 4. duplicate headings get `-1`, `-2`, …
+
+A table row must not have more cells than its header. GitHub ends a cell at every
+unescaped `|`, also inside a code span, and drops the cells beyond the header, so
+the rest of such a row is missing from the rendered page.
 
 External URLs (`http(s):`, `mailto:`, …) are ignored. Vendored and other
 generated trees are excluded explicitly rather than skipped silently.
@@ -54,6 +58,8 @@ ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
 CUSTOM_HEADING_ID_RE = re.compile(r"\s*\{#([A-Za-z0-9_-]+)\}\s*$")
 GITHUB_LINE_FRAGMENT_RE = re.compile(r"^L\d+(?:-L\d+)?$")
 FENCE_RE = re.compile(r"^(```|~~~)")
+TABLE_DELIMITER_RE = re.compile(r"^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$")
+ESCAPED_CHARACTER_RE = re.compile(r"\\.")
 
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
 
@@ -75,6 +81,21 @@ class LinkError:
     def format(self) -> str:
         rel = self.source.as_posix()
         return f"{rel}:{self.line}: unresolved target `{self.target}` ({self.reason})"
+
+
+@dataclass(frozen=True)
+class TableRowError:
+    source: Path
+    line: int
+    cells: int
+    columns: int
+
+    def format(self) -> str:
+        rel = self.source.as_posix()
+        return (
+            f"{rel}:{self.line}: table row has {self.cells} cells but its header has "
+            f"{self.columns}; write a literal `|` inside a cell as `\\|`"
+        )
 
 
 def posix_rel(path: Path, root: Path = REPO_ROOT) -> str:
@@ -192,6 +213,35 @@ def iter_inline_links(content: str, source: Path) -> Iterable[LinkRef]:
             yield LinkRef(source=source, line=lineno, target=match.group(2).strip())
 
 
+def table_cell_count(row: str) -> int:
+    text = ESCAPED_CHARACTER_RE.sub("", row.strip())
+    return len(text.removeprefix("|").removesuffix("|").split("|"))
+
+
+def iter_table_row_errors(content: str, source: Path) -> Iterable[TableRowError]:
+    in_fence = False
+    previous = ""
+    # Column count of the table being read, or 0 outside a table.
+    columns = 0
+    for lineno, line in enumerate(content.splitlines(), 1):
+        row = line.strip()
+        if FENCE_RE.match(row):
+            in_fence = not in_fence
+            columns = 0
+            continue
+        if in_fence:
+            continue
+        if "|" not in row:
+            columns = 0
+        elif columns:
+            cells = table_cell_count(row)
+            if cells > columns:
+                yield TableRowError(source=source, line=lineno, cells=cells, columns=columns)
+        elif TABLE_DELIMITER_RE.match(row) and table_cell_count(previous) == table_cell_count(row):
+            columns = table_cell_count(row)
+        previous = row
+
+
 def normalize_link_destination(raw: str) -> str | None:
     target = raw.strip()
     if not target or target in {"#", "/"}:
@@ -215,8 +265,8 @@ def check_file(
     *,
     root: Path,
     slug_cache: dict[Path, set[str]],
-) -> list[LinkError]:
-    errors: list[LinkError] = []
+) -> list[LinkError | TableRowError]:
+    errors: list[LinkError | TableRowError] = []
     try:
         content = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -287,12 +337,13 @@ def check_file(
                     f"missing heading slug `#{frag}`",
                 )
             )
+    errors.extend(iter_table_row_errors(content, path))
     return errors
 
 
-def check_repository(root: Path = REPO_ROOT) -> list[LinkError]:
+def check_repository(root: Path = REPO_ROOT) -> list[LinkError | TableRowError]:
     slug_cache: dict[Path, set[str]] = {}
-    errors: list[LinkError] = []
+    errors: list[LinkError | TableRowError] = []
     for path in first_party_markdown_files(root):
         errors.extend(check_file(path, root=root, slug_cache=slug_cache))
     return errors
@@ -353,6 +404,28 @@ def run_self_test(root: Path = REPO_ROOT) -> None:
         err.line == 4 and "missing heading slug" in err.reason for err in synth_errors
     ), synth_errors
     assert all(":" in err.format() and err.target in err.format() for err in synth_errors)
+
+    # Only a row with more cells than its header loses text. An escaped pipe, a
+    # short row, a line outside a table, and a fenced example are all fine.
+    tables = (
+        "| Key | Meaning |\n"
+        "|---|---|\n"
+        "| `a\\|b` | escaped |\n"
+        "| `a|b` | split |\n"
+        "| short |\n"
+        "\n"
+        "a | b | c\n"
+        "\n"
+        "```text\n"
+        "| Key |\n"
+        "|---|\n"
+        "| a | b |\n"
+        "```\n"
+    )
+    row_errors = list(iter_table_row_errors(tables, Path("tables.md")))
+    assert row_errors == [
+        TableRowError(source=Path("tables.md"), line=4, cells=3, columns=2)
+    ], row_errors
 
     # Discovery stays inside the checkout even when it contains a symlink to
     # an external Markdown tree. Directory symlinks must not be traversed.
@@ -449,14 +522,15 @@ def main(argv: list[str] | None = None) -> int:
         checked = len(first_party_markdown_files(root))
         print(
             f"Checked {checked} first-party Markdown files; "
-            "all first-party relative links and GitHub heading slugs resolved."
+            "all first-party relative links and GitHub heading slugs resolved, "
+            "and no table row has more cells than its header."
         )
         return 0
 
     for err in errors:
         print(f"::error file={err.source.as_posix()},line={err.line}::{err.format()}")
     print(
-        f"markdown link-check failed with {len(errors)} unresolved target(s)",
+        f"markdown link-check failed with {len(errors)} problem(s)",
         file=sys.stderr,
     )
     return 1
