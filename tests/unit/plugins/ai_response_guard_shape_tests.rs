@@ -873,6 +873,152 @@ async fn tool_results_in_content_blocks_are_redacted() {
     }
 }
 
+/// Answers in which one tool that the provider ran returned `parts` as a list.
+fn answers_with_result_parts(parts: &Value) -> Vec<(&'static str, &'static str, String)> {
+    let anthropic = |block: Value| {
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}, block]
+        })
+        .to_string()
+    };
+    let item = json!({
+        "type": "mcp_call",
+        "id": "m",
+        "name": "find",
+        "arguments": "{}",
+        "output": null,
+        "error": {"type": "mcp_tool_execution_error", "content": parts}
+    });
+    let response = json!({"object": "response", "output": [item]});
+    vec![
+        (
+            "mcp_tool_result",
+            JSON,
+            anthropic(
+                json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": parts}),
+            ),
+        ),
+        (
+            "a document in a web_fetch_tool_result",
+            JSON,
+            anthropic(
+                json!({"type": "web_fetch_tool_result", "tool_use_id": "s", "content": {
+                    "type": "web_fetch_result", "url": "https://example.com", "content": {
+                        "type": "document", "source": {"type": "content", "content": parts}
+                    }
+                }}),
+            ),
+        ),
+        (
+            "toolResult",
+            JSON,
+            json!({
+                "output": {"message": {"role": "assistant", "content": [
+                    {"text": "ok"},
+                    {"toolResult": {"toolUseId": "t", "content": parts}}
+                ]}},
+                "stopReason": "end_turn"
+            })
+            .to_string(),
+        ),
+        ("Responses API document", JSON, response.to_string()),
+        (
+            "response.output_item.done",
+            SSE,
+            sse(&[json!({"type": "response.output_item.done", "output_index": 0, "item": item})]),
+        ),
+        (
+            "response.completed",
+            SSE,
+            sse(&[json!({"type": "response.completed", "response": response})]),
+        ),
+    ]
+}
+
+/// The adjacent text parts of one tool result are one text, like those of an
+/// answer. No single part holds the value, so `redact` refuses the response.
+#[tokio::test]
+async fn a_value_split_across_the_parts_of_a_tool_result_is_refused() {
+    let typed = |text: &str| json!({"type": "text", "text": text});
+    let untyped = |text: &str| json!({"text": text});
+    for parts in [
+        json!([typed(HALVES[0]), typed(HALVES[1])]),
+        json!([untyped(HALVES[0]), untyped(HALVES[1])]),
+        // One JSON document, in which only the decoded string holds the value.
+        json!([typed(r#"{"note":"ssn 123\u002d"#), typed(r#"45-6789"}"#)]),
+    ] {
+        for (label, content_type, body) in answers_with_result_parts(&parts) {
+            for action in ["reject", "redact"] {
+                assert_eq!(
+                    deliver(guard(action), content_type, &body).await,
+                    Err("pii:ssn".to_string()),
+                    "{label} under {action}: {body}"
+                );
+            }
+        }
+    }
+}
+
+/// A value that lies in one of two adjacent parts is still redacted in place.
+#[tokio::test]
+async fn a_value_in_one_part_of_a_tool_result_is_redacted() {
+    let parts = json!([
+        {"type": "text", "text": format!("ssn {SSN}")},
+        {"type": "text", "text": "and more"}
+    ]);
+    for (label, content_type, body) in answers_with_result_parts(&parts) {
+        assert_every_occurrence_is_governed(label, content_type, &body).await;
+    }
+}
+
+/// A part of another kind separates two texts, and so does the end of a result.
+#[tokio::test]
+async fn texts_that_are_not_adjacent_parts_of_one_tool_result_are_not_joined() {
+    let [first, second] = HALVES.map(|text| json!({"type": "text", "text": text}));
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}});
+    let mut answers = answers_with_result_parts(&json!([first, image, second]));
+
+    let anthropic = |part: &Value| json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": [part]});
+    let converse = |part: &Value| json!({"toolResult": {"toolUseId": "t", "content": [part]}});
+    let hit = |id: &str, text: &str| json!({"file_id": id, "text": text, "score": 0.5});
+    answers.extend([
+        (
+            "two mcp_tool_result blocks",
+            JSON,
+            json!({"type": "message", "role": "assistant", "content": [anthropic(&first), anthropic(&second)]})
+                .to_string(),
+        ),
+        (
+            "two toolResult blocks",
+            JSON,
+            json!({"output": {"message": {"role": "assistant", "content": [converse(&first), converse(&second)]}}})
+                .to_string(),
+        ),
+        (
+            "two hits of a file search",
+            JSON,
+            json!({"object": "response", "output": [{
+                "type": "file_search_call",
+                "id": "f",
+                "queries": ["q"],
+                "results": [hit("a", HALVES[0]), hit("b", HALVES[1])]
+            }]})
+            .to_string(),
+        ),
+    ]);
+    for (label, content_type, body) in answers {
+        for action in ["reject", "redact"] {
+            assert_eq!(
+                deliver(guard(action), content_type, &body).await,
+                Ok(body.clone()),
+                "{label} under {action}"
+            );
+        }
+    }
+}
+
 /// The stream reassembler reads no tool result, so a stream that holds one is
 /// refused, also when a part has it beside its text.
 #[tokio::test]

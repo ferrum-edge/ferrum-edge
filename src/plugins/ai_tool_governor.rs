@@ -1826,10 +1826,11 @@ impl GovernorEngine {
     /// Every call shares `approval_deadline`. Once an enforce-mode call blocks
     /// no further webhook call is STARTED — calls already in flight finish and
     /// are recorded — and the unstarted ones keep their observational
-    /// `require_approval` label. Calls identical in name and arguments share a
-    /// single resolution when decisions are cacheable (`cache_ttl_seconds > 0`),
-    /// exactly as the second one would have hit the approval cache; the shared
-    /// result carries no fresh `approval_id`, like a cache hit.
+    /// `require_approval` label. Calls identical in name, arguments, and risk
+    /// share a single resolution when decisions are cacheable
+    /// (`cache_ttl_seconds > 0`), exactly as the second one would have hit the
+    /// approval cache; the shared result carries no fresh `approval_id`, like a
+    /// cache hit.
     async fn resolve_pending_approvals(
         &self,
         corr: &CorrelationMeta,
@@ -1845,15 +1846,17 @@ impl GovernorEngine {
             .approval
             .as_ref()
             .is_some_and(|approval| approval.cache_ttl > Duration::ZERO);
-        // Leader index for every distinct (name, arguments) pair, and the
-        // followers that reuse its resolution.
+        // Leader index for every distinct call, and the followers that reuse its
+        // resolution. The parts are those of the approval cache key that can
+        // differ within one batch.
         let mut leaders: Vec<usize> = Vec::with_capacity(pending.len());
         let mut followers: Vec<(usize, usize)> = Vec::new();
         if share_identical {
-            let mut first_seen: HashMap<(&str, &str), usize> = HashMap::new();
+            let mut first_seen: HashMap<(&str, &str, &str), usize> = HashMap::new();
             for &index in pending {
                 let call = &calls[index];
-                match first_seen.entry((call.name.as_str(), call.raw_args.as_str())) {
+                let risk = per_call[index].risk.as_str();
+                match first_seen.entry((call.name.as_str(), call.raw_args.as_str(), risk)) {
                     std::collections::hash_map::Entry::Occupied(leader) => {
                         followers.push((index, *leader.get()));
                     }
@@ -2000,7 +2003,9 @@ impl GovernorEngine {
         // inside each element, so distinct inputs always serialize distinctly.
         // Provider is included because it is sent to the webhook and can change
         // its decision — an approval for one provider must never be reused for
-        // another. `Value::to_string` is infallible, so no fallback key is needed.
+        // another. The risk is included for the same reason: an A2A method and a
+        // tool that is called like it can be governed by different policies.
+        // `Value::to_string` is infallible, so no fallback key is needed.
         let cache_key = sha256_hex(
             &json!([
                 // Serialize the Options directly so an absent field (`null`) and
@@ -2016,6 +2021,7 @@ impl GovernorEngine {
                 input.corr.provider.as_deref(),
                 input.name,
                 input.raw_args,
+                input.risk.as_str(),
             ])
             .to_string(),
         );
@@ -9210,10 +9216,11 @@ fn looks_like_sse(body: &[u8]) -> bool {
     matches!(sniff_stream_shape(body), StreamSniff::Sse)
 }
 
-/// Unambiguous correlated identity hash of a governed tool call. It hashes the
-/// same JSON array as the approval cache key — correlation fields plus name and
-/// raw args — so an approval-relevant rewrite is evaluated under the new
-/// context instead of riding the old decision.
+/// Unambiguous correlated identity hash of a governed response call. It hashes
+/// the parts of the approval cache key — correlation fields plus name and raw
+/// args — so an approval-relevant rewrite is evaluated under the new context
+/// instead of riding the old decision. The risk is left out, because the name of
+/// a response call decides it.
 fn correlated_call_identity_hash(corr: &CorrelationMeta, call: &ToolCall) -> String {
     sha256_hex(
         &json!([
