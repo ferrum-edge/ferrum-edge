@@ -3516,21 +3516,23 @@ async fn mesh_l7_routing_closed_hosts_keep_the_other_routes_valid() {
     }
 }
 
+/// A refused VirtualService for `host` with the `scope` fields in its spec.
+fn closed_wildcard(name: &str, host: &str, scope: &Value, created: &str) -> K8sObject {
+    let mut spec =
+        serde_json::json!({"hosts": [host], "http": [{"directResponse": {"status": 403}}]});
+    for (field, value) in scope.as_object().expect("scope fields") {
+        spec[field] = value.clone();
+    }
+    let mut virtual_service = named_virtual_service(name, spec);
+    virtual_service.metadata.creation_timestamp = Some(created.to_string());
+    virtual_service
+}
+
 /// One closing route covers the wildcards of several refused VirtualServices
 /// only if they have the same gateways and mesh visibility. Otherwise the older
 /// VirtualService keeps its route, as between two accepted ones.
 #[test]
 fn mesh_l7_routing_closed_wildcards_keep_their_scope() {
-    let closed_wildcard = |name: &str, host: &str, scope: &Value, created: &str| {
-        let mut spec =
-            serde_json::json!({"hosts": [host], "http": [{"directResponse": {"status": 403}}]});
-        for (field, value) in scope.as_object().expect("scope fields") {
-            spec[field] = value.clone();
-        }
-        let mut virtual_service = named_virtual_service(name, spec);
-        virtual_service.metadata.creation_timestamp = Some(created.to_string());
-        virtual_service
-    };
     let mesh = serde_json::json!({});
     let gateway = serde_json::json!({"gateways": ["istio-system/public"]});
     let private = serde_json::json!({"exportTo": ["."]});
@@ -3567,6 +3569,65 @@ fn mesh_l7_routing_closed_wildcards_keep_their_scope() {
             .collect();
         names.sort_unstable();
         assert_eq!(names, bound, "{case}");
+    }
+}
+
+/// A closing route covers the narrower wildcards of its own scope only if its
+/// VirtualService is older than every one of another scope that it conflicts
+/// with. So the narrow ones of both scopes keep their routes before a younger
+/// broad one, and the same wildcard in two scopes shares one route.
+#[test]
+fn mesh_l7_routing_closed_wildcards_keep_their_age_across_scopes() {
+    let private = serde_json::json!({"exportTo": ["."]});
+    let public = serde_json::json!({"exportTo": ["*"]});
+    let narrow = ("narrow", "*.a.example.com", &private);
+    let other = ("other", "*.b.example.com", &public);
+    let broad = ("broad", "*.example.com", &private);
+    let other_broad = ("other-broad", "*.example.com", &public);
+    let separate = [("narrow", "*.a.example.com"), ("other", "*.b.example.com")];
+    let shared = [("broad", "*.example.com"), ("narrow", "*.example.com")];
+
+    for (oldest_first, expected) in [
+        ([narrow, other, broad], separate.to_vec()),
+        ([other, narrow, broad], separate.to_vec()),
+        ([other, broad, narrow], separate.to_vec()),
+        ([narrow, broad, other], shared.to_vec()),
+        ([broad, narrow, other], shared.to_vec()),
+        ([broad, other, narrow], shared.to_vec()),
+        (
+            [narrow, other_broad, broad],
+            vec![
+                ("broad", "*.example.com"),
+                ("narrow", "*.example.com"),
+                ("other-broad", "*.example.com"),
+            ],
+        ),
+    ] {
+        let case = oldest_first.map(|(name, ..)| name).join(", ");
+        let objects: Vec<K8sObject> = oldest_first
+            .iter()
+            .zip(1..)
+            .map(|((name, host, scope), month)| {
+                closed_wildcard(name, host, scope, &format!("2026-0{month}-01T00:00:00Z"))
+            })
+            .collect();
+        let (config, refused) = translate_with_refusals(&objects);
+        assert_eq!(refused.len(), 3, "{case}: {refused:?}");
+        config
+            .validate_unique_listen_paths()
+            .expect("a data plane accepts the route table");
+
+        let mut bound: Vec<(&str, &str)> = Vec::new();
+        for binding in &config.mesh.as_ref().unwrap().virtual_service_http_routes {
+            for proxy in &config.proxies {
+                if binding.proxy_ids.contains(&proxy.id) {
+                    let hosts = proxy.hosts.iter().map(String::as_str);
+                    bound.extend(hosts.map(|host| (binding.name.as_str(), host)));
+                }
+            }
+        }
+        bound.sort_unstable();
+        assert_eq!(bound, expected, "{case}");
     }
 }
 
