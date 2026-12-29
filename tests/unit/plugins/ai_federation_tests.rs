@@ -12317,8 +12317,20 @@ fn null_and_empty_provider_tool_calls_mean_no_calls() {
             });
             let normalized = normalized_completion(provider, &openai_choice(message, "stop"))
                 .unwrap_or_else(|error| panic!("{provider} {tool_calls}: {error}"));
-            assert_eq!(normalized["choices"][0]["message"]["content"], "Hello");
             assert_eq!(normalized["choices"][0]["finish_reason"], "stop");
+            let answer = &normalized["choices"][0]["message"];
+            assert_eq!(answer, &json!({"role": "assistant", "content": "Hello"}));
+
+            // The client can send the answer back as history.
+            test_helpers::validate_openai_request_test(&json!({
+                "model": "model-x",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    answer,
+                    {"role": "user", "content": "Go on"}
+                ]
+            }))
+            .unwrap_or_else(|error| panic!("{provider} {tool_calls}: {error}"));
         }
 
         let cohere = json!({

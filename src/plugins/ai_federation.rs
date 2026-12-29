@@ -5514,6 +5514,21 @@ fn normalize_from_openai_compatible(resp: &Value) -> Result<(Value, TokenCounts)
         model: resp["model"].as_str().map(String::from),
     };
     let mut normalized = resp.clone();
+    // Request admission refuses an empty list, so a client could not send the
+    // message back as history.
+    for message in normalized["choices"]
+        .as_array_mut()
+        .into_iter()
+        .flatten()
+        .filter_map(|choice| choice.get_mut("message")?.as_object_mut())
+    {
+        let has_no_calls = message
+            .get("tool_calls")
+            .is_some_and(|calls| calls.as_array().is_none_or(Vec::is_empty));
+        if has_no_calls {
+            message.remove("tool_calls");
+        }
+    }
     for (index, finish_reason) in reported_finish_reasons {
         normalized["choices"][index]["finish_reason"] = Value::from(finish_reason);
     }
