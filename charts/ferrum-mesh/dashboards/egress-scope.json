@@ -145,8 +145,9 @@
     },
     {
       "id": 4,
-      "title": "Top admitted destinations (5m window)",
-      "type": "table",
+      "title": "Admits by match type (exact / wildcard)",
+      "description": "The host label is one of two fixed buckets: <admit_explicit> for an exact registry entry, <admit_wildcard> for a wildcard entry. Destination names are in the transaction logs, not in this metric.",
+      "type": "timeseries",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -154,34 +155,19 @@
       "gridPos": {"h": 10, "w": 12, "x": 0, "y": 8},
       "targets": [
         {
-          "expr": "topk(20, sum by (host, mesh_namespace) (rate(ferrum_mesh_outbound_registry_decisions_total{mesh_namespace=~\"$mesh_namespace\", decision=\"admit\"}[5m])))",
-          "legendFormat": "",
-          "format": "table",
-          "instant": true,
+          "expr": "sum by (host) (rate(ferrum_mesh_outbound_registry_decisions_total{mesh_namespace=~\"$mesh_namespace\", decision=\"admit\"}[5m]))",
+          "legendFormat": "{{host}}",
           "refId": "A"
         }
       ],
       "fieldConfig": {
         "defaults": {
-          "unit": "reqps"
+          "unit": "reqps",
+          "min": 0
         }
       },
-      "transformations": [
-        {
-          "id": "organize",
-          "options": {
-            "excludeByName": {"Time": true, "__name__": true},
-            "indexByName": {"host": 0, "mesh_namespace": 1, "Value": 2},
-            "renameByName": {"Value": "admit rate", "host": "destination host", "mesh_namespace": "namespace"}
-          }
-        },
-        {
-          "id": "sortBy",
-          "options": {"sort": [{"field": "admit rate", "desc": true}]}
-        }
-      ],
       "options": {
-        "showHeader": true
+        "legend": {"displayMode": "table", "placement": "bottom", "calcs": ["mean", "max"]}
       }
     },
     {
@@ -226,32 +212,6 @@
       }
     },
     {
-      "id": 6,
-      "title": "Admitted destinations by host (timeseries)",
-      "type": "timeseries",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 18},
-      "targets": [
-        {
-          "expr": "topk(10, sum by (host) (rate(ferrum_mesh_outbound_registry_decisions_total{mesh_namespace=~\"$mesh_namespace\", decision=\"admit\"}[5m])))",
-          "legendFormat": "{{host}}",
-          "refId": "A"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "reqps",
-          "min": 0
-        }
-      },
-      "options": {
-        "legend": {"displayMode": "table", "placement": "right", "calcs": ["mean", "max"]}
-      }
-    },
-    {
       "id": 7,
       "title": "Cumulative admit vs deny totals",
       "type": "stat",
@@ -259,7 +219,7 @@
         "type": "prometheus",
         "uid": "${datasource}"
       },
-      "gridPos": {"h": 6, "w": 12, "x": 0, "y": 26},
+      "gridPos": {"h": 6, "w": 24, "x": 0, "y": 18},
       "targets": [
         {
           "expr": "sum(ferrum_mesh_outbound_registry_decisions_total{mesh_namespace=~\"$mesh_namespace\", decision=\"admit\"})",
@@ -270,33 +230,6 @@
           "expr": "sum(ferrum_mesh_outbound_registry_decisions_total{mesh_namespace=~\"$mesh_namespace\", decision=\"deny\"})",
           "legendFormat": "denied (total)",
           "refId": "B"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "min": 0
-        }
-      },
-      "options": {
-        "colorMode": "value",
-        "reduceOptions": {"calcs": ["lastNotNull"]}
-      }
-    },
-    {
-      "id": 8,
-      "title": "Unique destination hosts (5m window)",
-      "type": "stat",
-      "datasource": {
-        "type": "prometheus",
-        "uid": "${datasource}"
-      },
-      "gridPos": {"h": 6, "w": 12, "x": 12, "y": 26},
-      "targets": [
-        {
-          "expr": "count(count by (host) (rate(ferrum_mesh_outbound_registry_decisions_total{mesh_namespace=~\"$mesh_namespace\", decision=\"admit\"}[5m])))",
-          "legendFormat": "admitted hosts",
-          "refId": "A"
         }
       ],
       "fieldConfig": {

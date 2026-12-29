@@ -11,7 +11,7 @@ the gateway emits today; no synthetic or aspirational queries.
 | `gateway-overview.json` | `ferrum-gateway-overview` | `ferrum`, `gateway` | HTTP RED, status-code distribution, p50/p95/p99 latency, stream connections, client disconnects. |
 | `mesh-overview.json` | `ferrum-mesh-overview` | `ferrum`, `mesh` | Mesh RED grouped by source / destination workload, mTLS coverage, mTLS handshake failures, config freshness. |
 | `certificate-posture.json` | `ferrum-certificate-posture` | `ferrum`, `mesh` | SVID expiry table sorted ascending, < 20m / < 10m counters, CA health, trust-bundle churn, SPIFFE federation poll health. |
-| `egress-scope.json` | `ferrum-egress-scope` | `ferrum`, `mesh` | Admitted vs denied egress destinations from the mesh outbound registry plugin. |
+| `egress-scope.json` | `ferrum-egress-scope` | `ferrum`, `mesh` | Admit vs deny rates from the mesh outbound registry plugin, admits by match type (exact / wildcard). |
 | `policy-deny.json` | `ferrum-policy-deny` | `ferrum`, `mesh` | Mesh policy denies (HTTP 403) grouped by source / destination principal pair, source principal, destination principal and mTLS posture, counted once per hop across the two `reporter` sides, plus egress-registry denies. |
 
 Every dashboard exposes a `$datasource` (Prometheus) variable and a set of
@@ -43,8 +43,9 @@ mesh-overview filters every request and latency query with
 and is the only side Ambient application traffic is recorded on;
 `destination` shows the server side of Sidecar and waypoint hops). The
 policy-deny panels and the `FerrumMeshPolicyDenySpike` alert instead take, per
-source/destination workload edge, the larger of the two sides
-(`max by (edge) (sum by (reporter, edge) (...))`): a Sidecar deny is recorded
+source/destination SPIFFE principal pair, the larger of the two sides
+(`max by (source_principal, destination_principal) (sum by (reporter,
+source_principal, destination_principal) (...))`): a Sidecar deny is recorded
 on both sides, an Ambient deny only on the destination's CONNECT, and a
 NodeWaypoint deny only on the source capture leg.
 
@@ -111,10 +112,12 @@ either:
   source principal, destination principal and mTLS posture. Workload and
   service labels are not used there: the two sides of a Sidecar hop label
   them differently, so they cannot pair the `reporter` sides of one deny.
-- **Egress destination cardinality is bounded.** The mesh outbound registry
-  plugin reports deny decisions under a single `<denied>` host bucket to
-  keep `/metrics` bounded under hostile traffic; admit decisions report the
-  real destination. The egress-scope dashboard reflects this asymmetry.
+- **Egress destinations are not charted.** The mesh outbound registry plugin
+  keeps `/metrics` bounded with three fixed `host` buckets: `<admit_explicit>`
+  and `<admit_wildcard>` for admits and `<denied>` for every deny. For the real
+  destinations of admitted requests, use the `backend_target` field of the
+  transaction logs; a denied host is in the rate-limited
+  `Mesh REGISTRY_ONLY: rejecting HTTP egress to unadmitted destination` warning.
 - **SVID expiry thresholds are fixed in the JSON.** The certificate-posture
   colors and counters use the default alert thresholds (1200 and 600 seconds),
   which fit 1-hour SVIDs. If you change `observability.alerts.certExpiringSeconds`
