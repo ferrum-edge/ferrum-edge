@@ -421,7 +421,6 @@ an omitted override inherits the process default.
 | Proxy H2 stream/connection window sizes | 65535–134217728 bytes |
 | Proxy H2 max frame size | 16384–1048576 bytes |
 | Proxy H2 max concurrent streams | 1–2147483647 |
-| Proxy max requests per connection | 0–2147483647 (reserved, no runtime effect) |
 | Proxy H3 connections per backend | 1–256 |
 | Target `weight`, discovery `default_weight` | 1–65535 |
 | Circuit-breaker failure/success thresholds and half-open requests | 1–10000 |
