@@ -209,7 +209,7 @@ HTTP and HTTPS are served on separate listeners (defaults: HTTP `8000`, HTTPS
 - For frontend DTLS, certificates must be leaf-first. Ferrum transmits every
   configured certificate in order in DTLS 1.2 and 1.3 and validates the first
   certificate against the configured ECDSA P-256/P-384 private key.
-- Subject Alternative Name (SAN) should contain the gateway hostname. TLS clients do not accept a common name (CN) alone
+- Subject Alternative Name (SAN) should contain the gateway hostname. Many TLS clients, including rustls, ignore the common name (CN)
 - Private key must be unencrypted (or gateway must have access to decryption key)
 
 ### Client CA Bundle
@@ -343,8 +343,8 @@ openssl genrsa -out server.key 2048
 # Generate server CSR
 openssl req -new -key server.key -out server.csr -subj "/CN=localhost"
 
-# Sign server certificate with CA. The subjectAltName is what TLS clients
-# (curl, rustls) check the hostname against; CN alone is not enough.
+# Sign server certificate with CA. TLS clients check the hostname against the
+# subjectAltName; many, including rustls, ignore the CN.
 printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > server.ext
 openssl x509 -req -days 365 -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
   -extfile server.ext -out server.crt

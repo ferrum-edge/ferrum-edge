@@ -31,7 +31,7 @@ Gateway API H3 listener retirements have their own full drain budget and never p
 
 The drain covers proxy traffic only. A running Admin API request (a `POST /restore`, a batch write, a spec import) does not hold the shutdown open in any mode, `cp` included, and an open admin connection gets neither `Connection: close` nor GOAWAY. Such a request can still finish while the remaining steps run. If the process exits first, the client sees a closed connection and cannot tell what was committed. Raising `FERRUM_SHUTDOWN_DRAIN_SECONDS` does not change this.
 
-Let restores and bulk imports finish before you restart the replica that serves them. An unconditional restore is the worst case, because it deletes and imports in separate transactions (see [Restore](admin_backup_restore.md#restore--post-restoreconfirmtrue)).
+Let restores and bulk imports finish before you restart the replica that serves them. An unconditional restore is the worst case, because it deletes and imports in separate steps (see [Restore](admin_backup_restore.md#restore--post-restoreconfirmtrue)).
 
 ## Repeated signals
 
