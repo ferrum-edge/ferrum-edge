@@ -200,7 +200,9 @@ fn ambient_container_ports_follow_the_listen_addresses() {
 /// In NodeWaypoint mode the connect hooks redirect to the port of
 /// `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` in the node-agent, and the proxy listens
 /// on the port of the same variable in its own container. The chart gives both
-/// the `ambient.env` value unless `nodeAgent.env` sets the variable itself.
+/// the `ambient.env` value unless `nodeAgent.env` sets the variable itself. Port
+/// 0 is not copied while the UDP/DTLS listeners are on, because they need the pod
+/// registry, which the node-agent publishes only with outbound capture on.
 #[test]
 fn node_waypoint_node_agent_gets_the_ambient_outbound_listen_address() {
     let template = read_chart("templates/node-agent-daemonset.yaml");
@@ -208,7 +210,8 @@ fn node_waypoint_node_agent_gets_the_ambient_outbound_listen_address() {
         template.contains(
             "{{- if and $nodeWaypointRegistryEnabled \
              (hasKey $ambientEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\") \
-             (not $nodeAgentSetsOutboundAddr) }}\n            \
+             (not $nodeAgentSetsOutboundAddr) \
+             (not (include \"ferrum-mesh.udpListenersWithOutboundPortZero\" $ambientEnv)) }}\n            \
              - name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR\n              \
              value: {{ index $ambientEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\" | quote }}\n"
         ),
@@ -302,14 +305,16 @@ fn notes_warn_when_node_waypoint_has_no_trusted_node_source_address() {
     );
 }
 
-/// Two plain addresses with different ports send captured connections to a port
-/// without a listener. The chart keeps rendering, so the notes must say it.
+/// Different ports in the node-agent and the proxy send captured connections to a
+/// port without a listener. The chart keeps rendering, so the notes must say it.
+/// Hosted CI renders the cases inline in `.github/workflows/ci.yml`.
 #[test]
 fn notes_warn_when_the_outbound_capture_ports_differ() {
     let notes = read_chart("templates/NOTES.txt");
     let warning = notes_block(
         &notes,
-        "{{- if and (ne $nodeAgentPort 0) (ne $ambientPort 0) (ne $nodeAgentPort $ambientPort) }}",
+        "{{- else if and (not $ambientExternal) (ne $nodeAgentPort 0) (ne $ambientPort 0) \
+         (ne $nodeAgentPort $ambientPort) }}",
     );
     assert!(
         warning.contains("WARNING: nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=")
@@ -318,9 +323,26 @@ fn notes_warn_when_the_outbound_capture_ports_differ() {
         "the warning must name the variable and both ports"
     );
     assert!(
-        notes.contains("{{- if and (hasKey $nodeAgentEnv $outboundVar) (not $outboundExternal) }}"),
-        "only two plain values can be compared"
+        notes
+            .contains("{{- if and (hasKey $nodeAgentEnv $outboundVar) (not $nodeAgentExternal) }}"),
+        "only a plain node-agent address can be compared"
     );
+    for (condition, text) in [
+        (
+            "{{- if or (not $checked) (gt $nodeAgentPort 65535) }}",
+            "WARNING: the chart cannot check the address",
+        ),
+        (
+            "{{- else if and (not $nodeAgentExternal) \
+             (include \"ferrum-mesh.udpListenersWithOutboundPortZero\" $ambientEnv) }}",
+            "WARNING: ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR has port 0",
+        ),
+    ] {
+        assert!(
+            notes_block(&notes, condition).contains(text),
+            "NOTES.txt must contain {text}"
+        );
+    }
     assert!(
         !read_chart("templates/node-agent-daemonset.yaml")
             .contains("fail (printf \"nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR"),

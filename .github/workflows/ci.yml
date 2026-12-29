@@ -4512,6 +4512,117 @@ jobs:
             > "$RUNNER_TEMP/ferrum-helm-results/mesh-ambient-tls-secret-refs.yaml"
           python3 -I .github/scripts/verify_mesh_workload_probes.py \
             --results-dir "$RUNNER_TEMP/ferrum-helm-results"
+          # NodeWaypoint outbound capture address: what the node-agent gets, and
+          # the NOTES.txt warnings. `helm template` never prints NOTES.txt, so a
+          # copy of the chart renders it in a ConfigMap.
+          notes_chart="$RUNNER_TEMP/ferrum-mesh-notes-chart"
+          notes_values="$RUNNER_TEMP/ferrum-helm-results/mesh-notes-values.yaml"
+          cp -R ./charts/ferrum-mesh "$notes_chart"
+          mv "$notes_chart/templates/NOTES.txt" "$notes_chart/notes.tpl"
+          cat > "$notes_chart/templates/notes-check.yaml" <<'NOTESEOF'
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: notes-check
+          data:
+            notes: |
+          {{ tpl (.Files.Get "notes.tpl") . | indent 4 }}
+          NOTESEOF
+          cat > "$notes_values" <<'NOTESEOF'
+          ambient:
+            enabled: true
+            captureMode: ebpf
+            env:
+              FERRUM_MESH_TOPOLOGY: node_waypoint
+          nodeAgent:
+            enabled: true
+            captureMode: ebpf
+            proxyMode: node_waypoint
+            trustedKubeletProbeSourceIps: 10.244.1.1
+          NOTESEOF
+          # Port 0 turns outbound capture off in the node-agent too.
+          helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/node-agent-daemonset.yaml --show-only templates/notes-check.yaml \
+            --set-string ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:0 \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-port-zero.yaml"
+          if ! grep -A1 'name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR$' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-port-zero.yaml" \
+            | grep -F 'value: "127.0.0.1:0"'; then
+            echo "::error title=Outbound port 0 not passed to the node-agent::the connect hooks would redirect to a port without a listener"
+            exit 1
+          fi
+          if grep -F 'WARNING:' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-port-zero.yaml"; then
+            echo "::error title=NOTES warns about a supported outbound port 0::outbound capture is off on both sides"
+            exit 1
+          fi
+          # The UDP/DTLS listeners need the pod registry, which the node-agent
+          # publishes only with outbound capture on.
+          helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/node-agent-daemonset.yaml --show-only templates/notes-check.yaml \
+            --set-string ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:0 \
+            --set-string ambient.env.FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-port-zero-udp.yaml"
+          if grep -F 'name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-port-zero-udp.yaml"; then
+            echo "::error title=Outbound port 0 passed to the node-agent with UDP listeners on::the node-agent would publish no pod registry"
+            exit 1
+          fi
+          if ! grep -F 'WARNING: ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR has port 0' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-port-zero-udp.yaml"; then
+            echo "::error title=NOTES does not warn about outbound port 0 with UDP listeners on::captured TCP connections fail in this combination"
+            exit 1
+          fi
+          # The binary ignores an empty external source, so it stops neither the
+          # copy nor a warning.
+          helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/node-agent-daemonset.yaml --show-only templates/notes-check.yaml \
+            --set-string ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:15101 \
+            --set-string nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR_FILE= \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-empty-port-source.yaml"
+          if ! grep -A1 'name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR$' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-empty-port-source.yaml" \
+            | grep -F 'value: "127.0.0.1:15101"'; then
+            echo "::error title=Empty external source stops the outbound address copy::the node-agent would redirect to port 15001"
+            exit 1
+          fi
+          if grep -F 'WARNING:' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-empty-port-source.yaml"; then
+            echo "::error title=NOTES warns although the outbound ports match::an empty external source does not count"
+            exit 1
+          fi
+          helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/node-agent-daemonset.yaml --show-only templates/notes-check.yaml \
+            --set-string nodeAgent.trustedKubeletProbeSourceIps= \
+            --set-string nodeAgent.env.FERRUM_NODE_AGENT_NODE_IPS_VAULT= \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-empty-node-ip-source.yaml"
+          if ! grep -F 'WARNING: nodeAgent.trustedKubeletProbeSourceIps names no address' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-empty-node-ip-source.yaml"; then
+            echo "::error title=Empty external source hides the missing node address::the node-agent refuses to start without one"
+            exit 1
+          fi
+          # The node-agent keeps port 15001 for an address that it cannot parse.
+          helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/node-agent-daemonset.yaml --show-only templates/notes-check.yaml \
+            --set-string ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:15101 \
+            --set-string 'nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=999.0.0.1:15101' \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-malformed-ipv4.yaml"
+          if ! grep -F 'WARNING: the chart cannot check the address' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-malformed-ipv4.yaml"; then
+            echo "::error title=NOTES accepts a malformed IPv4 outbound address::the node-agent would redirect to port 15001"
+            exit 1
+          fi
+          helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/node-agent-daemonset.yaml --show-only templates/notes-check.yaml \
+            --set-string ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:15101 \
+            --set-string 'nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=[:::1]:15101' \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-malformed-ipv6.yaml"
+          if ! grep -F 'WARNING: the chart cannot check the address' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-malformed-ipv6.yaml"; then
+            echo "::error title=NOTES accepts a malformed IPv6 outbound address::the node-agent would redirect to port 15001"
+            exit 1
+          fi
+          # Control: a valid override with the port of the proxy.
+          helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/node-agent-daemonset.yaml --show-only templates/notes-check.yaml \
+            --set-string ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:15101 \
+            --set-string 'nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=[::1]:15101' \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-valid-ipv6.yaml"
+          if grep -F 'WARNING:' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-valid-ipv6.yaml"; then
+            echo "::error title=NOTES warns about a valid outbound address::both sides use port 15101"
+            exit 1
+          fi
           # Mesh production-readiness (#4266/#4267/#4288): helm stays in this
           # trusted workflow shell; assertions live in
           # verify_mesh_production_readiness.py so the ARM64 build-policy gate

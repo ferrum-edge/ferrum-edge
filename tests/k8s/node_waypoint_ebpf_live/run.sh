@@ -321,12 +321,13 @@ render_node_waypoint_chart() {
 
 # One outbound capture address case. $3 is the expected list of
 # FERRUM_MESH_OUTBOUND_LISTEN_ADDR* entries of the node-agent container, $4 the
-# expected "<node-agent port> <proxy port>" of the NOTES warning, empty for no
-# warning. The rest are helm arguments.
+# expected NOTES warning: "<node-agent port> <proxy port>" for different ports,
+# "unchecked" for an address the chart cannot check, empty for no warning. The
+# rest are helm arguments.
 assert_node_waypoint_outbound_address() {
-  local chart="$1" label="$2" expected_env="$3" expected_ports="$4"
+  local chart="$1" label="$2" expected_env="$3" expected_warning="$4"
   shift 4
-  local rendered notes actual_env actual_ports
+  local rendered notes actual_env actual_warning
   rendered="$(render_node_waypoint_chart "$chart" --show-only templates/node-agent-daemonset.yaml "$@")"
   actual_env="$(awk '/name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR/ {
     name = $NF; getline; gsub(/"/, "", $2); print name "=" $2
@@ -336,13 +337,14 @@ assert_node_waypoint_outbound_address() {
     exit 1
   fi
   notes="$(render_node_waypoint_chart "$chart" --show-only templates/notes-check.yaml "$@")"
-  actual_ports="$(awk '
+  actual_warning="$(awk '
+    /WARNING: the chart cannot check the address/ { print "unchecked"; exit }
     /WARNING: nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR/ { warned = 1 }
     warned && /redirect captured connections to port/ { sub(/.*to port /, ""); sub(/,.*/, ""); agent = $0 }
     warned && /proxy listens on port/ { sub(/.*on port /, ""); sub(/,.*/, ""); print agent " " $0; exit }
   ' <<<"$notes")"
-  if [[ "$actual_ports" != "$expected_ports" ]]; then
-    echo "NodeWaypoint outbound address ($label): NOTES warning ports are '$actual_ports', expected '$expected_ports'" >&2
+  if [[ "$actual_warning" != "$expected_warning" ]]; then
+    echo "NodeWaypoint outbound address ($label): NOTES warning is '$actual_warning', expected '$expected_warning'" >&2
     printf '%s\n' "$notes" >&2
     exit 1
   fi
@@ -398,10 +400,10 @@ EOF
   assert_node_waypoint_outbound_address "$chart" "node-agent port 0" "$var=127.0.0.1:0" "" \
     --set-string "nodeAgent.env.$var=127.0.0.1:0"
   # The node-agent keeps 15001 for a value it cannot parse.
-  assert_node_waypoint_outbound_address "$chart" "port without host" "$var=15101" "15001 15101" \
+  assert_node_waypoint_outbound_address "$chart" "port without host" "$var=15101" unchecked \
     --set-string "ambient.env.$var=127.0.0.1:15101" \
     --set-string "nodeAgent.env.$var=15101"
-  assert_node_waypoint_outbound_address "$chart" "host name" "$var=localhost:15101" "15001 15101" \
+  assert_node_waypoint_outbound_address "$chart" "host name" "$var=localhost:15101" unchecked \
     --set-string "ambient.env.$var=127.0.0.1:15101" \
     --set-string "nodeAgent.env.$var=localhost:15101"
   local suffix

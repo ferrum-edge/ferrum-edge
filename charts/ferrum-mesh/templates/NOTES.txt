@@ -56,26 +56,37 @@ the node address used to reach local pods (CNI-specific, for example the CNI
 bridge gateway). See docs/node_agent.md.
 {{- end }}
 {{- $outboundVar := "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" }}
-{{- $outboundExternal := or (include "ferrum-mesh.envHasExternalSource" (dict "env" $nodeAgentEnv "name" $outboundVar)) (include "ferrum-mesh.envHasExternalSource" (dict "env" $ambientEnv "name" $outboundVar)) }}
-{{- if and (hasKey $nodeAgentEnv $outboundVar) (not $outboundExternal) }}
-{{- /* Like src/modes/node_agent.rs: a value that is not an address:port keeps
-       the default port. */}}
+{{- $nodeAgentExternal := include "ferrum-mesh.envHasExternalSource" (dict "env" $nodeAgentEnv "name" $outboundVar) }}
+{{- $ambientExternal := include "ferrum-mesh.envHasExternalSource" (dict "env" $ambientEnv "name" $outboundVar) }}
+{{- if and (hasKey $nodeAgentEnv $outboundVar) (not $nodeAgentExternal) }}
 {{- $nodeAgentAddr := index $nodeAgentEnv $outboundVar | toString | trim }}
-{{- $nodeAgentPort := 15001 }}
-{{- $parsedPort := regexFind "[0-9]+$" $nodeAgentAddr | int }}
-{{- if and (le $parsedPort 65535) (regexMatch "^([0-9]{1,3}([.][0-9]{1,3}){3}|\\[[0-9A-Fa-f:.]+\\]):[0-9]+$" $nodeAgentAddr) }}
-{{- $nodeAgentPort = $parsedPort }}
-{{- end }}
+{{- $nodeAgentPort := regexFind "[0-9]+$" $nodeAgentAddr | int }}
 {{- $ambientPort := include "ferrum-mesh.ambientListenPort" (dict "env" $ambientEnv "name" $outboundVar "default" "127.0.0.1:15001") | int }}
-{{- if and (ne $nodeAgentPort 0) (ne $ambientPort 0) (ne $nodeAgentPort $ambientPort) }}
+{{- /* Accepts only what is certainly valid: IPv4, [::] or [::1], and a port. */}}
+{{- $octet := "(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])" }}
+{{- $checked := regexMatch (printf "^(%s([.]%s){3}|\\[::1?\\]):(0|[1-9][0-9]{0,4})$" $octet $octet) $nodeAgentAddr }}
+{{- if or (not $checked) (gt $nodeAgentPort 65535) }}
+
+WARNING: the chart cannot check the address in
+nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR={{ $nodeAgentAddr | quote }}.
+The node-agent uses port 15001 if the value is not a valid IP address and port,
+and captured outbound connections fail if the NodeWaypoint proxy listens on
+another port. Use an IPv4 address, [::1] or [::], with the port of the proxy.
+{{- else if and (not $ambientExternal) (ne $nodeAgentPort 0) (ne $ambientPort 0) (ne $nodeAgentPort $ambientPort) }}
 
 WARNING: nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR={{ $nodeAgentAddr | quote }}
 makes the node-agent redirect captured connections to port {{ $nodeAgentPort }}, but the
 NodeWaypoint proxy listens on port {{ $ambientPort }}, so captured outbound connections
-fail. (The node-agent uses port 15001 for a value that is not an address:port.)
-Remove the nodeAgent.env entry: the chart then passes the ambient.env value to
-the node-agent.
+fail. Remove the nodeAgent.env entry: the chart then passes the ambient.env
+value to the node-agent.
 {{- end }}
+{{- else if and (not $nodeAgentExternal) (include "ferrum-mesh.udpListenersWithOutboundPortZero" $ambientEnv) }}
+
+WARNING: ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR has port 0 while
+FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED is on. The UDP and DTLS
+listeners need outbound capture in the node-agent, so the chart does not pass
+port 0 to it, and captured outbound TCP connections fail because the proxy has
+no listener for them. Set a nonzero port, or turn the UDP listeners off.
 {{- end }}
 {{- end }}
 

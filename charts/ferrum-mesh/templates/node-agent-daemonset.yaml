@@ -488,12 +488,15 @@ spec:
             {{- /* The connect hooks redirect captured connections to the port of
                    this address, and the NodeWaypoint proxy opens its in-pod
                    listeners on the same port, so both containers get the
-                   ambient.env value. A nodeAgent.env entry wins, whether plain
-                   or from an external source; NOTES.txt warns when two plain
-                   values disagree. In local_pod mode the listener belongs to
-                   the proxy in the pod, not to the ambient DaemonSet, so the
-                   value is not copied there. */}}
-            {{- if and $nodeWaypointRegistryEnabled (hasKey $ambientEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR") (not $nodeAgentSetsOutboundAddr) }}
+                   ambient.env value, except port 0 while the NodeWaypoint
+                   UDP/DTLS listeners are on (see the helper). A nodeAgent.env
+                   entry wins, whether plain or from an external source.
+                   NOTES.txt warns about that exception, about a plain
+                   nodeAgent.env address that the chart cannot check, and when
+                   it sees two different nonzero ports. In local_pod mode the
+                   listener belongs to the proxy in the pod, not to the ambient
+                   DaemonSet, so the value is not copied there. */}}
+            {{- if and $nodeWaypointRegistryEnabled (hasKey $ambientEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR") (not $nodeAgentSetsOutboundAddr) (not (include "ferrum-mesh.udpListenersWithOutboundPortZero" $ambientEnv)) }}
             - name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR
               value: {{ index $ambientEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" | quote }}
             {{- end }}
