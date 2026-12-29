@@ -100,7 +100,7 @@ wrong, not which CRD mechanism forbids it:
 - `Invalid` — a bad value inside one filter: malformed header names/values,
   rewrite hostnames or replacement paths, or `ReplacePrefixMatch` with a
   non-`PathPrefix` match in the rule; or an HTTPRoute header or query parameter
-  match without `name` or `value`.
+  match without `name` or `value`, or a `matches` value of the wrong JSON type.
 - `UnsupportedValue` — a CRD-valid value Ferrum declines: unknown filter types,
   an HTTPRoute header or query parameter match with a `type` other than `Exact`,
   `timeouts`/`retry` on a GRPCRoute (upstream does not define them), a

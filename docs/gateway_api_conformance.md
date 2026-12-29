@@ -370,7 +370,8 @@ hand-authored one that it would have rejected never reaches routing state:
   would replace the protocol gate and widen the route onto non-gRPC traffic.
 - `headers[].type: RegularExpression`, or a header match missing `name` or
   `value` — only `Exact` header matches are translated. An HTTPRoute with such a
-  match is refused as a whole instead.
+  match is refused as a whole instead. In both, a later entry for the same
+  header name is ignored.
 - An **explicit** `method: null` or `headers: null`. An explicit null is
   malformed input, not an omission: reading it as absent would widen `method`
   into the any-gRPC-call predicate and `headers` into the headerless match.
@@ -715,8 +716,9 @@ every one of these itself.
 
 | Shape | Status | Why |
 |---|---|---|
-| An HTTPRoute `matches[].headers[].type` or `matches[].queryParams[].type` other than `Exact` | `Accepted=False` / `UnsupportedValue` | Ferrum matches headers and query parameters by exact value only. Serving the other matches of the route would hide that this one gets no traffic. |
+| An HTTPRoute `matches[].headers[].type` or `matches[].queryParams[].type` other than `Exact` | `Accepted=False` / `UnsupportedValue` | Ferrum matches headers and query parameters by exact value only. Serving the other matches of the route would hide that this one gets no traffic. As upstream requires, a later entry for the same header name (case-insensitive) or query parameter name is ignored, so it refuses nothing. |
 | An HTTPRoute header or query parameter match without `name` or `value` | `Accepted=False` / `Invalid` | The match is incomplete, so it cannot select requests. |
+| An HTTPRoute `matches` value of the wrong JSON type, such as `headers` that is not an array or a `type` that is not a string | `Accepted=False` / `Invalid` | Reading it as absent would drop the predicate and select more requests than the route asks for. |
 | `URLRewrite` + `RequestRedirect` in one rule | `Accepted=False` / `IncompatibleFilters` | A redirect answers the request itself, so the rewrite could never be applied. Honoring one would silently drop the other. |
 | A repeated `RequestHeaderModifier`, `ResponseHeaderModifier`, `RequestRedirect` or `URLRewrite` in one rule | `Accepted=False` / `IncompatibleFilters` | Upstream declares these at most once per rule; a repeat is a conflicting declaration, and taking the first would discard the second. |
 | `URLRewrite` on a `GRPCRoute` | `Accepted=False` / `IncompatibleFilters` | Upstream's GRPCRoute filter enum carries no `URLRewrite`. |
