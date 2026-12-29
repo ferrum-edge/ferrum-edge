@@ -25022,10 +25022,9 @@ components:
             Number of re-attempts after the initial send for transient
             transport/HTTP failures (408/429/5xx and connect/timeout errors).
             Retries hold the dispatch semaphore permit and never enqueue extra
-            work. Permanent failures (other 4xx) are not retried. For the email
-            channel, SMTP `4yz` replies, connect, TLS-handshake, and timeout
-            failures, and a full session cap are transient; `5yz` replies are
-            permanent.
+            work. Permanent failures (other 4xx) are not retried. The email
+            channel retries temporary SMTP failures, for example a `4yz` reply
+            or a timeout, but not permanent ones, for example a `5yz` reply.
         delivery_retry_base_ms:
           type: integer
           format: uint32
