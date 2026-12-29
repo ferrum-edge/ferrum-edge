@@ -140,6 +140,7 @@ use super::utils::ai_providers::{IntegerControl, parse_integer_control};
 use super::utils::ai_request_schemas::{
     replayed_tool_lists, request_conflict, structured_members, tool_lists,
 };
+use super::utils::ai_response_shapes::TOOL_CALL_WRAPPERS;
 use super::utils::body_transform::is_json_content_type;
 use super::utils::json_escape::escape_json_string;
 use super::utils::json_sniff;
@@ -2424,7 +2425,9 @@ fn count_definition_text(value: &Value, total: &mut u64) {
 /// false-positive class the system-role scoping (`array_item_has_system_role`)
 /// deliberately avoids. Mirroring that structure, we only inspect items of the
 /// known message arrays and pull arguments from:
-///   * OpenAI Chat Completions: `messages[].tool_calls[].function.arguments`
+///   * OpenAI Chat Completions: `messages[].tool_calls[]`, that is
+///     `function.arguments` or `custom.input`, and the older
+///     `messages[].function_call.arguments`
 ///   * OpenAI Responses function-call items: `input[].arguments`
 ///   * Anthropic content blocks: `messages[].content[]` entries of
 ///     `type: "tool_use"` carrying an `input` arguments object
@@ -2455,17 +2458,22 @@ fn count_item_tool_arguments(item: &Value, total: &mut u64) {
         count_argument_value(arguments, total);
     }
 
-    // OpenAI Chat Completions assistant message: tool calls are nested under
-    // `tool_calls[].function.arguments`.
+    // OpenAI Chat Completions assistant message: the calls of `tool_calls[]`,
+    // or the single call of the older `function_call`.
     if let Some(Value::Array(tool_calls)) = obj.get("tool_calls") {
         for call in tool_calls {
-            if let Some(arguments) = call
-                .get("function")
-                .and_then(|function| function.get("arguments"))
-            {
-                count_argument_value(arguments, total);
+            for (wrapper, input) in TOOL_CALL_WRAPPERS {
+                if let Some(input) = call.get(wrapper).and_then(|held| held.get(input)) {
+                    count_argument_value(input, total);
+                }
             }
         }
+    }
+    if let Some(arguments) = obj
+        .get("function_call")
+        .and_then(|call| call.get("arguments"))
+    {
+        count_argument_value(arguments, total);
     }
 
     // Anthropic and Bedrock Converse assistant messages both carry tool calls as

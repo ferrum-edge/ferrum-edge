@@ -2872,6 +2872,7 @@ fn mesh_authz_construction_rejects_malformed_conditions() {
     for (key, values, expected) in [
         ("destination.ip", vec!["10.0.0.0/40"], "values[0]"),
         ("destination.port", vec!["http"], "values[0]"),
+        ("destination.port", vec!["+443"], "values[0]"),
         ("destination.labels[app]", vec!["payments"], "key"),
         ("connection.sni", vec![""], "values[0]"),
     ] {
@@ -2882,6 +2883,110 @@ fn mesh_authz_construction_rejects_malformed_conditions() {
         assert!(
             error.contains(expected) && error.contains("invalid condition"),
             "expected a field-specific '{expected}' diagnostic for '{key}', got: {error}"
+        );
+    }
+}
+
+/// A matcher that can never match, or a path template, rejects the plugin
+/// instance too: the flat `mesh_policies` form never passes
+/// `MeshConfig::validate`.
+#[test]
+fn mesh_authz_construction_rejects_matchers_that_never_match() {
+    let principal = |pattern: &str| MeshRule {
+        from: vec![PrincipalMatch {
+            spiffe_id_pattern: Some(pattern.to_string()),
+            ..PrincipalMatch::default()
+        }],
+        ..MeshRule::default()
+    };
+    let excluded_principal = |pattern: &str| MeshRule {
+        source_negation: SourceNegationMatch {
+            not_spiffe_id_patterns: vec![pattern.to_string()],
+            ..SourceNegationMatch::default()
+        },
+        ..MeshRule::default()
+    };
+    let request = |request: RequestMatch| MeshRule {
+        to: vec![request],
+        ..MeshRule::default()
+    };
+    for (rule, expected) in [
+        (
+            request(RequestMatch {
+                methods: vec!["P*T".to_string()],
+                ..RequestMatch::default()
+            }),
+            "to[0].methods[0]",
+        ),
+        (
+            request(RequestMatch {
+                paths: vec!["/tenants/{*}/admin".to_string()],
+                ..RequestMatch::default()
+            }),
+            "to[0].paths[0]",
+        ),
+        (
+            principal("cluster.local/ns/default/sa/api-?"),
+            "from[0].spiffe_id_pattern",
+        ),
+        (
+            excluded_principal("cluster.local/ns/default/sa/[ab]"),
+            "source_negation.not_spiffe_id_patterns[0]",
+        ),
+    ] {
+        let policy = MeshPolicy {
+            name: "never-matches".to_string(),
+            namespace: DEFAULT_NAMESPACE.to_string(),
+            scope: PolicyScope::MeshWide,
+            rules: vec![rule],
+        };
+        let error = MeshAuthz::new(&json!({"mesh_policies": [policy]}))
+            .err()
+            .unwrap_or_else(|| panic!("`{expected}` must reject the plugin"));
+        assert!(
+            error.contains("invalid policy") && error.contains(expected),
+            "expected a field-specific '{expected}' diagnostic, got: {error}"
+        );
+    }
+}
+
+/// `0443` names port 443. A policy handed to the plugin directly never passed
+/// `MeshConfig::normalize()`, so the plugin has to read it the same way, in
+/// `values` and in `notValues`.
+#[tokio::test]
+async fn condition_match_on_destination_port_ignores_leading_zeros() {
+    let deny = condition_policy(
+        "deny-port",
+        PolicyAction::Deny,
+        "destination.port",
+        vec!["0443"],
+        Vec::new(),
+    );
+    let plugin = MeshAuthz::new(&json!({"mesh_policies": [deny]})).expect("plugin builds");
+    for (port, expected) in [(443, true), (8443, false)] {
+        let mut stream = inbound_stream_ctx(port, CLIENT_SPIFFE);
+        assert_eq!(
+            rejected(plugin.on_stream_connect(&mut stream).await),
+            expected,
+            "DENY values: port {port}"
+        );
+    }
+
+    let allow_other_ports = condition_policy(
+        "allow-other-ports",
+        PolicyAction::Allow,
+        "destination.port",
+        Vec::new(),
+        vec!["0443"],
+    );
+    let plugin =
+        MeshAuthz::new(&json!({"mesh_policies": [allow_other_ports]})).expect("plugin builds");
+    for (port, expected) in [(443, true), (8443, false)] {
+        let mut stream = inbound_stream_ctx(port, CLIENT_SPIFFE);
+        assert_eq!(
+            rejected(plugin.on_stream_connect(&mut stream).await),
+            expected,
+            "ALLOW notValues: port {port}"
         );
     }
 }

@@ -95,6 +95,15 @@ fn gemini_frame(text: &str) -> Value {
     json!({"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": text}]}}]})
 }
 
+/// Two Gemini candidates: an ordinary answer, and one whose `parts` is one bare
+/// object in place of a list.
+fn gemini_with_a_single_part(answer: &str, part: Value) -> Value {
+    json!({"candidates": [
+        {"index": 0, "content": {"role": "model", "parts": [{"text": answer}]}},
+        {"index": 1, "content": {"role": "model", "parts": part}}
+    ]})
+}
+
 fn ollama_chat(text: &str) -> Value {
     json!({"model": "llama3", "message": {"role": "assistant", "content": text}, "done": false})
 }
@@ -179,6 +188,17 @@ fn documents() -> Vec<(&'static str, Value)> {
         (
             "generated_text at the root (huggingface tgi)",
             json!({"generated_text": secret}),
+        ),
+        (
+            "candidates[].content.parts object, text (gemini)",
+            gemini_with_a_single_part("ok", json!({"text": secret})),
+        ),
+        (
+            "candidates[].content.parts object, functionCall.args (gemini)",
+            gemini_with_a_single_part(
+                "ok",
+                json!({"functionCall": {"name": "lookup", "args": {"note": secret}}}),
+            ),
         ),
         (
             "array of candidates[] frames (gemini)",
@@ -753,6 +773,358 @@ async fn identifiers_and_encoded_media_in_a_tool_result_are_left_alone() {
             Ok(body.clone()),
             "{action}"
         );
+    }
+}
+
+/// Responses of the providers that answer in blocks or parts: `answer`, and
+/// `secret` in what a tool that the provider ran returned.
+fn answers_with_a_tool_result(answer: &str, secret: &str) -> Vec<(&'static str, Value)> {
+    let document = json!({"note": secret}).to_string();
+    let anthropic = |block: Value| {
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": answer}, block]
+        })
+    };
+    let converse = |block: Value| {
+        json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": answer}, block]}},
+            "stopReason": "end_turn"
+        })
+    };
+    let gemini = |part: Value| {
+        json!({"candidates": [{
+            "index": 0,
+            "content": {"role": "model", "parts": [{"text": answer}, part]}
+        }]})
+    };
+    vec![
+        (
+            "mcp_tool_result, plain text",
+            anthropic(
+                json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": [{"type": "text", "text": secret}]}),
+            ),
+        ),
+        (
+            "mcp_tool_result, a JSON document in a string",
+            anthropic(
+                json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": [{"type": "text", "text": document}]}),
+            ),
+        ),
+        (
+            "code_execution_tool_result",
+            anthropic(
+                json!({"type": "code_execution_tool_result", "tool_use_id": "s", "content": {
+                    "type": "code_execution_result", "stdout": secret, "stderr": secret, "return_code": 0, "content": []
+                }}),
+            ),
+        ),
+        (
+            "web_search_tool_result",
+            anthropic(
+                json!({"type": "web_search_tool_result", "tool_use_id": "s", "content": [{
+                    "type": "web_search_result", "url": "https://example.com", "title": secret, "encrypted_content": "c2VjcmV0"
+                }]}),
+            ),
+        ),
+        (
+            "web_fetch_tool_result",
+            anthropic(
+                json!({"type": "web_fetch_tool_result", "tool_use_id": "s", "content": {
+                    "type": "web_fetch_result", "url": "https://example.com", "content": {
+                        "type": "document", "title": secret, "source": {"type": "text", "media_type": "text/plain", "data": secret}
+                    }
+                }}),
+            ),
+        ),
+        (
+            "toolResult, text",
+            converse(json!({"toolResult": {"toolUseId": "t", "content": [{"text": secret}]}})),
+        ),
+        (
+            "toolResult, json",
+            converse(
+                json!({"toolResult": {"toolUseId": "t", "content": [{"json": {"rows": [secret]}}]}}),
+            ),
+        ),
+        (
+            "codeExecutionResult",
+            gemini(json!({"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": secret}})),
+        ),
+        (
+            "executableCode",
+            gemini(json!({"executableCode": {"language": "PYTHON", "code": secret}})),
+        ),
+        (
+            "codeExecutionResult, one part without a list",
+            gemini_with_a_single_part(
+                answer,
+                json!({"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": secret}}),
+            ),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn tool_results_in_content_blocks_are_redacted() {
+    for (label, body) in answers_with_a_tool_result("ok", &format!("ssn {SSN}")) {
+        assert_every_occurrence_is_governed(label, JSON, &body.to_string()).await;
+    }
+}
+
+/// Answers in which one tool that the provider ran returned `parts` as a list.
+fn answers_with_result_parts(parts: &Value) -> Vec<(&'static str, &'static str, String)> {
+    let anthropic = |block: Value| {
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}, block]
+        })
+        .to_string()
+    };
+    let converse = |content: Value| {
+        json!({
+            "output": {"message": {"role": "assistant", "content": [
+                {"text": "ok"},
+                {"toolResult": {"toolUseId": "t", "content": content}}
+            ]}},
+            "stopReason": "end_turn"
+        })
+        .to_string()
+    };
+    let item = json!({
+        "type": "mcp_call",
+        "id": "m",
+        "name": "find",
+        "arguments": "{}",
+        "output": null,
+        "error": {"type": "mcp_tool_execution_error", "content": parts}
+    });
+    let response = json!({"object": "response", "output": [item]});
+    vec![
+        (
+            "mcp_tool_result",
+            JSON,
+            anthropic(
+                json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": parts}),
+            ),
+        ),
+        (
+            "a document in a web_fetch_tool_result",
+            JSON,
+            anthropic(
+                json!({"type": "web_fetch_tool_result", "tool_use_id": "s", "content": {
+                    "type": "web_fetch_result", "url": "https://example.com", "content": {
+                        "type": "document", "source": {"type": "content", "content": parts}
+                    }
+                }}),
+            ),
+        ),
+        ("toolResult", JSON, converse(parts.clone())),
+        (
+            "a document in a toolResult",
+            JSON,
+            converse(json!([
+                {"document": {"format": "txt", "name": "page", "source": {"content": parts}}}
+            ])),
+        ),
+        (
+            "a search result in a toolResult",
+            JSON,
+            converse(json!([
+                {"searchResult": {"source": "https://example.com", "title": "page", "content": parts}}
+            ])),
+        ),
+        ("Responses API document", JSON, response.to_string()),
+        (
+            "response.output_item.done",
+            SSE,
+            sse(&[json!({"type": "response.output_item.done", "output_index": 0, "item": item})]),
+        ),
+        (
+            "response.completed",
+            SSE,
+            sse(&[json!({"type": "response.completed", "response": response})]),
+        ),
+    ]
+}
+
+/// The adjacent text parts of one tool result are one text, like those of an
+/// answer. No single part holds the value, so `redact` refuses the response.
+#[tokio::test]
+async fn a_value_split_across_the_parts_of_a_tool_result_is_refused() {
+    let typed = |text: &str| json!({"type": "text", "text": text});
+    let untyped = |text: &str| json!({"text": text});
+    for parts in [
+        json!([typed(HALVES[0]), typed(HALVES[1])]),
+        json!([untyped(HALVES[0]), untyped(HALVES[1])]),
+        // One JSON document, in which only the decoded string holds the value.
+        json!([typed(r#"{"note":"ssn 123\u002d"#), typed(r#"45-6789"}"#)]),
+    ] {
+        for (label, content_type, body) in answers_with_result_parts(&parts) {
+            for action in ["reject", "redact"] {
+                assert_eq!(
+                    deliver(guard(action), content_type, &body).await,
+                    Err("pii:ssn".to_string()),
+                    "{label} under {action}: {body}"
+                );
+            }
+        }
+    }
+}
+
+/// A value that lies in one of two adjacent parts is still redacted in place.
+#[tokio::test]
+async fn a_value_in_one_part_of_a_tool_result_is_redacted() {
+    let parts = json!([
+        {"type": "text", "text": format!("ssn {SSN}")},
+        {"type": "text", "text": "and more"}
+    ]);
+    for (label, content_type, body) in answers_with_result_parts(&parts) {
+        assert_every_occurrence_is_governed(label, content_type, &body).await;
+    }
+}
+
+/// A part of another kind separates two texts, and so does the end of a result.
+/// The records in the tool's own JSON are no parts.
+#[tokio::test]
+async fn texts_that_are_not_adjacent_parts_of_one_tool_result_are_not_joined() {
+    let [first, second] = HALVES.map(|text| json!({"type": "text", "text": text}));
+    let image = json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}});
+    let mut answers = answers_with_result_parts(&json!([first, image, second]));
+
+    let anthropic = |part: &Value| json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": [part]});
+    let converse = |part: &Value| json!({"toolResult": {"toolUseId": "t", "content": [part]}});
+    let hit = |id: &str, text: &str| json!({"file_id": id, "text": text, "score": 0.5});
+    let list = json!([{"text": HALVES[0]}, {"text": HALVES[1]}]);
+    let typed_records = json!({"type": "table", "json": list, "rows": list});
+    let records = json!({"rows": list});
+    let own_json = |content: Value| {
+        json!({"output": {"message": {"role": "assistant", "content": [
+            {"toolResult": {"toolUseId": "t", "content": [content]}}
+        ]}}})
+        .to_string()
+    };
+    answers.extend([
+        (
+            "two mcp_tool_result blocks",
+            JSON,
+            json!({"type": "message", "role": "assistant", "content": [anthropic(&first), anthropic(&second)]})
+                .to_string(),
+        ),
+        (
+            "two toolResult blocks",
+            JSON,
+            json!({"output": {"message": {"role": "assistant", "content": [converse(&first), converse(&second)]}}})
+                .to_string(),
+        ),
+        (
+            "two records in the wrapped JSON of a tool",
+            JSON,
+            own_json(json!({"json": records})),
+        ),
+        (
+            "two records in the JSON of a tool that has a type",
+            JSON,
+            own_json(typed_records),
+        ),
+        (
+            "two records in the JSON of a tool",
+            JSON,
+            own_json(records),
+        ),
+        (
+            "two hits of a file search",
+            JSON,
+            json!({"object": "response", "output": [{
+                "type": "file_search_call",
+                "id": "f",
+                "queries": ["q"],
+                "results": [hit("a", HALVES[0]), hit("b", HALVES[1])]
+            }]})
+            .to_string(),
+        ),
+    ]);
+    for (label, content_type, body) in answers {
+        for action in ["reject", "redact"] {
+            assert_eq!(
+                deliver(guard(action), content_type, &body).await,
+                Ok(body.clone()),
+                "{label} under {action}"
+            );
+        }
+    }
+}
+
+/// The stream reassembler reads no tool result, so a stream that holds one is
+/// refused, also when a part has it beside its text.
+#[tokio::test]
+async fn a_tool_result_in_a_streamed_part_is_refused() {
+    let result = json!({"outcome": "OUTCOME_OK", "output": format!("ssn {SSN}")});
+    for part in [
+        json!({"codeExecutionResult": result}),
+        json!({"text": "ok", "codeExecutionResult": result}),
+    ] {
+        let body = sse(&[json!({"candidates": [{
+            "index": 0, "content": {"role": "model", "parts": [part]}
+        }]})]);
+        for action in ["reject", "redact"] {
+            assert_eq!(
+                deliver(guard(action), SSE, &body).await,
+                Err("uninspectable_sse".to_string()),
+                "{action}: {body}"
+            );
+        }
+    }
+}
+
+/// Identifiers, ciphertext and encoded media carry no text, and a client must
+/// send some of them back unchanged.
+#[tokio::test]
+async fn identifiers_and_encoded_data_in_a_content_block_are_left_alone() {
+    let body = json!({"type": "message", "role": "assistant", "content": [
+        {"type": "text", "text": "ok"},
+        {"type": "mcp_tool_result", "tool_use_id": SSN, "is_error": false, "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": SSN}}
+        ]},
+        {"type": "web_search_tool_result", "tool_use_id": SSN, "content": [
+            {"type": "web_search_result", "url": "https://example.com", "title": "a page", "encrypted_content": SSN}
+        ]},
+        {"type": "web_fetch_tool_result", "tool_use_id": SSN, "content": {
+            "type": "web_fetch_result", "url": "https://example.com", "content": {
+                "type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": SSN}
+            }
+        }},
+        {"type": "code_execution_tool_result", "tool_use_id": SSN, "content": {
+            "type": "code_execution_result", "stdout": "", "stderr": "", "return_code": 0,
+            "content": [{"type": "code_execution_output", "file_id": SSN}]
+        }}
+    ]})
+    .to_string();
+    for action in ["reject", "redact"] {
+        assert_eq!(
+            deliver(guard(action), JSON, &body).await,
+            Ok(body.clone()),
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn completion_length_leaves_tool_results_in_content_blocks_out() {
+    let config = json!({"max_completion_length": 6, "action": "reject"});
+    for (answer, within) in [("short", true), ("too long", false)] {
+        for (label, body) in answers_with_a_tool_result(answer, "a long tool result") {
+            assert_eq!(
+                deliver(config.clone(), JSON, &body.to_string())
+                    .await
+                    .is_ok(),
+                within,
+                "{label}: {answer}"
+            );
+        }
     }
 }
 

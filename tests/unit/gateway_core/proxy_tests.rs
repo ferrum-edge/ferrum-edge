@@ -6420,8 +6420,9 @@ fn hot_path_dispatch_work_is_done_once() {
 /// Issue #7778: an HTTP-family proxy bound to an upstream refuses when that
 /// upstream selects nothing, before the breaker is consulted, instead of
 /// falling back to its own `backend_host`. The H1/H2 handler (which also hands
-/// WebSocket and gRPC their target) and the HTTP/3 handler both carry the gate;
-/// HTTP/3 CONNECT-UDP, which selects nothing by design, is exempt.
+/// WebSocket and gRPC their target), the HTTP/3 handler and both HBONE CONNECT
+/// relays carry the gate; HTTP/3 CONNECT-UDP, which selects nothing by design,
+/// is exempt.
 #[test]
 fn empty_upstream_selection_is_refused_before_the_breaker() {
     fn compact(source: &str) -> String {
@@ -6446,6 +6447,44 @@ fn empty_upstream_selection_is_refused_before_the_breaker() {
     ));
     assert!(server.contains("}elseifno_upstream_target{Err(())}else{"));
     assert!(server.contains("Bytes::from_static(crate::proxy::NO_UPSTREAM_TARGET_REJECT_BODY)"));
+
+    // Both HBONE CONNECT relays select for themselves and refuse the same way,
+    // before the byte-stream relay consults the breaker and before the datagram
+    // relay judges a destination.
+    let hbone = compact(include_str!("../../../src/proxy/hbone_proxy.rs"));
+    let (byte_stream, datagram) = hbone
+        .split_once("pub(super)asyncfnhandle_hbone_udp_request(")
+        .expect("datagram CONNECT handler");
+    for (relay, handler, next) in [
+        (
+            "byte-stream",
+            byte_stream,
+            "matchbackend_dispatch::check_circuit_breaker(",
+        ),
+        (
+            "datagram",
+            datagram,
+            "letmesh_config=epoch.config.mesh.as_deref();",
+        ),
+    ] {
+        let gate = handler
+            .find(
+                "ifproxy.upstream_id.is_some()&&upstream_target.is_none(){\
+                 returnreject_connect_without_upstream_target(",
+            )
+            .unwrap_or_else(|| panic!("{relay} empty-upstream gate"));
+        let next = handler
+            .find(next)
+            .unwrap_or_else(|| panic!("{relay} step after the gate"));
+        assert!(gate < next, "{relay} gate must come first");
+    }
+    assert!(hbone.contains("Bytes::from_static(super::NO_UPSTREAM_TARGET_REJECT_BODY)"));
+    // Logged first, then marked as counted together with the count, so a client
+    // abort never counts the refusal again.
+    assert!(hbone.contains(
+        "super::NO_UPSTREAM_TARGET_PHASE,plugin_execution_ns,).await;\
+         ctx.terminal_record.mark_counted();record_request(state,"
+    ));
 
     // Background dials follow the same rule: startup pool warmup and a
     // mesh_route_dispatch rule that keeps the base upstream never fall back to

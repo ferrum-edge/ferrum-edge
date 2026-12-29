@@ -347,6 +347,9 @@ impl Waf {
         let mut outcome = ScanOutcome::default();
         let subject = ScanSubject::Http(ctx);
         let raw_query = ctx.raw_query_string();
+        // The URL text of a request with a query, kept for the residual
+        // encoding check, which judges it after the pairs are decoded.
+        let mut query_url: Option<(String, Field<'_>)> = None;
 
         self.scan_text_set(
             &mut outcome,
@@ -391,6 +394,7 @@ impl Waf {
                 );
                 self.scan_encoding_specials(&mut outcome, &full_url, subject, url);
                 self.scan_hpp_special(&mut outcome, raw_query, subject);
+                query_url = Some((full_url, url));
             }
         } else if !ctx.query_params.is_empty() {
             let mut full_url = String::with_capacity(
@@ -424,6 +428,7 @@ impl Waf {
                 |target| matches!(target, RuleTarget::FullUrl),
             );
             self.scan_encoding_specials(&mut outcome, &full_url, subject, url);
+            query_url = Some((full_url, url));
         } else {
             let url = Field::Url {
                 path: &ctx.path,
@@ -455,6 +460,7 @@ impl Waf {
         // Split on `&`/`=` first, then canonicalize each component (including
         // `%2f`) so PATHTRAV/LFI and QueryValues (SSRF-Q) see the same decoded
         // slashes without treating encoded separators as extra pairs.
+        let mut residual_encoding = false;
         if let Some(raw) = raw_query {
             for pair in raw.split('&') {
                 if pair.is_empty() {
@@ -471,7 +477,8 @@ impl Waf {
                 } else {
                     Cow::Borrowed(raw_k)
                 };
-                self.scan_query_pair(&mut outcome, raw_k, raw_v, &name, false, subject);
+                residual_encoding |=
+                    self.scan_query_pair(&mut outcome, raw_k, raw_v, &name, false, subject);
                 // A backend that also splits on `;` reads each `;` sub-pair as
                 // a parameter of its own (issue #6579), so `?html=ok;q=<x>`
                 // must not hide `q` behind an excluded `html`. Split on the
@@ -487,7 +494,14 @@ impl Waf {
                         } else {
                             Cow::Borrowed(sub_k)
                         };
-                        self.scan_query_pair(&mut outcome, sub_k, sub_v, &sub_name, false, subject);
+                        residual_encoding |= self.scan_query_pair(
+                            &mut outcome,
+                            sub_k,
+                            sub_v,
+                            &sub_name,
+                            false,
+                            subject,
+                        );
                     }
                 }
             }
@@ -498,8 +512,18 @@ impl Waf {
             // that the whole-URL re-check, which compares these keys as they
             // are, does not honour.
             for (key, value) in &ctx.query_params {
-                self.scan_query_pair(&mut outcome, key, value, key, true, subject);
+                residual_encoding |=
+                    self.scan_query_pair(&mut outcome, key, value, key, true, subject);
             }
+        }
+        // The rule targets the URL, so its false-positive filters judge the
+        // same URL text as for the markers `scan_encoding_specials` finds.
+        if residual_encoding
+            && let Some(rule_index) = self.specials.encoding
+            && let Some((full_url, url)) = &query_url
+        {
+            let judged = self.url_for_rule(rule_index, full_url, *url);
+            self.push_special(&mut outcome, rule_index, &judged, subject, *url);
         }
 
         for (name, value) in &ctx.headers {
@@ -1236,6 +1260,11 @@ impl Waf {
     /// `key_is_decoded` is true for a materialized query map, whose keys are
     /// already the names the application reads; a raw pair's key is decoded
     /// once (only when it produced a hit) for the `matched_fields` record.
+    ///
+    /// Returns whether the name or the value holds an encoding stacked deeper
+    /// than the decode cap in a parameter the encoding rule does not exclude.
+    /// The query rules never see the literal text of such a component, so the
+    /// caller reports it as encoding evasion.
     fn scan_query_pair(
         &self,
         outcome: &mut ScanOutcome,
@@ -1244,15 +1273,15 @@ impl Waf {
         name: &str,
         key_is_decoded: bool,
         subject: ScanSubject<'_>,
-    ) {
+    ) -> bool {
         let accepted_before = (outcome.accepted_hits, outcome.accepted_detection_hits);
         // One shared decode: split components are already isolated, then
         // `canonical_query_component_views` percent-decodes `%2f` and produces
         // the bounded layered variants. PATHTRAV/LFI (canonical_query_values)
         // and QueryValues including SSRF-Q must scan those same views — not a
         // second, weaker decode of the already-normalized string.
-        let key_views = normalize::canonical_query_component_views(raw_key);
-        let value_views = normalize::canonical_query_component_views(raw_value);
+        let (key_views, key_residual) = normalize::canonical_query_component_views(raw_key);
+        let (value_views, value_residual) = normalize::canonical_query_component_views(raw_value);
         let field = Field::QueryParam(name);
         for key in key_views.iter() {
             self.scan_text_set(
@@ -1296,6 +1325,11 @@ impl Waf {
                 outcome.record_field("query", &label_name, true);
             }
         }
+        (key_residual || value_residual)
+            && self
+                .specials
+                .encoding
+                .is_some_and(|rule| self.field_permits(&self.compiled.rules[rule], field))
     }
 
     fn scan_query_value(
@@ -1408,7 +1442,8 @@ impl Waf {
     /// side, double-encoding and percent-null markers belong to FE-ENCODING-001
     /// and overlong UTF-8 only to FE-ENCODING-002, so one marker is scored
     /// once and each rule's mode, override, or disablement governs its own
-    /// markers.
+    /// markers. An encoding stacked deeper than the decode cap in a query name
+    /// or value is found by `scan_query_pair`, which decodes the pairs anyway.
     fn scan_encoding_specials(
         &self,
         outcome: &mut ScanOutcome,

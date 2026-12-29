@@ -159,7 +159,11 @@ fn plan(objects: &[K8sObject], reuse: &StatusTranslationReuse) -> Statuses {
     )
     .updates
     .into_iter()
-    .map(|update| ((update.kind, update.namespace, update.name), update.status));
+    .map(|update| {
+        let mut status = update.status;
+        status["ferrum"] = update.ferrum_detail.unwrap_or_default();
+        ((update.kind, update.namespace, update.name), status)
+    });
     gateway_api.chain(istio).collect()
 }
 
@@ -191,7 +195,8 @@ impl Publisher {
     /// Reconcile `objects`, and `route` if there is one, a route proxy beside
     /// theirs.
     fn reconcile(&self, objects: &[K8sObject], route: Option<Proxy>) -> (K8sPublication, Statuses) {
-        let mut translation = translate(objects);
+        let (mut translation, errors) =
+            translate_k8s_objects_collecting_skips(objects, options()).expect("translation");
         translation.config.proxies.extend(route);
         let publication = publish_k8s_reconcile(
             &self.gate,
@@ -208,7 +213,7 @@ impl Publisher {
             None,
             None,
         );
-        let reuse = StatusTranslationReuse::from_owned(translation, HashMap::new())
+        let reuse = StatusTranslationReuse::from_owned(translation, errors)
             .with_held_namespaces(publication.held_namespaces.clone())
             .with_held_virtual_services(publication.held_virtual_services.clone())
             .with_held_listener_services(publication.held_listener_services.clone())
@@ -602,6 +607,60 @@ fn a_virtual_service_waits_while_a_held_namespace_serves_its_removed_route() {
     assert!(!publisher.serves_port("team-b", 3306));
     let (status, reason, _) = database_accepted(&statuses);
     assert_eq!((status, reason), ("True", "Accepted"));
+}
+
+/// A refused VirtualService reports its hosts as closed once the routes that
+/// close them are published. Until then its namespace serves them as before.
+#[test]
+fn a_refused_virtual_service_closes_its_hosts_when_its_namespace_publishes() {
+    let entry = |action: &str, value: Value| {
+        [object(
+            ISTIO_API,
+            "VirtualService",
+            "team-a",
+            "web",
+            json!({"hosts": ["web.example.com"], "http": [{action: value}]}),
+        )]
+    };
+    let forwarding = entry(
+        "route",
+        json!([{"destination": {"host": "web", "port": {"number": 8080}}}]),
+    );
+    let refused = entry("directResponse", json!({"status": 403}));
+    let publisher = Publisher::new();
+    publisher.set_proxies(vec![api_proxy("db-api", "team-a")]);
+    let web_route = || {
+        let config = publisher.config.load();
+        let mut routes = config.proxies.iter().filter(|proxy| {
+            let host = proxy.hosts.first().map(String::as_str);
+            host == Some("web.example.com")
+        });
+        routes.next().map(|proxy| proxy.id.clone())
+    };
+
+    publisher.reconcile(&forwarding, None);
+    let before = web_route().expect("the forwarding route is published");
+
+    let conflict = api_proxy("istio-vs-team-a-conflict-0", "team-a");
+    for (route, held) in [(Some(conflict), true), (None, false)] {
+        let (publication, statuses) = publisher.reconcile(&refused, route);
+        assert_eq!(publication.held_namespaces.contains("team-a"), held);
+        assert_eq!(web_route().as_ref() == Some(&before), held);
+
+        let status = status_of(&statuses, "VirtualService", "team-a", "web");
+        let (accepted, _, message) = condition(status, "FerrumAccepted");
+        assert_eq!(accepted, "False");
+        assert_eq!(
+            message.contains("served as before: namespace"),
+            held,
+            "{message}"
+        );
+        assert_eq!(message.contains("with 500"), !held, "{message}");
+        let translation = &status["ferrum"]["translation"];
+        let enforcement = translation["enforcement"].as_str();
+        assert_eq!(enforcement == Some("fail_closed"), !held, "{translation}");
+        assert_eq!(translation["closed_hosts"].is_null(), held, "{translation}");
+    }
 }
 
 /// Established by code inspection: a ListenerSet's ports are published in its

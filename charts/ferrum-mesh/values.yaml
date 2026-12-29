@@ -826,8 +826,8 @@ nodeAgent:
   # relay source IP is CNI-specific and cannot be auto-detected (for example the
   # node's pod-CIDR / CNI bridge gateway IP, which may differ from status.hostIP),
   # so the node-agent fails closed (capture unavailable) when this is empty rather
-  # than silently dropping all inbound to enrolled pods. Leave empty only for
-  # non-NodeWaypoint proxy modes.
+  # than silently dropping every new connection to enrolled pods. Leave empty
+  # only for non-NodeWaypoint proxy modes.
   trustedKubeletProbeSourceIps: ""
   # Node capture interfaces that carry the NodeWaypoint inbound tc INGRESS
   # redirect (ferrum_tc_ingress_redirect, issue #3287). Comma-separated, e.g.

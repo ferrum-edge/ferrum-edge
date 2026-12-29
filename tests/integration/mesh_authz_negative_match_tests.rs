@@ -22,6 +22,7 @@ use ferrum_edge::modes::mesh::config::{
     ConditionMatch, MeshPolicy, MeshRule, ParsedCidr, PolicyAction, PolicyScope, PrincipalMatch,
     RequestMatch, SourceNegationMatch, WorkloadSelector,
 };
+use ferrum_edge::modes::mesh::policy::mesh_rule_request_scope_may_apply;
 use ferrum_edge::plugins::mesh::authz::MeshAuthz;
 use ferrum_edge::plugins::{Plugin, PluginResult, RequestContext, StreamConnectionContext};
 use serde_json::json;
@@ -744,4 +745,125 @@ async fn l4_allow_header_predicate_can_never_match_a_session_with_no_header_map(
         matches!(result, PluginResult::Reject { .. }),
         "an ALLOW is never granted on an attribute the L4 path cannot read"
     );
+}
+
+/// `methods` / `notMethods` take Istio's exact, `*`, `<prefix>*`, and
+/// `*<suffix>` forms. Only an exact method ignores letter case. The scope check
+/// that decides whether to buffer a request body has to agree with the
+/// evaluator.
+#[tokio::test]
+async fn method_patterns_match_exact_presence_prefix_and_suffix_forms() {
+    let cases: [(&str, &[&str], &[&str]); 6] = [
+        ("*", &["GET", "POST", "PURGE"], &[]),
+        (
+            "P*",
+            &["POST", "PUT", "PATCH"],
+            &["GET", "OPTIONS", "purge"],
+        ),
+        ("p*", &["purge"], &["POST"]),
+        ("*ET", &["GET"], &["POST", "DELETE", "get"]),
+        ("GET*", &["GET"], &["GE", "POST"]),
+        ("get", &["GET"], &["GETS", "POST"]),
+    ];
+    for (pattern, matching, other) in cases {
+        for (action, negated) in [
+            (PolicyAction::Deny, false),
+            (PolicyAction::Deny, true),
+            (PolicyAction::Allow, false),
+            (PolicyAction::Allow, true),
+        ] {
+            let mut request = RequestMatch::default();
+            if negated {
+                request.not_methods = vec![pattern.to_string()];
+            } else {
+                request.methods = vec![pattern.to_string()];
+            }
+            let rule = MeshRule {
+                to: vec![request],
+                action: action.clone(),
+                ..MeshRule::default()
+            };
+            let policy = MeshPolicy {
+                name: "method-pattern".to_string(),
+                namespace: "default".to_string(),
+                scope: PolicyScope::MeshWide,
+                rules: vec![rule.clone()],
+            };
+            let plugin =
+                MeshAuthz::new(&json!({"mesh_policies": [policy]})).expect("plugin config");
+            let methods = matching
+                .iter()
+                .map(|method| (*method, true))
+                .chain(other.iter().map(|method| (*method, false)));
+            for (method, matches_pattern) in methods {
+                let label = format!("{action:?} {pattern:?} (negated: {negated}) for {method}");
+                let rule_matches = matches_pattern != negated;
+                let result = plugin.authorize(&mut request_context(method, "/api")).await;
+                assert_eq!(
+                    matches!(result, PluginResult::Reject { .. }),
+                    rule_matches == (action == PolicyAction::Deny),
+                    "{label}: got {result:?}"
+                );
+                assert_eq!(
+                    mesh_rule_request_scope_may_apply(&rule, method, "/api", None),
+                    rule_matches,
+                    "{label}: scope"
+                );
+            }
+        }
+    }
+}
+
+/// A native path pattern compares `{` and `}` literally.
+#[tokio::test]
+async fn a_literal_brace_in_a_native_path_pattern_matches_itself() {
+    let policy = MeshPolicy {
+        name: "literal-brace".to_string(),
+        namespace: "default".to_string(),
+        scope: PolicyScope::MeshWide,
+        rules: vec![MeshRule {
+            to: vec![RequestMatch {
+                paths: vec!["/a{b".to_string()],
+                ..RequestMatch::default()
+            }],
+            action: PolicyAction::Deny,
+            ..MeshRule::default()
+        }],
+    };
+    let plugin = MeshAuthz::new(&json!({"mesh_policies": [policy]})).expect("plugin config");
+    for (path, refused) in [("/a{b", true), ("/ab", false)] {
+        let result = plugin.authorize(&mut request_context("GET", path)).await;
+        assert_eq!(
+            matches!(result, PluginResult::Reject { .. }),
+            refused,
+            "{path}: got {result:?}"
+        );
+    }
+}
+
+/// `*` names any HTTP method, so it cannot be evaluated on a Layer-4 session:
+/// a DENY ignores the field and an ALLOW never matches on it.
+#[tokio::test]
+async fn a_method_presence_pattern_never_grants_a_layer_4_session() {
+    for action in [PolicyAction::Deny, PolicyAction::Allow] {
+        let policy = MeshPolicy {
+            name: "any-method".to_string(),
+            namespace: "default".to_string(),
+            scope: PolicyScope::MeshWide,
+            rules: vec![MeshRule {
+                to: vec![RequestMatch {
+                    methods: vec!["*".to_string()],
+                    ..RequestMatch::default()
+                }],
+                action: action.clone(),
+                ..MeshRule::default()
+            }],
+        };
+        let plugin = MeshAuthz::new(&json!({"mesh_policies": [policy]})).expect("plugin config");
+        let result = plugin.on_stream_connect(&mut stream_context()).await;
+        assert!(
+            matches!(result, PluginResult::Reject { .. }),
+            "{action:?}: got {result:?}"
+        );
+    }
 }

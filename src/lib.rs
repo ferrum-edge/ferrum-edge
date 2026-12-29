@@ -17807,6 +17807,14 @@ pub mod _test_support {
         Ok((label, payload_len))
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn udp_logging_select_dtls_root_store_for_test(
+        configured: Option<rustls::RootCertStore>,
+        gateway_ca_path: Option<&str>,
+    ) -> Result<rustls::RootCertStore, String> {
+        crate::plugins::udp_logging::select_dtls_root_store(configured, gateway_ca_path)
+    }
+
     pub fn udp_logging_validate_dtls_file_dependencies_for_test(
         config: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), String> {

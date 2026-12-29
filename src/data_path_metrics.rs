@@ -469,8 +469,8 @@ pub fn render_upstream_health(
 
 /// Append the circuit-breaker families, aggregated per proxy.
 ///
-/// Runtime breaker keys are `namespace|proxy_id` for direct-backend proxies
-/// and `namespace|proxy_id::host:port` for per-target breakers. The `host:port`
+/// Runtime breaker keys are `namespace|proxy_id` for direct-backend stream
+/// proxies and `namespace|proxy_id::host:port` for all others. The `host:port`
 /// suffix is deliberately NOT a label: with service discovery it is a resolved
 /// endpoint that churns with pod lifecycle. Counting breakers per state keeps
 /// "is anything open for this proxy?" answerable at fixed cardinality.

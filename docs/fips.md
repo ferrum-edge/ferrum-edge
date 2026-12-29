@@ -222,7 +222,7 @@ state` step in `.github/workflows/fips-build.yml`).
 | Fail-closed bootstrap, including the module's power-on self-test | **Shipped** |
 | Single crypto-provider seam (`crate::fips`) across all rustls construction | **Shipped** |
 | Module-backed SHA-2 / HMAC-SHA-2 for security-relevant digests and MACs | **Shipped** (`crate::fips::approved`) |
-| Admission policy at `validate`, startup, SIGHUP reload, DB poll apply, CP publication, DP apply | **Shipped** |
+| Admission policy at `validate`, startup, SIGHUP reload, DB poll apply, CP publication, DP apply; its plugin rules at Admin API plugin writes (exceptions listed under §"What FIPS mode enforces") | **Shipped** |
 | Authenticated status/health metadata, with `certified: false` | **Shipped** |
 | Source-level crypto inventory with an empty work register | **Shipped** (`src/fips/inventory.rs`) |
 | Ferrum Edge itself certified as a cryptographic module | **No — and it will not be.** Ferrum is an application that calls a module |
@@ -422,8 +422,36 @@ walks through, so all of the following are refused:
 | `ldap_auth` | `allow_plaintext: true` |
 | `ai_federation` | `providers[].allow_plaintext: true` |
 | `ai_stream_router` | `providers[].allow_plaintext: true` |
+| `serverless_function` | `allow_plaintext: true` |
+| `request_mirror` | `allow_plaintext: true` |
+| `otel_tracing` | `allow_plaintext: true` |
+| `opa` | `allow_plaintext: true` |
+| `ai_tool_governor` | `approval.allow_plaintext: true` |
+| `load_testing` | `allow_plaintext: true` (cleartext `gateway_addresses`) |
+| `ai_semantic_firewall` | `provider.allow_plaintext: true` |
+| `ai_semantic_cache` | `semantic_embedding_allow_plaintext: true` — refused when `semantic_similarity_enabled` is on |
 
-Four settings are deliberately absent from that table. The first three each
+An `allow_plaintext: true` is refused also when its endpoint uses `https://`, so
+remove the key from such a configuration.
+
+The plugin rows apply to enabled instances. A cleartext key is refused only when
+it is explicitly `true`, and not in an `ai_stream_router`, `ai_tool_governor`, or
+`ai_semantic_firewall` instance with `config.enabled: false`. The rows do not
+refuse a cleartext address that a plugin takes without an opt-in, such as an
+`http://` log sink; see
+[Cleartext plugin egress](plugins.md#cleartext-plugin-egress). `kafka_logging` is
+refused as a whole, for its cryptography (below).
+
+The Admin API applies the plugin rules of this section before it stores an
+enabled instance, in a single write, `POST /batch`, and `POST /restore`. It
+answers `400` and leaves the stored configuration as it was. It does not check an
+instance with a `schema_ref`, an instance from an API spec, or a resource other
+than a plugin instance. When one of those breaks a rule, the next load refuses
+the stored configuration: a running gateway keeps its last accepted
+configuration, and a restart without a usable `FERRUM_DB_CONFIG_BACKUP_PATH`
+backup fails. Correct such a resource before a restart.
+
+Five settings are deliberately absent from that table. The first four each
 have a test that keeps the reasoning honest rather than leaving it as a comment:
 
 - `FERRUM_DP_GRPC_TLS_NO_VERIFY` is already refused **unconditionally**, on every
@@ -442,7 +470,14 @@ have a test that keeps the reasoning honest rather than leaving it as a comment:
   `ferrum-edge health` never enforces FIPS mode, so a `_VAULT` source on one
   of its endpoint settings still resolves under the key's ordinary rules.
 
-The fourth is not FIPS-gated and no FIPS test pins it:
+- `workload_metrics`' `allow_plaintext` is written by mesh injection itself
+  whenever a translated Telemetry or MeshConfig trace provider uses `http://`,
+  and the injected configuration passes this same gate. A FIPS rule for it would
+  refuse the whole mesh configuration. Trace spans can therefore leave in
+  cleartext under enforce mode. For a FIPS deployment, give every trace provider
+  an `https://` URL.
+
+The fifth is not FIPS-gated and no FIPS test pins it:
 
 - `FERRUM_MESH_STOCK_XDS_ALLOW_PLAINTEXT` is **not** refused by FIPS enforce
   mode. It is a development switch for unauthenticated h2c to a stock xDS

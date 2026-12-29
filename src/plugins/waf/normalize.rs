@@ -1213,11 +1213,15 @@ impl CanonicalQueryViews<'_> {
 /// capped at [`MAX_DECODE_ROUNDS`], so `%252f` reduces to `/` while a stack
 /// deeper than the cap is not fully peeled. Variants identical to `primary`
 /// are dropped to avoid duplicate scans.
-pub(super) fn canonical_query_component_views(raw: &str) -> CanonicalQueryViews<'_> {
+///
+/// The second return value is the residual flag of
+/// [`decoded_variants_with_residual`]: the component holds an encoding stacked
+/// deeper than the cap, so no view shows its literal text.
+pub(super) fn canonical_query_component_views(raw: &str) -> (CanonicalQueryViews<'_>, bool) {
     let primary = percent_decode_plus(raw);
-    let (mut variants, _) = decoded_variants_with_residual(raw);
+    let (mut variants, residual) = decoded_variants_with_residual(raw);
     variants.retain(|variant| variant != primary.as_ref());
-    CanonicalQueryViews { primary, variants }
+    (CanonicalQueryViews { primary, variants }, residual)
 }
 
 /// A query parameter's name as the application reads it: one percent-decode

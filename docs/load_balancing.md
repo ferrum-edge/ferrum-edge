@@ -92,7 +92,7 @@ upstreams:
         port: 8080
 ```
 
-When `upstream_id` is set on a proxy, the gateway selects a target from the upstream instead of using `backend_host`/`backend_port` directly. A proxy whose `upstream_id` names no upstream in its namespace is rejected at config load and by the Admin API. The proxy's own `backend_host`/`backend_port` are never dialed: when the upstream has no target to select (for example a service-discovery upstream whose registry returned an empty set, whose discovered targets were withdrawn by `stale_policy: withdraw`, or whose discovery has not succeeded yet), HTTP, HTTP/2, gRPC, WebSocket and HTTP/3 requests are refused with `503` (`{"error":"Service unavailable (no upstream target available)"}`, log phase `no_upstream_target`), as TCP and UDP stream proxies already refuse the connection. The refusal reaches no backend, so it charges neither passive health nor the circuit breaker.
+When `upstream_id` is set on a proxy, the gateway selects a target from the upstream instead of using `backend_host`/`backend_port` directly. A proxy whose `upstream_id` names no upstream in its namespace is rejected at config load and by the Admin API. The proxy's own `backend_host`/`backend_port` are never dialed: when the upstream has no target to select (for example a service-discovery upstream whose registry returned an empty set, whose discovered targets were withdrawn by `stale_policy: withdraw`, or whose discovery has not succeeded yet), HTTP, HTTP/2, WebSocket and HTTP/3 requests and mesh HBONE CONNECT tunnels are refused with `503` (`{"error":"Service unavailable (no upstream target available)"}`, log phase `no_upstream_target`), as TCP and UDP stream proxies already refuse the connection. gRPC and gRPC-Web calls get the same refusal as `grpc-status: 14` (`UNAVAILABLE`) with HTTP status 200. The refusal reaches no backend, so it charges neither passive health nor the circuit breaker. HTTP/3 CONNECT-UDP selects no target and answers `403`, because the upstream then lists no [destination to admit](http3.md#routing-policy-and-destination-admission).
 
 ## Upstreams
 
@@ -853,7 +853,7 @@ When a request to a backend target fails, the retry system can automatically ret
 
 ## Circuit Breaker
 
-The circuit breaker pattern prevents cascading failures by temporarily stopping requests to a backend that is experiencing high failure rates. When a proxy uses an upstream with multiple targets, each target gets its own independent circuit breaker — a failing target's breaker opens without affecting healthy targets in the same upstream group. For direct-backend proxies (no upstream), the breaker is scoped to the proxy.
+The circuit breaker pattern prevents cascading failures by temporarily stopping requests to a backend that is experiencing high failure rates. When a proxy uses an upstream with multiple targets, each target gets its own independent circuit breaker — a failing target's breaker opens without affecting healthy targets in the same upstream group. For proxies without an upstream, see [Breaker keys](#breaker-keys).
 
 ```yaml
 proxies:
@@ -939,11 +939,18 @@ This separation means you can configure the breaker to trip on connection errors
 
 **Cache bound (`FERRUM_CIRCUIT_BREAKER_CACHE_MAX_ENTRIES`):**
 
-Breakers are cached per `proxy_id` (direct backend) or `proxy_id::host:port` (upstream/target). Concurrent callers for the same key and config share one breaker instance. When the cache is at capacity, requests for **new** keys still proceed with a transient (uncached) breaker that does not retain state across requests and does not grow the map; entries already in the cache remain replaceable when their config changes.
+Breakers are cached by [key](#breaker-keys). Concurrent callers for the same key and config share one breaker instance. When the cache is at capacity, requests for **new** keys still proceed with a transient (uncached) breaker that does not retain state across requests and does not grow the map; entries already in the cache remain replaceable when their config changes.
 
 Entries are reclaimed on config reload **and** on every service-discovery publication: when a discovery provider retires a target, the breakers for that target are released for every proxy routing to the discovered upstream, in the same pass that reclaims its health-check state. Pod/endpoint churn therefore does not accumulate dead entries between config changes.
 
 A transient breaker never accumulates failures, so it can never open. `ferrum_circuit_breaker_cache_admission_refused_total` (see [Prometheus metrics](prometheus_metrics.md)) counts every request that was handed one; a non-zero and rising value means circuit breaking is silently degraded for newly seen keys and `FERRUM_CIRCUIT_BREAKER_CACHE_MAX_ENTRIES` should be raised.
+
+### Breaker keys
+
+Every breaker has one of two keys. Both start with the namespace, so equal proxy IDs in different namespaces never share a breaker.
+
+- `namespace|proxy_id::host:port` is created when a proxy with an upstream dispatches to a target, and when an HTTP-family proxy (`backend_scheme` `http` or `https`, including its gRPC and WebSocket traffic) without an upstream dispatches to its backend (normally `backend_host:backend_port`).
+- `namespace|proxy_id` is created only when a stream proxy (`tcp`, `tcps`, `udp`, `dtls`) without an upstream dispatches. A config reload keeps this entry until the proxy is deleted, so it can remain after the proxy gets an upstream.
 
 ## Configuration Reference
 

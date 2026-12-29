@@ -1023,8 +1023,8 @@ impl CircuitBreaker {
 /// two tenants cannot share or leak breaker state. When a concrete target is
 /// provided, the breaker is scoped to that host:port
 /// (`namespace|proxy_id::host:port`). HTTP dispatch always supplies a target,
-/// including direct-backend proxies (`backend_host:backend_port`). UDP/DTLS
-/// direct-backend sessions still omit the target, producing `namespace|proxy_id`.
+/// including direct-backend proxies (`backend_host:backend_port`). Direct-backend
+/// stream proxies omit the target, producing `namespace|proxy_id`.
 fn circuit_breaker_key(namespace: &str, proxy_id: &str, target_key: Option<&str>) -> String {
     let mut key = String::new();
     write_circuit_breaker_key(&mut key, namespace, proxy_id, target_key);
@@ -1069,7 +1069,7 @@ pub fn scoped_cache_key(namespace: &str, proxy_id: &str, host: &str, port: u16) 
 
 /// Cache of circuit breakers, keyed per namespace-qualified proxy unless dispatch
 /// supplies an effective target (`namespace|proxy_id::host:port`) for upstream
-/// targets or direct backend overrides.
+/// targets or direct HTTP-family backends.
 ///
 /// Admission uses an atomic entry counter coordinated with DashMap `entry`
 /// semantics so concurrent same-key creation, changed-config replacement, and
@@ -1127,8 +1127,8 @@ impl CircuitBreakerCache {
     /// Get or create a circuit breaker for a proxy (or proxy+target).
     ///
     /// `target_key` should be `Some("host:port")` when the request resolved to
-    /// a concrete upstream target or direct backend override, and `None` when a
-    /// direct backend proxy should use one breaker for the proxy.
+    /// a concrete upstream target or direct HTTP-family backend, and `None` for a
+    /// direct-backend stream proxy, which has one breaker for the proxy.
     /// If the config has changed, replaces the breaker with a fresh one. That
     /// replacement belongs to ADMISSION only: a request completion settles on
     /// the breaker instance its admission returned, checked with
@@ -1349,7 +1349,7 @@ impl CircuitBreakerCache {
     /// per-proxy `namespace|id::host:port` for every live upstream or
     /// service-discovery target and every direct-backend
     /// `backend_host:backend_port`. Keys without `::` are the proxy-scoped
-    /// form used by UDP/DTLS direct backends and are reclaimed by
+    /// form used by direct-backend stream proxies and are reclaimed by
     /// [`Self::prune`] when the proxy itself is removed.
     pub fn prune_stale_targets(&self, active_target_keys: &std::collections::HashSet<String>) {
         self.breakers.retain(|key, _| {
@@ -1409,7 +1409,7 @@ impl CircuitBreakerCache {
             .collect();
         self.breakers.retain(|key, _| {
             // Not a per-target scope of these proxies: other proxies' keys and
-            // the proxy-scoped UDP/DTLS form (no "::") are never touched here.
+            // the proxy-scoped stream form (no "::") are never touched here.
             let Some((proxy_id, host_port)) = key
                 .strip_prefix(&namespace_prefix)
                 .and_then(|scoped| scoped.split_once("::"))

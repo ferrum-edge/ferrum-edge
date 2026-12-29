@@ -82,14 +82,16 @@ mesh-mode topology see [`docs/mesh.md`](mesh.md).
   ([`handle_fallback` in `src/modes/node_agent.rs`](../src/modes/node_agent.rs)).
   With the deprecated `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, every start
   first runs `sh -c` commands that remove the host capture rules an earlier
-  release may have left behind (`remove_stale_fallback_host_rules`).
+  release may have left behind (`remove_stale_fallback_host_rules`). A start
+  that already fails while it parses its settings, up to and including
+  `NodeAgentConfig::from_env_config`, does not get that far and leaves them.
 - Optionally exposes a read-only admin listener for `/metrics` and `/health`
   (loopback-only by default — see [`docs/node_agent.md`](node_agent.md)).
 
 ### Direct-delivery exceptions in the enrolled-pod guard
 
-The IPv4 and IPv6 tc guards have two functional exceptions to the authenticated
-relay path. Neither exception proves a mesh identity or runs the relay's
+The IPv4 and IPv6 tc guards have three functional exceptions to the authenticated
+relay path. None of them proves a mesh identity or runs the relay's
 `mesh_authz` policy:
 
 - **DNS-shaped UDP replies:** source port 53 and destination port at least 32768
@@ -112,14 +114,33 @@ relay path. Neither exception proves a mesh identity or runs the relay's
   the trusted node-address set, keep probe endpoints narrowly scoped, and
   restrict who can deploy workloads or gain host-network access. An empty
   configured node-address set grants no such TCP exception.
+- **TCP connections older than the guard:** the guard checks only the first
+  packet of a TCP connection (SYN without ACK). It passes every later segment
+  whose TCP header it can read, from any source, because replies to connections
+  that the pod opened outside capture have to return. No new connection can be
+  opened this way, but one that was established before the guard was attached to
+  the pod can keep delivering directly to the application, without mesh mTLS and
+  `mesh_authz`, until it closes. Enrollment does not close it. IPv6 packets with
+  an extension header are dropped on such a connection too, and the optional
+  [ingress redirect](node_agent.md#inbound-tc-ingress-redirect-issue-3287)
+  steers or drops the packets in its scope before they reach the guard. The
+  exception concerns a pod that was already
+  running when it was enrolled (it was opted in later, or the node-agent was
+  installed on its node later), a pod that accepted a connection before the pod
+  watcher enrolled it, and, on kernels below 6.6, connections opened after a
+  graceful node-agent shutdown and before the pod is enrolled again. To end such
+  connections, restart the pod once the node-agent is ready. With the [CNI plugin](node_agent.md#cni-plugin-install-optional)
+  the replacement pod is enrolled before its containers start; without it, the
+  short time until the watcher enrolls the pod remains.
 
 These are current compatibility boundaries, not evidence that every packet to
 an enrolled pod passes the relay. Requiring relay proofs on these lanes would
-also reject ordinary DNS responses or kubelet probes; narrowing them needs a
+also reject ordinary DNS responses, kubelet probes, or replies to the pod's own
+connections; narrowing them needs a
 separate design and live coverage for those callers. The UDP relay's existing
 three-proof admission remains required on its own lanes. The implementing
-predicates are `dns_response_allowed`, `node_probe_port4_allowed`, and
-`node_probe_port6_allowed` in
+predicates are `dns_response_allowed`, `node_probe_port4_allowed`,
+`node_probe_port6_allowed`, and `tcp_initial_syn` in
 [`tc_inbound.rs`](../ebpf/ferrum-ebpf/src/tc_inbound.rs); probe-port collection is
 `pod_probe_ports_from_spec` in [`node_agent.rs`](../src/modes/node_agent.rs).
 
@@ -901,7 +922,7 @@ controls above limit blast radius as follows:
 | Forge mesh telemetry | Possible (the agent owns the pinned SOCK_OPS maps). Mesh proxy should treat node-agent telemetry as best-effort, not as authz input. |
 | Forge NodeWaypoint routing or source identity | Possible for anything that can write the pinned `orig_dst4`/`orig_dst6` maps (the node agent itself, or another process with `CAP_BPF` and access to `/sys/fs/bpf/ferrum/`). Those records carry each captured socket's original destination, source pod UID, and workload SPIFFE hash, and the NodeWaypoint proxy uses them to pick the destination and the source identity it authorizes. Treat these pins as security state, not telemetry. |
 | Pivot to API server | RBAC scopes to `get`/`list`/`watch` on `pods` and `nodes` only. Cannot create / patch / delete pods, cannot read secrets, cannot exec into pods. |
-| Persistence across restart | Per-pod enforcement deliberately outlives the container (GHSA-7q68-vc4h-r27x): each enrolled pod's cgroup capture hooks and host-veth direct-pod guard are pinned under `/sys/fs/bpf/ferrum/pods/<pod uid>/`, so a stopped, killed, or crash-looping node-agent leaves the pod captured and guarded (fail closed) instead of reachable in plaintext. Only a removal (pod deleted or un-meshed) unpins them; the next generation adopts and releases them as it re-enrolls each pod. The guard is pinnable only as a TCX link (kernel >= 6.6); below that it is detached on graceful shutdown as before. Node-level programs (SOCK_OPS, SK_SKB, the tc ingress redirect) are still detached when the container exits. Pinned maps also survive (under `/sys/fs/bpf/ferrum/`): the SOCK_OPS telemetry maps and the `orig_dst4`/`orig_dst6` routing and identity records (see "Forge NodeWaypoint routing or source identity" above); the agent unpins those on graceful shutdown ([`cleanup_all` in `src/ebpf/loader.rs`](../src/ebpf/loader.rs)). Because per-pod pins survive an uninstall too, un-mesh workloads before removing the node-agent (see [node_agent.md](node_agent.md#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x)). The agent installs no host iptables rules. Rules left by a release that did are removed at startup with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, not at shutdown. |
+| Persistence across restart | Per-pod enforcement deliberately outlives the container (GHSA-7q68-vc4h-r27x): each enrolled pod's cgroup capture hooks and host-veth direct-pod guard are pinned under `/sys/fs/bpf/ferrum/pods/<pod uid>/`, so a stopped, killed, or crash-looping node-agent leaves the pod captured and, in `node_waypoint` mode, guarded (fail closed) instead of reachable in plaintext. Only a removal (pod deleted or un-meshed) unpins them; the next generation adopts and releases them as it re-enrolls each pod. The guard is pinnable only as a TCX link (kernel >= 6.6); below that it is detached on graceful shutdown as before. Node-level programs (SOCK_OPS, SK_SKB, the tc ingress redirect) are still detached when the container exits. Pinned maps also survive (under `/sys/fs/bpf/ferrum/`): the SOCK_OPS telemetry maps and the `orig_dst4`/`orig_dst6` routing and identity records (see "Forge NodeWaypoint routing or source identity" above); the agent unpins those on graceful shutdown ([`cleanup_all` in `src/ebpf/loader.rs`](../src/ebpf/loader.rs)). Because per-pod pins survive an uninstall too, un-mesh workloads before removing the node-agent (see [node_agent.md](node_agent.md#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x)). The agent installs no host iptables rules. Rules left by a release that did are removed at startup with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, not at shutdown. |
 | Lateral movement to other nodes | hostNetwork is scoped to the local node; the watcher is `spec.nodeName`-scoped; ServiceAccount tokens are projected with short TTL. |
 
 Operators worried about compromised-node-agent scenarios should layer

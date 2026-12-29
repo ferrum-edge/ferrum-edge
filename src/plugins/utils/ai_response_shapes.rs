@@ -605,6 +605,13 @@ const RESPONSES_EVENT_FIELDS: &[(&str, ResponsesEventField)] = &[
     ("annotation", ResponsesEventField::Annotation),
 ];
 
+/// Whether [`visit_responses_event_fields`] reads the member `name`.
+pub fn is_responses_event_field(name: &str) -> bool {
+    RESPONSES_EVENT_FIELDS
+        .iter()
+        .any(|(field, _)| *field == name)
+}
+
 /// Visit every finished piece of output an OpenAI Responses API stream event
 /// carries, with the name of its member. A frame of another dialect has none.
 pub fn visit_responses_event_fields<'a>(

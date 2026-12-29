@@ -10708,6 +10708,8 @@ pub(crate) fn validate_plugin_config_definition(
     if !pc.enabled {
         return Ok(());
     }
+    crate::fips::policy::check_plugin_config(pc)
+        .map_err(|error| format!("FIPS policy: {error}"))?;
     plugins::validate_plugin_config_with_http_client(&pc.plugin_name, &pc.config, http_client)
 }
 

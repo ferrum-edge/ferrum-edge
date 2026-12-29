@@ -1412,6 +1412,9 @@ pub fn validate_mesh_ext_authz_providers(providers: &[MeshExtAuthzProvider]) -> 
 pub struct PrincipalMatch {
     /// Glob pattern over Istio source principals (`prod/ns/foo/sa/*`).
     /// Full `spiffe://...` patterns are also accepted for direct configs.
+    /// In every identity glob `*` is the only wildcard; `?`, `[`, and `]` are
+    /// refused. The globs of this struct also accept `**` only as a whole
+    /// `/`-separated segment, and refuse `***`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spiffe_id_pattern: Option<String>,
     /// Glob pattern over workload namespace.
@@ -1574,7 +1577,8 @@ impl<'de> Deserialize<'de> for ParsedCidr {
 #[serde(deny_unknown_fields)]
 pub struct SourceNegationMatch {
     /// Istio `notPrincipals` — globs over the source principal
-    /// (`<trust-domain>/ns/<namespace>/sa/<service-account>`). Full
+    /// (`<trust-domain>/ns/<namespace>/sa/<service-account>`). `?`, `[`, and
+    /// `]` are refused; repeated `*` are accepted anywhere. Full
     /// `spiffe://...` patterns are also accepted for direct configs. When any
     /// matches, the source fails. Non-empty + no peer ⇒ negative match
     /// succeeds, allowing `notPrincipals: ["*"]` to match anonymous traffic.
@@ -1622,9 +1626,12 @@ fn source_negation_is_empty(value: &SourceNegationMatch) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestMatch {
+    /// Method patterns: an exact method (ASCII case-insensitive), `*`, or the
+    /// case-sensitive `<prefix>*` and `*<suffix>`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<String>,
-    /// Glob path patterns.
+    /// Glob path patterns. `*` is the only wildcard. An Istio path template
+    /// (`{*}`, `{**}`) is refused; any other brace is literal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
     /// Glob host patterns.
@@ -1640,10 +1647,11 @@ pub struct RequestMatch {
     pub port_patterns: Vec<String>,
     /// Istio `notMethods` — conjunctive negative-match: when any value
     /// matches the request method, the rule fails. Empty means "no
-    /// negative filter".
+    /// negative filter". Same patterns as `methods`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_methods: Vec<String>,
     /// Istio `notPaths` — conjunctive negative-match for the request path.
+    /// Same patterns as `paths`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_paths: Vec<String>,
     /// Istio `notHosts` — conjunctive negative-match for the request host.
@@ -2021,9 +2029,11 @@ pub fn validate_mesh_condition(
                     }
                 }
                 // Istio validates port conditions with a strict numeric
-                // parse; a wildcard or non-numeric value can never match a
-                // port, which is fail-open for a DENY.
-                MeshConditionKeyKind::DestinationPort if value.parse::<u16>().is_err() => {
+                // parse: only a decimal port is accepted, and a wildcard,
+                // signed, or non-numeric value is refused.
+                MeshConditionKeyKind::DestinationPort
+                    if canonical_mesh_condition_port_value(value).is_none() =>
+                {
                     issues.push(MeshConditionIssue::value(
                         field,
                         index,
@@ -2217,26 +2227,47 @@ fn mesh_condition_sni_idna_to_ascii(name: &str) -> Result<String, &'static str> 
     }
 }
 
+/// Canonical spelling of one `destination.port` condition value, or `None` when
+/// the value is not a port.
+///
+/// The value is compared as a string with the connection's port in plain
+/// decimal, so leading zeros are dropped (`0443` is port 443). Only ASCII
+/// digits are accepted: Rust's integer parser also takes a leading `+`, which
+/// Istio refuses. A value over [`MAX_MESH_CONDITION_VALUE_LEN`] keeps its
+/// spelling, because some surfaces normalize before they validate the length.
+fn canonical_mesh_condition_port_value(value: &str) -> Option<String> {
+    if value.len() > MAX_MESH_CONDITION_VALUE_LEN
+        || !value.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    value.parse::<u16>().ok().map(|port| port.to_string())
+}
+
 /// Normalize one `when[]` entry's values at load so the request path compares
 /// them without re-normalizing.
 ///
 /// `connection.sni` values take their canonical spelling
 /// ([`canonical_mesh_condition_sni_value`]): one trailing dot stripped, ASCII
-/// lowercased, and a U-label converted to its A-label. A value with no
-/// canonical spelling is left as written for [`validate_mesh_condition`] to
-/// reject. Every other key is left as written. Idempotent. Runs on every
-/// surface that loads a policy: Kubernetes translation, file/native
-/// `MeshConfig` normalization, and `mesh_authz` construction.
+/// lowercased, and a U-label converted to its A-label. `destination.port`
+/// values take plain decimal ([`canonical_mesh_condition_port_value`]). A value
+/// with no canonical spelling is left as written for
+/// [`validate_mesh_condition`] to reject. Every other key is left as written.
+/// Idempotent. Runs on every surface that loads a policy: Kubernetes
+/// translation, file/native `MeshConfig` normalization, and `mesh_authz`
+/// construction.
 pub(crate) fn normalize_mesh_condition_values(condition: &mut ConditionMatch) {
-    if condition.key != CONDITION_CONNECTION_SNI {
-        return;
-    }
+    let canonicalize: fn(&str) -> Option<String> = match condition.key.as_str() {
+        CONDITION_CONNECTION_SNI => |value: &str| canonical_mesh_condition_sni_value(value).ok(),
+        CONDITION_DESTINATION_PORT => canonical_mesh_condition_port_value,
+        _ => return,
+    };
     for value in condition
         .values
         .iter_mut()
         .chain(condition.not_values.iter_mut())
     {
-        if let Ok(canonical) = canonical_mesh_condition_sni_value(value) {
+        if let Some(canonical) = canonicalize(value) {
             *value = canonical;
         }
     }
@@ -2602,6 +2633,10 @@ pub struct MeshJwtClaimHeader {
     /// Dot-path claim to publish.
     pub claim: String,
 }
+
+/// Top-level JWT claims whose string value `request.auth.claims[...]` reads as a
+/// space-delimited list. Istio always splits these two.
+pub(crate) const MESH_SPACE_DELIMITED_CLAIMS: [&str; 2] = ["permission", "scope"];
 
 /// Upper bound on `outputClaimToHeaders` entries per JWT rule accepted at the
 /// K8s-translation and native/file/xDS boundaries. Every entry costs one
@@ -5040,6 +5075,30 @@ pub struct MeshTrafficPolicyTls {
     /// `Upstream.backend_tls_verify_server_cert = false`.
     #[serde(default = "default_insecure_skip_verify")]
     pub insecure_skip_verify: bool,
+}
+
+impl MeshTrafficPolicyTls {
+    /// The client TLS of a DestinationRule the Kubernetes translator refused:
+    /// the DestinationRule apply closes every destination such a rule governs.
+    ///
+    /// A data plane that does not know the reserved name
+    /// ([`REFUSED_CLIENT_TLS_SERVER_NAME`]) verifies the server against it.
+    pub(crate) fn refused() -> Self {
+        Self {
+            subject_alt_names: vec![REFUSED_CLIENT_TLS_SERVER_NAME.to_string()],
+            ..Self::default()
+        }
+    }
+
+    /// Whether the reserved name is the only `subject_alt_names` entry, as in the
+    /// block [`Self::refused`] builds. An author's rule with that list counts as
+    /// refused too.
+    pub(crate) fn is_refused(&self) -> bool {
+        matches!(
+            self.subject_alt_names.as_slice(),
+            [name] if name == REFUSED_CLIENT_TLS_SERVER_NAME
+        )
+    }
 }
 
 fn default_insecure_skip_verify() -> bool {
@@ -8134,6 +8193,10 @@ pub(crate) const VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST: &str = "ferrum-redire
 /// Placeholder port paired with [`VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST`].
 pub(crate) const VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT: u16 = 65535;
 
+/// Reserved server name: the only `subject_alt_names` entry of
+/// [`MeshTrafficPolicyTls::refused`].
+pub(crate) const REFUSED_CLIENT_TLS_SERVER_NAME: &str = "ferrum-refused-client-tls.invalid";
+
 /// Prefix of the `mesh.virtual_service_http_routes` binding name a GAMMA route
 /// group writes (`gamma_<service namespace>_<service>`). Kubernetes names never
 /// contain `_`, so it never collides with a VirtualService binding.
@@ -9451,14 +9514,47 @@ fn validate_mesh_policy_target_refs_scope(
     }
 }
 
+/// What [`validate_mesh_rule_request_matchers`] tells an operator whose identity
+/// glob it refuses.
+const IDENTITY_GLOB_GRAMMAR: &str = "`*` is the only wildcard; `?`, `[`, and `]` are not supported";
+
+/// Whether a source identity glob uses `?`, `[`, or `]`.
+///
+/// `*` is the only wildcard, and none of these three can occur in a SPIFFE ID, a
+/// namespace, or a trust domain, so a glob that contains one is refused.
+fn has_unsupported_identity_glob(pattern: &str) -> bool {
+    pattern.contains(['?', '[', ']'])
+}
+
+/// Whether a `to.methods` / `to.not_methods` value is an exact method, `*`,
+/// `<prefix>*`, or `*<suffix>`. The literal part has to be an HTTP method token,
+/// or no request method matches it.
+pub(crate) fn is_valid_request_match_method_pattern(pattern: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    let literal = pattern
+        .strip_prefix('*')
+        .or_else(|| pattern.strip_suffix('*'))
+        .unwrap_or(pattern);
+    // A `*` is a token character, but only one at either end is a wildcard.
+    !literal.contains('*') && crate::plugins::mesh_route_dispatch::is_method_token(literal)
+}
+
+/// Whether a path pattern contains an Istio path template operator.
+fn has_path_template(pattern: &str) -> bool {
+    pattern.contains("{*}") || pattern.contains("{**}")
+}
+
 /// Per-rule `from` / `to` matcher validation shared by the native mesh-config
 /// boundary ([`MeshConfig::validate`]) and the `mesh_authz` plugin's own
 /// construction gate ([`validate_mesh_policy_request_matchers`]).
 ///
-/// Every refusal here is a matcher that can never match a real request (an
-/// empty `from[{}]` / `to[{}]` entry, a `to.headers` pseudo-header, an invalid
-/// host pattern, an impossible port pattern). For a DENY rule that is fail-open,
-/// so the rule is refused at admission instead of being published inert.
+/// Every refusal here is a matcher that Ferrum cannot apply as written: an
+/// empty `from[{}]` / `to[{}]` entry, an identity glob with an unsupported
+/// wildcard, an invalid method pattern, a path template, a `to.headers`
+/// pseudo-header, an invalid host pattern, or an impossible port pattern. The
+/// rule is refused at admission, whatever the action of its policy.
 fn validate_mesh_rule_request_matchers(
     policy_name: &str,
     i: usize,
@@ -9478,32 +9574,37 @@ fn validate_mesh_rule_request_matchers(
                 policy_name, i, j
             ));
         }
-        if let Some(pat) = principal.spiffe_id_pattern.as_ref()
-            && glob::Pattern::new(pat).is_err()
-        {
-            errors.push(format!(
-                "MeshPolicy {:?}.rules[{}].from[{}].spiffe_id_pattern \
-                 {:?} is not a valid glob",
-                policy_name, i, j, pat
-            ));
+        for (field, pattern) in [
+            ("spiffe_id_pattern", &principal.spiffe_id_pattern),
+            ("namespace_pattern", &principal.namespace_pattern),
+            ("trust_domain_pattern", &principal.trust_domain_pattern),
+        ] {
+            if let Some(pat) = pattern
+                && (has_unsupported_identity_glob(pat) || glob::Pattern::new(pat).is_err())
+            {
+                errors.push(format!(
+                    "MeshPolicy {policy_name:?}.rules[{i}].from[{j}].{field} \
+                     {pat:?} is not a valid glob ({IDENTITY_GLOB_GRAMMAR})"
+                ));
+            }
         }
-        if let Some(pat) = principal.namespace_pattern.as_ref()
-            && glob::Pattern::new(pat).is_err()
-        {
-            errors.push(format!(
-                "MeshPolicy {:?}.rules[{}].from[{}].namespace_pattern \
-                 {:?} is not a valid glob",
-                policy_name, i, j, pat
-            ));
-        }
-        if let Some(pat) = principal.trust_domain_pattern.as_ref()
-            && glob::Pattern::new(pat).is_err()
-        {
-            errors.push(format!(
-                "MeshPolicy {:?}.rules[{}].from[{}].trust_domain_pattern \
-                 {:?} is not a valid glob",
-                policy_name, i, j, pat
-            ));
+    }
+    let negation = &rule.source_negation;
+    for (field, patterns) in [
+        ("not_spiffe_id_patterns", &negation.not_spiffe_id_patterns),
+        ("not_namespace_patterns", &negation.not_namespace_patterns),
+        (
+            "not_trust_domain_patterns",
+            &negation.not_trust_domain_patterns,
+        ),
+    ] {
+        for (j, pat) in patterns.iter().enumerate() {
+            if has_unsupported_identity_glob(pat) {
+                errors.push(format!(
+                    "MeshPolicy {policy_name:?}.rules[{i}].source_negation.{field}[{j}] \
+                     {pat:?} is not a valid glob ({IDENTITY_GLOB_GRAMMAR})"
+                ));
+            }
         }
     }
     for (j, request) in rule.to.iter().enumerate() {
@@ -9524,6 +9625,33 @@ fn validate_mesh_rule_request_matchers(
                  counterparts must be non-empty",
                 policy_name, i, j
             ));
+        }
+        for (field, patterns) in [
+            ("methods", &request.methods),
+            ("not_methods", &request.not_methods),
+        ] {
+            for (k, pattern) in patterns.iter().enumerate() {
+                if !is_valid_request_match_method_pattern(pattern) {
+                    errors.push(format!(
+                        "MeshPolicy {policy_name:?}.rules[{i}].to[{j}].{field}[{k}] \
+                         {pattern:?} is not a valid method pattern \
+                         (expected a method, `*`, `<prefix>*`, or `*<suffix>`)"
+                    ));
+                }
+            }
+        }
+        // Path templates are not supported. Any other brace is an ordinary path
+        // character.
+        for (field, patterns) in [("paths", &request.paths), ("not_paths", &request.not_paths)] {
+            for (k, pattern) in patterns.iter().enumerate() {
+                if has_path_template(pattern) {
+                    errors.push(format!(
+                        "MeshPolicy {policy_name:?}.rules[{i}].to[{j}].{field}[{k}] \
+                         {pattern:?} is not a valid path pattern \
+                         (path templates are not supported)"
+                    ));
+                }
+            }
         }
         for header in request.headers.keys() {
             if MESH_AUTHZ_PSEUDO_HEADERS
@@ -10789,7 +10917,7 @@ fn port_suffix_pattern_is_admissible(suffix: &str) -> bool {
 ///   - empty / `@`-bearing values
 ///   - `host:abc` / `host:` (port is neither digits nor `*`)
 ///   - multiple `:` outside an IPv6 bracket
-fn is_valid_request_match_host_pattern(pattern: &str) -> bool {
+pub(crate) fn is_valid_request_match_host_pattern(pattern: &str) -> bool {
     let pattern = pattern.trim();
     if pattern.is_empty() || pattern.contains('@') {
         return false;

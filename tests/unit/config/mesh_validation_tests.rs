@@ -478,6 +478,133 @@ fn mesh_policy_glob_pattern_must_be_valid() {
     );
 }
 
+/// `*` is the only wildcard of an identity glob. A SPIFFE ID, a namespace, and
+/// a trust domain cannot contain `?`, `[`, or `]`, so a glob that uses one is
+/// refused in every field.
+#[test]
+fn mesh_policy_refuses_identity_globs_with_unsupported_wildcards() {
+    type SetPattern = fn(&mut MeshRule, String);
+    let fields: [(&str, SetPattern); 6] = [
+        ("from[0].spiffe_id_pattern", |rule, pattern| {
+            rule.from[0].spiffe_id_pattern = Some(pattern)
+        }),
+        ("from[0].namespace_pattern", |rule, pattern| {
+            rule.from[0].namespace_pattern = Some(pattern)
+        }),
+        ("from[0].trust_domain_pattern", |rule, pattern| {
+            rule.from[0].trust_domain_pattern = Some(pattern)
+        }),
+        (
+            "source_negation.not_spiffe_id_patterns[0]",
+            |rule, pattern| rule.source_negation.not_spiffe_id_patterns = vec![pattern],
+        ),
+        (
+            "source_negation.not_namespace_patterns[0]",
+            |rule, pattern| rule.source_negation.not_namespace_patterns = vec![pattern],
+        ),
+        (
+            "source_negation.not_trust_domain_patterns[0]",
+            |rule, pattern| rule.source_negation.not_trust_domain_patterns = vec![pattern],
+        ),
+    ];
+    for (field, set) in fields {
+        let errors_for = |pattern: &str| {
+            let mut policy = policy_with_request_match(RequestMatch {
+                methods: vec!["GET".into()],
+                ..RequestMatch::default()
+            });
+            set(&mut policy.rules[0], pattern.to_string());
+            validate_mesh_config(&[], &[], &[policy], &[], &[], &[], None)
+        };
+        for refused in ["api-?", "[ab]*", "team]"] {
+            let errors = errors_for(refused);
+            assert!(
+                errors.iter().any(|e| {
+                    e.contains(&format!("rules[0].{field}"))
+                        && e.contains("is not a valid glob")
+                        && e.contains("`*` is the only wildcard")
+                }),
+                "{field} must refuse {refused:?}, got: {errors:?}"
+            );
+        }
+        for accepted in ["*", "api-*", "*-api", "a*b", "team.prod_1"] {
+            assert_eq!(
+                errors_for(accepted),
+                Vec::<String>::new(),
+                "{field} must accept {accepted:?}"
+            );
+        }
+    }
+}
+
+/// A method is matched exactly, by `*`, by one trailing `*`, or by one leading
+/// `*`. The text beside the `*` has to be an HTTP method token.
+#[test]
+fn mesh_policy_refuses_method_patterns_that_never_match() {
+    let errors_for = |field: &str, pattern: &str| {
+        let mut request = RequestMatch::default();
+        match field {
+            "methods" => request.methods = vec![pattern.to_string()],
+            _ => request.not_methods = vec![pattern.to_string()],
+        }
+        let policy = policy_with_request_match(request);
+        validate_mesh_config(&[], &[], &[policy], &[], &[], &[], None)
+    };
+    for field in ["methods", "not_methods"] {
+        for refused in ["", "P*T", "*OS*", "**", "GET POST", "P *", "* ET"] {
+            let errors = errors_for(field, refused);
+            assert!(
+                errors.iter().any(|e| {
+                    e.contains(&format!("rules[0].to[0].{field}[0]"))
+                        && e.contains("is not a valid method pattern")
+                }),
+                "{field} must refuse {refused:?}, got: {errors:?}"
+            );
+        }
+        for accepted in ["GET", "*", "P*", "*ET", "M-SEARCH", "get"] {
+            assert_eq!(
+                errors_for(field, accepted),
+                Vec::<String>::new(),
+                "{field} must accept {accepted:?}"
+            );
+        }
+    }
+}
+
+/// Ferrum has no path templates, so it refuses Istio's `{*}` and `{**}`. Any
+/// other brace in a native policy is an ordinary path character.
+#[test]
+fn mesh_policy_refuses_path_templates_and_keeps_literal_braces() {
+    let errors_for = |field: &str, pattern: &str| {
+        let mut request = RequestMatch::default();
+        match field {
+            "paths" => request.paths = vec![pattern.to_string()],
+            _ => request.not_paths = vec![pattern.to_string()],
+        }
+        let policy = policy_with_request_match(request);
+        validate_mesh_config(&[], &[], &[policy], &[], &[], &[], None)
+    };
+    for field in ["paths", "not_paths"] {
+        for refused in ["/tenants/{*}/admin", "/files/{**}"] {
+            let errors = errors_for(field, refused);
+            assert!(
+                errors.iter().any(|e| {
+                    e.contains(&format!("rules[0].to[0].{field}[0]"))
+                        && e.contains("is not a valid path pattern")
+                }),
+                "{field} must refuse {refused:?}, got: {errors:?}"
+            );
+        }
+        for accepted in ["/tenants/*/admin", "*/admin", "/api", "/a{b", "/users/{id}"] {
+            assert_eq!(
+                errors_for(field, accepted),
+                Vec::<String>::new(),
+                "{field} must accept {accepted:?}"
+            );
+        }
+    }
+}
+
 fn policy_with_request_match(request: RequestMatch) -> MeshPolicy {
     MeshPolicy {
         name: "p".into(),
@@ -4118,27 +4245,49 @@ fn mesh_policy_validates_destination_ip_when_condition_cidrs() {
 }
 
 /// Istio validates `destination.port` conditions with a strict numeric parse.
-/// A non-numeric or out-of-range value could never match a port, which is
-/// fail-open for a DENY.
+/// A signed, non-numeric, or out-of-range value is refused.
 #[test]
 fn mesh_policy_rejects_non_numeric_destination_port_when_condition() {
-    for value in ["http", "70000", "8*"] {
-        let mut policy = policy_with_request_match(RequestMatch {
-            methods: vec!["GET".into()],
-            ..RequestMatch::default()
-        });
-        policy.rules[0].when.push(ConditionMatch {
-            key: "destination.port".into(),
-            values: vec![value.into()],
-            not_values: Vec::new(),
-        });
-        let errors = validate_mesh_config(&[], &[], &[policy], &[], &[], &[], None);
-        assert!(
-            errors.iter().any(|e| {
-                e.contains("rules[0].when[0].values[0]")
-                    && e.contains("must be a numeric port in 0..=65535")
-            }),
-            "expected a numeric-port diagnostic for '{value}', got: {errors:?}"
+    for value in ["http", "70000", "8*", "+443", "-443", " 443"] {
+        for direction in ["values", "not_values"] {
+            let errors = errors_for_condition("destination.port", direction, value);
+            assert!(
+                errors.iter().any(|e| {
+                    e.contains(&format!("rules[0].when[0].{direction}[0]"))
+                        && e.contains("must be a numeric port in 0..=65535")
+                }),
+                "expected a numeric-port diagnostic on {direction} for '{value}', got: {errors:?}"
+            );
+        }
+    }
+}
+
+/// The request path compares `destination.port` values as text, so a value is
+/// spelled in plain decimal at load.
+#[test]
+fn mesh_config_normalization_spells_destination_port_values_in_plain_decimal() {
+    let mut policy = policy_with_request_match(RequestMatch {
+        methods: vec!["GET".into()],
+        ..RequestMatch::default()
+    });
+    policy.rules[0].when.push(ConditionMatch {
+        key: "destination.port".into(),
+        values: vec!["0443".into(), "00080".into(), "8443".into()],
+        not_values: vec!["000".into(), "+443".into()],
+    });
+    let mut mesh = MeshConfig {
+        mesh_policies: vec![policy],
+        ..MeshConfig::default()
+    };
+
+    for _ in 0..2 {
+        mesh.normalize();
+        let condition = &mesh.mesh_policies[0].rules[0].when[0];
+        assert_eq!(condition.values, vec!["443", "80", "8443"]);
+        assert_eq!(
+            condition.not_values,
+            vec!["0", "+443"],
+            "a value that is not a port stays as written for validation to reject"
         );
     }
 }
@@ -4267,6 +4416,44 @@ fn errors_for_condition(key: &str, direction: &str, value: &str) -> Vec<String> 
         },
     });
     validate_mesh_config(&[], &[], &[policy], &[], &[], &[], None)
+}
+
+/// A file is normalized before it is validated, so a port value over the length
+/// limit keeps its spelling and is refused.
+#[test]
+fn mesh_file_loading_bounds_the_length_of_destination_port_values() {
+    use ferrum_edge::modes::mesh::config_consumer::file_source::normalized_mesh_gateway_config;
+
+    let load = |values: Vec<String>, not_values: Vec<String>| {
+        let mut policy = policy_with_request_match(RequestMatch {
+            methods: vec!["GET".into()],
+            ..RequestMatch::default()
+        });
+        policy.rules[0].when.push(ConditionMatch {
+            key: "destination.port".into(),
+            values,
+            not_values,
+        });
+        normalized_mesh_gateway_config(Box::new(MeshConfig {
+            mesh_policies: vec![policy],
+            ..MeshConfig::default()
+        }))
+        .err()
+        .map(|error| error.to_string())
+    };
+    let port = |zeros: usize| vec![format!("{}443", "0".repeat(zeros))];
+
+    assert_eq!(load(port(509), port(509)), None, "512 bytes are accepted");
+    for (error, field) in [
+        (load(port(510), Vec::new()), "when[0].values[0]"),
+        (load(Vec::new(), port(510)), "when[0].not_values[0]"),
+    ] {
+        let error = error.unwrap_or_else(|| panic!("{field}: 513 bytes must be refused"));
+        assert!(
+            error.contains(field) && error.contains("must be at most 512 UTF-8 bytes"),
+            "{field}: got {error}"
+        );
+    }
 }
 
 /// Istio's stricter `CheckServiceAccount` bounds (16 entries, 320 bytes) apply

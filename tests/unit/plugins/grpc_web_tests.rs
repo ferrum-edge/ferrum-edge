@@ -1421,6 +1421,7 @@ fn split_request_trailer_frame_rejects_proxy_owned_forwarding_identity() {
         ("x-forwarded-for", b"x-forwarded-for: 203.0.113.9\r\n"),
         ("x-forwarded-proto", b"x-forwarded-proto: https\r\n"),
         ("x-forwarded-host", b"x-forwarded-host: evil.example\r\n"),
+        ("x-forwarded-port", b"x-forwarded-port: 8443\r\n"),
         ("forwarded", b"forwarded: for=203.0.113.9\r\n"),
         ("x-real-ip", b"x-real-ip: 203.0.113.9\r\n"),
         (

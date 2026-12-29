@@ -360,7 +360,8 @@ Functional coverage (a real gateway presenting a client certificate) lives in
 TCP and WebSocket logging-sink CA failures name `FERRUM_TLS_CA_BUNDLE_PATH`
 and distinguish material-source classes such as `io`, `invalid_source` and
 `oversized`. UDP logging identifies `dtls_cert_path`, `dtls_key_path` or
-`dtls_ca_cert_path`; DTLS key mismatch (`key_mismatch`) and unsupported key
+`dtls_ca_cert_path`, or `FERRUM_TLS_CA_BUNDLE_PATH` when `dtls_ca_cert_path` is
+unset; DTLS key mismatch (`key_mismatch`) and unsupported key
 algorithm (`unsupported_key`, requiring ECDSA P-256 or P-384) have separate
 diagnostics. Malformed certificate and CA bundles retain one-based record
 numbers, including failures after a valid first record. Rendered diagnostics

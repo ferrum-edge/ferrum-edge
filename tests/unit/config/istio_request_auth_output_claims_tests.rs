@@ -208,6 +208,61 @@ fn recognized_but_unenforced_jwt_rule_fields_still_translate() {
     assert_eq!(mesh.request_authentications[0].jwt_rules.len(), 1);
 }
 
+fn translate_with_jwt_rule_field(field: &str, value: Value) -> Result<MeshConfig, String> {
+    let mut rule = json!({
+        "issuer": "https://issuer.example.com",
+        "jwksUri": "https://issuer.example.com/jwks",
+    });
+    rule[field] = value;
+    translate_in(
+        "default",
+        &[request_authentication(
+            "default",
+            json!({"jwtRules": [rule]}),
+        )],
+    )
+}
+
+/// `scope` and `permission` are always split on spaces, so naming them changes
+/// nothing. No other claim is split, so naming one refuses the resource.
+#[test]
+fn space_delimited_claims_accept_only_the_claims_that_are_split() {
+    for accepted in [json!([]), json!(["scope"]), json!(["permission", "scope"])] {
+        let mesh = translate_with_jwt_rule_field("spaceDelimitedClaims", accepted.clone())
+            .unwrap_or_else(|error| panic!("{accepted} must be accepted: {error}"));
+        assert_eq!(mesh.request_authentications[0].jwt_rules.len(), 1);
+    }
+    for (refused, path) in [
+        (json!(["scope", "roles"]), "spaceDelimitedClaims[1]"),
+        (json!(["provider.login.scope"]), "spaceDelimitedClaims[0]"),
+        (json!("scope"), "spaceDelimitedClaims must be an array"),
+    ] {
+        let error = translate_with_jwt_rule_field("spaceDelimitedClaims", refused.clone())
+            .expect_err("a claim that is not split must fail closed");
+        assert!(error.contains(path), "{refused}: got {error}");
+    }
+}
+
+/// Ferrum implements `OPTIONAL`. `PERMISSIVE` is looser, so it is accepted and
+/// reported as deferred. `REQUIRED` is stricter, so it is refused.
+#[test]
+fn jwt_rule_presence_refuses_what_is_stricter_than_optional() {
+    for accepted in ["OPTIONAL", "PERMISSIVE"] {
+        let mesh = translate_with_jwt_rule_field("presence", json!(accepted))
+            .unwrap_or_else(|error| panic!("{accepted} must be accepted: {error}"));
+        assert_eq!(mesh.request_authentications[0].jwt_rules.len(), 1);
+    }
+    for refused in [json!("REQUIRED"), json!("SOMETHING_NEW"), json!(1)] {
+        let error = translate_with_jwt_rule_field("presence", refused.clone())
+            .expect_err("an unsupported presence must fail closed");
+        assert!(
+            error.contains("jwtRules[].presence supports only")
+                && error.contains("notRequestPrincipals"),
+            "{refused}: got {error}"
+        );
+    }
+}
+
 // ── #4305 targetRefs must not widen ───────────────────────────────────────
 
 #[test]

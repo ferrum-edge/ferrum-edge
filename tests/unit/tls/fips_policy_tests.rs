@@ -896,6 +896,45 @@ fn gateway_policy_rejects_non_approved_jwt_algorithms() {
 }
 
 #[test]
+fn a_value_that_is_no_jws_algorithm_name_is_left_to_the_plugin() {
+    let verdict = |algorithm: &str| {
+        policy::check_plugin_config_enforced(&plugin("jwt_auth", json!({ "algorithm": algorithm })))
+    };
+
+    // A two-, three- and four-byte character at every offset of a value that is
+    // otherwise spelled like an algorithm name, from 2 to 12 bytes long.
+    for wide in ["\u{e9}", "\u{20ac}", "\u{1f600}"] {
+        for before in 0..=4 {
+            for after in 0..=4 {
+                let value = format!("{}{wide}{}", &"HS25"[..before], &"2560"[..after]);
+                verdict(&value).unwrap_or_else(|error| panic!("{value:?}: {error}"));
+            }
+        }
+    }
+    for value in [
+        "H",
+        "HS",
+        "HS25",
+        "HS2560",
+        "HSabc",
+        "XS256",
+        "EdDSA2",
+        "nonesuch",
+        "hmac-sha256",
+    ] {
+        verdict(value).unwrap_or_else(|error| panic!("{value:?}: {error}"));
+    }
+
+    for value in ["HS256", "hs256", " RS384 "] {
+        verdict(value).unwrap_or_else(|error| panic!("{value:?} is approved: {error}"));
+    }
+    for value in ["NoNe", "eddsa", "hs999", "RS000", "ps123", "Es512"] {
+        let error = verdict(value).expect_err("an algorithm name outside the approved set");
+        assert!(error.contains(&value.to_ascii_uppercase()), "{error}");
+    }
+}
+
+#[test]
 fn shared_jwt_algorithm_policy_covers_external_admission_surfaces() {
     for algorithm in ["HS256", "RS384", "PS512", "ES256"] {
         assert!(policy::is_approved_jwt_algorithm(algorithm), "{algorithm}");

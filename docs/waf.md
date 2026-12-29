@@ -423,9 +423,10 @@ separators; that contract is not applied to query payload. Each value is
 scanned as the percent-decoded form plus the same bounded layered variants,
 so stacked percent / HTML-entity / unicode encodings cannot evade query
 rules (including PATHTRAV/LFI canonical mirrors and the level-1 SSRF-Q
-mirrors). At most three decode rounds are applied; deeper stacks are not
-fully reduced and are flagged as `encoding_evasion` on the raw URL/body
-rather than being decoded indefinitely. Decoding is inspection-only: the
+mirrors). At most three decode rounds are applied. A parameter name or value
+stacked deeper is not fully reduced and is flagged as `encoding_evasion`
+(`FE-ENCODING-001`) rather than being decoded indefinitely, for every
+encoding the residual signal below covers. Decoding is inspection-only: the
 original query bytes are forwarded unchanged.
 
 Cookie values are scanned **both** as sent and as decoded. Frameworks disagree
@@ -450,8 +451,9 @@ extra crumb. As with queries, decoding is inspection-only.
 The layered decode runs a bounded number of rounds (a cost guard against
 decompression-style blowups), so double- and triple-stacked encodings are fully
 reduced but a payload stacked deeper than the cap is not. Rather than silently
-forwarding such a body, the WAF raises the `encoding_evasion` signal
-(`FE-ENCODING-001`) for it — the same rule that flags URL double-encoding. The
+forwarding such a body or query parameter, the WAF raises the
+`encoding_evasion` signal (`FE-ENCODING-001`) for it — the same rule that flags
+URL double-encoding. Cookie values do not raise it. The
 signal fires when the value still holds a percent (`%XX`, `%uXXXX`) or HTML
 entity layer after the cap, or, behind a backslash run of any length, a
 `\uXXXX` / `\u{...}` escape of any ASCII character (letters included) or a
@@ -512,14 +514,16 @@ this target, so select the header in the pattern, or skip headers with
 | The start of a value with `regex` | `"pattern": "^server: nginx/1\\.18\\."` |
 | A false positive with `fp_filters` | `"fp_filters": ["^x-powered-by: Express/"]` |
 
-The `path` of a `body_json_path` rule is a list of segments separated by `.`. A
-segment that is a number selects that element of an array, counted from 0. Every
-other segment is an exact, case-sensitive member name. `messages.0.content`
-selects the content of the first message. There is no root symbol, no wildcard,
-no bracket notation, and no escape for a dot inside a member name: a path such
-as `$.messages[*].content` loads without an error, but looks for a member called
-`$`. To cover every element of an array, select the array itself (`messages`);
-it is matched against its compact JSON, as described below.
+The `path` of a `body_json_path` target is a list of segments separated by dots,
+read from the document root (`user.bio`). A segment names an object member,
+compared exactly and case-sensitively. A segment that is a number selects the
+array element at that zero-based index (`messages.0.content` is the content of
+the first message) and, when the value is an object instead, the member of that
+name (`{"items":{"0":…}}`). An empty segment is refused. There is no root symbol,
+no wildcard, no bracket notation, and no escape for a dot inside a member name: a
+path such as `$.messages[*].content` loads without an error, but looks for a
+member called `$`. To cover every element of an array, select the array itself
+(`messages`); it is matched against its compact JSON, as described below.
 
 A `body_json_path` rule parses every reading of the body the WAF inspects: the
 raw bytes (a leading UTF-8 byte-order mark is skipped) and each UTF-16 / UTF-32
@@ -1450,10 +1454,10 @@ where the residual risk matters:
   bounds cost without affecting normal leak detection; treat it as a known gap
   only against deliberately crafted padding. The cap is the
   `MAX_LUHN_DIGIT_RUN_SCAN` constant in `src/plugins/waf/scan.rs`.
-- **Layered body decode** peels a bounded number of stacked encoding rounds (see
+- **Layered decode** peels a bounded number of stacked encoding rounds (see
   *Decode / normalization*). Encodings stacked deeper than the cap are not
-  decoded to their literal payload, but the body is flagged with the
-  `encoding_evasion` signal instead of passing silently.
+  decoded to their literal payload, but the body or query parameter is flagged
+  with the `encoding_evasion` signal instead of passing silently.
 
 ## WebSocket message inspection
 

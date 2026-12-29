@@ -20,6 +20,7 @@ use ferrum_edge::config::db_backend::namespaced_runtime_key;
 use ferrum_edge::config::types::{GatewayConfig, UPSTREAM_TARGET_SERVICE_NAME_TAG};
 use ferrum_edge::config_sources::k8s::{
     K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
+    translate_k8s_objects_collecting_skips,
 };
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::modes::mesh::config::{
@@ -107,18 +108,22 @@ fn guarded_split_spec() -> serde_json::Value {
     spec
 }
 
+fn translation_options() -> K8sTranslationOptions {
+    K8sTranslationOptions::new(
+        DEFAULT_NAMESPACE.to_string(),
+        TrustDomain::new("cluster.local").expect("trust domain"),
+    )
+}
+
 /// Translate `objects`, then add the mesh inventory the routes reach and a
 /// destination policy that admits only `TRUSTED` to `app=reviews`.
 pub(super) fn translated_config(objects: &[K8sObject]) -> GatewayConfig {
-    let translated = translate_k8s_objects(
-        objects,
-        K8sTranslationOptions::new(
-            DEFAULT_NAMESPACE.to_string(),
-            TrustDomain::new("cluster.local").expect("trust domain"),
-        ),
-    )
-    .expect("VirtualService translates");
-    let mut config = translated.config;
+    let translated =
+        translate_k8s_objects(objects, translation_options()).expect("VirtualService translates");
+    with_mesh_inventory(translated.config)
+}
+
+fn with_mesh_inventory(mut config: GatewayConfig) -> GatewayConfig {
     let reviews = workload_for(
         "reviews",
         DEFAULT_NAMESPACE,
@@ -917,6 +922,105 @@ fn a_carried_route_answers_every_spelling_of_its_service_host() {
             }
         }
     }
+}
+
+/// The hosts of a VirtualService refused for an unsupported `http[]` action are
+/// closed on the data planes that would have carried its routes. The route that
+/// answers with 500 takes the place of the plain Service route under every
+/// spelling of the host, and a wildcard DestinationRule does not drop it.
+#[tokio::test]
+async fn the_hosts_of_a_refused_virtual_service_are_closed_in_the_mesh() {
+    let mut spec = direct_route(json!(["reviews.default.svc.cluster.local"]));
+    let routed = spec["http"][0].clone();
+    spec["http"] = json!([
+        {"match": [{"uri": {"prefix": "/blocked"}}], "directResponse": {"status": 403}},
+        routed
+    ]);
+    let refused = virtual_service("closed", spec);
+    for objects in [
+        vec![refused.clone()],
+        vec![
+            refused.clone(),
+            destination_rule("wildcard", "*", "ROUND_ROBIN"),
+        ],
+    ] {
+        let (translation, skipped) =
+            translate_k8s_objects_collecting_skips(&objects, translation_options())
+                .expect("the snapshot translates without the refused object");
+        assert_eq!(skipped.len(), 1);
+        let config = with_mesh_inventory(translation.config);
+        for runtime in [sidecar_runtime(), node_waypoint_runtime()] {
+            let topology = runtime.topology;
+            let slice = MeshSlice::from_gateway_config(&config, runtime.mesh_slice_request());
+            let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+                .expect("slice materializes");
+            prepared
+                .validate_unique_listen_paths()
+                .expect("no listen-path conflict reaches the generation");
+
+            let routes = carried_route_proxies(&prepared);
+            assert_eq!(routes.len(), 1, "{topology:?}: one route closes the host");
+            let closed = routes[0];
+            for authority in ["reviews", "reviews.default.svc.cluster.local"] {
+                for path in ["/", "/blocked/below", "/other"] {
+                    assert_eq!(
+                        routed_proxy_id(
+                            &prepared,
+                            authority,
+                            path,
+                            Some(MeshTrafficDirection::Outbound)
+                        )
+                        .as_deref(),
+                        Some(closed.id.as_str()),
+                        "{topology:?}: {authority}{path}"
+                    );
+                }
+            }
+            let termination = prepared
+                .plugin_configs
+                .iter()
+                .find(|plugin| plugin.id == closed.plugins[0].plugin_config_id)
+                .expect("the route's plugin is carried");
+            let plugin = create_plugin(&termination.plugin_name, &termination.config)
+                .expect("termination config constructs")
+                .expect("built-in plugin");
+            let mut ctx =
+                RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), "/".to_string());
+            assert!(
+                matches!(
+                    plugin.on_request_received(&mut ctx).await,
+                    PluginResult::RejectBinary {
+                        status_code: 500,
+                        ..
+                    }
+                ),
+                "{topology:?}"
+            );
+        }
+    }
+}
+
+/// A route that names no backend and is refused by an unconditional 404 never
+/// dials its placeholder, so a wildcard DestinationRule does not drop it.
+#[test]
+fn a_carried_redirect_refused_by_request_termination_is_kept() {
+    let config = translated_config(&[
+        virtual_service(
+            "moved",
+            json!({
+                "hosts": ["reviews.default.svc.cluster.local"],
+                "http": [{
+                    "match": [{"uri": {"prefix": "/legacy"}, "withoutHeaders": {}}],
+                    "redirect": {"uri": "/current"}
+                }]
+            }),
+        ),
+        destination_rule("wildcard", "*", "ROUND_ROBIN"),
+    ]);
+    let prepared = prepared_sidecar(&config, &sidecar_runtime());
+    let routes = carried_route_proxies(&prepared);
+    assert_eq!(routes.len(), 1);
+    assert_eq!(routes[0].listen_path.as_deref(), Some("/legacy"));
 }
 
 /// Review finding dsf F4 (round 2): a malformed or empty `spec.gateways` never
@@ -2940,6 +3044,9 @@ fn every_non_translator_route_plugin_body_rejects_the_slice() {
         }),
         ("request_termination", "non-refusing status", |body| {
             body["status_code"] = json!(200);
+        }),
+        ("request_termination", "status of another refusal", |body| {
+            body["status_code"] = json!(500);
         }),
         ("request_transformer", "static rules", |body| {
             body["rules"] =

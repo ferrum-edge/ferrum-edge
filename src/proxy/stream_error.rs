@@ -85,7 +85,7 @@ pub enum StreamSetupKind {
     /// via the shared all-unhealthy fallback (`docs/load_balancing.md`); that
     /// degraded dial is a later connect failure, not this kind.
     NoHealthyTargets,
-    /// Per-proxy circuit breaker is open — the failure rate against the
+    /// The circuit breaker is open — the failure rate against the
     /// upstream exceeded the configured threshold and new connection
     /// attempts are short-circuited until the cooldown window elapses.
     /// Backend-side: the gateway is shedding traffic away from a known-bad

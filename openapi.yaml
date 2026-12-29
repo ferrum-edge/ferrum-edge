@@ -21189,12 +21189,11 @@ components:
           items:
             $ref: "#/components/schemas/AdminMetricsCircuitBreaker"
           description: |
-            Circuit breaker states. Upstream-backed proxies and direct-backend
-            HTTP-family proxies report one breaker per `host:port` `target`.
-            A per-proxy breaker without `target` comes from a direct-backend
-            stream proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an
-            upstream-backed proxy when no upstream target was selected. Only proxies
-            with circuit breaker config that have been accessed appear here.
+            Circuit breaker states, one entry per breaker key ("Breaker keys" in
+            `docs/load_balancing.md`). A request whose upstream has no target to
+            select is refused before the breaker is consulted and creates no
+            entry. Only proxies with circuit breaker config that have been
+            accessed appear here.
         health_check:
           $ref: "#/components/schemas/AdminMetricsHealthCheck"
         load_balancers:
@@ -21372,15 +21371,8 @@ components:
         - **open**: Failures exceeded threshold, requests rejected with 503
         - **half_open**: Timeout elapsed, limited probe requests allowed to test recovery
 
-        Proxies with upstream targets emit one independent breaker per target
-        and include `target` as `host:port`. Direct-backend HTTP-family proxies
-        (`backend_scheme` `http`/`https`, including gRPC and WebSocket traffic)
-        are keyed by the dispatched backend `host:port` (normally
-        `backend_host:backend_port`) and report it as `target` too. A
-        per-proxy entry without `target` comes from a direct-backend stream
-        proxy (`tcp`, `tcps`, `udp`, `dtls`), or from an upstream-backed proxy
-        when no upstream target was selected (for example a service-discovered
-        upstream with no endpoints).
+        "Breaker keys" in `docs/load_balancing.md` says which breakers exist and
+        how long they are kept.
 
         Runtime cache keys are namespace-qualified; authenticated admin output
         keeps the original resource id in `proxy_id` and exposes `namespace`
@@ -21397,12 +21389,11 @@ components:
         target:
           type: string
           description: |
-            Target `host:port` this breaker is scoped to: the upstream target,
-            or the dispatched backend (normally `backend_host:backend_port`) for
-            a direct-backend HTTP-family proxy. Omitted for a per-proxy
-            breaker: a direct-backend stream proxy (`tcp`, `tcps`, `udp`,
-            `dtls`), or an upstream-backed proxy when no upstream target was
-            selected.
+            `host:port` of the breaker key: the upstream target, or the
+            dispatched backend (normally `backend_host:backend_port`) for a
+            direct-backend HTTP-family proxy. Omitted when the breaker was
+            created for a direct-backend stream proxy (`tcp`, `tcps`, `udp`,
+            `dtls`).
           example: "10.0.2.1:8080"
         state:
           type: string
@@ -23585,8 +23576,10 @@ components:
             PEM CA certificate for verifying the DTLS server. Materialized on the
             consuming node whenever set with dtls true, including when dtls_no_verify
             is true (the source must still be valid even though verification is
-            disabled). Rejected unless dtls is true. Whitespace-only values are
-            rejected.
+            disabled). When omitted, the gateway bundle (FERRUM_TLS_CA_BUNDLE_PATH
+            or FERRUM_TLS_CA_BUNDLE_SOURCE) is the sole trust anchor, and the
+            built-in public roots are used only when none of the three is set.
+            Rejected unless dtls is true. Whitespace-only values are rejected.
             Where admin namespace-claim enforcement is on, or the token carries an
             `ns` claim even with enforcement off, an `operator` may set only inline
             PEM, `system://`, or a `k8s://` Secret in the addressed namespace; any
@@ -23598,7 +23591,7 @@ components:
           default: false
           description: >-
             Skip DTLS server certificate verification (testing only). Rejected
-            unless dtls is true.
+            unless dtls is true. FERRUM_TLS_NO_VERIFY does not apply to this sink.
         batch_size:
           type: integer
           default: 10
@@ -28935,13 +28928,27 @@ components:
       properties:
         spiffe_id_pattern:
           type: [string, "null"]
+          pattern: '^[^?\[\]]*$'
+          not:
+            type: string
+            pattern: '[^/]\*\*|\*\*[^/]'
           description: |
             Glob over the Istio source principal
             (`<trust-domain>/ns/<ns>/sa/<sa>`); a full `spiffe://…` pattern is
-            also accepted in direct config.
+            also accepted in direct config. In every identity glob `*` is the
+            only wildcard; a pattern with `?`, `[`, or `]` is rejected. Here
+            and in the two other patterns of this matcher, `**` is accepted
+            only as a whole `/`-separated segment, and three or more `*` in a
+            row are rejected.
         namespace_pattern:
           type: [string, "null"]
-          description: Glob over the source workload namespace.
+          pattern: '^[^?\[\]]*$'
+          not:
+            type: string
+            pattern: '[^/]\*\*|\*\*[^/]'
+          description: |
+            Glob over the source workload namespace, with the
+            `spiffe_id_pattern` grammar.
         trust_domain:
           type: [string, "null"]
           minLength: 1
@@ -28950,7 +28957,13 @@ components:
           description: Exact source trust domain.
         trust_domain_pattern:
           type: [string, "null"]
-          description: Glob over the source trust domain.
+          pattern: '^[^?\[\]]*$'
+          not:
+            type: string
+            pattern: '[^/]\*\*|\*\*[^/]'
+          description: |
+            Glob over the source trust domain, with the `spiffe_id_pattern`
+            grammar.
     MeshAuthzRequestMatch:
       type: object
       description: |
@@ -28969,19 +28982,36 @@ components:
           type: array
           items:
             type: string
+            pattern: '^(\*|\*?[!#$%&''+.^_`|~0-9A-Za-z-]+|[!#$%&''+.^_`|~0-9A-Za-z-]+\*)$'
+          description: |
+            Method patterns: an exact method (ASCII case-insensitive), `*` for
+            any method, or the case-sensitive `<prefix>*` and `*<suffix>`. The
+            literal text must be an HTTP method token.
         not_methods:
           type: array
           items:
             type: string
+            pattern: '^(\*|\*?[!#$%&''+.^_`|~0-9A-Za-z-]+|[!#$%&''+.^_`|~0-9A-Za-z-]+\*)$'
+          description: Conjunctive negative match, with the `methods` patterns.
         paths:
           type: array
           items:
             type: string
-          description: Glob patterns, matched against the canonical policy path.
+            not:
+              pattern: '\{\*{1,2}\}'
+          description: |
+            Glob patterns, matched against the canonical policy path. `*` is the
+            only wildcard and also matches `/`. A value with an Istio path
+            template (`{*}` or `{**}`) is rejected; any other `{` or `}` is
+            literal. A Kubernetes `AuthorizationPolicy` with either character
+            is refused.
         not_paths:
           type: array
           items:
             type: string
+            not:
+              pattern: '\{\*{1,2}\}'
+          description: Conjunctive negative match, with the `paths` patterns.
         hosts:
           type: array
           items:
@@ -29068,20 +29098,27 @@ components:
         Negative identity matchers succeed when the identity is ABSENT, which is
         how `not_spiffe_id_patterns: ["*"]` catches anonymous traffic. IP-block
         matchers fail CLOSED when the IP they test is absent.
+
+        In the identity patterns `*` is the only wildcard, and `?`, `[`, or `]`
+        is rejected. Unlike in `MeshAuthzPrincipalMatch`, repeated `*` are
+        accepted anywhere and match like one.
       additionalProperties: false
       properties:
         not_spiffe_id_patterns:
           type: array
           items:
             type: string
+            pattern: '^[^?\[\]]*$'
         not_namespace_patterns:
           type: array
           items:
             type: string
+            pattern: '^[^?\[\]]*$'
         not_trust_domain_patterns:
           type: array
           items:
             type: string
+            pattern: '^[^?\[\]]*$'
         ip_blocks:
           type: array
           items:
@@ -29127,7 +29164,8 @@ components:
         `destination.port`, `connection.sni`, `request.auth.principal`,
         `request.auth.presenter`, `request.auth.audiences`,
         `request.auth.claims[...]` string or string-list values including
-        nested claim leaf paths, `request.headers[...]`, and
+        nested claim leaf paths (the top-level `scope` and `permission` claims
+        are split on spaces), `request.headers[...]`, and
         `experimental.envoy.filters.<filter>[<key>]`.
         Dynamic header/claim keys follow Istio's loose map-key framing: the
         first `[` and final `]` delimit a non-empty interior without a separate
@@ -29144,7 +29182,7 @@ components:
         and `source.namespace` treats every `*` as an arbitrary substring at any
         position, including mid-string and repeated stars. Keys outside the
         documented prefixes — and empty/oversized/control-character keys or
-        malformed values, non-numeric
+        malformed values, non-numeric or signed
         `destination.port` values, malformed IP CIDRs, a `source.serviceAccount`
         with a `*` or more than one `/`, a `source.trustDomain` with a `/` or a
         repeated/mid-string `*`, a non-ASCII `connection.sni` value that
@@ -29159,6 +29197,8 @@ components:
         lowercased, and a non-ASCII (U-label) name is converted to its A-label
         with IDNA. Other ASCII characters that DNS hostnames do not allow are
         not rejected; such a value never matches.
+        `destination.port` values are normalized at load to plain decimal, so
+        `0443` is port 443.
         An attribute the path CAN source but that this request lacks follows
         ordinary Istio semantics (a `values` check fails; a `notValues`-only
         check passes). An attribute the path can NEVER source — an HTTP-only key
@@ -29523,7 +29563,10 @@ components:
                   Exact SPIFFE IDs this assertor may assert and nothing
                   else — the inventory of workloads it actually fronts. An
                   empty array authorizes nothing. `null` is treated as
-                  absent. Mutually exclusive with `scope`.
+                  absent. Mutually exclusive with `scope`. This trusts the
+                  asserted identity only. When its relays count as judged at
+                  Layer 7 is described in `docs/mesh.md` under "Layer-4 sessions
+                  and CONNECT relays".
               scope:
                 type: [string, "null"]
                 pattern: '^[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*(same_namespace|mesh_wide)[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*$'
@@ -35618,7 +35661,10 @@ components:
                   type: string
                   minLength: 1
                   description: >-
-                    Required dotted JSON path for body_json_path targets.
+                    Required dotted JSON path for body_json_path targets. Each
+                    segment names an object member. A numeric segment selects
+                    the array element at that zero-based index, or the object
+                    member of that name. An empty segment is refused.
                     Segments are separated by `.`; a number selects an array
                     element (from 0) and every other segment is an exact member
                     name, for example `messages.0.content`. `$`, `*`, brackets,
@@ -39518,7 +39564,7 @@ components:
           type: [string, "null"]
           enum: [metadata_only, redacted_body, full_body, hash_only, null]
           default: redacted_body
-          description: "Null keeps the default, as for every other fixed scalar here. metadata_only: keyed body hashes + model/provider/token/guardrail metadata, no body. redacted_body: capped, PII-redacted request/response excerpts. Values beneath normalized sensitive JSON keys (password/auth/cookie/session/credential/private-key/client-secret/API-key/token variants) are replaced regardless of value shape; everything under an Azure 'On Your Data' parameters object inside a data_sources / dataSources / data-sources container is additionally replaced wholesale, and recognizing that container name never short-circuits the ordinary visitor — a value under it that is not the provider's conventional array (object, string, number, boolean, null) is still traversed with the same member-name and pattern rules; JSON objects/arrays encoded inside strings (including tool arguments) are recursively decoded/redacted to a depth cap of 64. Uniform OpenAI chat.completion.chunk SSE is reassembled before redaction with exact shape {sse_reassembled:true,object:'chat.completion.chunk',completion_text:{'<choice>':'…'},tool_calls:{'<choice>':[{index,id,type,function:{name,arguments}}]},finish_reason:{'<choice>':'…'}}; absent categories are omitted, and text/tool fragments are concatenated by choice/tool index under max_stream_capture_bytes. Only a provider-declared unsigned index correlates fragments across deltas; array position is intra-delta identity only (exported as 'position:<n>' choice keys and a tool-call 'position' field, never as a fabricated index). Malformed optional fields do not abort reassembly (that would drop back to per-frame redaction, which cannot see a secret split across fragments): ignorable ones (finish_reason, delta, delta.content, tool_calls, id, type, function, function.name, function.arguments) are skipped, while a malformed identity-bearing index (choices[].index, tool_calls[].index) takes a collision-free per-occurrence bucket ('unattributed:<n>' choice key, index_unattributed:true plus occurrence:<n> on a tool call) rather than collapsing onto index 0, sharing one unattributed bucket, or being dropped. Where identity is a guess, payload is withheld instead of joined or split: ambiguous completion text becomes '[REDACTED:ambiguous_choice]' with choice_identity_ambiguous:true and completion_text_withheld:true, and ambiguous tool arguments become '[REDACTED:ambiguous_tool_call]' with arguments_withheld:true. Skipped or re-routed fields are listed in a sorted malformed_fields array of compiled-in field paths (never provider values); the key is omitted for well-formed streams. Other or non-parseable SSE stays per-event: each event's data lines are joined with a newline as a client reads them and redacted as one document, and a JSON-shaped event payload the parser refuses is replaced, continuation lines included, by one data: [UNPARSEABLE] line. A leading UTF-8 BOM is stripped before any structural parse; a request candidate or JSON-typed response that no structural parse can read (UTF-16/UTF-32, NaN, comments, a batch past the nesting limit) is never pattern-redacted, because sensitive member names need the parse: its excerpt is withheld with request_body_omitted_reason / response_body_omitted_reason unparseable_document. full_body: capped unredacted excerpts (requires allow_full_body). hash_only: keyed body hashes + envelope only. Body hashes are keyed HMAC-SHA256 in every mode, never plain SHA-256."
+          description: "Null keeps the default, as for every other fixed scalar here. metadata_only: keyed body hashes + model/provider/token/guardrail metadata, no body. redacted_body: capped, PII-redacted request/response excerpts. Values beneath normalized sensitive JSON keys (password/auth/cookie/session/credential/private-key/client-secret/API-key/token variants) are replaced regardless of value shape; everything under an Azure 'On Your Data' parameters object inside a data_sources / dataSources / data-sources container is additionally replaced wholesale, and recognizing that container name never short-circuits the ordinary visitor — a value under it that is not the provider's conventional array (object, string, number, boolean, null) is still traversed with the same member-name and pattern rules; JSON objects/arrays encoded inside strings (including tool arguments) are recursively decoded/redacted to a depth cap of 64. SSE whose data lines, apart from [DONE], are each a whole OpenAI chat.completion.chunk, and that has content or a tool call, is reassembled before redaction with exact shape {sse_reassembled:true,object:'chat.completion.chunk',completion_text:{'<choice>':'…'},tool_calls:{'<choice>':[{index,id,type,function:{name,arguments}}]},finish_reason:{'<choice>':'…'},unread_fields:['…']}; absent categories are omitted, and unread_fields lists, by fixed path and never by value, the delta members that carried a value the excerpt does not hold (such as choices[].delta.reasoning_content, or choices[].delta.* for a member the gateway does not know). Text/tool fragments are concatenated by choice/tool index under max_stream_capture_bytes. Only a provider-declared unsigned index correlates fragments across deltas; array position is intra-delta identity only (exported as 'position:<n>' choice keys and a tool-call 'position' field, never as a fabricated index). Malformed optional fields do not abort reassembly (that would drop back to per-frame redaction, which cannot see a secret split across fragments): ignorable ones (finish_reason, delta, delta.content, tool_calls, id, type, function, function.name, function.arguments) are skipped, while a malformed identity-bearing index (choices[].index, tool_calls[].index) takes a collision-free per-occurrence bucket ('unattributed:<n>' choice key, index_unattributed:true plus occurrence:<n> on a tool call) rather than collapsing onto index 0, sharing one unattributed bucket, or being dropped. Where identity is a guess, payload is withheld instead of joined or split: ambiguous completion text becomes '[REDACTED:ambiguous_choice]' with choice_identity_ambiguous:true and completion_text_withheld:true, and ambiguous tool arguments become '[REDACTED:ambiguous_tool_call]' with arguments_withheld:true. Skipped or re-routed fields are listed in a sorted malformed_fields array of compiled-in field paths (never provider values); the key is omitted for well-formed streams. Other or non-parseable SSE stays per-event: each event's data lines are joined with a newline as a client reads them and redacted as one document, and a JSON-shaped event payload the parser refuses is replaced, continuation lines included, by one data: [UNPARSEABLE] line. A leading UTF-8 BOM is stripped before any structural parse; a request candidate or JSON-typed response that no structural parse can read (UTF-16/UTF-32, NaN, comments, a batch past the nesting limit) is never pattern-redacted, because sensitive member names need the parse: its excerpt is withheld with request_body_omitted_reason / response_body_omitted_reason unparseable_document. full_body: capped unredacted excerpts (requires allow_full_body). hash_only: keyed body hashes + envelope only. Body hashes are keyed HMAC-SHA256 in every mode, never plain SHA-256."
         allow_full_body:
           type: [boolean, "null"]
           default: false
@@ -39588,7 +39634,7 @@ components:
             always_capture_on_guardrail:
               type: [boolean, "null"]
               default: true
-              description: "Override a losing sampling roll for a fired guardrail. A non-empty ai_tool_governor.decision other than allow (for example deny, approved, or dry_run) fires this override on request, buffered-response, and terminal-stream paths; ordinary allow does not. Exported guardrails include bounded ai_tool_governor.enabled, mode, decision, tool_names, risk, policy_ids, approval_id, and redacted_tools fields. The governor's ai_tool_governor.arguments_hashes (an unkeyed SHA-256 of each call's arguments, an offline guessing oracle) is never exported; mcp.calls[].arguments_hash is the keyed equivalent."
+              description: "Override a losing sampling roll for a fired guardrail. A non-empty ai_tool_governor.decision other than allow (deny, approval_denied, require_approval, approved, or dry_run) fires this override on request, buffered-response, and terminal-stream paths, and so does a non-empty ai_tool_governor.redacted_tools, because a call that was redacted and forwarded keeps the decision allow (under the governor's global mode dry_run the field lists the tools of a buffered response whose arguments would be redacted; a match in a request or a stream is recorded as decision deny); an ordinary allow does not. Exported guardrails include bounded ai_tool_governor.enabled, mode, decision, tool_names, risk, policy_ids, approval_id, and redacted_tools fields; except in mode full_body, tool_names and redacted_tools are PII-redacted first. The governor's ai_tool_governor.arguments_hashes (an unkeyed SHA-256 of each call's arguments, an offline guessing oracle) is never exported; mcp.calls[].arguments_hash is the keyed equivalent."
             always_capture_on_error:
               type: [boolean, "null"]
               default: true
@@ -40230,7 +40276,7 @@ components:
               minimum: 1
               maximum: 10000
               default: 64
-              description: Safety cap on provider inspections per response (at most 10000). Once reached, further inspectable windows honor on_error (reject cuts/fail-closed; warn/allow forward best-effort).
+              description: Safety cap on provider inspections per response (at most 10000). Once reached, further windows with new text honor on_error under enforcement=block and mode=enforce (reject cuts/fail-closed; warn/allow forward best-effort). detect and dry_run never cut.
             on_violation:
               type: string
               enum: [cut_with_error_event, cut_silent]
@@ -40250,7 +40296,7 @@ components:
               type: string
               enum: [block, detect]
               default: block
-              description: block holds each window until it passes inspection, then releases it (or cuts the stream on a violation) — no un-inspected bytes reach the client, at the cost of windowing latency. detect is release-then-detect — bytes stream through immediately and a violation is only logged (to the structured log, never the client or metrics), never cut; use it to observe what would be blocked without affecting traffic.
+              description: block holds each window until it passes inspection, then releases it (or cuts the stream on a violation), at the cost of windowing latency. docs/plugins/ai_semantic_firewall.md lists what block forwards without a verdict. detect is release-then-detect — bytes stream through immediately and a violation is only logged (to the structured log, never the client or metrics), never cut; use it to observe what would be blocked without affecting traffic.
         provider:
           type: object
           additionalProperties: false
@@ -41536,7 +41582,7 @@ components:
           type: string
           enum: [content, all, mcp_arguments]
           default: content
-          description: "Which parts of the request to scan. 'mcp_arguments' scans only params.arguments of MCP JSON-RPC tools/call requests (a singleton or every tools/call member of a batch), reads the media types mcp_gateway admits (application/json, application/json-rpc, +json, or no Content-Type), holds a body under any other label except native gRPC to the same rules when it may be a JSON document that could carry a tools/call, and refuses a body with duplicate member names, or a tools/call with a member name in another letter case, under reject/redact (400, ai_shield_rejected=ambiguous_json). 'content' scans LLM prompt fields only: chat messages[].content plus top-level prompt, input, instructions, system, inputText, message, preamble, and inputs (completions/responses/embeddings/Anthropic-system/Bedrock-Titan/Cohere-v1/HuggingFace-TGI shapes), Google Gemini contents[].parts[].text and systemInstruction/system_instruction parts, Cohere chat_history[].message, Google Vertex legacy predict instances[].prompt, Bedrock Converse messages[].content[].toolResult content and guardContent text, Anthropic tool_result block content, tool-call arguments replayed in the history (OpenAI messages[].tool_calls[].function.arguments and function_call.arguments, Responses input[] function_call arguments, Anthropic tool_use/server_tool_use/mcp_tool_use input, Bedrock Converse toolUse.input, Gemini parts[].functionCall.args), Azure On Your Data role_information, tool definitions (tools, functions, toolConfig.tools), answer schemas (response_format, text.format, format, output_config.format, generationConfig.responseSchema), and template arguments (chat_template_kwargs) — including content blocks that carry no type discriminator (Bedrock Converse) and matches split across adjacent text parts. Detection and redaction cover the same field set; a match in a tool name, or in a member name, an enum, or a const of a schema, cannot be rewritten and refuses the request. 'all' scans the entire request body recursively while exempting only top-level structural scalar values such as model/id/role and numeric tuning parameters; nested occurrences remain scannable. Use 'all' for request shapes that carry prompt text in non-standard fields."
+          description: "Which parts of the request to scan. 'mcp_arguments' scans only params.arguments of MCP JSON-RPC tools/call requests (a singleton or every tools/call member of a batch), reads the media types mcp_gateway admits (application/json, application/json-rpc, +json, or no Content-Type), holds a body under any other label except native gRPC to the same rules when it may be a JSON document that could carry a tools/call, and refuses a body with duplicate member names, or a tools/call with a member name in another letter case, under reject/redact (400, ai_shield_rejected=ambiguous_json). 'content' scans LLM prompt fields only: chat messages[].content plus top-level prompt, input, instructions, system, inputText, message, preamble, and inputs (completions/responses/embeddings/Anthropic-system/Bedrock-Titan/Cohere-v1/HuggingFace-TGI shapes), Google Gemini contents[].parts[].text and systemInstruction/system_instruction parts, Cohere chat_history[].message, Google Vertex legacy predict instances[].prompt, Bedrock Converse messages[].content[].toolResult content and guardContent text, Anthropic tool_result block content, tool-call arguments replayed in the history (OpenAI messages[].tool_calls[].function.arguments, messages[].tool_calls[].custom.input and function_call.arguments, Responses input[] function_call arguments, Anthropic tool_use/server_tool_use/mcp_tool_use input, Bedrock Converse toolUse.input, Gemini parts[].functionCall.args), Azure On Your Data role_information, tool definitions (tools, functions, toolConfig.tools), answer schemas (response_format, text.format, format, output_config.format, generationConfig.responseSchema), and template arguments (chat_template_kwargs) — including content blocks that carry no type discriminator (Bedrock Converse) and matches split across adjacent text parts. Detection and redaction cover the same field set; a match in a tool name, or in a member name, an enum, or a const of a schema, cannot be rewritten and refuses the request. 'all' scans the entire request body recursively while exempting only top-level structural scalar values such as model/id/role and numeric tuning parameters; nested occurrences remain scannable. Use 'all' for request shapes that carry prompt text in non-standard fields."
         exclude_roles:
           type: array
           items:
@@ -41892,7 +41938,7 @@ components:
 
     AiToolGovernorConfig:
       type: object
-      description: "Plugin: ai_tool_governor — Deterministic allow/deny/approval policy for AI tool/function calls. Inspects request tool definitions across every provider shape (among them OpenAI tools[].function.name / functions[].name, Anthropic tools[].name, Google tools[].functionDeclarations[].name, Bedrock toolConfig.tools[].toolSpec.name), buffered response tool calls (OpenAI choices[].message.tool_calls[] and legacy function_call, OpenAI Responses output[] function_call items, Anthropic content[] tool_use blocks, Google candidates[].content.parts[].functionCall, Cohere v2 and Ollama message.tool_calls[], Bedrock Converse output.message.content[].toolUse), streaming SSE tool-call deltas in the OpenAI Chat Completions, OpenAI Responses (response.output_item.added / response.function_call_arguments.delta, with every .done / response.completed restatement required to match the accumulated call exactly), Anthropic (content_block_start / input_json_delta), Cohere v2 (tool-call-start / tool-call-delta), and Google shapes (held until complete and cleared by policy/approval, then released — or the stream is cut, by default with an SSE error event, never leaking the held call), and optionally MCP tools/call and A2A JSON-RPC methods. A stream of JSON records (newline-delimited JSON) and a JSON array of frames (Gemini) are governed by either response surface. A Bedrock binary event stream (application/vnd.amazon.eventstream) is never read: with streaming_response_tool_calls off (the default) it passes uninspected, and with it on, enforce mode refuses a 2xx one with 502. A payload carrying a tool-call marker this plugin cannot read is ungovernable and fails closed in enforce mode by default (see unknown_shape_action). Complements ai_semantic_firewall (which catches intent): every decision here is a deterministic function of names, arguments, JSON Schema, regexes, identity, and an optional approval webhook. In enforce mode, governed bodies the plugin cannot inspect fail closed: Content-Encoding'd, oversized (>4 MiB), non-UTF-8, or unparseable JSON request bodies, and ones whose Content-Type declares a charset other than UTF-8, are rejected when request inspection is enabled; the request Content-Type does not narrow the scope, so a POST body under any other label (native gRPC excepted) is governed like declared JSON when it may be a JSON document, and an encoded one is decoded by the shared representation gate first; oversized JSON responses are rejected, a JSON response that is well-formed but beyond the inspection parser's nesting/numeric limits is rejected (malformed JSON is still forwarded), an SSE event that is not valid UTF-8 or carries such JSON cuts the stream, and streaming holds past the 4 MiB cap cut the stream. Configuration is strict: unknown root, inspect, tool-policy, blocked-pattern, approval, response, and observability properties are rejected (with path-qualified diagnostics). The free-form `tools` name map and arbitrary per-tool `json_schema` document remain open. Does not execute tools or replace mcp_gateway/A2A routing. HTTP-family only."
+      description: "Plugin: ai_tool_governor — Deterministic allow/deny/approval policy for AI tool/function calls. Inspects request tool definitions across every provider shape (among them OpenAI tools[].function.name / functions[].name, Anthropic tools[].name, Google tools[].functionDeclarations[].name, Bedrock toolConfig.tools[].toolSpec.name), buffered response tool calls (OpenAI choices[].message.tool_calls[] and legacy function_call, OpenAI Responses output[] function_call items, Anthropic content[] tool_use / server_tool_use / mcp_tool_use blocks, Google candidates[].content.parts[].functionCall, Cohere v2 and Ollama message.tool_calls[], Bedrock Converse output.message.content[].toolUse), streaming SSE tool-call deltas in the OpenAI Chat Completions, OpenAI Responses (response.output_item.added / response.function_call_arguments.delta, with every .done / response.completed restatement required to match the accumulated call exactly), Anthropic (content_block_start / input_json_delta), Cohere v2 (tool-call-start / tool-call-delta), and Google shapes (held until complete and cleared by policy/approval, then released — or the stream is cut, by default with an SSE error event, never leaking the held call), and optionally MCP tools/call and A2A JSON-RPC methods. A stream of JSON records (newline-delimited JSON) and a JSON array of frames (Gemini) are governed by either response surface. A Bedrock binary event stream (application/vnd.amazon.eventstream) is never read: with streaming_response_tool_calls off (the default) it passes uninspected, and with it on, enforce mode refuses a 2xx one with 502. A payload carrying a tool-call marker this plugin cannot read is ungovernable and fails closed in enforce mode by default (see unknown_shape_action). Complements ai_semantic_firewall (which catches intent): every decision here is a deterministic function of names, arguments, JSON Schema, regexes, identity, and an optional approval webhook. In enforce mode, governed bodies the plugin cannot inspect fail closed: Content-Encoding'd, oversized (>4 MiB), non-UTF-8, or unparseable JSON request bodies, and ones whose Content-Type declares a charset other than UTF-8, are rejected when request inspection is enabled; the request Content-Type does not narrow the scope, so a POST body under any other label (native gRPC excepted) is governed like declared JSON when it may be a JSON document, and an encoded one is decoded by the shared representation gate first; oversized JSON responses are rejected, a JSON response that is well-formed but beyond the inspection parser's nesting/numeric limits is rejected (malformed JSON is still forwarded), an SSE event that is not valid UTF-8 or carries such JSON cuts the stream, and streaming holds past the 4 MiB cap cut the stream. Configuration is strict: unknown root, inspect, tool-policy, blocked-pattern, approval, response, and observability properties are rejected (with path-qualified diagnostics). The free-form `tools` name map and arbitrary per-tool `json_schema` document remain open. Does not execute tools or replace mcp_gateway/A2A routing. HTTP-family only."
       properties:
         enabled:
           type: boolean
@@ -42103,7 +42149,7 @@ components:
           type: string
           enum: [deny, allow]
           default: deny
-          description: "Posture for a governed payload that carries a live tool-call marker (tool_calls / toolCalls / tool_use / toolUse / function_call / functionCall member names, or a block tagged type: tool_use / function_call / tool-call) from which no call could be extracted — a provider tool-call shape this plugin cannot read — or, when calls WERE extracted, a marker outside every location the extractors read (a second call a normalizing client may honor; markers inside an extracted call's own arguments never count). deny (default) treats it as ungovernable: enforce rejects the body or cuts the stream, dry_run forwards. allow forwards it as if no tool call were present. BOTH settings record the fixed ai_tool_governor.uninspectable_reason=unrecognized_tool_call_shape observation without claiming a decision, so an unreadable shape is never silently permitted. Payloads with no tool-call marker at all (ordinary REST JSON on a shared proxy, embeddings/moderations responses, content-only completions) are out of scope under both settings."
+          description: "Posture for a governed payload that carries a live tool-call marker (tool_calls / toolCalls / tool_call / toolCall / tool_use / toolUse / function_call / functionCall / function_calls / functionCalls / tool_call_delta member names, or a block tagged type: tool_use / toolUse / server_tool_use / mcp_tool_use / function_call / tool-call) from which no call could be extracted — a provider tool-call shape this plugin cannot read — or, when calls WERE extracted, a marker outside every location the extractors read (a second call a normalizing client may honor; markers inside an extracted call's own arguments never count). deny (default) treats it as ungovernable: enforce rejects the body or cuts the stream, dry_run forwards. allow forwards it as if no tool call were present. BOTH settings record the fixed ai_tool_governor.uninspectable_reason=unrecognized_tool_call_shape observation without claiming a decision, so an unreadable shape is never silently permitted. Payloads with no tool-call marker at all (ordinary REST JSON on a shared proxy, embeddings/moderations responses, content-only completions) are out of scope under both settings."
         inspect:
           type: object
           additionalProperties: false
@@ -42137,7 +42183,7 @@ components:
               pattern: '\*'
             then:
               maxLength: 256
-          description: "Per-tool policy, keyed by a non-empty tool name (may be namespaced, e.g. github.create_pr, or an MCP/A2A method name) or by a glob containing `*` (e.g. github.*, *delete*). `*` matches any run of characters including none (it crosses `.`, `/`, and `_`), anchored at both ends. Precedence: an exact key always wins; among matching globs the one with the most literal (non-`*`) bytes wins, then fewer wildcards, then byte order of the key. At most 256 glob keys, each at most 256 UTF-8 bytes; globs are never A2A aliases. policy_ids metadata records the governing key. When composed with mcp_gateway aggregate_router, keys remain the public namespaced names: a trusted public-to-upstream rewrite is remapped for the final-body recheck only when the final wire name exactly matches that staged upstream alias; final arguments are still re-evaluated and unrelated name changes fail closed. The tool-name map is intentionally free-form; each policy object is closed."
+          description: "Per-tool policy, keyed by a non-empty tool name (may be namespaced, e.g. github.create_pr, or an MCP/A2A method name) or by a glob containing `*` (e.g. github.*, *delete*). `*` matches any run of characters including none (it crosses `.`, `/`, and `_`), anchored at both ends. Precedence: an exact key always wins; among matching globs the one with the most literal (non-`*`) bytes wins, then fewer wildcards, then byte order of the key. At most 256 glob keys, each at most 256 UTF-8 bytes. With inspect.a2a_methods, an exact or glob key governs an A2A method by its canonical name (message/send) or by a PascalCase name of it (SendMessage), whichever the client sends. policy_ids metadata records the governing key. When composed with mcp_gateway aggregate_router, keys remain the public namespaced names: a trusted public-to-upstream rewrite is remapped for the final-body recheck only when the final wire name exactly matches that staged upstream alias; final arguments are still re-evaluated and unrelated name changes fail closed. The tool-name map is intentionally free-form; each policy object is closed."
           additionalProperties:
             type: object
             additionalProperties: false
@@ -42233,13 +42279,13 @@ components:
               minimum: 1
               maximum: 30000
               default: 1500
-              description: "Per-request approval webhook timeout (max 30000). A batch resolves its approvals with at most 8 webhook calls in flight and the whole batch is capped at 30s of approval wait; after an enforce-mode block, no further webhook call in that batch is started (calls already in flight complete). Calls identical in name and arguments within one batch share one resolution when cache_ttl_seconds > 0. At most 64 concrete tool calls are governed per request/response/SSE batch. Dropping the governing future (client cancel) cancels any in-flight approval HTTP call."
+              description: "Per-request approval webhook timeout (max 30000). A batch resolves its approvals with at most 8 webhook calls in flight and the whole batch is capped at 30s of approval wait; after an enforce-mode block, no further webhook call in that batch is started (calls already in flight complete). Calls identical in name, arguments and risk within one batch share one resolution when cache_ttl_seconds > 0. At most 64 concrete tool calls are governed per request/response/SSE batch. Dropping the governing future (client cancel) cancels any in-flight approval HTTP call."
             cache_ttl_seconds:
               type: integer
               minimum: 0
               maximum: 2592000
               default: 300
-              description: "TTL for caching an approval decision keyed by consumer+principal+proxy+model+provider+tool+arguments, so equal subject strings verified by different authorities never share a decision. 0 disables caching. The cache is bounded (4096 entries); at capacity expired entries are purged and new decisions are not cached rather than growing memory."
+              description: "TTL for caching an approval decision keyed by consumer+principal+proxy+model+provider+tool+arguments+risk, so equal subject strings verified by different authorities never share a decision. 0 disables caching. The cache is bounded (4096 entries); at capacity expired entries are purged and new decisions are not cached rather than growing memory."
             fail_on_error:
               type: string
               enum: [reject, warn, allow]
@@ -42513,7 +42559,7 @@ components:
               circuit_breaker:
                 type: object
                 additionalProperties: false
-                description: "Optional passive circuit. State belongs to this resolved provider instance and is discarded on configuration reload. Transitions are exported both in the aggregate ferrum_ai_federation_circuits_* series and per configured provider name in ferrum_ai_federation_provider_circuits_open / _opened_total / _closed_total (label `provider`). On a claimed stream, a provider transport fault (a dispatch timeout/reset/refusal answered by a gateway-authored 502/504 before any provider header, or a body that dies on a read timeout/reset after headers) scores a circuit failure regardless of fallback_on_status_codes (body-phase classes match proxy core's post-wire backend-failure set); client disconnects, authorization-lifetime terminations, and gateway-local refusals stay neutral, and route deadlines are settled exactly as proxy core settles them (a body cut by the route deadline is neutral; a pre-header expiry is charged only when the provider held the attempt)."
+                description: "Optional passive circuit. State belongs to this resolved provider instance and is discarded on configuration reload. Transitions are exported both in the aggregate ferrum_ai_federation_circuits_* series and per configured provider name in ferrum_ai_federation_provider_circuits_open / _opened_total / _closed_total (label `provider`). On a claimed stream, a provider transport fault (a dispatch timeout/reset/refusal answered by a gateway-authored 502/504 before any provider header, or a body that dies on a read timeout/reset after headers) scores a circuit failure regardless of fallback_on_status_codes (body-phase classes match proxy core's post-wire backend-failure set); client disconnects, authorization-lifetime terminations, and gateway-local refusals stay neutral, and route deadlines are settled exactly as proxy core settles them (a body cut by the route deadline is neutral; a pre-header expiry is charged only when the provider held the attempt). An event over streaming.max_event_bytes before the terminal marker is neutral. On the buffered path a complete 2xx body that is not a valid JSON object, or is an error envelope, counts as a failure; a JSON answer object in a shape the plugin cannot normalize is neutral, and so is a provider body over max_response_body_bytes unless its status counts as a failure (a fallback_on_status_codes entry or a redirect); a 2xx answer that exceeds that limit only after normalization has already counted as a success. A neutral outcome hands a half-open probe back."
                 properties:
                   failure_threshold:
                     type: integer
@@ -42971,6 +43017,7 @@ components:
                   - CancelTask
                   - SubscribeToTask
                   - TaskSubscription
+                  - SetTaskPushNotificationConfig
                   - CreateTaskPushNotificationConfig
                   - CreateTaskPushNotification
                   - GetTaskPushNotificationConfig
@@ -42992,6 +43039,9 @@ components:
                 agent/getExtendedAgentCard, agent/getAuthenticatedExtendedCard — or the
                 literal "unknown". PascalCase gRPC/REST aliases such as SendMessage or
                 GetTask are accepted and normalized to these canonical names.
+                GetAgentCard normalizes to agent/getAuthenticatedExtendedCard, not to
+                agent/getCard. The three card methods are separate entries, so a rule
+                for one does not apply to the others.
                 Unrecognized keys are rejected at config validation. Two keys that
                 canonicalize to the same method — for example "tasks/get" and
                 "GetTask", or "SubscribeToTask" and "TaskSubscription" — are a

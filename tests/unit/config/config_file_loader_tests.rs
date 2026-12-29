@@ -881,6 +881,7 @@ plugin_configs: []
 /// turn off the default.
 #[test]
 fn test_backend_scheme_defaults_to_https_for_port_scoped_http_proxy() {
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
     let yaml = r#"
 version: "1"
 proxies:
