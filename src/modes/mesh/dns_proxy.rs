@@ -1,7 +1,8 @@
 //! Transparent DNS proxy for mesh ServiceEntry / MeshService resolution.
 //!
-//! Intercepts DNS queries (typically redirected from port 53 via iptables/eBPF)
-//! and resolves mesh-internal hostnames from a pre-built resolution table.
+//! Answers the DNS queries that reach its listener (the operator redirects port
+//! 53 to it; no capture mode does) and resolves mesh-internal hostnames from a
+//! pre-built resolution table.
 //! Non-mesh queries are forwarded transparently to the upstream system resolver.
 //! Upstream UDP forwards use FIPS-compatible CSPRNG transaction IDs and a fresh
 //! connected ephemeral-port socket per in-flight query; a response is accepted

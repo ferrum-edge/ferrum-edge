@@ -3267,17 +3267,44 @@ Set `FERRUM_MESH_NODE_WAYPOINT_IDLE_GC_INTERVAL_SECS=0` to disable the GC (tests
 
 ## Transparent DNS Proxy
 
-The mesh DNS proxy intercepts DNS queries and resolves mesh-internal hostnames from a pre-built resolution table. Non-mesh queries are forwarded to the upstream system resolver.
+The mesh DNS proxy answers the DNS queries that reach its listener and resolves mesh-internal hostnames from a pre-built resolution table. Non-mesh queries are forwarded to the upstream resolver. Ferrum does not send workload queries to the listener; you provide that redirect (see [Enablement](#enablement)).
 
 ### Enablement
 
-The DNS proxy is opt-in because it requires iptables or eBPF redirect to be useful:
+The DNS proxy is opt-in because it needs a redirect that you provide:
 
 ```bash
 FERRUM_MESH_DNS_PROXY_ENABLED=true
 FERRUM_MESH_DNS_LISTEN_ADDR=127.0.0.1:15053    # default
 FERRUM_MESH_DNS_UPSTREAM_ADDR=127.0.0.53:53     # default
 ```
+
+**No capture mode redirects port 53 to this listener.** `iptables` capture sends
+TCP to the mesh outbound listener and lets UDP port 53 through
+(`FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` sends it to the UDP capture listener,
+not to the DNS proxy). The eBPF hooks redirect TCP connects only, also to the
+outbound listener. With only the variables above, the listener gets no workload
+queries, names keep resolving through cluster DNS, and nothing reports it.
+
+The injector does not copy `FERRUM_MESH_DNS_*` to injected sidecars, so the DNS
+proxy needs a mesh proxy whose environment you set yourself. The default listen
+address is loopback: only workloads in the proxy's own network namespace reach it.
+
+For a sidecar that you deploy yourself, set `FERRUM_MESH_DNS_UPSTREAM_ADDR` to the
+cluster DNS address and add two NAT rules in the pod's network namespace, for
+example from an init container with `NET_ADMIN`:
+
+```bash
+# 1337 is FERRUM_MESH_PROXY_UID, 15053 the port of FERRUM_MESH_DNS_LISTEN_ADDR
+iptables -t nat -I OUTPUT 1 -p udp --dport 53 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15053
+iptables -t nat -I OUTPUT 1 -p tcp --dport 53 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15053
+```
+
+The proxy's UID must be left out, because the proxy forwards non-mesh queries to
+port 53 itself. The rules go first (`-I`), ahead of a rule that captures all TCP,
+and cover IPv4 name servers only. They are an example: Ferrum neither installs nor
+tests them, so check from a workload that a ServiceEntry host resolves to its
+endpoint address.
 
 ### How It Works
 

@@ -641,7 +641,7 @@ pub struct MeshRuntimeConfig {
     /// file-based `FERRUM_GATEWAY_SVID_*` material is absent.
     pub ca_backend: CaBackend,
     /// Whether the transparent DNS proxy is enabled. Opt-in because it
-    /// requires iptables/eBPF redirect to be useful.
+    /// requires a port 53 redirect that the operator provides.
     /// Sourced from `FERRUM_MESH_DNS_PROXY_ENABLED` (default false).
     pub dns_enabled: bool,
     /// Listen address for the mesh DNS proxy.
