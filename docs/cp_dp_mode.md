@@ -340,7 +340,7 @@ The gate mirrors `plugin_cache::try_create_plugin` exactly:
 
 Constructors that need node-local resources (the `geo_restriction` MaxMind database, `body_validator` / `ai_response_guard` / `ai_transcript_audit` descriptor sets, `udp_logging` DTLS material, `oidc_relying_party` discovery, the `transaction_log_schema` registry) are validated shape-only, so CP admission never requires a data-plane file to exist on the CP node. Backend egress policy is deliberately **not** applied here: it is node-local environment configuration the admitting CP does not own, and the serving mode still screens it when it builds the cache. Each DP instead reports its own policy to the CP (see [Backend egress policy attestation](#backend-egress-policy-attestation)).
 
-`database` mode takes the opposite branch for the same defect when the plugin is `OptionalFailOpen` instrumentation: rather than refusing to start, it **quarantines** the offending row so its admin API binds and the row stays repairable. A refused `FailClosed` / `KeepLastKnownGood` plugin or an unknown plugin name still stops startup in every mode — a security control is never silently omitted. See [admin_api.md](admin_api.md).
+A refused `OptionalFailOpen` row does not stop `database` mode either. There the full load **quarantines** the row: the instance is omitted, `config_rejected` is raised, and the admin API binds so the row can be repaired. A CP raises no such flag for the row, so look for the warning in the DP logs. A refused `FailClosed` / `KeepLastKnownGood` plugin or an unknown plugin name still stops startup in every mode — a security control is never silently omitted. See [admin_api.md](admin_api.md).
 
 ### Update Types
 

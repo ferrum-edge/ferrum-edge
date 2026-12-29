@@ -3063,8 +3063,9 @@ impl DatabaseStore {
         // `ProxyState::new` — before the admin listener bound — so the operator
         // could not delete it in-band. Quarantine those rows here instead, so
         // the process starts with the plugin omitted and the offending row
-        // still readable and deletable through the admin API. CP loads keep
-        // rejecting: an unconstructible row must never be broadcast.
+        // still readable and deletable through the admin API. CP loads never
+        // quarantine: they admit and broadcast such a row, and each data plane
+        // omits the instance.
         if matches!(purpose, FullConfigLoadPurpose::Runtime) {
             let quarantined =
                 crate::config::validation_pipeline::quarantine_unconstructible_plugin_configs(

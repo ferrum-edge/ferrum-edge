@@ -325,15 +325,17 @@ async fn delete_proxy_rolls_back_when_orphaned_proxy_group_metadata_fails_to_dec
 
 // ---------------------------------------------------------------------------
 // Issue #4526 — plugin construction is the real schema gate, and the two
-// consumers of a stored `plugin_configs` row must take OPPOSITE branches:
+// consumers of a stored `plugin_configs` row treat a refused row differently:
 //
 // * A serving-mode (`Runtime`) full load QUARANTINES an unconstructible
 //   OptionalFailOpen row so `database` mode still reaches its admin listener
 //   and the row stays deletable in-band. FailClosed and KeepLastKnownGood rows
 //   continue to reject publication.
-// * A `ControlPlane` load REJECTS the snapshot, so the CP can never broadcast a
-//   row that would freeze every DP on last-known-good with no ConfigSync
-//   acknowledgement to show it.
+// * A `ControlPlane` load never quarantines. It REJECTS a snapshot with a
+//   refused FailClosed or KeepLastKnownGood row, so the CP can never broadcast
+//   a row that would freeze every DP on last-known-good with no ConfigSync
+//   acknowledgement to show it. It admits an OptionalFailOpen row, which each
+//   DP omits.
 // ---------------------------------------------------------------------------
 
 async fn insert_named_plugin(
@@ -446,6 +448,105 @@ async fn serving_load_quarantines_unconstructible_plugin_row_while_cp_load_rejec
         rendered.contains("configuration validation failed")
             && rendered.contains("1 rejecting error(s)"),
         "runtime admission must fail closed on a FailClosed row instead of quarantining it: {rendered}"
+    );
+}
+
+/// A quarantined row that a proxy lists stays in the snapshot, so its
+/// association still resolves. The plugin cache omits the instance, and a
+/// repair of the row alone attaches it again without a full reload.
+#[tokio::test(flavor = "multi_thread")]
+async fn serving_load_quarantines_unconstructible_plugin_rows_attached_to_a_proxy() {
+    let (store, _temp_dir) = sqlite_store().await;
+    let ts = UtcTimestamp::now().to_rfc3339();
+
+    insert_proxy(&store, "proxy-1", &ts).await;
+    for (id, scope, proxy_id) in [
+        ("scoped-typo", "proxy", Some("proxy-1")),
+        ("group-typo", "proxy_group", None),
+    ] {
+        insert_named_plugin(&store, id, "transaction_debugger", r#"{"filtr":{}}"#, &ts).await;
+        sqlx::query(
+            "UPDATE plugin_configs SET scope = ?, proxy_id = ? \
+             WHERE id = ? AND namespace = 'ferrum'",
+        )
+        .bind(scope)
+        .bind(proxy_id)
+        .bind(id)
+        .execute(&store.pool())
+        .await
+        .expect("plugin scope update must succeed");
+        insert_association(&store, "proxy-1", id).await;
+    }
+
+    let config = store
+        .load_full_config("ferrum")
+        .await
+        .expect("a serving-mode full load must not fail on an attached unconstructible row");
+    assert_eq!(
+        config.quarantined_plugin_configs.len(),
+        2,
+        "both rows must be reported so database mode raises config_rejected: {:?}",
+        config.quarantined_plugin_configs
+    );
+    assert_eq!(
+        config.proxies[0].plugins.len(),
+        2,
+        "the stored associations are served unchanged"
+    );
+
+    let (proxy_state, _health_check_handles) = ferrum_edge::proxy::ProxyState::new(
+        config.clone(),
+        ferrum_edge::dns::DnsCache::new(ferrum_edge::dns::DnsConfig::default()),
+        ferrum_edge::config::env_config::EnvConfig::default(),
+        None,
+        None,
+    )
+    .expect("a snapshot with quarantined attached rows must build the runtime");
+    let active_debuggers = || {
+        proxy_state
+            .plugin_cache
+            .get_plugins("ferrum", "proxy-1")
+            .iter()
+            .filter(|plugin| plugin.name() == "transaction_debugger")
+            .count()
+    };
+    assert_eq!(active_debuggers(), 0, "quarantined instances are omitted");
+
+    let cursor = store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect("change cursor");
+    let mut repaired = config
+        .plugin_configs
+        .iter()
+        .find(|plugin_config| plugin_config.id == "group-typo")
+        .cloned()
+        .expect("the attached row stays in the snapshot");
+    repaired.config = serde_json::json!({});
+    repaired.updated_at = UtcTimestamp::now()
+        .checked_add(::time::SignedDuration::seconds(5))
+        .unwrap();
+    assert!(
+        store
+            .update_plugin_config(&repaired)
+            .await
+            .expect("repairing the row must succeed")
+    );
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    assert!(
+        matches!(
+            proxy_state.apply_incremental(delta).await,
+            ferrum_edge::proxy::ConfigApplyOutcome::Applied
+        ),
+        "the repaired row must apply incrementally"
+    );
+    assert_eq!(
+        active_debuggers(),
+        1,
+        "the repaired group instance is attached, the other row stays omitted"
     );
 }
 
