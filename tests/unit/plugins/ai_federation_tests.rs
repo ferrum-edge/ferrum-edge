@@ -12253,6 +12253,26 @@ fn tool_call_id_diagnostics_distinguish_missing_from_invalid_length() {
         .unwrap();
 }
 
+/// Clients write "no legacy call" as `null`; any other value is history that a
+/// translating provider would lose.
+#[test]
+fn a_null_legacy_call_is_absent_for_translating_providers() {
+    let request = |function_call: Value| {
+        json!({"model": "gpt-4o", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "Hello", "function_call": function_call}
+        ]})
+    };
+    test_helpers::validate_openai_request_test(&request(json!(null))).unwrap();
+    for function_call in [
+        json!({"name": "lookup", "arguments": "{}"}),
+        json!("lookup"),
+    ] {
+        let err = test_helpers::validate_openai_request_test(&request(function_call)).unwrap_err();
+        assert!(err.contains("messages[1]"), "unexpected diagnostic: {err}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Provider success shapes with tool calls
 // ---------------------------------------------------------------------------
@@ -12611,7 +12631,13 @@ fn provider_defined_requests() -> Vec<(&'static str, Value)> {
         .as_array_mut()
         .unwrap()
         .push(json!({"role": "function", "name": "lookup", "content": "found"}));
+    let legacy_beside_text = with_message(json!({
+        "role": "assistant",
+        "content": "Let me look.",
+        "function_call": {"name": "lookup", "arguments": "{}"}
+    }));
     vec![
+        ("legacy call beside text", legacy_beside_text),
         (
             "file part",
             with_message(json!({
@@ -12736,10 +12762,6 @@ async fn translating_provider_refuses_shapes_it_cannot_translate() {
 
 #[tokio::test]
 async fn a_shape_the_first_provider_cannot_translate_falls_through_to_openai() {
-    let (_, request) = provider_defined_requests()
-        .into_iter()
-        .find(|(label, _)| *label == "custom tool")
-        .unwrap();
     let native = MockServer::start().await;
     let openai = MockServer::start().await;
     mount_openai_success(&openai).await;
@@ -12750,28 +12772,30 @@ async fn a_shape_the_first_provider_cannot_translate_falls_through_to_openai() {
         ]});
         ai_federation::AiFederation::new(&config, create_test_http_client()).unwrap()
     };
-
     let ordered = plugin(json!({"priority": 1}), json!({"priority": 2}));
-    let mut ctx = post_json_ctx(&request);
-    let result = run_federation_final_body(&ordered, &mut ctx, &json_headers()).await;
-    assert_eq!(
-        reject_status(&result).map(|(status, _)| status),
-        Some(200),
-        "{result:?}"
-    );
-    assert_eq!(ctx.metadata["ai_federation_provider"], "openai");
-    assert!(native.received_requests().await.unwrap().is_empty());
-
-    // The provider that cannot take the request has no weighted share of it.
     let weighted = plugin(
         json!({"priority": 1, "weight": 9}),
         json!({"priority": 1, "weight": 1}),
     );
-    for roll in 0..10 {
-        let order =
-            test_helpers::buffered_weighted_order_for_test(&weighted, "gpt-4o", &request, roll);
-        assert_eq!(order, ["openai", "native"], "{roll}");
+
+    for (label, request) in provider_defined_requests() {
+        let mut ctx = post_json_ctx(&request);
+        let result = run_federation_final_body(&ordered, &mut ctx, &json_headers()).await;
+        assert_eq!(
+            reject_status(&result).map(|(status, _)| status),
+            Some(200),
+            "{label}: {result:?}"
+        );
+        assert_eq!(ctx.metadata["ai_federation_provider"], "openai", "{label}");
+
+        // The provider that cannot take the request has no weighted share of it.
+        for roll in 0..10 {
+            let order =
+                test_helpers::buffered_weighted_order_for_test(&weighted, "gpt-4o", &request, roll);
+            assert_eq!(order, ["openai", "native"], "{label} {roll}");
+        }
     }
+    assert!(native.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

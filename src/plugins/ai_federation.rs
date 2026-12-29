@@ -2833,10 +2833,13 @@ fn validate_openai_request(openai_body: &Value, rules: RequestShapeRules) -> Adm
 
         // `"tool_calls": null` is absent, as on the streaming route (#7070).
         let has_tool_calls = present_tool_calls(message).is_some();
-        let has_function_call = rules.forwarded
-            && message_object
-                .get("function_call")
-                .is_some_and(Value::is_object);
+        let function_call = present_non_null(message, "function_call");
+        if function_call.is_some() && !rules.forwarded {
+            return Err(format!(
+                "ai_federation: messages[{index}] uses the legacy function_call; use tool_calls"
+            ));
+        }
+        let has_function_call = function_call.is_some_and(Value::is_object);
         let content_is_optional =
             is_function_result || (role == "assistant" && (has_tool_calls || has_function_call));
         match message_object.get("content") {
