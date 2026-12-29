@@ -109,7 +109,7 @@ fn responses_item(item: Value) -> Value {
 /// search results, tool results, tool history, and batch envelopes.
 ///
 /// Every string beside [`MARKER`] is short enough to stay under
-/// [`PROMPT_CHARACTER_CAP`] (see `context_shapes_pass_without_the_marker`).
+/// [`PROMPT_CHARACTER_CAP`] (see `context_shapes_are_caught_for_the_marker_only`).
 fn context_shapes() -> Vec<ProviderShape> {
     let text_source = json!({"type": "text", "media_type": "text/plain", "data": MARKER});
     vec![
@@ -1273,13 +1273,20 @@ async fn prompt_shield_redacts_every_shape_it_reads() {
     }
 }
 
-/// Positive rows above must be caught for the marker and nothing else.
+/// Positive rows above must be caught for the marker and nothing else. The
+/// firewall also reads a tool's name, so its refusal has to come from a match and
+/// not from the failed provider call that such a name causes.
 #[tokio::test]
-async fn context_shapes_pass_without_the_marker() {
+async fn context_shapes_are_caught_for_the_marker_only() {
     for shape in context_shapes() {
-        let body = shape.body.to_string().replace(MARKER, "ok");
-        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_refused(
+            "ai_semantic_firewall",
+            shape.name,
+            semantic_firewall_match(&shape.body).await,
+        );
+        let body = without_marker(&shape.body);
         for (plugin, result) in [
+            ("ai_semantic_firewall", semantic_firewall_match(&body).await),
             ("ai_prompt_shield", prompt_shield_result(&body).await),
             ("ai_request_guard", request_guard_result(&body).await),
         ] {
