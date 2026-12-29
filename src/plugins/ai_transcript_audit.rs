@@ -87,6 +87,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use crate::config::types::Proxy;
 use crate::fips::approved::Sha256;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -952,6 +953,10 @@ struct AuditStaging {
     retained_bytes: usize,
     captured_at: Instant,
     sample_hit: bool,
+    /// Proxy the request had matched when it was staged. A record built by the
+    /// `log` hook takes its route identifier from here, because
+    /// `TransactionSummary` carries no `listen_path`.
+    route_proxy: Option<Arc<Proxy>>,
     request_excerpt: Option<String>,
     request_truncated: bool,
     /// Compiled-in reason the request excerpt was withheld (never a value).
@@ -1753,6 +1758,12 @@ struct EnvelopeOwned {
     /// proxy `listen_path` (else proxy name). `None` when unavailable.
     route_template: Option<String>,
     status_code: u16,
+}
+
+/// Low-cardinality route identifier of a proxy: the operator-configured
+/// `listen_path` (path-shaped), else the proxy name.
+fn route_identifier(proxy: &Proxy) -> Option<String> {
+    proxy.listen_path.clone().or_else(|| proxy.name.clone())
 }
 
 #[derive(Default)]
@@ -3304,6 +3315,7 @@ impl AiTranscriptAudit {
                 retained_bytes: staged_bytes,
                 captured_at: Instant::now(),
                 sample_hit,
+                route_proxy: ctx.matched_proxy.clone(),
                 request_excerpt: capture.excerpt,
                 request_truncated: capture.truncated,
                 request_body_omitted_reason: capture.omitted_reason,
@@ -4065,6 +4077,7 @@ impl AiTranscriptAudit {
                 retained_bytes: staged_bytes,
                 captured_at: Instant::now(),
                 sample_hit,
+                route_proxy: ctx.matched_proxy.clone(),
                 request_excerpt: capture.excerpt,
                 request_truncated: capture.truncated,
                 request_body_omitted_reason: capture.omitted_reason,
@@ -4377,9 +4390,7 @@ impl AiTranscriptAudit {
                 } else {
                     proxy.namespace.clone()
                 },
-                // Prefer the operator-configured `listen_path` (a path-shaped,
-                // low-cardinality route identifier), else the proxy name.
-                proxy.listen_path.clone().or_else(|| proxy.name.clone()),
+                route_identifier(proxy),
             ),
             None => (None, None, self.namespace.clone(), None),
         };
@@ -4404,7 +4415,11 @@ impl AiTranscriptAudit {
         }
     }
 
-    fn envelope_from_summary(&self, summary: &TransactionSummary) -> EnvelopeOwned {
+    fn envelope_from_summary(
+        &self,
+        summary: &TransactionSummary,
+        staging: &AuditStaging,
+    ) -> EnvelopeOwned {
         EnvelopeOwned {
             proxy_id: summary.proxy_id.clone(),
             proxy_name: summary.proxy_name.clone(),
@@ -4425,9 +4440,12 @@ impl AiTranscriptAudit {
             },
             method: summary.http_method.clone(),
             path: summary.request_path.clone(),
-            // The summary carries no `listen_path`; the proxy name is the
-            // available low-cardinality route identifier on this fallback path.
-            route_template: summary.proxy_name.clone(),
+            // The summary carries no `listen_path`, so the staged proxy names
+            // the route. A request staged without one has only the proxy name.
+            route_template: match staging.route_proxy.as_deref() {
+                Some(proxy) => route_identifier(proxy),
+                None => summary.proxy_name.clone(),
+            },
             status_code: summary.response_status_code,
         }
     }
@@ -6348,7 +6366,7 @@ impl Plugin for AiTranscriptAudit {
             // Capture admission dropped this record on the request side.
             return;
         }
-        let envelope = self.envelope_from_summary(summary);
+        let envelope = self.envelope_from_summary(summary, &staging);
         // Response body/hash are `None` here: `TransactionSummary` carries no
         // body, and this fallback is the only emission path for a transaction
         // whose response never reached a response-body hook — notably a

@@ -29,9 +29,9 @@
 //!
 //! * a non-2xx provider response still has a real status and is relayed as the
 //!   provider's own error envelope — no second provider is tried;
-//! * a failure once body bytes are committed can only TRUNCATE, so the SSE
-//!   contract guard emits one gateway-authored terminal `error` event and ends
-//!   the body. A second provider is never spliced into the same logical stream.
+//! * a failure once body bytes are committed can only TRUNCATE. For a fault the
+//!   SSE contract guard finds, it emits one gateway-authored terminal `error`
+//!   event and ends the body. A second provider is never spliced into the same logical stream.
 //!
 //! **Eligibility is narrow by construction.** A provider may serve a stream only
 //! when its NATIVE streaming wire format already is the OpenAI Chat Completions

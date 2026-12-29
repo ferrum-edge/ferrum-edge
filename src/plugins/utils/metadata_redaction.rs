@@ -592,6 +592,7 @@ const AI_RATELIMIT_INSTANCE_BASES: &[&str] = &[
     "ai_ratelimit_usage",
     "ai_ratelimit_backend_status",
     "ai_ratelimit_reserved_tokens",
+    "ai_ratelimit_locally_accounted",
 ];
 
 fn is_decimal_instance_id(id: &str) -> bool {

@@ -43,7 +43,7 @@ Each is toggled independently under `inspect`; at least one must be enabled.
 
 | Surface | Default | What it governs |
 | --- | --- | --- |
-| `request_tool_definitions` | `false` | Tool definitions the client exposes to the model, in every shape listed under [Tool definitions](../plugins.md#tool-definitions): OpenAI `tools[].function.name`, `tools[].custom.name`, and legacy `functions[].name`; OpenAI Responses `tools[].name`, namespaces with the tools in them, and the tools that an `mcp_list_tools` or `tool_search_output` input item replays; Anthropic `tools[].name`; Google `tools[].functionDeclarations[].name` and built-in tools such as `tools[].googleSearch`; Bedrock `toolConfig.tools[].toolSpec.name` and `systemTool.name`. An entry with several shapes is checked under the name of each. The definitions of every request in a batch envelope (Anthropic `requests[].params`, Gemini `batch.input_config.requests.requests[].request`) are read the same way. A provider built-in that carries a `type` but no name of its own (`{"type": "code_interpreter"}`) is governed under its `type`, and a `type` beside a name is checked as well unless the name belongs to it. A disallowed definition is rejected/dry-run; an entry no shape can name is ungovernable. See [Names in tool definitions](#names-in-tool-definitions). |
+| `request_tool_definitions` | `false` | Tool definitions the client exposes to the model, in every shape listed under [Tool definitions](../plugins.md#tool-definitions): OpenAI `tools[].function.name`, `tools[].custom.name`, and legacy `functions[].name`; OpenAI Responses `tools[].name`, namespaces with the tools in them, and the tools that an `mcp_list_tools` or `tool_search_output` input item replays; Anthropic `tools[].name`; Google `tools[].functionDeclarations[].name` and built-in tools such as `tools[].googleSearch`; Bedrock `toolConfig.tools[].toolSpec.name` and `systemTool.name`. An entry with several shapes is checked under the name of each. The definitions of every request in a batch envelope (Anthropic `requests[].params`, Gemini `batch.input_config.requests.requests[].request`) are read the same way. A provider built-in that carries a `type` but no name of its own (`{"type": "code_interpreter"}`) is governed under its `type`, and a `type` beside a name is checked as well unless the name belongs to it. A disallowed definition is rejected/dry-run; `require_approval` counts as disallowed here, because a definition has no arguments to approve. An entry no shape can name is ungovernable. See [Names in tool definitions](#names-in-tool-definitions). |
 | `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, Google `candidates[].content.parts[].functionCall`, Cohere v2 and Ollama `/api/chat` `message.tool_calls[]` (Ollama `arguments` is an object), Bedrock Converse `output.message.content[].toolUse`. |
 | `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` item) plus `response.function_call_arguments.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (`content_block.type: "tool_use"`) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Streams that are not SSE are covered as well: see [Streams that are not SSE](#streams-that-are-not-sse). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
 | `mcp_tool_calls` | `false` | MCP JSON-RPC `tools/call` request bodies (`params.name` + `params.arguments`), including calls inside JSON-RPC **batch arrays**. Omitted `params.arguments` normalizes to `{}` before evaluation (MCP zero-argument calls); provider response `function.arguments` omissions are not normalized. |
@@ -53,8 +53,9 @@ Each is toggled independently under `inspect`; at least one must be enabled.
 
 - **Hold and release.** Tool-call SSE frames are **held** (not forwarded) until
   the call is complete and cleared by policy/approval, then released. On a block
-  the stream is **cut with a terminal SSE error event** and the held frames are
-  dropped, so the disallowed call never reaches the client.
+  the stream is **cut**, by default with a terminal SSE error event
+  (`response.streaming_deny_event`), and the held frames are dropped, so the
+  disallowed call never reaches the client.
 - **Ordering.** Ordinary content/role deltas stream live **until a tool-call
   batch opens**. While a batch is pending, ALL later events (other choices'
   content, keepalives) are held too and released in arrival order when the batch
@@ -216,8 +217,9 @@ pending unit that the governor has not finished governing.
 **Global dry-run does not relabel the decision.** `ai_tool_governor.mode` is
 what records the posture; `ai_tool_governor.decision` keeps the would-be policy
 label. A tool that `enforce` would have blocked is logged as
-`mode=dry_run, decision=deny`; a `require_approval` policy is logged as
-`mode=dry_run, decision=require_approval` (the webhook is not called, so the
+`mode=dry_run, decision=deny`; a call under a `require_approval` policy is logged
+as `mode=dry_run, decision=require_approval`, and a tool definition under one as
+`decision=deny` (the webhook is not called, so the
 terminal `approved` / `approval_denied` labels never appear in dry-run).
 `decision=dry_run` is reserved for two distinct cases: the per-tool
 `tools.<name>.action: dry_run` policy (which is observational even while the
@@ -348,8 +350,8 @@ forwarded ungoverned:
   buffers or governs, is out of scope). Decodable `gzip`/`br`/`zstd` bodies are
   decompressed and the decoded bytes governed normally.
 - **Streaming path**: held tool-call frames plus the partial-event carry are
-  capped at **4 MiB**; past that the stream is cut with the terminal SSE error
-  event. A stream whose leading bytes are neither SSE-shaped nor JSON-shaped
+  capped at **4 MiB**; past that the stream is cut in the same way as on a
+  block. A stream whose leading bytes are neither SSE-shaped nor JSON-shaped
   (opaque = binary/undecodable only — gzip magic or control bytes, e.g.
   compressed bytes whose `Content-Encoding` header a transform stripped, or a
   complete first line with no `:` separator — never a valid SSE stream that
@@ -407,6 +409,51 @@ enforcement with `decision=deny`. The reason label is sticky and bounded, so
 repeated ambiguous frames do not grow metadata cardinality. Generic
 uninspectable causes (encoding, size, non-UTF-8) keep their prior forward-only
 dry-run posture and are not relabeled as ambiguity.
+
+## Refusal responses
+
+In `mode: enforce` a refusal has one of these forms. The body is JSON, except
+for a stream that has already started.
+
+**A tool call was blocked.** The status is `response.deny_status_code` (default
+`403`). It is `502` when the plugin failed closed, for example because no
+approval decision was reached or a batch has more than 64 calls.
+
+```json
+{"error":"AI tool call blocked by ai_tool_governor policy","decision":"deny","detail":"tool 'kubectl.apply' is denied by policy"}
+```
+
+`decision` is `deny` or `approval_denied`. `detail` is a text for people.
+
+**A body cannot be inspected.** The status is always `502`. The error names the
+`request body` or the `response body`.
+
+```json
+{"error":"ai_tool_governor: request body cannot be inspected","decision":"deny","detail":"<reason>"}
+```
+
+**A request offers a tool that policy refuses.** The status is
+`response.deny_status_code`. `tools` has every refused name once.
+
+```json
+{"error":"ai_tool_governor: request exposes disallowed tool definitions","decision":"deny","tools":["kubectl.apply"]}
+```
+
+**A stream was cut.** The client already has the status of the response, so the
+stream ends with this event. With `response.streaming_deny_event: false` it ends
+without it.
+
+```text
+event: error
+data: {"error":{"code":"ai_tool_governor_tool_blocked","message":"Tool call blocked by ai_tool_governor policy."}}
+
+data: [DONE]
+```
+
+`error` is a string in the JSON bodies and an object in the stream event. A `502`
+from this plugin does not mean that the backend failed: look for
+`ai_tool_governor` in `error`, or for `ai_tool_governor.decision` in the
+transaction log.
 
 ## Actions
 
@@ -504,6 +551,14 @@ observational.)
 With `inspect.request_tool_definitions`, every name that a request offers to the
 model has to pass. A name is looked up like the name of a call: an exact key,
 then the globs, then `default_action`.
+
+**`require_approval` refuses a definition.** A definition has no arguments to
+send to the webhook, so `require_approval`, from a `tools` entry or from
+`default_action`, works like `deny` for it: the request is refused with
+`response.deny_status_code` and the webhook is not called. In `mode: dry_run`
+the request is forwarded and recorded with `decision = deny`. If clients define
+tools that need approval, leave `request_tool_definitions` off and let
+`response_tool_calls` or `streaming_response_tool_calls` govern the calls.
 
 | Entry | Names that are checked |
 | --- | --- |
@@ -616,7 +671,7 @@ every other surface is `false` or omitted.
 
 | Key | Type | Default | Admitted values and notes |
 | --- | --- | --- | --- |
-| `action` | string | **required** | `allow` \| `deny` \| `redact_args` \| `require_approval` \| `dry_run`. `redact_args` additionally requires at least one `blocked_arg_patterns` entry. |
+| `action` | string | **required** | `allow` \| `deny` \| `redact_args` \| `require_approval` \| `dry_run`. `redact_args` additionally requires at least one `blocked_arg_patterns` entry. For a request tool definition, `require_approval` works like `deny`; see [Names in tool definitions](#names-in-tool-definitions). |
 | `risk` | string | `low` | `low` \| `medium` \| `high` \| `critical`. Surfaced as `ai_tool_governor.risk` (max across a batch) and sent in approval requests. Purely a label — it does not itself change the decision. |
 | `max_arg_bytes` | integer ≥ 0 | unset (no cap) | Deny when the raw arguments string exceeds this many bytes. |
 | `required_args` | array of strings | `[]` | Each entry must be a non-empty string. Deny when any listed key is absent from the parsed arguments object. |
@@ -774,7 +829,18 @@ decisions are simply not cached. When the endpoint is unreachable,
 `fail_on_error: reject` blocks the call (`warn`/`allow` fail open).
 
 The webhook returns `{"decision":"allow"|"deny"}` (or `{"allow":true|false}`),
-optionally with `{"approval_id":"..."}`.
+optionally with `{"approval_id":"..."}`. The governor reads the answer like this:
+
+- A `decision` string allows the call when it is `allow`, `allowed`, or
+  `approved`, in any letter case. Every other string denies it, and a boolean
+  beside it is ignored.
+- Without a `decision` string, the boolean `allow` decides, or `approved` when
+  there is no `allow`.
+- The id is the string `approval_id`, or `id` when there is no `approval_id`.
+- A status other than 2xx, a body that is not JSON, duplicate member names, and
+  a body from which neither rule can read an answer are endpoint errors.
+  `approval.fail_on_error` decides about the call.
+
 Approval response bodies are capped at 64 KiB while streaming; an oversized or
 unreadable response is handled through `approval.fail_on_error` rather than
 buffered without bound.
@@ -824,6 +890,26 @@ match), `approval_id`, `arguments_hashes`
   `decision`; a forwarding outcome leaves any decision to other surfaces,
   while the default enforce rejection records `decision = deny` as the
   rejection outcome.
+
+**Decision values**, from the weakest to the strongest:
+
+| `decision` | Meaning |
+| --- | --- |
+| `allow` | Policy let every call pass, without an approval. A call whose arguments were redacted counts as allowed; `redacted_tools` names it. |
+| `dry_run` | A tool with `action: dry_run` was forwarded, or global `mode: dry_run` observed `ambiguous_json`. |
+| `approved` | A call that needs approval was let through: the endpoint allowed it, a cached decision allowed it, or the endpoint could not be evaluated and `approval.fail_on_error` is `warn` or `allow`. |
+| `require_approval` | A call needs approval, and global `mode: dry_run` did not ask for it. |
+| `approval_denied` | A call that needs approval was blocked: the endpoint or a cached decision denied it, or no decision was reached (an endpoint error under `fail_on_error: reject`, or the 30s limit for the batch). |
+| `deny` | Policy or a fixed limit of the plugin refused a call, policy refused a tool definition, or `mode: enforce` refused a body that cannot be inspected. In global `mode: dry_run` the call was forwarded. |
+
+`approved` alone does not prove that the endpoint agreed to every call. The keys
+describe all calls that were checked together, and `approval_id` lists the ids
+that the endpoint sent for any of them; a cached decision and a call let through
+by `fail_on_error` add none. `warn` also logs a sampled warning, `allow` logs
+nothing. For `approval_denied` on a call that is not streamed, the client status
+typically shows the reason, unless both statuses are the same:
+`response.deny_status_code` when the endpoint or a cached decision denied the
+call, `502` when no decision was reached.
 
 **Bounded observation ledgers.** The comma-delimited cumulative fields —
 `tool_names`, `policy_ids`, `approval_id`, `arguments_hashes`, and

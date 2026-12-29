@@ -7052,6 +7052,14 @@ async fn redis_unavailable_stream_reconcile_charges_local_window_and_finalizes_r
             scoped_meta(&ctx, "ai_ratelimit_locally_accounted").map(String::as_str),
             Some("true")
         );
+        // The marker is for operators, so log sinks must print its value.
+        assert!(
+            !ferrum_edge::plugins::utils::metadata_redaction::metadata_value_is_redacted_with(
+                &plugin.metadata_key_for_test("ai_ratelimit_locally_accounted"),
+                &[],
+                &[],
+            )
+        );
         assert_eq!(
             scoped_meta(&ctx, "ai_ratelimit_reservation_reconciled").map(String::as_str),
             Some("true")
