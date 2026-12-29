@@ -507,6 +507,10 @@ streamPorts:
     service: true
 ```
 
+With `networkPolicy.enabled=true` the chart opens every declared stream port to
+all sources, also without `service: true`, so a listener that you reach through
+your own Service, a load balancer or the pod IP stays reachable.
+
 Gateway API `TCPRoute` / `TLSRoute` / `UDPRoute` listeners materialize Ferrum
 stream proxies on the Gateway listener port itself (`TLSRoute` as SNI
 passthrough on `protocol: TLS` / `tls.mode: Passthrough`, or as SNI-routed

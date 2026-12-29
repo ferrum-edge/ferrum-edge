@@ -146,7 +146,8 @@ ports:
 # Stream (raw TCP/UDP) proxy listeners. Ferrum binds these from its config
 # (`listen_port`); Kubernetes only routes to them if the matching container and
 # Service ports exist. Declare each here. `service: true` publishes the port on
-# the proxy Service.
+# the proxy Service. networkPolicy.enabled=true opens every port declared here,
+# published or not.
 # Each containerPort must differ from the chart's own ports (ports.proxyHttp,
 # ports.proxyHttps, ports.adminHttp, ports.adminHttps and, in cp mode,
 # ports.cpGrpc), for TCP and UDP alike: the gateway reserves those numbers for
