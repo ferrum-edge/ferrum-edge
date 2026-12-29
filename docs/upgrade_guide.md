@@ -4232,12 +4232,12 @@ one fail-closed replay-partition contract
   `Content-Length`) bypasses lookup and storage.
 - **By default, every caller is partitioned by canonical peer address.** The
   origin observes it through Ferrum's regenerated `X-Forwarded-For`, for
-  authenticated callers as much as anonymous ones. The new `anonymous_caller_scope` option
-  (default `caller_address`) lets you attest that a route's origin does not vary
-  by caller address and restore the previous sharing with
-  `anonymous_caller_scope: "shared"` — but that attestation covers **anonymous**
-  callers only. In `response_caching` and `ai_semantic_cache`, authenticated
-  callers always bind their address, and there is no opt-out.
+  authenticated callers as much as anonymous ones. The new
+  `anonymous_caller_scope` option (default `caller_address`) lets you attest that
+  a route's origin does not vary by caller address and restore the previous
+  sharing with `anonymous_caller_scope: "shared"` — but that attestation covers
+  **anonymous** callers only. In `response_caching` and `ai_semantic_cache`,
+  authenticated callers always bind their address, and there is no opt-out.
   `request_deduplication` can bind the verified principal alone, without
   credentials or address, with `caller_partition: authenticated_identity`; see
   its [parameters](plugins.md#request_deduplication). A caller whose canonical
@@ -4327,17 +4327,18 @@ one fail-closed replay-partition contract
   both caches: the `traceparent` that `otel_tracing` or `workload_metrics`
   forwards, an identifier that `correlation_id` generated, and the
   `x-ratelimit-*` values that `rate_limiting` forwards, as long as no later
-  plugin rewrites them. A cached route can therefore keep these plugins. When a client, CDN, or load
-  balancer stamps an identifier on every request, name that header in
-  `ignore_request_headers` of [`response_caching`](plugins.md#response_caching),
-  or remove it with a `request_transformer` header rule in front of
-  `ai_semantic_cache`. Both also remove it from what the backend receives.
-  Response-header replay sanitation still strips trace identifiers from a
-  retained response; that contract is unchanged.
+  plugin rewrites them. A cached route can therefore keep these plugins. When a
+  client, CDN, or load balancer stamps an identifier on every request, name that
+  header in `ignore_request_headers` of
+  [`response_caching`](plugins.md#response_caching), or remove it with a
+  `request_transformer` header rule in front of `ai_semantic_cache`. Both also
+  remove it from what the backend receives. Response-header replay sanitation
+  still strips trace identifiers from a retained response; that contract is
+  unchanged.
 - **`scope_by_consumer: false` no longer disables caller isolation.** By default,
   every key now binds an authorization-context fingerprint (mechanism, identity,
-  consumer, peer SPIFFE identity, and digests of the credentials presented), so two
-  credentials that render as one display subject with different scopes never
+  consumer, peer SPIFFE identity, and digests of the credentials presented), so
+  two credentials that render as one display subject with different scopes never
   share a retained result. The credential registry includes configured custom
   header locations for `key_auth`,
   `jwt_auth`, `jwks_auth`, and `oauth2_introspection`; credential-bearing query

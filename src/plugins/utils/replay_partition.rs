@@ -1039,8 +1039,8 @@ pub fn append_request_context_partition(
 /// client sent none (issue #7130), the `traceparent` the gateway trace owner
 /// minted with a fresh span id, and the `x-ratelimit-*` counters a
 /// `rate_limiting` instance with `expose_headers` forwards while their live
-/// value still matches that limiter's staging. All change on every request,
-/// so binding them makes every entry unreachable. Client-supplied or rewritten
+/// value still matches that limiter's staging. Binding state that changes on
+/// every request makes every entry unreachable. Client-supplied or rewritten
 /// values stay bound. Keep every other origin input and the independent
 /// caller/destination partitions intact.
 pub fn append_semantic_request_context_partition(
