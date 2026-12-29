@@ -114,9 +114,10 @@ either:
   them differently, so they cannot pair the `reporter` sides of one deny.
 - **Egress destinations are not charted.** The mesh outbound registry plugin
   keeps `/metrics` bounded with three fixed `host` buckets: `<admit_explicit>`
-  and `<admit_wildcard>` for admits and `<denied>` for every deny. For the real
-  destinations of admitted requests, use the `backend_target` field of the
-  transaction logs; a denied host is in the rate-limited
+  and `<admit_wildcard>` for admits and `<denied>` for every deny. For an
+  admitted request, `backend_target` in the transaction logs is the selected
+  upstream, which can be an endpoint address instead of the requested host. A
+  denied host is in the rate-limited
   `Mesh REGISTRY_ONLY: rejecting HTTP egress to unadmitted destination` warning.
 - **SVID expiry thresholds are fixed in the JSON.** The certificate-posture
   colors and counters use the default alert thresholds (1200 and 600 seconds),

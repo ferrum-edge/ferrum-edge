@@ -335,6 +335,7 @@ fn certificate_expiry_runbook_asks_for_a_rollout_without_live_reload() {
         "publish the certificate first, then restart or roll out the gateway",
         "`FERRUM_DB_TLS_LIVE_RELOAD_ENABLED` (default `false`)",
         "The gauge describes the certificate in the configured source, not the one the listener serves",
+        "it clears when every replica reports more than `certExpiringSeconds`",
         "openssl s_client",
     ] {
         assert!(section.contains(needle), "the runbook must say: {needle}");

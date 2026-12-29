@@ -293,9 +293,12 @@ With live reload on, confirm the installed rotation in
 `GET /admin/tls/events` or `ferrum_tls_cert_rotations_total{outcome="success"}`.
 
 The gauge describes the certificate in the configured source, not the one the
-listener serves. It moves, and this alert clears, once the inventory snapshot
-reads the updated source, even if the gateway still serves the old certificate.
-Check the served chain:
+listener serves. It moves once the inventory snapshot reads the updated source,
+even if the gateway still serves the old certificate. The alert uses the lowest
+value of all replicas, so it clears when every replica reports more than
+`certExpiringSeconds`. A certificate with a shorter lifetime than that, such as a
+1-hour `gateway_svid`, never clears it, also when it is renewed on time: silence
+the alert for that `surface`. Check when the served certificate expires:
 
 ```bash
 openssl s_client -connect <gateway-host>:<https-port> -servername <sni> </dev/null \

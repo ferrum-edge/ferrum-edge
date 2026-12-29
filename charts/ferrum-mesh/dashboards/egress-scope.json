@@ -146,7 +146,7 @@
     {
       "id": 4,
       "title": "Admits by match type (exact / wildcard)",
-      "description": "The host label is one of two fixed buckets: <admit_explicit> for an exact registry entry, <admit_wildcard> for a wildcard entry. Destination names are in the transaction logs, not in this metric.",
+      "description": "The host label is one of two fixed buckets: <admit_explicit> for an exact registry entry, <admit_wildcard> for a wildcard entry. This metric does not carry the requested host.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
