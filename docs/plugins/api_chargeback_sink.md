@@ -1416,23 +1416,23 @@ component samples.
 insert attempt counts once, so a batch that is retried or split can count several
 times. `reason` is one of six values:
 
-| `reason` | Recorded when |
+| `reason` | Typically recorded when |
 |---|---|
-| `network` | The request did not reach ClickHouse or its response was lost, for example on a DNS failure or a refused connection. Also recorded when the acknowledgement could not be read in full or was not empty, and when ClickHouse answered with a status outside `200`, `204`, `4xx`, and `5xx`. |
+| `network` | The request did not reach ClickHouse or its response was lost, for example on a DNS failure or a refused connection. Also recorded when the acknowledgement could not be read in full, or was not empty and held no ClickHouse exception, and when ClickHouse answered with a status outside `200`, `204`, `4xx`, and `5xx`. |
 | `timeout` | The request, or reading its acknowledgement, timed out. |
-| `tls` | The TLS session with ClickHouse failed, for example on an untrusted certificate, or the gateway could not build its HTTP client. |
+| `tls` | The TLS handshake with ClickHouse failed, for example on an untrusted certificate, or the gateway could not build its HTTP client. |
 | `http_4xx` | ClickHouse answered with a `4xx` status, or with `200` or `204` and an exception that a retry cannot fix. An exception whose code cannot be read counts here. |
 | `http_5xx` | ClickHouse answered with a `5xx` status, or with `200` or `204` and an exception that is known to be transient. |
-| `serialize` | The gateway failed before or after the HTTP exchange. The causes are listed below. |
+| `serialize` | The gateway failed before or after the HTTP exchange. Typical causes are listed below. |
 
-`serialize` rarely means a data-format error. It covers these cases:
+`serialize` rarely means a data-format error. It typically covers these cases:
 
 - A batch could not be encoded, or its body did not fit in the retained-byte
   ceiling.
 - A snapshot could not be prepared or written to the spool, no spool was
   available for it, or its worker did not complete.
-- Replay could not claim, read, or release a spool file, the file changed or was
-  replaced during replay, or the retained-byte ceiling left no room to read it.
+- Replay could not read a spool file, the file changed or was replaced during
+  replay, or the retained-byte ceiling left no room to read it.
 
 Alert on `reason="serialize"` together with `chargeback_sink_spool_available`,
 because it can mean that billing rows are not being spooled or replayed.
