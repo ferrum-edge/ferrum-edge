@@ -26,16 +26,16 @@
 
 use bytes::Bytes;
 use ferrum_edge::_test_support::{
-    H3AuthorizedHeadersWrite, H3AuthorizedWrite, attribute_streaming_headers_deadline_for_test,
-    await_authorized_response_write_for_test,
+    H3AuthorizedHeadersWrite, H3AuthorizedWrite, H3BoundedWait,
+    attribute_streaming_headers_deadline_for_test, await_authorized_response_write_for_test,
     await_authorized_response_write_with_route_sleep_for_test,
     await_offered_response_write_for_test, await_route_request_deadline_for_test,
-    h3_plain_bridge_backend_request_for_test, h3_route_attempt_bounds_for_test,
-    h3_route_deadline_reset_code_for_test, h3_route_deadline_terminal_for_test,
-    h3_route_deadline_wire_bits_for_test, h3_route_deadlines_armed_for_test,
-    proxy_body_streaming_for_test, proxy_body_with_client_grpc_deadline_for_test,
-    proxy_body_with_route_request_deadline_for_test, route_deadline_expiry_response_for_test,
-    route_request_deadline_outcome_for_test,
+    await_within_stream_deadlines_for_test, h3_plain_bridge_backend_request_for_test,
+    h3_route_attempt_bounds_for_test, h3_route_deadline_reset_code_for_test,
+    h3_route_deadline_terminal_for_test, h3_route_deadline_wire_bits_for_test,
+    h3_route_deadlines_armed_for_test, proxy_body_streaming_for_test,
+    proxy_body_with_client_grpc_deadline_for_test, proxy_body_with_route_request_deadline_for_test,
+    route_deadline_expiry_response_for_test, route_request_deadline_outcome_for_test,
 };
 use ferrum_edge::config::types::{GatewayConfig, PluginConfig, Proxy};
 use ferrum_edge::proxy::auth_lifetime::{
@@ -667,6 +667,120 @@ fn a_parked_streaming_headers_write_is_attributed_to_the_route_deadline() {
     }
 }
 
+/// A stream inspector that waits for a remote verdict keeps its relay from
+/// polling any timer, so the wait itself ends at the earlier of the relay's
+/// deadlines. Authorization wins an exact tie, and is the only outcome that
+/// records a termination.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_stream_inspector_is_cut_at_the_earlier_deadline() {
+    let expired = Some(StreamAuthTermination::CredentialExpired);
+    for (auth_after, route_after, termination) in [
+        (None, Some(1), None),
+        (Some(5), Some(1), None),
+        (Some(1), None, expired),
+        (Some(1), Some(5), expired),
+        (Some(1), Some(1), expired),
+    ] {
+        let started = Instant::now();
+        let after = |seconds| started + Duration::from_secs(seconds);
+        let plan = auth_after.map(|seconds| StreamAuthDeadline {
+            at: after(seconds),
+            termination: StreamAuthTermination::CredentialExpired,
+        });
+        let route_sleep = route_after.map(|seconds| tokio::time::sleep_until(after(seconds)));
+        tokio::pin!(route_sleep);
+        let latch = StreamAuthTerminationLatch::default();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&dropped));
+        let inspection = async move {
+            let _flag = flag;
+            std::future::pending::<&'static str>().await
+        };
+
+        let outcome =
+            await_within_stream_deadlines_for_test(plan, route_sleep.as_mut(), &latch, inspection)
+                .await;
+
+        let case = format!("authorization {auth_after:?}, route {route_after:?}");
+        assert_eq!(started.elapsed(), Duration::from_secs(1), "{case}");
+        let cut = termination.map_or(
+            H3BoundedWait::RouteDeadlineExceeded,
+            H3BoundedWait::AuthorizationExpired,
+        );
+        assert_eq!(outcome, cut, "{case}");
+        assert_eq!(latch.observed(), termination, "{case}");
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "{case}: the cut must cancel the inspection"
+        );
+    }
+}
+
+/// An inspection that answers inside both deadlines returns its own result, and
+/// neither deadline moves.
+#[tokio::test(start_paused = true)]
+async fn an_inspection_inside_the_deadlines_returns_its_action() {
+    let started = Instant::now();
+    let route_deadline = started + Duration::from_secs(5);
+    let plan = StreamAuthDeadline {
+        at: started + Duration::from_secs(6),
+        termination: StreamAuthTermination::CredentialExpired,
+    };
+    let route_sleep = Some(tokio::time::sleep_until(route_deadline));
+    tokio::pin!(route_sleep);
+    let latch = StreamAuthTerminationLatch::default();
+
+    let outcome =
+        await_within_stream_deadlines_for_test(Some(plan), route_sleep.as_mut(), &latch, async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            "released"
+        })
+        .await;
+    assert_eq!(outcome, H3BoundedWait::Finished("released"));
+    assert_eq!(started.elapsed(), Duration::from_secs(1));
+
+    let outcome = await_within_stream_deadlines_for_test(
+        Some(plan),
+        route_sleep.as_mut(),
+        &latch,
+        std::future::pending::<&'static str>(),
+    )
+    .await;
+    assert_eq!(outcome, H3BoundedWait::RouteDeadlineExceeded);
+    assert_eq!(Instant::now(), route_deadline);
+    assert_eq!(latch.observed(), None);
+}
+
+/// A deadline that has passed refuses the inspection without polling it, even
+/// one that would answer at once.
+#[tokio::test(start_paused = true)]
+async fn an_elapsed_deadline_never_starts_an_inspection() {
+    let now = Instant::now();
+    let plan = StreamAuthDeadline {
+        at: now,
+        termination: StreamAuthTermination::CredentialExpired,
+    };
+    for (plan, route_at) in [(Some(plan), None), (None, Some(now))] {
+        let route_sleep = route_at.map(tokio::time::sleep_until);
+        tokio::pin!(route_sleep);
+        let latch = StreamAuthTerminationLatch::default();
+        let polled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&polled);
+        let outcome = await_within_stream_deadlines_for_test(
+            plan,
+            route_sleep.as_mut(),
+            &latch,
+            std::future::poll_fn(move |_cx| {
+                flag.store(true, Ordering::SeqCst);
+                Poll::Ready("released")
+            }),
+        )
+        .await;
+        assert_ne!(outcome, H3BoundedWait::Finished("released"));
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+}
+
 /// A native route cut resets with `H3_REQUEST_CANCELLED` BEFORE
 /// `abort_committed()`: the first reset code is the one on the wire, so the
 /// committed guard's own reset would otherwise replace the route cut's code.
@@ -691,6 +805,15 @@ fn match_arms<'a>(source: &'a str, arm: &str, next_variant: &str) -> Vec<&'a str
         arms.push(rest.split(next_variant).next().unwrap_or_default());
     }
     arms
+}
+
+/// The statements of the relays' shared route cut, one body per inspected relay.
+fn shared_route_cuts(source: &str) -> Vec<&str> {
+    source
+        .split("macro_rules! cut_at_route_deadline {")
+        .skip(1)
+        .map(|rest| rest.split("}};").next().unwrap_or_default())
+        .collect()
 }
 
 /// Every write seam of every streaming relay races the route body deadline,
@@ -731,7 +854,24 @@ fn native_http3_route_deadline_races_every_parked_client_write() {
             seams,
             "http3/{file}.rs: every write seam must handle a route expiry"
         );
-        for arm in cuts {
+        // The inspected relays share one cut between their write seam, their
+        // `select!` arm, and their inspector calls.
+        let shared_cuts = shared_route_cuts(source);
+        assert_eq!(
+            shared_cuts.len(),
+            if file == "server" { 2 } else { 1 },
+            "http3/{file}.rs: update the shared route cut parity table"
+        );
+        let shared_users = cuts
+            .iter()
+            .filter(|arm| arm.contains("cut_at_route_deadline!()"))
+            .count();
+        assert_eq!(shared_users, shared_cuts.len(), "http3/{file}.rs");
+        for arm in cuts
+            .into_iter()
+            .filter(|arm| !arm.contains("cut_at_route_deadline!()"))
+            .chain(shared_cuts)
+        {
             assert!(
                 arm.contains("cancel_response_stream(")
                     || arm.contains("H3TrailerFinishError::RouteDeadline"),
@@ -830,6 +970,74 @@ fn native_http3_route_deadline_races_every_parked_client_write() {
     // policy cut, or `ai_federation` charges the provider for it.
     assert!(helper.contains("route_deadline_cut: true"));
     assert!(!helper.contains("route_deadline_cut: false"));
+}
+
+/// Every stream-inspector call of the HTTP/3 relays runs under the relay's
+/// deadlines, and an expiry there ends in the same cuts as the relay's own
+/// `select!` arms: the relay polls no timer until the inspector returns.
+#[test]
+fn http3_deadlines_race_every_stream_inspector_call() {
+    let server = include_str!("../../../src/http3/server.rs");
+    let bridge = include_str!("../../../src/http3/cross_protocol.rs");
+    for (file, source, relays) in [("server", server, 2), ("cross_protocol", bridge, 1)] {
+        for call in ["inspector.on_chunk(", "inspector.on_end("] {
+            assert_eq!(
+                source.matches(call).count(),
+                relays,
+                "http3/{file}.rs: update the inspector call parity table"
+            );
+            assert_eq!(
+                source
+                    .matches(&format!("inspect_within_deadlines!({call}"))
+                    .count(),
+                relays,
+                "http3/{file}.rs: `{call}` must not outlive the relay's deadlines"
+            );
+        }
+        let waits: Vec<&str> = source
+            .split("macro_rules! inspect_within_deadlines {")
+            .skip(1)
+            .collect();
+        assert_eq!(waits.len(), relays, "http3/{file}.rs");
+        for wait in waits {
+            let (call, outcomes) = wait
+                .split_once(".await")
+                .expect("the inspector call is awaited");
+            assert!(call.contains("stream_util::await_within_stream_deadlines("));
+            assert!(call.contains("route_body_sleep.as_mut(),"));
+            assert!(call.contains("auth_deadline"));
+            let route = match_arms(
+                outcomes,
+                "H3BoundedWait::RouteDeadlineExceeded =>",
+                "H3BoundedWait::",
+            );
+            assert!(route[0].contains("cut_at_route_deadline!();"));
+            let authorization = outcomes
+                .split("H3BoundedWait::AuthorizationExpired(termination) =>")
+                .nth(1)
+                .expect("an authorization expiry ends the inspection");
+            assert!(
+                authorization
+                    .split("None")
+                    .next()
+                    .is_some_and(|arm| arm.contains("cut_at_authorization_lifetime!(termination);"))
+            );
+        }
+        // The relays' own `select!` arms use the same cuts.
+        assert_eq!(
+            source
+                .matches("optional_sleep_elapsed(route_body_sleep.as_mut()) => {\n")
+                .count(),
+            relays,
+            "http3/{file}.rs"
+        );
+        let shared_arms = source
+            .split("optional_sleep_elapsed(route_body_sleep.as_mut()) => {\n")
+            .skip(1)
+            .filter(|arm| arm.trim_start().starts_with("cut_at_route_deadline!();"))
+            .count();
+        assert_eq!(shared_arms, relays, "http3/{file}.rs");
+    }
 }
 
 /// The bridge's buffered writer settles the backend exchange BEFORE its first

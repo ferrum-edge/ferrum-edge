@@ -9598,6 +9598,9 @@ pub enum ResponseStreamInspectorStage {
 /// channel body (which cannot borrow the request `ctx`). The proxy drives it
 /// chunk-by-chunk and relays the returned [`ResponseStreamAction`] bytes.
 ///
+/// A call can be dropped while it waits: the route deadline or the authorization
+/// lifetime of the response ends the stream, and the inspector with it.
+///
 /// # Terminal payloads
 ///
 /// A `Terminate` payload never carries backend bytes that a later chained

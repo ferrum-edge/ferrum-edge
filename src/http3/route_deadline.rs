@@ -30,7 +30,8 @@
 //! * That bound also races every downstream write of a streaming relay
 //!   (HEADERS, DATA, trailers, FIN), so a client that stops reading cannot
 //!   park the relay in QUIC flow control past it: the parked write is cut the
-//!   same way.
+//!   same way. It races every stream-inspector call too, so an inspector that
+//!   waits for its provider is cancelled at the bound.
 //!
 //! gRPC-flavored requests fold both bounds into their RPC deadline instead
 //! (`RequestContext::arm_route_request_deadline`), which the native-H3 gRPC
