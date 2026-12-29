@@ -2976,6 +2976,130 @@ fn destination_rule_consistent_hash_ring_tuning_is_reported_as_deferred() {
         "a consistentHash without ring tuning has nothing deferred"
     );
 }
+
+/// Istio `trafficPolicy` fields Ferrum accepts without enforcing are listed in
+/// `deferred_fields` and logged at top-level, `portLevelSettings`, and subset
+/// scope instead of a silent `Accepted`.
+#[test]
+fn destination_rule_unenforced_traffic_policy_fields_are_reported_as_deferred() {
+    let top_level = object(
+        "networking.istio.io/v1",
+        "DestinationRule",
+        "dr-top-unenforced",
+        json!({
+            "host": "h-top.default.svc.cluster.local",
+            "trafficPolicy": {
+                "proxyProtocol": {"version": "V2"},
+                "retryBudget": {"percent": 20, "minRetryConcurrency": 3},
+                "tunnel": {"targetHost": "external.example.com", "targetPort": 443},
+                "connectionPool": {
+                    "tcp": {"maxConnectionDuration": "60s"},
+                    "http": {"useClientProtocol": true}
+                },
+                "loadBalancer": {
+                    "simple": "ROUND_ROBIN",
+                    "warmup": {"duration": "30s"},
+                    "warmupDurationSecs": "30s"
+                }
+            }
+        }),
+    );
+    let port_level = object(
+        "networking.istio.io/v1",
+        "DestinationRule",
+        "dr-port-unenforced",
+        json!({
+            "host": "h-port.default.svc.cluster.local",
+            "trafficPolicy": {"portLevelSettings": [{
+                "port": {"number": 8080},
+                "connectionPool": {"tcp": {"maxConnectionDuration": "60s"}}
+            }]}
+        }),
+    );
+    let subset = object(
+        "networking.istio.io/v1",
+        "DestinationRule",
+        "dr-subset-unenforced",
+        json!({
+            "host": "h-subset.default.svc.cluster.local",
+            "subsets": [{
+                "name": "v1",
+                "labels": {"version": "v1"},
+                "trafficPolicy": {"loadBalancer": {
+                    "simple": "ROUND_ROBIN", "warmupDurationSecs": "30s"
+                }}
+            }]
+        }),
+    );
+    // An explicit `false` asks for what Ferrum already does.
+    let plain = object(
+        "networking.istio.io/v1",
+        "DestinationRule",
+        "dr-plain-pool",
+        json!({
+            "host": "h-plain-pool.default.svc.cluster.local",
+            "trafficPolicy": {"connectionPool": {
+                "tcp": {"connectTimeout": "2s"},
+                "http": {"useClientProtocol": false}
+            }}
+        }),
+    );
+    let objects = [top_level, port_level, subset, plain];
+    let expected: [(&str, &[&str]); 4] = [
+        (
+            "dr-top-unenforced",
+            &[
+                "proxyProtocol",
+                "retryBudget",
+                "tunnel",
+                "connectionPool.tcp.maxConnectionDuration",
+                "connectionPool.http.useClientProtocol",
+                "loadBalancer.warmup",
+                "loadBalancer.warmupDurationSecs",
+            ],
+        ),
+        (
+            "dr-port-unenforced",
+            &["connectionPool.tcp.maxConnectionDuration"],
+        ),
+        ("dr-subset-unenforced", &["loadBalancer.warmupDurationSecs"]),
+        ("dr-plain-pool", &[]),
+    ];
+
+    let translation =
+        translate_k8s_objects(&objects, options()).expect("DestinationRules translate");
+    let updates = plan_istio_status_updates(&objects, options());
+    for (name, fields) in expected {
+        let warnings: Vec<&String> = translation
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains(name) && warning.contains("not applied"))
+            .collect();
+        assert_eq!(warnings.len(), fields.len(), "{name}: {warnings:?}");
+        let deferred = deferred_fields_of(&updates, name);
+        assert_eq!(deferred.len(), fields.len(), "{name}: {deferred:?}");
+        for field in fields {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.contains(&format!("trafficPolicy.{field} (not applied"))),
+                "{name} must warn about {field}: {warnings:?}"
+            );
+            assert!(
+                deferred
+                    .iter()
+                    .any(|entry| entry.starts_with(&format!("{field} (not applied"))),
+                "{name} must report {field} as deferred: {deferred:?}"
+            );
+        }
+        let update = update_for(&updates, "DestinationRule", name);
+        let accepted = find_condition(
+            update.status["conditions"].as_array().expect("conditions"),
+            "FerrumAccepted",
+        );
+        assert_eq!(accepted["status"], "True", "{name} stays accepted");
+    }
+}
 fn object_in(api_version: &str, kind: &str, namespace: &str, name: &str, spec: Value) -> K8sObject {
     let mut object = object(api_version, kind, name, spec);
     object.metadata.namespace = namespace.to_string();

@@ -252,6 +252,12 @@ section is canonical for the detail.
   enforced as a reinterpreted 503-on-overflow in-flight HTTP/1.1 request gate
   keyed by logical destination; issue #3778.) See
   [DestinationRule limitations](mesh.md#destinationrule-limitations--approximations--deferred-fields).
+- **DR `trafficPolicy` `proxyProtocol`, `retryBudget`, `tunnel`,
+  `connectionPool.tcp.maxConnectionDuration`,
+  `connectionPool.http.useClientProtocol`, `loadBalancer.warmup` and
+  `loadBalancer.warmupDurationSecs`** — **Deferred** at every scope with a
+  translate-time warning. See
+  [DestinationRule limitations](mesh.md#destinationrule-limitations--approximations--deferred-fields).
 - **DR `subsets[].trafficPolicy.portLevelSettings`** — **Deferred** with a
   translate-time warning; only top-level `trafficPolicy.portLevelSettings` is
   honored. Express per-port policy at top level or via subset `connectionPool`

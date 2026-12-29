@@ -1231,6 +1231,11 @@ fn destination_rule_status(
             }
             deferred.extend(deferred_locality_lb_fields(&object.spec));
             deferred.extend(deferred_consistent_hash_fields(&object.spec));
+            deferred.extend(
+                crate::config_sources::k8s::destination_rule_deferred_traffic_policy_fields(
+                    &object.spec,
+                ),
+            );
             let message = if deferred.is_empty() {
                 format!("Ferrum accepted this DestinationRule (host: {host})")
             } else {

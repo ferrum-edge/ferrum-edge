@@ -2226,6 +2226,80 @@ fn port_from_string(object: &K8sObject, raw: &str, field: &str) -> Result<u16, K
     port_from_u64(object, parsed, field)
 }
 
+/// `trafficPolicy` fields of Istio's DestinationRule that Ferrum accepts but
+/// does not enforce: the path below the policy block, and the text reported
+/// for it.
+const UNENFORCED_TRAFFIC_POLICY_FIELDS: &[(&[&str], &str)] = &[
+    (
+        &["proxyProtocol"],
+        "proxyProtocol (not applied: no PROXY protocol header is sent to the backend)",
+    ),
+    (
+        &["retryBudget"],
+        "retryBudget (not applied: concurrent retries are not limited; use \
+         connectionPool.http.maxRetries to cap the retries of each request)",
+    ),
+    (
+        &["tunnel"],
+        "tunnel (not applied: TCP and TLS routes are not tunneled through the destination host)",
+    ),
+    (
+        &["connectionPool", "tcp", "maxConnectionDuration"],
+        "connectionPool.tcp.maxConnectionDuration (not applied: a backend connection is not \
+         closed after this duration)",
+    ),
+    (
+        &["connectionPool", "http", "useClientProtocol"],
+        "connectionPool.http.useClientProtocol (not applied: the backend HTTP version does not \
+         follow the client's)",
+    ),
+    (
+        &["loadBalancer", "warmup"],
+        "loadBalancer.warmup (not applied: traffic to a new endpoint is not ramped up)",
+    ),
+    (
+        &["loadBalancer", "warmupDurationSecs"],
+        "loadBalancer.warmupDurationSecs (not applied: traffic to a new endpoint is not ramped \
+         up)",
+    ),
+];
+
+/// `deferred_fields` entries for [`UNENFORCED_TRAFFIC_POLICY_FIELDS`] present
+/// in the top-level, `portLevelSettings`, or subset policy of one
+/// DestinationRule. Shared with `istio_status` so the report cannot diverge
+/// from the translation warnings.
+pub(crate) fn destination_rule_deferred_traffic_policy_fields(spec: &Value) -> Vec<&'static str> {
+    let top_level = spec.get("trafficPolicy");
+    let port_level_policies = top_level
+        .and_then(|policy| policy.get("portLevelSettings"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let subset_policies = spec
+        .get("subsets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|subset| subset.get("trafficPolicy"));
+    let policies: Vec<&Value> = top_level
+        .into_iter()
+        .chain(port_level_policies)
+        .chain(subset_policies)
+        .collect();
+    UNENFORCED_TRAFFIC_POLICY_FIELDS
+        .iter()
+        .filter(|(path, _)| {
+            policies.iter().any(|policy| {
+                path.iter()
+                    .try_fold(*policy, |value, key| value.get(*key))
+                    // An explicit `false` asks for what Ferrum already does.
+                    .is_some_and(|value| !value.is_null() && value.as_bool() != Some(false))
+            })
+        })
+        .map(|(_, label)| *label)
+        .collect()
+}
+
 fn destination_rule(
     acc: &mut K8sAccumulator,
     object: &K8sObject,
@@ -2271,6 +2345,13 @@ fn destination_rule(
         .flatten()
         .map(|subset| translate_subset(acc, object, subset))
         .collect::<Result<Vec<_>, _>>()?;
+
+    for field in destination_rule_deferred_traffic_policy_fields(&object.spec) {
+        acc.warnings.push(format!(
+            "DestinationRule {:?}/{:?}: trafficPolicy.{field}",
+            object.metadata.namespace, object.metadata.name
+        ));
+    }
 
     // `spec.exportTo` visibility (issue #2465). Istio's default for an
     // omitted — or explicitly empty — list is PUBLIC, so it is materialized as
