@@ -443,12 +443,12 @@ Pre-built hash map indexes for O(1) credential lookup during authentication. The
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `tracked_key_count` | integer | Total keys currently tracked across deduplicated plugin instances that report a tracked-key count: rate limiters (`rate_limiting` and the other rate-limiting plugins) plus other state/cache plugins such as `request_deduplication`, `ai_semantic_cache`, and `adaptive_concurrency`. For `rate_limiting`, each key is one rate-limit budget, for example that of one client IP or consumer. Idle keys count until they are evicted. Capacity depends on each contributing plugin; a `rate_limiting` instance admits no new key at its `max_state_entries` (default 100,000) |
+| `tracked_key_count` | integer | Total keys currently tracked across deduplicated plugin instances that report a tracked-key count: rate limiters (`rate_limiting` and the other rate-limiting plugins) plus other state/cache plugins such as `request_deduplication`, `ai_semantic_cache`, and `adaptive_concurrency`. For `rate_limiting`, each key is one rate-limit budget, for example that of one client IP or consumer. Idle keys count until they are evicted; with Redis, only local fallback keys count. Capacity depends on each contributing plugin; a `rate_limiting` instance admits no new local or Redis-fallback key at its `max_state_entries` (default 100,000) |
 
 **What to look for:**
 
 - Interpret `tracked_key_count` growth against the configured capacity of the contributing plugins and the observed client cardinality; unexpected growth well beyond the normal client count may indicate a DDoS or scanner generating many unique source IPs
-- For limiters that count per client, this count should correlate with the number of recently active clients under normal traffic
+- For limiters that count per client without Redis, this count should correlate with the number of recently active clients under normal traffic
 
 ### `adaptive_concurrency`
 

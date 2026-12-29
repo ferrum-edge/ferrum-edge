@@ -15219,10 +15219,10 @@ pub trait Plugin: Any + Send + Sync {
         HTTP_ONLY_PROTOCOLS
     }
 
-    /// Returns the number of tracked rate-limit keys, if applicable.
+    /// Returns the number of keys this plugin tracks, if applicable.
     ///
-    /// Only meaningful for stateful plugins that track per-key counters
-    /// (e.g., rate_limiting). Returns `None` by default.
+    /// Only meaningful for stateful plugins that hold per-key state (e.g.,
+    /// rate_limiting or request_deduplication). Returns `None` by default.
     fn tracked_keys_count(&self) -> Option<usize> {
         None
     }

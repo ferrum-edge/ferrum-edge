@@ -10193,7 +10193,8 @@ impl PluginCache {
         (inner.adaptive_concurrency_instances.len(), totals)
     }
 
-    /// Total number of tracked rate-limiter keys across all plugin instances.
+    /// Total number of keys tracked across all plugin instances that report a
+    /// count: rate limiters and other stateful plugins such as caches.
     pub fn total_rate_limiter_keys(&self) -> usize {
         let mut total = 0usize;
         let mut seen = std::collections::HashSet::new();

@@ -2701,7 +2701,7 @@ paths:
         Returns a comprehensive snapshot of the gateway's runtime state including
         request throughput, connection pool sizes, circuit breaker states, health
         check results, load balancer active connections, cache statistics, consumer
-        index breakdowns, rate limiter tracked keys, and database rejected-delta
+        index breakdowns, tracked plugin keys, and database rejected-delta
         polling state in `database` and `cp` modes. The `tcp_connection_throttle` status
         object states that its configured concurrent-connection limit is
         process-local and independently enforced per replica.
@@ -21504,8 +21504,8 @@ components:
       description: |
         Tracked-key state across all plugin instances that report a key count:
         rate limiters plus other state/cache plugins. The capacity depends on
-        each contributing plugin; a `rate_limiting` instance admits no new key
-        at its `max_state_entries` (default 100,000).
+        each contributing plugin; a `rate_limiting` instance admits no new local
+        or Redis-fallback key at its `max_state_entries` (default 100,000).
       required: [tracked_key_count]
       properties:
         tracked_key_count:
@@ -21517,7 +21517,8 @@ components:
             as `request_deduplication`, `ai_semantic_cache`, and
             `adaptive_concurrency`. For `rate_limiting`, each key is one
             rate-limit budget, for example that of one client IP or consumer.
-            Idle keys count until they are evicted.
+            Idle keys count until they are evicted; with Redis, only local
+            fallback keys count.
 
     AdminMetricsAdaptiveConcurrency:
       type: object
