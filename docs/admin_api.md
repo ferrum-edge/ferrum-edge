@@ -888,8 +888,9 @@ rotating the same record cannot silently overwrite each other:
 - `PUT .../{id}` and `DELETE .../{id}` with `If-Match` are refused with
   `412 Precondition Failed` and `{"error": "managed TLS record '<id>' has changed since the supplied If-Match entity-tag was issued; re-read it and reapply your changes"}`
   (`ACME certificate '<id>' ...` for ACME records) unless the stored record
-  still has that tag. Nothing is written, no watcher reload is requested, and
-  no audit event is recorded. The body names only the id, never material.
+  still has that tag. Nothing is written and no watcher reload is requested.
+  The only audit event is the [`admin_mutation` event](#requests-that-did-not-complete)
+  of a refused request. The body names only the id, never material.
 - A collection `POST` with `allow_overwrite: true` evaluates `If-Match` for
   the replacement case: the precondition never holds when the id is free
   (`412`, RFC 9110 §13.1.1), so a conditional overwrite can never turn into a
@@ -2455,7 +2456,7 @@ curl -H "Authorization: Bearer $VIEWER_TOKEN" \
 
 ## Audit Log
 
-When `FERRUM_ADMIN_AUDIT_ENABLED=true`, an audited admin mutation is made durable **before it runs**, not after it commits. `POST /batch` is all-or-nothing, so it emits exactly one audit event when its graph commits and none at all when it does not. Restore attempts that reach the delete/import phase emit an event; failed attempts record whether rollback completed or was incomplete. Each event includes an ID, timestamp, actor (`sub` claim, or `viewer-key:<sub>` for a token verified by `FERRUM_ADMIN_JWT_VIEWER_SECRET`), action, resource type, resource ID, namespace, outcome, and a JSON `diff` object with redacted consumer credentials and sensitive plugin configuration. The `namespace` field is the authorization-scoping key `GET /audit` filters on. Namespace-scoped mutations (after the `ns`-claim gate, when that flag is on) use the validated request namespace. Fleet-global mutations, invalid-header backup attempts, and namespace-claim denials use the canonical default namespace (`ferrum`) rather than an unvalidated `X-Ferrum-Namespace`. Basic credential mutations remain visible by type and action, but every Basic value, entry field, shape, and count is replaced by one stable `[REDACTED]` marker before persistence. Loki plugin diffs preserve only the endpoint scheme/host/port and redact its path, query, authorization, and all custom-header values. Redis-backed plugin diffs replace `redis_integrity_key` (and any other `*_integrity_key` signing secret) with `[REDACTED]` and replace `redis_url` userinfo/query/fragment with markers while keeping its scheme/host/port/database. Every redaction above is applied before the durable spool write, so a spooled or retained record carries exactly the same redacted representation as the `audit_events` row.
+When `FERRUM_ADMIN_AUDIT_ENABLED=true`, an audited admin mutation is made durable **before it runs**, not after it commits. `POST /batch` is all-or-nothing, so it emits exactly one `batch_create` event when its graph commits and none when it does not. Restore attempts that reach the delete/import phase emit a `restore` event; failed attempts record whether rollback completed or was incomplete. An admitted request that ends without an event of its own leaves an `admin_mutation` event instead (see [Requests that did not complete](#requests-that-did-not-complete)). Each event includes an ID, timestamp, actor (`sub` claim, or `viewer-key:<sub>` for a token verified by `FERRUM_ADMIN_JWT_VIEWER_SECRET`), action, resource type, resource ID, namespace, outcome, and a JSON `diff` object with redacted consumer credentials and sensitive plugin configuration. The `namespace` field is the authorization-scoping key `GET /audit` filters on. Namespace-scoped mutations (after the `ns`-claim gate, when that flag is on) use the validated request namespace. Fleet-global mutations, invalid-header backup attempts, and namespace-claim denials use the canonical default namespace (`ferrum`) rather than an unvalidated `X-Ferrum-Namespace`. Basic credential mutations remain visible by type and action, but every Basic value, entry field, shape, and count is replaced by one stable `[REDACTED]` marker before persistence. Loki plugin diffs preserve only the endpoint scheme/host/port and redact its path, query, authorization, and all custom-header values. Redis-backed plugin diffs replace `redis_integrity_key` (and any other `*_integrity_key` signing secret) with `[REDACTED]` and replace `redis_url` userinfo/query/fragment with markers while keeping its scheme/host/port/database. Every redaction above is applied before the durable spool write, so a spooled or retained record carries exactly the same redacted representation as the `audit_events` row.
 
 This pipeline covers every Admin action that emits an ordinary mutation audit
 event: configuration-database mutations (CRUD, credentials, API specs, batch,
@@ -2518,6 +2519,42 @@ target is the **bounded local audit retention file**
 
 There is therefore no window in which a configuration mutation is committed with
 no durable audit evidence.
+
+#### Requests that did not complete
+
+The intent is prepared before the handler reads the body, looks up the resource,
+compares `If-Match` or validates. When the handler then refuses the request, or
+the database step fails, without an event of its own, the intent itself is
+finalized as the event. A `PUT /proxies/orders` refused with `412` gives this
+one (id, time, actor and request fields left out):
+
+```json
+{
+  "action": "PUT /proxies/orders",
+  "resource_type": "admin_mutation",
+  "resource_id": "/proxies/orders",
+  "outcome": "failure",
+  "diff": { "outcome_evidence": "mutation_did_not_complete", "status": 412 }
+}
+```
+
+`GET /audit?resource_type=admin_mutation` lists these events. A filter on the
+resource's own type, such as `resource_type=proxy`, does not return them.
+`diff.outcome_evidence` is one of:
+
+| Value | `outcome` | Meaning |
+|---|---|---|
+| `mutation_did_not_complete` | `failure` | The response in `diff.status` was not a success |
+| `mutation_completed_without_handler_audit_event` | `success` | The response in `diff.status` was a success, but the handler emitted no event |
+| `spawned_mutation_persistence_did_not_emit_success_event` | `failure` | The write to the database failed |
+| `request_task_cancelled_before_outcome_was_observed` | `unknown_outcome` | The request was cancelled before its result was known |
+| `request_task_cancelled_while_audit_intent_prepare_was_in_flight` | `unknown_outcome` | The request was cancelled while the intent was being prepared |
+| `prior_process_generation_did_not_finalize` | `unknown_outcome` | The process ended before its result was known |
+
+A request refused before the intent is prepared (authentication, role,
+namespace claim, read-only mode, an unavailable database, or a failover database
+that does not accept writes) leaves no such event. Neither does any request when
+`FERRUM_ADMIN_AUDIT_SPOOL_DIR` is empty, because no intent is prepared then.
 
 - **Unknowable outcomes are recorded as such.** A crash between commit and
   finalize leaves the prepared record on disk. A later process generation

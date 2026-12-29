@@ -5395,9 +5395,12 @@ paths:
       operationId: listAuditEvents
       summary: List admin audit events
       description: |
-        Returns successful admin API mutation events for the selected namespace,
+        Returns admin API mutation events for the selected namespace,
         plus unconditional security-sensitive backup export and authenticated
-        backup-attempt records. Requires an admin-role JWT. Each event
+        backup-attempt records. An admitted mutation that was refused or failed
+        appears with `resource_type: admin_mutation` and `outcome: failure`,
+        unless its handler recorded an event of its own.
+        Requires an admin-role JWT. Each event
         includes actor, action, resource identity, timestamp, and a JSON diff.
         The list is filtered by the request `X-Ferrum-Namespace` (the
         authorization-scoping field). Namespace-scoped mutations are labeled
@@ -11866,13 +11869,17 @@ components:
           type: string
           description: >-
             Mutation or security-sensitive action, such as `create`, `update`,
-            `delete`, `restore`, or `backup`
+            `delete`, `restore`, or `backup`. An `admin_mutation` event carries
+            `<METHOD> <path>` instead, such as `PUT /proxies/orders`
         resource_type:
           type: string
-          description: Mutated resource category
+          description: >-
+            Mutated resource category, or `admin_mutation` for an admitted
+            request whose handler recorded no event of its own, usually because
+            the request was refused or failed
         resource_id:
           type: string
-          description: Mutated resource ID
+          description: Mutated resource ID, or the request path on an `admin_mutation` event
         namespace:
           type: string
           description: >-
@@ -11921,8 +11928,11 @@ components:
           type: object
           additionalProperties: true
           description: >-
-            Redacted JSON diff for the successful mutation, or a fixed-shape
-            backup audit payload. Backup success diffs carry only
+            Redacted JSON diff for the mutation, or a fixed-shape
+            backup audit payload. An `admin_mutation` event carries only
+            `outcome_evidence`, a fixed label for how its outcome was
+            determined, and the response `status` when one is known.
+            Backup success diffs carry only
             `data_source`, `resources`, `counts`, and `bytes` — never backup
             body bytes or secrets. Backup failure diffs carry only
             `failure_category` and `resources`. `resources` is either the
