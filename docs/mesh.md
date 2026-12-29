@@ -5456,7 +5456,7 @@ The node agent runs on each Kubernetes node with the following responsibilities:
 1. **Kernel probing**: verifies Linux kernel >= 5.7 and cgroup v2 + bpffs availability for eBPF program attachment.
 2. **Pod watching**: monitors the Kubernetes API for pod events on the local node, matching pods that have opted into mesh injection.
 3. **eBPF program attachment**: attaches cgroup-level and tc-level BPF programs to enrolled pods for transparent traffic redirection (6 cgroup + 1 tc program per pod).
-4. **Lifecycle management**: enrolls/unenrolls pods with rollback on attach failure, graceful cleanup on pod deletion or agent shutdown.
+4. **Lifecycle management**: enrolls/unenrolls pods with rollback on attach failure, cleanup on pod deletion. A shutdown leaves enrolled pods captured ([node_agent.md](node_agent.md#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x)).
 5. **Fallback policy**: on kernels that lack eBPF support, refuses startup. The deprecated `fallbackMode: iptables` no longer installs host iptables capture (issue #7851); it removes stale Ferrum host capture rules an earlier release left behind and then refuses like `fail`.
 
 ### Deployment
@@ -5539,7 +5539,7 @@ endpoint. The endpoint requires a valid admin JWT or
 the cluster network.
 
 - `ferrum_node_agent_pods_enrolled_total` -- total pods successfully enrolled for capture.
-- `ferrum_node_agent_pods_unenrolled_total` -- total pods unenrolled (deletion or shutdown).
+- `ferrum_node_agent_pods_unenrolled_total` -- total pods whose capture was removed, for example after deletion or a label change. A node-agent shutdown keeps the pods captured and does not count them; see [node_agent.md](node_agent.md#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x).
 - `ferrum_node_agent_attach_errors_total` -- total BPF attachment or map update failures.
 - `ferrum_node_agent_capture_state{state}` -- gauge. Exactly one state is `1` (`starting`, `ready`, `unavailable`, `partially_attached`, `identity_bridge_unavailable`, `interface_topology_unavailable`, `node_global_fallback`; the last is never `1` since issue #7851).
 - `ferrum_mesh_node_topology_degraded{reason}` -- gauge. `1` with the first startup degradation reason; `0` with `reason="none"` when the eBPF path is nominal. See [node_agent.md](node_agent.md#kernel-fallback) for the full reason table and remediations.
