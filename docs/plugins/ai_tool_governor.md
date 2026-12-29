@@ -837,7 +837,7 @@ optionally with `{"approval_id":"..."}`. The governor reads the answer like this
   there is no `allow`.
 - The id is the string `approval_id`, or `id` when there is no `approval_id`.
 - A status other than 2xx, a body that is not JSON, duplicate member names, and
-  a body with neither a `decision` string nor a boolean are endpoint errors.
+  a body from which neither rule can read an answer are endpoint errors.
   `approval.fail_on_error` decides about the call.
 
 Approval response bodies are capped at 64 KiB while streaming; an oversized or
@@ -899,7 +899,7 @@ match), `approval_id`, `arguments_hashes`
 | `approved` | A call that needs approval was let through: the endpoint allowed it, a cached decision allowed it, or the endpoint could not be evaluated and `approval.fail_on_error` is `warn` or `allow`. |
 | `require_approval` | A call needs approval, and global `mode: dry_run` did not ask for it. |
 | `approval_denied` | A call that needs approval was blocked: the endpoint or a cached decision denied it, or no decision was reached (an endpoint error under `fail_on_error: reject`, or the 30s limit for the batch). |
-| `deny` | Policy refused a call or a tool definition, or `mode: enforce` refused a body that cannot be inspected. In global `mode: dry_run` the call was forwarded. |
+| `deny` | Policy or a fixed limit of the plugin refused a call, policy refused a tool definition, or `mode: enforce` refused a body that cannot be inspected. In global `mode: dry_run` the call was forwarded. |
 
 `approved` alone does not prove that the endpoint agreed. `approval_id` is
 present only when the endpoint answered for this call and sent an id; a cached
