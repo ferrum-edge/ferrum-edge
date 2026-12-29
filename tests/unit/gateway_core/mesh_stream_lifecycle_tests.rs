@@ -527,10 +527,24 @@ fn connected_gauge_is_one_only_while_the_stream_state_is_connected() {
     tracker.record_usable_state();
     assert_eq!(gauge(&tracker), read("connected", "1"));
 
-    // The control plane ends the stream at its maximum lifetime.
+    // The control plane closes the stream cleanly.
     tracker.record(MeshStreamAttempt::RemoteEof);
     assert_eq!(gauge(&tracker), read("serving_last_good", "0"));
     tracker.set_attachment(MeshStreamAttachment::Established);
+    assert_eq!(gauge(&tracker), read("connected", "1"));
+
+    // At the maximum stream lifetime the control plane ends the stream with an
+    // UNAUTHENTICATED status, which counts as an established transport failure.
+    // The next stream, here to a fallback, must deliver a slice first.
+    tracker.record(MeshStreamAttempt::TransportFailure {
+        delivered_usable_state: true,
+        after_established: true,
+    });
+    assert_eq!(gauge(&tracker), read("stream_liveness_failed", "0"));
+    tracker.set_endpoint_index(1);
+    tracker.set_attachment(MeshStreamAttachment::Established);
+    assert_eq!(gauge(&tracker), read("stream_liveness_failed", "0"));
+    tracker.record_usable_state();
     assert_eq!(gauge(&tracker), read("connected", "1"));
 
     // A control plane that accepts streams but delivers nothing must not reset

@@ -771,15 +771,16 @@ fn threshold(panel: &serde_json::Value, color: &str) -> Option<u64> {
 }
 
 /// SPIRE and the internal CA issue 1h SVIDs by default and replace them at
-/// about half that lifetime, so a warning threshold above 1800s fires on every
-/// healthy identity. The warning must also come before the critical alert.
+/// about half that lifetime. A warning threshold below that point, 1800s, is a
+/// safety margin: no healthy identity reaches it. The warning must also come
+/// before the critical alert.
 #[test]
 fn svid_expiry_alert_defaults_fit_one_hour_svids() {
     let warning = default_alert_seconds("certExpiringSeconds");
     let critical = default_alert_seconds("svidExpiringCriticalSeconds");
     assert!(
         warning < 1800,
-        "certExpiringSeconds={warning} fires on a healthy 1h SVID"
+        "certExpiringSeconds={warning} leaves no safety margin below the renewal of a 1h SVID"
     );
 
     let rules = read_chart("templates/alerts-prometheusrule.yaml");
