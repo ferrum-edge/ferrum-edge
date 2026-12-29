@@ -173,9 +173,9 @@
 {{- $ambientUdpCaptureEnabled = has (lower (trim (toString (index $ambientEnv "FERRUM_MESH_CAPTURE_UDP_ENABLED")))) (list "true" "1") -}}
 {{- end -}}
 {{- /* Keep this lifecycle predicate in lock-step with ambient-daemonset.yaml.
-       Render the registry and topology even for captureMode=iptables so the
-       node-agent reaches its Rust fail-closed gate instead of silently starting
-       a fallback that cannot publish the pod registry. */ -}}
+       It covers every captureMode: the topology makes the node-agent publish the
+       registry, and on a node without eBPF support makes it refuse to start with
+       the error for the Ambient UDP lifecycle instead of the general one. */ -}}
 {{- $ambientUdpLifecycle := and .Values.ambient.enabled (eq $ambientTopology "ambient") .Values.nodeAgent.enabled -}}
 {{- $ambientUdpProducer := and $ambientUdpLifecycle $ambientUdpCaptureEnabled -}}
 {{- $nodeAgentPublishesRegistry := or $nodeWaypointRegistryEnabled $ambientUdpLifecycle -}}

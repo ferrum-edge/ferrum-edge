@@ -3525,12 +3525,12 @@ jobs:
             > "$RUNNER_TEMP/ferrum-helm-results/ambient-udp-disabled-iptables-rendered.yaml"
           iptables_registry_refs="$(grep -c 'name: node-waypoint-pod-registry' "$RUNNER_TEMP/ferrum-helm-results/ambient-udp-disabled-iptables-rendered.yaml")"
           if [ "$iptables_registry_refs" -lt 4 ]; then
-            echo "::error title=Ambient iptables fallback bypasses lifecycle gate::expected registry volume and mount in both DaemonSets so node-agent startup fails closed"
+            echo "::error title=Ambient lifecycle registry missing for captureMode=iptables::expected registry volume and mount in both DaemonSets"
             exit 1
           fi
           iptables_topology_refs="$(grep -A1 'name: FERRUM_MESH_TOPOLOGY' "$RUNNER_TEMP/ferrum-helm-results/ambient-udp-disabled-iptables-rendered.yaml" | grep -c 'ambient')"
           if [ "$iptables_topology_refs" -lt 2 ]; then
-            echo "::error title=Ambient iptables fallback bypasses topology gate::expected both DaemonSets to render FERRUM_MESH_TOPOLOGY=ambient so node-agent startup fails closed"
+            echo "::error title=Ambient topology missing for captureMode=iptables::expected both DaemonSets to render FERRUM_MESH_TOPOLOGY=ambient"
             exit 1
           fi
           if grep -q 'name: FERRUM_MESH_CAPTURE_UDP_ENABLED' "$RUNNER_TEMP/ferrum-helm-results/ambient-udp-disabled-iptables-rendered.yaml"; then

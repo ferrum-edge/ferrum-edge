@@ -1369,14 +1369,14 @@ pub async fn run(
             }
         }
         anyhow::bail!(
-            "Ambient UDP lifecycle cleanup requires the per-pod registry, but this node \
+            "Ambient UDP capture and its cleanup require the per-pod registry, but this node \
              cannot run eBPF capture (kernel_release={}, cgroup_v2={}, bpf_fs={}, reason={}), and \
-             only the eBPF pod watcher publishes the per-pod registry the mesh proxy's UDP capture \
-             producer polls. Continuing would leave pod UDP egress uncaptured and unauthorized \
-             (fail-open). Remediation: upgrade this node \
-             to kernel >= 5.7 with cgroup v2 + bpffs mounted (use the -ebpf image variant), or \
-             disable the Ambient topology on this node. FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
-             does not support the Ambient UDP producer or its disabled stale-rule cleanup.",
+             only the eBPF pod watcher publishes that registry. Without it, enabled UDP capture \
+             would leave pod UDP uncaptured and unauthorized, and disabled UDP capture would leave \
+             stale fail-closed guards in place. Remediation: upgrade this node to kernel >= 5.7 \
+             with cgroup v2 + bpffs mounted (use the -ebpf image variant), and keep workloads that \
+             require capture off it until then. FERRUM_NODE_AGENT_FALLBACK_MODE=iptables does not \
+             help.",
             probe.kernel_release,
             probe.cgroup_v2_available,
             probe.bpf_fs_available,
@@ -1428,7 +1428,8 @@ pub async fn run(
 ///   so either the producer or disabled cleanup manager has somewhere to poll).
 ///
 /// When `true`, the node-agent must fail startup rather than silently run in a
-/// state where pod UDP egress bypasses capture/authz (fail-open, #2013). This is
+/// state where pod UDP egress bypasses capture/authz (enabled capture, fail-open,
+/// #2013) or stale fail-closed guards stay in place (disabled capture). This is
 /// split out as a pure function so the fail-closed decision is unit-testable
 /// without the Linux-gated capture path.
 fn ambient_udp_registry_requires_ebpf(
