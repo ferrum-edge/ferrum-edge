@@ -124,8 +124,11 @@ Hot path cost of the reset: at most one extra poll of a
 `futures_channel::oneshot::Receiver` per pass of the send task's loop (an atomic
 check), and one more allocation per upgrade for the oneshot. It changes nothing
 for a stream that is never reset. The barrier and the progress counter add one
-shared allocation per upgrade, a few atomic updates per chunk, and a oneshot for
-each flush that follows a write.
+shared allocation per upgrade and a oneshot for each flush that follows a write.
+Handing a piece of data to h2 costs a few atomic updates. h2 then advances it in
+one or more steps, each with a clock read and three atomic updates. A mutex is
+locked whenever the data queued in h2 drains, even with no flush waiting, and
+when a waiting flush registers its waker.
 
 ## Ferrum call sites
 
