@@ -43481,7 +43481,16 @@ components:
                 object members fail closed. Well-formed tool execution errors
                 (result.isError true with array content) and upstream JSON-RPC
                 errors are preserved; non-boolean or bare isError values,
-                event-stream, and non-JSON tool results fail closed. Invalid or unrepresentable
+                event-stream, and non-JSON tool results fail closed.
+                The response headers are checked first: an upstream answer that
+                is encoded (a Content-Encoding other than identity), or whose
+                Content-Length is missing, not a number, or above
+                max_upstream_response_bytes, is refused with HTTP 200 and
+                JSON-RPC -32012 before its body is read, tool errors and
+                JSON-RPC errors included. An upstream that answers with chunked
+                transfer encoding therefore fails every call to a tool with an
+                outputSchema. OpenAPI bridge tools are exempt from the header
+                check. Invalid or unrepresentable
                 outputSchema values are refused at catalog admission with
                 field-specific diagnostics. Default false.
             max_upstream_response_bytes:
