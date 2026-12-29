@@ -5220,11 +5220,10 @@ async fn handle_h3_request(
 
     // An exempted CORS preflight (issue #6110) exists only so the route's
     // `cors` plugin can answer it, which it does in the phase above. One that
-    // reaches here (`cors` forwards it, or a trigger skipped `cors`) gets the
-    // view's ordinary refusal rather than reaching the backend without the
-    // route's gRPC-only admission policy. It runs before any pre-auth body
-    // buffering and before authentication. Boxed so this cold arm does not widen
-    // `handle_h3_request`'s frame.
+    // reaches here (`cors` forwards it) gets the view's ordinary refusal rather
+    // than reaching the backend without the route's gRPC-only admission policy.
+    // It runs before any pre-auth body buffering and before authentication.
+    // Boxed so this cold arm does not widen `handle_h3_request`'s frame.
     if cors_preflight_exempted {
         Box::pin(async {
             record_h3_flavor_aware_reject(&state, http_flavor, 403);

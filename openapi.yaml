@@ -13902,7 +13902,14 @@ components:
         later plugin rewrites the path, headers, or query.
 
         Plugins that publish fixed core body ceilings or contextless initial-
-        header/response-trailer policy are rejected rather than half-gated. A
+        header/response-trailer policy are rejected rather than half-gated.
+        That always refuses a trigger on `ai_semantic_cache`, `compression`,
+        `correlation_id`, `cors`, `grpc_web`, `otel_tracing`,
+        `request_size_limiting`, `response_size_limiting`,
+        `response_transformer`, `security_headers`, and `sse`, and depends on
+        the config of `ai_rate_limiter`, `ai_stream_router`, `rate_limiting`,
+        `response_caching`, and `workload_metrics` (see docs/plugins.md,
+        "Plugins that cannot carry a trigger"). A
         trigger on a response-presentation transform also makes finalized cache
         or dedup replay provenance unprovable, so replay consumers fail closed.
       properties:

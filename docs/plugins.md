@@ -231,7 +231,8 @@ Use `priority_override` to control the relative execution order of instances tha
 
 Every `PluginConfig` also accepts an optional `trigger` block that decides
 whether that one instance executes for a given request or stream connection.
-Without a `trigger`, the instance always runs.
+Without a `trigger`, the instance always runs. Some plugins, `cors` and
+`compression` among them, [cannot carry a trigger](#plugins-that-cannot-carry-a-trigger).
 
 Path `exact`/`prefix` trigger values must start with `/` and already be canonical
 (no percent escapes, backslashes, or dot segments). Path regexes reject percent
@@ -301,6 +302,23 @@ intentionally public. For `response_caching`, the default
 `add_cache_status_header: true` publishes contextless trailer ownership and is
 therefore incompatible with a trigger; set it to `false` for a triggered cache
 instance.
+
+#### Plugins that cannot carry a trigger
+
+An enabled instance of these built-in plugins is refused when it has a
+`trigger`, whatever the predicate says:
+
+| Plugin | Trigger refused |
+|---|---|
+| `ai_semantic_cache`, `compression`, `correlation_id`, `cors`, `grpc_web`, `otel_tracing`, `request_size_limiting`, `response_size_limiting`, `security_headers`, `sse` | Always (`correlation_id` also with `echo_downstream: false`) |
+| `response_transformer` | Always, with or without `rules`, unless a mesh runtime overlay disables the instance |
+| `ai_stream_router` | Unless `enabled: false` |
+| `response_caching` | With `add_cache_status_header: true` (the default) |
+| `rate_limiting`, `ai_rate_limiter` | With `expose_headers: true` |
+| `workload_metrics` | When it handles trace context: `sampling_percentage` is set, `tracing_providers` is not empty, or `span_reporting_disabled: true` |
+
+To apply such a plugin to some requests only, attach it to a separate proxy that
+serves those requests.
 
 A `query` predicate splits pairs only on `&`. When any instance on a request's
 plugin chain carries a trigger that reads `query` (at any depth, including under
@@ -6608,7 +6626,7 @@ that ends with no DATA payload (HTTP/3 waits at most 2 seconds for that end, or
 the route's `backend_read_timeout_ms` when it is shorter). An exempted preflight is never
 forwarded to the backend: if no plugin answers
 it (for example `cors` forwards an unmatched preflight with
-`unmatched_preflights: forward`, or a trigger skips `cors`), it gets the same
+`unmatched_preflights: forward`), it gets the same
 `403` / `route_protocol_admission` refusal. Serve plain HTTP endpoints such as
 health checks from a separate route.
 

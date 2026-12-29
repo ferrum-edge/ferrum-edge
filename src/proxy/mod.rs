@@ -41813,9 +41813,8 @@ async fn handle_proxy_request_inner(
 
     // An exempted CORS preflight (issue #6110) exists only so the route's
     // `cors` plugin can answer it, which it does in the phase above. One that
-    // reaches here (`cors` forwards it, or a trigger skipped `cors`) gets the
-    // view's ordinary refusal rather than reaching the backend without the
-    // route's gRPC-only admission policy.
+    // reaches here (`cors` forwards it) gets the view's ordinary refusal rather
+    // than reaching the backend without the route's gRPC-only admission policy.
     if cors_preflight_exempted {
         let mut reject = normalize_reject_response(
             StatusCode::FORBIDDEN,

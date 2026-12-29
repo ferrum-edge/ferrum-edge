@@ -1656,6 +1656,8 @@ wrapper — except on a response route-header finalizer (the rules-free
 selects that finalizer and applies the matched route override without consulting
 a trigger, so a skipped instance would still see the override applied while its
 request-conditional trailer policy stood down; such a trigger is refused.
+[Plugins that cannot carry a trigger](plugins.md#plugins-that-cannot-carry-a-trigger)
+names the built-in plugins these rules refuse.
 
 An **authentication** plugin may not carry an identity predicate: `authenticate`
 is the phase that establishes `consumer` / `external_identity` / `external_identity_authority` / `auth_method` / `spiffe_id`, so such a
@@ -2319,7 +2321,7 @@ call, the preflight carries no gRPC `Content-Type`, and it invokes no gRPC metho
 runs the route's HTTP plugins (`cors` among them) as before. An exempted
 preflight is never forwarded to the backend: if no plugin answered it by the
 end of `on_request_received` (`cors` forwards an unmatched preflight under
-`unmatched_preflights: forward`, or a trigger skipped `cors`), it is refused
+`unmatched_preflights: forward`), it is refused
 with the same `403` / `route_protocol_admission`. The exemption applies to this
 refusal only. Native gRPC
 requests on the route are unaffected. A GLOBAL gRPC-only instance does not mark
