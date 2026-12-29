@@ -610,9 +610,16 @@ fn cookbook_yaml_blocks() -> Vec<String> {
         .split("\n## ")
         .next()
         .expect("cookbook body");
+    let blocks = yaml_blocks(cookbook);
+    assert!(!blocks.is_empty(), "no cookbook YAML blocks found");
+    blocks
+}
+
+/// Every fenced YAML block in `markdown`, with LF or CRLF line endings.
+fn yaml_blocks(markdown: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut current: Option<String> = None;
-    for line in cookbook.lines() {
+    for line in markdown.lines() {
         let trimmed = line.trim_end();
         if current.is_none() {
             if trimmed == "```yaml" {
@@ -631,8 +638,7 @@ fn cookbook_yaml_blocks() -> Vec<String> {
             buffer.push('\n');
         }
     }
-    assert!(current.is_none(), "unterminated YAML cookbook block");
-    assert!(!blocks.is_empty(), "no cookbook YAML blocks found");
+    assert!(current.is_none(), "unterminated YAML block");
     blocks
 }
 
@@ -685,13 +691,15 @@ fn test_every_published_cookbook_schema_passes_admission() {
 
 #[test]
 fn test_published_allowlist_recipe_emits_only_its_listed_fields() {
-    let recipe = LOG_SCHEMA_DOC
+    let section = LOG_SCHEMA_DOC
         .split("### Strict JSON shape (minimal allowlist)")
         .nth(1)
-        .and_then(|rest| rest.split("```yaml\n").nth(1))
-        .and_then(|rest| rest.split("```").next())
+        .expect("allowlist recipe section");
+    let recipe = yaml_blocks(section)
+        .into_iter()
+        .next()
         .expect("allowlist recipe block");
-    let doc: Value = serde_yaml::from_str(recipe).expect("recipe is valid YAML");
+    let doc: Value = serde_yaml::from_str(&recipe).expect("recipe is valid YAML");
     let schema = doc.get("schema").expect("recipe has a schema").clone();
     let listed: BTreeSet<String> = schema["order"]
         .as_array()

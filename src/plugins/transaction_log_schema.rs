@@ -230,8 +230,8 @@ pub(crate) fn validate_config_graph(
                 && plugin.plugin_name != "transaction_log_schema"
                 && plugin.config.get("schema_ref").is_some()
         }) {
-            // Reference integrity is graph-fatal even for optional logging
-            // plugins: fail-open applies to a malformed sink/filter, not to a
+            // Reference integrity is graph-fatal even for an `OptionalFailOpen`
+            // plugin: fail-open applies to its own malformed config, not to a
             // dangling or ambiguous prospective graph. BASE resolution checks
             // the shared invariants (type, mutual exclusion, existence); the
             // plugin constructor below performs any capability-specific

@@ -904,7 +904,8 @@ schema:
 ```
 
 `order` has no `"*"`, so every native field must be either listed or omitted,
-and an HTTP record carries only the five listed fields. A release that adds a
+and an HTTP record carries only the five listed fields, plus `truncated_fields`
+when it is [shortened](#shortened-records). A release that adds a
 native field makes this schema fail at construction (`order` missing entries)
 until you list or omit the new field, instead of shipping it: run
 `ferrum-edge validate` with the new version before you upgrade. Two record
