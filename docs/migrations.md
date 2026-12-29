@@ -316,7 +316,11 @@ pub fn plugin_migrations() -> Vec<CustomPluginMigration> {
                 value TEXT NOT NULL
             )",
             sql_postgres: None,  // Use default SQL for PostgreSQL
-            sql_mysql: None,     // Use default SQL for MySQL
+            // MySQL cannot use a TEXT column as a key
+            sql_mysql: Some("CREATE TABLE IF NOT EXISTS my_plugin_data (
+                id VARCHAR(255) PRIMARY KEY,
+                value TEXT NOT NULL
+            )"),
         },
     ]
 }
@@ -330,9 +334,13 @@ Each `CustomPluginMigration` has three SQL fields:
 |-------|---------|
 | `sql` | Default SQL used for all databases (must work for SQLite at minimum) |
 | `sql_postgres` | Optional PostgreSQL override (for `JSONB`, `TIMESTAMPTZ`, etc.) |
-| `sql_mysql` | Optional MySQL override (for `JSON`, `DATETIME(3)`, `VARCHAR` PKs, etc.) |
+| `sql_mysql` | Optional MySQL override (for `VARCHAR` key and index columns, plain `CREATE INDEX`, `JSON`, `DATETIME(3)`, etc.) |
 
-When `sql_postgres` or `sql_mysql` is `Some(...)`, that SQL is used instead of `sql` for that database. When `None`, the default `sql` is used.
+When `sql_postgres` or `sql_mysql` is `Some(...)`, that SQL is used instead of `sql` for that database. When `None`, the default `sql` is sent unchanged.
+
+MySQL does not accept a `TEXT` column as a key or index column without a prefix
+length, and it has no `CREATE INDEX IF NOT EXISTS`. A migration that uses either
+one needs a `sql_mysql` override.
 
 ### Multi-Statement Migrations
 
@@ -385,6 +393,12 @@ sql: r#"
     CREATE TABLE IF NOT EXISTS my_cache (key TEXT PRIMARY KEY, value TEXT);
     CREATE INDEX IF NOT EXISTS idx_my_cache_key ON my_cache (key)
 "#,
+sql_postgres: None,
+sql_mysql: Some(r#"
+    CREATE TABLE IF NOT EXISTS my_cache (`key` VARCHAR(255) PRIMARY KEY, value TEXT);
+    DROP INDEX idx_my_cache_key ON my_cache;
+    CREATE INDEX idx_my_cache_key ON my_cache (`key`)
+"#),
 ```
 
 Dialect transactionality for custom-plugin migrations:

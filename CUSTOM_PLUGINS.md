@@ -1621,7 +1621,19 @@ pub fn plugin_migrations() -> Vec<CustomPluginMigration> {
                     ON my_plugin_data (proxy_id)
             "#,
             sql_postgres: None,  // Use default SQL
-            sql_mysql: None,     // Use default SQL
+            // MySQL: VARCHAR for key and index columns, and an index pair that
+            // a retry can run again
+            sql_mysql: Some(r#"
+                CREATE TABLE IF NOT EXISTS my_plugin_data (
+                    id VARCHAR(255) PRIMARY KEY,
+                    proxy_id VARCHAR(255) NOT NULL,
+                    value TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                DROP INDEX idx_my_plugin_data_proxy ON my_plugin_data;
+                CREATE INDEX idx_my_plugin_data_proxy
+                    ON my_plugin_data (proxy_id)
+            "#),
         },
         CustomPluginMigration {
             version: 2,
@@ -1642,13 +1654,19 @@ pub fn plugin_migrations() -> Vec<CustomPluginMigration> {
 | `version` | `i64` | Migration version number, scoped per plugin. Must be in `1..=2147483647`, unique, and monotonically increasing. |
 | `name` | `&'static str` | Human-readable name (e.g., `"create_audit_log"`). |
 | `checksum` | `&'static str` | Unique checksum for tamper detection. Convention: `v{N}_{name}_{short_hash}`. |
-| `sql` | `&'static str` | Default SQL for all databases. Must be SQLite/PostgreSQL/MySQL compatible when no overrides are set. |
+| `sql` | `&'static str` | Default SQL for all databases. Must be SQLite/PostgreSQL/MySQL compatible when no overrides are set. Ferrum sends it unchanged. |
 | `sql_postgres` | `Option<&'static str>` | PostgreSQL-specific override. Use when you need `JSONB`, `TIMESTAMPTZ`, `SERIAL`, etc. |
-| `sql_mysql` | `Option<&'static str>` | MySQL-specific override. Use when you need `AUTO_INCREMENT`, `JSON`, `DATETIME(3)`, etc. |
+| `sql_mysql` | `Option<&'static str>` | MySQL-specific override. Needed for a key or index on a `TEXT` column and for `CREATE INDEX IF NOT EXISTS` (see below). Also use it for `AUTO_INCREMENT`, `JSON`, `DATETIME(3)`, etc. |
 
 ### Database-Specific SQL
 
-Most simple table definitions work across all three databases. Use overrides when you need vendor-specific features:
+SQLite and PostgreSQL accept the same simple table and index definitions. MySQL often needs an override:
+
+- A `TEXT` column cannot be a key or an index column without a prefix length. Use `VARCHAR(n)`.
+- There is no `CREATE INDEX IF NOT EXISTS`. Pair `DROP INDEX name ON table` with a plain `CREATE INDEX`, so that a retry can run both again. The runner tolerates the error for a missing index on the drop.
+- Some names, such as `key`, are reserved words and need backticks.
+
+Also use overrides when you need vendor-specific features:
 
 ```rust
 CustomPluginMigration {
@@ -1708,7 +1726,15 @@ CustomPluginMigration {
         CREATE INDEX IF NOT EXISTS idx_my_cache_expires ON my_cache (expires_at)
     "#,
     sql_postgres: None,
-    sql_mysql: None,
+    sql_mysql: Some(r#"
+        CREATE TABLE IF NOT EXISTS my_cache (
+            `key` VARCHAR(255) PRIMARY KEY,
+            value TEXT NOT NULL,
+            expires_at VARCHAR(64) NOT NULL
+        );
+        DROP INDEX idx_my_cache_expires ON my_cache;
+        CREATE INDEX idx_my_cache_expires ON my_cache (expires_at)
+    "#),
 }
 ```
 
