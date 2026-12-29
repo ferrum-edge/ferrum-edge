@@ -6192,7 +6192,7 @@ rules:
 
 If the gateway runs in a different trust boundary from `istio-system` and cannot easily grant cross-namespace ConfigMap access, set `FERRUM_K8S_WATCH_MESH_CONFIG=false`. Telemetry name-only provider references then resolve as unknown (with an operator-visible warning), but inline-provider Telemetry continues to work.
 
-With the watch disabled, every `AuthorizationPolicy` with `action: CUSTOM` is also rejected at translation, because its external authorization provider cannot be resolved. A rejected CUSTOM policy denies all requests in its scope (see "Provider resolution is root-namespace only" above), so do not disable the watch in a cluster that uses CUSTOM policies.
+When no watch delivers the ConfigMap, every `AuthorizationPolicy` with `action: CUSTOM` is also rejected at translation, because its external authorization provider cannot be resolved. A rejected CUSTOM policy denies all requests in its scope (see "Provider resolution is root-namespace only" above), so do not disable the watch in a cluster that uses CUSTOM policies.
 
 ### Locality-Aware Load Balancing
 
