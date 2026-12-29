@@ -24396,8 +24396,7 @@ components:
             `[A-Za-z_][A-Za-z0-9_.-]*` (max 64 ASCII bytes) and cannot
             override reserved runtime tags or effective schema-renamed runtime
             keys (enforced at construction).
-            A value longer than 64 bytes after sanitization is accepted and cut
-            at 64 bytes.
+            Values are cut to at most 64 bytes.
             Encoded global_tags (+ authoritative namespace) are capped at
             400 bytes.
         flush_interval_ms:
@@ -44464,7 +44463,7 @@ components:
           description: >-
             Currency label written to each charge event. Runtime also rejects
             whitespace-only values after trim, and bounds the label at 512
-            UTF-8 bytes: it is copied verbatim into every exported row and
+            UTF-8 bytes: it is copied verbatim into exported rows and
             counts against the bounded charge-event budget, so a longer label
             would make every per-event export fail admission. `maxLength`
             counts characters, so the runtime byte bound is the stricter of the

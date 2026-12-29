@@ -452,7 +452,7 @@ both absent, that `currency` and `pricing_version` are non-blank and at most
 512 UTF-8 bytes, and that `wait_for_async_insert` falsy values require
 `clickhouse.allow_lossy_async_insert=true`.
 
-`currency` and `pricing_version` are copied verbatim into every exported row
+`currency` and `pricing_version` are copied verbatim into exported rows
 and count against the bounded charge-event budget, so a longer label is
 rejected here rather than silently truncated — truncation would merge two
 distinct pricing or currency identities into one ClickHouse row.
@@ -682,7 +682,7 @@ Apart from the pricing, credential, and label fields, every `clickhouse`,
 one pricing dimension are required.
 
 `currency` (default `USD`) and `pricing_version` (default `default`) are
-operator labels copied verbatim into every exported row. Each must not be blank
+operator labels copied verbatim into exported rows. Each must not be blank
 after trimming and is admitted only up to 512 UTF-8 bytes.
 
 Fire-and-forget (lossy) async inserts require an explicit opt-in that cannot be
