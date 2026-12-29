@@ -25,6 +25,9 @@
 //!   observes it regardless of whether the caller authenticated. Operators whose
 //!   origins provably ignore caller address may opt one plugin instance out for
 //!   *anonymous* callers only, with [`AnonymousCallerScope::Shared`].
+//!   They may also opt `request_deduplication` into
+//!   [`append_verified_principal_partition`], which binds the verified
+//!   principal, when there is one, instead of this and the previous dimension.
 //! * **Effective destination** — the post-routing upstream / host / port /
 //!   scheme / authority and rewritten path, not the originally matched proxy,
 //!   plus the matched route's response-header policy, which a finalized replay

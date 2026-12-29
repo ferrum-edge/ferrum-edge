@@ -4054,8 +4054,9 @@ fn canonical_authority(headers: &HashMap<String, String>) -> String {
 /// Header fields that participate in the request fingerprint, lowercased and
 /// deterministically ordered.
 ///
-/// Credential-bearing names are deliberately *retained* — the caller digests
-/// their values (see [`RequestDeduplication::build_request_fingerprint`]) so a
+/// Credential-bearing names are deliberately *retained* — by default the caller
+/// digests their values (see
+/// [`RequestDeduplication::build_request_fingerprint`]) so a
 /// same-subject/different-scope credential cannot reuse another caller's stored
 /// result while the raw secret still never enters a key or a log line.
 ///
