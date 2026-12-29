@@ -1898,7 +1898,7 @@ fn virtual_service_status(
                     };
                     message.push_str(&format!(
                         "; until it is fixed, a catch-all route answers HTTP requests to {hosts} \
-                         with 500"
+                         with 500, unless a more specific route serves them"
                     ));
                     detail["translation"]["enforcement"] = Value::from("fail_closed");
                     detail["translation"]["closed_hosts"] = Value::from(closed_hosts);

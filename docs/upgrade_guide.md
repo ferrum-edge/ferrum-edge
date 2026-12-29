@@ -264,10 +264,10 @@ port.
 ### VirtualServices with `directResponse` or `delegate` are refused
 
 **Breaking.** Ferrum does not support `http[].directResponse` and `http[].delegate`. A VirtualService with one of them in any
-`http[]` entry is now refused as a whole. Until you change it, a route on `/` answers every request to its hosts with `500`
-(gRPC `INTERNAL`), and its `tcp[]` and `tls[]` routes are not served. Some hosts get no such route: see the
-[limits](mesh.md#unsupported-actions-and-missing-hosts). A VirtualService without `spec.hosts`, the usual target of a
-`delegate`, is refused too and gets no route.
+`http[]` entry is now refused as a whole. Until you change it, a route on `/` answers requests to its hosts with `500`
+(gRPC `INTERNAL`), unless a more specific route serves them. Its `tcp[]` and `tls[]` routes are not served. Some hosts get
+no such route: see the [limits](mesh.md#unsupported-actions-and-missing-hosts). A VirtualService without `spec.hosts`, the
+usual target of a `delegate`, is refused too and gets no route.
 
 **Who is affected.** Every deployment that reads Istio VirtualServices from Kubernetes and has such an object. Other
 VirtualServices, HTTPRoutes and GRPCRoutes of the same namespace are affected if they serve the same host: a route on `/` is

@@ -3240,7 +3240,8 @@ fn rejected_virtual_service_names_the_entry_and_its_enforcement() {
         refused_translation(update_for(&updates, "VirtualService", "delegating"));
     assert!(
         message.contains("http[1].delegate is not supported")
-            && message.contains("to 1 of its 2 hosts with 500"),
+            && message
+                .contains("to 1 of its 2 hosts with 500, unless a more specific route serves them"),
         "{message}"
     );
     assert_eq!(translation["http_routes_translated"].as_u64(), Some(0));
