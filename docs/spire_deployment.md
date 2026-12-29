@@ -890,10 +890,17 @@ must be longer than its hold time:
 | 24 hours | 28800 | 14400 | about 8 h, about 4 h |
 
 With longer-lived SVIDs the defaults still warn only 15 minutes before expiry, so
-raise them. For SVIDs that live 10 minutes or less, no warning threshold
-satisfies both conditions; rely on the critical alert. The
-`certificate-posture.json` dashboard has the default values in its panels; edit
-them to match.
+raise them. With shorter ones, the hold times set a lower bound:
+
+- **10 minutes or less:** no warning threshold satisfies both conditions. Set
+  `certExpiringSeconds` to `0`, which turns the warning off, and rely on the
+  critical alert, with a threshold between 120 seconds and half the lifetime.
+- **4 minutes or less:** no critical threshold does either. Set
+  `svidExpiringCriticalSeconds` to `0` as well, and alert on
+  `ferrum_mesh_cert_expiry_seconds` with your own rule and a shorter hold time.
+
+The `certificate-posture.json` dashboard has the default values in its panels;
+edit them to match.
 
 `FerrumMeshCaUnhealthy` is your single-best signal that the SPIRE Agent UDS
 is unreachable — it derives from the same `ferrum_mesh_ca_health{ca_type="spire_agent"}`
