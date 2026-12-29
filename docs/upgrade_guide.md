@@ -4236,9 +4236,12 @@ one fail-closed replay-partition contract
   (default `caller_address`) lets you attest that a route's origin does not vary
   by caller address and restore the previous sharing with
   `anonymous_caller_scope: "shared"` — but that attestation covers **anonymous**
-  callers only; authenticated callers always bind their address, and there is no
-  opt-out. A caller whose canonical address cannot be derived bypasses the cache
-  (and is not deduplicated).
+  callers only. In `response_caching` and `ai_semantic_cache`, authenticated
+  callers always bind their address, and there is no opt-out.
+  `request_deduplication` can bind the verified principal alone, without
+  credentials or address, with `caller_partition: authenticated_identity`; see
+  its [parameters](plugins.md#request_deduplication). A caller whose canonical
+  address cannot be derived bypasses the cache (and is not deduplicated).
 - **`request_deduplication` moved from priority `2750` to `3010`.** It now runs
   after route dispatch and request-transformer header/query rules, so its
   logical key binds the effective destination and its fingerprint binds the
@@ -4284,12 +4287,14 @@ one fail-closed replay-partition contract
 - **`response_caching` now binds the complete request context too.** The
   backend-effective query and every origin-visible request header are mandatory
   base-key dimensions, even when the origin omits a header from `Vary`.
-  `cache_key_include_query: false` remains accepted only to rotate/partition
-  legacy keyspaces; it no longer allows responses to be shared across
-  origin-visible query values. The only header exemptions are operations this
-  cache actually implements: `If-None-Match` / `If-Modified-Since`, zero-length
-  `Content-Length`, and a pure bare, argument-free `no-cache` / `no-store`
-  refresh while `respect_no_cache` is enabled. `Range`, unsupported
+  The `cache_key_include_query` and `cache_key_include_consumer` keys were
+  removed. A config that still sets either one is refused with
+  `unknown configuration key`, so delete both before the upgrade. Apart from the
+  gateway-generated values described below, the only header exemptions are
+  operations this cache actually implements: `If-None-Match` /
+  `If-Modified-Since`, zero-length `Content-Length`, and a pure bare,
+  argument-free `no-cache` / `no-store` refresh while `respect_no_cache` is
+  enabled. `Range`, unsupported
   preconditions, `Pragma`, mixed/arbitrary/argument-bearing request
   `Cache-Control`, and all request `Cache-Control` when `respect_no_cache` is
   disabled remain bound. The complete `Vary` tuple (backend-nominated
@@ -4309,43 +4314,35 @@ one fail-closed replay-partition contract
   non-empty or cannot be proven empty. This closes H2/H3 GET-with-DATA replay
   even when no `Content-Length` is present. Expect those requests to reach the
   origin instead of receiving or populating a cached response.
-- **Tracing and correlation request headers are now retained-cache key
-  dimensions.** `traceparent`, `tracestate`, `b3`, `X-B3-*`, `X-Request-Id`,
-  `X-Correlation-Id` and similar headers reach the origin, so they are bound
-  like any other backend-visible header (they were previously excluded). A
-  client that varies its trace header per request will now miss per request; `response_caching` now binds the same origin-visible fields directly
-  in its base partition even when the origin does not nominate them in `Vary`.
-  **Plan for this before enabling either retained cache alongside request
-  tracing.** `otel_tracing` injects a `traceparent` carrying a freshly generated
-  span ID into the backend-visible header map on *every* request (in both
-  `trace_context_trust` modes, whenever `generate_trace_id` is `true`), and
-  `correlation_id` injects a generated identifier whenever the client supplied
-  none. Either one makes the response-cache base key and the semantic cache's
-  exact/scope keys unique per request, so neither cache can hit; the semantic
-  cache also pays for an embedding call and a store on every miss.
-  `trace_context_trust: untrusted` does **not**
-  help: it generates a fresh root rather than normalizing to a shared value. To
-  keep either cache effective, run the cached route on a proxy that does not
-  inject a per-request identifier (`otel_tracing` with
-  `generate_trace_id: false` and no
-  trusted inbound parent, or no `correlation_id` instance), or remove the
-  identifier from the backend-visible view with a `request_transformer` header
-  rule at priority `3000` — which also removes it from what the provider
-  receives, so downstream propagation is lost. Response-header replay
-  sanitation still strips trace identifiers from a retained response; that
-  contract is unchanged.
-- **`scope_by_consumer: false` and `cache_key_include_consumer` no longer
-  disable caller isolation.** Every key now binds an authorization-context
-  fingerprint (mechanism, identity, consumer, peer SPIFFE identity, and digests
-  of the credentials presented), so two credentials that render as one display
-  subject with different scopes never share a retained result. The credential
-  registry includes configured custom header locations for `key_auth`,
+- **Client-supplied tracing and correlation request headers are now
+  retained-cache key dimensions.** `traceparent`, `tracestate`, `b3`, `X-B3-*`,
+  `X-Request-Id`, `X-Correlation-Id` and similar headers reach the origin, so
+  they are bound like any other backend-visible header (they were previously
+  excluded). A client that varies such a header per request will now miss per
+  request when the header reaches the backend unchanged; `response_caching` binds
+  it in its base partition even when the origin does not nominate it in `Vary`.
+  Values that the gateway generated for the request are left out of the keys of
+  both caches: the `traceparent` that `otel_tracing` forwards, and an identifier
+  that `correlation_id` generated, as long as no later plugin rewrites them. A
+  cached route can therefore keep both plugins. When a client, CDN, or load
+  balancer stamps an identifier on every request, name that header in
+  `ignore_request_headers` of [`response_caching`](plugins.md#response_caching),
+  or remove it with a `request_transformer` header rule in front of
+  `ai_semantic_cache`. Both also remove it from what the backend receives.
+  Response-header replay sanitation still strips trace identifiers from a
+  retained response; that contract is unchanged.
+- **`scope_by_consumer: false` no longer disables caller isolation.** Every key
+  now binds an authorization-context fingerprint (mechanism, identity, consumer,
+  peer SPIFFE identity, and digests of the credentials presented), so two
+  credentials that render as one display subject with different scopes never
+  share a retained result. The credential registry includes configured custom
+  header locations for `key_auth`,
   `jwt_auth`, `jwks_auth`, and `oauth2_introspection`; credential-bearing query
   parameters are privately digested before authentication or transformer
-  stripping, even when `response_caching.cache_key_include_query` is `false`.
-  Routes that intentionally shared entries across distinct credentials will see
-  a lower hit rate; there is no opt-out, because that sharing was the
-  vulnerability.
+  stripping. Routes that intentionally shared entries across distinct
+  credentials will see a lower hit rate; `response_caching` and
+  `ai_semantic_cache` have no opt-out, because that sharing was the
+  vulnerability. For `request_deduplication`, see `caller_partition` above.
 
 ### Response Cache Shared-Storage Hardening
 
@@ -4357,8 +4354,8 @@ versions only applied partially. Three behaviors change:
   performs no authentication (the common "forward the bearer token to a backend
   that validates it" topology). Such responses are stored only when the origin
   sends `Cache-Control: public`, `must-revalidate`, or `s-maxage`.
-  `cache_key_include_consumer` no longer overrides this origin policy; it only
-  changes cache-key partitioning. Deployments that relied on caching
+  The removed `cache_key_include_consumer` key has no replacement that overrides
+  this origin policy. Deployments that relied on caching
   backend-authenticated responses under a plain `max-age` will see those routes
   go to the origin every time. Restore caching by adding an appropriate origin
   directive so backend revocation and scope changes remain authoritative.
