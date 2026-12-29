@@ -5166,9 +5166,9 @@ jobs:
           grep -E 'pullSecrets|want string|got object' \
             "$RUNNER_TEMP/ferrum-gateway-helm-results/pull-secrets-object.err" \
             "$RUNNER_TEMP/ferrum-gateway-helm-results/pull-secrets-object.out"
-          # GatewayConfig deserialization requires all four top-level lists (version,
-          # proxies, consumers, plugin_configs) with no serde defaults, so the default
-          # inline ConfigMap must emit consumers/plugin_configs or the pod fails to boot.
+          # GatewayConfig deserialization requires version, proxies and plugin_configs,
+          # so the default inline ConfigMap must emit plugin_configs or the pod fails to
+          # boot. consumers is optional; the sample lists it to show the key.
           grep -Fq 'consumers: []' "$RUNNER_TEMP/ferrum-gateway-helm-results/file-rendered.yaml"
           grep -Fq 'plugin_configs: []' "$RUNNER_TEMP/ferrum-gateway-helm-results/file-rendered.yaml"
           # Each supported mode renders.

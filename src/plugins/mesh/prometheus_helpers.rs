@@ -11,6 +11,7 @@ use dashmap::mapref::entry::Entry;
 
 use crate::identity::ca::PublishedTrustBundle;
 use crate::identity::spiffe::SpiffeId;
+use crate::modes::mesh::config_consumer::stream_lifecycle::MeshConfigStreamStatus;
 use crate::modes::mesh::metric_tag_cel::{
     MAX_METRIC_TAG_CEL_AST_NODES, MAX_METRIC_TAG_CEL_NESTING, MetricTagCelAttr,
     MetricTagCelContext, metadata_destination_port, metadata_request_host, metadata_request_method,
@@ -2149,6 +2150,31 @@ pub fn render_mesh_observability_metrics_with_gateway_namespace(
     }
 
     crate::grpc::mesh_slice_drift::render_mesh_slice_drift_metrics(output, gateway_ns_label);
+}
+
+/// Render whether this data plane's configuration stream is connected.
+///
+/// `status` is what the authenticated `/health` reports as `config_stream`, read
+/// at scrape time, so the two always agree. `None` renders nothing: a mesh
+/// configured from a file has no stream, and a constant 0 would alert on it.
+pub fn render_mesh_config_stream_connected(
+    output: &mut String,
+    status: Option<MeshConfigStreamStatus>,
+    gateway_ns_label: &str,
+) {
+    let Some(status) = status else {
+        return;
+    };
+    output.push_str(
+        "# HELP ferrum_mesh_config_stream_connected 1 while config_stream.state on the authenticated /health is connected, 0 otherwise. Absent when the mesh is configured from a file.\n",
+    );
+    output.push_str("# TYPE ferrum_mesh_config_stream_connected gauge\n");
+    render_mesh_process_metric(
+        output,
+        "ferrum_mesh_config_stream_connected",
+        u64::from(status.is_connected()),
+        gateway_ns_label,
+    );
 }
 
 fn render_mesh_process_metric(

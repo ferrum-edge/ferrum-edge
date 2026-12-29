@@ -104,7 +104,8 @@ enrolled rows and required live assertion IDs; fixture detail is in the
   cgroup/bpffs views and `SYS_ADMIN`/`SYS_PTRACE` netns capabilities for
   `node_waypoint`), eBPF ambient capture (Dev-only; enabled chart topologies
   auto-select `-ebpf` images -- or the tools-capable `-ebpf-tools` superset for
-  the Ambient UDP lifecycle, which shells out -- and non-eBPF builds cannot
+  the Ambient UDP lifecycle, which shells out -- unless the tag pins a digest,
+  which must already name the variant; non-eBPF builds cannot
   report Ready),
   stream-family egress.
 - **VirtualService on mesh data planes.** Every mesh data plane is built from

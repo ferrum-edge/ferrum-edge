@@ -285,3 +285,50 @@ streamPorts:
         }
     }
 }
+
+/// NetworkPolicies are additive, so a port the chart opens to every source
+/// cannot be restricted again. An unpublished stream port therefore stays
+/// closed, and the documentation says how to allow it.
+#[test]
+fn networkpolicy_opens_only_published_stream_ports() {
+    let policy = read("templates/networkpolicy.yaml");
+    assert_eq!(
+        policy.matches("{{- if .service }}").count(),
+        1,
+        "the open rule must skip stream ports without `service: true`"
+    );
+    let values = read("values.yaml");
+    assert!(
+        values.contains("streamPorts entries with `service: true` stay open to all sources")
+            && values.contains("streamPorts entry without `service: true` is blocked"),
+        "values.yaml must state which stream ports the NetworkPolicy opens"
+    );
+    let readme = read("README.md");
+    assert!(
+        readme.contains("Allow such a port with your own NetworkPolicy"),
+        "the README must say how to reach an unpublished stream port"
+    );
+}
+
+#[test]
+fn helm_networkpolicy_keeps_unpublished_stream_ports_closed() {
+    for (entry, open) in [
+        ("{name: pg, containerPort: 15432, service: true}", true),
+        ("{name: pg, containerPort: 15432, service: false}", false),
+        ("{name: pg, containerPort: 15432}", false),
+    ] {
+        let values = format!("networkPolicy: {{enabled: true}}\nstreamPorts:\n  - {entry}\n");
+        match helm_template(&values) {
+            None => return,
+            Some(Err(stderr)) => panic!("{entry} must render: {stderr}"),
+            Some(Ok(manifest)) => {
+                let policy = manifest
+                    .split("\n---\n")
+                    .find(|doc| doc.contains("kind: NetworkPolicy"))
+                    .expect("the release must render a NetworkPolicy");
+                assert!(policy.contains("port: 8000"), "{entry}: {policy}");
+                assert_eq!(policy.contains("port: 15432"), open, "{entry}: {policy}");
+            }
+        }
+    }
+}

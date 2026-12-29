@@ -668,7 +668,7 @@ fn ambient_udp_lifecycle_selects_the_tools_capable_published_runtime() {
     );
     let helpers = read("charts/ferrum-mesh/templates/_helpers.tpl");
     assert!(helpers.contains("trimSuffix \"-ebpf\" ."));
-    assert!(helpers.contains("hasSuffix \"-ebpf-tools\" ."));
+    assert!(helpers.contains("hasSuffix \"-ebpf-tools\" (first (splitList \"@\" .))"));
     assert!(
         chart.contains("{{- if or $ambientUdpLifecycle $nodeWaypointUdpListeners -}}"),
         "the tools variant must be selected by the Ambient UDP lifecycle AND \

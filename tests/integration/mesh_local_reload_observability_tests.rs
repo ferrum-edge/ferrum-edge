@@ -29,6 +29,10 @@ use ferrum_edge::modes::mesh::config_consumer::file_source::{
 use ferrum_edge::modes::mesh::config_consumer::stock_xds_client::{
     StockPolicySnapshot, apply_stock_policy_reload_candidate,
 };
+use ferrum_edge::modes::mesh::config_consumer::stream_lifecycle::{
+    MeshConfigStreamCredential, MeshStreamAttachment, MeshStreamAttempt, MeshStreamTimings,
+    MeshStreamTracker,
+};
 use ferrum_edge::modes::mesh::runtime::MeshRuntimeState;
 use ferrum_edge::modes::mesh::slice::MeshSliceRequest;
 use ferrum_edge::proxy::ProxyState;
@@ -283,6 +287,49 @@ async fn mesh_file_reload_rejection_surfaces_authenticated_health_and_clears() {
     let (_, health) = get_health(port, Some(&token)).await;
     assert_eq!(health["status"], "ok");
     assert!(health.get("config_rejected").is_none());
+
+    let _ = shutdown.send(true);
+}
+
+/// `/metrics` reads the stream state at scrape time, and a mesh configured from
+/// a file has none to report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metrics_export_the_config_stream_state_only_with_a_stream() {
+    let runtime = MeshRuntimeState::new();
+    let mut admin = build_mesh_admin_state(Arc::new(AtomicBool::new(false)));
+    admin.mesh_runtime_state = Some(runtime.clone());
+    let (port, shutdown) = start_test_admin(admin).await;
+    let token = mint_admin_token();
+    let scrape = || async {
+        let resp = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{port}/metrics"))
+            .header("Authorization", format!("Bearer {token}"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .expect("GET /metrics");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body = resp.text().await.expect("/metrics body");
+        body.lines()
+            .find(|line| line.starts_with("ferrum_mesh_config_stream_connected"))
+            .and_then(|line| line.rsplit(' ').next())
+            .map(str::to_string)
+    };
+
+    assert_eq!(scrape().await, None);
+
+    let mut tracker = MeshStreamTracker::new(
+        "native",
+        MeshConfigStreamCredential::NotConfigured,
+        MeshStreamTimings::default(),
+    );
+    tracker.set_attachment(MeshStreamAttachment::Established);
+    runtime.set_config_stream_status(tracker.status(true));
+    assert_eq!(scrape().await.as_deref(), Some("1"));
+
+    tracker.record(MeshStreamAttempt::RemoteEof);
+    runtime.set_config_stream_status(tracker.status(true));
+    assert_eq!(scrape().await.as_deref(), Some("0"));
 
     let _ = shutdown.send(true);
 }

@@ -10,6 +10,9 @@ use std::sync::Arc;
 
 use ferrum_edge::k8s_controller::metrics::ControllerMetrics;
 use ferrum_edge::modes::database::DatabaseDeltaPollMetrics;
+use ferrum_edge::modes::mesh::config_consumer::stream_lifecycle::{
+    MeshConfigStreamCredential, MeshStreamTimings, MeshStreamTracker,
+};
 use ferrum_edge::plugins::api_chargeback::{
     ChargebackRegistry, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_RETAINED_BYTES, InstanceScope,
 };
@@ -803,6 +806,16 @@ fn representative_exposition() -> String {
     .publish();
 
     let mut output = registry.render_uncached();
+    let config_stream = MeshStreamTracker::new(
+        "native",
+        MeshConfigStreamCredential::NotConfigured,
+        MeshStreamTimings::default(),
+    );
+    prometheus_helpers::render_mesh_config_stream_connected(
+        &mut output,
+        Some(config_stream.status(true)),
+        &registry.gateway_namespace_label_fragment(),
+    );
     output.push_str(&ferrum_edge::plugins::utils::jwks_cache::render_prometheus());
     output.push_str(&ferrum_edge::observability_delivery::render_prometheus());
     output.push_str(&ferrum_edge::plugins::utils::sink_loss::render_prometheus());
@@ -1176,6 +1189,7 @@ fn representative_metrics_exposition_matches_contract() {
         "ferrum_mesh_remote_discovery_last_success_timestamp_seconds",
         "ferrum_mesh_remote_discovery_endpoint_age_seconds",
         "ferrum_mesh_stream_listeners_unopened",
+        "ferrum_mesh_config_stream_connected",
         "ferrum_mesh_bpf_tcp_events_total",
         "ferrum_api_chargeable_calls_total",
         "ferrum_api_charges_total",
@@ -1559,6 +1573,59 @@ fn production_type_literals_are_inventoried_with_matching_types() {
         assert!(
             found.contains_key(*name),
             "api_chargeback family missing production # TYPE literal: {name}"
+        );
+    }
+    // The sink writes every family as a complete literal, which is what lets
+    // this scan notice one that the inventory lacks. A name assembled at run
+    // time is invisible to it.
+    let inventoried_sink: BTreeSet<&str> = contract
+        .keys()
+        .map(String::as_str)
+        .filter(|name| name.starts_with("chargeback_sink_"))
+        .collect();
+    let literal_sink: BTreeSet<&str> = found
+        .keys()
+        .map(String::as_str)
+        .filter(|name| name.starts_with("chargeback_sink_"))
+        .collect();
+    assert_eq!(literal_sink, inventoried_sink);
+    let sink = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/plugins/api_chargeback_sink.rs"),
+    )
+    .expect("read src/plugins/api_chargeback_sink.rs");
+    assert!(
+        !sink.contains("# TYPE chargeback_sink_{") && !sink.contains("# TYPE {"),
+        "write chargeback sink # TYPE lines as complete literals"
+    );
+}
+
+/// The sink's process totals outlive every sink, and reading the status is
+/// enough to start them, so a `/metrics` scrape shows these families with no
+/// sink configured.
+#[test]
+fn chargeback_sink_families_render_without_a_configured_sink() {
+    let _ = ferrum_edge::plugins::api_chargeback_sink::render_status_json();
+    let output = ferrum_edge::plugins::api_chargeback_sink::render_prometheus();
+    let contract = load_contract();
+    let process_wide: Vec<&FamilyContract> = contract
+        .values()
+        .filter(|fam| {
+            fam.subsystem == "api_chargeback_sink" && fam.emission == "when_process_initialized"
+        })
+        .collect();
+    for name in [
+        "chargeback_sink_per_event_dropped_total",
+        "chargeback_sink_per_event_pending",
+        "chargeback_sink_per_event_persisted_total",
+        "chargeback_sink_per_event_received_total",
+    ] {
+        assert!(process_wide.iter().any(|fam| fam.name == name), "{name}");
+    }
+    for fam in process_wide {
+        assert!(
+            output.contains(&format!("# TYPE {} {}\n", fam.name, fam.metric_type)),
+            "{} must render without a configured sink",
+            fam.name
         );
     }
 }

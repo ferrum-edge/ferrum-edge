@@ -333,3 +333,48 @@ fn file_mode_reload_advice_matches_the_chart() {
         );
     }
 }
+
+#[test]
+fn mesh_probe_reference_matches_the_chart() {
+    // The chart refuses unknown top-level keys, so a listed subtree that the
+    // schema lacks makes the render fail.
+    let doc = guide();
+    let probes = section(&doc, "## Mesh Workload Health Probes");
+    let intro = probes.split("| Workload |").next().unwrap_or_default();
+    let mut documented: Vec<&str> = intro
+        .split('`')
+        .filter_map(|token| token.strip_suffix(".probes"))
+        .collect();
+    documented.sort_unstable();
+
+    let schema: serde_json::Value =
+        serde_json::from_str(&read("charts/ferrum-mesh/values.schema.json"))
+            .expect("mesh chart schema JSON");
+    let mut rendered: Vec<&str> = schema["properties"]
+        .as_object()
+        .expect("schema properties")
+        .iter()
+        .filter(|(_, workload)| workload["properties"]["probes"].is_object())
+        .map(|(name, _)| name.as_str())
+        .collect();
+    rendered.sort_unstable();
+    assert_eq!(documented, rendered);
+
+    // The webhook serves only POST /mutate, so an HTTP probe cannot pass.
+    let example = &probes[probes
+        .find("set the injector readiness handler")
+        .expect("injector probe example")..];
+    let injector = first_code_block(example)
+        .split("\ninjector:")
+        .nth(1)
+        .expect("injector values in the example");
+    assert!(
+        injector.contains("tcpSocket:") && !injector.contains("httpGet:"),
+        "{injector}"
+    );
+    assert!(
+        read("src/modes/injector.rs")
+            .contains("if req.method() != Method::POST || req.uri().path() != \"/mutate\" {"),
+        "the injector serves more than POST /mutate: revisit the probe advice"
+    );
+}

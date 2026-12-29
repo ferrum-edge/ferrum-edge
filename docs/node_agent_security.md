@@ -899,7 +899,7 @@ under the `system:serviceaccount:<ns>:ferrum-node-agent` identity.
 
 | Threat | Mitigation | Owner |
 |---|---|---|
-| BPF program from compromised image | Sign agent images, pin digests, scan for unexpected BPF program types | Operator |
+| BPF program from compromised image | Sign agent images, pin digests (`nodeAgent.image.tag: <tag>-ebpf@sha256:<digest>`), scan for unexpected BPF program types | Operator |
 | Capability creep in chart fork | This document + chart fields use `nodeAgent.security.*` toggles, default to least privilege | Gateway |
 | Runtime socket mount (escape vector) | Not present in upstream chart; trusted chart runtime lint in the required `Helm Chart` job (`.github/scripts/check_node_agent_chart_runtime.py`, base-extracted on PRs; the local Helm installer must match the trusted base before that scan) recursively rejects any chart template, values/example input, or chart file fragment that adds Docker/containerd/CRI-O sockets or host storage, common `runtime.sock` spellings, or a true/dynamic `privileged` assignment, and repeats these checks on Helm-rendered manifests of every chart under `charts/`: each chart's defaults, its example values files, and the `charts/ferrum-mesh` node-agent/ambient-enabled render, so a socket path a template expression builds at render time (for example with `printf`) is caught in either chart | Operator + Gateway |
 | Read-write `/sys/fs/cgroup` (host modification) | Chart mounts `readOnly: true`; verify in your own values overlays | Operator |

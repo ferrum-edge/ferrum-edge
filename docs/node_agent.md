@@ -796,7 +796,9 @@ design. `-ebpf-tools` is a strict superset of `-ebpf` (same binaries, same BPF
 ELF) on a Debian base; it is not distroless and runs as root, so only the pod
 that needs the tools receives it. This is a deliberate security-footprint
 increase that makes a later enabled-to-disabled rollout repairable without
-another chart shape change.
+another chart shape change. If `image.tag` itself names `-ebpf-tools` (needed to
+pin a digest for the ambient proxy), the node-agent inherits that image; set
+`nodeAgent.image.tag` to the `-ebpf` tag to keep it distroless.
 
 Every node-agent restart re-derives enrollment from the live Kubernetes pod
 list. During that relist it removes existing `.udp-ready` markers and closes the

@@ -488,6 +488,12 @@ The ambient DaemonSet runs as the `ferrum-mesh-ambient` ServiceAccount, so SPIRE
 registration entries select `k8s:sa:ferrum-mesh-ambient`, and the conventional
 SPIFFE path segment is `sa/ferrum-mesh-ambient`.
 
+The chart's east-west gateway has no managed mount. Set the variables above in
+`eastWest.env` and add either volume with `eastWest.extraVolumes` and
+`eastWest.extraVolumeMounts`; the
+[chart README](../charts/ferrum-mesh/README.md#workload-identity) has an example.
+It runs as the `ferrum-mesh-east-west` ServiceAccount.
+
 The startup contract is implemented by `start_spire_agent_mesh_svid_source` in
 [`src/modes/mesh/mod.rs`](../src/modes/mesh/mod.rs): Ferrum waits up to 30s for
 the first matching SVID to arrive from the agent. If it does not arrive in
@@ -864,12 +870,37 @@ that includes the identity / federation alerts when `observability.enabled=true`
 
 | Alert | Severity | Expression |
 |---|---|---|
-| `FerrumMeshCertificateExpiringSoon` | warning | `min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < observability.alerts.certExpiringSeconds` (default 7d) |
+| `FerrumMeshCertificateExpiringSoon` | warning | `min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < observability.alerts.certExpiringSeconds` (default 1200s, i.e. 20m) |
 | `FerrumMeshSvidExpiringCritical` | critical | `min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < observability.alerts.svidExpiringCriticalSeconds` (default 10m) |
 | `FerrumMeshCertificateRotationFailures` | critical | `sum by (spiffe_id, source) (increase(ferrum_mesh_cert_rotation_failures_total[10m])) > 0` |
 | `FerrumMeshCaUnhealthy` | critical | `min by (ca_type) (ferrum_mesh_ca_health) == 0` |
 | `FerrumMeshFederationBundleStale` | warning | `max by (trust_domain) (ferrum_mesh_federation_bundle_age_seconds) > observability.alerts.federationBundleStaleSeconds` (default 600s, i.e. `2 * poll_interval`) |
 | `FerrumMeshFederationPollFailures` | warning | `sum by (trust_domain) (increase(ferrum_mesh_federation_poll_failures_total[10m])) > 0` |
+
+The two expiry thresholds are sized for 1-hour SVIDs. An SVID is replaced at
+about half its lifetime, so keep both thresholds clearly below half of yours. The
+warning must also hold for 5 minutes and the critical alert for 2 minutes, so
+each alert fires with that much less than its threshold left, and a threshold
+must be longer than its hold time:
+
+| SVID lifetime | `certExpiringSeconds` | `svidExpiringCriticalSeconds` | Time left when they fire |
+|---|---|---|---|
+| 15 minutes | 400 | 180 | 100 s, 60 s |
+| 1 hour (default) | 1200 | 600 | 15 min, 8 min |
+| 24 hours | 28800 | 14400 | about 8 h, about 4 h |
+
+With longer-lived SVIDs the defaults still warn only 15 minutes before expiry, so
+raise them. With shorter ones, the hold times set a lower bound:
+
+- **10 minutes or less:** no warning threshold satisfies both conditions. Set
+  `certExpiringSeconds` to `0`, which turns the warning off, and rely on the
+  critical alert, with a threshold between 120 seconds and half the lifetime.
+- **4 minutes or less:** no critical threshold does either. Set
+  `svidExpiringCriticalSeconds` to `0` as well, and alert on
+  `ferrum_mesh_cert_expiry_seconds` with your own rule and a shorter hold time.
+
+The `certificate-posture.json` dashboard has the default values in its panels;
+edit them to match.
 
 `FerrumMeshCaUnhealthy` is your single-best signal that the SPIRE Agent UDS
 is unreachable — it derives from the same `ferrum_mesh_ca_health{ca_type="spire_agent"}`

@@ -1,8 +1,11 @@
-//! Static ferrum-mesh chart contracts for values that must reach the rendered
-//! workload exactly once (issues #7297 and #7299), without requiring a local
-//! `helm` binary.
+//! ferrum-mesh chart contracts for values that must reach the rendered workload
+//! exactly once (issues #7297 and #7299), and for the alert defaults. The static
+//! tests need no `helm` binary. The `helm_*` tests render the chart: helm is
+//! preinstalled on the CI runners, and they fail on CI without it.
 
+use serde::Deserialize;
 use std::path::PathBuf;
+use std::process::Command;
 
 fn read_chart(rel: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -48,7 +51,7 @@ fn ebpf_image_tag_selection_never_double_suffixes() {
         .find("{{- end -}}\n{{- end -}}")
         .expect("ebpfImageTag helper must be closed")];
     assert!(
-        helper.contains("(hasSuffix \"-ebpf\" .) (hasSuffix \"-ebpf-tools\" .)"),
+        helper.contains("(hasSuffix \"-ebpf\" $tag) (hasSuffix \"-ebpf-tools\" $tag)"),
         "the helper must leave both -ebpf and -ebpf-tools tags unchanged"
     );
 
@@ -307,7 +310,15 @@ fn standalone_mesh_ca_component_is_gone() {
                 && !text.contains("\nca:\n"),
             "{rel} must not reference the removed standalone CA"
         );
+        assert!(
+            !text.contains("plane/CA mode"),
+            "{rel} must not describe a CA mode the chart cannot deploy"
+        );
     }
+    assert!(
+        !values.contains("plane/CA mode") && !schema.contains("east-west, CA,"),
+        "the values and their schema must not list a CA component"
+    );
 }
 
 /// Every shipped example must render under the control-plane CP gRPC guard
@@ -437,4 +448,460 @@ fn document_separators_are_never_glued_to_the_previous_document() {
         offenders.is_empty(),
         "a right-trimmed action directly before `---` glues documents together: {offenders:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Render coverage through `helm template`.
+// ---------------------------------------------------------------------------
+
+const IMAGE_REPOSITORY: &str = "ferrumedge/ferrum-edge";
+
+/// The rendered chart, helm's error, or `None` when no helm binary is on PATH.
+fn helm_template(values: &serde_json::Value) -> Option<Result<String, String>> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("values.json");
+    std::fs::write(&file, values.to_string()).expect("write values");
+    let output = Command::new("helm")
+        .args(["template", "ferrum"])
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("charts/ferrum-mesh"))
+        .args(["--namespace", "ferrum", "--kube-version", "1.32.0", "-f"])
+        .arg(&file)
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(e) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "helm must be available on CI to render the chart: {e}"
+            );
+            eprintln!("skipping: no helm binary on PATH");
+            return None;
+        }
+    };
+    Some(if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    })
+}
+
+/// The pod spec of one rendered workload.
+fn pod_spec(manifest: &str, kind: &str, name: &str) -> serde_yaml::Value {
+    serde_yaml::Deserializer::from_str(manifest)
+        .map(|doc| serde_yaml::Value::deserialize(doc).expect("rendered YAML must parse"))
+        .find(|doc| doc["kind"] == kind && doc["metadata"]["name"] == name)
+        .unwrap_or_else(|| panic!("no {kind} {name} in:\n{manifest}"))["spec"]["template"]["spec"]
+        .clone()
+}
+
+/// Every container image of a pod spec, init containers included.
+fn images(pod: &serde_yaml::Value) -> Vec<String> {
+    ["initContainers", "containers"]
+        .into_iter()
+        .filter_map(|key| pod[key].as_sequence())
+        .flatten()
+        .map(|container| {
+            container["image"]
+                .as_str()
+                .expect("container image")
+                .to_string()
+        })
+        .collect()
+}
+
+/// `<tag>@sha256:<digest>`, with a stand-in digest.
+fn pinned(tag: &str) -> String {
+    format!("{tag}@sha256:{}", "a".repeat(64))
+}
+
+fn assert_images(manifest: &str, kind: &str, name: &str, tag: &str) {
+    let images = images(&pod_spec(manifest, kind, name));
+    assert!(!images.is_empty(), "{kind} {name} must have containers");
+    for image in images {
+        assert_eq!(image, format!("{IMAGE_REPOSITORY}:{tag}"), "{kind} {name}");
+    }
+}
+
+/// A digest names one image, so a pinned tag that already names a capable
+/// variant must reach every node-agent consumer byte for byte.
+#[test]
+fn helm_renders_a_pinned_node_agent_image_verbatim() {
+    for tag in [
+        pinned("v1-ebpf"),
+        pinned("v1-ebpf-tools"),
+        "v1-ebpf".to_string(),
+        "v1-ebpf-tools".to_string(),
+    ] {
+        for values in [
+            serde_json::json!({
+                "image": {"tag": tag},
+                "nodeAgent": {"enabled": true, "cni": {"enabled": true}}
+            }),
+            serde_json::json!({
+                "nodeAgent": {"enabled": true, "image": {"tag": tag}, "cni": {"enabled": true}}
+            }),
+        ] {
+            let Some(rendered) = helm_template(&values) else {
+                return;
+            };
+            let manifest = rendered.unwrap_or_else(|e| panic!("{values} must render: {e}"));
+            for (kind, name) in [
+                ("DaemonSet", "ferrum-mesh-node-agent"),
+                ("DaemonSet", "ferrum-mesh-cni-cleanup"),
+                ("Job", "ferrum-mesh-cni-cleanup-wait"),
+            ] {
+                assert_images(&manifest, kind, name, &tag);
+            }
+        }
+    }
+}
+
+#[test]
+fn helm_suffixes_only_an_unpinned_node_agent_tag() {
+    let Some(rendered) = helm_template(&serde_json::json!({
+        "image": {"tag": "v1"},
+        "nodeAgent": {"enabled": true}
+    })) else {
+        return;
+    };
+    assert_images(
+        &rendered.expect("a plain tag must render"),
+        "DaemonSet",
+        "ferrum-mesh-node-agent",
+        "v1-ebpf",
+    );
+
+    for values in [
+        serde_json::json!({
+            "image": {"tag": pinned("v1")},
+            "nodeAgent": {"enabled": true}
+        }),
+        serde_json::json!({
+            "image": {"tag": pinned("v1-ebpf")},
+            "nodeAgent": {"enabled": true, "image": {"tag": pinned("v1")}}
+        }),
+    ] {
+        let Some(rendered) = helm_template(&values) else {
+            return;
+        };
+        let error = rendered.expect_err("a pin without the -ebpf variant must fail the render");
+        assert!(
+            error.contains("needs the -ebpf image variant")
+                && error.contains("<tag>-ebpf@sha256:<digest>")
+                && error.contains("nodeAgent.image.tag"),
+            "the error must say how to pin the variant: {error}"
+        );
+    }
+}
+
+#[test]
+fn helm_selects_the_ambient_image_variant_without_rewriting_a_pin() {
+    let ambient = |tag: String| {
+        serde_json::json!({
+            "image": {"tag": tag},
+            "ambient": {"enabled": true},
+            "nodeAgent": {"enabled": true}
+        })
+    };
+    let Some(rendered) = helm_template(&ambient(pinned("v1-ebpf-tools"))) else {
+        return;
+    };
+    let manifest = rendered.expect("a pinned tools image satisfies every workload");
+    for name in ["ferrum-mesh-ambient", "ferrum-mesh-node-agent"] {
+        assert_images(&manifest, "DaemonSet", name, &pinned("v1-ebpf-tools"));
+    }
+
+    // A separate node-agent tag keeps the node-agent distroless.
+    let mut split = ambient(pinned("v1-ebpf-tools"));
+    split["nodeAgent"]["image"]["tag"] = pinned("v1-ebpf").into();
+    let Some(rendered) = helm_template(&split) else {
+        return;
+    };
+    let manifest = rendered.expect("the node agent may use its own variant");
+    for (name, tag) in [
+        ("ferrum-mesh-ambient", "v1-ebpf-tools"),
+        ("ferrum-mesh-node-agent", "v1-ebpf"),
+    ] {
+        assert_images(&manifest, "DaemonSet", name, &pinned(tag));
+    }
+
+    for tag in [pinned("v1"), pinned("v1-ebpf")] {
+        let Some(rendered) = helm_template(&ambient(tag)) else {
+            return;
+        };
+        let error = rendered.expect_err("the Ambient UDP lifecycle needs the tools variant");
+        assert!(
+            error.contains("image variant") && error.contains("image.tag"),
+            "unexpected render error: {error}"
+        );
+    }
+
+    // A TCP-only NodeWaypoint runs on the distroless variant.
+    let node_waypoint = serde_json::json!({
+        "image": {"tag": pinned("v1-ebpf")},
+        "ambient": {
+            "enabled": true,
+            "captureMode": "ebpf",
+            "env": {
+                "FERRUM_MESH_TOPOLOGY": "node_waypoint",
+                "FERRUM_ADMIN_HTTP_PORT": "19091"
+            }
+        },
+        "nodeAgent": {"enabled": true, "proxyMode": "node_waypoint"}
+    });
+    let Some(rendered) = helm_template(&node_waypoint) else {
+        return;
+    };
+    let manifest = rendered.expect("a pinned -ebpf image satisfies a TCP-only NodeWaypoint");
+    for name in ["ferrum-mesh-ambient", "ferrum-mesh-node-agent"] {
+        assert_images(&manifest, "DaemonSet", name, &pinned("v1-ebpf"));
+    }
+}
+
+#[test]
+fn helm_keeps_a_shared_pin_for_the_iptables_sidecar_image() {
+    let injector = |tag: &str| {
+        serde_json::json!({
+            "image": {"tag": tag},
+            "injector": {
+                "enabled": true,
+                // Not a real CA: base64 of a PEM header.
+                "caBundle": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t",
+                "env": {"FERRUM_MESH_CAPTURE_MODE": "iptables"}
+            }
+        })
+    };
+    let Some(rendered) = helm_template(&injector(&pinned("v1-ebpf-tools"))) else {
+        return;
+    };
+    let manifest = rendered.expect("a pinned tools image must render");
+    let pod = pod_spec(&manifest, "Deployment", "ferrum-mesh-injector");
+    let sidecar = pod["containers"][0]["env"]
+        .as_sequence()
+        .expect("injector env")
+        .iter()
+        .find(|env| env["name"] == "FERRUM_INJECTOR_SIDECAR_IMAGE")
+        .expect("the injector must name the sidecar image");
+    assert_eq!(
+        sidecar["value"].as_str(),
+        Some(format!("{IMAGE_REPOSITORY}:{}", pinned("v1-ebpf-tools")).as_str())
+    );
+
+    let Some(rendered) = helm_template(&injector(&pinned("v1-ebpf"))) else {
+        return;
+    };
+    let error = rendered.expect_err("iptables injection needs the tools variant");
+    assert!(
+        error.contains("needs the -ebpf-tools image variant")
+            && error.contains("injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE"),
+        "unexpected render error: {error}"
+    );
+}
+
+/// Mesh mode refuses to start without a workload identity, and both production
+/// sources (the SPIRE Agent socket, file SVIDs) are mounts, so every mesh data
+/// plane the chart deploys must accept volumes.
+#[test]
+fn helm_mounts_the_east_west_gateway_identity_volumes() {
+    let values = serde_json::json!({
+        "eastWest": {
+            "enabled": true,
+            "env": {
+                "FERRUM_MESH_CA_BACKEND": "spire",
+                "FERRUM_MESH_SPIRE_AGENT_SOCKET": "/run/spire/sockets/agent.sock"
+            },
+            "admin": {
+                "httpsPort": 9443,
+                "tls": {"enabled": true, "secretName": "ew-admin-tls"}
+            },
+            "extraVolumes": [
+                {"name": "spire-agent-socket", "csi": {"driver": "csi.spiffe.io", "readOnly": true}},
+                {"name": "gateway-svid", "secret": {"secretName": "ew-gateway-svid"}}
+            ],
+            "extraVolumeMounts": [
+                {"name": "spire-agent-socket", "mountPath": "/run/spire/sockets", "readOnly": true},
+                {"name": "gateway-svid", "mountPath": "/etc/ferrum/svid", "readOnly": true}
+            ]
+        }
+    });
+    let Some(rendered) = helm_template(&values) else {
+        return;
+    };
+    let manifest = rendered.expect("the east-west gateway must accept identity volumes");
+    let pod = pod_spec(&manifest, "Deployment", "ferrum-mesh-east-west");
+    let names = |list: &serde_yaml::Value| -> Vec<String> {
+        list.as_sequence()
+            .expect("a volume list")
+            .iter()
+            .map(|entry| entry["name"].as_str().expect("volume name").to_string())
+            .collect()
+    };
+    // The chart's own volumes stay in place next to the operator's.
+    let expected = ["tmp", "admin-tls", "spire-agent-socket", "gateway-svid"];
+    assert_eq!(names(&pod["volumes"]), expected);
+    let mounts = &pod["containers"][0]["volumeMounts"];
+    assert_eq!(names(mounts), expected);
+    assert_eq!(
+        pod["volumes"][2]["csi"]["driver"].as_str(),
+        Some("csi.spiffe.io")
+    );
+    assert_eq!(mounts[2]["mountPath"].as_str(), Some("/run/spire/sockets"));
+}
+
+fn default_alert_seconds(key: &str) -> u64 {
+    let values: serde_yaml::Value =
+        serde_yaml::from_str(&read_chart("values.yaml")).expect("parse values.yaml");
+    values["observability"]["alerts"][key]
+        .as_u64()
+        .unwrap_or_else(|| panic!("observability.alerts.{key} must be a whole number"))
+}
+
+fn dashboard_panels(file: &str) -> Vec<serde_json::Value> {
+    let dashboard: serde_json::Value =
+        serde_json::from_str(&read_chart(&format!("dashboards/{file}"))).expect("dashboard JSON");
+    dashboard["panels"].as_array().expect("panels").clone()
+}
+
+fn threshold(panel: &serde_json::Value, color: &str) -> Option<u64> {
+    panel["fieldConfig"]["defaults"]["thresholds"]["steps"]
+        .as_array()?
+        .iter()
+        .find(|step| step["color"] == color)?["value"]
+        .as_u64()
+}
+
+/// SPIRE and the internal CA issue 1h SVIDs by default and replace them at
+/// about half that lifetime. The 1800s limit is a safety margin: below it, a
+/// healthy identity never reaches the warning threshold. The warning must also
+/// come before the critical alert.
+#[test]
+fn svid_expiry_alert_defaults_fit_one_hour_svids() {
+    let warning = default_alert_seconds("certExpiringSeconds");
+    let critical = default_alert_seconds("svidExpiringCriticalSeconds");
+    assert!(
+        warning < 1800,
+        "certExpiringSeconds={warning} leaves no safety margin below the renewal of a 1h SVID"
+    );
+
+    let rules = read_chart("templates/alerts-prometheusrule.yaml");
+    let hold_seconds = |alert: &str| -> u64 {
+        rules
+            .split("- alert: ")
+            .find(|rule| rule.starts_with(alert))
+            .and_then(|rule| {
+                rule.lines()
+                    .find_map(|line| line.trim().strip_prefix("for: "))
+            })
+            .and_then(|hold| hold.strip_suffix('m'))
+            .and_then(|minutes| minutes.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("{alert} must hold for whole minutes"))
+            * 60
+    };
+    assert!(
+        warning - hold_seconds("FerrumMeshCertificateExpiringSoon")
+            > critical - hold_seconds("FerrumMeshSvidExpiringCritical"),
+        "the expiry warning must fire before the critical alert"
+    );
+
+    // The dashboard cannot read chart values, so its numbers are pinned here.
+    let panels = dashboard_panels("certificate-posture.json");
+    let queries: Vec<&str> = panels
+        .iter()
+        .filter_map(|panel| panel["targets"][0]["expr"].as_str())
+        .collect();
+    for seconds in [warning, critical] {
+        assert!(
+            queries.contains(
+                &format!(
+                    "sum(ferrum_mesh_cert_expiry_seconds{{source=~\"$source\"}} < bool {seconds})"
+                )
+                .as_str()
+            ),
+            "certificate-posture must count the SVIDs below {seconds}s, and show 0 for none"
+        );
+    }
+    let remaining: Vec<&serde_json::Value> = panels
+        .iter()
+        .filter(|panel| {
+            panel["fieldConfig"]["defaults"]["unit"] == "s"
+                && panel["targets"][0]["expr"]
+                    .as_str()
+                    .is_some_and(|expr| expr.contains("ferrum_mesh_cert_expiry_seconds"))
+        })
+        .collect();
+    assert_eq!(remaining.len(), 2, "the expiry table and the minimum stat");
+    for panel in remaining {
+        assert_eq!(threshold(panel, "green"), Some(warning), "{panel}");
+        assert_eq!(threshold(panel, "orange"), Some(critical), "{panel}");
+    }
+}
+
+/// The control plane does not resend an unchanged slice, so the age of the slice
+/// says nothing about the stream: the alert reads the stream state instead.
+#[test]
+fn stale_config_alert_fires_on_a_lost_stream_not_on_an_old_slice() {
+    let rules = read_chart("templates/alerts-prometheusrule.yaml");
+    let rule = rules
+        .split("- alert: ")
+        .find(|rule| rule.starts_with("FerrumMeshControlPlaneConfigStale\n"))
+        .expect("the chart must ship FerrumMeshControlPlaneConfigStale");
+    assert!(
+        rule.contains("expr: ferrum_mesh_config_stream_connected == 0\n"),
+        "{rule}"
+    );
+    // The hold time must outlast an ordinary reconnect with some retries.
+    let hold = default_alert_seconds("cpStaleConfigSeconds");
+    assert!(
+        hold >= 5 * ferrum_edge::util::backoff::BACKOFF_MAX_SECS,
+        "cpStaleConfigSeconds={hold} fires while a data plane is still reconnecting"
+    );
+
+    let panels = dashboard_panels("mesh-overview.json");
+    let freshness = panels
+        .iter()
+        .find(|panel| {
+            panel["targets"][0]["expr"].as_str().is_some_and(|expr| {
+                expr.contains("ferrum_mesh_config_last_received_timestamp_seconds")
+            })
+        })
+        .expect("mesh-overview must chart config freshness");
+    assert!(
+        freshness["targets"][0]["expr"]
+            .as_str()
+            .is_some_and(|expr| expr.contains("by (namespace, instance)")),
+        "one fresh data plane must not hide the others: {freshness}"
+    );
+    for color in ["yellow", "orange", "red"] {
+        assert_eq!(threshold(freshness, color), None, "{freshness}");
+    }
+}
+
+#[test]
+fn helm_renders_the_stale_config_hold_time() {
+    // A float would render 1000000 as 1e+06, which is not a duration.
+    for (seconds, hold) in [(None, "300s"), (Some(1_000_000), "1000000s")] {
+        let mut values = serde_json::json!({
+            "observability": {
+                "enabled": true,
+                "metrics": {
+                    "allowedCidrs": "10.0.0.0/8",
+                    "serviceMonitor": {"enabled": false},
+                    "podMonitor": {"enabled": false}
+                }
+            }
+        });
+        if let Some(seconds) = seconds {
+            values["observability"]["alerts"]["cpStaleConfigSeconds"] = seconds.into();
+        }
+        let Some(rendered) = helm_template(&values) else {
+            return;
+        };
+        let manifest = rendered.expect("the bundled alerts must render");
+        assert!(
+            manifest.contains(&format!(
+                "expr: ferrum_mesh_config_stream_connected == 0\n          for: {hold}\n"
+            )),
+            "cpStaleConfigSeconds={seconds:?} must render as {hold}"
+        );
+    }
 }

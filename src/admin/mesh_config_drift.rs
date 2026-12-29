@@ -110,8 +110,8 @@ pub struct MeshSliceDriftView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_received_at: Option<UtcTimestamp>,
     /// `now - last_received_at` in seconds. `None` when `last_received_at`
-    /// is `None`. Operators alert on this exceeding a threshold (typically
-    /// 2-3× `FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS`).
+    /// is `None`. The CP does not resend an unchanged slice, so a large value is
+    /// normal on a quiet mesh.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub age_seconds: Option<u64>,
     /// CP-generated slice version string. Stable across no-op republishes

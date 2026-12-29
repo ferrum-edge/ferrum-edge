@@ -12,11 +12,23 @@ invalid CP settings so an unusable control-plane pod is not rendered.
 {{- printf "%s:%s" .Values.image.repository (include "ferrum-mesh.imageTag" .) -}}
 {{- end -}}
 
+{{/* A tag value may pin a digest ("<tag>@sha256:<digest>"). The digest names one
+     image, so the variant selectors below compare only the part before "@",
+     return a matching pin unchanged, and refuse any other pin: a suffix would
+     land on the digest, and another variant has another digest.
+     Input: dict "tag" <value> "variant" <required suffix>. */}}
+{{- define "ferrum-mesh.refuseOtherVariantPin" -}}
+{{- if contains "@" .tag -}}
+{{- fail (printf "image tag %q pins a digest, but this workload needs the %s image variant and the chart cannot derive its digest. Pin that variant as <tag>%s@sha256:<digest> in image.tag, in nodeAgent.image.tag for the node agent only, or as the full image reference in injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE for the injected sidecar only" .tag .variant .variant) -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Promote only a tag, never an explicit digest, to the shell-capable image. */}}
 {{- define "ferrum-mesh.toolsImageTag" -}}
-{{- if hasSuffix "-ebpf-tools" . -}}
+{{- if hasSuffix "-ebpf-tools" (first (splitList "@" .)) -}}
 {{- . -}}
 {{- else -}}
+{{- include "ferrum-mesh.refuseOtherVariantPin" (dict "tag" . "variant" "-ebpf-tools") -}}
 {{- printf "%s-ebpf-tools" (trimSuffix "-ebpf" .) -}}
 {{- end -}}
 {{- end -}}
@@ -25,9 +37,11 @@ invalid CP settings so an unusable control-plane pod is not rendered.
      superset of "-ebpf") both already satisfy it, so neither is suffixed again;
      any other tag gains "-ebpf". */}}
 {{- define "ferrum-mesh.ebpfImageTag" -}}
-{{- if or (hasSuffix "-ebpf" .) (hasSuffix "-ebpf-tools" .) -}}
+{{- $tag := first (splitList "@" .) -}}
+{{- if or (hasSuffix "-ebpf" $tag) (hasSuffix "-ebpf-tools" $tag) -}}
 {{- . -}}
 {{- else -}}
+{{- include "ferrum-mesh.refuseOtherVariantPin" (dict "tag" . "variant" "-ebpf") -}}
 {{- printf "%s-ebpf" . -}}
 {{- end -}}
 {{- end -}}
@@ -1195,7 +1209,7 @@ Component admin validation.
 
 1. The bind must be an IP literal and the allowlist must parse strictly, in
    EVERY component — the runtime parses both the same way regardless of mode.
-2. CP/CA (`hardFail`) additionally refuse a non-loopback PLAINTEXT admin bind
+2. The CP (`hardFail`) additionally refuses a non-loopback PLAINTEXT admin bind
    without an EFFECTIVE allowlist or the explicit insecure opt-in. "Effective"
    means it does not cover a whole IP family: `0.0.0.0/0`, an IPv4-mapped `/96`,
    and a full-coverage union all restrict nothing, so none of them count as
@@ -1226,7 +1240,7 @@ Dict: component, resolved, hardFail, probes.
 {{- if $permitsAll -}}
 {{- fail (printf "%s.admin.allowedCidrs permits every address in an IP family (for example via /0, an IPv4-mapped /96, or a full-coverage CIDR union), which does not restrict the non-loopback plaintext admin listener on bind %q. Use a narrower allowlist, keep the loopback default, or set %s.admin.allowInsecureHttp=true (insecure development only)." $component $resolved.bind $component) -}}
 {{- end -}}
-{{- fail (printf "%s admin bind %q is a non-loopback plaintext listener. Set %s.admin.allowedCidrs to a narrower allowlist, set %s.admin.allowInsecureHttp=true (insecure development only), or keep the loopback default. Control-plane/CA mode refuses to start otherwise." $component $resolved.bind $component $component) -}}
+{{- fail (printf "%s admin bind %q is a non-loopback plaintext listener. Set %s.admin.allowedCidrs to a narrower allowlist, set %s.admin.allowInsecureHttp=true (insecure development only), or keep the loopback default. Control-plane mode refuses to start otherwise." $component $resolved.bind $component $component) -}}
 {{- end -}}
 {{- end -}}
 {{- $startup := $probes.startup | default dict -}}

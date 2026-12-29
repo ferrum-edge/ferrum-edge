@@ -1716,6 +1716,12 @@ impl MetricsRegistry {
             .unwrap_or_default()
     }
 
+    /// [`Self::namespace_label_fragment`] under the `gateway_namespace` name the
+    /// mesh families use, because `namespace` there can mean a mesh namespace.
+    pub fn gateway_namespace_label_fragment(&self) -> String {
+        gateway_namespace_label(&self.namespace_label_fragment())
+    }
+
     pub fn record_stream(&self, summary: &StreamTransactionSummary) {
         let layouts = self.duration_bucket_layouts.load();
         self.record_stream_with_layouts(summary, &layouts);

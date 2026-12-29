@@ -366,13 +366,15 @@ fn mesh_outbound_registry_metric_contract_matches_docs_and_help() {
     let configuration = include_str!("../../../docs/configuration.md");
     let mesh = include_str!("../../../docs/mesh.md");
     let plugins = include_str!("../../../docs/plugins.md");
-    for doc in [configuration, mesh, plugins] {
+    let dashboards = include_str!("../../../charts/ferrum-mesh/dashboards/README.md");
+    for doc in [configuration, mesh, plugins, dashboards] {
         assert!(doc.contains("<admit_explicit>"));
         assert!(doc.contains("<admit_wildcard>"));
         assert!(doc.contains("<denied>"));
         assert!(
             !doc.contains("actual destination only for `admit`")
-                && !doc.contains("uses the actual destination as the `host` label"),
+                && !doc.contains("uses the actual destination as the `host` label")
+                && !doc.contains("admit decisions report the\n  real destination"),
             "docs must not claim per-destination admit host labels"
         );
     }
@@ -386,6 +388,38 @@ fn mesh_outbound_registry_metric_contract_matches_docs_and_help() {
             "# HELP ferrum_mesh_outbound_registry_decisions_total Mesh outbound registry decisions with bounded host buckets (<admit_explicit>, <admit_wildcard>, <denied>)."
         ),
         "HELP must name the bounded host buckets; got:\n{rendered}"
+    );
+}
+
+/// The `host` label has two admit buckets, so ranking or counting admitted
+/// hosts on the dashboard would present the buckets as destinations.
+#[test]
+fn egress_scope_dashboard_does_not_present_admit_buckets_as_destinations() {
+    let dashboard: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../charts/ferrum-mesh/dashboards/egress-scope.json"
+    ))
+    .expect("egress-scope dashboard JSON");
+    let by_host: Vec<(&str, &str)> = dashboard["panels"]
+        .as_array()
+        .expect("panels")
+        .iter()
+        .flat_map(|panel| {
+            let title = panel["title"].as_str().expect("title");
+            panel["targets"]
+                .as_array()
+                .expect("targets")
+                .iter()
+                .map(move |target| (title, target["expr"].as_str().expect("expr")))
+        })
+        .filter(|(_, expr)| expr.contains("decision=\"admit\"") && expr.contains("by (host"))
+        .collect();
+    let [(title, expr)] = by_host.as_slice() else {
+        panic!("one panel must split admits by bucket, got {by_host:?}");
+    };
+    assert_eq!(*title, "Admits by match type (exact / wildcard)");
+    assert!(
+        expr.starts_with("sum by (host) (rate("),
+        "unexpected query: {expr}"
     );
 }
 
