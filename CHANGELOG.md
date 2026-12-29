@@ -152,9 +152,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In NodeWaypoint mode the `ferrum-mesh` chart passes a plain
   `ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR` to the node-agent too, unless `nodeAgent.env` sets
   the variable. Before, only the proxy moved to the new port, and the node-agent kept redirecting
-  to `15001`. Port `0` is not passed while `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED` is on,
-  because the UDP and DTLS listeners need outbound capture in the node-agent; the install notes warn
-  about this combination (#8407).
+  to `15001`. Port `0` is not passed while `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED` is on or
+  comes from an external source, because the UDP and DTLS listeners need outbound capture in the
+  node-agent. Captured outbound TCP connections still fail in this combination, and the install notes
+  warn about it (#8407).
 - The startup error of an Ambient node-agent on a node without eBPF support no longer says that
   the node-agent would fall back to host iptables, or that disabling the Ambient topology helps.
   Neither is true. It now names the effect with UDP capture on and with UDP capture off (#8416).

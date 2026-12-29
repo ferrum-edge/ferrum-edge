@@ -271,6 +271,20 @@ an X.509 CA certificate, so operators must separately provide a valid PEM CA
 certificate appropriate for the serving certificate. The chart never changes
 `failurePolicy` to `Ignore` to make a broken configuration render.
 
+## NodeWaypoint outbound capture port
+
+With `nodeAgent.proxyMode: node_waypoint` the chart passes a plain
+`ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR` to the node agent too, unless
+`nodeAgent.env` sets the variable. Port `0` turns outbound capture off.
+
+Port `0` does not work together with the NodeWaypoint UDP/DTLS listeners, which
+need outbound capture in the node agent. When
+`ambient.env.FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED` is on, or comes
+from an external source such as `_FILE`, the chart does not pass port `0` to the
+node agent. Captured outbound TCP connections then go to port `15001`, where the
+proxy does not listen, and fail. Set a nonzero port, or remove the UDP listener
+setting.
+
 ## Injected pod capture
 
 With `injector.env.FERRUM_MESH_CAPTURE_MODE: iptables`, injected pods capture

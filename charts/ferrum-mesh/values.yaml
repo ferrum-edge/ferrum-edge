@@ -401,7 +401,9 @@ ambient:
   # address to the node-agent, whose connect hooks redirect to its port (0 turns
   # outbound capture off), unless nodeAgent.env sets the variable. Port 0 is not
   # passed while ambient.env.FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED is
-  # on, because the UDP/DTLS listeners need outbound capture in the node-agent.
+  # on or comes from an external source, because the UDP/DTLS listeners need
+  # outbound capture in the node-agent. Captured outbound TCP connections then go
+  # to port 15001, where the proxy does not listen, and fail.
   # The chart does not copy an external source
   # (FERRUM_MESH_OUTBOUND_LISTEN_ADDR_FILE, _VAULT, ...): set the same one in
   # nodeAgent.env. In local_pod mode the hooks redirect to the proxy inside each

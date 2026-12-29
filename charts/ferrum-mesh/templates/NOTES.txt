@@ -83,10 +83,12 @@ value to the node-agent.
 {{- else if and (not $nodeAgentExternal) (include "ferrum-mesh.udpListenersWithOutboundPortZero" $ambientEnv) }}
 
 WARNING: ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR has port 0 while
-FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED is on. The UDP and DTLS
-listeners need outbound capture in the node-agent, so the chart does not pass
-port 0 to it, and captured outbound TCP connections fail because the proxy has
-no listener for them. Set a nonzero port, or turn the UDP listeners off.
+FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED is on, or comes from an external
+source that the chart cannot read. The UDP and DTLS listeners need outbound
+capture in the node-agent, so the chart does not pass port 0 to it. The
+node-agent then redirects captured outbound TCP connections to port 15001, where
+the proxy does not listen, and they fail. Set a nonzero port, or remove the UDP
+listener setting.
 {{- end }}
 {{- end }}
 

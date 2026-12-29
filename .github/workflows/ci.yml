@@ -4569,6 +4569,20 @@ jobs:
             echo "::error title=NOTES does not warn about outbound port 0 with UDP listeners on::captured TCP connections fail in this combination"
             exit 1
           fi
+          # The chart cannot read a flag from an external source, so it counts as on.
+          helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/node-agent-daemonset.yaml --show-only templates/notes-check.yaml \
+            --set-string ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=127.0.0.1:0 \
+            --set-string ambient.env.FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED_FILE=/etc/ferrum/udp-listeners \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-port-zero-udp-file.yaml"
+          if grep -F 'name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-port-zero-udp-file.yaml"; then
+            echo "::error title=Outbound port 0 passed to the node-agent with an external UDP listener flag::the node-agent would publish no pod registry"
+            exit 1
+          fi
+          if ! grep -F 'WARNING: ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR has port 0' "$RUNNER_TEMP/ferrum-helm-results/mesh-notes-port-zero-udp-file.yaml"; then
+            echo "::error title=NOTES does not warn about outbound port 0 with an external UDP listener flag::captured TCP connections fail in this combination"
+            exit 1
+          fi
           # The binary ignores an empty external source, so it stops neither the
           # copy nor a warning.
           helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
