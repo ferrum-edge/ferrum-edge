@@ -1226,13 +1226,55 @@ async fn grpc_web_translation_cannot_expand_past_the_response_ceiling() {
 /// Every production response-inspector driver charges each release — every
 /// `Forward`, every `Terminate` payload, on chunk and at end of stream —
 /// against the output ceiling BEFORE writing it: the reqwest and proxy-body
-/// drivers, the native H3 → native H3 relay, and the H3 cross-protocol relay
+/// drivers, the native H3 → native H3 relays, and the H3 cross-protocol relay
 /// (PR6880-SOL-3). The H3 relays write straight to QUIC streams with no live
 /// harness here, so the invariant is pinned per release site: between each
 /// `ResponseStreamAction` arm and its first write, the file's charge must run.
-/// A new driver or a new arm without the charge fails this table.
+/// A new driver or a new arm without the charge fails this table. The borrowing
+/// native H3 relay has one charging write that every arm uses instead.
 #[test]
 fn every_inspector_release_is_charged_before_it_is_written() {
+    let (server, borrowing_relay) = include_str!("../../../src/http3/server.rs")
+        .split_once("async fn stream_h3_open_response_to_client(")
+        .expect("borrowing native H3 relay");
+    let (borrowing_relay, server_rest) = borrowing_relay
+        .split_once("\n}\n")
+        .expect("bounded borrowing relay");
+    assert!(
+        !server_rest.contains("ResponseStreamAction::"),
+        "a further HTTP/3 inspector driver must be added to this test"
+    );
+    let release_write = borrowing_relay
+        .split_once("macro_rules! send_inspected {")
+        .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+        .map(|(body, _)| body)
+        .expect("the borrowing relay's release write");
+    let charge = release_write
+        .find("response_output_crosses_ceiling(")
+        .expect("the release write must charge the output ceiling");
+    let write = release_write
+        .find("send_data(")
+        .expect("the release write must send the bytes");
+    assert!(charge < write);
+    let final_write = borrowing_relay
+        .split_once("macro_rules! finish_inspected {")
+        .and_then(|(_, rest)| rest.split_once("\n    }\n"))
+        .map(|(body, _)| body)
+        .expect("the borrowing relay's final write");
+    assert!(final_write.contains("send_inspected!($released) &&"));
+    let arms: Vec<&str> = borrowing_relay
+        .split("ResponseStreamAction::")
+        .skip(1)
+        .collect();
+    assert_eq!(arms.len(), 4, "borrowing relay release arms moved");
+    for arm in arms {
+        let release = arm.split("break 'outer;").next().expect("release arm");
+        assert!(
+            release.contains("_inspected!(released") && !release.contains("send_data("),
+            "a borrowing relay release bypasses the charging write: {release}"
+        );
+    }
+
     let drivers: [(&str, &str, &str, &str); 3] = [
         (
             "src/proxy/body.rs",
@@ -1242,7 +1284,7 @@ fn every_inspector_release_is_charged_before_it_is_written() {
         ),
         (
             "src/http3/server.rs",
-            include_str!("../../../src/http3/server.rs"),
+            server,
             "inspected_output_exceeds_ceiling!(",
             "send_data(",
         ),

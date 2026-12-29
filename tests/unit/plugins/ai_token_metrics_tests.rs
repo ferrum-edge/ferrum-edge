@@ -698,20 +698,6 @@ async fn document_labelled_json_by_a_later_rule_is_not_inspected() {
     }
 }
 
-/// The native HTTP/3 relay of a response that waits for its headers has no
-/// inspectors, so a request that asks for a stream does not take it.
-#[test]
-fn requested_streams_avoid_the_uninspected_transport() {
-    for opt_in in [false, true] {
-        let plugin = AiTokenMetrics::new(&json!({"buffer_streaming_responses": opt_in})).unwrap();
-        for (label, ctx) in stream_requesting_contexts() {
-            assert_eq!(plugin.forces_reqwest_dispatch(&ctx), !opt_in, "{label}");
-        }
-        let ordinary = ctx_with_content_type("POST", "application/json");
-        assert!(!plugin.forces_reqwest_dispatch(&ordinary));
-    }
-}
-
 /// Without retries an error answer is never collected for this plugin. With
 /// retries only a request that asked for a stream releases it.
 #[test]

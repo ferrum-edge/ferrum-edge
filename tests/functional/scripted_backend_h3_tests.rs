@@ -40,6 +40,7 @@ use crate::scaffolding::clients::{GetOptions, Http2Client, Http3Client};
 use crate::scaffolding::harness::GatewayHarness;
 use crate::scaffolding::ports::{
     BIND_DROP_SPAWN_ATTEMPTS, reserve_colocated_tcp_udp, reserve_port, reserve_refused_tcp_port,
+    reserve_udp_port,
 };
 use crate::scaffolding::to_file_mode_yaml;
 use bytes::Bytes;
@@ -3436,6 +3437,119 @@ async fn h3_frontend_refined_buffered_rejects_truncated_content_length_fin() {
     assert!(
         received.iter().any(|r| r.path == "/truncated-cl"),
         "backend should have received the real test request; received={received:?}"
+    );
+}
+
+/// A request that asks for a stream must reach a backend that has no TCP
+/// listener. `ai_token_metrics` learns only from the response headers whether
+/// the answer streams, so the H3 frontend answers through
+/// `stream_h3_open_response_to_client`, whose inspector must meter the stream
+/// and leave the body and the trailers as they are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_only_backend_serves_and_meters_a_requested_stream() {
+    const STREAM: &str = concat!(
+        "data: {\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",",
+        "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
+        "data: {\"object\":\"chat.completion.chunk\",\"model\":\"gpt-4o\",\"choices\":[],",
+        "\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":4,\"total_tokens\":15}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let (head, tail) = STREAM.split_at(40);
+
+    let ca = TestCa::new("h3-only-metered-stream").expect("ca");
+    let (cert, key) = ca.valid().expect("leaf");
+    let udp_res = reserve_udp_port().await.expect("reserve h3-only udp port");
+    let backend_port = udp_res.port;
+    let h3_backend = ScriptedH3Backend::builder(udp_res.into_socket(), H3TlsConfig::new(cert, key))
+        .steps(vec![
+            H3Step::AcceptStream,
+            H3Step::RespondHeaders(vec![
+                (":status", "200".to_string()),
+                ("content-type", "text/event-stream".to_string()),
+            ]),
+            H3Step::RespondData(Bytes::from_static(head.as_bytes())),
+            H3Step::RespondData(Bytes::from_static(tail.as_bytes())),
+            H3Step::RespondTrailers(vec![("x-backend-finished", "true".to_string())]),
+            H3Step::StallFor(Duration::from_millis(500)),
+        ])
+        .spawn()
+        .expect("spawn h3-only backend");
+
+    let mut config: Value =
+        serde_yaml::from_str(&file_mode_yaml_for_h3(backend_port)).expect("base config");
+    config["plugin_configs"] = json!([
+        {
+            "id": "token-metrics",
+            "plugin_name": "ai_token_metrics",
+            "scope": "global",
+            "enabled": true,
+            "config": {},
+        },
+        {
+            "id": "h3-access-log",
+            "plugin_name": "stdout_logging",
+            "scope": "global",
+            "enabled": true,
+            "config": {},
+        },
+    ]);
+    let (harness, _ca_pem, https_port) = spawn_h3_harness_with_explicit_https_port_and_config(
+        serde_yaml::to_string(&config).expect("yaml serialize"),
+        true,
+        None,
+    )
+    .await;
+    let entry = wait_for_h3_supported_entry(&harness, Duration::from_secs(15))
+        .await
+        .expect("fetch capability entry")
+        .expect("registry populated within timeout");
+    assert_eq!(
+        entry["plain_http"]["h3"].as_str(),
+        Some("supported"),
+        "precondition: h3=supported; entry: {entry:#?}"
+    );
+    assert_ne!(
+        entry["plain_http"]["h2_tls"].as_str(),
+        Some("supported"),
+        "precondition: the backend has no TCP listener; entry: {entry:#?}"
+    );
+
+    let response = Http3Client::insecure()
+        .expect("h3 client")
+        .get_with_options(
+            &format!("https://127.0.0.1:{https_port}/api/stream"),
+            GetOptions::default().header("accept", "application/json, text/event-stream"),
+        )
+        .await
+        .unwrap_or_else(|err| {
+            let logs = harness.captured_combined().unwrap_or_default();
+            panic!("h3 request failed: {err}\n--- logs ---\n{logs}");
+        });
+    let logs = harness
+        .wait_for_log_contains(
+            |logs| logs.contains("\"ai_total_tokens\":\"15\""),
+            Duration::from_secs(5),
+        )
+        .await;
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "the request must stay on HTTP/3; body={:?}\n--- logs ---\n{logs}",
+        response.body_text()
+    );
+    assert!(response.body_error.is_none(), "{:?}", response.body_error);
+    assert_eq!(response.body_text(), STREAM);
+    assert_eq!(response.trailer("x-backend-finished"), Some("true"));
+    assert!(
+        logs.contains("\"ai_total_tokens\":\"15\""),
+        "the streamed usage must be metered\n--- logs ---\n{logs}"
+    );
+
+    let received = h3_backend.received_requests().await;
+    assert!(
+        received.iter().any(|request| request.path == "/stream"),
+        "the backend must have received the request; received={received:?}"
     );
 }
 
