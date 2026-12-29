@@ -7796,7 +7796,7 @@ Moved to [plugins/mcp_gateway.md — OpenAPI bridge (generated tools)](plugins/m
 
 ### `a2a_gateway`
 
-**Priority:** 2993 · **Phases:** `before_proxy`, `on_final_request_body`, `after_proxy`, `normalize_response_body`, `on_response_body`, `transform_response_body`, `on_final_response_body`, `response_stream_inspector`, `on_response_stream_terminated` · **Protocols:** HTTP, gRPC · **Failure policy:** `FailClosed`
+**Priority:** 2993 · **Phases:** `before_proxy`, `on_backend_path_resolved`, `on_final_request_body`, `after_proxy`, `normalize_response_body`, `on_response_body`, `transform_response_body`, `on_final_response_body`, `response_stream_inspector`, `on_response_stream_terminated` · **Protocols:** HTTP, gRPC · **Failure policy:** `FailClosed`
 
 Transparent Agent-to-Agent gateway for A2A traffic over HTTP/HTTPS JSON-RPC, HTTP+JSON/REST, and gRPC. It detects A2A operations, applies optional method allow/deny policy, rewrites HTTP and unary gRPC Agent Card endpoint URLs to the gateway, preserves SSE and gRPC streaming pass-through, and emits `a2a.*` metadata for authorization, logging, tracing, chargeback, and alert plugins.
 

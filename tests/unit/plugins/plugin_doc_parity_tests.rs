@@ -20,6 +20,51 @@ use ferrum_edge::plugins::{
 use super::minimal_plugin_config;
 
 const EXECUTION_ORDER_DOC: &str = include_str!("../../../docs/plugin_execution_order.md");
+const PLUGIN_REFERENCE_DOC: &str = include_str!("../../../docs/plugins.md");
+
+/// Detail pages that repeat the phase line of the plugin reference.
+const PLUGIN_GUIDES: &[(&str, &str)] = &[
+    (
+        "a2a_gateway",
+        include_str!("../../../docs/plugins/a2a_gateway.md"),
+    ),
+    (
+        "ai_federation",
+        include_str!("../../../docs/plugins/ai_federation.md"),
+    ),
+    (
+        "ai_rate_limiter",
+        include_str!("../../../docs/plugins/ai_rate_limiter.md"),
+    ),
+    (
+        "ai_semantic_cache",
+        include_str!("../../../docs/plugins/ai_semantic_cache.md"),
+    ),
+    (
+        "ai_semantic_firewall",
+        include_str!("../../../docs/plugins/ai_semantic_firewall.md"),
+    ),
+    (
+        "ai_stream_router",
+        include_str!("../../../docs/plugins/ai_stream_router.md"),
+    ),
+    (
+        "ai_transcript_audit",
+        include_str!("../../../docs/plugins/ai_transcript_audit.md"),
+    ),
+    (
+        "mcp_gateway",
+        include_str!("../../../docs/plugins/mcp_gateway.md"),
+    ),
+    (
+        "mesh_route_dispatch",
+        include_str!("../../../docs/plugins/mesh_route_dispatch.md"),
+    ),
+    (
+        "serverless_function",
+        include_str!("../../../docs/plugins/serverless_function.md"),
+    ),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OrderRow {
@@ -305,6 +350,66 @@ async fn complete_order_table_matches_parity_meta_and_runtime_priority() {
         priorities, sorted,
         "complete-order table must be sorted by ascending priority"
     );
+}
+
+/// The phase cell of a `**Priority:** … · **Phases:** … · **Protocols:** …`
+/// line, without its backticks.
+fn reference_phase_cell(line: &str) -> Option<String> {
+    let (_, rest) = line.split_once("**Phases:** ")?;
+    let cell = rest.split(" · **").next().unwrap_or(rest);
+    Some(cell.replace('`', ""))
+}
+
+fn assert_reference_phases(source: &str, plugin: &str, phases: &str) {
+    let meta = builtin_plugin_parity_meta(plugin)
+        .unwrap_or_else(|| panic!("{source} documents phases for unknown plugin {plugin}"));
+    // A row without lifecycle hooks carries prose instead of a phase list.
+    if meta.active_phases.starts_with('(') {
+        assert!(
+            phases.contains("no lifecycle hooks"),
+            "{source} lists phases for {plugin}, which has no lifecycle hooks"
+        );
+        return;
+    }
+    assert_eq!(
+        phases, meta.active_phases,
+        "{plugin} phase line in {source} drifted from parity meta"
+    );
+}
+
+#[test]
+fn plugin_reference_phase_lines_match_parity_meta() {
+    let mut current = None;
+    let mut documented = Vec::new();
+    for line in PLUGIN_REFERENCE_DOC.lines() {
+        if let Some((name, _)) = line
+            .strip_prefix("### `")
+            .and_then(|rest| rest.split_once('`'))
+        {
+            current = Some(name);
+        }
+        if let Some(phases) = reference_phase_cell(line) {
+            let plugin =
+                current.unwrap_or_else(|| panic!("phase line outside a plugin section: {line}"));
+            assert_reference_phases("docs/plugins.md", plugin, &phases);
+            documented.push(plugin.to_string());
+        }
+    }
+    assert_unique_names("plugin reference phase lines", documented.iter().cloned());
+    let documented: BTreeSet<_> = documented.iter().map(String::as_str).collect();
+    let expected: BTreeSet<_> = BUILTIN_PLUGIN_PARITY_META.iter().map(|m| m.name).collect();
+    assert_eq!(
+        documented, expected,
+        "every built-in needs one phase line in docs/plugins.md"
+    );
+
+    for (plugin, guide) in PLUGIN_GUIDES {
+        let phases = guide
+            .lines()
+            .find_map(reference_phase_cell)
+            .unwrap_or_else(|| panic!("docs/plugins/{plugin}.md has no phase line"));
+        assert_reference_phases(&format!("docs/plugins/{plugin}.md"), plugin, &phases);
+    }
 }
 
 #[tokio::test]
