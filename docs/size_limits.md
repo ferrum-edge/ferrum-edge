@@ -426,7 +426,7 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `active.healthy_status_codes` | 500 entries, 100–599 | Valid HTTP status code range |
 | `active.udp_probe_payload` | 2048 UTF-8 bytes | UDP probe hex payload |
 | `passive.unhealthy_status_codes` | 500 entries, 100–599 | Valid HTTP status code range |
-| `passive.unhealthy_threshold` | 1–10,000 | Failure threshold |
+| `passive.unhealthy_threshold` | 1–1,000 | Failure threshold |
 | `passive.unhealthy_window_seconds` | 1–86,400 | Sliding window duration |
 | `passive.healthy_after_seconds` | 0–86,400 | Auto-recovery timer (0 = disabled) |
 
