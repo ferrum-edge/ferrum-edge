@@ -3067,8 +3067,9 @@ pub(crate) fn validate_tcp_connection_throttle_attachments(
 /// `api_chargeback`, which needs the parsed relay only when it prices
 /// bandwidth and answers from its parsed pricing without being constructed. An
 /// out-of-tree plugin is constructed and asked through
-/// [`Plugin::requires_websocket_framing`]; a plugin that cannot be constructed
-/// is reported as an error so the caller fails closed.
+/// [`Plugin::requires_websocket_framing`]. One that cannot be constructed needs
+/// no relay when the cache omits it, and is reported as an error otherwise so
+/// the caller fails closed.
 fn plugin_config_may_require_websocket_framing(
     pc: &PluginConfig,
     http_client: &PluginHttpClient,
@@ -3090,6 +3091,7 @@ fn plugin_config_may_require_websocket_framing(
     match crate::plugins::create_plugin_with_http_client(name, &pc.config, http_client.clone()) {
         Ok(Some(plugin)) => Ok(plugin.requires_websocket_framing()),
         Ok(None) => Err(format!("unknown plugin {name:?}")),
+        Err(_) if unconstructible_plugin_is_omitted(name) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -3482,6 +3484,13 @@ pub(crate) fn udp_datagram_policy_digest(plugins: &[Arc<dyn Plugin>]) -> UdpData
     hasher.finalize()
 }
 
+/// Whether the cache leaves out an instance of `plugin_name` that cannot be
+/// constructed, instead of refusing the whole generation.
+fn unconstructible_plugin_is_omitted(plugin_name: &str) -> bool {
+    crate::plugins::plugin_failure_policy(plugin_name)
+        == Some(PluginFailurePolicy::OptionalFailOpen)
+}
+
 /// Apply the shared post-construction contract to a plugin instance built for
 /// `pc`: compile and admit an execution trigger, wrap a priority override, and
 /// turn a construction failure into the configured failure-policy outcome.
@@ -3577,8 +3586,6 @@ fn finalize_created_plugin(
             }
         }
         Err(e) => {
-            let failure_policy = crate::plugins::plugin_failure_policy(&pc.plugin_name)
-                .unwrap_or(PluginFailurePolicy::FailClosed);
             let msg = format!(
                 "Plugin {:?} (plugin_config_id={:?}, scope={:?}, proxy_id={:?}) config validation failed: {}",
                 pc.plugin_name,
@@ -3587,7 +3594,7 @@ fn finalize_created_plugin(
                 pc.proxy_id.as_deref().unwrap_or("<none>"),
                 e
             );
-            if failure_policy == PluginFailurePolicy::OptionalFailOpen {
+            if unconstructible_plugin_is_omitted(&pc.plugin_name) {
                 warn!(
                     "Optional plugin omitted after validation failure: {}",
                     crate::startup::sanitize_startup_cause(&msg, &[])

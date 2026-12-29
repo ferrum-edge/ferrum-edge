@@ -295,6 +295,29 @@ fn passthrough_fails_closed_for_unevaluable_plugins() {
     );
 }
 
+/// The plugin cache omits an optional plugin it cannot construct, so such a
+/// row needs no relay and must not refuse the configuration.
+#[test]
+fn passthrough_ignores_optional_custom_plugin_that_the_cache_omits() {
+    // The example is compiled in only when `FERRUM_CUSTOM_PLUGINS` names it.
+    let name = "example_audit_plugin";
+    if !ferrum_edge::custom_plugins::custom_plugin_names().contains(&name) {
+        return;
+    }
+    assert_eq!(
+        ferrum_edge::plugins::plugin_failure_policy(name),
+        Some(ferrum_edge::plugins::PluginFailurePolicy::OptionalFailOpen)
+    );
+    for scope in ["proxy", "proxy_group"] {
+        let mut audit = plugin("audit", name, scope, true);
+        audit.config = json!({ "log_request_heders": true });
+        let config = graph(proxy("passthrough", &["audit"]), vec![audit]);
+        assert_admitted(&config);
+        let errors = collect_rejecting_runtime_config_errors_for_test(&config);
+        assert!(errors.is_empty(), "{scope}: {errors:?}");
+    }
+}
+
 #[test]
 fn runtime_config_validation_rejects_passthrough_with_frame_plugin() {
     let limiter = plugin("global-size", "ws_message_size_limiting", "global", true);
