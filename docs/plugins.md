@@ -6954,14 +6954,16 @@ documented lifecycle limitations.
 lists every provider shape that is read. The buffered and streaming paths cover
 **different** provider sets, so read their rows separately: SSE tool-call deltas
 are reassembled for fewer providers than buffered tool calls are read for.
-[Streams that are not SSE](plugins/ai_tool_governor.md#streams-that-are-not-sse),
-such as the newline-delimited JSON that Ollama sends by default, are governed by
-either response surface.
+Two [streams that are not SSE](plugins/ai_tool_governor.md#streams-that-are-not-sse)
+are governed by either response surface: a sequence of JSON records, which Ollama
+sends by default, and one JSON array of frames (Gemini without `alt=sse`).
 
 **Amazon Bedrock streaming is not accumulated.** There is no
 `application/vnd.amazon.eventstream` parser in this plugin: Bedrock's binary
 event stream is never parsed as SSE at all, while Bedrock Converse delivered as
-a buffered JSON body is governed normally. See the guide's
+a buffered JSON body is governed normally. With `streaming_response_tool_calls`
+off, which is the default, the binary stream passes **uninspected**. With it on,
+`enforce` refuses a 2xx binary stream with `502`. See the guide's
 [limitations](plugins/ai_tool_governor.md#limitations-mvp).
 
 **Policy keys and callers.** `tools` keys are exact tool names or `*` globs
@@ -7402,7 +7404,7 @@ Bodies above `max_scan_bytes` never silently bypass enforcing policy: `reject` a
 **Compressed request bodies.** With the co-located `compression` plugin's `decompress_request` enabled, request decoding runs in the shared pre-`before_proxy` normalization phase, so the encoding header is already gone when the shield runs: ordinary compressed requests are scanned — and, in `redact` mode, rewritten and forwarded — like plaintext. For `mcp_arguments`, a request under one of its declared media types (or with no `Content-Type`) that still carries a non-identity `Content-Encoding` at `before_proxy` is rejected with `400`, including in `warn` mode, because the bounded MCP recognizer cannot inspect encoded bytes; under any other label the encoded body follows the sniffed-body rule of the other modes below. Other scan modes retain deferred compressed-body behavior: `reject`/`redact` fail closed when no decoder produces plaintext — for a sniffed body too, whatever its `Content-Type` — and `warn` records `ai_shield_warnings=compressed_body` for declared JSON and leaves an encoded sniffed body alone.
 
 **Metadata keys** (for observability), written into transaction logs. Pattern names are comma-separated, and a value never holds request content:
-- `ai_shield_rejected` — why the request was rejected: the names of the detected patterns (`400`), or one fixed reason. With `413`: `body_too_large` (above `max_scan_bytes`) or `redaction_budget_exceeded` (the redacted body would be too large). With `400`: `ambiguous_json`, `malformed_json`, `non_utf8_body`, `unsupported_charset`, `compressed_body`. In `mcp_arguments` mode also, with `400`: `jsonrpc_request_unparseable`, `unsupported_content_encoding`, and the three `redact` reasons `jsonrpc_id_not_round_trippable`, `jsonrpc_progress_token_not_round_trippable`, and `jsonrpc_request_uninspectable`
+- `ai_shield_rejected` — why the request was rejected: the names of the detected patterns (`400`), or one fixed reason. With `413`: `body_too_large` (above `max_scan_bytes`) or `redaction_budget_exceeded` (the redaction could not be completed within its limits; see **Bounded redaction output** and **Bounded match iteration**). With `400`: `ambiguous_json`, `malformed_json`, `non_utf8_body`, `unsupported_charset`, `compressed_body`. In `mcp_arguments` mode also, with `400`: `jsonrpc_request_unparseable`, `unsupported_content_encoding`, and the three `redact` reasons `jsonrpc_id_not_round_trippable`, `jsonrpc_progress_token_not_round_trippable`, and `jsonrpc_request_uninspectable`
 - `ai_shield_warnings` — `action: warn` only: the names of the detected patterns, or the reason why the body was not scanned: `body_too_large`, `ambiguous_json`, `malformed_json`, `non_utf8_body`, `unsupported_charset`, `compressed_body`, or `jsonrpc_request_unparseable`
 - `ai_shield_redacted` — `action: redact` only: the names of the patterns that were redacted. It is written after the plugin has checked that the rewritten body is free of them
 

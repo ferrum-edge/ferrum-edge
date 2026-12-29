@@ -328,7 +328,7 @@ Each request to `sink.endpoint_url` is a `POST` with `Content-Type: application/
 ]
 ```
 
-An optional field that has no value is left out; it is never `null`.
+An optional field that has no value is left out; it is never `null`. The column "Present" gives the usual condition. An absent field proves nothing about the call: the gateway may have been unable to read or keep the value, typically because a body was over a limit or a stream was cut.
 
 | Field | Type | Present | Meaning |
 |---|---|---|---|
@@ -353,14 +353,14 @@ An optional field that has no value is left out; it is never `null`.
 | `response_hash`, `response_hash_scope`, `response_hash_bytes` | String, String, Integer | When the response body was captured | Keyed hash, what it covers (`full`, `partial`, `coded`, or `coded_partial`), and the number of bytes it covers |
 | `request_body_truncated`, `response_body_truncated` | Boolean | Always | `true` when the excerpt was shortened or withheld. `response_body_truncated` is also `true` when a captured stream did not end normally |
 | `request_body`, `response_body` | String | In `redacted_body` and `full_body`, when the body was captured and not withheld | The excerpt, as text. A JSON body is a string that holds JSON, not an object, and a shortened one may not parse |
-| `request_body_omitted_reason`, `response_body_omitted_reason` | String | When an excerpt was withheld | The reason; see **Transaction-log metadata** and **Native gRPC capture** for the values |
+| `request_body_omitted_reason`, `response_body_omitted_reason` | String | Typically when an excerpt was withheld; a stream that was cut can have only the truncation flag | The reason; see **Transaction-log metadata** and **Native gRPC capture** for the values |
 | `tokens` | Object | When token metadata exists; not in `hash_only` | `ai_total_tokens`, `ai_prompt_tokens`, `ai_completion_tokens`, `ai_estimated_cost`, and `ai_streaming`, each when recorded |
 | `cache` | Object | When cache metadata exists; not in `hash_only` | The keys that **Cache telemetry** lists |
 | `guardrails` | Object | When guardrail metadata exists; not in `hash_only` | Transaction-log keys of the AI guard plugins, `ai_rate_limiter`, and `ai_federation` |
-| `tool_names` | Array of strings | With `capture.tool_calls: true`, when the request defines tools; not in `hash_only` | Names of the tools the request defines: at most 64 names, 128 bytes each |
+| `tool_names` | Array of strings | With `capture.tool_calls: true`, when the gateway could read tool definitions from the request; not in `hash_only` | Names of the tools the request defines: at most 64 names, 128 bytes each |
 | `tool_names_truncated`, `tool_names_omitted`, `tool_names_hash` | Boolean, Integer, String | Only when a name was shortened or left out; `tool_names_omitted` only when one was left out | `true`, the number of names left out, and the keyed hash of all names |
 | `headers` | Object | See `capture.headers` | Response headers |
-| `mcp` | Object | For an MCP `tools/call` request | The calls and their outcome; see **MCP tool calls** |
+| `mcp` | Object | With `capture.mcp_tool_calls: true`, for a request that is or may be an MCP `tools/call` | The calls and their outcome; see **MCP tool calls** |
 
 Every value in `tokens`, `cache`, and `guardrails` is a string, numbers included. A value whose key the [log redaction rules](../log_schema.md#fail-closed-metadata-allowlist) cover is written as `[REDACTED]`.
 
@@ -372,7 +372,7 @@ Every value in `tokens`, `cache`, and `guardrails` is a string, numbers included
 
 `guardrail` wins over `error`, and both win over `sampled`.
 
-In an `mcp` section, `batch` and `calls` are always present; `calls_omitted` and `gateway` are present only when they have a value. A call has these fields:
+In an `mcp` section, `batch` and `calls` are always present; `calls_omitted` and `gateway` are present only when they have a value. `calls` can be empty when the request could not be read. A call has these fields:
 
 | Field | Type | Present | Meaning |
 |---|---|---|---|
@@ -381,7 +381,7 @@ In an `mcp` section, `batch` and `calls` are always present; `calls_omitted` and
 | `arguments_hash` | String | When the arguments could be read | Keyed hash of `params.arguments` |
 | `arguments` | String | With `capture.mcp_arguments: true`, when the excerpt was not withheld | The arguments excerpt, as text |
 | `arguments_truncated` | Boolean | Only when the excerpt was shortened or withheld | `true` |
-| `arguments_omitted_reason` | String | When the excerpt was withheld | The reason |
-| `result` | String | When the response was read | `result`, `error`, `no_response`, or `undecodable` |
+| `arguments_omitted_reason` | String | Typically when the excerpt was withheld | The reason |
+| `result` | String | Typically when the gateway could relate the response to the call | `result`, `error`, `no_response` (a response was read, but it has no answer to this call), or `undecodable`. Without the field the outcome is unknown |
 | `is_error` | Boolean | With `result: "result"` | The `isError` value of the tool result |
 | `error_code` | Integer | With `result: "error"`, when the error has a code | The JSON-RPC error code |
