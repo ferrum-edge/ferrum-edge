@@ -5397,9 +5397,9 @@ paths:
       description: |
         Returns admin API mutation events for the selected namespace,
         plus unconditional security-sensitive backup export and authenticated
-        backup-attempt records. An admitted mutation that was refused or failed
-        appears with `resource_type: admin_mutation` and `outcome: failure`,
-        unless its handler recorded an event of its own.
+        backup-attempt records. A mutation that was refused or failed after its
+        audit intent was prepared appears with `resource_type: admin_mutation`
+        and `outcome: failure`, unless its handler recorded an event of its own.
         Requires an admin-role JWT. Each event
         includes actor, action, resource identity, timestamp, and a JSON diff.
         The list is filtered by the request `X-Ferrum-Namespace` (the
@@ -11872,7 +11872,8 @@ components:
           description: >-
             Mutation or security-sensitive action, such as `create`, `update`,
             `delete`, `restore`, or `backup`. An `admin_mutation` event carries
-            `<METHOD> <path>` instead, such as `PUT /proxies/orders`
+            `<METHOD> <path>` instead, such as `PUT /proxies/orders`, with
+            `invalid` for a path that cannot be recorded
         resource_type:
           type: string
           description: >-
@@ -11881,7 +11882,9 @@ components:
             the request was refused or failed
         resource_id:
           type: string
-          description: Mutated resource ID, or the request path on an `admin_mutation` event
+          description: >-
+            Mutated resource ID. On an `admin_mutation` event, the request path,
+            or `invalid` for a path that cannot be recorded
         namespace:
           type: string
           description: >-
@@ -18257,7 +18260,8 @@ components:
             the audit pipeline last failed to record an event durably
             (`audit_pipeline.last_unavailable_reason` says why). A mutation sent
             in that last case still tries its audit record again, and a success
-            sets this field back to `true`. This signal does **not** gate
+            sets this field back to `true`; `spool_saturated` also clears once
+            the spool has capacity again. This signal does **not** gate
             managed TLS / ACME store mutations, which use independent stores and
             only the read-only, database-unavailable and audit gates. When
             `false` and read-only mode is not configured, `status` is forced to
