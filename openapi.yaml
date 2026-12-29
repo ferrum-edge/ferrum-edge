@@ -21502,16 +21502,22 @@ components:
     AdminMetricsRateLimiting:
       type: object
       description: |
-        Rate limiter state across all plugin instances. Each tracked key
-        represents a unique client (by IP or consumer) with an active
-        rate-limit window. Bounded to 100K entries per plugin instance.
+        Tracked-key state across all plugin instances that report a key count:
+        rate limiters plus other state/cache plugins. The capacity depends on
+        each contributing plugin; a `rate_limiting` instance is bounded by its
+        `max_state_entries` (default 100,000).
       required: [tracked_key_count]
       properties:
         tracked_key_count:
           type: integer
           description: |
-            Total number of rate-limit keys currently tracked across all
-            rate_limiting plugin instances (deduplicated by plugin identity)
+            Total keys currently tracked across deduplicated plugin instances
+            that report a tracked-key count: rate limiters (`rate_limiting` and
+            the other rate-limiting plugins) plus other state/cache plugins such
+            as `request_deduplication`, `ai_semantic_cache`, and
+            `adaptive_concurrency`. For `rate_limiting`, each key represents a
+            unique client (by IP, consumer identity, or SPIFFE identity) with an
+            active rate-limit window.
 
     AdminMetricsAdaptiveConcurrency:
       type: object
