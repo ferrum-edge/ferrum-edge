@@ -267,7 +267,7 @@ export FERRUM_DB_TLS_CA_CERT_PATH=/etc/ferrum/certs/ca.crt
 This verifies:
 1. The connection is encrypted (TLS)
 2. The server certificate is signed by a trusted CA
-3. The server hostname matches the certificate's CN or SAN
+3. The server hostname or IP address is in the certificate's SAN (a CN alone is not accepted)
 
 #### Encrypted + CA Verification (No Hostname Check)
 
@@ -839,7 +839,7 @@ cleanup refuses them; delete them manually.
 
 - Verify the CA cert path exists and is readable by the gateway process
 - Ensure the CA cert was used to sign the server's certificate
-- For `verify-full`: ensure the server hostname matches the certificate's CN or SAN
+- For `verify-full`: ensure the server hostname or IP address is in the certificate's SAN. A matching CN alone is not enough
 
 ### "SSL required" from MySQL
 

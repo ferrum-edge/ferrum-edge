@@ -209,7 +209,7 @@ HTTP and HTTPS are served on separate listeners (defaults: HTTP `8000`, HTTPS
 - For frontend DTLS, certificates must be leaf-first. Ferrum transmits every
   configured certificate in order in DTLS 1.2 and 1.3 and validates the first
   certificate against the configured ECDSA P-256/P-384 private key.
-- Common name (CN) or Subject Alternative Name (SAN) should match the gateway hostname
+- Subject Alternative Name (SAN) should contain the gateway hostname. TLS clients do not accept a common name (CN) alone
 - Private key must be unencrypted (or gateway must have access to decryption key)
 
 ### Client CA Bundle
