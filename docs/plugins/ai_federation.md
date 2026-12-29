@@ -31,7 +31,7 @@ With it enabled, `before_proxy` claims the streaming request, commits exactly on
 **The provider commit boundary is fail-closed.** Fallback across providers happens **only** during pre-commit selection, before a single downstream-visible byte exists — an open circuit breaker, a streaming-ineligible provider, or an unusable endpoint moves to the next matching provider in priority order, and `ai_federation.streaming_provider_attempts` records how many were considered. After the claim is written the provider, credential, destination, backend TLS, DNS decision, and backend-visible query are committed exactly once:
 
 - a **non-2xx** provider response still carries a real status and is relayed as the provider's own error envelope; no second provider is tried;
-- a failure once body bytes are committed can only **truncate**, so the stream ends with one gateway-authored terminal SSE `error` event. A second provider is **never** spliced into the same logical stream.
+- a failure once body bytes are committed can only **truncate**, so the stream ends early. When the plugin's stream guard finds the fault, it sends one gateway-authored terminal SSE `error` event; a provider connection that breaks or times out can end the stream without one. A second provider is **never** spliced into the same logical stream.
 
 **Streaming eligibility is narrow by design.** A provider may serve a stream only when its native streaming wire format already **is** the OpenAI Chat Completions SSE contract — `openai`, `mistral`, `xai`, `deepseek`, `meta_llama`, `hugging_face`, `azure_openai` — and its credential is a static request header. `anthropic`, `google_gemini`, `google_vertex`, `aws_bedrock`, and `cohere` need provider-native SSE translation and fail closed with a field-specific `501` (`streaming_provider_representation_unsupported`); use [`ai_stream_router`](../plugins.md#ai_stream_router) for Anthropic/Gemini streaming. AWS SigV4 and Google OAuth2 providers fail closed with `streaming_provider_auth_unsupported`: SigV4 signs the exact final body that only exists *after* the claim, and OAuth2 has no per-attempt refresh boundary at this layer.
 
@@ -101,24 +101,24 @@ Transport fallback is replay-safe by default. DNS, connect, and TLS failures pro
 
 **Buffered provider errors use a fixed envelope.** On the buffered path a provider non-2xx response body is never relayed to the client. Whether the status is final or a fallback-eligible status on the last attempt, the client receives `{"error":{"message":"Upstream provider returned status <N>","type":"upstream_error","param":null,"code":"upstream_error"}}` with the provider's real status and the bounded safe provider headers (`Retry-After`, request IDs, rate-limit fields). The provider's own machine-readable error (`context_length_exceeded`, `insufficient_quota`, an Anthropic `invalid_request_error` detail, a Bedrock `ValidationException` message) is deliberately discarded, because provider error bodies can echo request content or internal detail. Clients that branch on `error.code` should branch on the HTTP status (and `Retry-After`) instead behind buffered federation. A claimed stream differs: its non-2xx response is relayed as the provider's own error envelope.
 
-**Error codes.** Every error that the plugin writes itself has the OpenAI shape `{"error":{"message","type","param","code"}}`. "Stream" means a request claimed by the `streaming` block.
+**Error codes.** Every error that the plugin writes itself has the OpenAI shape `{"error":{"message","type","param","code"}}`. The table gives the typical cause of each code. "Stream" means a request claimed by the `streaming` block.
 
 | Status | `error.code` | Meaning |
 | --- | --- | --- |
 | `400` | `missing_request_body` | There is no final UTF-8 body to route. |
 | `400` | `invalid_json` | The body is not valid JSON. |
-| `400` | `missing_model` | The body has no `model`. For a stream also: `model` is empty or not a string. |
-| `400` | `invalid_model` | `model` is not a string, is too long, or has a character that is not allowed. For `google_gemini`, `google_vertex`, and `aws_bedrock` the model is part of the URL, so after `model_mapping` it may have only letters, digits, `.`, `_`, `-`, and `:`. |
+| `400` | `missing_model` | `model` is missing. For a stream also: `model` is empty or not a string. |
+| `400` | `invalid_model` | `model` is not a usable identifier, for example because it is empty, not a string, too long, or has a character that is not allowed. For `google_gemini`, `google_vertex`, and `aws_bedrock` the model is part of the URL, so after `model_mapping` it may have only letters, digits, `.`, `_`, `-`, and `:`. |
 | `400` | `invalid_request` | The messages, tools, or another checked field have a wrong shape. |
 | `400` | `provider_translation_failed` | No provider was called, because the request cannot be translated for it or its `multimodal_mode` refuses the content. |
-| `400` | `model_policy_violation` | Stream: the final body is ambiguous, for example because of a duplicate member name, or a later plugin changed it so that it no longer fits the selected model. |
+| `400` | `model_policy_violation` | Stream: the final body cannot be checked or no longer matches what was selected, for example because a later plugin changed `model` or `stream`. |
 | `400` | `multimodal_policy_violation` | Stream: the final body has content that the `multimodal_mode` of the selected provider refuses. |
 | `404` | `model_not_found` | No provider matches the model. |
 | `500` | `provider_policy_violation` | Stream: the selected provider or its destination changed after the selection. |
 | `501` | `streaming_not_supported` | The request has `"stream": true`, but the plugin did not claim it, for example because `streaming` is not enabled. |
-| `501` | `streaming_provider_representation_unsupported` | No matching provider can stream: its native stream is not in the OpenAI format. |
-| `501` | `streaming_provider_auth_unsupported` | No matching provider can stream: it needs request signing or an OAuth2 token. |
-| `501` | `streaming_provider_endpoint_unsupported` | No matching provider can stream: its endpoint cannot be used as a streaming destination. |
+| `501` | `streaming_provider_representation_unsupported` | A provider that was tried cannot stream: its native stream is not in the OpenAI format. |
+| `501` | `streaming_provider_auth_unsupported` | A provider that was tried cannot stream: it needs request signing or an OAuth2 token. |
+| `501` | `streaming_provider_endpoint_unsupported` | A provider that was tried cannot stream: its endpoint cannot be used as a streaming destination. |
 | `502` | `provider_request_failed` | The call failed before the provider received the request. |
 | `502` | `ambiguous_provider_outcome` | The call failed after the provider may have received it. A retry can run the model twice. |
 | `502` | `provider_response_too_large` | The provider response, or its normalized form, is over `max_response_body_bytes`. |
@@ -131,9 +131,9 @@ Transport fallback is replay-safe by default. DNS, connect, and TLS failures pro
 | `503` | `provider_concurrency_exhausted` | `max_concurrent_requests` requests are already being served. |
 | The provider's status | `upstream_error` | A provider that is called without streaming answered with a status other than `2xx`. |
 
-When several providers were called and all failed, the client gets the error of the last one. `fail_on_missing_model: false` passes a request on instead of answering `missing_request_body`, `invalid_json`, `missing_model`, or an `invalid_model` for a `model` that is not a string; `fail_on_no_matching_provider: false` does the same for `model_not_found`.
+When several providers were called and all failed, the client gets the error of the last one. `fail_on_missing_model: false` passes a request on when it has no body, no valid JSON, or no string in `model`; a string that is not a usable identifier, the empty string included, still gets `invalid_model`. `fail_on_no_matching_provider: false` passes a request on instead of answering `model_not_found`.
 
-A stream that fails after it has started keeps its status. It ends with one `event: error` whose `error.code` is `provider_stream_failed`, and no `data: [DONE]` follows.
+A stream that fails after it has started keeps its status, and no `data: [DONE]` follows. When the plugin's stream guard finds the fault, for example an oversized event or a missing `[DONE]`, the stream ends with one `event: error` whose `error.code` is `provider_stream_failed`. A provider connection that breaks or times out can end the stream without this event.
 
 **Generation-control support matrix.** OpenAI-compatible providers and Cohere receive the client body unchanged, so every OpenAI field reaches them (and the provider validates it). The translating adapters build the native request from an explicit field set, so every other semantic control is either mapped or refused — never silently dropped:
 
@@ -308,7 +308,7 @@ Use this only when the normal backend has equivalent authentication, model allow
 
 **Metadata and metrics:** `ai_total_tokens`, `ai_prompt_tokens`, `ai_completion_tokens`, `ai_model`, `ai_provider`, and `ai_federation_provider` use the same transaction keys as `ai_token_metrics`. Prometheus authorization for token and cost series is carried separately in private typed request state, so backend, serverless, workload-tag, and custom-header metadata cannot mint trusted usage. Federation provider types are normalized to the bounded OpenAI, Anthropic, Google, Cohere, Mistral, or Bedrock metric families without changing the raw `ai_provider` metadata consumed by logs and policy plugins. Circuit observations use `ai_federation_circuit_last_provider`, `ai_federation_circuit_last_state`, `ai_federation_circuit_open_skips`, and `ai_federation_circuit_half_open_probes`. `/metrics` exposes the provider-name-free `ferrum_ai_federation_circuits_open` gauge and `ferrum_ai_federation_circuits_{opened,closed}_total`, `ferrum_ai_federation_circuit_half_open_probes_total`, and `ferrum_ai_federation_circuit_open_skips_total` counters, plus per-provider companions labelled with the configured provider `name`: the `ferrum_ai_federation_provider_circuits_open{provider}` gauge and `ferrum_ai_federation_provider_circuits_{opened,closed}_total{provider}` counters. The `provider` label is the operator-configured name (restricted charset, at most 128 bytes and 128 providers per instance), never a model or request value, so its cardinality is bounded by configuration; instances that reuse a name share its series. The per-provider gauge entry is removed when its circuit closes or is dropped by a reload, and the counters follow the registry's stale-series TTL. Each circuit publishes both gauge families from its current state under a per-circuit lock taken only on open/close transitions, so a half-open close that races a reopen can never leave an open circuit unpublished; a close the circuit already reopened from is still counted in both transition counters. Removing/reloading an open configured circuit decrements both gauges; transition/probe logs carry only the restricted provider name, never an endpoint or credential. When `multimodal_mode: text_only_with_warning` drops non-text parts, the plugin also writes `ai_federation_multimodal_mode`, `ai_federation_multimodal_dropped_parts`, `ai_federation_multimodal_dropped_types`, `ai_federation_multimodal_dropped_roles`, and `ai_federation_multimodal_provider`.
 
-**Metadata of a streamed request.** With `streaming.enabled: true`, a request that the plugin claims also writes these keys into the transaction log:
+**Metadata of a streamed request.** With `streaming.enabled: true`, a request that the plugin claims typically also writes these keys into the transaction log:
 
 | Key | Value |
 | --- | --- |
@@ -316,15 +316,15 @@ Use this only when the normal backend has equivalent authentication, model allow
 | `ai_request_streaming` | `true` |
 | `ai_federation_provider` | The configured `name` of the selected provider |
 | `ai_federation.streaming_provider_type` | The `provider_type` of the selected provider |
-| `ai_federation.streaming_provider_attempts` | How many providers were considered, not counting those skipped because their circuit was open; also written when none could serve the stream |
-| `ai_federation_status` | The response status |
-| `ai_federation.streaming_outcome` | How the stream ended, written at the end of the response body; see below |
+| `ai_federation.streaming_provider_attempts` | How many providers were considered, not counting those skipped because their circuit was open; typically also written when none could serve the stream |
+| `ai_federation_status` | The response status before the plugin checks the response. The client can get another one, for example `502` when a `200` response is not an event stream |
+| `ai_federation.streaming_outcome` | How the stream ended; see below |
 
-`ai_federation.streaming_outcome` is also what the provider's circuit is scored with:
+`ai_federation.streaming_outcome` is written when a streamed response body ends. Its values typically mean:
 
 - `succeeded` — a `2xx` stream was complete and ended with a valid `[DONE]`, or the provider answered with a non-`2xx` status that is neither a redirect nor in `fallback_on_status_codes`. Read it together with `ai_federation_status`.
-- `failed` — a redirect, a status in `fallback_on_status_codes`, a `2xx` response that is not a usable event stream, a transport failure, or a stream that broke or ended without a valid `[DONE]`.
-- `released` — the stream ended without a verdict about the provider, for example because the client disconnected or a gateway policy cut it. The circuit is not scored.
+- `failed` — a redirect, a status in `fallback_on_status_codes`, a transport failure, or a stream that broke or ended without a valid `[DONE]`.
+- `released` — the stream ended without a verdict about the provider, for example because the client disconnected or a gateway policy cut it.
 
 **TLS trust chain:** Buffered (non-streaming) federation bypasses the normal proxy dispatch and makes outbound HTTP calls via the shared `PluginHttpClient`. An eligible `stream: true` request with the `streaming` block enabled instead commits the selected provider as a route override — scheme, host, port, absolute path, authority, a cleared upstream and DNS override, and a default-verify TLS override with no client certificate or per-proxy CA — and is then sent by the **normal proxy dispatch path**. Either way federation uses **global TLS settings only** — `FERRUM_TLS_CA_BUNDLE_PATH`, `FERRUM_TLS_NO_VERIFY` and `FERRUM_TLS_CRL_FILE_PATH` / `_SOURCE`. Per-proxy backend TLS overrides (`backend_tls_server_ca_cert_path`, `backend_tls_client_cert_path`, `backend_tls_verify_server_cert`) do not apply. With a gateway CRL configured and verification on, provider certificates are checked against it and trust comes from `FERRUM_TLS_CA_BUNDLE_PATH` or, without it, the bundled webpki roots rather than the OS store; a refreshed CRL also retires pooled connections (see [Surfaces CRLs do not reach](../frontend_tls.md#surfaces-crls-do-not-reach)). For providers behind private endpoints (e.g., Azure Private Link, VPC endpoints), add the internal CA to the global CA bundle PEM file. Note that when `FERRUM_TLS_CA_BUNDLE_PATH` is set, webpki/system roots are excluded (CA exclusivity) — include public root CAs in the bundle if some providers are public and others use internal CAs.
 

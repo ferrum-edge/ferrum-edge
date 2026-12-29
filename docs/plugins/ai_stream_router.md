@@ -107,24 +107,24 @@ Because that header mutation happens after every `before_proxy` hook, no fingerp
 
 **Fail-closed defaults.** A streaming request that lacks a top-level string `model` is rejected with an OpenAI-shaped `400`; one whose `model` matches no provider is rejected with a `404`. Set `fail_on_missing_model: false` / `fail_on_no_matching_provider: false` to pass such requests through instead.
 
-**Error codes.** Every error that the plugin writes before a response starts has the OpenAI shape `{"error":{"message","type","param","code"}}`. A code marked "translated" occurs only for the provider types `anthropic` and `google_gemini`; the parameters of a request to any other provider type are not checked.
+**Error codes.** Every error that the plugin writes before a response starts has the OpenAI shape `{"error":{"message","type","param","code"}}`. The table gives the typical cause of each code. A code marked "translated" occurs only for the provider types `anthropic` and `google_gemini`; the parameters of a request to any other provider type are not checked.
 
 | Status | `error.code` | Meaning |
 | --- | --- | --- |
 | `400` | `missing_model` | `model` is missing, empty, or not a string. |
 | `400` | `invalid_model` | The provider `endpoint` contains `{model}`, and the model has a character other than a letter, a digit, `.`, `_`, `-`, or `:`, or contains `..`. `model_patterns` may contain `/` and `+`, but a model with one of them cannot be used with such an endpoint. |
-| `400` | `unsupported_parameter` | Translated: the provider has no equivalent for a parameter. `param` names it. |
-| `400` | `invalid_parameter` | Translated: a parameter has a wrong type or value. `param` names it. |
+| `400` | `unsupported_parameter` | Translated: the provider has no equivalent for a parameter. `param` typically names it. |
+| `400` | `invalid_parameter` | Translated: a parameter has a wrong type or value. `param` typically names it; both output limits are reported as `max_tokens`. |
 | `400` | `invalid_tools`, `invalid_tool_choice` | Translated: the tool definitions or `tool_choice` cannot be translated. |
 | `400` | `invalid_messages` | Translated: the messages, or the final body after all request changes, cannot be translated. |
 | `400` | `invalid_thinking`, `invalid_reasoning_effort` | `anthropic` only: the thinking settings cannot be used with this request. |
-| `400` | `model_policy_violation` | The final body is ambiguous, or a later plugin changed it so that it no longer fits the selected model. |
+| `400` | `model_policy_violation` | The final body cannot be checked or no longer fits the selected model, for example because a later plugin changed it. |
 | `404` | `model_not_found` | No provider matches the model. |
 | `500` | `provider_policy_violation` | The selected provider or its destination changed after the selection. |
 | `502` | `unsupported_content_type` | Translated, with `normalize_response_stream`: the provider answered `2xx` with a content type that cannot be converted to the OpenAI stream. |
 | `502` | `unsupported_content_encoding` | Translated, with `normalize_response_stream`: the provider answered `2xx` with a content coding that cannot be decoded. |
 
-An error status from the provider reaches the client with the provider's own body, which may have another shape. An error inside a converted stream is sent as `data: {"error":{"message","type":"upstream_error"}}` without a `code`, and `data: [DONE]` follows.
+An error status from the provider reaches the client with the provider's own body, which may have another shape. When the plugin finds an error inside a converted stream, it sends `data: {"error":{"message","type":"upstream_error"}}` without a `code`, and `data: [DONE]` follows. A provider connection that breaks or times out can end the stream without either.
 
 Synthetic completion IDs and Gemini tool-call prefixes use a random UUID per stream, independent of the wall clock and gateway instance. A Gemini `responseId` received before output becomes the completion ID. If it first arrives after synthetic output, the emitted ID stays stable and that first provider value becomes the baseline; only a later different provider value is a stream error.
 
