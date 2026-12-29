@@ -12067,11 +12067,11 @@ mod inner {
                 .run()?;
 
             // Serving-mode repairability (issue #4526), parity with the SQL
-            // loader: quarantine stored plugin rows the shared construction
-            // gate refuses so `database` mode still reaches its admin listener
-            // and the offending row stays deletable in-band. CP loads never
-            // quarantine: they admit and broadcast such a row, and each data
-            // plane omits the instance.
+            // loader: quarantine enabled `OptionalFailOpen` rows the shared
+            // construction gate refuses so `database` mode still reaches its
+            // admin listener and the offending row stays deletable in-band. CP
+            // loads never quarantine: they admit and broadcast a refused
+            // `OptionalFailOpen` row, and each data plane omits the instance.
             if matches!(purpose, FullConfigLoadPurpose::Runtime) {
                 let quarantined =
                     crate::config::validation_pipeline::quarantine_unconstructible_plugin_configs(

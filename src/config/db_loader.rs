@@ -3061,11 +3061,12 @@ impl DatabaseStore {
         // real schema gate for most plugins, and a stored row that no serving
         // mode can construct used to abort `database` mode startup at
         // `ProxyState::new` — before the admin listener bound — so the operator
-        // could not delete it in-band. Quarantine those rows here instead, so
-        // the process starts with the plugin omitted and the offending row
-        // still readable and deletable through the admin API. CP loads never
-        // quarantine: they admit and broadcast such a row, and each data plane
-        // omits the instance.
+        // could not delete it in-band. Quarantine the enabled
+        // `OptionalFailOpen` ones here instead, so the process starts with the
+        // plugin omitted and the offending row still readable and deletable
+        // through the admin API. CP loads never quarantine: they admit and
+        // broadcast a refused `OptionalFailOpen` row, and each data plane omits
+        // the instance.
         if matches!(purpose, FullConfigLoadPurpose::Runtime) {
             let quarantined =
                 crate::config::validation_pipeline::quarantine_unconstructible_plugin_configs(

@@ -415,7 +415,7 @@ async fn serving_load_quarantines_unconstructible_plugin_row_while_cp_load_rejec
     // Control plane: an unconstructible row whose plugin is NOT OptionalFailOpen
     // is refused outright, so it is never broadcast to the data-plane fleet.
     // (The `transaction_debugger` typo above is exempt in both modes — a serving mode
-    // quarantines it and the CP omits it with a warning — so the CP half of
+    // quarantines it and the CP admits it — so the CP half of
     // this contract needs a FailClosed row: the exact reproduction from issue
     // #4526, a closed config object with a typo'd key.)
     insert_named_plugin(
