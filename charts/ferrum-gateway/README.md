@@ -83,9 +83,12 @@ and operator-controlled `up` / `config` workflows.
   `imagePullSecrets` key at all.
 - **Secrets are never generated or rendered into ConfigMaps.** Admin JWT, DB
   URL, and CP/DP gRPC JWT material come from inline values (dev only) or Secret
-  references you own. The chart validates that database, cp, and dp modes have
-  a `>=32`-char admin JWT secret, and that cp/dp modes have a `>=32`-char gRPC
-  JWT secret, before it will render. Required DB/JWT values may instead come
+  references you own. Before it will render, the chart requires
+  `admin.jwtSecret` in `database` and `cp` mode, and `grpc.jwtSecret` in `dp`
+  mode and in `cp` mode without `cp.trustBundlePath`. `file` and `dp` accept
+  `admin.jwtSecret` but do not need it (see
+  [Data-plane admin credentials](#data-plane-admin-credentials)). An inline
+  value must have at least 32 characters. Required DB/JWT values may instead come
   from matching `secretFileMounts` entries and Ferrum's `_FILE` resolver.
 - **Admin binds to loopback by default.** Probes use the in-pod exec
   `ferrum-edge health` check, which works with the loopback default (a kubelet
@@ -308,11 +311,13 @@ credential Secret is required. Kubernetes does not send `SIGHUP` on ConfigMap
 change; the chart stamps a config checksum so `helm upgrade` rolls pods, or run
 `kubectl rollout restart` after editing config.
 
-The rendered config must define all four `GatewayConfig` top-level lists —
-`version`, `proxies`, `consumers`, and `plugin_configs` — because none carry a
-serde default and deserialization uses `deny_unknown_fields`. The default
-`file.inlineConfig` supplies empty `consumers`/`plugin_configs` lists; keep them
-(or an `existingConfigMap` equivalent) or the pod fails to boot.
+The rendered config must define the `GatewayConfig` top-level keys `version`,
+`proxies`, and `plugin_configs`, because none carry a serde default; without one
+of them the pod fails to boot. `consumers` and `upstreams` are optional and
+default to empty lists. Deserialization uses `deny_unknown_fields`, so a
+misspelled key is also refused. The default `file.inlineConfig` supplies empty
+`proxies` and `plugin_configs` lists; keep both keys when you replace it or use
+`existingConfigMap`.
 
 ### Control plane + data plane pair
 

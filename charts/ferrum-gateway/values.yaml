@@ -314,9 +314,9 @@ file:
   fileName: config.yaml
   # Minimal valid default config (no proxies). Replace with your routes.
   # GatewayConfig deserialization (src/config/types.rs, deny_unknown_fields)
-  # requires version, proxies, consumers, and plugin_configs with no serde
-  # defaults, so all four top-level lists must be present or the file-mode pod
-  # fails to boot.
+  # requires version, proxies, and plugin_configs with no serde defaults, so
+  # these three top-level keys must be present or the file-mode pod fails to
+  # boot. consumers and upstreams are optional and default to empty lists.
   inlineConfig: |
     version: "1"
     proxies: []

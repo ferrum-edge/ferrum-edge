@@ -63,8 +63,10 @@ DATA-PLANE MODE (read-only admin + proxy, config from CP)
   Partial CP loss and successful failover do not trigger the fence. See
   docs/cp_dp_mode.md#bounded-last-known-good-configuration-age.
 {{- end }}
-- The pod becomes Ready once its admin listener is up; routes appear after the
-  CP pushes config. Proxy Service: {{ include "ferrum-gateway.fullname" . }}.
+- The pod becomes Ready after it applies its first config snapshot from the CP.
+  If it stays NotReady, check dp.cpGrpcUrls, the gRPC JWT secret
+  (grpc.jwtSecret) and the CA that verifies the CP (tls.dpGrpc).
+  Proxy Service: {{ include "ferrum-gateway.fullname" . }}.
 {{- $secretReader := (.Values.gatewayApi | default dict).secretReaderRbac | default dict }}
 {{- if $secretReader.enabled }}
 - Gateway API listener Secrets: ServiceAccount {{ include "ferrum-gateway.serviceAccountName" . }} may `get`
