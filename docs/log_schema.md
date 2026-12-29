@@ -183,9 +183,13 @@ configurations defer construction and graph validation until they are enabled.
 Enabled `schema_ref` consumers also receive the policy-only checks that follow
 prospective graph construction, including custom plugins and plugins that ignore
 an unrecognized `schema_ref` key. SQL, MongoDB, and control-plane runtime
-snapshots reject dangling/non-string references before cache publication, while
-unrelated constructor failures on optional logging sinks retain their existing
-fail-open warning behavior.
+snapshots reject dangling/non-string references before cache publication. A
+constructor failure that is unrelated to the schema graph follows the plugin's
+failure policy. Every log sink is `KeepLastKnownGood`, so an invalid enabled
+sink is refused; of the plugins that accept a log schema, only
+`transaction_debugger` is `OptionalFailOpen` and can be left out with a
+warning. See
+[Config admission and failure policy](plugins.md#config-admission-and-failure-policy).
 
 Upgrade note: every **enabled** plugin carrying a top-level `schema_ref`
 participates in this fail-closed graph, even if that plugin does not otherwise
