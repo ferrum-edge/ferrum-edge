@@ -1148,16 +1148,21 @@ on a native-gRPC request.
   schema/construction only — backend egress policy is node-local env config the
   admitting CP does not own.
 - DB mode QUARANTINES existing bad data rather than warning-then-dying: a
-  serving-mode (`FullConfigLoadPurpose::Runtime`) full load drops every enabled
-  `OptionalFailOpen` plugin config the construction gate refuses
-  (`quarantine_unconstructible_plugin_configs`), records them on
+  serving-mode (`FullConfigLoadPurpose::Runtime`) full load quarantines every
+  enabled `OptionalFailOpen` plugin config the construction gate refuses
+  (`quarantine_unconstructible_plugin_configs`: a row no proxy lists leaves the
+  snapshot, a row a proxy association references stays so the graph resolves,
+  and `PluginCache` omits it), records them on
   `GatewayConfig::quarantined_plugin_configs` (`#[serde(skip)]`, never
-  persisted, never on the wire), logs one `error!` per row naming the plugin,
-  its config id, and the constructor error, and raises `config_rejected`. The
+  persisted, never on the wire), logs the constructor error of each row at
+  ERROR (again at startup) with the quoted plugin name, config id, and other
+  values withheld by `sanitize_startup_cause`, and raises `config_rejected`. The
   process therefore reaches its admin listener and the offending row stays
-  readable and deletable in-band (issue #4526, extending the #2158 contract).
+  readable and deletable in-band (issue #4526, extending the #2158 contract);
+  find it through the Admin API, not the log.
   `config_rejected` is NOT cleared by an accepted reload that still had to
-  quarantine. CP loads never quarantine. A refused `FailClosed` /
+  quarantine. CP loads never quarantine; they admit and broadcast such a row,
+  and each data plane omits the instance. A refused `FailClosed` /
   `KeepLastKnownGood` / unknown plugin still rejects the load.
 
 ## File Dependencies And Custom Plugins

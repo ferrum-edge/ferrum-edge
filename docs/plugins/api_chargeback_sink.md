@@ -459,19 +459,34 @@ distinct pricing or currency identities into one ClickHouse row.
 
 ### 3. Activation (serving startup only)
 
-These checks require local files, the process environment, or the filesystem
-and therefore **do not run under `validate`**:
+These checks require local files or the process environment and therefore
+**do not run under `validate`**:
 
 - resolving `clickhouse.password_ref` to a set environment variable,
 - reading and parsing `clickhouse.tls.ca_file` and the client certificate/key
-  pair into a dedicated TLS client,
-- creating the spool directory tree and enforcing its private permissions
-  (`ensure_private_dir`), the ownership lock, and `spool.meta.json` identity.
+  pair into a dedicated TLS client.
 
 A configuration that passes `validate` on a workstation can still abort
-`ferrum-edge run` on a node where the referenced secret or file is missing, or
-where the spool path is not privately writable. Validate the shape in CI;
-verify secrets and storage on the node.
+`ferrum-edge run` on a node where the referenced secret or file is missing.
+Validate the shape in CI; verify secrets on the node.
+
+### After activation: spool preparation
+
+No admission phase touches `spool.dir`, so a missing or unwritable spool volume
+does **not** stop the gateway from starting and serving. Once the configuration
+is live, a background task creates the spool directory tree, enforces its
+private permissions (`ensure_private_dir`), and checks the ownership lock and
+the `spool.meta.json` identity. The first spool write does the same if it comes
+earlier.
+
+While this fails, nothing can be spooled. In `per_event` mode, charges still go
+to ClickHouse, but failed batches and queue overflow are lost. In `snapshot`
+mode, charges stay in memory and are not delivered, because every delta is
+spooled first. The sink logs a warning, retries every
+`spool.replay_interval_secs`, and reports `totals.spool.available` and
+`instances[].spool.available` as `false` in `GET /charges/sink/status` and
+`chargeback_sink_spool_available` as `0`. Alert on that metric, and check it
+after every rollout or change of the spool volume.
 
 ## ClickHouse Setup
 

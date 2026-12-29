@@ -13394,7 +13394,7 @@ components:
           items:
             $ref: "#/components/schemas/HmacAuthCredential"
           minItems: 1
-          description: Multiple HMAC secrets for zero-downtime rotation. Looked up by username within the matched proxy namespace; all secrets tried.
+          description: Multiple HMAC secrets for zero-downtime rotation. Looked up by `username`, `id`, or `custom_id` within the matched proxy namespace; all secrets tried.
         mtls_auth:
           type: array
           items:
@@ -13739,9 +13739,10 @@ components:
             bytes or be shared by different Consumers within one namespace.
             Separate namespaces may reuse the same secret.
       description: >-
-        HMAC auth credential for the `hmac_auth` plugin. Consumer is looked up
-        by username within the matched proxy namespace; all secrets are tried
-        until one verifies the namespace-bound signature.
+        HMAC auth credential for the `hmac_auth` plugin. The `username` or
+        RFC 9421 `keyid` that a client sends may be the Consumer's `username`,
+        `id`, or `custom_id` within the matched proxy namespace. Any one of
+        its secrets can verify the signature.
 
     MtlsAuthCredential:
       type: object
@@ -13981,7 +13982,14 @@ components:
         later plugin rewrites the path, headers, or query.
 
         Plugins that publish fixed core body ceilings or contextless initial-
-        header/response-trailer policy are rejected rather than half-gated. A
+        header/response-trailer policy are rejected rather than half-gated.
+        That always refuses a trigger on `ai_semantic_cache`, `compression`,
+        `correlation_id`, `cors`, `grpc_web`, `otel_tracing`,
+        `request_size_limiting`, `response_size_limiting`,
+        `security_headers`, and `sse`, and depends on the config of
+        `ai_rate_limiter`, `ai_stream_router`, `rate_limiting`,
+        `response_caching`, `response_transformer`, and `workload_metrics`
+        (see docs/plugins.md, "Plugins that cannot carry a trigger"). A
         trigger on a response-presentation transform also makes finalized cache
         or dedup replay provenance unprovable, so replay consumers fail closed.
       properties:
@@ -14383,8 +14391,11 @@ components:
             Must be null (or omitted) when scope is `global` or `proxy_group`.
             The referenced proxy must exist. When a proxy is deleted, its
             proxy-scoped plugin configs are automatically deleted (cascade).
-            Proxy-group-scoped plugins survive proxy deletion — only the
-            association is removed.
+            Proxy-group-scoped plugins survive proxy deletion while another
+            proxy still lists them. An ordinary proxy or API-spec write that
+            removes the last association also deletes the config; a conditional
+            deployment mutation keeps it. A config that no proxy lists yet is
+            kept.
         enabled:
           type: boolean
           default: true
@@ -21587,7 +21598,7 @@ components:
           description: Number of HMAC credential entries across all consumers (for hmac_auth plugin)
         identity_credentials:
           type: integer
-          description: Number of identity index entries (shared by jwt_auth, jwks_auth, hmac_auth, and ldap_auth plugins). Includes username, id, and custom_id entries per consumer
+          description: Number of identity index entries (for jwt_auth and custom plugins that look up a consumer by identity). Includes username, id, and custom_id entries per consumer. hmac_auth uses its own index, which is not counted here
 
     AdminMetricsRateLimiting:
       type: object
@@ -26750,6 +26761,9 @@ components:
                   nonblank exact issuer (the replay realm) and
                   dpop_replay_scope, because an accepted proof must be made
                   single-use against a declared replay authority. The access
+                  token must carry a sub or client_id claim that is a
+                  nonblank string, whatever consumer_identity_claim says; a
+                  token with neither is refused with 401. The access
                   token is accepted under either the DPoP (RFC 9449 7.1) or
                   Bearer authorization scheme, and the DPoP scheme is matched
                   only against providers that set this flag. Validated proof
@@ -28249,7 +28263,7 @@ components:
           pattern: '^\s*(?:[A-Za-z][A-Za-z0-9-]*|(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))+)(?:;[A-Za-z0-9-]+)*\s*$'
           not:
             pattern: '^\s*1\.1\s*$'
-          description: "Required in both bind modes. Exactly one value from the authenticated entry (the uniquely selected search entry, or a base-scope read of the directly bound DN) becomes the authenticated identity, Consumer mapping key, custom group-filter {username}, and default memberUid value (for example uid or sAMAccountName). Choose the authoritative attribute whose value username-based groups store; mismatches fail closed and never fall back to the presented login. Attribute-name matching is LDAP case-insensitive. The value must be an RFC 4512 attribute description (a name or numeric OID with optional ;options); 1.1 is refused."
+          description: "Required in both bind modes. Exactly one value from the authenticated entry (the uniquely selected search entry, or a base-scope read of the directly bound DN) becomes the authenticated identity, custom group-filter {username}, and default memberUid value (for example uid or sAMAccountName). Choose the authoritative attribute whose value username-based groups store; mismatches fail closed and never fall back to the presented login. Attribute-name matching is LDAP case-insensitive. The value must be an RFC 4512 attribute description (a name or numeric OID with optional ;options); 1.1 is refused."
         service_account_dn:
           type: string
           minLength: 1
@@ -30575,6 +30589,10 @@ components:
                       sides carry a `/`. An empty string strips nothing and
                       prepends `uri` (the Gateway API root `PathPrefix: /`
                       case); omit the field for whole-path replacement. A
+                      request path that does not start with it (ignoring ASCII
+                      case) is also replaced as a whole by `uri`, so the value
+                      should equal `match.uri.prefix` or be a prefix of it;
+                      this is not checked at load. A
                       `match_prefix` with no `uri` is inert and dropped.
                       Normally set by the VirtualService or Gateway API
                       translator, not hand-authored.
@@ -30633,7 +30651,9 @@ components:
                       `rewrite.match_prefix` (no separator is synthesized at a
                       boundary that had none). An empty string strips nothing
                       and prepends `uri`; omit the field for whole-path
-                      replacement. Normally emitted by the VirtualService or
+                      replacement. A request path that does not start with it
+                      is replaced as a whole, as for `rewrite.match_prefix`.
+                      Normally emitted by the VirtualService or
                       Gateway API translator.
                   authority:
                     type: [string, "null"]
@@ -35189,10 +35209,12 @@ components:
                   cookies are cookie names and apply to cookies rules. An
                   exclusion that does not fit the rule's target, or one that
                   names no field (an empty object, or only null or empty
-                  lists), is rejected. Query pairs are split on & only and
-                  cookies on ; only, so a backend that also splits on ; (query)
-                  or , (cookie) can read an excluded pair's value as a further
-                  field the excluding rule does not inspect.
+                  lists), is rejected. A query pair is also split at each
+                  unencoded ; and every part is inspected under its own name, so
+                  send a literal ; inside an excluded value as %3B. Cookies are
+                  split on ; only, so a backend that also splits them on , can
+                  read an excluded cookie's value as a further cookie the
+                  excluding rule does not inspect.
                 properties:
                   query_params:
                     type: [array, "null"]
@@ -35540,7 +35562,12 @@ components:
             `header_values`/`request_headers`, and required non-empty `path`
             only for `body_json_path`. Aliases `request_headers`,
             `request_query`, `request_path`, `request_url`, `request_method`,
-            and `request_body` match runtime parsing.
+            and `request_body` match runtime parsing. `response_headers` is
+            matched against one `name: value` text per header (lowercase name,
+            colon, one space), so an `equals` pattern and an anchored `regex`
+            or `fp_filters` entry must include the name, for example
+            `server: nginx/1.18.0`. Repeated `set-cookie` values are joined
+            with a line break and those of any other header with `, `.
           oneOf:
             - type: string
               enum:
@@ -35592,6 +35619,12 @@ components:
                   minLength: 1
                   description: >-
                     Required dotted JSON path for body_json_path targets.
+                    Segments are separated by `.`; a number selects an array
+                    element (from 0) and every other segment is an exact member
+                    name, for example `messages.0.content`. `$`, `*`, brackets,
+                    and escaped dots have no special meaning. A path that
+                    selects an array or object is matched against its compact
+                    JSON.
             - type: object
               additionalProperties: false
               required: [type]
@@ -44402,14 +44435,18 @@ components:
         spelled* `FERRUM_PLUGIN_SECRET_<NAME>`; and UTF-8 byte bounds where `maxLength` above
         counts characters instead.
 
-        Activation (serving startup) adds the checks that require local files,
-        the process environment, or the filesystem, and therefore do NOT run
-        under `ferrum-edge validate`: resolving `password_ref` to a set
-        environment variable, reading/parsing the TLS CA and client
-        certificate/key files, and creating the spool tree with private
-        permissions (`ensure_private_dir`). A configuration accepted by
-        `validate` can still abort serving startup on a node missing those
-        files or variables.
+        Activation (serving startup) adds the checks that require local files
+        or the process environment, and therefore do NOT run under
+        `ferrum-edge validate`: resolving `password_ref` to a set environment
+        variable, and reading/parsing the TLS CA and client certificate/key
+        files. A configuration accepted by `validate` can still abort serving
+        startup on a node missing those files or variables.
+
+        The spool tree is created with private permissions only after the
+        configuration is live. An unwritable `spool.dir` does not stop startup:
+        the sink retries in the background and reports `totals.spool.available`
+        and `instances[].spool.available` as false in `GET /charges/sink/status`
+        and `chargeback_sink_spool_available` as 0.
       allOf:
         - not:
             required: [schema, schema_ref]

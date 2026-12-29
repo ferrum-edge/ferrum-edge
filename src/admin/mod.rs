@@ -9348,6 +9348,7 @@ async fn restore_snapshot_after_intervening_clear(
     };
     match crud::validate_transaction_log_schema_graph_on_blocking_pool(
         candidate,
+        &missing.plugin_configs,
         validation_http_client,
     )
     .await

@@ -2451,6 +2451,98 @@ async fn transaction_log_schema_crud_validates_the_prospective_database_graph() 
     assert!(body.to_string().contains(r#"unknown schema \"audit\""#));
 }
 
+/// Stored rows that an optional plugin's constructor refuses are left out by a
+/// serving load. Such a row must not block the repair of another one, while
+/// everything a write submits is still checked in full.
+#[tokio::test]
+async fn refused_schema_ref_plugins_are_repaired_one_at_a_time() {
+    fn row(id: &str, plugin_name: &str, config: Value) -> Value {
+        json!({
+            "id": id,
+            "plugin_name": plugin_name,
+            "scope": "global",
+            "enabled": true,
+            "config": config
+        })
+    }
+    let refused = |schema: &str| json!({"schema_ref": schema, "filtr": {}});
+    let put_path = |id: &str| format!("/plugins/config/{id}?expected_proxy_ids=");
+
+    let tc = TestConfig::default();
+    let (state, _dir) = create_db_admin_state(&tc).await;
+    let db = state.db.as_ref().unwrap().clone();
+    let (base_url, _shutdown) = start_test_admin(state).await;
+    let token = generate_test_token(&tc);
+    // The store does not construct plugins, so these writes stand in for rows
+    // of an older release whose constructor was tightened later.
+    for stored in [
+        row(
+            "audit-owner",
+            "transaction_log_schema",
+            json!({"schemas": {"audit": {}}}),
+        ),
+        row(
+            "other-owner",
+            "transaction_log_schema",
+            json!({"schemas": {"other": {}}}),
+        ),
+        row("deleted", "transaction_debugger", refused("audit")),
+        row("corrected", "transaction_debugger", refused("audit")),
+        row("untouched", "transaction_debugger", refused("other")),
+    ] {
+        let stored: PluginConfig = serde_json::from_value(stored).expect("stored row");
+        db.create_plugin_config(&stored).await.expect("store row");
+    }
+
+    // A submitted row is still refused, on create and on update.
+    let added = row("added", "transaction_debugger", refused("audit"));
+    let (status, body) = admin_post(&base_url, "/plugins/config", &token, &added).await;
+    assert_eq!(status, 400, "a refused row was created: {body:?}");
+    assert!(body.to_string().contains("filtr"), "{body:?}");
+    let resubmitted = row("corrected", "transaction_debugger", refused("audit"));
+    let path = put_path("corrected");
+    let (status, body) = admin_put(&base_url, &path, &token, &resubmitted).await;
+    assert_eq!(status, 400, "a refused row was updated: {body:?}");
+    let batch = json!({"plugin_configs": [added]});
+    let (status, body) = admin_post(&base_url, "/batch", &token, &batch).await;
+    assert_eq!(status, 400, "a refused row was batched: {body:?}");
+
+    // Each repair succeeds while other refused rows remain.
+    let (status, body) = admin_delete(&base_url, &put_path("deleted"), &token).await;
+    assert_eq!(status, 204, "delete beside refused rows: {body:?}");
+    let corrected = row(
+        "corrected",
+        "transaction_debugger",
+        json!({"schema_ref": "audit"}),
+    );
+    let (status, body) = admin_put(&base_url, &path, &token, &corrected).await;
+    assert_eq!(status, 200, "correction beside a refused row: {body:?}");
+    let loaded = db.load_full_config("ferrum").await.expect("serving load");
+    let quarantined = &loaded.quarantined_plugin_configs;
+    assert!(
+        quarantined.len() == 1 && quarantined[0].contains("untouched"),
+        "only the untouched row is left to repair: {quarantined:?}"
+    );
+
+    // A submitted definition answers for the rows that name its schemas.
+    let path = put_path("audit-owner");
+    let harmless = row(
+        "audit-owner",
+        "transaction_log_schema",
+        json!({"schemas": {"audit": {}, "extra": {}}}),
+    );
+    let (status, body) = admin_put(&base_url, &path, &token, &harmless).await;
+    assert_eq!(status, 200, "definition beside a refused row: {body:?}");
+    let breaking = row(
+        "audit-owner",
+        "transaction_log_schema",
+        json!({"schemas": {"audit": {"omit": ["request_user_agent"]}}}),
+    );
+    let (status, body) = admin_put(&base_url, &path, &token, &breaking).await;
+    assert_eq!(status, 400, "a definition broke a stored row: {body:?}");
+    assert!(body.to_string().contains("corrected"), "{body:?}");
+}
+
 #[tokio::test]
 async fn disabled_schema_graph_plugins_defer_graph_validation_but_not_egress_screening() {
     let tc = TestConfig::default();

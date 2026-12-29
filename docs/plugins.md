@@ -101,7 +101,7 @@ large counted one where the exact count does not matter.
 
   In **file mode** nothing writes the association for you: the configuration
   file must list `plugin_config_id` under the target proxy's `plugins`.
-- **Proxy-group-scoped** plugins (`scope: "proxy_group"`) apply to a subset of proxies that reference the plugin in their `plugins` association list. `proxy_id` must be null. A **single shared plugin instance** is reused across all associated proxies, so stateful plugins (e.g., `rate_limiting`) share counters across the group. When a proxy is deleted, only its association is removed and the proxy-group plugin config survives while another same-namespace association remains; in SQL database mode, a successful proxy deletion or proxy update that removes the last association also deletes the now-unreferenced proxy-group plugin config (orphan cleanup), so recreate it if you need it after deleting its final member. This persisted-config lifecycle is separate from the shared runtime plugin instance, which exists only while the config is loaded.
+- **Proxy-group-scoped** plugins (`scope: "proxy_group"`) apply to a subset of proxies that reference the plugin in their `plugins` association list. `proxy_id` must be null. A **single shared plugin instance** is reused across all associated proxies, so stateful plugins (e.g., `rate_limiting`) share counters across the group. When a proxy is deleted, only its association is removed and the proxy-group plugin config survives while another same-namespace association remains. With a SQL or MongoDB config store, a proxy update, proxy deletion, API-spec replacement, or API-spec deletion that removes a config's last association also deletes that proxy-group plugin config (orphan cleanup), so recreate it if you need it after deleting its final member. A [conditional deployment mutation](deployment_mutations.md) keeps it instead. A proxy-group config that no proxy lists yet is not an orphan: it is kept, enabled or disabled, so you can store it before you attach it. This persisted-config lifecycle is separate from the shared runtime plugin instance, which exists only while the config is loaded.
 - Proxy and proxy-group attachment identity is `(namespace, id)`. Two namespaces may reuse the same bare proxy id and the same bare plugin config id; a proxy only ever resolves plugin configs from its own namespace, and same-id proxy-group configs in two namespaces get independent instances with independent state. Persistence enforces this, not just the runtime: `proxies` and `plugin_configs` key on `PRIMARY KEY (namespace, id)` in SQL (`_id = "{namespace}:{id}"` in MongoDB), and the SQL `proxy_plugins` junction carries its own `namespace` column with `PRIMARY KEY (namespace, proxy_id, plugin_config_id)` plus namespace-qualified foreign keys to both sides — so an association row cannot join a proxy in one namespace to a plugin config in another.
 - A proxy may have **multiple instances** of the same plugin type (e.g., two `http_logging` configs shipping to different destinations). Each instance has its own `id`, `config`, and optional `priority_override` to control execution order.
 
@@ -229,9 +229,10 @@ Use `priority_override` to control the relative execution order of instances tha
 
 ### Per-Instance Execution Triggers
 
-Every `PluginConfig` also accepts an optional `trigger` block that decides
+A `PluginConfig` can also have an optional `trigger` block that decides
 whether that one instance executes for a given request or stream connection.
-Without a `trigger`, the instance always runs.
+Without a `trigger`, the instance always runs. Some plugins, `cors` and
+`compression` among them, [cannot carry a trigger](#plugins-that-cannot-carry-a-trigger).
 
 Path `exact`/`prefix` trigger values must start with `/` and already be canonical
 (no percent escapes, backslashes, or dot segments). Path regexes reject percent
@@ -302,6 +303,23 @@ intentionally public. For `response_caching`, the default
 therefore incompatible with a trigger; set it to `false` for a triggered cache
 instance.
 
+#### Plugins that cannot carry a trigger
+
+An enabled instance of these built-in plugins is refused when it has a
+`trigger`, whatever the predicate says:
+
+| Plugin | Trigger refused |
+|---|---|
+| `ai_semantic_cache`, `compression`, `correlation_id`, `cors`, `grpc_web`, `otel_tracing`, `request_size_limiting`, `response_size_limiting`, `security_headers`, `sse` | Always (`correlation_id` also with `echo_downstream: false`) |
+| `response_transformer` | Always, with or without `rules`, unless a mesh runtime overlay disables the instance |
+| `ai_stream_router` | Unless `enabled: false` |
+| `response_caching` | With `add_cache_status_header: true` (the default) |
+| `rate_limiting`, `ai_rate_limiter` | With `expose_headers: true` |
+| `workload_metrics` | When it handles trace context: `sampling_percentage` is set, `tracing_providers` is not empty (or is absent and `tracing_provider` is set), or `span_reporting_disabled: true` |
+
+To apply such a plugin to some requests only, attach it to a separate proxy that
+serves those requests.
+
 A `query` predicate splits pairs only on `&`. When any instance on a request's
 plugin chain carries a trigger that reads `query` (at any depth, including under
 `not`), a request whose raw query contains an unencoded `;` is refused with
@@ -338,7 +356,7 @@ Chain order is plugin priority order (`jwt_auth` 1100, `key_auth` 1200, `basic_a
 |---|---|---|---|
 | `basic_auth`, `ldap_auth` | `Basic realm="ferrum-edge", charset="UTF-8"` | same | same |
 | `jwt_auth` | `Bearer` | `Bearer error="invalid_request"` | `Bearer error="invalid_token"` |
-| `jwks_auth` | `Bearer`; `DPoP` when every provider sets `require_dpop` | `Bearer error="invalid_request"` | `Bearer error="invalid_token"` (including an RFC 8705 certificate-binding mismatch). Under RFC 9449 §7.1 a token presented as `Authorization: DPoP`, or rejected by a provider that sets `require_dpop`, answers `DPoP error="invalid_token"` — including an expired token and a token whose `cnf.jkt` is missing or names a different key than the proof's — and an absent, malformed, invalid, request-mismatched, or replayed DPoP proof answers `DPoP error="invalid_dpop_proof"` |
+| `jwks_auth` | `Bearer`; `DPoP` when every provider sets `require_dpop` | `Bearer error="invalid_request"` | `Bearer error="invalid_token"` (including an RFC 8705 certificate-binding mismatch). Under RFC 9449 §7.1 a token presented as `Authorization: DPoP`, or rejected when every provider that could accept it sets `require_dpop`, answers `DPoP error="invalid_token"` — including an expired token sent as `Authorization: Bearer` and a token whose `cnf.jkt` is missing or names a different key than the proof's — and an absent, malformed, invalid, request-mismatched, or replayed DPoP proof answers `DPoP error="invalid_dpop_proof"` |
 | `oauth2_introspection` | `Bearer` | `Bearer error="invalid_request"` | `Bearer error="invalid_token"` |
 | `oidc_relying_party` (API requests) | `Bearer realm="oidc", error="invalid_token"` (its own `challenge_api_status` response; browser navigations are redirected instead); advertised as `Bearer realm="oidc"` on another mechanism's `401` | same | same |
 | `key_auth` | `ApiKey realm="ferrum-edge"` | same | same |
@@ -2392,9 +2410,11 @@ Admission runs in three phases. The OpenAPI component covers shape and every
 bound JSON Schema can express; the runtime-free constructor (what
 `ferrum-edge validate` runs) adds cross-field relationships and byte bounds
 without touching the filesystem, the process environment, or the network; and
-activation at serving startup adds secret resolution, TLS file reading, and
-spool-directory creation/permissions. A configuration `validate` accepts can
-still abort `ferrum-edge run` on a node missing a referenced secret or file.
+activation at serving startup adds secret resolution and TLS file reading. A
+configuration `validate` accepts can still abort `ferrum-edge run` on a node
+missing a referenced secret or file. The spool directory is prepared only after
+the configuration is live: an unwritable `spool.dir` does not stop startup, so
+alert on `chargeback_sink_spool_available`.
 
 Snapshot emission writes bounded artifacts: one spool file holds at most 10,000
 rows while `snapshot.max_entries` admits far more identities, so every periodic
@@ -2788,7 +2808,7 @@ When a provider sets `require_dpop`, the access token may be presented either as
 | `providers[].claim_headers_separator` | String (optional) | Separator for array claim header values |
 | `providers[].output_claim_headers` | Object[] (optional, max 16) | Istio `RequestAuthentication.jwtRules[].outputClaimToHeaders` projection: an ordered list of `{header, claim}` pairs (a list, not a map, because one claim may be published to several headers). Destinations are gateway-owned exactly like `claim_headers` — stripped from the inbound request before validation and set only from a validated claim. Duplicate destinations (including collisions with the provider's effective `claim_headers` map), framing/provenance/gateway-reserved or credential-bearing destinations, and invalid header names are rejected at config load; only nonblank string, integer, and boolean claims no larger than 8192 bytes are published (Istio `ClaimToHeader` does not support arrays, objects, null, or floating-point numbers), and anything else (or a header-illegal value) leaves the destination absent |
 | `providers[].require_mtls_binding` | Boolean (optional) | Require JWT `cnf.x5t#S256` to match the frontend client certificate SHA-256 thumbprint. Equivalent providers that share one exact issuer must agree on this flag: matching order would otherwise let a sibling skip the certificate-binding gate. A provider that sets this flag **without** an `issuer` is admitted only when every provider in the instance also sets it; a mix with any unbound provider is rejected at config load, because no issuer realm distinguishes its tokens from the ones the unbound sibling accepts without a certificate |
-| `providers[].require_dpop` | Boolean (optional) | Require and validate an RFC 9449 DPoP proof bound to the access token. Requires a nonblank exact `issuer` (the replay realm) and `dpop_replay_scope`. The access token is accepted under either the `DPoP` (RFC 9449 §7.1) or `Bearer` authorization scheme; the `DPoP` scheme is matched only against providers that set this flag. Validated proof claims are `htm`, `htu`, `iat`, `jti`, and `ath` (RFC 9449 §4.2). The proof must carry an `ath` claim matching the SHA-256 of the presented token (§4.3); proofs without `ath` are rejected. `exp` is **not** an RFC 9449 proof claim and is not required — freshness is bounded by `iat` ± `dpop_clock_skew_secs` — but a proof that does carry `exp` is rejected once that expiry has passed. The `htu` claim is compared after normalizing scheme/host case and default ports and ignoring query/fragment; its path is canonicalized exactly like the request path (percent-encoded `pchar` escapes are decoded, so a proof for `/v1/items/a%3Ab` matches the canonical `/v1/items/a:b`, and a proof path the frontend would refuse never matches). Proofs may be signed with `ES256`/`ES384`, `RS256`/`RS384`/`RS512`, `PS256`/`PS384`/`PS512`, or `EdDSA` (Ed25519; refused while FIPS mode is enforced). Equivalent providers that share one exact issuer must agree on this flag: matching order would otherwise let a sibling skip the proof |
+| `providers[].require_dpop` | Boolean (optional) | Require and validate an RFC 9449 DPoP proof bound to the access token. Requires a nonblank exact `issuer` (the replay realm) and `dpop_replay_scope`. The access token must carry a `sub` or `client_id` claim that is a nonblank string, whatever `consumer_identity_claim` says; a token with neither is refused with `401`, and if nothing else is wrong the body is `{"error":"DPoP validation failed"}`. The access token is accepted under either the `DPoP` (RFC 9449 §7.1) or `Bearer` authorization scheme; the `DPoP` scheme is matched only against providers that set this flag. Validated proof claims are `htm`, `htu`, `iat`, `jti`, and `ath` (RFC 9449 §4.2). The proof must carry an `ath` claim matching the SHA-256 of the presented token (§4.3); proofs without `ath` are rejected. `exp` is **not** an RFC 9449 proof claim and is not required — freshness is bounded by `iat` ± `dpop_clock_skew_secs` — but a proof that does carry `exp` is rejected once that expiry has passed. The `htu` claim is compared after normalizing scheme/host case and default ports and ignoring query/fragment; its path is canonicalized exactly like the request path (percent-encoded `pchar` escapes are decoded, so a proof for `/v1/items/a%3Ab` matches the canonical `/v1/items/a:b`, and a proof path the frontend would refuse never matches). Proofs may be signed with `ES256`/`ES384`, `RS256`/`RS384`/`RS512`, `PS256`/`PS384`/`PS512`, or `EdDSA` (Ed25519; refused while FIPS mode is enforced). Equivalent providers that share one exact issuer must agree on this flag: matching order would otherwise let a sibling skip the proof |
 | `providers[].dpop_clock_skew_secs` | u64 (optional) | DPoP proof clock skew in seconds, applied to `iat` (and to `exp` when a client sends one) (default: `30`, max: `300`) |
 | `providers[].dpop_replay_scope` | String (**required** with `require_dpop`) | `process` or `shared`. No default — see [Single-use replay protection](#single-use-replay-protection). Equivalent DPoP providers that share a replay domain must declare the same value; a mixed process/shared pair is refused even when Redis is configured, because the same proof would otherwise be claimable once in the process store and once in Redis |
 | `providers[].dpop_replay_max_entries` | usize (optional) | Capacity this `process` authority enforces against the shared replay lane (default: `100000`). At capacity only expired markers are reclaimed; if none can be, the request is refused. Repeated full-live refusals are O(1) until an expiry is actually due. An equivalent reload applies the new cap without forgetting live markers. Duplicate equivalent providers that share a replay domain must declare the same value |
@@ -3480,6 +3500,7 @@ Expected `Authorization` header format (`ferrum-hmac-v2`):
 hmac username="<username>", algorithm="hmac-sha256", nonce="<nonce>", signature="<base64>"
 ```
 
+- `username` is the Consumer's `username`, `id`, or `custom_id`, looked up within the matched proxy's namespace. Sign the value you send
 - `algorithm` is optional and defaults to `hmac-sha256`
 - Supported algorithms: `hmac-sha256`, `hmac-sha512`
 - Unknown algorithms are rejected
@@ -3521,7 +3542,7 @@ Under `ferrum-hmac-v2` each configured header is appended to the signing base, i
 
 `signing_profile: rfc9421` verifies RFC 9421 HTTP Message Signatures. The gateway only verifies; it never signs. It accepts **exactly one** signature: one `Signature-Input` member and one `Signature` member with the same label, both parsed as strict RFC 8941 dictionaries (bounded to 8 KiB per field, 16 members, 64 covered components, and 16 parameters; duplicate keys, decimals, and non-canonical base64 are refused).
 
-- **Algorithm:** `hmac-sha256`. An absent `alg` parameter means `hmac-sha256`; any other `alg` is refused. The key is the Consumer's existing `hmac_auth` secret (its UTF-8 bytes), and `keyid` is the Consumer identity HMAC lookup already uses within the matched proxy's namespace. Every rotated secret is tried in the same constant number of rounds as the Ferrum profiles.
+- **Algorithm:** `hmac-sha256`. An absent `alg` parameter means `hmac-sha256`; any other `alg` is refused. The key is the Consumer's existing `hmac_auth` secret (its UTF-8 bytes), and `keyid` is the Consumer's `username`, `id`, or `custom_id` within the matched proxy's namespace. Every rotated secret is tried in the same constant number of rounds as the Ferrum profiles.
 - **Covered components:** must include `@method`, `@authority`, `@path`, `@query`, and `content-digest`, plus every `signed_headers` entry and every `required_components` entry. Supported derived components are `@method` (the method the client sent: `CONNECT` for an HTTP/2 or HTTP/3 WebSocket Extended CONNECT, even though routing and the backend see `GET`), `@authority` (the gateway's normalized request authority, as for the Ferrum profiles), `@path` (the raw wire path, `/` when empty), `@query` (`?` plus the raw query, the lone `?` when absent), and `@request-target` (the target as sent: origin-form path and query, the HTTP/1.1 absolute-form URI when the client used one, the exact authority-form CONNECT target when no path is present, and a trailing `?` when the query is present but empty). Header components are lowercase field names whose value is the §2.1 canonical value. `@scheme`, `@target-uri`, `@status`, `@query-param`, `signature`, `signature-input`, and any component parameter (`;sf`, `;key`, `;bs`, `;req`, `;tr`, `;name`) are refused.
 - **Body:** `Content-Digest` (RFC 9530) is required and verified against the collected body exactly as for the Ferrum profiles; the legacy `Digest` field is not accepted under this profile.
 - **Parameters:** `created`, `keyid`, and `nonce` are required; `expires` and `tag` are optional; anything else is refused. `created` must be within `now ± clock_skew_seconds` and, when sent, `expires` must not be before `created` or in the past. The signature base's `@signature-params` line is the canonical RFC 8941 serialization of the received inner list and its parameters.
@@ -3606,7 +3627,7 @@ Authenticates requests by extracting HTTP Basic credentials and validating them 
 | `bind_dn_template` | string | (none) | Direct bind DN template with `{username}` placeholder (e.g., `uid={username},ou=users,dc=example,dc=com`). A DN-shaped template (one containing `=`) must be an RFC 4514 DN once the placeholder is substituted; an Active Directory userPrincipalName (`{username}@corp.example.com`) or down-level (`CORP\{username}`) template is accepted as-is |
 | `search_base_dn` | string | (none) | Base DN for search-then-bind user search. Must be an RFC 4514 DN |
 | `search_filter` | string | (none) | LDAP search filter with `{username}` placeholder (e.g., `(&(objectClass=user)(sAMAccountName={username}))`). The template must also parse as an RFC 4515 search filter |
-| `canonical_identity_attribute` | string | (required) | Required in both bind modes. The authenticated entry must return exactly one value for this attribute; that value becomes the Ferrum identity, Consumer mapping key, custom group-filter `{username}`, and default `memberUid` value. Direct bind reads it with a base-scope search on the bound DN; search-then-bind reads it from the uniquely selected search entry. Must be an RFC 4512 attribute description (a name or numeric OID, optional `;option` suffixes); `1.1` is rejected |
+| `canonical_identity_attribute` | string | (required) | Required in both bind modes. The authenticated entry must return exactly one value for this attribute; that value becomes the Ferrum identity, custom group-filter `{username}`, and default `memberUid` value. Direct bind reads it with a base-scope search on the bound DN; search-then-bind reads it from the uniquely selected search entry. Must be an RFC 4512 attribute description (a name or numeric OID, optional `;option` suffixes); `1.1` is rejected |
 | `service_account_dn` | string | (none) | DN for the service account used in search-then-bind. A DN-shaped value (one containing `=`) must be an RFC 4514 DN; an AD userPrincipalName or down-level logon name is accepted as-is |
 | `service_account_password` | string | (none) | Password for the service account. Taken **verbatim** — unlike every other string field it is never trimmed, so a secret with leading or trailing whitespace binds as configured. Only an empty string is rejected |
 | `group_base_dn` | string | (none) | Base DN for group membership search (required when `required_groups` is set). Must be an RFC 4514 DN |
@@ -3705,7 +3726,7 @@ Only when `group_attribute` is `cn` and the directory omits it does the entry's 
 
 For custom `group_filter` values, a required group returned by the initial search is not sufficient proof of membership. The plugin performs a base-scope search against that exact group DN and authorizes it only when the directory confirms the bound user's DN or authenticated canonical identity through the membership predicate: `member`, `uniqueMember`, or `memberUid` by default, the configured `group_member_attribute`, or its AD in-chain form. This prevents a static filter branch from returning an allowed group for every successfully bound user without downloading large group membership attributes.
 
-In both bind modes, deployments that use POSIX `memberUid` or `{username}` in a custom group filter should configure `canonical_identity_attribute` to the authoritative directory attribute whose value those groups store. If groups store a different identifier than the desired Ferrum/Consumer identity, use DN-based `member`/`uniqueMember` membership or a `{user_dn}` custom filter. A mismatch fails closed as non-membership; the plugin never falls back to the client-presented login. Direct bind also reads the canonical identity from the authenticated entry, so the same guidance applies when the login differs from that attribute.
+In both bind modes, deployments that use POSIX `memberUid` or `{username}` in a custom group filter should configure `canonical_identity_attribute` to the authoritative directory attribute whose value those groups store. If groups store a different identifier than the desired Ferrum identity, use DN-based `member`/`uniqueMember` membership or a `{user_dn}` custom filter. A mismatch fails closed as non-membership; the plugin never falls back to the client-presented login. Direct bind also reads the canonical identity from the authenticated entry, so the same guidance applies when the login differs from that attribute.
 
 **TLS and revocation:** `ldaps://` and STARTTLS connections use rustls with the gateway's CA settings (`FERRUM_TLS_CA_BUNDLE_PATH`, `FERRUM_TLS_NO_VERIFY`). When a CRL is configured (`FERRUM_TLS_CRL_FILE_PATH`) and verification is not disabled, revoked LDAP server certificates are rejected — the same revocation guarantee as the proxy backend, DTLS, frontend mTLS, and rustls logging-sink surfaces.
 
@@ -5031,7 +5052,7 @@ keeps its last-known-good runtime config.
 | Stored response under a superseded or unestablished presentation policy, or a Redis record with missing, malformed, oversized, or invalid contents | `409 Conflict` |
 | Completed external operation with no replayable representation (completion tombstone) | `409 Conflict` for `max(ttl_seconds, inflight_ttl_seconds)` |
 | Idempotency header missing with `enforce_required: true` | `400` |
-| Declared body unavailable for fingerprinting, malformed or over-limit Brotli body, or case-variant duplicates of a header the key or fingerprint reads | `400` |
+| Declared body unavailable for fingerprinting, malformed Brotli body or one that decodes to more than 1 MiB, or case-variant duplicates of a header the key or fingerprint reads | `400` |
 | New key while `max_inflight_entries` is saturated | `503` |
 | Any idempotency key, including one with a stored response, while this policy's execution-barrier deadline is active (see `max_entries`) | `503` |
 | Shared decode budget exhausted, caller address needed for the key but unparseable with `enforce_required: true`, or Redis unavailable with `on_redis_unavailable: fail_closed` | `503` |
@@ -5046,9 +5067,15 @@ keeps its last-known-good runtime config.
 
 **Behavior:**
 - `br` request bodies are fingerprinted only after the shared charged strict
-  decoder accepts them. Malformed or over-limit Brotli is rejected with `400`;
+  decoder accepts them. Malformed Brotli, or Brotli that decodes to more than
+  1 MiB, is rejected with `400`;
   if the shared decode budget is exhausted, the gateway returns `503`. Malformed
   gzip retains the existing behavior of fingerprinting its original bytes.
+- The 1 MiB decoded limit is fixed and applies to `gzip` and `br`. It is not
+  `max_entry_size_bytes`, which bounds stored responses. A `gzip` body over the
+  limit is accepted, but it is fingerprinted from its compressed bytes. A retry
+  must then send the same compressed bytes: the same content compressed
+  differently, or sent uncompressed, is a different fingerprint and returns `409`.
 - Logical idempotency keys are scoped by the stable plugin-config identity, the effective destination partition (matched proxy namespace and ID, listen path, upstream id or direct host/port/scheme, route authority, rewritten path, route-override backend TLS and DNS policy), a mandatory caller-authorization partition (or, with `caller_partition: authenticated_identity`, the verified principal), the authenticated display identity when `scope_by_consumer: true`, and the idempotency header value. The matched route's response-header policy (a `mesh_route_dispatch` `response_transform`) is deliberately **not** in the logical key: it changes how a result is presented, not which operation an identical retry would execute. It is bound into the request fingerprint instead, so after a response-header-only route reload a same-key retry receives `409 Conflict` rather than addressing a fresh key and executing the operation a second time, and an unchanged policy still replays. Namespace is part of the logical digest even under a custom Redis prefix, so equal resource IDs in separate namespaces never share ownership or replay state. The stored key is a canonically length-framed SHA-256 digest, not a delimiter-joined raw string
 - **Caller authorization, not a display subject.** By default, the key binds the authentication mechanism, resolved identity and consumer, peer SPIFFE identity, and SHA-256 digests of every credential header presented, so two tokens resolving to one `sub` with different scopes or tenancy claims cannot claim or replay one another's operation. Both credential views are bound under separate provenance labels — the pristine inbound wire headers and the live backend-visible headers — so an earlier plugin that rewrites credentials cannot erase the original caller distinction. **Every** caller also binds its canonical peer address, which the origin observes through Ferrum's regenerated `X-Forwarded-For`; only an anonymous caller's address binding can be relaxed, via `anonymous_caller_scope: shared`. `caller_partition: authenticated_identity` replaces this whole dimension with the verified principal when one exists (see the parameter table)
 - The idempotency header, and the authority/`Host`/`Content-Encoding`/`Content-Length`/`Transfer-Encoding` fields the fingerprint reads by name, must resolve to one value. If an earlier plugin left case-variant spellings with different values in the header map (for example `idempotency-key: A` and `Idempotency-Key: B`), the request is refused with `400` rather than keyed by whichever entry the map yields first
@@ -6634,7 +6661,7 @@ that ends with no DATA payload (HTTP/3 waits at most 2 seconds for that end, or
 the route's `backend_read_timeout_ms` when it is shorter). An exempted preflight is never
 forwarded to the backend: if no plugin answers
 it (for example `cors` forwards an unmatched preflight with
-`unmatched_preflights: forward`, or a trigger skips `cors`), it gets the same
+`unmatched_preflights: forward`), it gets the same
 `403` / `route_protocol_admission` refusal. Serve plain HTTP endpoints such as
 health checks from a separate route.
 

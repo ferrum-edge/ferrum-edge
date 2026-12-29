@@ -312,6 +312,7 @@ async fn compensate_late_api_spec_create(
         db.as_ref(),
         state,
         &spec.namespace,
+        &bundle.plugins,
     )
     .await?
     {
@@ -406,6 +407,7 @@ async fn compensate_late_api_spec_replace(
         db.as_ref(),
         state,
         &written_spec.namespace,
+        &written_bundle.plugins,
     )
     .await?
     {
@@ -455,6 +457,7 @@ async fn compensate_late_api_spec_delete(
         db.as_ref(),
         state,
         &previous_spec.namespace,
+        &[],
     )
     .await?
     {

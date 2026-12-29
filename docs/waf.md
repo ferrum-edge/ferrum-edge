@@ -497,6 +497,30 @@ Runtime aliases map onto those targets: `request_headers` → `header_values`,
 `request_body` → `body_text`. `path` is valid only on `body_json_path`;
 `names` is valid only on `header_values` / `request_headers`.
 
+A `response_headers` rule is matched against one `name: value` text per response
+header, not against the value alone as `header_values` is. The name is in
+lowercase and is followed by a colon and one space. When the backend sent a
+header several times, its values are joined first: `set-cookie` values with a
+line break, all others with `, `. The rule's `fp_filters` and
+`global_exemptions.fp_capture_filters` see the same text. `names` is refused for
+this target, so select the header in the pattern, or skip headers with
+[`exclude.headers`](#field-exclusions):
+
+| To match | Write |
+| --- | --- |
+| One exact value with `equals` | `"pattern": "server: nginx/1.18.0"` |
+| The start of a value with `regex` | `"pattern": "^server: nginx/1\\.18\\."` |
+| A false positive with `fp_filters` | `"fp_filters": ["^x-powered-by: Express/"]` |
+
+The `path` of a `body_json_path` rule is a list of segments separated by `.`. A
+segment that is a number selects that element of an array, counted from 0. Every
+other segment is an exact, case-sensitive member name. `messages.0.content`
+selects the content of the first message. There is no root symbol, no wildcard,
+no bracket notation, and no escape for a dot inside a member name: a path such
+as `$.messages[*].content` loads without an error, but looks for a member called
+`$`. To cover every element of an array, select the array itself (`messages`);
+it is matched against its compact JSON, as described below.
+
 A `body_json_path` rule parses every reading of the body the WAF inspects: the
 raw bytes (a leading UTF-8 byte-order mark is skipped) and each UTF-16 / UTF-32
 view described under [Decode / normalization](#decode--normalization) above, so a JSON body re-encoded in a
@@ -668,7 +692,7 @@ Semantics:
 | `regex` | Operator-authored Rust regex. Case sensitivity follows the pattern; use `(?i)…` when you need folding. |
 | `literal` | Case-sensitive Unicode substring. `EVIL-LITERAL` does not match `evil-literal`; the value need not equal the whole field (unlike `equals`). |
 | `contains` | Case-insensitive substring (same substring semantics as `literal`, but folded). |
-| `equals` | Case-insensitive full-value match (anchored; does not prefix-match). |
+| `equals` | Case-insensitive full-value match (anchored; does not prefix-match). For `response_headers` the full value is the whole `name: value` text. |
 | `luhn` | Valid credit-card Luhn checksum on digit runs (body targets only). |
 | `cidr` | IP membership test. An IPv4-mapped IPv6 address (`::ffff:10.0.0.1`) is tested as the IPv4 address it carries, so an IPv4 network (or `::ffff:a.b.c.d/96`-or-longer mapped network) matches both spellings. Any other IPv6 network, including `::/0`, matches IPv6 addresses only: it never matches a native IPv4 address, so an IPv6 `global_exemptions.ips` entry cannot exempt IPv4 callers. |
 
@@ -790,7 +814,8 @@ fields (see [Field exclusions](#field-exclusions)). Per-rule
 `fp_filters` are unanchored regular expressions evaluated against the **complete
 inspected target value** after the rule matcher finds a hit — for example the
 full query value, header value, or `body_json_path` scalar string — not merely
-the substring that satisfied `contains`/`regex`/…. A body carrying non-UTF-8
+the substring that satisfied `contains`/`regex`/…. For `response_headers` it is
+the [`name: value` text](#rule-targets) of the header. A body carrying non-UTF-8
 bytes is filtered too: the filter (and `global_exemptions.fp_capture_filters`)
 sees the same lossy text view the wide-charset path uses, with invalid bytes
 replaced by `U+FFFD`, so binary and legacy-encoded content is suppressed on the
@@ -863,14 +888,19 @@ Exclusions do not enable enforcement.
   crumb's percent-decoded views: the name always comes from the raw crumb, so
   an encoded `prefs%3D=…` is not the `prefs` cookie.
 
-The exclusion boundary is the WAF's own split: query pairs on `&` only (as
-CRS and current query parsers split them) and cookie crumbs on `;` only.
-With `html` excluded, `html=x;evil=…` is one `html` pair to the WAF, so the
-excluding rule skips all of it, while a backend that also splits a query on
-`;` (Go before 1.17, older Python `parse_qs`) reads a second parameter,
-`evil`. The same applies to a legacy cookie parser that also splits on `,`.
-Every other rule still inspects that value; if such a backend sits behind the
-WAF, keep exclusions narrow or rely on `fp_filters` instead.
+A query exclusion covers only the parts that carry the excluded name. Some
+backends split a query on `;` as well as on `&` (Go before 1.17, older Python
+`parse_qs`), so the WAF also splits a pair at each unencoded `;` and inspects
+every part under its own name. With `html` excluded, `html=x;evil=…` is still
+inspected as a parameter `evil`, and a hit there is reported even when the
+application reads one `html` value. An encoded `%3B` is part of the value and
+does not split it, so an application that needs a literal `;` inside an
+excluded value should send it as `%3B`.
+
+Cookie crumbs are split on `;` only. A legacy cookie parser that also splits on
+`,` can read a further cookie inside an excluded one, which the excluding rule
+skips. Every other rule still inspects that value; if such a backend sits behind
+the WAF, keep cookie exclusions narrow or rely on `fp_filters` instead.
 
 Every other rule still inspects an excluded field, and the excluding rule
 still inspects every other field. Exclusions must fit the rule: naming
@@ -986,7 +1016,7 @@ suppresses the hit while an ordinary `<script>…</script>` payload still blocks
 | `name` | string | `id` | Human-readable rule name. |
 | `category` | string | required | Category label, such as `sqli`, `xss`, or `custom`. |
 | `severity` | string | `medium` | `info`, `low`, `medium`, `high`, or `critical`. |
-| `target` | string/object | required | Scan target. Strings cover every target except `body_json_path` (object-only). Object form uses `type`; optional non-empty `names` only for `header_values`/`request_headers`; required non-empty `path` only for `body_json_path`. Aliases `request_headers`, `request_query`, `request_path`, `request_url`, `request_method`, and `request_body` are accepted. |
+| `target` | string/object | required | Scan target. Strings cover every target except `body_json_path` (object-only). Object form uses `type`; optional non-empty `names` only for `header_values`/`request_headers`; required non-empty `path` only for `body_json_path` ([syntax](#rule-targets)). Aliases `request_headers`, `request_query`, `request_path`, `request_url`, `request_method`, and `request_body` are accepted. |
 | `match_kind` | string | `regex` | `regex`, `literal`, `contains`, `equals`, `luhn`, or `cidr`. `literal` is a case-sensitive substring; `contains` is the case-insensitive substring form; `equals` is a case-insensitive full-value match. For folding with `regex`, write `(?i)…` explicitly. |
 | `pattern` | string | `""` | Pattern text. Required except for `luhn` rules. CIDR rules accept an IP or CIDR range. |
 | `action` | string | global default | `enforce`, `monitor`, or `disabled`. |

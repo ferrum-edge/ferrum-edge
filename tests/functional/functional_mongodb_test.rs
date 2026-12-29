@@ -2430,6 +2430,115 @@ async fn test_mongodb_replica_set_store_guarded_admission_scope() {
     assert_guarded_admission_scope(&url, Some(&replica_set)).await;
 }
 
+async fn assert_group_plugin_cleanup(url: &str, replica_set: Option<&str>) {
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    crate::common::proxy_group_cleanup::assert_only_detached_group_plugins_are_deleted(&store)
+        .await;
+    assert_group_cleanup_deletes_by_document_key(&store, &observer).await;
+    observer.drop().await.unwrap();
+}
+
+/// A document whose stored `id` disagrees with its `_id` must not redirect the
+/// cleanup to the config that the `id` names.
+async fn assert_group_cleanup_deletes_by_document_key(
+    store: &ferrum_edge::config::mongo_store::MongoStore,
+    observer: &MongoDatabase,
+) {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::{PluginConfig, Proxy};
+
+    for id in ["detached", "unattached"] {
+        let plugin: PluginConfig =
+            serde_json::from_value(expected_ids_plugin(id, "proxy_group", "https://a.example"))
+                .expect("plugin fixture");
+        store
+            .create_plugin_config(&plugin)
+            .await
+            .expect("create group plugin config");
+    }
+    let mut proxy: Proxy = serde_json::from_value(expected_ids_proxy("identity", &["detached"]))
+        .expect("proxy fixture");
+    store.create_proxy(&proxy).await.expect("create proxy");
+    let plugin_configs = observer.collection::<Document>("plugin_configs");
+    let damaged = plugin_configs
+        .update_one(
+            doc! { "_id": mongo_doc_id("ferrum", "detached") },
+            doc! { "$set": { "id": "unattached" } },
+        )
+        .await
+        .expect("damage the stored id");
+    assert_eq!(damaged.modified_count, 1, "fixture document");
+
+    proxy.plugins.clear();
+    assert!(store.update_proxy(&proxy).await.expect("update proxy"));
+
+    let mut stored = Vec::new();
+    for id in ["detached", "unattached"] {
+        let key = doc! { "_id": mongo_doc_id("ferrum", id) };
+        if plugin_configs.find_one(key).await.unwrap().is_some() {
+            stored.push(id);
+        }
+    }
+    assert_eq!(stored, ["unattached"], "group configs after the detach");
+}
+
+/// The loader is the same for a replica set.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_store_quarantines_refused_schema_ref_plugins() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    let (store, observer) = expected_ids_mongo_store(&url, None).await;
+    crate::common::plugin_quarantine::assert_refused_schema_referrers_are_quarantined(&store).await;
+    observer.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_standalone_store_group_plugin_cleanup() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    assert_group_plugin_cleanup(&url, None).await;
+}
+
+/// Skipped without `FERRUM_TEST_MONGO_REPLICA_SET`.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_replica_set_store_group_plugin_cleanup() {
+    let Ok(replica_set) = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET") else {
+        println!("SKIP: FERRUM_TEST_MONGO_REPLICA_SET not set — no replica set available");
+        return;
+    };
+    let url = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET_URL")
+        .or_else(|_| std::env::var("FERRUM_TEST_MONGO_URL"))
+        .unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb-replica-set",
+        mongodb_is_available(&url).await,
+        &format!(
+            "declared but not available at {}",
+            host_port_from_db_url(&url)
+        ),
+    ) {
+        return;
+    }
+    assert_group_plugin_cleanup(&url, Some(&replica_set)).await;
+}
+
 /// Standalone `MongoStore`: the pre-mutation check refuses on its own.
 #[tokio::test]
 #[ignore]

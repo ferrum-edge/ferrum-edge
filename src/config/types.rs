@@ -4046,11 +4046,10 @@ pub struct GatewayConfig {
     ///
     /// DERIVED, PROCESS-LOCAL ONLY: `#[serde(skip)]`. It is never persisted and
     /// never rides the ConfigSync `config_json` wire — both peers are
-    /// `deny_unknown_fields`. CP admission *rejects* an unconstructible plugin
-    /// config instead of quarantining it, so a broadcast snapshot is always
-    /// empty here; only `FullConfigLoadPurpose::Runtime` loads populate it, so
-    /// `database` mode can still reach its admin listener with the offending
-    /// row omitted and repairable in-band.
+    /// `deny_unknown_fields`. CP loads never quarantine, so a broadcast
+    /// snapshot is always empty here; only `FullConfigLoadPurpose::Runtime`
+    /// loads populate it, so `database` mode can still reach its admin listener
+    /// with the offending plugin omitted and the row repairable in-band.
     ///
     /// Each entry is the same operator-facing message the admin API returns for
     /// a rejected `POST /plugins`, prefixed with the plugin name and config id.

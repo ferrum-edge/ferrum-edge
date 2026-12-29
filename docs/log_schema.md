@@ -150,6 +150,11 @@ logger submitted immediately after its schema definition resolves from the
 database snapshot; validation does not depend on whether a runtime poll has
 already refreshed the live registry.
 
+A stored row of an `OptionalFailOpen` plugin whose `schema_ref` resolves but
+whose constructor refuses the config blocks such a mutation only when the
+mutation submits that row or the schema it names. Several such rows can
+therefore be repaired or deleted one at a time.
+
 Graph-relevant direct CRUD, batch, restore, and API-spec mutations for the same
 namespace hold a renewable datastore lease from the authoritative snapshot read
 through persistence. The process-local admission guard remains as a cheap first
@@ -187,8 +192,8 @@ snapshots reject dangling/non-string references before cache publication. A
 constructor failure that is unrelated to the schema graph follows the plugin's
 failure policy. Every log sink is `KeepLastKnownGood`, so an invalid enabled
 sink is refused; of the plugins that accept a log schema, only
-`transaction_debugger` is `OptionalFailOpen` and can be left out with a
-warning. See
+`transaction_debugger` is `OptionalFailOpen`, and a refused one leaves out only
+that instance. See
 [Config admission and failure policy](plugins.md#config-admission-and-failure-policy).
 
 Upgrade note: every **enabled** plugin carrying a top-level `schema_ref`

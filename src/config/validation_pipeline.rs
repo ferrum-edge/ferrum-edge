@@ -2,6 +2,7 @@ use crate::config::BackendEgressPolicy;
 use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::config::types::{CountryMmdbValidationGeneration, GatewayConfig};
 use crate::startup::sanitize_startup_cause;
+use std::collections::{HashMap, HashSet};
 use tracing::{error, warn};
 
 pub(crate) enum ValidationAction<'a> {
@@ -195,6 +196,16 @@ fn collect_plugin_config_errors(
     // Unrestricted for the reason on `validation_http_client`.
     let backend_allow_ips = BackendEgressPolicy::unrestricted();
 
+    // The rejecting sweep's caller reports graph refusals itself; the
+    // quarantine sweep needs the rows among them that may be omitted.
+    let mut unconstructible_referrers = if optional_fail_open_only {
+        crate::plugins::transaction_log_schema::unconstructible_optional_referrers(
+            config,
+            http_client,
+        )
+    } else {
+        HashMap::new()
+    };
     let mut rejected = Vec::new();
     for (index, plugin_config) in config.plugin_configs.iter().enumerate() {
         // Disabled rows skip construction, but a native librdkafka key is
@@ -223,11 +234,15 @@ fn collect_plugin_config_errors(
         {
             continue;
         }
-        // `validate_config_graph` (run by the caller) already validated schema
-        // definitions and their referrers in definition-first order against an
-        // isolated staged registry. Re-validating a participant here would
-        // consult the live registry after that bracket was aborted, so only the
-        // policy-only admission checks apply.
+        if let Some(message) = unconstructible_referrers.remove(&index) {
+            rejected.push(RejectedPluginConfig { index, message });
+            continue;
+        }
+        // The schema graph pass already validated schema definitions and their
+        // referrers in definition-first order against an isolated staged
+        // registry. Re-validating a participant here would consult the live
+        // registry after that bracket was aborted, so only the policy-only
+        // admission checks apply.
         let result = if crate::plugins::transaction_log_schema::participates_in_config_graph(
             plugin_config,
         ) {
@@ -266,18 +281,26 @@ fn collect_plugin_config_errors(
     rejected
 }
 
-/// Drop enabled OptionalFailOpen plugin configs the construction gate refuses,
-/// returning the operator-facing rejection messages for the rows removed.
+/// Quarantine enabled OptionalFailOpen plugin configs the construction gate
+/// refuses, returning the operator-facing rejection messages for those rows.
 ///
 /// Serving-mode (`FullConfigLoadPurpose::Runtime`) full loads call this so a
 /// unconstructible optional instrumentation cannot stop `database` mode before
 /// its admin listener binds — the process starts with that plugin quarantined,
 /// `config_rejected` raised, and the row still readable and deletable through
 /// the admin API (issue #4526, the in-band repair contract of issue #2158). CP
-/// loads deliberately do NOT call it: the CP must refuse to broadcast a
-/// snapshot no data plane can construct. FailClosed, KeepLastKnownGood, and
-/// unknown/retired plugins are never quarantined: they must continue to reject
-/// publication rather than silently removing a security control.
+/// loads deliberately do NOT call it: the CP admits these rows and each data
+/// plane omits the instance when it builds its plugin cache. FailClosed,
+/// KeepLastKnownGood, and unknown/retired plugins are never quarantined: they
+/// must continue to reject publication rather than silently removing a security
+/// control.
+///
+/// A row that no proxy lists is removed from the snapshot. A row that a proxy
+/// association references stays: without it the association would dangle and
+/// the rejecting contract would refuse the whole snapshot, and a later repair
+/// of a `proxy_group` row, whose change record names only the plugin config,
+/// would find no association left to attach to. `PluginCache` construction
+/// omits the retained row, as it does on a data plane.
 pub(crate) fn quarantine_unconstructible_plugin_configs(config: &mut GatewayConfig) -> Vec<String> {
     let compression_policy = match crate::config::CompressionAdmissionPolicy::from_process_env() {
         Ok(policy) => policy,
@@ -295,14 +318,33 @@ pub(crate) fn quarantine_unconstructible_plugin_configs(config: &mut GatewayConf
     if rejected.is_empty() {
         return Vec::new();
     }
-    let mut messages = Vec::with_capacity(rejected.len());
-    // Remove back-to-front so earlier indexes stay valid.
-    for entry in rejected.into_iter().rev() {
-        config.plugin_configs.remove(entry.index);
-        messages.push(entry.message);
-    }
-    messages.reverse();
-    messages
+    let associated: HashSet<(&str, &str)> = config
+        .proxies
+        .iter()
+        .flat_map(|proxy| {
+            proxy.plugins.iter().map(move |association| {
+                (
+                    proxy.namespace.as_str(),
+                    association.plugin_config_id.as_str(),
+                )
+            })
+        })
+        .collect();
+    let unreferenced: HashSet<usize> = rejected
+        .iter()
+        .map(|entry| entry.index)
+        .filter(|&index| {
+            let row = &config.plugin_configs[index];
+            !associated.contains(&(row.namespace.as_str(), row.id.as_str()))
+        })
+        .collect();
+    let mut index = 0;
+    config.plugin_configs.retain(|_| {
+        let keep = !unreferenced.contains(&index);
+        index += 1;
+        keep
+    });
+    rejected.into_iter().map(|entry| entry.message).collect()
 }
 
 /// Effective Kubernetes cluster DNS domain (`FERRUM_K8S_CLUSTER_DOMAIN`,
@@ -381,7 +423,9 @@ pub(crate) fn collect_rejecting_runtime_config_errors_with_cluster_domain(
     }
     let http_client = validation_http_client(compression_policy);
     if let Err(found) =
-        crate::plugins::transaction_log_schema::validate_config_graph(config, &http_client, false)
+        crate::plugins::transaction_log_schema::validate_config_graph(config, &http_client, |_| {
+            false
+        })
     {
         errors.extend(found);
     }
@@ -794,7 +838,7 @@ impl<'a> ValidationPipeline<'a> {
                         crate::plugins::transaction_log_schema::validate_config_graph(
                             config,
                             &graph_http_client,
-                            matches!(&action, ValidationAction::Collect),
+                            |_| matches!(&action, ValidationAction::Collect),
                         )
                     {
                         errors.extend(graph_errors);

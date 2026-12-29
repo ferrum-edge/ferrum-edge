@@ -145,6 +145,35 @@ fn verifications_per_token_are_bounded() {
     }
 }
 
+/// An issuer-less provider is no candidate for a token whose issuer requires a
+/// sender constraint, in either provider order.
+#[test]
+fn sender_constrained_issuer_excludes_issuer_less_providers() {
+    let jwks = inline_jwks();
+    let bound_issuer = "https://bound.example.com";
+    let mut bound = provider(Some(bound_issuer), &jwks);
+    bound["require_dpop"] = json!(true);
+    bound["dpop_replay_scope"] = json!("process");
+    let open = provider(None, &jwks);
+    let bound_token = unsigned_token(&json!({"iss": bound_issuer}));
+    let other_token = unsigned_token(&json!({"iss": "https://unknown.example.com"}));
+
+    for (providers, bound_index, open_index) in [
+        (vec![bound.clone(), open.clone()], 0, 1),
+        (vec![open.clone(), bound.clone()], 1, 0),
+    ] {
+        let plugin = build(providers).expect("valid config");
+        assert_eq!(
+            jwks_auth_candidate_providers_for_test(&plugin, &bound_token),
+            vec![bound_index]
+        );
+        assert_eq!(
+            jwks_auth_candidate_providers_for_test(&plugin, &other_token),
+            vec![open_index]
+        );
+    }
+}
+
 #[tokio::test]
 async fn token_is_verified_by_its_issuer_among_many_providers() {
     let private_key_pem = include_bytes!("../../../tests/fixtures/test_rsa_private.pem");

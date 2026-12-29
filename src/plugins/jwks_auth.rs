@@ -1438,7 +1438,9 @@ impl JwksAuth {
     /// fails closed in `verify_jwt_with_compiled_validation`), so trying it for any other
     /// token only spends an asymmetric verification. Candidates are therefore
     /// the pinned providers whose issuer equals the token's unverified `iss`,
-    /// then the providers that pin no issuer, both in configuration order.
+    /// then the providers that pin no issuer, both in configuration order. The
+    /// latter are left out when that `iss` is sender-constrained (see
+    /// [`Self::provider_may_accept_issuer`]).
     /// Admission ([`jwks_provider_bound_error`]) bounds this list at
     /// [`MAX_JWKS_CANDIDATE_PROVIDERS`] for every possible `iss`; the
     /// fixed-capacity result also stops there defensively. Provider indices are
@@ -1454,7 +1456,7 @@ impl JwksAuth {
                 .get(idx)
                 .is_some_and(|prov| prov.issuer.is_some())
         });
-        let unverified_issuer = if any_pinned {
+        let unverified_issuer = if any_pinned || !self.sender_constrained_issuers.is_empty() {
             peek_unverified_issuer(token)
         } else {
             None
@@ -1472,11 +1474,9 @@ impl JwksAuth {
                 let Some(prov) = self.providers.get(idx) else {
                     continue;
                 };
-                let take = match prov.issuer.as_deref() {
-                    Some(issuer) => pinned_pass && unverified_issuer.as_deref() == Some(issuer),
-                    None => !pinned_pass,
-                };
-                if take {
+                if prov.issuer.is_some() == pinned_pass
+                    && self.provider_may_accept_issuer(prov, unverified_issuer.as_deref())
+                {
                     seen |= bit;
                     if !candidates.push(idx) {
                         return candidates;
@@ -1496,11 +1496,12 @@ impl JwksAuth {
             .to_vec()
     }
 
-    /// Try to validate a token against the allowed configured providers.
+    /// Try to validate a token against its candidate providers, as chosen by
+    /// [`Self::candidate_provider_indices`].
     ///
-    /// Each candidate from [`Self::candidate_provider_indices`] is verified at
-    /// most once. Returns `Ok((claims, provider_index))` on the first
-    /// successful validation, or `Err(status_code, body)` if none validates it.
+    /// Each candidate is verified at most once. Returns
+    /// `Ok((claims, provider_index))` on the first successful validation, or
+    /// `Err(status_code, body)` if none validates it.
     ///
     /// A candidate that verified this exact token before may answer from the
     /// verified-token cache. Which candidates are asked, their order, and every
@@ -1508,9 +1509,8 @@ impl JwksAuth {
     async fn validate_token_for_providers(
         &self,
         token: &str,
-        provider_indices: &[usize],
+        candidates: &CandidateProviders,
     ) -> Result<(Arc<Value>, usize), (u16, &'static str)> {
-        let candidates = self.candidate_provider_indices(token, provider_indices);
         let mut digest = None;
         for &idx in candidates.as_slice() {
             let Some(prov) = self.providers.get(idx) else {
@@ -1529,14 +1529,10 @@ impl JwksAuth {
                 None => None,
             };
             if let Some(claims) = try_validate_with_provider(prov, token, digest).await {
-                // An issuer-less provider must not vouch for a token from a
-                // sender-constrained realm: that realm's own provider is tried
-                // first (pinned candidates precede issuer-less ones), so
-                // reaching here means the token failed it, and accepting it
-                // now would drop the DPoP proof / certificate binding the
-                // realm requires. Later candidates are issuer-less too, so
-                // this ends in the generic 401.
-                if prov.issuer.is_none() && self.token_issuer_requires_sender_constraint(&claims) {
+                // The candidates were chosen by the unverified `iss`, so the
+                // verified one decides.
+                let issuer = claims.get("iss").and_then(Value::as_str);
+                if !self.provider_may_accept_issuer(prov, issuer) {
                     continue;
                 }
                 return Ok((claims, idx));
@@ -1546,19 +1542,44 @@ impl JwksAuth {
         Err((401, r#"{"error":"Invalid or unrecognized JWT"}"#))
     }
 
-    /// Whether a verified token's `iss` is the exact issuer of a provider in
-    /// this instance that requires a sender constraint. See
-    /// [`JwksAuth::sender_constrained_issuers`].
-    fn token_issuer_requires_sender_constraint(&self, claims: &Value) -> bool {
-        if self.sender_constrained_issuers.is_empty() {
-            return false;
-        }
-        let Some(issuer) = claims.get("iss").and_then(Value::as_str) else {
-            return false;
+    /// Whether every provider that could have accepted a rejected token
+    /// requires a DPoP proof, so the client must not be told to retry with a
+    /// plain bearer token.
+    ///
+    /// A token that routes to no provider (not a JWT, or an unknown issuer) is
+    /// judged by every provider that reads the location it arrived in.
+    fn only_dpop_providers_accept(
+        &self,
+        candidates: &CandidateProviders,
+        provider_indices: &[usize],
+    ) -> bool {
+        let considered = match candidates.as_slice() {
+            [] => provider_indices,
+            routed => routed,
         };
-        self.sender_constrained_issuers
-            .iter()
-            .any(|constrained| constrained == issuer)
+        !considered.is_empty()
+            && considered.iter().all(|&idx| {
+                self.providers
+                    .get(idx)
+                    .is_some_and(|provider| provider.require_dpop)
+            })
+    }
+
+    /// Whether `provider` may accept a token whose `iss` is `issuer`.
+    ///
+    /// A pinned provider accepts only its own issuer. An issuer-less provider
+    /// must not vouch for a token from a sender-constrained realm (see
+    /// [`JwksAuth::sender_constrained_issuers`]): that would drop the DPoP
+    /// proof / certificate binding the realm requires. Verification and the
+    /// choice of the `401` challenge both use this rule.
+    fn provider_may_accept_issuer(&self, provider: &JwksProvider, issuer: Option<&str>) -> bool {
+        match provider.issuer.as_deref() {
+            Some(pinned) => issuer == Some(pinned),
+            None => !self
+                .sender_constrained_issuers
+                .iter()
+                .any(|constrained| issuer == Some(constrained.as_str())),
+        }
     }
 
     /// Check required_scopes and required_roles for a matched provider.
@@ -1842,24 +1863,27 @@ impl JwksAuth {
                 provider_indices,
                 dpop_scheme,
             } => {
-                // RFC 9449 §7.1: a token presented under the `DPoP` scheme is
-                // challenged under that scheme.
-                let invalid_token = if dpop_scheme {
-                    auth_flow::DPOP_INVALID_TOKEN_CHALLENGE
-                } else {
-                    auth_flow::BEARER_INVALID_TOKEN_CHALLENGE
-                };
-                let (claims, provider_idx) = match self
-                    .validate_token_for_providers(&token, &provider_indices)
-                    .await
-                {
-                    Ok(result) => result,
-                    Err((status, body)) => {
-                        return reject(status, body.to_string(), invalid_token);
-                    }
-                };
+                let candidates = self.candidate_provider_indices(&token, &provider_indices);
+                let (claims, provider_idx) =
+                    match self.validate_token_for_providers(&token, &candidates).await {
+                        Ok(result) => result,
+                        Err((status, body)) => {
+                            let dpop_bound = dpop_scheme
+                                || self.only_dpop_providers_accept(&candidates, &provider_indices);
+                            return reject(
+                                status,
+                                body.to_string(),
+                                invalid_token_challenge(dpop_bound),
+                            );
+                        }
+                    };
 
                 let provider = &self.providers[provider_idx];
+                // RFC 9449 §7.1: a token presented under the `DPoP` scheme, or
+                // to a provider that demands a proof whichever scheme presented
+                // it, is challenged under `DPoP`.
+                let dpop_bound = dpop_scheme || provider.require_dpop;
+                let invalid_token = invalid_token_challenge(dpop_bound);
                 // Cryptographic + claim validation first, then authorization,
                 // then the single-use claim. Deferring the claim to last means
                 // a request rejected for insufficient scopes never burns the
@@ -1871,12 +1895,6 @@ impl JwksAuth {
                         Err((status, body, failure)) => {
                             let challenge = match failure {
                                 ConstraintFailure::Proof => auth_flow::DPOP_INVALID_PROOF_CHALLENGE,
-                                // A provider that demands a proof challenges a
-                                // rejected token under `DPoP` whichever scheme
-                                // presented it.
-                                ConstraintFailure::Token if provider.require_dpop => {
-                                    auth_flow::DPOP_INVALID_TOKEN_CHALLENGE
-                                }
                                 ConstraintFailure::Token => invalid_token,
                             };
                             return reject(status, body, challenge);
@@ -1918,9 +1936,8 @@ impl JwksAuth {
                     stage_original_token_stripping(&mut attempt, provider);
                 }
 
-                // RFC 9449 §7.1: a principal admitted on a DPoP-bound token is
-                // re-challenged under `DPoP` when its credential later expires.
-                let dpop_bound = dpop_scheme || provider.require_dpop;
+                // A principal admitted on a DPoP-bound token is re-challenged
+                // under `DPoP` when its credential later expires.
                 match commit_authentication_attempt(
                     ctx,
                     attempt,
@@ -2118,6 +2135,15 @@ enum ConstraintFailure {
     /// The DPoP proof: absent, malformed, invalid, bound to another request,
     /// or replayed (`invalid_dpop_proof`).
     Proof,
+}
+
+/// The `401` challenge for a rejected access token.
+fn invalid_token_challenge(dpop_bound: bool) -> &'static str {
+    if dpop_bound {
+        auth_flow::DPOP_INVALID_TOKEN_CHALLENGE
+    } else {
+        auth_flow::BEARER_INVALID_TOKEN_CHALLENGE
+    }
 }
 
 enum JwksExtractedCredential {
@@ -4224,7 +4250,10 @@ mod verification_bound_tests {
             let token = forged(&payload);
             assert!(
                 plugin
-                    .validate_token_for_providers(&token, &all)
+                    .validate_token_for_providers(
+                        &token,
+                        &plugin.candidate_provider_indices(&token, &all)
+                    )
                     .await
                     .is_err()
             );

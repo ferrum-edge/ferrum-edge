@@ -136,7 +136,7 @@ audit records do not invalidate the token.
 Removal deletes only the selected proxy, owner spec, its cascade plugins,
 selected associations and generated upstreams. A last-referenced hand-owned
 upstream is retained. A shared group plugin, its other owners and their fields
-survive. The namespace-wide orphan sweeper is not used. Spec replacement
+survive. The orphan cleanup of ordinary proxy writes is not used. Spec replacement
 preserves unrelated resources, hand-added plugin rows/associations, retained
 association metadata and unknown fields on surviving supported documents.
 Unrelated timestamps, historical credentials and trust revisions are never

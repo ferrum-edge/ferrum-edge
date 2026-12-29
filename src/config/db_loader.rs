@@ -3061,10 +3061,12 @@ impl DatabaseStore {
         // real schema gate for most plugins, and a stored row that no serving
         // mode can construct used to abort `database` mode startup at
         // `ProxyState::new` — before the admin listener bound — so the operator
-        // could not delete it in-band. Quarantine those rows here instead, so
-        // the process starts with the plugin omitted and the offending row
-        // still readable and deletable through the admin API. CP loads keep
-        // rejecting: an unconstructible row must never be broadcast.
+        // could not delete it in-band. Quarantine the enabled
+        // `OptionalFailOpen` ones here instead, so the process starts with the
+        // plugin omitted and the offending row still readable and deletable
+        // through the admin API. CP loads never quarantine: they admit and
+        // broadcast a refused `OptionalFailOpen` row, and each data plane omits
+        // the instance.
         if matches!(purpose, FullConfigLoadPurpose::Runtime) {
             let quarantined =
                 crate::config::validation_pipeline::quarantine_unconstructible_plugin_configs(
@@ -3745,7 +3747,7 @@ impl DatabaseStore {
             .mtls_dns_identity_conflicts_tx(&mut tx, namespace)
             .await?;
         // Only selected associations and rows are removed. Never run the
-        // namespace-wide orphan sweeper or restore unrelated stored resources.
+        // ordinary orphan cleanup or restore unrelated stored resources.
         sqlx::query(self.q("DELETE FROM proxy_plugins WHERE namespace = ? AND proxy_id = ?"))
             .bind(namespace)
             .bind(id)
@@ -4601,6 +4603,10 @@ impl DatabaseStore {
         .execute(&mut *tx)
         .await?;
 
+        let associated_proxy_group_plugins = self
+            .associated_proxy_group_plugin_ids_tx(&mut tx, &proxy.namespace, &proxy.id)
+            .await?;
+
         // Update plugin associations: remove old, insert new
         sqlx::query(self.q("DELETE FROM proxy_plugins WHERE namespace = ? AND proxy_id = ?"))
             .bind(&proxy.namespace)
@@ -4620,9 +4626,13 @@ impl DatabaseStore {
             .await?;
         }
 
-        // Clean up orphaned proxy_group plugin configs (no remaining associations)
-        self.cleanup_orphaned_proxy_group_plugins(&mut tx, &proxy.namespace)
-            .await?;
+        // Clean up proxy_group plugin configs that lost their last association
+        self.cleanup_orphaned_proxy_group_plugins(
+            &mut tx,
+            &proxy.namespace,
+            &associated_proxy_group_plugins,
+        )
+        .await?;
 
         if let Some(old_upstream_id) = old_upstream_id.as_deref()
             && proxy.upstream_id.as_deref() != Some(old_upstream_id)
@@ -4710,6 +4720,10 @@ impl DatabaseStore {
             .map(|row| Ok::<_, anyhow::Error>((row.try_get("id")?, row.try_get("namespace")?)))
             .collect::<Result<_, _>>()?;
 
+        let associated_proxy_group_plugins = self
+            .associated_proxy_group_plugin_ids_tx(&mut tx, namespace, id)
+            .await?;
+
         // Clean up junction table (defense in depth alongside ON DELETE CASCADE)
         sqlx::query(self.q("DELETE FROM proxy_plugins WHERE namespace = ? AND proxy_id = ?"))
             .bind(namespace)
@@ -4729,9 +4743,13 @@ impl DatabaseStore {
             return Ok(false);
         }
 
-        // Clean up orphaned proxy_group plugin configs (no remaining associations)
-        self.cleanup_orphaned_proxy_group_plugins(&mut tx, namespace)
-            .await?;
+        // Clean up proxy_group plugin configs that lost their last association
+        self.cleanup_orphaned_proxy_group_plugins(
+            &mut tx,
+            namespace,
+            &associated_proxy_group_plugins,
+        )
+        .await?;
 
         // If this was a spec-owned proxy, delete every upstream tagged with the
         // spec id, not only the proxy's current upstream_id. Direct admin CRUD
@@ -4809,53 +4827,69 @@ impl DatabaseStore {
         Ok(true)
     }
 
-    /// Delete proxy_group-scoped plugin configs that have no remaining proxy
-    /// associations in the proxy_plugins junction table. Called within a
-    /// transaction after proxy deletion or proxy update (which may remove
-    /// associations).
-    async fn cleanup_orphaned_proxy_group_plugins(
+    /// Ids of the proxy_group-scoped plugin configs `proxy_id` references.
+    ///
+    /// Read before a write that can remove associations, and hand the result to
+    /// [`Self::cleanup_orphaned_proxy_group_plugins`] after it.
+    async fn associated_proxy_group_plugin_ids_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, sqlx::Any>,
         namespace: &str,
-    ) -> Result<(), anyhow::Error> {
-        // Every selected orphan must decode. Silently dropping a row on
-        // try_get failure would commit the parent mutation while retaining the
-        // orphan and omitting its delete change record (issue #3221).
-        let orphaned_configs: Vec<(String, String)> = sqlx::query(self.q(
-            "SELECT pc.id, pc.namespace FROM plugin_configs pc \
-                 WHERE pc.scope = 'proxy_group' AND pc.namespace = ? \
-                 AND NOT EXISTS (SELECT 1 FROM proxy_plugins pp \
-                     WHERE pp.namespace = pc.namespace AND pp.plugin_config_id = pc.id)",
-        ))
+        proxy_id: &str,
+    ) -> Result<Vec<String>, anyhow::Error> {
+        // Every selected row must decode. Silently dropping a row on try_get
+        // failure would commit the parent mutation while retaining the orphan
+        // and omitting its delete change record (issue #3221).
+        sqlx::query(self.q("SELECT pc.id FROM proxy_plugins pp \
+                 JOIN plugin_configs pc \
+                     ON pc.namespace = pp.namespace AND pc.id = pp.plugin_config_id \
+                 WHERE pp.namespace = ? AND pp.proxy_id = ? AND pc.scope = 'proxy_group' \
+                 ORDER BY pc.id"))
         .bind(namespace)
+        .bind(proxy_id)
         .fetch_all(&mut **tx)
         .await?
         .iter()
         .map(|row| {
-            let id = row.try_get::<String, _>("id").map_err(|e| {
+            row.try_get::<String, _>("id").map_err(|e| {
                 anyhow::Error::from(e).context(
-                    "operation=cleanup_orphaned_proxy_group_plugins resource=plugin_configs column=id: failed to decode orphaned proxy_group plugin row",
+                    "operation=cleanup_orphaned_proxy_group_plugins resource=plugin_configs column=id: failed to decode associated proxy_group plugin row",
                 )
-            })?;
-            let namespace = row.try_get::<String, _>("namespace").map_err(|e| {
-                anyhow::Error::from(e).context(
-                    "operation=cleanup_orphaned_proxy_group_plugins resource=plugin_configs column=namespace: failed to decode orphaned proxy_group plugin row",
-                )
-            })?;
-            Ok::<_, anyhow::Error>((id, namespace))
+            })
         })
-        .collect::<Result<_, _>>()?;
+        .collect()
+    }
 
-        for (id, namespace) in &orphaned_configs {
+    /// Delete the proxy_group-scoped plugin configs in `previously_associated`
+    /// that have no remaining proxy association in the proxy_plugins junction
+    /// table. Called within a transaction after a proxy or API-spec write that
+    /// may have removed associations.
+    ///
+    /// Only configs the written proxy referenced are candidates. A config that
+    /// no proxy has attached yet did not lose an association, so it survives.
+    async fn cleanup_orphaned_proxy_group_plugins(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Any>,
+        namespace: &str,
+        previously_associated: &[String],
+    ) -> Result<(), anyhow::Error> {
+        for id in previously_associated {
+            let deleted = sqlx::query(self.q("DELETE FROM plugin_configs \
+                     WHERE id = ? AND namespace = ? AND scope = 'proxy_group' \
+                     AND NOT EXISTS (SELECT 1 FROM proxy_plugins \
+                         WHERE proxy_plugins.namespace = plugin_configs.namespace \
+                         AND proxy_plugins.plugin_config_id = plugin_configs.id)"))
+            .bind(id)
+            .bind(namespace)
+            .execute(&mut **tx)
+            .await?;
+            if deleted.rows_affected() == 0 {
+                continue;
+            }
             info!(
                 "Cascade-deleting orphaned proxy_group plugin config {}",
                 crate::startup::sanitize_startup_scalar(id)
             );
-            sqlx::query(self.q("DELETE FROM plugin_configs WHERE id = ? AND namespace = ?"))
-                .bind(id)
-                .bind(namespace)
-                .execute(&mut **tx)
-                .await?;
             self.record_config_change_tx(tx, namespace, "plugin_config", id, "delete")
                 .await?;
             self.compact_config_changes_tx(tx, namespace).await?;
@@ -5288,9 +5322,8 @@ impl DatabaseStore {
     ///   every association is removed.
     /// - `proxy_group` — associations are operator-managed via `proxy.plugins`
     ///   and any proxy may reference the config, so existing rows are left
-    ///   alone. Stripping them would make the config an orphan that
-    ///   [`Self::cleanup_orphaned_proxy_group_plugins`] deletes on the next
-    ///   proxy write.
+    ///   alone. Stripping them would detach the config from proxies that still
+    ///   list it.
     ///
     /// Returns the proxies whose association set actually changed, so the
     /// caller can bump `updated_at` and record their `config_changes` rows.
@@ -12342,6 +12375,14 @@ impl DatabaseStore {
             )
             .await?;
 
+        // The conditional profile never removes a shared group plugin.
+        let associated_proxy_group_plugins = if precondition.is_none() {
+            self.associated_proxy_group_plugin_ids_tx(&mut tx, &spec.namespace, &spec.proxy_id)
+                .await?
+        } else {
+            Vec::new()
+        };
+
         // Delete only spec-owned plugin_configs. Hand-added plugins (api_spec_id IS NULL)
         // are intentionally preserved. The proxy itself is updated in place (not deleted)
         // so FK cascades do not wipe hand-added plugins.
@@ -12647,8 +12688,12 @@ impl DatabaseStore {
             }
         }
         if precondition.is_none() {
-            self.cleanup_orphaned_proxy_group_plugins(&mut tx, &spec.namespace)
-                .await?;
+            self.cleanup_orphaned_proxy_group_plugins(
+                &mut tx,
+                &spec.namespace,
+                &associated_proxy_group_plugins,
+            )
+            .await?;
         }
 
         // Update the api_specs row (no CASCADE delete needed since proxy survives).
@@ -13550,6 +13595,10 @@ impl DatabaseStore {
             )
             .await?;
 
+        let associated_proxy_group_plugins = self
+            .associated_proxy_group_plugin_ids_tx(&mut tx, namespace, &proxy_id)
+            .await?;
+
         // Delete spec-owned plugin_configs by api_spec_id (belt-and-suspenders;
         // the proxy FK cascade below would handle proxy-scoped ones, but
         // being explicit ensures correctness even if FK enforcement is disabled).
@@ -13572,8 +13621,12 @@ impl DatabaseStore {
         // cascade. If a spec-associated proxy was the last proxy referencing a
         // proxy_group plugin, mirror delete_proxy() and remove that now-orphaned
         // shared plugin config inside the same transaction.
-        self.cleanup_orphaned_proxy_group_plugins(&mut tx, namespace)
-            .await?;
+        self.cleanup_orphaned_proxy_group_plugins(
+            &mut tx,
+            namespace,
+            &associated_proxy_group_plugins,
+        )
+        .await?;
 
         // Delete spec-owned upstream (no FK cascade on this path).
         sqlx::query(self.q("DELETE FROM upstreams WHERE api_spec_id = ? AND namespace = ?"))
