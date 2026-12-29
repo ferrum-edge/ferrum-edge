@@ -422,12 +422,14 @@ fn mcp_gateway_guide() -> &'static str {
         .expect("mcp_gateway guide")
 }
 
-/// The text under `heading`, up to the next `## ` heading.
-fn guide_section<'a>(guide: &'a str, heading: &str) -> &'a str {
-    let (_, rest) = guide
-        .split_once(&format!("\n{heading}\n"))
-        .unwrap_or_else(|| panic!("mcp_gateway guide has no section {heading}"));
-    rest.split("\n## ").next().unwrap_or(rest)
+/// The lines under `heading`, up to the next `## ` heading.
+fn guide_section<'a>(guide: &'a str, heading: &str) -> Vec<&'a str> {
+    let mut lines = guide.lines().skip_while(|line| *line != heading);
+    assert!(
+        lines.next().is_some(),
+        "mcp_gateway guide has no section {heading}"
+    );
+    lines.take_while(|line| !line.starts_with("## ")).collect()
 }
 
 #[test]
@@ -456,7 +458,7 @@ fn mcp_gateway_guide_lists_every_json_rpc_code() {
     for code in codes {
         assert!(
             section
-                .lines()
+                .iter()
                 .any(|line| line.starts_with(&format!("| `{code}` |"))),
             "docs/plugins/mcp_gateway.md does not list JSON-RPC code {code}"
         );
@@ -484,7 +486,7 @@ fn mcp_gateway_guide_lists_every_transaction_metadata_key() {
     for key in keys {
         assert!(
             section
-                .lines()
+                .iter()
                 .any(|line| line.starts_with("| ") && line.contains(&format!("`{key}`"))),
             "docs/plugins/mcp_gateway.md does not list transaction metadata key {key}"
         );
