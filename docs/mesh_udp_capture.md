@@ -60,15 +60,16 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   netns), where pod IPs are **FORWARDED, not `LOCAL`**, so inbound UDP to a pod
   would match the OUTBOUND chain's `! --dst-type LOCAL` discriminator and be
   mis-captured as egress. There is no host-netns-safe `addrtype`-style
-  discriminator, so the **node-agent's host-netns iptables fallback emits NO UDP
-  TPROXY rules** (`CaptureConfig::host_netns` short-circuits
+  discriminator, so the **node-agent installs NO UDP
+  TPROXY rules in the host netns** (`CaptureConfig::host_netns` short-circuits
   `udp_tproxy_commands_for_family`); it logs nothing specific about UDP for this,
   because it never owns UDP capture in any mode. The node-agent has no UDP listener
   either, and rules without a socket are a black hole, so it stays out of the UDP
-  datapath entirely. A node in iptables fallback therefore changes nothing for
-  Sidecar UDP, which the injector captures in the pod netns, and an Ambient
-  node-agent whose UDP lifecycle registry is configured refuses to start in
-  fallback rather than leave pod UDP uncaptured (#2013); **eBPF does not cover UDP** — the eBPF capture programs are
+  datapath entirely. A node without eBPF support therefore changes nothing for
+  Sidecar UDP, which the injector captures in the pod netns. The node-agent
+  refuses to start on such a node in every topology; an Ambient node-agent whose
+  UDP lifecycle registry is configured has its own startup check for this, rather
+  than leave pod UDP uncaptured (#2013); **eBPF does not cover UDP** — the eBPF capture programs are
   `connect()`-cgroup-hooked and TCP-only (no UDP hooks; see the node-waypoint
   UDP/DTLS limitation in [mesh.md](mesh.md#limitations-and-not-supported)). What DOES capture UDP in the host namespace is the
   mesh proxy's **host-network UDP capture path**
@@ -547,8 +548,8 @@ per-datagram recoverable original address, and there is no UDP equivalent of
     chains against a changed `FERRUM_MESH_TPROXY_MARK` (the built-in PREROUTING chain
     cannot be flushed) covers it too.
 
-  This is the **injector (pod-netns) path only**. The **node-agent host-netns
-  fallback emits NO UDP rules at all** (the `addrtype` direction split is wrong
+  This is the **injector (pod-netns) path only**. The **node-agent installs NO
+  UDP rules at all in the host netns** (the `addrtype` direction split is wrong
   in the host netns — see the pod-netns-only limitation above; eBPF capture is
   TCP-only), so the OUTPUT MARK chain is likewise not emitted there. **Full datapath
   correctness** of the OUTPUT-MARK → lo-reroute → PREROUTING-TPROXY loop (and of the

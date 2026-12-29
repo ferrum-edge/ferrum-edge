@@ -478,7 +478,7 @@ On Linux `ebpf` builds the userspace consumer retries until the node-agent pins 
 
 #### Platform prerequisites
 
-- **Build and images.** Real eBPF attachment needs a Linux binary built with the `ebpf` feature. Helm renders the `-ebpf` image variant for `nodeAgent.captureMode=ebpf` and for an eBPF / `node_waypoint` ambient proxy, and promotes an enabled NodeWaypoint UDP/DTLS listener surface to the tools-capable `-ebpf-tools` variant for Service-path steering. The host iptables fallback also needs a tools-capable image (`/bin/sh` + `iptables`).
+- **Build and images.** Real eBPF attachment needs a Linux binary built with the `ebpf` feature. Helm renders the `-ebpf` image variant for `nodeAgent.captureMode=ebpf` and for an eBPF / `node_waypoint` ambient proxy, and promotes an enabled NodeWaypoint UDP/DTLS listener surface to the tools-capable `-ebpf-tools` variant for Service-path steering. The stale-rule removal of the deprecated `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` also needs a tools-capable image (`/bin/sh` + `iptables`).
 - **Kernel and capabilities.** Kernel ≥ 5.7 with cgroup v2 and bpffs; the NodeWaypoint topology needs ≥ 5.15 (see [NodeWaypoint kernel floor](node_agent.md#nodewaypoint-kernel-floor)). On ≥ 5.8 the node agent needs `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_PERFMON`; on the 5.7.x window it needs `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`, which the chart adds only there (`nodeAgent.security.dropCapSysAdmin=false`), in every proxy mode.
 - **Dedicated pod interfaces.** Veth resolution reads only host route tables and host sysfs (an exact `/32`/`/128` host route to a dedicated host-side peer), never a pod's own sysfs view; a pod reachable only through a shared CNI device such as `cni0` or `cilium_host` is refused rather than guarded. The node agent renders no `hostPID`.
 - **NodeWaypoint proxy mounts.** The NodeWaypoint ambient proxy receives host PID visibility plus read-only host cgroup and bpffs mounts so it can resolve pod netns, open node-agent-pinned maps, and write per-pod ready markers only after its in-netns listener is attached.
@@ -4715,7 +4715,7 @@ leaves UDP un-captured rather than captured-then-dropped.
 | **Ambient per-pod-netns** (default, #2013) | Mesh proxy, inside each enrolled pod's netns via `setns` | **Outbound only** (an inbound chain would drop the relay's own delivery) | Node-agent pod registry; proxy image with the capture tools and setns/`NET_ADMIN` | Same chains (no inbound), table `33133`, priority `100` |
 | **Ambient host-netns** (#3288, `FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`) | Mesh proxy in its own netns, interface-scoped | Outbound only, attributed by ingress interface | `NET_ADMIN`; a CNI with per-pod host interfaces; see [node_agent.md](node_agent.md#host-network-udp-capture-placement-issue-3288) | `FERRUM_MESH_UDP_HOST`, table `33135`, priority `101` |
 
-The node-agent's host-netns iptables fallback emits **no** UDP rules, and eBPF capture is
+The node-agent installs **no** UDP rules in any mode, and its eBPF capture is
 TCP-only; eBPF UDP capture (#1803) is a non-goal.
 
 **Datapath.** Each captured datagram's original destination must match a declared
@@ -5514,8 +5514,8 @@ CNI with per-pod host interfaces.
   two-release cleanup/finalize procedure with one operator-chosen generation.
 - Every node-agent restart costs roughly 2.5 seconds of fail-closed UDP per node
   (traffic is dropped, never bypasses capture).
-- Ambient nodes without eBPF support refuse node-agent startup rather than use the
-  iptables fallback.
+- Ambient nodes without eBPF support refuse node-agent startup, like nodes in every
+  other topology.
 
 The full placement behaviour, ownership/cleanup, upgrade notes, migration
 procedure, and the privileged node preflight are in

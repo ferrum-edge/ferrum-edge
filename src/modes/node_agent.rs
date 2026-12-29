@@ -1344,18 +1344,15 @@ pub async fn run(
     let cni_config = CniListenerConfig::from_env_config(&env_config);
 
     // Fail closed when Ambient UDP capture needs the per-pod registry but the
-    // node would take the iptables `handle_fallback()` path (#2013). The
-    // `NetnsUdpCaptureManager` producer and disabled `NetnsUdpCleanupManager`
-    // on the mesh proxy poll the per-pod
+    // node cannot run eBPF capture (#2013). The `NetnsUdpCaptureManager` producer
+    // and disabled `NetnsUdpCleanupManager` on the mesh proxy poll the per-pod
     // registry (`node_waypoint_pod_registry_dir`) as its ONLY source of enrolled
     // pods, and that registry is populated exclusively by the eBPF-backed pod
     // watcher (`run_with_backend` → `handle_kube_pod_applied` → `publish_pod_
-    // registry`). `handle_fallback()` only applies host-netns iptables and never
-    // runs the pod watcher, so it would leave the producer polling an empty
-    // directory while enabled capture bypasses authz or disabled cleanup strands
-    // stale fail-closed guards. Host-netns iptables also cannot install pod-netns UDP TPROXY
-    // rules at all (the `addrtype --dst-type LOCAL` direction split is
-    // pod-netns-only; see `handle_fallback`). Refuse startup with an
+    // registry`). Without it the producer would poll an empty directory while
+    // enabled capture bypasses authz or disabled cleanup strands stale
+    // fail-closed guards. `handle_fallback()` refuses startup too, but knows
+    // nothing about the Ambient UDP lifecycle. Refuse startup with an
     // actionable error rather than silently break either lifecycle phase,
     // mirroring `create_backend`'s refusal to no-op when eBPF is unavailable.
     if ambient_udp_registry_requires_ebpf(
@@ -1373,11 +1370,10 @@ pub async fn run(
         }
         anyhow::bail!(
             "Ambient UDP lifecycle cleanup requires the per-pod registry, but this node \
-             cannot run eBPF capture (kernel_release={}, cgroup_v2={}, bpf_fs={}, reason={}), so the \
-             node-agent would fall back to host-netns iptables — which never runs the pod watcher \
-             that publishes the per-pod registry the mesh proxy's UDP capture producer polls, and \
-             cannot install pod-netns UDP TPROXY rules from the host netns. Continuing would leave \
-             pod UDP egress uncaptured and unauthorized (fail-open). Remediation: upgrade this node \
+             cannot run eBPF capture (kernel_release={}, cgroup_v2={}, bpf_fs={}, reason={}), and \
+             only the eBPF pod watcher publishes the per-pod registry the mesh proxy's UDP capture \
+             producer polls. Continuing would leave pod UDP egress uncaptured and unauthorized \
+             (fail-open). Remediation: upgrade this node \
              to kernel >= 5.7 with cgroup v2 + bpffs mounted (use the -ebpf image variant), or \
              disable the Ambient topology on this node. FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
              does not support the Ambient UDP producer or its disabled stale-rule cleanup.",
@@ -10197,19 +10193,17 @@ fn ip6tables_best_effort_wrapped_command_for_table(cmd: &str, table: &str) -> St
     crate::capture::ip6tables_probe_guard(cmd, table)
 }
 
-/// Execute a list of shell commands (iptables/ip6tables setup or cleanup)
-/// sequentially.
+/// Execute a list of shell commands (iptables/ip6tables cleanup) sequentially.
 ///
 /// Each command is run via `sh -c` so that shell operators (`||`, `2>/dev/null`)
-/// are interpreted correctly. Execution stops on the first command failure so
-/// setup never reports success after a partially applied ruleset. Cleanup
-/// commands include their own best-effort `|| true` guards where continuing
+/// are interpreted correctly. Execution stops on the first command failure.
+/// Commands include their own best-effort `|| true` guards where continuing
 /// after an absent chain is safe.
 ///
-/// Only invoked from `handle_fallback`, which is reached only on `node_agent`
-/// mode after kernel-probe failure with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`.
-/// The commands are the fixed, exact deletions from [`cleanup_commands_for_plan`]
-/// and [`udp_pre_setup_teardown_commands`]; no operator input reaches them.
+/// Only invoked through [`remove_stale_fallback_host_rules`], which `run` calls
+/// at startup with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`. The commands are
+/// the fixed, exact deletions from [`cleanup_commands_for_plan`] and
+/// [`udp_pre_setup_teardown_commands`]; no operator input reaches them.
 async fn execute_iptables_commands(
     commands: &[String],
     phase: &'static str,

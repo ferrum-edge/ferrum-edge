@@ -57,7 +57,8 @@ fn docs_do_not_claim_the_fallback_logs_or_installs_udp_capture() {
     }
     for needle in [
         "it logs nothing specific about UDP for this, because it never owns UDP capture in any mode",
-        "refuses to start in fallback rather than leave pod UDP uncaptured",
+        "refuses to start on such a node in every topology",
+        "has its own startup check for this, rather than leave pod UDP uncaptured",
         "an Ambient per-pod producer retry before cleanup",
         "the Ambient per-pod producer runs the same script in each enrolled pod netns",
     ] {
@@ -81,8 +82,8 @@ fn docs_do_not_claim_the_fallback_logs_or_installs_udp_capture() {
 
 #[test]
 fn ambient_fallback_refusal_the_docs_cite_still_exists() {
-    // The docs rely on this refusal for "Ambient refuses fallback rather than
-    // leave pod UDP uncaptured".
+    // The docs rely on this refusal for "has its own startup check for this,
+    // rather than leave pod UDP uncaptured".
     let node_agent = read("src/modes/node_agent.rs");
     assert!(
         node_agent.contains("fn ambient_udp_registry_requires_ebpf("),

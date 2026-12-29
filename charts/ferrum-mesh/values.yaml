@@ -975,8 +975,8 @@ nodeAgent:
     # and never setns()s into a pod network namespace.
     dropCapSysAdmin: true
     # Pod-wide seccomp profile. RuntimeDefault is the containerd default
-    # and permits every syscall the agent needs (bpf, setsockopt, sh -c
-    # iptables fallback, etc.). Override with type: Localhost and
+    # and permits every syscall the agent needs (bpf, setsockopt, execve of
+    # `ip` for the ingress redirect, etc.). Override with type: Localhost and
     # localhostProfile: <path> to load a custom tightened profile (see
     # docs/node_agent_security.md for a template). The whole map is
     # passed through verbatim, so any other fields the Kubernetes API
