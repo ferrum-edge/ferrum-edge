@@ -5544,6 +5544,10 @@ paths:
         `conditional`) and the backup-only `api_specs` /
         `gateway_trust_bundles` / `namespace_registry` sections are
         accepted and ignored so a backup file remains a valid additive import.
+        A backup that holds an `openapi_validator` plugin config together with
+        its proxy is refused with `400`, because a proxy that batch creates
+        never has an attached API spec. Use `POST /restore` for it, or leave
+        the spec's resources out and submit the spec through `POST /api-specs`.
 
         ### Backend support
 
@@ -5757,6 +5761,8 @@ paths:
         included **unredacted** since this is a backup endpoint. Backup
         resources always include `id`s; `POST /restore` requires those ids,
         while `POST /batch` will auto-generate them if a caller strips them.
+        `POST /batch` refuses a backup that holds an `openapi_validator` plugin
+        config together with its proxy; restore accepts it.
 
         The payload carries the namespace-**scoped configuration resources**
         and, on a full (unfiltered) database-backed export of a namespace that
@@ -6054,9 +6060,13 @@ paths:
         Conditional restores (with `If-Match`) commit the complete namespace
         replacement in one atomic transaction without chunked fallback.
 
-        For configurations exceeding the body limit, restore resource types
-        separately using `POST /batch` with partial backup files
-        (generated via `GET /backup?resources=proxies`, etc.).
+        For configurations exceeding the body limit, raise
+        `FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB`. `POST /batch` accepts at most
+        1 MiB per request and ignores `api_specs`. A proxy and its
+        proxy-scoped plugin configs refer to each other, so batch refuses
+        partial backups split by resource type. Requests sent there must each
+        keep a proxy together with the plugin configs and the upstream it
+        references.
       tags: [Backup & Restore]
       parameters:
         - $ref: "#/components/parameters/NamespaceIfMatch"

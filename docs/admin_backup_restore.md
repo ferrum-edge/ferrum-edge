@@ -13,7 +13,7 @@ Both endpoints require JWT authentication. File/DP restore returns `503` (`{"err
 
 ## Backup — `GET /backup`
 
-Returns the entire gateway configuration as a single JSON document that can be passed unchanged to `POST /restore` (full replacement) or `POST /batch` (additive import). Every resource in a backup carries a non-empty `id`. `POST /restore` requires those ids and returns `400` without deleting existing config if any resource omits one; `POST /batch` generates omitted ids, so a backup with ids stripped can still be imported additively.
+Returns the entire gateway configuration as a single JSON document that can be passed unchanged to `POST /restore` (full replacement) or `POST /batch` (additive import). `POST /batch` refuses one kind of backup: see [Additive import and `openapi_validator`](#additive-import-and-openapi_validator). Every resource in a backup carries a non-empty `id`. `POST /restore` requires those ids and returns `400` without deleting existing config if any resource omits one; `POST /batch` generates omitted ids, so a backup with ids stripped can still be imported additively.
 
 ### Key Behaviors
 
@@ -556,7 +556,7 @@ existing configuration is deleted.
 | Very large | 10,000+ proxies, 5,000+ consumers | 15+ MB |
 | Enterprise | 30,000 proxies, 30,000 consumers, 90,000 plugins | ~80 MB |
 
-For deployments exceeding the body limit, use partial backups via `?resources=` and restore with `POST /batch` (additive).
+For deployments exceeding the body limit, raise `FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB`. `POST /batch` is not a substitute for a large restore: it accepts at most 1 MiB per request and ignores the `api_specs` section. Partial backups split with `?resources=` do not help, because a proxy and its proxy-scoped plugin configs refer to each other and batch refuses either one without the other. If you import through batch anyway, split the backup into requests under 1 MiB that each keep a proxy together with the plugin configs and the upstream it references (see [Chunking Strategy](admin_batch_api.md#chunking-strategy)).
 
 ### Memory and Performance
 
@@ -721,6 +721,20 @@ whose `_id` is not `<namespace>:<id>` is reported with its whole `_id`.
 | Use case | Disaster recovery, environment migration | Incremental provisioning |
 | Body size limit | 100 MiB (configurable) | 1 MiB |
 | Response key | `restored` | `created` |
+
+### Additive import and `openapi_validator`
+
+`POST /batch` answers `400`, with nothing applied, to a backup that holds an
+`openapi_validator` plugin config together with its proxy. That plugin needs a
+proxy with an attached API spec, and a proxy that batch creates never has one.
+Importing a spec with `x-ferrum-validate` creates such a plugin config, so one
+validated spec is enough. `POST /restore` is not affected; use it for these
+backups.
+
+For an additive import, leave the spec's proxy, its upstream and its plugin
+configs out of the batch (in a full export they carry the spec's `api_spec_id`)
+and submit the spec document through `POST /api-specs`, which creates them
+again. Do that before you import anything else that refers to the spec's proxy.
 
 ## Backup in File Mode and Data Plane Mode
 
