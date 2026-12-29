@@ -47,7 +47,7 @@ use tracing::debug;
 use crate::plugins::utils::log_sampling::warn_sampled;
 
 use super::utils::ai_message_shapes::{
-    one_or_many, one_or_many_mut, rewrite_tool_output, visit_tool_output,
+    one_or_many, one_or_many_mut, rewrite_tool_output, tool_output_contents, visit_tool_output,
 };
 use super::utils::ai_response_shapes::{
     CONTENT_PART_TEXT_MEMBERS, MessageField, OutputItemField, RecordTextAssembler,
@@ -6643,6 +6643,9 @@ fn collect_block_side_texts<'a>(document: &'a Value, texts: &mut Vec<Cow<'a, str
             // Often a JSON document in a string, like tool input.
             value.each_string(&mut |text| collect_argument_text(text, texts));
         });
+        for content in tool_output_contents(block) {
+            collect_joined_result_parts(content, texts);
+        }
     }
 }
 
@@ -6651,6 +6654,7 @@ fn collect_item_side_texts<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
         // Often a JSON document in a string, like tool input.
         OutputItemField::ToolResult => {
             visit_tool_result_strings(value, &mut |text| collect_argument_text(text, texts));
+            collect_joined_result_parts(value, texts);
         }
         OutputItemField::ToolDefinitions => {
             visit_tool_descriptions(value, &mut |text| texts.push(Cow::Borrowed(text)));
@@ -6662,6 +6666,54 @@ fn collect_item_side_texts<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
         }
         OutputItemField::ToolName | OutputItemField::ToolInput => {}
     });
+}
+
+/// Push each run of adjacent text parts in one list of a tool result as one
+/// text, as the parts of an answer are joined, so that a match across two parts
+/// is found. Redaction cannot rewrite such a match, so the residual re-scan
+/// refuses the response.
+///
+/// The parts are also read one by one, by the callers of this function.
+fn collect_joined_result_parts<'a>(value: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    match value {
+        Value::Array(items) => {
+            let mut runs = Vec::new();
+            push_joined_adjacent_texts(items.iter().map(result_part_text), &mut runs);
+            for run in runs {
+                // A borrowed run is a single part.
+                if let Cow::Owned(joined) = run {
+                    collect_decoded_text(&joined, texts);
+                    texts.push(Cow::Owned(joined));
+                }
+            }
+            for item in items {
+                collect_joined_result_parts(item, texts);
+            }
+        }
+        Value::Object(members) => {
+            for member in members.values() {
+                collect_joined_result_parts(member, texts);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
+    }
+}
+
+/// The text of one text part in a tool result: a part of a text `type`, or the
+/// Bedrock Converse part whose only member is `text`. An entry with other members
+/// and no `type`, such as a file search hit, is a result of its own.
+fn result_part_text(part: &Value) -> Option<&str> {
+    let is_text_part = match part.get("type") {
+        Some(part_type) => matches!(
+            part_type.as_str(),
+            Some("text" | "input_text" | "output_text")
+        ),
+        None => part.as_object().is_some_and(|part| part.len() == 1),
+    };
+    if !is_text_part {
+        return None;
+    }
+    part.get("text").and_then(Value::as_str)
 }
 
 fn collect_part_annotations<'a>(part: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
@@ -6852,6 +6904,11 @@ fn collect_argument_value<'a>(value: Option<&'a Value>, texts: &mut Vec<Cow<'a, 
 
 fn collect_argument_text<'a>(text: &'a str, texts: &mut Vec<Cow<'a, str>>) {
     texts.push(Cow::Borrowed(text));
+    collect_decoded_text(text, texts);
+}
+
+/// Every decoded token of a text that is a JSON document.
+fn collect_decoded_text(text: &str, texts: &mut Vec<Cow<'_, str>>) {
     if let Ok(decoded) = serde_json::from_str::<Value>(text) {
         let mut decoded_texts: Vec<Cow<'_, str>> = Vec::new();
         collect_decoded_json_strings(&decoded, &mut decoded_texts);

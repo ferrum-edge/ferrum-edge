@@ -497,6 +497,18 @@ pub fn visit_tool_output<'a>(
     visit_gemini_code(object, &path, visit);
 }
 
+/// The content of each tool result that [`visit_tool_output`] reads in a block.
+pub fn tool_output_contents(block: &Value) -> impl Iterator<Item = &Value> {
+    let typed = block
+        .as_object()
+        .filter(|object| is_typed_tool_result(object))
+        .and_then(|object| object.get("content"));
+    let wrapped = block
+        .get("toolResult")
+        .and_then(|result| result.get("content"));
+    typed.into_iter().chain(wrapped)
+}
+
 /// Whether the `type` of a block is Anthropic's `tool_result`, or that of the
 /// result of a server-side tool.
 fn is_typed_tool_result(object: &Map<String, Value>) -> bool {
