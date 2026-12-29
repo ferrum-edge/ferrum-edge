@@ -2566,6 +2566,25 @@ impl AiFederation {
         )
     }
 
+    /// Whether the buffered path would call `provider`: the request passes every
+    /// check that an attempt makes before it.
+    fn would_call_provider(
+        provider: &ResolvedProvider,
+        openai_body: &Value,
+        model: &str,
+        request_admission: &RequestAdmission<'_>,
+        multimodal_usage: &MultimodalUsage,
+    ) -> bool {
+        let Ok(tools) = request_admission.for_provider(provider) else {
+            return false;
+        };
+        let resolved_model = Self::resolve_model(provider, model);
+        (!provider_embeds_model_in_url(provider.provider_type)
+            || is_valid_url_model_component(&resolved_model))
+            && validate_multimodal_policy(provider, openai_body, multimodal_usage).is_ok()
+            && translate_request(provider, openai_body, tools, &resolved_model).is_ok()
+    }
+
     /// Resolve the actual model name to send to the provider.
     fn resolve_model(provider: &ResolvedProvider, model: &str) -> String {
         if let Some(mapped) = provider.model_mapping.get(model) {
@@ -8205,7 +8224,6 @@ impl AiFederation {
         // about the request, not a 501 about the provider's streaming shape.
         let mut last_client_rejection: Option<String> = None;
         let mut skipped_open_circuit = false;
-        let mut skipped_accepting_provider = false;
         // A half-open probe RESERVED for a candidate that then turned out to be
         // ineligible. Released before moving on so one ineligible provider
         // cannot hold the circuit's single probe slot for a cooldown window;
@@ -8214,7 +8232,7 @@ impl AiFederation {
         let mut half_open_probe_guard: Option<HalfOpenProbeGuard<'_>> = None;
         let mut selected: Option<(usize, CommittedStreamTarget, CircuitAdmission)> = None;
 
-        for provider_index in matching_providers {
+        for &provider_index in &matching_providers {
             if let Some(guard) = half_open_probe_guard.as_mut() {
                 guard.release();
             }
@@ -8241,7 +8259,6 @@ impl AiFederation {
             // terminal.
             if admission == CircuitAdmission::Open {
                 skipped_open_circuit = true;
-                skipped_accepting_provider |= accepts_request(provider);
                 super::prometheus_metrics::global_registry().record_ai_federation_open_skip();
                 record_circuit_open_skip(ctx, &provider.name);
                 if !self.fallback_enabled {
@@ -8325,8 +8342,15 @@ impl AiFederation {
             ctx.metadata
                 .insert(META_STREAM_ATTEMPTS.to_string(), attempts.to_string());
             // Another provider's refusal is not the answer while a provider
-            // that accepts the request is only unavailable.
-            if skipped_accepting_provider {
+            // that could take the stream is only unavailable. Every provider
+            // was skipped or refused here, and one that refused does so again.
+            if skipped_open_circuit
+                && (last_client_rejection.is_some() || last_ineligibility.is_some())
+                && matching_providers
+                    .iter()
+                    .filter_map(|index| self.providers.get(*index))
+                    .any(accepts_request)
+            {
                 last_client_rejection = None;
                 last_ineligibility = None;
             }
@@ -9469,11 +9493,10 @@ impl Plugin for AiFederation {
         // reuses (issue #7125).
         let multimodal_usage = analyze_multimodal_usage(&openai_body);
         let request_admission = self.admit_request(&openai_body, &model);
-        let accepts_request = |provider: &ResolvedProvider| {
+        let matching_providers = self.find_providers_for_model(&model, |provider| {
             request_admission.for_provider(provider).is_ok()
                 && validate_multimodal_policy(provider, &openai_body, &multimodal_usage).is_ok()
-        };
-        let matching_providers = self.find_providers_for_model(&model, accepts_request);
+        });
         if matching_providers.is_empty() {
             if self.fail_on_no_matching_provider {
                 debug!(
@@ -9553,7 +9576,6 @@ impl Plugin for AiFederation {
         let mut last_failure_result: Option<PluginResult> = None;
         let mut attempted_provider = false;
         let mut skipped_open_circuit = false;
-        let mut skipped_accepting_provider = false;
         // Only a successful return below re-establishes retention eligibility.
         ctx.metadata
             .remove(PROVIDER_RESPONSE_RETAINABLE_METADATA_KEY);
@@ -9578,7 +9600,6 @@ impl Plugin for AiFederation {
             };
             if admission == CircuitAdmission::Open {
                 skipped_open_circuit = true;
-                skipped_accepting_provider |= accepts_request(provider);
                 super::prometheus_metrics::global_registry().record_ai_federation_open_skip();
                 record_circuit_open_skip(ctx, &provider.name);
                 debug!(
@@ -10001,8 +10022,21 @@ impl Plugin for AiFederation {
         }
 
         // Another provider's refusal is not the answer while a provider that
-        // accepts the request is only unavailable.
-        if skipped_accepting_provider {
+        // could take the request is only unavailable. Without an attempt every
+        // provider was skipped or refused, and one that refused does so again.
+        if !attempted_provider
+            && skipped_open_circuit
+            && last_client_rejection.is_some()
+            && matching_providers.iter().any(|provider| {
+                Self::would_call_provider(
+                    provider,
+                    &openai_body,
+                    &model,
+                    &request_admission,
+                    &multimodal_usage,
+                )
+            })
+        {
             last_client_rejection = None;
         }
         if let Some(result) = last_failure_result {

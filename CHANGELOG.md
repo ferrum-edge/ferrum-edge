@@ -95,6 +95,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `functions` / `function_call` is refused with `400` that names the parameter, and so is
   `reasoning_effort` for Gemini. These were dropped without notice. `ai_federation` already
   refuses them.
+- **BREAKING: `ai_federation` refuses a message with a legacy `function_call` for Anthropic, Gemini,
+  Vertex AI, Bedrock and Cohere (issue #8431).** With `fallback_enabled` the next matching provider
+  is tried; otherwise, or if none takes the request, the answer is `400`. Earlier releases dropped
+  the member for the first four and sent it on to Cohere. To find such requests, search your
+  clients for `function_call` in `messages`. Send `tool_calls` instead, or use an OpenAI-compatible
+  provider, which still gets the member.
 - `ai_federation`, `ai_stream_router`: values that cannot change the answer are accepted for
   translated providers: `verbosity: "medium"`, `functions: []`, `function_call: "none"`, strict
   tools with `tool_choice: "none"`, and any `prediction`. `ai_federation` refused them (#8440).
@@ -290,12 +296,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ai_federation`: OpenAI-compatible providers receive content parts such as `file` and `refusal`,
   `custom` tools and calls, `tool_choice` types such as `allowed_tools`, and legacy function
   messages. They were refused with `400`. A provider that cannot translate such a request gets no
-  weighted share of it, and with `fallback_enabled` the next matching provider is tried. This
-  includes a legacy `function_call` beside text in an assistant message, which a translating
-  provider lost without notice (#8431).
-- `ai_federation`: when a provider refuses a request and another provider that accepts its shapes
-  and content is skipped for its open circuit, the client gets `503` (`provider_circuit_open`). It
-  got the refusal, a `400` or, for a stream, a `501` (#8431).
+  weighted share of it, and with `fallback_enabled` the next matching provider is tried (#8431).
+- `ai_federation`: when no provider was called, one refused the request, and one that would accept
+  it (and, for a stream, can stream) was skipped for its open circuit, the client gets `503`
+  (`provider_circuit_open`). It got the refusal, a `400` or, for a stream, a `501` (#8431).
 - `ai_federation`: a `text_only_with_warning` provider drops the same non-text parts from a
   streamed request as from a buffered one. A streamed request with a `file` part was refused
   (#8432).

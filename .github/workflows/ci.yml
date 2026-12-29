@@ -4583,6 +4583,24 @@ jobs:
             echo "::error title=NOTES does not warn about outbound port 0 with an external UDP listener flag::captured TCP connections fail in this combination"
             exit 1
           fi
+          # The proxy needs the tools image for those listeners, whatever the
+          # source of the flag.
+          helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/ambient-daemonset.yaml --set image.tag=1.5.0 \
+            --set-string ambient.env.FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED_FILE=/etc/ferrum/udp-listeners \
+            > "$RUNNER_TEMP/ferrum-helm-results/mesh-udp-file-image.yaml"
+          if ! grep -E 'image: .*:1\.5\.0-ebpf-tools"?$' "$RUNNER_TEMP/ferrum-helm-results/mesh-udp-file-image.yaml"; then
+            echo "::error title=External UDP listener flag without the tools image::the distroless image cannot steer Service traffic"
+            exit 1
+          fi
+          if helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \
+            --show-only templates/ambient-daemonset.yaml \
+            --set-string "image.tag=1.5.0-ebpf@sha256:$(printf '0%.0s' $(seq 64))" \
+            --set-string ambient.env.FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED_FILE=/etc/ferrum/udp-listeners \
+            > /dev/null; then
+            echo "::error title=Distroless pin accepted with an external UDP listener flag::the pin must name -ebpf-tools"
+            exit 1
+          fi
           # The binary ignores an empty external source, so it stops neither the
           # copy nor a warning.
           helm template ferrum "$notes_chart" --namespace ferrum -f "$notes_values" \

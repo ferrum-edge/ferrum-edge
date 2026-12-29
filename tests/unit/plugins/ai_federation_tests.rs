@@ -13064,8 +13064,9 @@ async fn a_shape_the_first_provider_cannot_translate_falls_through_to_openai() {
     assert!(native.received_requests().await.unwrap().is_empty());
 }
 
-/// A refusal must not hide that the provider which accepts the request is only
-/// unavailable, whichever of the two comes first.
+/// A refusal must not hide that a provider which would be called is only
+/// unavailable, whichever of the two comes first. It stands when the unavailable
+/// provider would refuse the request as well.
 #[tokio::test]
 async fn open_circuit_of_the_accepting_provider_outranks_a_refusal() {
     let server = MockServer::start().await;
@@ -13081,38 +13082,51 @@ async fn open_circuit_of_the_accepting_provider_outranks_a_refusal() {
     custom_tool["tools"] = json!([{"type": "custom", "custom": {"name": "run_sql"}}]);
     let mut json_schema = text.clone();
     json_schema["response_format"] = json_schema_response_format();
+    // A valid model name that has no place in the URL path of Gemini.
+    let mut path_model = json_schema.clone();
+    path_model["model"] = json!("gpt-4o/latest");
     let image = multimodal_image_request("gpt-4o");
 
-    for (label, request, openai_mode, status, code) in [
-        (
-            "shape",
-            &custom_tool,
-            "translate",
-            503,
-            "provider_circuit_open",
-        ),
+    let unavailable = (503, "provider_circuit_open");
+    let refused = (400, "provider_translation_failed");
+    for (label, request, backup_type, backup_mode, (status, code)) in [
+        ("shape", &custom_tool, "openai", "translate", unavailable),
         (
             "translation",
             &json_schema,
+            "openai",
             "translate",
-            503,
-            "provider_circuit_open",
+            unavailable,
         ),
-        ("content", &image, "translate", 503, "provider_circuit_open"),
-        // The unavailable provider refuses this one too.
         (
-            "refused by both",
-            &image,
-            "reject",
-            400,
-            "provider_translation_failed",
+            "translation, native backup",
+            &json_schema,
+            "google_gemini",
+            "translate",
+            unavailable,
+        ),
+        ("content", &image, "openai", "translate", unavailable),
+        ("content for both", &image, "openai", "reject", refused),
+        (
+            "translation for both",
+            &json_schema,
+            "anthropic",
+            "translate",
+            refused,
+        ),
+        (
+            "translation and model",
+            &path_model,
+            "google_gemini",
+            "translate",
+            refused,
         ),
     ] {
-        for openai_priority in [1, 3] {
-            let label = format!("{label}, openai priority {openai_priority}");
-            let openai = json!({
-                "priority": openai_priority,
-                "multimodal_mode": openai_mode,
+        for backup_priority in [1, 3] {
+            let label = format!("{label}, backup priority {backup_priority}");
+            let backup = json!({
+                "priority": backup_priority,
+                "multimodal_mode": backup_mode,
                 "circuit_breaker": {
                     "failure_threshold": 1,
                     "cooldown_seconds": 60,
@@ -13122,7 +13136,7 @@ async fn open_circuit_of_the_accepting_provider_outranks_a_refusal() {
             let plugin = ai_federation::AiFederation::new(
                 &json!({"providers": [
                     dialed_provider("native", "anthropic", &server, json!({"priority": 2})),
-                    dialed_provider("openai", "openai", &server, openai)
+                    dialed_provider("backup", backup_type, &server, backup)
                 ]}),
                 create_test_http_client(),
             )

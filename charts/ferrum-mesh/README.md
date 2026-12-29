@@ -109,7 +109,7 @@ it:
 | Workload | Variant the pin must name | Values key |
 |----------|---------------------------|------------|
 | Node agent with `nodeAgent.captureMode: ebpf` (the default), and the CNI uninstall hook | `-ebpf` or `-ebpf-tools` | `nodeAgent.image.tag`, else `image.tag` |
-| Ambient DaemonSet in the `ambient` topology (the default), or with NodeWaypoint UDP/DTLS listeners | `-ebpf-tools` | `image.tag` |
+| Ambient DaemonSet in the `ambient` topology (the default), or with NodeWaypoint UDP/DTLS listeners (also when their flag comes from an external source) | `-ebpf-tools` | `image.tag` |
 | Ambient DaemonSet in the `node_waypoint` topology without those listeners, or in another topology with `ambient.captureMode: ebpf` | `-ebpf` or `-ebpf-tools` | `image.tag` |
 | Injected sidecar with `injector.env.FERRUM_MESH_CAPTURE_MODE: iptables` | `-ebpf-tools` | `injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE`, else `image.tag` |
 
