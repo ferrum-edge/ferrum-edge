@@ -35491,6 +35491,12 @@ components:
                   minLength: 1
                   description: >-
                     Required dotted JSON path for body_json_path targets.
+                    Segments are separated by `.`; a number selects an array
+                    element (from 0) and every other segment is an exact member
+                    name, for example `messages.0.content`. `$`, `*`, brackets,
+                    and escaped dots have no special meaning. A path that
+                    selects an array or object is matched against its compact
+                    JSON.
             - type: object
               additionalProperties: false
               required: [type]

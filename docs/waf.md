@@ -512,6 +512,15 @@ this target, so select the header in the pattern, or skip headers with
 | The start of a value with `regex` | `"pattern": "^server: nginx/1\\.18\\."` |
 | A false positive with `fp_filters` | `"fp_filters": ["^x-powered-by: Express/"]` |
 
+The `path` of a `body_json_path` rule is a list of segments separated by `.`. A
+segment that is a number selects that element of an array, counted from 0. Every
+other segment is an exact, case-sensitive member name. `messages.0.content`
+selects the content of the first message. There is no root symbol, no wildcard,
+no bracket notation, and no escape for a dot inside a member name: a path such
+as `$.messages[*].content` loads without an error, but looks for a member called
+`$`. To cover every element of an array, select the array itself (`messages`);
+it is matched against its compact JSON, as described below.
+
 A `body_json_path` rule parses every reading of the body the WAF inspects: the
 raw bytes (a leading UTF-8 byte-order mark is skipped) and each UTF-16 / UTF-32
 view described under [Decode / normalization](#decode--normalization) above, so a JSON body re-encoded in a
@@ -1002,7 +1011,7 @@ suppresses the hit while an ordinary `<script>…</script>` payload still blocks
 | `name` | string | `id` | Human-readable rule name. |
 | `category` | string | required | Category label, such as `sqli`, `xss`, or `custom`. |
 | `severity` | string | `medium` | `info`, `low`, `medium`, `high`, or `critical`. |
-| `target` | string/object | required | Scan target. Strings cover every target except `body_json_path` (object-only). Object form uses `type`; optional non-empty `names` only for `header_values`/`request_headers`; required non-empty `path` only for `body_json_path`. Aliases `request_headers`, `request_query`, `request_path`, `request_url`, `request_method`, and `request_body` are accepted. |
+| `target` | string/object | required | Scan target. Strings cover every target except `body_json_path` (object-only). Object form uses `type`; optional non-empty `names` only for `header_values`/`request_headers`; required non-empty `path` only for `body_json_path` ([syntax](#rule-targets)). Aliases `request_headers`, `request_query`, `request_path`, `request_url`, `request_method`, and `request_body` are accepted. |
 | `match_kind` | string | `regex` | `regex`, `literal`, `contains`, `equals`, `luhn`, or `cidr`. `literal` is a case-sensitive substring; `contains` is the case-insensitive substring form; `equals` is a case-insensitive full-value match. For folding with `regex`, write `(?i)…` explicitly. |
 | `pattern` | string | `""` | Pattern text. Required except for `luhn` rules. CIDR rules accept an IP or CIDR range. |
 | `action` | string | global default | `enforce`, `monitor`, or `disabled`. |
