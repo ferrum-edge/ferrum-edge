@@ -96,7 +96,6 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 - Multi-authentication mode with first-match consumer identification
 - Multi-credential rotation — consumers can have multiple active credentials of the same type (e.g., two API keys, two JWT secrets) for zero-downtime key rotation, configurable via `FERRUM_MAX_CREDENTIALS_PER_TYPE`
 - Custom plugin database migrations — plugins declare migrations via `plugin_migrations()`, auto-discovered at build time, tracked separately in `_ferrum_plugin_migrations` with per-plugin version scoping. Supports cross-database SQL (PostgreSQL/MySQL/SQLite overrides). MongoDB plugins create their indexes idempotently from their committed background worker instead of SQL migrations
-- MySQL identity-collation startup probe — after core migrations in `database` / `cp` / `migrate`, warns (never refuses startup) when Ferrum identity-bearing columns are not `utf8mb4_0900_bin`, with exact `ALTER TABLE ... CONVERT TO` remediation for upgraded deployments; no-op on PostgreSQL, SQLite, and MongoDB
 
 ### Authentication Plugins
 
@@ -235,7 +234,7 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 - **jemalloc** memory allocator (Linux/macOS) for reduced fragmentation at scale
 - **Exclusive multi-accept** — N parallel accept loops per proxy port on duplicated fds of one exclusive listen socket (auto-detects CPU cores via `FERRUM_ACCEPT_THREADS`). A second process cannot bind the same TCP proxy address/port; `SO_REUSEPORT` is never used for this fan-out
 - Configurable TCP listen backlog (default 2048) for burst absorption
-- Connection limit semaphore (default 100k) with graceful queuing under overload
+- Connection limit (`FERRUM_MAX_CONNECTIONS`, default 100k): connections over the limit are closed immediately, not queued, and the overload manager closes new ones from 95% of the limit by default
 - Server-side HTTP/2 `max_concurrent_streams` (default 1000) to bound per-connection resource usage
 - Configurable tokio worker and blocking thread counts with auto-detection
 - **CPU-scaled DashMap shard counts** for hot pool/cache maps — connection pools (HTTP/H2/gRPC/H3), DNS cache, per-IP request counters, and router prefix/regex caches all size their internal shard arrays to `next_power_of_two(max(64, num_cpus * 16))` (`FERRUM_POOL_SHARD_AMOUNT=0` auto, or operator-set). The DashMap default of `4 * num_cpus` shards starves on writes at high cardinality (1K+ unique pool keys, distinct client IPs); larger shard counts give concurrent inserts/removals enough independent locks to actually parallelise
@@ -249,7 +248,6 @@ Ferrum supports dynamic upstream target discovery through four providers, config
 
 - **Frequency-aware router cache eviction** — Count-Min Sketch tracks access frequency for cached route lookups, with TinyLFU-inspired eviction that samples entries and removes the least frequently accessed. Prevents scanner traffic and one-off paths from evicting hot route entries
 - **RED-style adaptive load shedding** — Random Early Detection probability ramping between pressure and critical thresholds in the overload manager. Instead of a hard cliff from "accept all" to "reject all", drop probability increases smoothly as resource pressure rises, giving the system time to recover gracefully
-- **UDP jitter-based adaptive buffering** — tracks inter-arrival jitter (EWMA) for UDP datagrams per proxy. High jitter (>10ms) indicates lossy/variable real-time traffic and bumps the buffer tier up for a safety margin, improving reliability for VoIP, gaming, and media streams
 - **Cacheability predictor for response caching** — learns which cache keys consistently produce uncacheable responses (no-store, private, non-2xx) and short-circuits cache lookups for those keys, avoiding wasted DashMap reads on the hot path.
 
 ## Bounded In-Memory Caches
@@ -329,7 +327,7 @@ All in-memory caches are bounded to prevent unbounded memory growth under advers
 - API Spec import — submit OpenAPI/Swagger documents to atomically provision proxy + upstream + plugins as a bundle (`POST /api-specs`); see [docs/api_specs.md](docs/api_specs.md)
 - Zero-downtime config reload via DB polling (database/cp modes), CP push over gRPC (dp mode), or SIGHUP (file mode, and mesh mode with a local file/xDS config source). Modes without a SIGHUP reload path log the signal and ignore it
 - Atomic config swap via ArcSwap (no partial config visible to requests)
-- Incremental database polling with indexed `updated_at` queries and full config validation
+- Incremental database polling from a durable, indexed change log, with full config validation
 
 ## Resilience
 
