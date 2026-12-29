@@ -369,15 +369,39 @@ async fn untranslatable_controls_match_on_both_route_kinds() {
             "function": {"name": "lookup", "strict": strict}
         }]})
     };
-    let cases: [(&str, Value, bool); 16] = [
+    let mut disabled_strict_tool = strict_tool(json!(true));
+    disabled_strict_tool["tool_choice"] = json!("none");
+    let mut disabled_mistyped_strict = strict_tool(json!("yes"));
+    disabled_mistyped_strict["tool_choice"] = json!("none");
+    let cases: [(&str, Value, bool); 24] = [
         ("reasoning", json!({"reasoning": {"effort": "high"}}), false),
         ("verbosity", json!({"verbosity": "low"}), false),
         ("audio", json!({"audio": {"voice": "alloy"}}), false),
         (
             "prediction",
             json!({"prediction": {"type": "content", "content": "x"}}),
+            true,
+        ),
+        ("default verbosity", json!({"verbosity": "medium"}), true),
+        ("no functions", json!({"functions": []}), true),
+        ("no function call", json!({"function_call": "none"}), true),
+        (
+            "no functions and no function call",
+            json!({"functions": [], "function_call": "none"}),
+            true,
+        ),
+        (
+            "functions that must not be called",
+            json!({"functions": [{"name": "lookup"}], "function_call": "none"}),
             false,
         ),
+        (
+            "a forced function call",
+            json!({"function_call": {"name": "lookup"}}),
+            false,
+        ),
+        ("disabled strict tool", disabled_strict_tool, true),
+        ("disabled mistyped strict", disabled_mistyped_strict, false),
         (
             "web_search_options",
             json!({"web_search_options": {}}),

@@ -411,16 +411,16 @@ pub(crate) fn openai_sampling_number<'a>(
 // ── Controls without a translation ────────────────────────────────────────
 
 /// Generation-affecting request fields that no translated provider can
-/// represent, whatever their value. `verbosity` and `reasoning` have no native
-/// control that keeps the client's meaning, and the legacy `functions` /
-/// `function_call` pair declares tools the adapters only accept as `tools` /
-/// `tool_choice`. `reasoning_effort` is not listed: the streaming Anthropic
-/// adapter maps it, and every other adapter refuses it for itself.
+/// represent, apart from their [`is_neutral_control`] values. `verbosity` and
+/// `reasoning` have no native control that keeps the client's meaning, and the
+/// legacy `functions` / `function_call` pair declares tools the adapters only
+/// accept as `tools` / `tool_choice`. `reasoning_effort` is not listed: the
+/// streaming Anthropic adapter maps it, and every other adapter refuses it for
+/// itself. Neither is `prediction`, which only makes the same answer faster.
 const UNTRANSLATABLE_FIELDS: &[&str] = &[
     "reasoning",
     "verbosity",
     "audio",
-    "prediction",
     "web_search_options",
     "functions",
     "function_call",
@@ -443,14 +443,25 @@ pub(crate) enum ControlRefusal {
     },
 }
 
-/// Refuse the request controls that no translated provider can represent, so
-/// that a translation built from a fixed field set never drops one silently.
-/// JSON `null` is absent, and `strict: false` and text-only `modalities` ask
-/// for nothing that a translation leaves out.
+/// Whether leaving out this value of an [`UNTRANSLATABLE_FIELDS`] member gives
+/// the same answer: OpenAI's own default, no functions, or no function call.
+fn is_neutral_control(field: &str, value: &Value) -> bool {
+    match field {
+        "verbosity" => value.as_str() == Some("medium"),
+        "functions" => value.as_array().is_some_and(Vec::is_empty),
+        "function_call" => value.as_str() == Some("none"),
+        _ => false,
+    }
+}
+
+/// Refuse the request controls that no translated provider can represent. A
+/// translation is built from a fixed field set and would leave them out. JSON
+/// `null` is absent. `strict: false`, a strict tool that `tool_choice` `none`
+/// keeps from being called, and text-only `modalities` ask for nothing.
 pub(crate) fn refuse_untranslatable_controls(openai_body: &Value) -> Result<(), ControlRefusal> {
     let present = |field: &str| openai_body.get(field).filter(|value| !value.is_null());
     for &param in UNTRANSLATABLE_FIELDS {
-        if present(param).is_some() {
+        if present(param).is_some_and(|value| !is_neutral_control(param, value)) {
             return Err(ControlRefusal::Unrepresentable {
                 param,
                 field: param.to_string(),
@@ -470,6 +481,7 @@ pub(crate) fn refuse_untranslatable_controls(openai_body: &Value) -> Result<(), 
             });
         }
     }
+    let tools_disabled = openai_body.get("tool_choice").and_then(Value::as_str) == Some("none");
     let tools = openai_body.get("tools").and_then(Value::as_array);
     for (index, tool) in tools.into_iter().flatten().enumerate() {
         match tool
@@ -477,6 +489,7 @@ pub(crate) fn refuse_untranslatable_controls(openai_body: &Value) -> Result<(), 
             .and_then(|function| function.get("strict"))
         {
             None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) if tools_disabled => {}
             Some(Value::Bool(true)) => {
                 return Err(ControlRefusal::Unrepresentable {
                     param: "tools",

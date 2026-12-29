@@ -10894,6 +10894,10 @@ fn neutral_generation_controls_are_accepted_by_every_translating_adapter() {
             "logit_bias": {},
             "parallel_tool_calls": true,
             "modalities": ["text"],
+            "verbosity": "medium",
+            "functions": [],
+            "function_call": "none",
+            "prediction": {"type": "content", "content": "Hello"},
             "seed": null,
             "tools": [{
                 "type": "function",

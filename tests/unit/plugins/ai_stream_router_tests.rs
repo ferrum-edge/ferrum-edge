@@ -11487,6 +11487,10 @@ async fn anthropic_maps_parallel_tool_calls_and_refuses_unrepresentable_paramete
     body["logit_bias"] = json!({});
     body["logprobs"] = json!(false);
     body["response_format"] = json!({"type": "text"});
+    body["verbosity"] = json!("medium");
+    body["functions"] = json!([]);
+    body["function_call"] = json!("none");
+    body["prediction"] = json!({"type": "content", "content": "Hello"});
     assert!(translate_anthropic_body(&body).await.is_some());
 
     for (field, value, param) in [
