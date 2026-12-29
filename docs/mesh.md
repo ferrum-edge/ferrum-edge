@@ -4678,6 +4678,7 @@ The container runs `ferrum-edge run` with environment variables:
 - `FERRUM_MESH_CAPTURE_IPV6_ENABLED=true` with `iptables` capture, or `FERRUM_MESH_IP6TABLES_ENABLED=false` when the injector opted out of IPv6 rules
 - `FERRUM_MESH_WORKLOAD_SPIFFE_ID=spiffe://...`
 - CP connection variables forwarded from `FERRUM_DP_CP_GRPC_URLS`, TLS paths, etc.
+- `FERRUM_MESH_CLUSTER_DOMAIN`, when it is set on the injector (needed in a cluster whose DNS domain is not `cluster.local`)
 - `FERRUM_CP_DP_GRPC_JWT_SECRET` via `valueFrom.secretKeyRef` (never plaintext)
 - `FERRUM_MESH_CA_BACKEND=spire_agent` and `FERRUM_MESH_SPIRE_AGENT_SOCKET`, plus a read-only socket volume mount, when a SPIRE Agent socket source is configured (see [Workload Identity And Key Id](#workload-identity-and-key-id))
 - `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, plain or via `valueFrom.secretKeyRef`, when a key id is configured
