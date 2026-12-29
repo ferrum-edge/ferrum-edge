@@ -3547,7 +3547,7 @@ Each `spec.egress[].hosts` entry follows Istio scope-host syntax:
 
 The `host` portion may itself be a single-label DNS wildcard (e.g. `*/*.example.com` admits `api.example.com` but not `example.com` nor `a.b.example.com`). This follows Istio Sidecar and Ferrum mesh DNS proxy semantics; proxy listener host matching uses broader DNS suffix wildcard semantics for Gateway API conformance. `MeshService` entries match their short name, `{name}.{namespace}`, `{name}.{namespace}.svc`, and `{name}.{namespace}.svc.{cluster_domain}` aliases. On the control plane this suffix follows `FERRUM_K8S_CLUSTER_DOMAIN`; in local mesh mode it follows `FERRUM_MESH_CLUSTER_DOMAIN`.
 
-When Kubernetes `spec.egress` is omitted, Istio inherits the namespace-default outbound scope; Ferrum preserves that distinction so an ingress-only workload Sidecar does not override a namespace default. If no namespace default exists, Ferrum falls back to the root-namespace default Sidecar when one is present; otherwise omitted egress is treated as no narrowing. If a namespace-default Sidecar exists — even one with omitted egress — Ferrum does **not** fall through to the root-namespace default. This is an intentional divergence from upstream Istio for partial CP snapshots: the namespace-level object is treated as authoritative for that namespace, and an inheriting namespace default leaves the slice unnarrowed rather than guessing which root defaults the CP omitted. An explicit native/file `egress: []` or `~/*` trims all service config from the slice. When an admitted egress host also sets `spec.egress[].port.number`, Ferrum narrows matching `MeshService` and `ServiceEntry` port lists to the union of admitted ports; `DestinationRule` resources remain host-scoped because they do not carry a resource port list in the slice.
+When Kubernetes `spec.egress` is omitted, Istio inherits the namespace-default outbound scope; Ferrum preserves that distinction so an ingress-only workload Sidecar does not override a namespace default. If no namespace default exists, Ferrum falls back to the root-namespace default Sidecar when one is present; otherwise omitted egress is treated as no narrowing. A namespace default that omits `spec.egress` too passes on to the root-namespace default in the same way. On a native, file or embedded `sidecars[]` entry an omitted `egress` means the same as `egress: []`: it trims all service config from the slice, as `~/*` does. Set `egress_inherits_defaults: true` there to inherit (see [Omitted blocks on a native Sidecar](#omitted-blocks-on-a-native-sidecar)). When an admitted egress host also sets `spec.egress[].port.number`, Ferrum narrows matching `MeshService` and `ServiceEntry` port lists to the union of admitted ports; `DestinationRule` resources remain host-scoped because they do not carry a resource port list in the slice.
 
 When multiple `Sidecar` resources apply at the same scope tier (two namespace-defaults, two root-namespace defaults, or two workload-scoped Sidecars both matching the same workload), the resolver picks the ASCII-smallest `name` as the deterministic tiebreak so reconciles are stable across pods and restarts.
 
@@ -3808,6 +3808,35 @@ The resolved listeners that ride the slice are **re-validated before dialing**: 
 
 The carrier's `protocol` field has **no compatibility default**: an omitted `protocol` decodes to `Unknown` and is therefore inert on both lanes, exactly like an explicit `udp`/`unknown`. For Unix backends, the carried HTTP protocol must also agree with the h2c marker derived at resolution. A carrier that cannot consistently say what a listener speaks never gets one — it must not silently become a live listener on the declared port.
 
+#### Omitted blocks on a native Sidecar
+
+A native, file or embedded `sidecars[]` entry cannot tell an omitted list from an
+empty one, so two flags carry what the Kubernetes translator records by itself:
+
+| Block omitted in the native entry | Effect with `FERRUM_MESH_SIDECAR_ENFORCED=true` | Flag |
+|---|---|---|
+| `egress` | Block all egress config, like `egress: []` | `egress_inherits_defaults: true` inherits the namespace or root default, as an omitted Kubernetes `spec.egress` does |
+| `ingress` | Keep the default service-port listeners | `ingress_declared: true` declares an empty `ingress: []` |
+
+`egress_inherits_defaults: true` ignores the entry's own `egress` list, so use it
+only without one. An ingress-only Sidecar therefore needs it:
+
+```yaml
+mesh:
+  sidecars:
+    - name: api-ingress
+      namespace: ferrum
+      workload_selector:
+        namespace: ferrum
+        labels:
+          app: api
+      egress_inherits_defaults: true
+      ingress:
+        - port: 9080
+          protocol: http
+          default_endpoint: "127.0.0.1:8080"
+```
+
 ### Supported and deferred `defaultEndpoint` forms
 
 `defaultEndpoint` is resolved fail-closed; an entry that does not map cleanly onto a loopback `host:port` HTTP route or an admissible Unix-domain stream socket is **not** materialized and is reported in the `Sidecar` `status.ferrum.translation.deferred_fields` (the resource is still accepted):
@@ -3906,7 +3935,7 @@ A manual criterion harness for dial-versus-pool lives at `tests/performance/mesh
 
 The resolved listeners ride the slice as `local_ingress_listeners` (computed CP-side, since raw `MeshSidecar` records do not ride the slice — only the resolved view does, mirroring `local_inbound_services`). On xDS they ride a dedicated ECDS carrier (`LocalIngressListenersCarrier`); the fail-closed "ingress was declared" marker rides its own carrier (`SidecarIngressDeclaredCarrier`) so an all-unsupported `ingress[]` still suppresses the default routes on the DP even with an empty listener list. On the native and `FERRUM_MESH_CONFIG_PROTOCOL=file` sources the same `MeshSlice::from_gateway_config` builder resolves them, so an xDS-built slice stays functionally equivalent to a native-built one.
 
-Ingress resolution is **decoupled from egress-scope inheritance**: a Sidecar that declares only `ingress[]` usually omits `spec.egress` (so it inherits the egress default), and when no namespace/root default exists no egress scope applies — but the ingress listeners still resolve, and the local-inbound service view that anchors their host identity is resolved independently of whether an egress scope was applied. An ingress-only workload Sidecar therefore models its listeners correctly instead of falling back to default inbound routing.
+Ingress resolution is **decoupled from egress-scope inheritance**: a Kubernetes Sidecar that declares only `ingress[]` usually omits `spec.egress` (so it inherits the egress default; a native entry needs `egress_inherits_defaults: true` for that, see [Omitted blocks on a native Sidecar](#omitted-blocks-on-a-native-sidecar)), and when no namespace/root default exists no egress scope applies — but the ingress listeners still resolve, and the local-inbound service view that anchors their host identity is resolved independently of whether an egress scope was applied. An ingress-only workload Sidecar therefore models its listeners correctly instead of falling back to default inbound routing.
 
 ## Config Drift Introspection
 

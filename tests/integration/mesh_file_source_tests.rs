@@ -53,6 +53,58 @@ mesh:
         - spiffe_id: spiffe://cluster.local/ns/ferrum/sa/api
 "#;
 
+/// The native `mesh` examples in `docs/mesh.md` must load the way
+/// `FERRUM_MESH_FILE_CONFIG_PATH` reads them.
+mod documented_examples {
+    use super::{request_for_namespace, write_temp};
+
+    use ferrum_edge::modes::mesh::config::MeshConfig;
+    use ferrum_edge::modes::mesh::config_consumer::file_source::{
+        load_mesh_slice_from_file, read_mesh_config_document,
+    };
+
+    /// Loads every `yaml` block of one section, up to the next heading.
+    fn load_section(heading: &str) -> Vec<MeshConfig> {
+        let docs = include_str!("../../docs/mesh.md");
+        let mut lines = docs.lines().skip_while(|line| *line != heading).skip(1);
+        let mut documents = Vec::new();
+        while let Some(line) = lines.next() {
+            if line.starts_with('#') {
+                break;
+            }
+            if line != "```yaml" {
+                continue;
+            }
+            let example = lines
+                .by_ref()
+                .take_while(|line| *line != "```")
+                .collect::<Vec<_>>()
+                .join("\n");
+            let path = write_temp("yaml", &example);
+            load_mesh_slice_from_file(&path, request_for_namespace("ferrum"))
+                .unwrap_or_else(|error| panic!("{heading}: {error:#}\n{example}"));
+            documents.push(*read_mesh_config_document(&path).expect("example parses"));
+        }
+        documents
+    }
+
+    #[test]
+    fn ingress_only_sidecar_inherits_egress() {
+        let documents = load_section("#### Omitted blocks on a native Sidecar");
+        assert_eq!(documents.len(), 1);
+        let sidecar = &documents[0].sidecars[0];
+        assert!(sidecar.egress.is_empty());
+        assert!(
+            sidecar.egress_inherits_defaults,
+            "an ingress-only native Sidecar without the flag blocks all egress"
+        );
+        let listener = sidecar.ingress[0]
+            .resolve()
+            .expect("documented listener is routable");
+        assert_eq!((listener.port, listener.endpoint_port), (9080, 8080));
+    }
+}
+
 #[test]
 fn loads_yaml_mesh_document_and_builds_slice() {
     let path = write_temp("yaml", VALID_MESH_YAML);
