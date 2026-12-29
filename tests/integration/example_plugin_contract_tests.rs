@@ -242,12 +242,13 @@ fn shipped_example_plugins_declare_never_response_body_production() {
 }
 
 /// An author copies one example, not the whole guide, so each example has to
-/// carry the declaration itself: the gateway refuses every buffered response on
-/// a route with an undeclared custom plugin.
+/// carry the declaration itself: the gateway refuses ordinary buffered responses
+/// on a route with an undeclared custom plugin.
 #[test]
 fn guide_example_plugins_each_declare_never_response_body_production() {
     for (guide_name, guide) in [
         ("CUSTOM_PLUGINS.md", CUSTOM_PLUGIN_GUIDE),
+        ("docs/plugin_execution_order.md", EXECUTION_ORDER_GUIDE),
         ("docs/response_body_streaming.md", RESPONSE_STREAMING_GUIDE),
     ] {
         let mut examples = 0;

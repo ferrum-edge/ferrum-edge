@@ -2208,6 +2208,11 @@ impl Plugin for MyPlugin {
         ALL_PROTOCOLS  // Example: this plugin works with all protocols
     }
 
+    // Required for a custom plugin that never replaces a response body
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     // If your plugin makes outbound HTTP calls to a configured endpoint,
     // override warmup_hostnames() so the endpoint is pre-resolved at startup
     // via the gateway's shared DNS cache:
@@ -2217,7 +2222,7 @@ impl Plugin for MyPlugin {
 }
 ```
 
-A custom plugin that never replaces a response body must also return `ResponseBodyProduction::Never` from `response_body_production()`. Without it, the gateway refuses every buffered response on the route with a `503`. See [Streaming-safe response plugins](../CUSTOM_PLUGINS.md#streaming-safe-response-plugins).
+A custom plugin that never replaces a response body must also return `ResponseBodyProduction::Never` from `response_body_production()`. Without it, the gateway refuses ordinary buffered responses on the route. See [Streaming-safe response plugins](../CUSTOM_PLUGINS.md#streaming-safe-response-plugins).
 
 ### Response Body Buffering
 
@@ -2239,6 +2244,11 @@ impl Plugin for MyBodyPlugin {
         ctx.method == "POST"
             && ctx.headers.get("content-type")
                 .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"))
+    }
+
+    // Inspection only: this plugin never replaces the body
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
     }
 }
 ```

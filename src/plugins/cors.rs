@@ -1643,7 +1643,7 @@ impl Plugin for CorsFinalizer {
     /// Cache-internal header-policy sentinel: never replaces a response body.
     /// Declare `Never` explicitly — the internal name is absent from the public
     /// built-in inventory, so the trait default would resolve to `Undeclared`
-    /// and the shared producer gate would refuse every buffered response
+    /// and the shared producer gate would refuse ordinary buffered responses
     /// (GHSA-pwcm-6rh8-f2gh).
     fn response_body_production(&self) -> super::ResponseBodyProduction {
         super::ResponseBodyProduction::Never
