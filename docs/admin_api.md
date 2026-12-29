@@ -1732,6 +1732,9 @@ The one exception is `labels`: an omitted key keeps the stored labels, and
 `"labels": {}` clears them (see
 [Resource labels](#resource-labels-and-application-attribution)).
 
+A `PUT` that repairs a stored upstream or consumer which can no longer be decoded
+does not keep omitted `labels`. Send them explicitly in that case.
+
 A secret that the caller's own read masks is **not** an exception: a `PUT` that
 omits the field clears the stored secret. Only sending the placeholder back is
 refused, as described next.
@@ -3978,9 +3981,9 @@ map of strings, for example:
 Labels appear on GET/list, backup/restore, file configuration, and CP/DP
 configuration, and survive namespace renames. Empty maps are omitted from
 responses. A resource PUT without
-`labels` preserves the current map; a supplied map replaces it, and `{}` clears
-it. At most 64 labels are allowed, with nonblank keys up to 128 UTF-8 bytes and
-values up to 512 bytes; neither may contain control characters.
+`labels` preserves the current map if the stored resource can be decoded; a
+supplied map replaces it, and `{}` clears it. At most 64 labels are allowed,
+with nonblank keys up to 128 UTF-8 bytes and values up to 512 bytes; neither may contain control characters.
 
 Provisioning clients can send `X-Ferrum-Provisioned-By: ferrum-foundry`.
 CRUD creates, batch creates, and non-spec-owned restore rows fill an absent

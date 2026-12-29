@@ -8019,10 +8019,10 @@ paths:
         Replaces the upstream with the given body. The `id` field in the body is
         ignored — the path parameter is authoritative. This is a full replace:
         any field the body omits is reset to its schema default. The one
-        exception is `labels`: an omitted key preserves the stored labels, and
-        `"labels": {}` clears them. `targets` is
-        required by the schema, so a body that omits it is rejected with `400`
-        rather than silently emptying the target list.
+        exception is `labels`: an omitted key preserves the stored labels if the
+        stored resource can be decoded, and `"labels": {}` clears them.
+        `targets` is required by the schema, so a body that omits it is rejected
+        with `400` rather than silently emptying the target list.
 
         **Masked secrets.** An `operator` read returns
         `service_discovery.consul.token` as `[REDACTED]`. A `PUT` (or
