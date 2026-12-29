@@ -156,7 +156,7 @@
       "gridPos": {"h": 6, "w": 6, "x": 6, "y": 10},
       "targets": [
         {
-          "expr": "count(ferrum_mesh_cert_expiry_seconds{source=~\"$source\"} < 1200)",
+          "expr": "sum(ferrum_mesh_cert_expiry_seconds{source=~\"$source\"} < bool 1200)",
           "legendFormat": "expiring",
           "refId": "A"
         }
@@ -191,7 +191,7 @@
       "gridPos": {"h": 6, "w": 6, "x": 12, "y": 10},
       "targets": [
         {
-          "expr": "count(ferrum_mesh_cert_expiry_seconds{source=~\"$source\"} < 600)",
+          "expr": "sum(ferrum_mesh_cert_expiry_seconds{source=~\"$source\"} < bool 600)",
           "legendFormat": "expiring",
           "refId": "A"
         }

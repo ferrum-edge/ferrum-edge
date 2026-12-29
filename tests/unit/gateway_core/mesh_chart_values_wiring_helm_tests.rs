@@ -790,11 +790,11 @@ fn svid_expiry_alert_defaults_fit_one_hour_svids() {
         assert!(
             queries.contains(
                 &format!(
-                    "count(ferrum_mesh_cert_expiry_seconds{{source=~\"$source\"}} < {seconds})"
+                    "sum(ferrum_mesh_cert_expiry_seconds{{source=~\"$source\"}} < bool {seconds})"
                 )
                 .as_str()
             ),
-            "certificate-posture must count the SVIDs below {seconds}s"
+            "certificate-posture must count the SVIDs below {seconds}s, and show 0 for none"
         );
     }
     let remaining: Vec<&serde_json::Value> = panels

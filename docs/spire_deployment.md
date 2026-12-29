@@ -878,11 +878,20 @@ that includes the identity / federation alerts when `observability.enabled=true`
 | `FerrumMeshFederationPollFailures` | warning | `sum by (trust_domain) (increase(ferrum_mesh_federation_poll_failures_total[10m])) > 0` |
 
 The two expiry thresholds are sized for 1-hour SVIDs. An SVID is replaced at
-about half its lifetime, so a healthy 1-hour SVID stays above about 1800
-seconds. If you use another lifetime, set `certExpiringSeconds` below half of it
-and above `svidExpiringCriticalSeconds`: about a third of the lifetime for the
-warning and a sixth for the critical alert keeps the default proportions. A
-threshold above half the lifetime fires all the time on a healthy mesh. The
+about half its lifetime, so keep both thresholds clearly below half of yours. The
+warning must also hold for 5 minutes and the critical alert for 2 minutes, so
+each alert fires with that much less than its threshold left, and a threshold
+must be longer than its hold time:
+
+| SVID lifetime | `certExpiringSeconds` | `svidExpiringCriticalSeconds` | Time left when they fire |
+|---|---|---|---|
+| 15 minutes | 400 | 180 | 100 s, 60 s |
+| 1 hour (default) | 1200 | 600 | 15 min, 8 min |
+| 24 hours | 28800 | 14400 | about 8 h, about 4 h |
+
+With longer-lived SVIDs the defaults still warn only 15 minutes before expiry, so
+raise them. For SVIDs that live 10 minutes or less, no warning threshold
+satisfies both conditions; rely on the critical alert. The
 `certificate-posture.json` dashboard has the default values in its panels; edit
 them to match.
 

@@ -755,14 +755,13 @@ observability:
   alerts:
     enabled: true
     # Warning alert when an SVID has had less than this long until expiry for 5
-    # minutes. SPIRE and Ferrum's internal CA replace an SVID at about half its
-    # lifetime, so a healthy 1h SVID stays above about 1800s. Default 1200s (20m)
-    # is below that point and above svidExpiringCriticalSeconds. Scale both to
-    # your SVID lifetime: a value above half the lifetime fires all the time.
+    # minutes, so the default 1200s (20m) fires with about 15 minutes left. SPIRE
+    # and Ferrum's internal CA replace an SVID at about half its lifetime, so both
+    # defaults fit 1h SVIDs. For other lifetimes see "Alerting reference" in
+    # docs/spire_deployment.md.
     certExpiringSeconds: 1200
-    # Critical alert when an SVID has less than this long until expiry.
-    # Default 600s (10m) is comfortably below the half-life rotation point for
-    # SPIRE's default 1h workload SVID TTL.
+    # Critical alert when an SVID has had less than this long until expiry for 2
+    # minutes, so the default 600s (10m) fires with about 8 minutes left.
     svidExpiringCriticalSeconds: 600
     # Warning alert when a data plane has installed no mesh slice for this long,
     # for 10 minutes. The control plane does not resend an unchanged slice, so on
