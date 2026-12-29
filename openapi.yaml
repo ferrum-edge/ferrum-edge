@@ -24384,6 +24384,8 @@ components:
             `[A-Za-z_][A-Za-z0-9_.-]*` (max 64 ASCII bytes) and cannot
             override reserved runtime tags or effective schema-renamed runtime
             keys (enforced at construction).
+            A value longer than 64 bytes after sanitization is accepted and cut
+            at 64 bytes.
             Encoded global_tags (+ authoritative namespace) are capped at
             400 bytes.
         flush_interval_ms:
