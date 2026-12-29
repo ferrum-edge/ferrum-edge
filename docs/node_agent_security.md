@@ -628,8 +628,10 @@ profile ferrum-node-agent /app/ferrum-edge {
 
   # Kernel/version probes, host routes and host interfaces for veth resolution
   /proc/sys/kernel/osrelease r,
-  /proc/net/route r,
-  /proc/net/ipv6_route r,
+  /proc/sys/kernel/random/boot_id r,
+  # (/proc/net links to /proc/<pid>/net, and AppArmor matches the resolved path)
+  /proc/@{pid}/net/route r,
+  /proc/@{pid}/net/ipv6_route r,
   /sys/class/net/ r,
   /sys/class/net/** r,
   /sys/devices/**/net/** r,
@@ -637,14 +639,8 @@ profile ferrum-node-agent /app/ferrum-edge {
   # tmpfs for tracing scratch
   /tmp/** rw,
 
-  # Ingress-redirect policy route (ip) and iptables fallback
-  /usr/sbin/ip Px,
-  /usr/sbin/iptables Px,
-  /usr/sbin/ip6tables Px,
-  /usr/sbin/iptables-* Px,
-  /usr/sbin/ip6tables-* Px,
-  /bin/sh Px,
-  /usr/bin/sh Px,
+  # Ingress-redirect policy route: ip runs under this same profile
+  /usr/{bin,sbin}/ip mrix,
 
   # Network + BPF capabilities are still enforced by the kernel cap set
   capability bpf,
@@ -657,6 +653,14 @@ profile ferrum-node-agent /app/ferrum-edge {
   capability sys_ptrace,
 }
 ```
+
+`ip` inherits this profile (`ix`), so it needs no profile of its own. With
+`nodeAgent.ingressRedirectIfaces` set, the agent refuses to start when it cannot
+run `ip`, so test the profile with the redirect enabled before you enforce it.
+The profile allows no shell and no iptables: only the stale-rule removal of the
+deprecated `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` runs them. Under this
+profile that removal fails with a warning, so finish it before you load the
+profile.
 
 Adapt this profile to the selected topology and configured paths. When the
 node agent publishes the pod registry for NodeWaypoint or Ambient topology,
