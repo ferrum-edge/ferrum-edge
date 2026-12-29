@@ -274,7 +274,7 @@ const MAX_STREAM_WINDOW_BYTES: u64 = 1024 * 1024;
 /// Default cap for windows that close at a text boundary. It only has to be
 /// large enough for one event, which counts three times.
 const DEFAULT_STREAM_WINDOW_BYTES: u64 = 64 * 1024;
-/// Default for `window: bytes`, where the cap is the size of every window.
+/// Default for `window: bytes`, where the cap alone closes a window.
 const DEFAULT_BYTE_WINDOW_BYTES: u64 = 4 * 1024;
 const MAX_STREAM_INSPECTIONS: u64 = 10_000;
 

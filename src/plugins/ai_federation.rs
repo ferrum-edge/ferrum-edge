@@ -3221,8 +3221,8 @@ fn provider_function<'a>(
 
 /// Check the calls of an OpenAI-compatible message and return the finish reason
 /// that announces them, or `None` for a message without calls. The message is
-/// relayed as it is, so only the call types whose text the response policies
-/// read are accepted.
+/// relayed as it is, so only the call types whose text `ai_response_guard` and
+/// `ai_semantic_firewall` read are accepted.
 fn openai_call_finish_reason(
     message: &serde_json::Map<String, Value>,
     choice_index: usize,
