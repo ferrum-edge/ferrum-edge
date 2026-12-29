@@ -407,7 +407,7 @@ means, so the pool keeps it as a typed `H3BackendStreamTerminated` and
 
 ### Interim (1xx) backend responses (issue #7828)
 
-An HTTP/3 backend may send any number of interim responses (`103 Early Hints`, `100 Continue`, `102 Processing`) before its final response (RFC 9114 §4.1). Every native-H3 response read (buffered, streaming, H1/H2-frontend streaming upload, native gRPC drain-then-read and full-duplex) skips them and returns the final response; they are not forwarded to the client, as on the HTTP/1.1 and HTTP/2 backend paths. The response-header wait (`backend_read_timeout_ms`, or the full-duplex gRPC dispatch deadline) covers the interim responses too: a backend that keeps sending `1xx` does not extend it.
+An HTTP/3 backend may send interim responses (`103 Early Hints`, `100 Continue`, `102 Processing`) before its final response (RFC 9114 §4.1). The gateway accepts at most 32 per response; one more fails the request as a backend failure. Every native-H3 response read (buffered, streaming, H1/H2-frontend streaming upload, native gRPC drain-then-read and full-duplex) skips them and returns the final response; they are not forwarded to the client, as on the HTTP/1.1 and HTTP/2 backend paths. The response-header wait (`backend_read_timeout_ms`, or the full-duplex gRPC dispatch deadline) covers the interim responses too: a backend that keeps sending `1xx` does not extend it.
 
 ### Graceful close handling at recv_response
 
