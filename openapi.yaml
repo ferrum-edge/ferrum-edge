@@ -8844,7 +8844,8 @@ paths:
             type: string
           description: |
             Exact tag membership filter. Returns only specs whose `tags` array
-            contains this tag name.
+            contains this tag name. That array holds at most 64 names per spec,
+            so a tag dropped from it does not match.
         - name: sort_by
           in: query
           required: false
@@ -47070,10 +47071,10 @@ components:
           description: Format in which the spec was submitted and is stored
         title:
           type: [string, "null"]
-          description: "`info.title` from the spec document, if present"
+          description: "`info.title` from the spec document, if present; truncated to 1024 bytes"
         info_version:
           type: [string, "null"]
-          description: "`info.version` from the spec document, if present"
+          description: "`info.version` from the spec document, if present; truncated to 256 bytes"
         description:
           type: [string, "null"]
           description: |
@@ -47081,25 +47082,26 @@ components:
             UTF-8 character boundary if necessary.
         contact_name:
           type: [string, "null"]
-          description: "`info.contact.name` from the spec, if present"
+          description: "`info.contact.name` from the spec, if present; truncated to 256 bytes"
         contact_email:
           type: [string, "null"]
-          description: "`info.contact.email` from the spec, if present"
+          description: "`info.contact.email` from the spec, if present; truncated to 320 bytes"
         license_name:
           type: [string, "null"]
-          description: "`info.license.name` from the spec, if present"
+          description: "`info.license.name` from the spec, if present; truncated to 256 bytes"
         license_identifier:
           type: [string, "null"]
           description: |
             `info.license.identifier` (OpenAPI 3.1+) or `info.license.url`
-            fallback, if present.
+            fallback, if present; truncated to 128 bytes.
         tags:
           type: array
           items:
             type: string
           description: |
-            Top-level `tags[].name` entries from the spec, de-duplicated and
-            sorted alphabetically. Empty array when no tags are defined.
+            Top-level `tags[].name` entries from the spec, each truncated to
+            128 bytes, de-duplicated and sorted alphabetically. Only the first
+            64 are kept. Empty array when no tags are defined.
         server_urls:
           type: array
           items:
@@ -47107,6 +47109,7 @@ components:
           description: |
             Server URLs: `servers[].url` for OpenAPI 3.x; for Swagger 2.0,
             constructed as `{scheme}://{host}{basePath}` for each scheme.
+            Each is truncated to 2048 bytes, and only the first 32 are kept.
             Empty array when no server information is present.
         operation_count:
           type: integer

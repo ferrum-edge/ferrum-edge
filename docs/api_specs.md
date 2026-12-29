@@ -326,15 +326,15 @@ x-ferrum-external-refs:
 | `content_encoding` | string | Always `"gzip"` |
 | `content_hash` | string | Lowercase SHA-256 hex of the uncompressed bytes |
 | `uncompressed_size` | int64 | Byte count before compression |
-| `title` | string? | `info.title` from the spec, if present |
-| `info_version` | string? | `info.version` from the spec, if present |
+| `title` | string? | `info.title` from the spec, if present; truncated to 1024 bytes |
+| `info_version` | string? | `info.version` from the spec, if present; truncated to 256 bytes |
 | `description` | string? | `info.description`, truncated to 4096 bytes at a UTF-8 boundary |
-| `contact_name` | string? | `info.contact.name` from the spec |
-| `contact_email` | string? | `info.contact.email` from the spec |
-| `license_name` | string? | `info.license.name` from the spec |
-| `license_identifier` | string? | `info.license.identifier` (3.1+) or `info.license.url` fallback |
-| `tags` | string[] | Top-level `tags[].name` entries, de-duplicated and sorted (3.x and 2.0) |
-| `server_urls` | string[] | `servers[].url` for 3.x; `{scheme}://{host}{basePath}` for 2.0 |
+| `contact_name` | string? | `info.contact.name` from the spec, truncated to 256 bytes |
+| `contact_email` | string? | `info.contact.email` from the spec, truncated to 320 bytes |
+| `license_name` | string? | `info.license.name` from the spec, truncated to 256 bytes |
+| `license_identifier` | string? | `info.license.identifier` (3.1+) or `info.license.url` fallback, truncated to 128 bytes |
+| `tags` | string[] | Top-level `tags[].name` entries, de-duplicated and sorted (3.x and 2.0); each truncated to 128 bytes, and only the first 64 after sorting are kept |
+| `server_urls` | string[] | `servers[].url` for 3.x; `{scheme}://{host}{basePath}` for 2.0; each truncated to 2048 bytes, and only the first 32 are kept |
 | `operation_count` | uint32 | HTTP method keys summed across all `paths.*` entries |
 | `resource_hash` | string | SHA-256 hex of the serialised bundle (internal; not returned in list) |
 | `external_ref_snapshot` | bytes? | gzip JSON snapshot of admitted external documents (private storage/backup only; never returned by list) |
@@ -454,6 +454,8 @@ db.proxies.updateMany(
 
 At submit time, the gateway extracts the following fields from the spec document and stores them as indexed columns on the `api_specs` row. They appear in every `GET /api-specs` list item and can be used as search filters.
 
+These columns have size limits, listed in the [storage model](#storage-model). A longer value is cut at a UTF-8 character boundary and extra tags or server URLs are dropped, without an error or a warning in the response. The stored document is always complete.
+
 | Field | Source | Notes |
 |---|---|---|
 | `description` | `info.description` | Truncated to 4096 bytes at a UTF-8 char boundary |
@@ -492,7 +494,7 @@ It supports the following query parameters in addition to `limit` and `offset`:
 | `spec_version` | string | Prefix match (e.g. `3.1` matches `3.1.0`, `3.1.1`) |
 | `title_contains` | string | Case-insensitive substring on `title` |
 | `updated_since` | ISO-8601 | `updated_at >= ?` (e.g. `2026-04-01T00:00:00Z`) |
-| `has_tag` | string | Exact tag name membership |
+| `has_tag` | string | Exact tag name membership in the stored `tags`: the first 64 names after sorting, each at most 128 bytes |
 | `sort_by` | enum | `updated_at` (default), `title`, `operation_count`, `created_at` |
 | `order` | enum | `desc` (default), `asc` |
 
