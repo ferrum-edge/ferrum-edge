@@ -41248,8 +41248,8 @@ components:
           description: >-
             Tokens pre-reserved for each recognized image, audio, video, or
             file item (the items whose binary payload the prompt estimate
-            excludes). 0 reserves nothing for media; reconciliation still
-            charges the provider-reported usage.
+            excludes, and items that name a stored file). 0 reserves nothing
+            for media; reconciliation still charges the provider-reported usage.
         sync_mode:
           type: string
           pattern: "^([lL][oO][cC][aA][lL]|[rR][eE][dD][iI][sS])$"

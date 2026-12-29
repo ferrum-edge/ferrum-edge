@@ -10965,7 +10965,7 @@ async fn a_batch_classified_in_the_final_hook_reserves_its_estimate() {
 
 /// Request bodies that carry `payload` as an image or file outside a direct
 /// content part, with the number of media items each one has.
-fn media_outside_direct_parts(payload: &str) -> [(&'static str, serde_json::Value, u64); 7] {
+fn media_outside_direct_parts(payload: &str) -> [(&'static str, serde_json::Value, u64); 8] {
     let data_url = format!("data:image/png;base64,{payload}");
     let anthropic_image = json!({
         "type": "image",
@@ -11014,6 +11014,15 @@ fn media_outside_direct_parts(payload: &str) -> [(&'static str, serde_json::Valu
             "Responses function_call_output",
             json!({"model": "m", "input": [{
                 "type": "function_call_output",
+                "call_id": "c1",
+                "output": [{"type": "input_image", "image_url": data_url}]
+            }]}),
+            1,
+        ),
+        (
+            "Responses custom_tool_call_output",
+            json!({"model": "m", "input": [{
+                "type": "custom_tool_call_output",
                 "call_id": "c1",
                 "output": [{"type": "input_image", "image_url": data_url}]
             }]}),
@@ -11088,6 +11097,136 @@ async fn text_in_media_places_is_counted() {
     .unwrap();
     let reserved = admitted_reservation(&plugin, &converse_text).await;
     assert!((1300..50_000).contains(&reserved), "{reserved}");
+}
+
+/// A tool result admits only the media of its own provider, and only in its own
+/// item. Anywhere else the payload is text.
+#[tokio::test]
+async fn media_in_a_wrong_parent_or_family_is_counted_as_text() {
+    let payload = "A".repeat(8_000);
+    let data_url = format!("data:image/png;base64,{payload}");
+    let input_image = json!({"type": "input_image", "image_url": data_url});
+    let screenshot = json!({"type": "computer_screenshot", "image_url": data_url});
+    let openai_image = json!({"type": "image_url", "image_url": {"url": data_url}});
+    let anthropic_image = json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": payload}
+    });
+    let converse_image = json!({"image": {"format": "png", "source": {"bytes": payload}}});
+    let input = |item: serde_json::Value| json!({"model": "m", "input": [item]});
+    let tool_result = |part: &serde_json::Value| {
+        json!({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [part]}
+        ]}]})
+    };
+    let converse_result = |part: &serde_json::Value| {
+        json!({"modelId": "m", "messages": [{"role": "user", "content": [
+            {"toolResult": {"toolUseId": "t1", "content": [part]}}
+        ]}]})
+    };
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 100_000,
+            "window_seconds": 60,
+            "count_mode": "prompt_tokens",
+            "limit_by": "ip",
+            "media_token_estimate": 50_000
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    for (label, body) in [
+        (
+            "output of a message",
+            input(json!({"type": "message", "role": "user", "content": "hi",
+                "output": [input_image]})),
+        ),
+        (
+            "output of an untyped item",
+            input(json!({"role": "user", "content": "hi", "output": [input_image]})),
+        ),
+        (
+            "screenshot in a message",
+            input(json!({"role": "user", "content": [screenshot]})),
+        ),
+        (
+            "screenshot of a function call",
+            input(json!({"type": "function_call_output", "call_id": "c", "output": [screenshot]})),
+        ),
+        (
+            "input image of a computer call",
+            input(json!({"type": "computer_call_output", "call_id": "c", "output": input_image})),
+        ),
+        ("OpenAI part in tool_result", tool_result(&openai_image)),
+        ("Converse part in tool_result", tool_result(&converse_image)),
+        ("OpenAI part in toolResult", converse_result(&openai_image)),
+        (
+            "Anthropic part in toolResult",
+            converse_result(&anthropic_image),
+        ),
+        (
+            "toolResult in a typed part",
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi", "toolResult": {"content": [converse_image]}}
+            ]}]}),
+        ),
+    ] {
+        let reserved = admitted_reservation(&plugin, &body).await;
+        assert!((2_000..50_000).contains(&reserved), "{label}: {reserved}");
+    }
+}
+
+/// A payload that the estimate counts as text is not charged as a medium too.
+/// A stored file has no payload in the request, so only its name counts.
+#[tokio::test]
+async fn media_and_text_payloads_are_told_apart() {
+    let prose = "billed words ".repeat(400);
+    let text_document = json!({
+        "type": "document",
+        "source": {"type": "text", "media_type": "text/plain", "data": prose}
+    });
+    let anthropic = |part: serde_json::Value| json!({"model": "m", "messages": [{"role": "user", "content": [part]}]});
+    let in_result = |part: serde_json::Value| {
+        anthropic(json!({"type": "tool_result", "tool_use_id": "t1", "content": [part]}))
+    };
+    let converse = |source: serde_json::Value| {
+        json!({"modelId": "m", "messages": [{"role": "user", "content": [{"toolResult": {
+            "toolUseId": "t1",
+            "content": [{"document": {"format": "txt", "name": "d", "source": source}}]
+        }}]}]})
+    };
+    let stored = json!({"type": "image", "source": {"type": "file", "file_id": "file_1"}});
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 100_000,
+            "window_seconds": 60,
+            "count_mode": "prompt_tokens",
+            "limit_by": "ip",
+            "media_token_estimate": 50_000
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    for (label, body) in [
+        ("text document", anthropic(text_document.clone())),
+        ("text document in a tool result", in_result(text_document)),
+        ("Converse text", converse(json!({"text": prose}))),
+        ("Converse prose as bytes", converse(json!({"bytes": prose}))),
+    ] {
+        let reserved = admitted_reservation(&plugin, &body).await;
+        assert!((1_300..50_000).contains(&reserved), "{label}: {reserved}");
+    }
+    for (label, body) in [
+        ("stored file", anthropic(stored.clone())),
+        ("stored file in a tool result", in_result(stored)),
+        (
+            "S3 object",
+            converse(json!({"s3Location": {"uri": "s3://bucket/key"}})),
+        ),
+    ] {
+        let reserved = admitted_reservation(&plugin, &body).await;
+        assert!((50_000..50_200).contains(&reserved), "{label}: {reserved}");
+    }
 }
 
 /// Gemini takes a bare object for a list of one.

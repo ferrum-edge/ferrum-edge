@@ -55,7 +55,7 @@ use std::time::Instant;
 use tracing::{debug, warn};
 
 use super::utils::ai_message_shapes::{
-    RequestBatch, for_each_request_document, has_prompt_side_text, is_request_batch, one_or_many,
+    RequestBatch, for_each_request_document, has_prompt_side_text, is_request_batch,
     request_batches,
 };
 use super::utils::ai_output_caps::{
@@ -2839,89 +2839,93 @@ fn estimate_prompt_tokens(json: &Value) -> u64 {
 }
 
 /// Recognized image / audio / file content parts in the request, the same
-/// parts whose binary payload leaves the prompt walk excludes.
+/// parts whose binary payload leaves the prompt walk excludes, and parts that
+/// name a stored file instead.
 ///
 /// Each is reserved at `media_token_estimate` tokens: excluding a base64
 /// payload stops a vision request from being falsely denied for its encoded
 /// size, but the provider still bills the medium itself (hundreds to
 /// thousands of input tokens per image).
 fn count_media_parts(json: &Value) -> u64 {
-    let Some(root) = json.as_object() else {
-        return 0;
-    };
-    let mut count = count_image_list(root.get("images"));
-    for (field, family) in [
-        ("messages", ContentFamily::Messages),
-        ("input", ContentFamily::ResponsesInput),
-        ("contents", ContentFamily::GeminiContents),
-    ] {
-        for message in one_or_many(root.get(field)) {
-            for container in ["content", "parts"] {
-                count = count.saturating_add(count_media_content(family, message.get(container)));
+    count_media(json, PromptWalkCtx::root())
+}
+
+/// Media under `value`. It enters the same contexts as the prompt walk, so a
+/// place that one of them does not know counts as text in both.
+fn count_media(value: &Value, ctx: PromptWalkCtx) -> u64 {
+    match value {
+        Value::Array(values) => {
+            let elem_ctx = child_context_for_array_element(ctx);
+            if elem_ctx.location == PromptLocation::Nested {
+                return 0;
             }
-            let other_media = match family {
-                ContentFamily::Messages => count_image_list(message.get("images")),
-                ContentFamily::ResponsesInput => count_media_content(family, message.get("output")),
-                ContentFamily::GeminiContents | ContentFamily::ChatHistory => 0,
-            };
-            count = count.saturating_add(other_media);
+            values.iter().fold(0_u64, |count, value| {
+                count.saturating_add(count_media(value, elem_ctx))
+            })
         }
-    }
-    count
-}
-
-/// Recognized media parts of one content list, including the lists inside its
-/// tool results.
-fn count_media_content(family: ContentFamily, content: Option<&Value>) -> u64 {
-    one_or_many(content)
-        .iter()
-        .filter_map(Value::as_object)
-        .fold(0_u64, |count, part| {
-            let in_result = match tool_result_content(family, part) {
-                Some(content) => count_media_content(family, Some(content)),
-                None => 0,
+        Value::Object(values) => {
+            let ctx = object_context(ctx);
+            let medium = match ctx.location {
+                PromptLocation::Nested => return 0,
+                PromptLocation::ContentPart { family } => is_media_content_part(family, values),
+                _ => false,
             };
-            count
-                .saturating_add(in_result)
-                .saturating_add(u64::from(is_media_content_part(family, part)))
-        })
+            values
+                .iter()
+                .fold(u64::from(medium), |count, (key, value)| {
+                    let child_ctx = child_context_for_member(ctx, values, key);
+                    count.saturating_add(count_media(value, child_ctx))
+                })
+        }
+        Value::String(value) => u64::from(is_image_list_payload(ctx, value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+    }
 }
 
-/// Images of an Ollama `images` list, whose items are bare base64 strings.
-fn count_image_list(images: Option<&Value>) -> u64 {
-    images
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .filter(|image| is_likely_base64_payload(image))
-        .count() as u64
-}
-
-/// The content list of a tool result: an Anthropic `tool_result` part, or a
-/// Bedrock Converse `toolResult` part, which has no `type`.
-fn tool_result_content(
-    family: ContentFamily,
-    part: &serde_json::Map<String, Value>,
-) -> Option<&Value> {
-    if family != ContentFamily::Messages {
-        return None;
-    }
-    match part.get("type").and_then(Value::as_str) {
-        Some("tool_result") => part.get("content"),
-        None => part.get("toolResult")?.get("content"),
-        Some(_) => None,
-    }
+/// Whether a string is a base64 item of an Ollama `images` list.
+fn is_image_list_payload(ctx: PromptWalkCtx, value: &str) -> bool {
+    ctx.location == PromptLocation::ImageListItem && is_likely_base64_payload(value)
 }
 
 fn is_media_content_part(family: ContentFamily, part: &serde_json::Map<String, Value>) -> bool {
     let part_type = part.get("type").and_then(Value::as_str);
-    part.iter().any(|(key, value)| {
-        content_part_binary_kind(family, part_type, key, value).is_some()
-            || value
-                .as_str()
-                .is_some_and(|text| content_part_string_leaf_excluded(family, part_type, key, text))
+    part.iter().any(|(key, value)| match value {
+        Value::String(text) => content_part_string_leaf_excluded(family, part_type, key, text),
+        Value::Object(object) => content_part_binary_kind(family, part_type, key, value)
+            .is_some_and(|kind| holds_medium(kind, object)),
+        _ => false,
     })
+}
+
+/// Whether a payload object holds a medium: a leaf that the prompt walk
+/// excludes, or the name of a stored file. Any other payload is text, which the
+/// prompt walk already counts.
+fn holds_medium(kind: BinaryObjectKind, object: &serde_json::Map<String, Value>) -> bool {
+    let names_file = || object.get("file_id").is_some_and(Value::is_string);
+    let source_type = object.get("type").and_then(Value::as_str);
+    match kind {
+        BinaryObjectKind::AnthropicSource => {
+            (source_type == Some("file") && names_file())
+                || object
+                    .iter()
+                    .any(|(key, value)| is_anthropic_payload_leaf(source_type, key, value))
+        }
+        BinaryObjectKind::ConverseMedia => object.get("source").is_some_and(|source| {
+            source.get("s3Location").is_some_and(Value::is_object)
+                || source
+                    .get("bytes")
+                    .is_some_and(|bytes| is_converse_payload_leaf("bytes", bytes))
+        }),
+        BinaryObjectKind::ImageUrl
+        | BinaryObjectKind::InputAudio
+        | BinaryObjectKind::InlineData
+        | BinaryObjectKind::File => {
+            (kind == BinaryObjectKind::File && names_file())
+                || object
+                    .iter()
+                    .any(|(key, value)| should_exclude_binary_leaf(kind, key, value))
+        }
+    }
 }
 
 /// Pre-dispatch prompt character estimate for token reservation.
@@ -2951,9 +2955,10 @@ fn is_media_content_part(family: ContentFamily, part: &serde_json::Map<String, V
 ///   `input_image`/`input_audio`/`input_file`, Gemini `contents` parts +
 ///   `inline_data`/`inlineData`, Anthropic `messages` + `image`/`document`
 ///   `source`, Bedrock Converse `messages` + `image`/`document`/`video`
-///   `source.bytes`), also when the parts are the content of a tool result
-///   (Anthropic `tool_result`, Converse `toolResult`, the `output` of a
-///   Responses item), and as the base64 items of an Ollama `images` list.
+///   `source.bytes`), when the parts of the same provider are the content of a
+///   tool result (Anthropic `tool_result`, Converse `toolResult`, the `output`
+///   of a Responses function, custom, or computer call output), and as the
+///   base64 items of an Ollama `images` list.
 ///   Wrong-family / malformed / text parts count fail-closed. Member
 ///   names and every unrelated textual sibling still count. Ordinary strings —
 ///   including well-formed `data:` URLs in `instructions`, `input`, schemas, or
@@ -3007,6 +3012,12 @@ enum ContentFamily {
     GeminiContents,
     /// Root `chat_history` — Cohere; no multimodal leaf exclusions.
     ChatHistory,
+    /// The `content` of an Anthropic `tool_result` part.
+    AnthropicToolResult,
+    /// The `content` of a Bedrock Converse `toolResult` object.
+    ConverseToolResult,
+    /// The `output` of a Responses `computer_call_output` item.
+    ComputerCallOutput,
 }
 
 /// Structural location for path-exact token-cap exclusion and multimodal
@@ -3031,13 +3042,11 @@ enum PromptLocation {
     /// One multimodal/text content-part object.
     ContentPart { family: ContentFamily },
     /// The `toolResult` object of a Bedrock Converse content part.
-    ToolResult { family: ContentFamily },
+    ConverseToolResult,
     /// An Ollama `images` list, at the root or under a message.
     ImageList,
     /// One element of an Ollama `images` list.
     ImageListItem,
-    /// Recognized binary payload object under a content part.
-    BinaryObject { kind: BinaryObjectKind },
     /// Everywhere else — count fail-closed; no binary/cap exclusions.
     Nested,
 }
@@ -3052,10 +3061,6 @@ enum BinaryObjectKind {
     /// The object under a Converse `image` / `document` / `video` key.
     ConverseMedia,
 }
-
-/// Anthropic multimodal `source.type` values whose URL/base64/file **leaf**
-/// may be excluded inside a content-block `source` object.
-const BINARY_SOURCE_TYPES: &[&str] = &["base64", "url", "file"];
 
 /// Minimum length before an alphabet-only string under a recognized binary
 /// payload leaf is treated as base64. Shorter labels stay counted.
@@ -3135,8 +3140,31 @@ fn json_number_literal_character_count(n: &serde_json::Number) -> u64 {
     n.to_string().len() as u64
 }
 
-/// Child context when entering `key`'s value from `ctx`.
-fn child_context_for_member(ctx: PromptWalkCtx, key: &str) -> PromptWalkCtx {
+/// The context of an object's own members, for an object found at `ctx`.
+fn object_context(ctx: PromptWalkCtx) -> PromptWalkCtx {
+    match ctx.location {
+        PromptLocation::Root => PromptWalkCtx::at(PromptLocation::RootObject),
+        // Gemini accepts a bare object where the schema has a list of one, and a
+        // Responses computer call returns its screenshot as one.
+        PromptLocation::ProviderMessages {
+            family: family @ ContentFamily::GeminiContents,
+        } => PromptWalkCtx::at(PromptLocation::MessageObject { family }),
+        PromptLocation::ContentArray {
+            family: family @ (ContentFamily::GeminiContents | ContentFamily::ComputerCallOutput),
+        } => PromptWalkCtx::at(PromptLocation::ContentPart { family }),
+        _ => ctx,
+    }
+}
+
+/// Child context when entering the value of `key`, a member of `parent`, whose
+/// own members are at `ctx`. The type of `parent` decides whether a member that
+/// is only named like a tool result is one.
+fn child_context_for_member(
+    ctx: PromptWalkCtx,
+    parent: &serde_json::Map<String, Value>,
+    key: &str,
+) -> PromptWalkCtx {
+    let parent_type = || parent.get("type").and_then(Value::as_str);
     match ctx.location {
         PromptLocation::RootObject => {
             if let Some(container) = output_cap_container(key) {
@@ -3156,14 +3184,32 @@ fn child_context_for_member(ctx: PromptWalkCtx, key: &str) -> PromptWalkCtx {
             }
         }
         PromptLocation::MessageObject { family } => match (family, key) {
-            (_, "content" | "parts") | (ContentFamily::ResponsesInput, "output") => {
-                PromptWalkCtx::at(PromptLocation::ContentArray { family })
-            }
+            (_, "content" | "parts") => PromptWalkCtx::at(PromptLocation::ContentArray { family }),
+            (ContentFamily::ResponsesInput, "output") => match parent_type() {
+                Some("function_call_output" | "custom_tool_call_output") => {
+                    PromptWalkCtx::at(PromptLocation::ContentArray { family })
+                }
+                Some("computer_call_output") => PromptWalkCtx::at(PromptLocation::ContentArray {
+                    family: ContentFamily::ComputerCallOutput,
+                }),
+                _ => PromptWalkCtx::at(PromptLocation::Nested),
+            },
             (ContentFamily::Messages, "images") => PromptWalkCtx::at(PromptLocation::ImageList),
             _ => PromptWalkCtx::at(PromptLocation::Nested),
         },
-        PromptLocation::ToolResult { family } if key == "content" => {
-            PromptWalkCtx::at(PromptLocation::ContentArray { family })
+        PromptLocation::ContentPart {
+            family: ContentFamily::Messages,
+        } => match (parent_type(), key) {
+            (Some("tool_result"), "content") => PromptWalkCtx::at(PromptLocation::ContentArray {
+                family: ContentFamily::AnthropicToolResult,
+            }),
+            (None, "toolResult") => PromptWalkCtx::at(PromptLocation::ConverseToolResult),
+            _ => PromptWalkCtx::at(PromptLocation::Nested),
+        },
+        PromptLocation::ConverseToolResult if key == "content" => {
+            PromptWalkCtx::at(PromptLocation::ContentArray {
+                family: ContentFamily::ConverseToolResult,
+            })
         }
         // Content-part binary children are handled by [`count_content_part_object`].
         _ => PromptWalkCtx::at(PromptLocation::Nested),
@@ -3187,15 +3233,16 @@ fn content_part_binary_kind(
             (Some("input_audio"), "input_audio") => Some(BinaryObjectKind::InputAudio),
             (Some("file"), "file") => Some(BinaryObjectKind::File),
             (Some("image") | Some("document"), "source") => Some(BinaryObjectKind::AnthropicSource),
-            // Converse names the block by its only key. A document can also
-            // carry its text here, which is prompt input and no medium.
-            (None, "image" | "document" | "video")
-                if value.get("source").is_some_and(|source| {
-                    source.get("bytes").is_some() || source.get("s3Location").is_some()
-                }) =>
-            {
-                Some(BinaryObjectKind::ConverseMedia)
-            }
+            // Converse names the block by its only key.
+            (None, "image" | "document" | "video") => Some(BinaryObjectKind::ConverseMedia),
+            _ => None,
+        },
+        ContentFamily::AnthropicToolResult => match (part_type, key) {
+            (Some("image" | "document"), "source") => Some(BinaryObjectKind::AnthropicSource),
+            _ => None,
+        },
+        ContentFamily::ConverseToolResult => match (part_type, key) {
+            (None, "image" | "document" | "video") => Some(BinaryObjectKind::ConverseMedia),
             _ => None,
         },
         ContentFamily::ResponsesInput => match (part_type, key) {
@@ -3210,7 +3257,7 @@ fn content_part_binary_kind(
             "inline_data" | "inlineData" => Some(BinaryObjectKind::InlineData),
             _ => None,
         },
-        ContentFamily::ChatHistory => None,
+        ContentFamily::ChatHistory | ContentFamily::ComputerCallOutput => None,
     }
 }
 
@@ -3231,10 +3278,15 @@ fn content_part_string_leaf_excluded(
         ),
         ContentFamily::ResponsesInput => matches!(
             (part_type, key),
-            (Some("input_image" | "computer_screenshot"), "image_url")
-                | (Some("input_file"), "file_data")
+            (Some("input_image"), "image_url") | (Some("input_file"), "file_data")
         ),
-        ContentFamily::GeminiContents | ContentFamily::ChatHistory => false,
+        ContentFamily::ComputerCallOutput => {
+            part_type == Some("computer_screenshot") && key == "image_url"
+        }
+        ContentFamily::GeminiContents
+        | ContentFamily::ChatHistory
+        | ContentFamily::AnthropicToolResult
+        | ContentFamily::ConverseToolResult => false,
     }
 }
 
@@ -3255,28 +3307,40 @@ fn child_context_for_array_element(ctx: PromptWalkCtx) -> PromptWalkCtx {
 /// Exclude a recognized binary leaf string inside a binary payload object.
 /// Member names are counted by the caller. Content-part string leaves are
 /// handled by [`count_content_part_object`].
-fn should_exclude_binary_leaf(ctx: PromptWalkCtx, key: &str, value: &Value) -> bool {
+fn should_exclude_binary_leaf(kind: BinaryObjectKind, key: &str, value: &Value) -> bool {
     let Some(s) = value.as_str() else {
         return false;
     };
 
-    match ctx.location {
-        PromptLocation::BinaryObject { kind } => match kind {
-            BinaryObjectKind::ImageUrl => {
-                key == "url" && (is_data_url(s) || is_remote_fetch_url(s))
-            }
-            BinaryObjectKind::InputAudio | BinaryObjectKind::InlineData => {
-                key == "data" && is_binary_payload_string(s)
-            }
-            BinaryObjectKind::File => {
-                (key == "file_data" || key == "data") && is_binary_payload_string(s)
-            }
-            // These use [`count_anthropic_source_object`] and
-            // [`count_converse_media_object`] instead.
-            BinaryObjectKind::AnthropicSource | BinaryObjectKind::ConverseMedia => false,
-        },
-        _ => false,
+    match kind {
+        BinaryObjectKind::ImageUrl => key == "url" && (is_data_url(s) || is_remote_fetch_url(s)),
+        BinaryObjectKind::InputAudio | BinaryObjectKind::InlineData => {
+            key == "data" && is_binary_payload_string(s)
+        }
+        BinaryObjectKind::File => {
+            (key == "file_data" || key == "data") && is_binary_payload_string(s)
+        }
+        // These use [`is_anthropic_payload_leaf`] and
+        // [`is_converse_payload_leaf`] instead.
+        BinaryObjectKind::AnthropicSource | BinaryObjectKind::ConverseMedia => false,
     }
+}
+
+/// Whether a member of an Anthropic `source` of type `source_type` is its
+/// binary payload.
+fn is_anthropic_payload_leaf(source_type: Option<&str>, key: &str, value: &Value) -> bool {
+    let named = match source_type {
+        Some("base64") => key == "data",
+        Some("url") => key == "url",
+        Some("file") => matches!(key, "file_id" | "data" | "url"),
+        _ => false,
+    };
+    named && value.as_str().is_some_and(is_binary_payload_string)
+}
+
+/// Whether a member of a Converse `source` is its binary payload.
+fn is_converse_payload_leaf(key: &str, value: &Value) -> bool {
+    key == "bytes" && value.as_str().is_some_and(is_likely_base64_payload)
 }
 
 /// Count members of an Anthropic content-block `source` object: exclude only the
@@ -3288,22 +3352,11 @@ fn should_exclude_binary_leaf(ctx: PromptWalkCtx, key: &str, value: &Value) -> b
 /// while carrying prose is malformed, so a reserved spelling alone can never drop
 /// unbounded billed text from the reservation.
 fn count_anthropic_source_object(acc: u64, source: &serde_json::Map<String, Value>) -> u64 {
-    let binary_ty = source
-        .get("type")
-        .and_then(Value::as_str)
-        .filter(|ty| BINARY_SOURCE_TYPES.contains(ty));
+    let source_type = source.get("type").and_then(Value::as_str);
 
     source.iter().fold(acc, |acc, (key, value)| {
         let acc = acc.saturating_add(member_name_character_count(key));
-        let exclude_leaf = match (binary_ty, key.as_str(), value) {
-            (Some("base64"), "data", Value::String(payload))
-            | (Some("url"), "url", Value::String(payload))
-            | (Some("file"), "file_id" | "data" | "url", Value::String(payload)) => {
-                is_binary_payload_string(payload)
-            }
-            _ => false,
-        };
-        if exclude_leaf {
+        if is_anthropic_payload_leaf(source_type, key, value) {
             acc
         } else {
             acc.saturating_add(prompt_json_character_count(
@@ -3325,7 +3378,7 @@ fn count_converse_media_object(acc: u64, media: &serde_json::Map<String, Value>)
         };
         let acc = acc.saturating_add(member_name_character_count(key));
         source.iter().fold(acc, |acc, (key, value)| {
-            if key == "bytes" && value.as_str().is_some_and(is_likely_base64_payload) {
+            if is_converse_payload_leaf(key, value) {
                 return acc.saturating_add(member_name_character_count(key));
             }
             count_member_and_value(acc, key, value, nested)
@@ -3347,9 +3400,8 @@ fn count_binary_object_members(
         return count_converse_media_object(acc, obj);
     }
 
-    let ctx = PromptWalkCtx::at(PromptLocation::BinaryObject { kind });
     obj.iter().fold(acc, |acc, (key, value)| {
-        if should_exclude_binary_leaf(ctx, key, value) {
+        if should_exclude_binary_leaf(kind, key, value) {
             return acc.saturating_add(member_name_character_count(key));
         }
         count_member_and_value(acc, key, value, PromptWalkCtx::at(PromptLocation::Nested))
@@ -3380,15 +3432,8 @@ fn count_content_part_object(family: ContentFamily, part: &serde_json::Map<Strin
             );
         }
 
-        // The parts of a tool result follow the rules of a message's own parts.
-        let location = match (family, part_type, key.as_str()) {
-            (ContentFamily::Messages, Some("tool_result"), "content") => {
-                PromptLocation::ContentArray { family }
-            }
-            (ContentFamily::Messages, None, "toolResult") => PromptLocation::ToolResult { family },
-            _ => PromptLocation::Nested,
-        };
-        count_member_and_value(acc, key, value, PromptWalkCtx::at(location))
+        let ctx = PromptWalkCtx::at(PromptLocation::ContentPart { family });
+        count_member_and_value(acc, key, value, child_context_for_member(ctx, part, key))
     })
 }
 
@@ -3406,7 +3451,7 @@ fn prompt_json_character_count(value: &Value, ctx: PromptWalkCtx) -> u64 {
         // instructions, schemas, or unknown fields. Binary payload exclusion
         // happens only at recognized multimodal leaves (member handling below).
         Value::String(value) => {
-            if ctx.location == PromptLocation::ImageListItem && is_likely_base64_payload(value) {
+            if is_image_list_payload(ctx, value) {
                 return 0;
             }
             text_estimate_units(value)
@@ -3417,32 +3462,21 @@ fn prompt_json_character_count(value: &Value, ctx: PromptWalkCtx) -> u64 {
                 acc.saturating_add(prompt_json_character_count(value, elem_ctx))
             })
         }
-        Value::Object(values) => match ctx.location {
-            PromptLocation::ContentPart { family } => count_content_part_object(family, values),
-            // Gemini accepts a bare object where the schema has a list of one,
-            // and a Responses computer call returns its screenshot as one.
-            PromptLocation::ContentArray {
-                family: family @ (ContentFamily::GeminiContents | ContentFamily::ResponsesInput),
-            } => count_content_part_object(family, values),
-            _ => {
-                let member_ctx = match ctx.location {
-                    PromptLocation::Root => PromptWalkCtx::at(PromptLocation::RootObject),
-                    PromptLocation::ProviderMessages {
-                        family: family @ ContentFamily::GeminiContents,
-                    } => PromptWalkCtx::at(PromptLocation::MessageObject { family }),
-                    other => PromptWalkCtx::at(other),
-                };
-                values.iter().fold(0_u64, |acc, (key, value)| {
-                    // Exact-path unsigned caps (parity with requested_output_tokens).
-                    if is_excluded_token_cap_member(member_ctx, key, value) {
-                        return acc;
-                    }
-
-                    let child_ctx = child_context_for_member(member_ctx, key);
-                    count_member_and_value(acc, key, value, child_ctx)
-                })
+        Value::Object(values) => {
+            let member_ctx = object_context(ctx);
+            if let PromptLocation::ContentPart { family } = member_ctx.location {
+                return count_content_part_object(family, values);
             }
-        },
+            values.iter().fold(0_u64, |acc, (key, value)| {
+                // Exact-path unsigned caps (parity with requested_output_tokens).
+                if is_excluded_token_cap_member(member_ctx, key, value) {
+                    return acc;
+                }
+
+                let child_ctx = child_context_for_member(member_ctx, values, key);
+                count_member_and_value(acc, key, value, child_ctx)
+            })
+        }
     }
 }
 
