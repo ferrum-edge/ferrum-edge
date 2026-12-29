@@ -245,8 +245,10 @@ Preserve phase order and protocol matrix from `src/plugins/mod.rs` and `docs/plu
     refresh and the egress baggage strip, on the H1/H2 ladder
     (`src/proxy/mod.rs`) and the native H3 ladder (`src/http3/server.rs`). Gated
     on `PluginCapabilities::ENFORCES_FINAL_BACKEND_HEADER_POLICY`. Implementations
-    must be idempotent and must never log header values. `ai_stream_router` owns
-    this phase: priority 2984 does not order it after `request_transformer`
+    must be idempotent and must never log header values. Declarers: an enabled
+    `ai_stream_router`, `ai_federation` with `streaming.enabled`, and
+    `mcp_gateway` in `aggregate_router` mode. For `ai_stream_router`, priority
+    2984 does not order it after `request_transformer`
     (3000), so re-asserting here is what actually keeps a client or
     normal-backend credential off the third-party provider. Its matching
     fail-closed decision (final provider-visible `model` must still equal the
@@ -256,7 +258,7 @@ Preserve phase order and protocol matrix from `src/plugins/mod.rs` and `docs/plu
     A plugin declaring this capability may not be composed with
     `request_deduplication` (a before_proxy fingerprint cannot witness a later
     mutation). `response_caching` needs no added rule: it already refuses any
-    deferred request-body transformer, which `ai_stream_router` is.
+    deferred request-body transformer, which all three declarers are.
     Headers are not the whole boundary. `ai_stream_router` records a PRIVATE
     typed claim (`RequestContext::ai_stream_router_claim`) — never metadata,
     never logged — carrying an opaque owning-instance identity plus the exact
@@ -303,18 +305,20 @@ Preserve phase order and protocol matrix from `src/plugins/mod.rs` and `docs/plu
     `run_final_request_body_hooks_with_provenance` immediately before `on_final_request_body` on
     every dispatch ladder (`GHSA-3973-47g5-4mcx`). A plugin claims a request with
     `enforces_final_request_body_policy` (`waf`, `body_validator`, `graphql`,
-    deny-policy `a2a_gateway` configurations, `preserve_tag`-configured
-    `ai_prompt_compressor` instances on candidate JSON `POST`s, and
+    `ai_prompt_shield` unless `action: warn`, deny-policy `a2a_gateway`
+    configurations, `mcp_gateway` for requests it routed in `aggregate_router`
+    mode, `preserve_tag`-configured
+    `ai_prompt_compressor` instances on candidate JSON `POST`s,
     `ai_transcript_audit` under a fail-closed `on_sink_error` /
-    `on_buffer_full: reject` sink policy)
+    `on_buffer_full: reject` sink policy, an enforcing `ai_tool_governor`, and,
+    for an encoded body whose label does not declare JSON, `ai_request_guard`,
+    `ai_semantic_firewall`, `ai_rate_limiter`, and `rate_limiting` with
+    `mcp_tool_calls`)
     only when its configured policy would BOTH inspect this representation and
     be able to REFUSE it — a `monitor`-mode WAF, a body rule set that only logs,
     and an `on_body_too_large: skip` body outside the scan window all lose an
-    observation rather than fail closed, and must not claim. The broader
-    `enforces_finalized_request_policy` composition capability also includes
-    `ai_prompt_shield`: it rejects a final representation it cannot inspect,
-    but does not currently claim the staged plaintext inspection view;
-    for a claimed request whose finalized `Content-Encoding` names a transforming
+    observation rather than fail closed, and must not claim.
+    For a claimed request whose finalized `Content-Encoding` names a transforming
     coding, the ordered `#content-coding` list is parsed and decoded in reverse
     application order into a staged PLAINTEXT INSPECTION VIEW, and anything
     unsupported / malformed / Large-Window-Brotli / over-4-layers / over-limit /
