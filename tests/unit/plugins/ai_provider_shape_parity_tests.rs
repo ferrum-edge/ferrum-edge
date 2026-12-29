@@ -385,6 +385,30 @@ fn context_shapes() -> Vec<ProviderShape> {
                 {"model": "m", "content": {"parts": [{"text": MARKER}]}}
             ]}),
         ),
+        // OpenAI Chat Completions calls in the history.
+        read_by_all(
+            "openai tool_calls[].function.arguments",
+            json!({"messages": [{"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": json!({"query": MARKER}).to_string()}
+            }]}]}),
+        ),
+        read_by_all(
+            "openai tool_calls[].custom.input",
+            json!({"messages": [{"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1",
+                "type": "custom",
+                "custom": {"name": "lookup", "input": MARKER}
+            }]}]}),
+        ),
+        read_by_all(
+            "openai function_call.arguments",
+            json!({"messages": [{"role": "assistant", "content": null, "function_call": {
+                "name": "lookup",
+                "arguments": json!({"query": MARKER}).to_string()
+            }}]}),
+        ),
         // OpenAI Responses tool items.
         read_by_all(
             "responses function_call arguments",

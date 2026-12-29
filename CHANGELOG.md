@@ -324,6 +324,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ai_response_guard`, `ai_semantic_firewall`: the name and input of OpenAI `custom` tool calls in
   Chat Completions answers are inspected, buffered and streamed, and `ai_response_guard` redacts
   them. The firewall also reads them in the message history (#8431, #8469).
+- `ai_request_guard`, `ai_prompt_shield`: the input of OpenAI `custom` tool calls in the message
+  history (`messages[].tool_calls[].custom.input`) counts toward `max_prompt_characters`, and the
+  `content` scan of the shield reads and redacts it, as for `function` calls. The guard also counts
+  the arguments of a legacy `function_call` in a message. A request that spells `custom`, or a
+  member name in it, in another letter case is handled as ambiguous, like the other member names.
 - `ai_semantic_cache`: with semantic similarity on, a changed `tool` or `function` message
   prevents a semantic hit. The text of these messages is no longer sent to the embedding provider
   (#8471).

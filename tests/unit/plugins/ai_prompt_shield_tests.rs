@@ -6472,6 +6472,14 @@ async fn content_mode_scans_and_redacts_tool_call_arguments_in_every_provider_sp
             }]}]}),
         ),
         (
+            "openai tool_calls[].custom.input",
+            json!({"messages": [{"role": "assistant", "content": null, "tool_calls": [{
+                "id": "call_1",
+                "type": "custom",
+                "custom": {"name": "lookup", "input": "find 123-45-6789"}
+            }]}]}),
+        ),
+        (
             "openai legacy function_call.arguments",
             json!({"messages": [{"role": "assistant", "content": null, "function_call": {
                 "name": "lookup", "arguments": "{\"ssn\":\"123-45-6789\"}"

@@ -176,6 +176,7 @@ use super::utils::ai_request_schemas::{
     replaces_request_members, rewrite_structured_texts, rewrite_tool_texts, visit_structured_texts,
     visit_tool_texts,
 };
+use super::utils::ai_response_shapes::TOOL_CALL_WRAPPERS;
 use super::utils::body_transform::{is_framed_grpc_content_type, is_json_content_type};
 use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
@@ -3730,22 +3731,22 @@ fn is_anthropic_tool_use_block(block: &Value) -> bool {
     )
 }
 
-/// OpenAI Chat Completions `messages[].tool_calls[].function.arguments` and the
-/// legacy `messages[].function_call.arguments` of one message. A client replays
-/// the assistant's earlier calls in its history, so those arguments are
-/// model-visible on the next turn. The documented spelling is a JSON-encoded
-/// string, scanned as opaque text; an object spelling (Ollama and several
-/// OpenAI-compatible servers) goes through the bounded argument walk. Function
-/// names and call ids are plumbing and are not read. The mutating counterpart
-/// is [`redact_message_tool_call_arguments`].
+/// OpenAI Chat Completions `messages[].tool_calls[]` (`function.arguments` or
+/// `custom.input`) and the legacy `messages[].function_call.arguments` of one
+/// message. A client replays the assistant's earlier calls in its history, so
+/// those arguments are model-visible on the next turn. The documented spelling
+/// is a string (JSON-encoded, or free text for a `custom` call), scanned as
+/// opaque text; an object spelling (Ollama and several OpenAI-compatible
+/// servers) goes through the bounded argument walk. Function names and call ids
+/// are plumbing and are not read. The mutating counterpart is
+/// [`redact_message_tool_call_arguments`].
 fn collect_message_tool_call_arguments<'a>(message: &'a Value, texts: &mut Vec<&'a str>) {
     if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
         for call in calls {
-            if let Some(arguments) = call
-                .get("function")
-                .and_then(|function| function.get("arguments"))
-            {
-                collect_tool_argument_text(arguments, texts);
+            for (wrapper, input) in TOOL_CALL_WRAPPERS {
+                if let Some(input) = call.get(wrapper).and_then(|held| held.get(input)) {
+                    collect_tool_argument_text(input, texts);
+                }
             }
         }
     }
@@ -3761,11 +3762,10 @@ fn collect_message_tool_call_arguments<'a>(message: &'a Value, texts: &mut Vec<&
 fn redact_message_tool_call_arguments(message: &mut Value, redact: &impl Fn(&str) -> String) {
     if let Some(calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
         for call in calls.iter_mut() {
-            if let Some(arguments) = call
-                .get_mut("function")
-                .and_then(|function| function.get_mut("arguments"))
-            {
-                redact_tool_argument_text(arguments, redact);
+            for (wrapper, input) in TOOL_CALL_WRAPPERS {
+                if let Some(input) = call.get_mut(wrapper).and_then(|held| held.get_mut(input)) {
+                    redact_tool_argument_text(input, redact);
+                }
             }
         }
     }
