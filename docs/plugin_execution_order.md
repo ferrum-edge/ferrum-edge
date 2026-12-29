@@ -394,11 +394,11 @@ which has rejection plumbing on every dispatcher. The whole pass is gated on the
 precomputed `ENFORCES_FINAL_BACKEND_HEADER_POLICY` capability bit, so chains
 without such a plugin do no extra work.
 
-Three built-in plugins declare `enforces_final_backend_header_policy()`: an
-enabled `ai_stream_router` and an `ai_federation` with `streaming.enabled: true`
-re-assert the provider credential boundary, and `mcp_gateway` in
-`aggregate_router` mode re-asserts the upstream session header and the selected
-server's credential headers.
+Three built-in plugins declare `enforces_final_backend_header_policy()` when
+enabled: `ai_stream_router`, `ai_federation` with `streaming.enabled: true`, and
+`mcp_gateway` in `aggregate_router` mode. The first two re-assert the provider
+credential boundary; `mcp_gateway` re-asserts the upstream session header and,
+for an MCP upstream, that server's credential headers.
 
 Because the mutation happens after every `before_proxy` hook, no fingerprint
 taken during that phase can witness it. Plugin-cache construction therefore
@@ -577,12 +577,10 @@ its own rule for encoded bodies. `ai_tool_governor` claims every `POST` while it
 enforces a request surface. A guard or firewall configured to forward what it
 cannot inspect, and a `dry_run` governor, claim nothing. Each reads the staged
 plaintext in its final hook and leaves the body alone when it is not JSON.
-`ai_prompt_shield` claims every `POST` (outside `mcp_arguments` scanning also
-`PUT` and `PATCH`) that does not carry a native gRPC label, unless its `action`
-is `warn`. `a2a_gateway` claims JSON `POST`s to its JSON-RPC endpoint while its
-policy can deny a method, `mcp_gateway` the requests it routed upstream in
-`aggregate_router` mode, and `ai_prompt_compressor` the JSON prompt `POST`s it
-governs while `preserve_tag` is configured.
+`ai_prompt_shield` (unless `action` is `warn`), `a2a_gateway`, `mcp_gateway` in
+`aggregate_router` mode, and `ai_prompt_compressor` with `preserve_tag` claim
+only requests that their configured policy inspects and can refuse;
+`ai_prompt_shield` does not limit this to JSON labels.
 
 - **Nothing claims the request, or the finalized bytes are identity-coded.**
   Nothing changes. Ordinary compressed uploads keep flowing to backends that
