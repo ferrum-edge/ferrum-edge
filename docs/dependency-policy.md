@@ -790,8 +790,8 @@ version would make Cargo pick the crates.io release and drop the Ferrum patch
 without failing the build. Cargo only warns that the patch was unused. These
 crates move only through "Refreshing a vendored patch", "Retiring a vendored
 patch", or the emergency procedure above. Nothing else is ignored: the
-`mongodb` driver follows the latest release, and its server floor (MongoDB 4.4
-for driver 3.9) is documented in `docs/mongodb.md`.
+`mongodb` driver follows the latest release, and its server floor (MongoDB 4.4)
+is documented in `docs/mongodb.md`.
 
 The Azure SDK crates (`azure_core`, `azure_identity`,
 `azure_security_keyvault_secrets`, and their `typespec*` support crates) have
