@@ -13314,7 +13314,7 @@ components:
           items:
             $ref: "#/components/schemas/HmacAuthCredential"
           minItems: 1
-          description: Multiple HMAC secrets for zero-downtime rotation. Looked up by username within the matched proxy namespace; all secrets tried.
+          description: Multiple HMAC secrets for zero-downtime rotation. Looked up by `username`, `id`, or `custom_id` within the matched proxy namespace; all secrets tried.
         mtls_auth:
           type: array
           items:
@@ -13659,9 +13659,10 @@ components:
             bytes or be shared by different Consumers within one namespace.
             Separate namespaces may reuse the same secret.
       description: >-
-        HMAC auth credential for the `hmac_auth` plugin. Consumer is looked up
-        by username within the matched proxy namespace; all secrets are tried
-        until one verifies the namespace-bound signature.
+        HMAC auth credential for the `hmac_auth` plugin. The `username` or
+        RFC 9421 `keyid` that a client sends may be the Consumer's `username`,
+        `id`, or `custom_id` within the matched proxy namespace; all secrets
+        are tried until one verifies the namespace-bound signature.
 
     MtlsAuthCredential:
       type: object
@@ -21499,7 +21500,7 @@ components:
           description: Number of HMAC credential entries across all consumers (for hmac_auth plugin)
         identity_credentials:
           type: integer
-          description: Number of identity index entries (shared by jwt_auth, jwks_auth, hmac_auth, and ldap_auth plugins). Includes username, id, and custom_id entries per consumer
+          description: Number of identity index entries (for jwt_auth and custom plugins that look up a consumer by identity). Includes username, id, and custom_id entries per consumer. hmac_auth uses its own index, which is not counted here
 
     AdminMetricsRateLimiting:
       type: object
@@ -26639,6 +26640,9 @@ components:
                   nonblank exact issuer (the replay realm) and
                   dpop_replay_scope, because an accepted proof must be made
                   single-use against a declared replay authority. The access
+                  token must carry a sub or client_id claim, whatever
+                  consumer_identity_claim says; a token with neither is
+                  refused with 401. The access
                   token is accepted under either the DPoP (RFC 9449 7.1) or
                   Bearer authorization scheme, and the DPoP scheme is matched
                   only against providers that set this flag. Validated proof
@@ -28138,7 +28142,7 @@ components:
           pattern: '^\s*(?:[A-Za-z][A-Za-z0-9-]*|(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))+)(?:;[A-Za-z0-9-]+)*\s*$'
           not:
             pattern: '^\s*1\.1\s*$'
-          description: "Required in both bind modes. Exactly one value from the authenticated entry (the uniquely selected search entry, or a base-scope read of the directly bound DN) becomes the authenticated identity, Consumer mapping key, custom group-filter {username}, and default memberUid value (for example uid or sAMAccountName). Choose the authoritative attribute whose value username-based groups store; mismatches fail closed and never fall back to the presented login. Attribute-name matching is LDAP case-insensitive. The value must be an RFC 4512 attribute description (a name or numeric OID with optional ;options); 1.1 is refused."
+          description: "Required in both bind modes. Exactly one value from the authenticated entry (the uniquely selected search entry, or a base-scope read of the directly bound DN) becomes the authenticated identity, custom group-filter {username}, and default memberUid value (for example uid or sAMAccountName). Choose the authoritative attribute whose value username-based groups store; mismatches fail closed and never fall back to the presented login. Attribute-name matching is LDAP case-insensitive. The value must be an RFC 4512 attribute description (a name or numeric OID with optional ;options); 1.1 is refused."
         service_account_dn:
           type: string
           minLength: 1

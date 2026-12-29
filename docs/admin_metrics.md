@@ -437,7 +437,7 @@ Pre-built hash map indexes for O(1) credential lookup during authentication. The
 | `mtls_credentials` | integer | mTLS identity credential entries indexed (for `mtls_auth` plugin). May exceed `total_consumers` when consumers have multiple identities for rotation |
 | `jwt_credentials` | integer | JWT credential entries across all consumers (for `jwt_auth` plugin). May exceed `total_consumers` when consumers have multiple JWT secrets for rotation |
 | `hmac_credentials` | integer | HMAC credential entries across all consumers (for `hmac_auth` plugin). May exceed `total_consumers` when consumers have multiple HMAC secrets for rotation |
-| `identity_credentials` | integer | Identity index entries shared by `jwt_auth`, `jwks_auth`, `hmac_auth`, and `ldap_auth` plugins. Each consumer contributes up to 3 entries (username, id, custom_id) |
+| `identity_credentials` | integer | Identity index entries (for `jwt_auth` plugin, and for custom plugins that call `find_by_identity`). Each consumer contributes up to 3 entries (username, id, custom_id). `hmac_auth` uses its own index per namespace, which is not counted here; `jwks_auth` and `ldap_auth` never look up a consumer |
 
 ### `rate_limiting`
 
