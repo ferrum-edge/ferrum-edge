@@ -213,7 +213,7 @@ class MissingSampleTests(unittest.TestCase):
         script = textwrap.dedent(
             f"""
             MISSING_MEASUREMENTS=()
-            JSON_REPORTS=""
+            JSON_OUTPUT=false
             SKIP_DIRECT=false
             CONTENT_TYPES="json:http3"
             SIZE_ARRAY=(10kb); TCP_SIZE_ARRAY=(10kb); UDP_SIZE_ARRAY=(64)

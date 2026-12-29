@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Report arithmetic for run_payload_test.sh.
+"""Report arithmetic and `--json` entries for run_payload_test.sh.
 
 The runner used to shell out to `bc` for latency formatting, direct-baseline
 overhead and the Ferrum-vs-Envoy winner. Without `bc` every comparison
@@ -11,8 +11,10 @@ Usage:
     payload_report.py latency <microseconds>
     payload_report.py overhead <direct_rps> <gateway_rps>
     payload_report.py compare <ferrum_rps> <envoy_rps>   # prints WINNER|OVERHEAD
+    payload_report.py leg <name> <content_type> <protocol> <size> <leg> < report
 """
 
+import json
 import math
 import sys
 
@@ -59,11 +61,36 @@ def compare(ferrum_rps, envoy_rps):
     return "TIE", "0.0%"
 
 
+def leg_entry(name, content_type, protocol, size, leg, report):
+    """Return one entry of the runner's `--json` document.
+
+    A truncated report must not break the document around it, so one that is
+    not a JSON object is replaced by an invalid report.
+    """
+    try:
+        report = json.loads(report)
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        report = {"valid": False, "invalid_reasons": ["payload_bench printed a malformed report"]}
+    return json.dumps(
+        {
+            "name": name,
+            "content_type": content_type,
+            "protocol": protocol,
+            "size": size,
+            "leg": leg,
+            "report": report,
+        }
+    )
+
+
 def main(argv):
     commands = {
         "latency": (1, lambda a: format_latency_us(a[0])),
         "overhead": (2, lambda a: direct_overhead(a[0], a[1])),
         "compare": (2, lambda a: "|".join(compare(a[0], a[1]))),
+        "leg": (5, lambda a: leg_entry(*a, sys.stdin.buffer.read())),
     }
     if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 != commands[argv[1]][0]:
         print(__doc__.strip(), file=sys.stderr)

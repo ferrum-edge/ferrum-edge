@@ -61,8 +61,8 @@ GATEWAY_BIN="$REPO_ROOT/target/release/ferrum-edge"
 BACKEND_BIN="$SCRIPT_DIR/target/release/payload_backend"
 BENCH_BIN="$SCRIPT_DIR/target/release/payload_bench"
 CONFIGS_DIR="$SCRIPT_DIR/configs"
-# Report arithmetic (latency units, overhead, winner). Python 3 is already
-# required; `bc` is not (#7615).
+# Report arithmetic (latency units, overhead, winner) and --json entries.
+# Python 3 is already required; `bc` is not (#7615).
 REPORT_PY="$SCRIPT_DIR/payload_report.py"
 ENVOY_CONFIGS_DIR="$SCRIPT_DIR/configs/envoy"
 
@@ -116,7 +116,7 @@ while [ $# -gt 0 ]; do
         --envoy)       ENVOY_MODE=true; shift ;;
         --json)        JSON_OUTPUT=true; shift ;;
         --results-dir) RESULTS_DIR="$2"; shift 2 ;;
-        *) echo "Unknown option: $1"; exit 1 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
 
@@ -486,10 +486,12 @@ note_missing_samples() {
     fi
 }
 
-# Add one leg's report to the --json document.
+# Add one leg to the --json document: name, content type, protocol, size, leg
+# and report.
 record_report() {
+    [ "$JSON_OUTPUT" = true ] || return 0
     local entry
-    entry=$(printf '{"content_type":"%s","protocol":"%s","size":"%s","leg":"%s","report":%s}' "$@")
+    entry=$(printf '%s' "$6" | python3 "$REPORT_PY" leg "$1" "$2" "$3" "$4" "$5")
     JSON_REPORTS="${JSON_REPORTS:+$JSON_REPORTS,}$entry"
 }
 
@@ -602,6 +604,8 @@ run_standard_test() {
         local ct="${ct_spec%%:*}"
         local proto_override="${ct_spec#*:}"
         [ "$proto_override" = "$ct" ] && proto_override=""
+        local result_name="${ct}"
+        [ -n "$proto_override" ] && result_name="${ct}_${proto_override}"
 
         local config_info
         config_info=$(get_config_and_flags "$ct_spec")
@@ -628,7 +632,7 @@ run_standard_test() {
             local gw_result
             gw_result=$(run_bench "$ct_spec" "$size" "$gw_target" "$extra_flags")
             note_missing_samples "$ct_spec $size gateway" "$gw_result"
-            record_report "$ct" "$protocol" "$size" gateway "$gw_result"
+            record_report "$result_name" "$ct" "$protocol" "$size" gateway "$gw_result"
 
             local gw_rps gw_p50 gw_p99 gw_throughput gw_errors
             gw_rps=$(extract_json_field "$gw_result" "rps")
@@ -644,15 +648,13 @@ run_standard_test() {
                 local direct_result
                 direct_result=$(run_bench "$ct_spec" "$size" "$direct_target" "$extra_flags")
                 note_missing_samples "$ct_spec $size direct" "$direct_result"
-                record_report "$ct" "$protocol" "$size" direct "$direct_result"
+                record_report "$result_name" "$ct" "$protocol" "$size" direct "$direct_result"
                 direct_rps=$(extract_json_field "$direct_result" "rps")
                 overhead=$(direct_overhead "$direct_rps" "$gw_rps")
                 direct_rps=$(format_rps "$direct_rps")
             fi
 
             if [ -n "$RESULTS_DIR" ]; then
-                local result_name="${ct}"
-                [ -n "$proto_override" ] && result_name="${ct}_${proto_override}"
                 echo "$gw_result" > "$RESULTS_DIR/${result_name}_${size}_gateway.json"
                 # Keep the baseline leg's report too, so a direct leg that fails
                 # the run still has its invalid_reasons on disk (#7617).
@@ -693,6 +695,8 @@ run_envoy_comparison() {
         local ct="${ct_spec%%:*}"
         local proto_override="${ct_spec#*:}"
         [ "$proto_override" = "$ct" ] && proto_override=""
+        local result_name="${ct}"
+        [ -n "$proto_override" ] && result_name="${ct}_${proto_override}"
 
         local config_info
         config_info=$(get_config_and_flags "$ct_spec")
@@ -724,7 +728,7 @@ run_envoy_comparison() {
             local fe_result
             fe_result=$(run_bench "$ct_spec" "$size" "$gw_target" "$extra_flags")
             note_missing_samples "$ct_spec $size ferrum" "$fe_result"
-            record_report "$ct" "$protocol" "$size" ferrum "$fe_result"
+            record_report "$result_name" "$ct" "$protocol" "$size" ferrum "$fe_result"
 
             local fe_rps fe_p50 fe_p99 fe_tp
             fe_rps=$(extract_json_field "$fe_result" "rps")
@@ -740,7 +744,7 @@ run_envoy_comparison() {
             local ev_result
             ev_result=$(run_bench "$ct_spec" "$size" "$gw_target" "$extra_flags")
             note_missing_samples "$ct_spec $size envoy" "$ev_result"
-            record_report "$ct" "$protocol" "$size" envoy "$ev_result"
+            record_report "$result_name" "$ct" "$protocol" "$size" envoy "$ev_result"
 
             local ev_rps ev_p50 ev_p99 ev_tp
             ev_rps=$(extract_json_field "$ev_result" "rps")
@@ -763,8 +767,6 @@ run_envoy_comparison() {
 
             # Save results
             if [ -n "$RESULTS_DIR" ]; then
-                local result_name="${ct}"
-                [ -n "$proto_override" ] && result_name="${ct}_${proto_override}"
                 echo "$fe_result" > "$RESULTS_DIR/${result_name}_${size}_ferrum.json"
                 echo "$ev_result" > "$RESULTS_DIR/${result_name}_${size}_envoy.json"
             fi

@@ -97,11 +97,13 @@ tier or protocol group; run it explicitly with `bash run_payload_test.sh sse`.
 | `--results-dir <DIR>` | ./results | Where to write the per-leg JSON files, with or without `--json` |
 
 With `--json`, stdout carries exactly one document, `{"results":[...]}`. Each
-entry has `content_type`, `protocol`, `size`, `leg` (`gateway` and `direct`, or
-`ferrum` and `envoy` with `--envoy`) and `report`, the `payload_bench` report
-for that leg. A run that exits 1 because of a missing measurement still prints
-the document. A run that stops earlier, for example on a port conflict, prints
-none.
+entry has `name`, `content_type`, `protocol`, `size`, `leg` (`gateway` and
+`direct`, or `ferrum` and `envoy` with `--envoy`) and `report`, the
+`payload_bench` report for that leg. The leg's file in the results directory is
+`<name>_<size>_<leg>.json`. A report that is not a JSON object is replaced by
+one with `"valid": false`. A run that exits 1 because of a missing measurement
+still prints the document. A run that stops earlier, for example on a port
+conflict, prints none.
 
 ### Run validity
 

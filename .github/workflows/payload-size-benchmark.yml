@@ -273,6 +273,15 @@ jobs:
                       # Only keep objects that look like benchmark results
                       if "rps" in obj or "throughput_mbps" in obj:
                           blobs.append(obj)
+                      # The runner's --json document holds one entry per leg.
+                      # Label them as collect_run_results does.
+                      for entry in obj.get("results", []):
+                          if entry["leg"] == "gateway":
+                              blobs.append({
+                                  **entry["report"],
+                                  "content_type": entry["name"],
+                                  "size_label": entry["size"],
+                              })
                       i = end
                   except json.JSONDecodeError:
                       i = idx + 1
