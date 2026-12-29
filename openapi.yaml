@@ -22551,9 +22551,8 @@ components:
           type: string
           description: |
             Optional standard Base64 of the gzip-compressed external-`$ref`
-            admission snapshot (section version `"2"`+). Omitted on version
-            `"1"` backups and when external refs were not enabled for the
-            import. Do not log this field.
+            admission snapshot. Omitted when external refs were not enabled for
+            the import. Do not log this field.
         external_ref_digest:
           type: string
           description: |

@@ -427,7 +427,7 @@ pub(crate) struct ApiSpecBackupItem {
     #[serde(default)]
     pub(crate) resource_hash: String,
     /// Optional Base64 of gzip-compressed external-`$ref` admission snapshot
-    /// (section version `"2"`+). Absent on version `"1"` backups.
+    /// (section version `"2"`). Restore rejects any other section version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_ref_snapshot_base64: Option<String>,
     /// Aggregate digest of the external-`$ref` admission snapshot.
