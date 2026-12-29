@@ -864,10 +864,13 @@ async fn normalized_gemini_json_stream_stays_live_and_is_metered() {
         let sent = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(sent.contains(text), "{sent}");
     }
-    assert!(matches!(
-        inspector.on_end().await,
-        ResponseStreamAction::Forward(_)
-    ));
+    // A normalizer always ends its stream itself, here with the usage chunk.
+    let ResponseStreamAction::Terminate(Some(bytes)) = inspector.on_end().await else {
+        panic!("the normalizer must close the stream");
+    };
+    let sent = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(sent.contains("\"total_tokens\":18"), "{sent}");
+    assert!(sent.trim_end().ends_with("data: [DONE]"), "{sent}");
     drop(inspector);
     metrics
         .on_response_stream_terminated(&mut ctx, 200, &BodyOutcome::success(0))
