@@ -100,10 +100,10 @@ With `--json`, stdout carries exactly one document, `{"results":[...]}`. Each
 entry has `name`, `content_type`, `protocol`, `size`, `leg` (`gateway` and
 `direct`, or `ferrum` and `envoy` with `--envoy`) and `report`, the
 `payload_bench` report for that leg. The leg's file in the results directory is
-`<name>_<size>_<leg>.json`. A report that is not a JSON object is replaced by
-one with `"valid": false`. A run that exits 1 because of a missing measurement
-still prints the document. A run that stops earlier, for example on a port
-conflict, prints none.
+`<name>_<size>_<leg>.json`. A report that is not a JSON object, or that holds a
+non-finite number, is replaced in both places by one with `"valid": false`. A
+run that exits 1 because of a missing measurement still prints the document. A
+run that stops earlier, for example on a port conflict, prints none.
 
 ### Run validity
 

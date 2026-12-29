@@ -11,6 +11,7 @@ Usage:
     payload_report.py latency <microseconds>
     payload_report.py overhead <direct_rps> <gateway_rps>
     payload_report.py compare <ferrum_rps> <envoy_rps>   # prints WINNER|OVERHEAD
+    payload_report.py report < bench_output              # prints strict JSON
     payload_report.py leg <name> <content_type> <protocol> <size> <leg> < report
 """
 
@@ -61,18 +62,26 @@ def compare(ferrum_rps, envoy_rps):
     return "TIE", "0.0%"
 
 
-def leg_entry(name, content_type, protocol, size, leg, report):
-    """Return one entry of the runner's `--json` document.
+def normalize_report(output):
+    """Return a bench report as strict JSON.
 
-    A truncated report must not break the document around it, so one that is
-    not a JSON object is replaced by an invalid report.
+    The saved files and the `--json` document must stay readable for any JSON
+    parser, so output that is not a JSON object, or that holds a non-finite
+    number, is replaced by an invalid report.
     """
     try:
-        report = json.loads(report)
+        report = json.loads(output)
+        if isinstance(report, dict):
+            return json.dumps(report, allow_nan=False)
     except ValueError:
-        report = None
-    if not isinstance(report, dict):
-        report = {"valid": False, "invalid_reasons": ["payload_bench printed a malformed report"]}
+        pass
+    return json.dumps(
+        {"valid": False, "invalid_reasons": ["payload_bench printed a malformed report"]}
+    )
+
+
+def leg_entry(name, content_type, protocol, size, leg, report):
+    """Return one entry of the runner's `--json` document."""
     return json.dumps(
         {
             "name": name,
@@ -80,8 +89,9 @@ def leg_entry(name, content_type, protocol, size, leg, report):
             "protocol": protocol,
             "size": size,
             "leg": leg,
-            "report": report,
-        }
+            "report": json.loads(report),
+        },
+        allow_nan=False,
     )
 
 
@@ -90,6 +100,7 @@ def main(argv):
         "latency": (1, lambda a: format_latency_us(a[0])),
         "overhead": (2, lambda a: direct_overhead(a[0], a[1])),
         "compare": (2, lambda a: "|".join(compare(a[0], a[1]))),
+        "report": (0, lambda a: normalize_report(sys.stdin.buffer.read())),
         "leg": (5, lambda a: leg_entry(*a, sys.stdin.buffer.read())),
     }
     if len(argv) < 2 or argv[1] not in commands or len(argv) - 2 != commands[argv[1]][0]:

@@ -3,7 +3,7 @@
 A caller that captures stdout must be able to parse all of it, so tables,
 progress and cleanup messages belong on stderr in that mode. These tests run
 the whole runner from a copied tree in which the binaries, `lsof`, `curl` and
-`envoy` are stubs, so no gateway, backend or network is needed. One test feeds
+`envoy` are stubs, so no gateway, backend or network is needed. Some tests feed
 the output to the collection step of `payload-size-benchmark.yml`.
 
 Lives in this directory because the Benchmark Harness Tests lane discovers
@@ -35,6 +35,15 @@ REPORT = {
     "valid": True,
     "invalid_reasons": [],
 }
+
+
+def strict_json(text):
+    """Parse JSON without the NaN and Infinity that Python accepts by default."""
+
+    def reject(constant):
+        raise ValueError(f"not JSON: {constant}")
+
+    return json.loads(text, parse_constant=reject)
 
 
 class JsonDocumentTests(unittest.TestCase):
@@ -84,33 +93,36 @@ class JsonDocumentTests(unittest.TestCase):
         )
 
     def legs(self, proc):
-        # json.loads rejects anything before or after the one document.
-        document = json.loads(proc.stdout)
+        # The parser rejects anything before or after the one document.
+        document = strict_json(proc.stdout)
         self.assertEqual(list(document), ["results"])
         for entry in document["results"]:
-            file = f"{entry['name']}_{entry['size']}_{entry['leg']}.json"
-            self.assertTrue((self.results_dir / file).is_file(), file)
+            file = self.results_dir / f"{entry['name']}_{entry['size']}_{entry['leg']}.json"
+            self.assertEqual(strict_json(file.read_text()), entry["report"], file.name)
         return [
             (entry["content_type"], entry["protocol"], entry["size"], entry["leg"])
             for entry in document["results"]
         ]
 
-    def collect(self):
-        """Run the workflow's collection step on this run's files and log."""
-        step = WORKFLOW.read_text().split("      - name: Collect JSON results\n", 1)[1]
+    def run_step(self, name, **env):
+        """Run one step of the workflow on this run's files and log."""
+        step = WORKFLOW.read_text(encoding="utf-8").split(f"      - name: {name}\n", 1)[1]
         step = step.split("\n      - name: ", 1)[0].split("        run: |\n", 1)[1]
         script = textwrap.dedent(step).replace("/tmp/", f"{self.root}/")
         proc = subprocess.run(
             [BASH, "-e", "-c", script],
             capture_output=True,
             encoding="utf-8",
-            env=dict(os.environ, NUM_ITERATIONS="1"),
+            env=dict(os.environ, NUM_ITERATIONS="1", **env),
             cwd=self.root,
             timeout=60,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def collect(self):
+        self.run_step("Collect JSON results")
         collected = self.root / "benchmark-results" / "payload_results_run1.json"
-        return json.loads(collected.read_text())["benchmarks"]
+        return strict_json(collected.read_text())["benchmarks"]
 
     def test_stdout_is_one_document_and_tables_go_to_stderr(self):
         proc = self.run_payload("json", "--json", "--sizes", "10kb,50kb")
@@ -166,17 +178,25 @@ class JsonDocumentTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertEqual(self.legs(proc), [("json", "HTTP/1.1", '10"kb', "gateway")])
 
-    def test_a_malformed_report_does_not_break_the_document(self):
-        for output in ('{"rps": 1', "[1]"):
+    def test_a_malformed_report_is_replaced_in_the_document_and_the_file(self):
+        malformed = {
+            "valid": False,
+            "invalid_reasons": ["payload_bench printed a malformed report"],
+        }
+        for output in (
+            '{"rps": 1',
+            "[1]",
+            '{"total_requests":1,"latency_avg_us":NaN}',
+            '{"total_requests":1,"latency_avg_us":1e999}',
+        ):
             with self.subTest(output=output):
                 self.stub_bench(f"echo '{output}'")
                 proc = self.run_payload("json", "--json", "--sizes", "10kb", "--skip-direct")
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertEqual(self.legs(proc), [("json", "HTTP/1.1", "10kb", "gateway")])
-                report = json.loads(proc.stdout)["results"][0]["report"]
+                self.assertEqual(strict_json(proc.stdout)["results"][0]["report"], malformed)
                 self.assertEqual(
-                    report,
-                    {"valid": False, "invalid_reasons": ["payload_bench printed a malformed report"]},
+                    self.collect(), [{**malformed, "content_type": "json", "size_label": "10kb"}]
                 )
 
     def test_an_unknown_option_leaves_stdout_empty(self):

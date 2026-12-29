@@ -465,7 +465,7 @@ run_bench() {
         $json_flag \
         2>/dev/null) || true
     if [ -n "$result" ]; then
-        echo "$result"
+        printf '%s' "$result" | python3 "$REPORT_PY" report
     else
         echo '{"rps":0,"p50_us":0,"p99_us":0,"throughput_mbps":0,"total_errors":0,"valid":false,"invalid_reasons":["payload_bench produced no report"]}'
     fi
