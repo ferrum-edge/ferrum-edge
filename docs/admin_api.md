@@ -393,7 +393,7 @@ A later proxy create may set `upstream_id` instead of `backend_host` /
 | Proxy `"auth_mode": "none"` | unknown variant | `"single"` or `"multi"` only (default `"single"`). No auth plugin is attached until you create a plugin config — that is not an `auth_mode` value. |
 | Plugin config `"name": "key_auth"` | unknown field | `"plugin_name"` (e.g. `"key_auth"`, `"stdout_logging"`) plus `"scope"` (`"global"`, `"proxy"`, or `"proxy_group"`). `"name"` is a friendly label on proxies and upstreams, not on plugin configs. |
 | Consumer `"credentials": {"key_auth": ...}` | not rejected: `201`, stored as a custom type that no built-in auth plugin reads; ordinary responses omit it (see [`POST /consumers`](#post-consumers) to fix it) | `"keyauth"` (also `"basicauth"`, `"jwt"`, `"hmac_auth"`, `"mtls_auth"`). Each value is a rotation **array** of objects: `"keyauth": [{"key": "..."}]`. The plugin type remains `"key_auth"`. |
-| `"backend_scheme": "ws"` / `"grpc"` / `"none"`, or omitted plaintext | unknown variant, or HTTPS dial of HTTP | `"http"`, `"https"`, `"tcp"`, `"tcps"`, `"udp"`, or `"dtls"`. HTTP-family default is `"https"`; plaintext backends must send `"http"`. gRPC and WebSocket are detected per request, not pinned as a scheme. |
+| `"backend_scheme": "ws"` / `"grpc"` / `"none"`, or omitted plaintext | unknown variant, or HTTPS dial of HTTP | `"http"`, `"https"`, `"tcp"`, `"tcps"`, `"udp"`, or `"dtls"`. HTTP-family default is `"https"` (with some exceptions for a `listen_port`, see [Proxies](#proxies)); plaintext backends must send `"http"`. gRPC and WebSocket are detected per request, not pinned as a scheme. |
 | `"namespace": "prod"` in the JSON body | silently ignored | `X-Ferrum-Namespace: prod` (pattern `^[a-zA-Z0-9][a-zA-Z0-9._-]*$`, max 254). Body `namespace` is read-only. |
 
 Full field lists, status codes, and plugin `config` schemas stay in
@@ -1348,6 +1348,8 @@ Plaintext backends need `backend_scheme: http`. Omitting `backend_scheme` on
 `POST /proxies` stores `https` (the HTTP-family default). An HTTP proxy that
 sets `listen_port` without `listen_path` must set `backend_scheme`: a stream
 proxy has the same shape, so no default is applied and the request is rejected.
+The same applies to `listen_port` with a field that only stream proxies use,
+such as `frontend_tls: true`.
 
 HTTP proxies require non-empty `hosts` and/or a non-empty `listen_path`.
 `listen_path: ""` is rejected even when hosts are present. Use `null` or omit

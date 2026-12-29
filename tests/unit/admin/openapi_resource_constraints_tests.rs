@@ -508,6 +508,52 @@ fn proxy_routing_and_stream_controls_match_runtime() {
                 .extend(extra.as_object().unwrap().clone());
             assert_parity(&schema, component, &body, expected);
         }
+        for scheme in [None, Some(Value::Null)] {
+            let mut port_scoped = proxy();
+            port_scoped["listen_port"] = json!(18443);
+            port_scoped
+                .as_object_mut()
+                .unwrap()
+                .remove("backend_scheme");
+            if let Some(scheme) = scheme {
+                port_scoped["backend_scheme"] = scheme;
+            }
+            assert_parity(&schema, component, &port_scoped, true);
+            for (extra, expected) in [
+                (json!({"hosts": ["api.example"]}), true),
+                (
+                    json!({"listen_path": null, "hosts": ["api.example"]}),
+                    false,
+                ),
+                (json!({"frontend_tls": false}), true),
+                (json!({"frontend_tls": true}), false),
+                (json!({"passthrough": true}), false),
+                (json!({"stream_proxy_protocol": false}), true),
+                (json!({"stream_proxy_protocol": true}), false),
+                (json!({"backend_proxy_protocol": "v2"}), false),
+                (json!({"stream_match": {}}), false),
+                (json!({"tcp_idle_timeout_seconds": null}), true),
+                (json!({"tcp_idle_timeout_seconds": 30}), false),
+                (json!({"udp_idle_timeout_seconds": 60}), true),
+                (json!({"udp_idle_timeout_seconds": 30}), false),
+                (json!({"udp_max_response_amplification_factor": null}), true),
+                (json!({"udp_max_response_amplification_factor": 2}), false),
+            ] {
+                let mut body = port_scoped.clone();
+                body.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                assert_parity(&schema, component, &body, expected);
+            }
+            let mut host_only = port_scoped.clone();
+            host_only.as_object_mut().unwrap().remove("listen_path");
+            host_only["hosts"] = json!(["api.example"]);
+            assert_parity(&schema, component, &host_only, false);
+            for scheme in ["http", "https"] {
+                host_only["backend_scheme"] = json!(scheme);
+                assert_parity(&schema, component, &host_only, true);
+            }
+        }
         for scheme in ["http", "https"] {
             let mut body = proxy();
             body["backend_scheme"] = json!(scheme);

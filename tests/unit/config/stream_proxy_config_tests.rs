@@ -1,8 +1,8 @@
 //! Tests for TCP/UDP stream proxy configuration types and validation.
 
 use ferrum_edge::config::types::{
-    ActiveHealthCheck, AuthMode, BackendScheme, BackendTlsConfig, DispatchKind, GatewayConfig,
-    HealthProbeType, MAX_TCP_IDLE_TIMEOUT, Proxy, Upstream,
+    ActiveHealthCheck, AuthMode, BackendProxyProtocol, BackendScheme, BackendTlsConfig,
+    DispatchKind, GatewayConfig, HealthProbeType, MAX_TCP_IDLE_TIMEOUT, Proxy, Upstream,
 };
 use ferrum_edge::proxy::stream_match::{
     MAX_STREAM_MATCH_ARMS, StreamMatchArm, StreamMatchCriteria,
@@ -325,6 +325,60 @@ fn test_listen_port_without_listen_path_needs_an_explicit_scheme() {
                     && error.contains("http, https for an HTTP proxy")
             }),
             "{errors:?}"
+        );
+    }
+}
+
+/// The `https` default of a port-scoped HTTP proxy would ignore what a
+/// stream-only field asks for, so the gateway must ask for the scheme.
+#[test]
+fn test_listen_port_with_a_stream_only_field_needs_an_explicit_scheme() {
+    let mut port_scoped = make_stream_proxy("port-scoped", BackendScheme::Tcp, 18443);
+    port_scoped.backend_scheme = None;
+    port_scoped.listen_path = Some("/api".to_string());
+    port_scoped.tcp_idle_timeout_seconds = None;
+
+    let mut without_stream_field = port_scoped.clone();
+    without_stream_field.normalize_fields();
+    assert_eq!(
+        without_stream_field.backend_scheme,
+        Some(BackendScheme::Https)
+    );
+    without_stream_field.validate_fields().unwrap();
+
+    let stream_only_fields: [(&str, fn(&mut Proxy)); 8] = [
+        ("frontend_tls", |proxy| proxy.frontend_tls = true),
+        ("passthrough", |proxy| proxy.passthrough = true),
+        ("stream_proxy_protocol", |proxy| {
+            proxy.stream_proxy_protocol = Some(true);
+        }),
+        ("backend_proxy_protocol", |proxy| {
+            proxy.backend_proxy_protocol = Some(BackendProxyProtocol::V2);
+        }),
+        ("stream_match", |proxy| {
+            proxy.stream_match = Some(StreamMatchCriteria::default());
+        }),
+        ("tcp_idle_timeout_seconds", |proxy| {
+            proxy.tcp_idle_timeout_seconds = Some(30);
+        }),
+        ("udp_idle_timeout_seconds", |proxy| {
+            proxy.udp_idle_timeout_seconds = 30;
+        }),
+        ("udp_max_response_amplification_factor", |proxy| {
+            proxy.udp_max_response_amplification_factor = Some(2.0);
+        }),
+    ];
+    for (field, set) in stream_only_fields {
+        let mut proxy = port_scoped.clone();
+        set(&mut proxy);
+        proxy.normalize_fields();
+        assert_eq!(proxy.backend_scheme, None, "{field}");
+        let errors = proxy.validate_fields().unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.contains("must set backend_scheme explicitly")),
+            "{field}: {errors:?}"
         );
     }
 }

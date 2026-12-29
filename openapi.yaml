@@ -6473,7 +6473,8 @@ paths:
 
             HTTP-family `backend_scheme` defaults to `https` when omitted and
             the stored scheme is returned on this response. Plaintext backends
-            must set `backend_scheme: http`.
+            must set `backend_scheme: http`. Some proxies with a `listen_port`
+            get no default; see `backend_scheme` in the `Proxy` schema.
           headers:
             X-Ferrum-Config-Cursor:
               $ref: "#/components/headers/X-Ferrum-Config-Cursor"
@@ -12161,7 +12162,12 @@ components:
             otherwise an HTTPS dial of an HTTP origin fails with a generic
             502. **Required for stream-family proxies** (`tcp`, `tcps`,
             `udp`, `dtls`) and for any proxy that sets `listen_port` without
-            `listen_path`; validation rejects these proxies when they omit it.
+            `listen_path`, or together with a field that only stream proxies
+            use: `frontend_tls`, `passthrough`, `stream_proxy_protocol`,
+            `backend_proxy_protocol`, `stream_match`,
+            `tcp_idle_timeout_seconds`, `udp_idle_timeout_seconds` or
+            `udp_max_response_amplification_factor` with a value other than its
+            default. Validation rejects these proxies when they omit it.
 
             gRPC and WebSocket are no longer schemes — they are detected
             per-request from the incoming traffic (content-type,
@@ -12882,6 +12888,43 @@ components:
             properties:
               listen_port:
                 type: integer
+            anyOf:
+              - properties:
+                  listen_path:
+                    type: "null"
+              - required: [frontend_tls]
+                properties:
+                  frontend_tls:
+                    const: true
+              - required: [passthrough]
+                properties:
+                  passthrough:
+                    const: true
+              - required: [stream_proxy_protocol]
+                properties:
+                  stream_proxy_protocol:
+                    const: true
+              - required: [backend_proxy_protocol]
+                properties:
+                  backend_proxy_protocol:
+                    type: string
+              - required: [stream_match]
+                properties:
+                  stream_match:
+                    type: object
+              - required: [tcp_idle_timeout_seconds]
+                properties:
+                  tcp_idle_timeout_seconds:
+                    type: integer
+              - required: [udp_idle_timeout_seconds]
+                properties:
+                  udp_idle_timeout_seconds:
+                    not:
+                      const: 60
+              - required: [udp_max_response_amplification_factor]
+                properties:
+                  udp_max_response_amplification_factor:
+                    type: number
           then:
             required: [backend_scheme]
             properties:
@@ -12913,7 +12956,9 @@ components:
           MUST be null/omitted, and `listen_port` MUST be set,
           and `backend_scheme` MUST be set explicitly.
         - HTTP-family `backend_scheme` defaults to `https` when omitted.
-          Plaintext backends must set `backend_scheme: http`.
+          Plaintext backends must set `backend_scheme: http`. With
+          `listen_port`, the default needs a `listen_path` and no field that
+          only stream proxies use; otherwise set `backend_scheme`.
         - Unknown fields are rejected. Backend H3 selection is runtime
           capability-driven for `Https` backends — there is no scheme for it.
         - `backend_host` and `backend_port` may be omitted when `upstream_id`

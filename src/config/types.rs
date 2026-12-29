@@ -3229,8 +3229,8 @@ pub struct Proxy {
     pub listen_path: Option<String>,
     /// Backend wire scheme. Optional on HTTP-family proxies (defaults to
     /// `Https` during normalization if absent), REQUIRED on stream proxies.
-    /// Only an HTTP-family proxy may set `listen_path`, so validation rejects
-    /// a missing scheme when `listen_port` is set and `listen_path` is not.
+    /// With `listen_port`, validation also rejects a missing scheme when
+    /// `listen_path` is unset or a field that only stream proxies use is set.
     ///
     /// WebSocket and gRPC are no longer schemes — they are detected per-request
     /// from the incoming traffic (`HttpFlavor`). HTTP/3 is learned per backend
@@ -9675,10 +9675,25 @@ impl Proxy {
 
     /// Whether only `backend_scheme` can tell which family this proxy belongs
     /// to. A `listen_port` is valid on both families and a `listen_path` only
-    /// on HTTP proxies, so a port without a path could be either.
+    /// on HTTP proxies, so a port without a path could be either. A field that
+    /// only stream proxies use contradicts the path, and the HTTP default would
+    /// ignore what the field asks for.
     #[inline]
     fn needs_explicit_scheme(&self) -> bool {
-        self.listen_port.is_some() && self.listen_path.is_none()
+        self.listen_port.is_some() && (self.listen_path.is_none() || self.sets_stream_only_field())
+    }
+
+    /// Whether a field that only stream proxies use differs from its default.
+    /// The `Proxy` schema in `openapi.yaml` lists the same fields.
+    fn sets_stream_only_field(&self) -> bool {
+        self.frontend_tls
+            || self.passthrough
+            || self.stream_proxy_protocol == Some(true)
+            || self.backend_proxy_protocol.is_some()
+            || self.stream_match.is_some()
+            || self.tcp_idle_timeout_seconds.is_some()
+            || self.udp_idle_timeout_seconds != default_udp_idle_timeout()
+            || self.udp_max_response_amplification_factor.is_some()
     }
 
     /// Whether this stream proxy participates in the **opaque-TLS SNI routing
@@ -10399,12 +10414,13 @@ impl Proxy {
             }
         }
 
-        // Without a listen_path the family is unknown, so no default applies.
+        // The family is unknown, so no default applies.
         if self.needs_explicit_scheme() && self.backend_scheme.is_none() {
             errors.push(format!(
-                "Proxy {:?} sets listen_port without listen_path and must set backend_scheme \
-                 explicitly (tcp, tcps, udp, dtls for a stream proxy; http, https for an HTTP \
-                 proxy) — no default is applied",
+                "Proxy {:?} sets listen_port without listen_path, or with a field for stream \
+                 proxies such as frontend_tls, and must set backend_scheme explicitly (tcp, tcps, \
+                 udp, dtls for a stream proxy; http, https for an HTTP proxy) — no default is \
+                 applied",
                 self.id
             ));
         }
