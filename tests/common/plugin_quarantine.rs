@@ -2,7 +2,7 @@
 //! shared by the SQLite and MongoDB suites.
 
 use ferrum_edge::config::db_backend::DatabaseBackend;
-use ferrum_edge::config::types::{PluginConfig, Proxy};
+use ferrum_edge::config::types::{PluginConfig, PluginScope, Proxy};
 use serde_json::{Value, json};
 
 fn plugin(namespace: &str, id: &str, name: &str, scope: &str, config: Value) -> PluginConfig {
@@ -24,6 +24,15 @@ fn plugin(namespace: &str, id: &str, name: &str, scope: &str, config: Value) -> 
 pub async fn assert_refused_schema_referrers_are_quarantined(store: &dyn DatabaseBackend) {
     let namespace = format!("quarantine-{}", uuid::Uuid::new_v4().simple());
     let refused = json!({"schema_ref": "audit", "filtr": {}});
+    let mut scoped = plugin(
+        &namespace,
+        "scoped-typo",
+        "transaction_debugger",
+        "global",
+        refused.clone(),
+    );
+    scoped.scope = PluginScope::Proxy;
+    scoped.proxy_id = Some("edge".to_string());
     // The store itself does not construct plugins, so these writes stand in for
     // rows of an older release whose constructor was tightened later.
     for row in [
@@ -64,14 +73,19 @@ pub async fn assert_refused_schema_referrers_are_quarantined(store: &dyn Databas
     }))
     .expect("proxy fixture");
     store.create_proxy(&proxy).await.expect("store proxy");
+    // This write also attaches the row to its proxy.
+    store
+        .create_plugin_config(&scoped)
+        .await
+        .expect("store proxy-scoped plugin config");
 
     let config = store
         .load_full_config(&namespace)
         .await
         .expect("refused optional rows must not fail a serving-mode load");
     let quarantined = &config.quarantined_plugin_configs;
-    assert_eq!(quarantined.len(), 2, "{quarantined:?}");
-    for id in ["global-typo", "group-typo"] {
+    assert_eq!(quarantined.len(), 3, "{quarantined:?}");
+    for id in ["global-typo", "group-typo", "scoped-typo"] {
         assert!(
             quarantined.iter().any(|message| message.contains(id)),
             "{id} must be reported: {quarantined:?}"
@@ -85,8 +99,19 @@ pub async fn assert_refused_schema_referrers_are_quarantined(store: &dyn Databas
     served.sort_unstable();
     assert_eq!(
         served,
-        ["group-typo", "schemas"],
-        "only the row that a proxy lists stays"
+        ["group-typo", "schemas", "scoped-typo"],
+        "only the rows that a proxy lists stay"
+    );
+    let mut attached: Vec<&str> = config.proxies[0]
+        .plugins
+        .iter()
+        .map(|association| association.plugin_config_id.as_str())
+        .collect();
+    attached.sort_unstable();
+    assert_eq!(
+        attached,
+        ["group-typo", "scoped-typo"],
+        "the stored associations are served unchanged"
     );
 
     store
