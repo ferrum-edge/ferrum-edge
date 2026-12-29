@@ -11,12 +11,14 @@ Deliberate fork — re-affirmed 2026-12-23 by @jeremyjpj0916: h2 main still has 
 Governed by the [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
 Upstream threads:
 [hyperium/hyper#4228](https://github.com/hyperium/hyper/issues/4228).
-Owner: Ferrum Edge maintainers. It exists for
+Owner: Ferrum Edge maintainers. Two patches in the same co-retirement group
+need it, and it retires only when neither does (see [Retirement](#retirement)).
 [Hyper patch 005](../../upstream-hyper-patches/005-h2-small-window-coalescing/README.md)
-and retires with it.
-[Hyper patch 008](../../upstream-hyper-patches/008-h2-response-write-timeout/README.md),
-in the same co-retirement group, also reads the assigned value: its server
-response bound counts only a stream with no window assigned.
+reads the assigned window.
+[Hyper patch 008](../../upstream-hyper-patches/008-h2-response-write-timeout/README.md)
+reads it too, because its server response bound counts only a stream with no
+window assigned, and also uses the queued-DATA state and the stall-checked
+resets.
 
 ## Problem
 
