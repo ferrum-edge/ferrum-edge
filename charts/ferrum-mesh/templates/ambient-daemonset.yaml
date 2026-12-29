@@ -311,7 +311,9 @@
        NodeWaypoint that has UDP listeners enabled materializes the listener
        (direct node-address probes work) but never installs steering, so
        ClusterIP traffic is DNAT-ed by kube-proxy and dropped by the pod-veth
-       guard. TCP-only NodeWaypoint and the node-agent need only "-ebpf"; they
+       guard. TCP-only NodeWaypoint needs only "-ebpf", and so does the
+       node-agent with fallbackMode=fail. (The deprecated fallbackMode=iptables
+       runs `sh -c` to remove stale host rules and needs "-ebpf-tools".) They
        receive "-ebpf-tools" only when the tag they use names it. When tools are
        required, an unpinned "-ebpf" tag is PROMOTED (not double-suffixed). A tag
        that pins a digest is never changed: it must already name a sufficient

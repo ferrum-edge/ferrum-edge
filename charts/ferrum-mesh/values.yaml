@@ -804,9 +804,11 @@ nodeAgent:
   # mock/no-op image. A tag that already names "-ebpf" or its shell-capable
   # superset "-ebpf-tools" is not changed. A tag that pins a digest must name one
   # of the two: <tag>-ebpf@sha256:<digest>. The CNI uninstall hook uses the same
-  # image. The node-agent needs only the DISTROLESS "-ebpf" variant. If image.tag
-  # names "-ebpf-tools" for the ambient proxy, set the tag here to "<tag>-ebpf"
-  # to keep the node-agent distroless.
+  # image. With fallbackMode=fail the node-agent needs only the DISTROLESS
+  # "-ebpf" variant. If image.tag names "-ebpf-tools" for the ambient proxy, set
+  # the tag here to "<tag>-ebpf" to keep the node-agent distroless. The
+  # deprecated fallbackMode=iptables needs "-ebpf-tools" to remove stale host
+  # rules.
   image:
     repository: ""
     tag: ""
