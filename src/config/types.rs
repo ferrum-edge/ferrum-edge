@@ -3228,8 +3228,9 @@ pub struct Proxy {
     #[serde(default)]
     pub listen_path: Option<String>,
     /// Backend wire scheme. Optional on HTTP-family proxies (defaults to
-    /// `Https` during normalization if absent), REQUIRED on stream proxies
-    /// (validation rejects missing scheme when `listen_port` is set).
+    /// `Https` during normalization if absent), REQUIRED on stream proxies.
+    /// With `listen_port`, validation also rejects a missing scheme when
+    /// `listen_path` is unset or a field that only stream proxies use is set.
     ///
     /// WebSocket and gRPC are no longer schemes — they are detected per-request
     /// from the incoming traffic (`HttpFlavor`). HTTP/3 is learned per backend
@@ -4045,11 +4046,10 @@ pub struct GatewayConfig {
     ///
     /// DERIVED, PROCESS-LOCAL ONLY: `#[serde(skip)]`. It is never persisted and
     /// never rides the ConfigSync `config_json` wire — both peers are
-    /// `deny_unknown_fields`. CP admission *rejects* an unconstructible plugin
-    /// config instead of quarantining it, so a broadcast snapshot is always
-    /// empty here; only `FullConfigLoadPurpose::Runtime` loads populate it, so
-    /// `database` mode can still reach its admin listener with the offending
-    /// row omitted and repairable in-band.
+    /// `deny_unknown_fields`. CP loads never quarantine, so a broadcast
+    /// snapshot is always empty here; only `FullConfigLoadPurpose::Runtime`
+    /// loads populate it, so `database` mode can still reach its admin listener
+    /// with the offending plugin omitted and the row repairable in-band.
     ///
     /// Each entry is the same operator-facing message the admin API returns for
     /// a rejected `POST /plugins`, prefixed with the plugin name and config id.
@@ -6742,14 +6742,17 @@ impl GatewayConfig {
     /// - `listen_port` must be unique across all stream proxies, **unless** the
     ///   proxies sharing the port form one shared listener: an opaque-TLS SNI
     ///   group (all `passthrough: true`, or all ordinary `tcp` listeners with at
-    ///   least one declaring `hosts`) or an L4 `stream_match` group.
+    ///   least one declaring `hosts`), a terminating-TLS SNI group (all
+    ///   `frontend_tls: true` on `tcp`/`tcps` with at least one declaring
+    ///   `hosts`) or an L4 `stream_match` group.
     /// - HTTP-family proxies may set `listen_port` as a port-scoped routing
     ///   identity; those ports do not participate in stream bind sharing.
-    /// - SNI-routed proxies sharing a port must have non-overlapping `hosts`
-    ///   and at most one may have empty `hosts` (catch-all/default).
-    /// - `hosts` on a stream proxy that cannot SNI-route (terminating
-    ///   `frontend_tls`, `tcps`, or non-passthrough `udp`/`dtls`) is rejected
-    ///   with a field-specific error rather than silently ignored.
+    /// - SNI-routed proxies sharing a port must not tie on `hosts`, unless both
+    ///   set a non-empty `stream_match`, and at most one may have empty `hosts`
+    ///   (catch-all/default).
+    /// - `hosts` on a stream proxy that cannot SNI-route (`tcps` without
+    ///   `frontend_tls`, or `udp`/`dtls`, unless `passthrough: true`) is
+    ///   rejected with a field-specific error rather than silently ignored.
     pub fn validate_stream_proxies(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         // Retain the exact proxy entries for each shared port. Proxy IDs are
@@ -7113,9 +7116,9 @@ fn validate_single_stream_proxy_fields(proxy: &Proxy, errors: &mut Vec<String>) 
             }
             Some(_) => {}
         }
-        // `hosts` on a stream proxy is an SNI route predicate, and it
-        // is only readable on a listener that never terminates or
-        // re-originates crypto. Declaring it anywhere else used to be
+        // `hosts` on a stream proxy is an SNI route predicate, and only a
+        // listener on one of the two TLS SNI planes reads the ClientHello
+        // to select a route. Declaring it anywhere else used to be
         // silently inert — the operator believed the listener admitted
         // one hostname while it actually admitted every connection on
         // the port. Reject with a field-specific diagnostic instead.
@@ -7269,10 +7272,10 @@ fn validate_hostname_labels(hostname: &str, original: &str) -> Result<(), String
 /// Whether two SNI route candidates on one stream listener claim the same
 /// hostname at the same **tier**, making route selection ambiguous.
 ///
-/// Stream SNI routing resolves in a fixed tier order — exact host, then
-/// wildcard, then the single empty-`hosts` catch-all — so "these two host lists
-/// can both match some name" is NOT the right conflict test. Only a tie inside
-/// one tier is ambiguous:
+/// Without `stream_match`, stream SNI routing resolves in tier order — exact
+/// host, then wildcard, then the single empty-`hosts` catch-all — so "these two
+/// host lists can both match some name" is NOT the right conflict test. Only a
+/// tie inside one tier is ambiguous:
 ///
 /// * exact vs exact — the same hostname would have two owners: **conflict**.
 /// * wildcard vs wildcard — two patterns that can both match some name (equal,
@@ -9542,8 +9545,8 @@ impl Proxy {
         self.dispatch_kind = DispatchKind::from(scheme);
         // Canonicalize the stored field for HTTP-family proxies so logging,
         // pool keys, and incremental serialization read a concrete scheme.
-        // Stream proxies without an explicit scheme are deliberately left
-        // as `None` so validation can emit a clear "missing scheme" error.
+        // Proxies that need an explicit scheme are deliberately left as
+        // `None` so validation can emit a clear "missing scheme" error.
         if self.backend_scheme.is_none() && !self.dispatch_kind.is_stream() {
             self.backend_scheme = Some(scheme);
         }
@@ -9653,8 +9656,8 @@ impl Proxy {
     }
 
     /// Effective wire scheme — returns the operator-set scheme, or the
-    /// normalization default (`Https` for HTTP family, `Tcp` sentinel for
-    /// stream family when missing — validation will reject the latter).
+    /// normalization default (`Https` for HTTP family, `Tcp` sentinel when
+    /// the family is unknown — validation will reject the latter).
     ///
     /// Called by `GatewayConfig::resolve_dispatch_kind()`; also usable by
     /// admin API preview logic that needs the effective scheme before the
@@ -9662,14 +9665,37 @@ impl Proxy {
     #[inline]
     pub fn effective_scheme(&self) -> BackendScheme {
         self.backend_scheme.unwrap_or_else(|| {
-            if self.listen_port.is_some() {
-                // Sentinel — validation rejects stream proxies that omit
+            if self.needs_explicit_scheme() {
+                // Sentinel — validation rejects these proxies when they omit
                 // the scheme, so this value is never actually dispatched on.
                 BackendScheme::Tcp
             } else {
                 BackendScheme::Https
             }
         })
+    }
+
+    /// Whether only `backend_scheme` can tell which family this proxy belongs
+    /// to. A `listen_port` is valid on both families and a `listen_path` only
+    /// on HTTP proxies, so a port without a path could be either. A field that
+    /// only stream proxies use contradicts the path, and the HTTP default would
+    /// ignore what the field asks for.
+    #[inline]
+    fn needs_explicit_scheme(&self) -> bool {
+        self.listen_port.is_some() && (self.listen_path.is_none() || self.sets_stream_only_field())
+    }
+
+    /// Whether a field that only stream proxies use differs from its default.
+    /// The `Proxy` schema in `openapi.yaml` lists the same fields.
+    fn sets_stream_only_field(&self) -> bool {
+        self.frontend_tls
+            || self.passthrough
+            || self.stream_proxy_protocol == Some(true)
+            || self.backend_proxy_protocol.is_some()
+            || self.stream_match.is_some()
+            || self.tcp_idle_timeout_seconds.is_some()
+            || self.udp_idle_timeout_seconds != default_udp_idle_timeout()
+            || self.udp_max_response_amplification_factor.is_some()
     }
 
     /// Whether this stream proxy participates in the **opaque-TLS SNI routing
@@ -9687,9 +9713,9 @@ impl Proxy {
     ///   the backend untouched; declaring `hosts` makes that relay SNI-routed
     ///   instead of a port-wide catch-all (issue #3264).
     ///
-    /// Everything else terminates or re-originates crypto (`frontend_tls`,
-    /// `tcps`) or has no ClientHello to peek (`udp` without passthrough), so
-    /// `hosts` there is not a route predicate and is rejected by
+    /// A `tcp`/`tcps` listener with `frontend_tls: true` routes by SNI on the
+    /// other plane, see [`Self::joins_terminating_tls_sni_plane`]. On every
+    /// other stream proxy `hosts` is not a route predicate and is rejected by
     /// `validate_stream_proxies` rather than silently ignored.
     #[inline]
     pub fn joins_opaque_tls_sni_plane(&self) -> bool {
@@ -10390,11 +10416,13 @@ impl Proxy {
             }
         }
 
-        // Stream proxies must declare an explicit scheme (no HTTP default).
-        if self.listen_port.is_some() && self.backend_scheme.is_none() {
+        // The family is unknown, so no default applies.
+        if self.needs_explicit_scheme() && self.backend_scheme.is_none() {
             errors.push(format!(
-                "Stream proxy {:?} must set backend_scheme explicitly (tcp, tcps, udp, dtls) — no \
-                 default is applied to stream proxies",
+                "Proxy {:?} sets listen_port without listen_path, or with a field for stream \
+                 proxies such as frontend_tls, and must set backend_scheme explicitly (tcp, tcps, \
+                 udp, dtls for a stream proxy; http, https for an HTTP proxy) — no default is \
+                 applied",
                 self.id
             ));
         }

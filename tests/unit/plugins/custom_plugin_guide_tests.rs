@@ -7,6 +7,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 
 const GUIDE: &str = include_str!("../../../CUSTOM_PLUGINS.md");
+const MIGRATIONS_GUIDE: &str = include_str!("../../../docs/migrations.md");
 const MAX_CUSTOM_HEADER_NAME_BYTES: usize = 256;
 const MAX_CUSTOM_HEADER_VALUE_BYTES: usize = 8 * 1024;
 
@@ -144,4 +145,56 @@ fn guide_teaches_fail_closed_response_body_production_contract() {
             && GUIDE.contains("ResponseBodyProduction::Never"),
         "quick-start header-only sample must declare Never so copies do not inherit Undeclared"
     );
+}
+
+/// The migration runner sends the SQL unchanged, so an example that MySQL
+/// refuses fails only on MySQL, long after it passed on SQLite.
+#[test]
+fn migration_examples_override_sql_that_mysql_refuses() {
+    const REFUSED_BY_MYSQL: [&str; 2] = ["TEXT PRIMARY KEY", "CREATE INDEX IF NOT EXISTS"];
+
+    for (guide_name, guide) in [
+        ("CUSTOM_PLUGINS.md", GUIDE),
+        ("docs/migrations.md", MIGRATIONS_GUIDE),
+    ] {
+        // Rename the override fields first: `mysql: ` contains `sql: `.
+        let guide = guide
+            .replace("mysql: ", "@mysql ")
+            .replace("postgres: ", "@postgres ");
+        let mut checked = 0;
+        for example in guide.split("sql: ").skip(1) {
+            let default_sql = example.split('@').next().unwrap_or_default();
+            if !REFUSED_BY_MYSQL
+                .iter()
+                .any(|sql| default_sql.contains(*sql))
+            {
+                continue;
+            }
+            let mysql_override = example
+                .split_once("@mysql Some(")
+                .map(|(_, rest)| {
+                    let end = rest
+                        .find("\"),")
+                        .into_iter()
+                        .chain(rest.find("\"#),"))
+                        .min()
+                        .unwrap_or(rest.len());
+                    &rest[..end]
+                })
+                .unwrap_or_else(|| {
+                    panic!("{guide_name}: this SQL needs a sql_mysql override:\n{default_sql}")
+                });
+            for sql in REFUSED_BY_MYSQL {
+                assert!(
+                    !mysql_override.contains(sql),
+                    "{guide_name}: the MySQL override must not use `{sql}`:\n{mysql_override}"
+                );
+            }
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "{guide_name} has no migration example to check"
+        );
+    }
 }

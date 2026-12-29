@@ -581,7 +581,7 @@ pub(crate) async fn validate_deployment_candidate(
         crate::plugins::transaction_log_schema::validate_config_graph(
             &candidate,
             &http_client,
-            true,
+            |_| true,
         )
         .map_err(|_| DeploymentGraphInvalid)?;
         Ok::<_, anyhow::Error>(())

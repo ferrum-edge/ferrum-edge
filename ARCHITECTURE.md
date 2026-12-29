@@ -125,9 +125,9 @@ src/
 │   ├── mod.rs                 # Secret resolution orchestration
 │   ├── aws.rs                 # AWS Secrets Manager provider
 │   ├── azure.rs               # Azure Key Vault provider
-│   ├── env.rs                 # Environment variable secret provider
 │   ├── file.rs                # File-based secret provider
 │   ├── gcp.rs                 # GCP Secret Manager provider
+│   ├── registry.rs            # Suffix matching, conflict detection, startup ordering
 │   └── vault.rs               # HashiCorp Vault provider
 ├── service_discovery/         # Dynamic upstream discovery
 │   ├── mod.rs                 # Service discovery orchestrator
@@ -440,9 +440,8 @@ Discovered targets are merged with static upstream targets and fed into the load
 
 ### **10. Secrets Management (`src/secrets/`)**
 
-Pluggable secret resolution for configuration values:
+Pluggable secret resolution for configuration values. The registry (`registry.rs`) matches the variable suffix (such as `_FILE` or `_VAULT`) to a provider and rejects conflicting sources; a plain environment variable needs no provider:
 
-- **Environment variables** (`env.rs`) — resolve secrets from environment
 - **File** (`file.rs`) — resolve secrets from files on disk
 - **AWS Secrets Manager** (`aws.rs`) — resolve secrets from AWS
 - **Azure Key Vault** (`azure.rs`) — resolve secrets from Azure

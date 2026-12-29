@@ -5192,6 +5192,45 @@ async fn replay_stops_on_network_failure_without_removing_file() {
 }
 
 #[tokio::test]
+async fn refused_connection_is_a_network_failure_whatever_the_url_says() {
+    let temp = tempfile::tempdir().unwrap();
+    let spool = test_spool(&temp);
+    spool.write_events(&[sample_event("evt-refused")]).unwrap();
+
+    let err = replay_spool_once_for_tests(&spool, "http://127.0.0.1:1/tls-certificate/")
+        .await
+        .expect_err("a refused connection must be retryable");
+    assert!(err.contains("network"), "unexpected error class: {err}");
+}
+
+#[tokio::test]
+async fn failed_tls_handshake_is_a_tls_failure() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Answers the ClientHello in plaintext, so the handshake cannot succeed.
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let _ = stream
+            .write_all(b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n")
+            .await;
+        let mut request = Vec::new();
+        let _ = stream.read_to_end(&mut request).await;
+    });
+
+    let temp = tempfile::tempdir().unwrap();
+    let spool = test_spool(&temp);
+    spool.write_events(&[sample_event("evt-tls")]).unwrap();
+
+    let err = replay_spool_once_for_tests(&spool, &format!("https://{addr}/"))
+        .await
+        .expect_err("a failed handshake must be retryable");
+    server.abort();
+    assert!(err.contains("tls"), "unexpected error class: {err}");
+}
+
+#[tokio::test]
 async fn replay_splits_413_payload_and_preserves_event_ids() {
     let server = MockServer::start().await;
     // Whole 4-row file -> 413, then each half of size 2 -> 200.

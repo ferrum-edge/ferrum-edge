@@ -11400,6 +11400,13 @@ async fn gemini_maps_exact_generation_parameters_and_refuses_the_rest() {
         ("logprobs", json!(true), "logprobs"),
         ("top_logprobs", json!(2), "top_logprobs"),
         ("max_tokens", json!("8192"), "max_tokens"),
+        ("reasoning_effort", json!("high"), "reasoning_effort"),
+        ("functions", json!([{"name": "lookup"}]), "functions"),
+        (
+            "tools",
+            json!([{"type": "function", "function": {"name": "lookup", "strict": true}}]),
+            "tools",
+        ),
     ] {
         let mut body = base();
         body[field] = value;
@@ -11480,6 +11487,10 @@ async fn anthropic_maps_parallel_tool_calls_and_refuses_unrepresentable_paramete
     body["logit_bias"] = json!({});
     body["logprobs"] = json!(false);
     body["response_format"] = json!({"type": "text"});
+    body["verbosity"] = json!("medium");
+    body["functions"] = json!([]);
+    body["function_call"] = json!("none");
+    body["prediction"] = json!({"type": "content", "content": "Hello"});
     assert!(translate_anthropic_body(&body).await.is_some());
 
     for (field, value, param) in [
@@ -11495,6 +11506,14 @@ async fn anthropic_maps_parallel_tool_calls_and_refuses_unrepresentable_paramete
             "response_format",
         ),
         ("parallel_tool_calls", json!("no"), "parallel_tool_calls"),
+        ("reasoning", json!({"effort": "high"}), "reasoning"),
+        ("modalities", json!(["text", "audio"]), "modalities"),
+        ("function_call", json!("auto"), "function_call"),
+        (
+            "tools",
+            json!([{"type": "function", "function": {"name": "lookup", "strict": true}}]),
+            "tools",
+        ),
     ] {
         let mut body = base();
         body[field] = value;

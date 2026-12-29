@@ -3932,7 +3932,7 @@ impl MeshAuthz {
             "mesh_authz: Ambient UDP source pod UID matched the slice but its asserted \
              source.principal does not byte-match the CP-derived Workload.spiffe_id; per-pod \
              UDP policy scoping is degrading to mesh-wide for this workload. Verify the \
-             node-agent FERRUM_MESH_TRUST_DOMAIN and service-account SPIFFE derivation match \
+             node-agent FERRUM_K8S_TRUST_DOMAIN and service-account SPIFFE derivation match \
              the control plane's Workload identity"
         );
     }

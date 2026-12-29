@@ -14,7 +14,7 @@ root. Each patch is based on the output of all preceding patches:
 
 | Patch | Baseline | Purpose |
 |---|---|---|
-| [001](001-upgraded-h2-connect-error-reset/README.md) | Published Hyper 1.13.1 | Reset failed upgraded HTTP/2 CONNECT streams |
+| [001](001-upgraded-h2-connect-error-reset/README.md) | Published Hyper 1.13.1 | Reset failed upgraded HTTP/2 CONNECT streams, flush barrier and send progress for upgraded HTTP/2 streams |
 | [002](002-min-data-frame-capacity/README.md) | Hyper 1.13.1 + 001 | Pending body chunk foundation, positive-capacity progress and regressions |
 | [003](003-greedy-h1-read/README.md) | Hyper 1.13.1 + 001 + 002 | HTTP/1 read-ahead and upgrade error handoff |
 | [004](004-h2-body-write-timeout/README.md) | Hyper 1.13.1 + 001 + 002 + 003 | HTTP/2 request-body write-stall bound |

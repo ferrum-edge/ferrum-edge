@@ -3,7 +3,10 @@ image:
   # Defaults to the chart appVersion when empty. That tag must exist in the
   # container registry. Override with a published tag (for example
   # --set image.tag=<tag>). The latest tag is a moving development build of
-  # main, not a release; pin a published version or digest.
+  # main, not a release; pin a published version or digest. Write a digest after
+  # the tag: <tag>@sha256:<digest>. A pinned value is never rewritten, so where a
+  # workload needs the "-ebpf" or "-ebpf-tools" variant, pin that variant's tag
+  # and digest; the render fails otherwise.
   tag: ""
   pullPolicy: IfNotPresent
   # Names of imagePullSecrets to attach to the pod.
@@ -164,7 +167,7 @@ controlPlane:
   # FERRUM_ADMIN_ALLOWED_CIDRS: bare IPv4/IPv6 addresses or CIDRs, no brackets.
   # A full-family allowlist (0.0.0.0/0, ::/0, an IPv4-mapped /96, or a union
   # that covers a whole family) does NOT count as plaintext protection for
-  # control-plane/CA mode. While the computed exec probes are enabled the
+  # control-plane mode. While the computed exec probes are enabled the
   # allowlist must also cover the exact source address the admin accept loop
   # observes (127.0.0.1 for an IPv4 or wildcard bind, ::1 for an IPv6 wildcard).
   admin:
@@ -280,7 +283,7 @@ injector:
     injectCaFrom: ""
   # Additional namespaceSelector matchExpressions for the mutating webhook. The
   # chart always appends a NotIn rule for .Release.Namespace at render time so
-  # injector/CP/CA pods in the release namespace are never gated on the webhook
+  # injector/CP pods in the release namespace are never gated on the webhook
   # itself (issue #4155). objectSelector also excludes ferrum-mesh-injector pods.
   namespaceSelector:
     matchExpressions:
@@ -319,7 +322,8 @@ injector:
     certPath: /etc/ferrum/injector/tls/tls.crt
     keyPath: /etc/ferrum/injector/tls/tls.key
   # Set FERRUM_MESH_CAPTURE_MODE=iptables here to inject pod capture rules.
-  # The chart then promotes the injected sidecar/init image to -ebpf-tools.
+  # The chart then promotes an unpinned image.tag to -ebpf-tools for the injected
+  # sidecar/init image; a tag that pins a digest must already name -ebpf-tools.
   # Injected pods capture IPv4 and IPv6. A pod with a routable IPv6 address on
   # a node that cannot install the IPv6 rules fails its init container.
   # FERRUM_MESH_IP6TABLES_ENABLED: "false" here opts out and leaves the pod's
@@ -337,7 +341,9 @@ injector:
     FERRUM_MODE: injector
   # Injector mode has no admin /live|/health surface. Defaults use a TCP probe
   # against the webhook listen port (TLS listener accept = process up). Overrides
-  # may supply httpGet/tcpSocket/exec; keep liveness process-only.
+  # may supply tcpSocket/exec. An httpGet probe always fails: plain HTTP does not
+  # get past the TLS handshake, and an HTTPS GET is answered with 404. Keep
+  # liveness process-only.
   probes:
     startup:
       enabled: true
@@ -391,6 +397,18 @@ ambient:
   # FERRUM_MESH_HBONE_LISTEN_ADDR, default 0.0.0.0:15008). The container ports
   # `outbound`, `inbound` and `hbone` are derived from those addresses (a port
   # of 0 disables the listener and omits its container port).
+  # With nodeAgent.proxyMode=node_waypoint the chart also passes the outbound
+  # address to the node-agent, whose connect hooks redirect to its port (0 turns
+  # outbound capture off), unless nodeAgent.env sets the variable. Port 0 is not
+  # passed while ambient.env.FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED is
+  # on or comes from an external source, because the UDP/DTLS listeners need
+  # outbound capture in the node-agent. Captured outbound TCP connections then go
+  # to port 15001, where the proxy does not listen, and fail.
+  # The chart does not copy an external source
+  # (FERRUM_MESH_OUTBOUND_LISTEN_ADDR_FILE, _VAULT, ...): set the same one in
+  # nodeAgent.env. In local_pod mode the hooks redirect to the proxy inside each
+  # pod: if that proxy does not listen on 15001, set the same address in
+  # nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR.
   captureMode: iptables
   # Privileged one-shot preflight for the SETTLED host-netns UDP placement
   # (issue #3809). The installed placement ConfigMap is release desired state
@@ -581,6 +599,13 @@ eastWest:
   env:
     FERRUM_MODE: mesh
     FERRUM_MESH_TOPOLOGY: east_west_gateway
+  # Free-form extra pod volumes / container mounts, same shape as
+  # controlPlane.extraVolumes. The gateway needs a SPIFFE identity to start:
+  # mount the SPIRE Agent socket directory, or the Secrets behind the
+  # FERRUM_GATEWAY_SVID_*_PATH files, and set the matching env entries above. See
+  # "Workload identity" in the chart README.
+  extraVolumes: []
+  extraVolumeMounts: []
   # Drain-aware admin health exec (issue #4266). tcpSocket on tls-passthru is
   # not drain-aware: /health returns 503 as soon as termination begins while
   # /live stays 200. Admin stays loopback by default so the SNI Service does
@@ -672,7 +697,7 @@ observability:
         key: metrics-bearer-token
       valueFrom: {}
     serviceMonitor:
-      # Deployments (control plane, CA, east-west). Requires a non-loopback
+      # Deployments (control plane, east-west). Requires a non-loopback
       # admin bind on each enabled Deployment plus a metrics Service.
       enabled: true
       interval: 30s
@@ -743,11 +768,20 @@ observability:
     # configMapName: ferrum-mesh-dashboards
   alerts:
     enabled: true
-    certExpiringSeconds: 604800
-    # Critical alert when an SVID has less than this long until expiry.
-    # Default 600s (10m) is comfortably below the half-life rotation point for
-    # SPIRE's default 1h workload SVID TTL.
+    # Warning alert when an SVID has had less than this long until expiry for 5
+    # minutes, so the default 1200s (20m) fires with about 15 minutes left. SPIRE
+    # and Ferrum's internal CA replace an SVID at about half its lifetime, so both
+    # defaults fit 1h SVIDs. For other lifetimes see "Alerting reference" in
+    # docs/spire_deployment.md.
+    certExpiringSeconds: 1200
+    # Critical alert when an SVID has had less than this long until expiry for 2
+    # minutes, so the default 600s (10m) fires with about 8 minutes left.
     svidExpiringCriticalSeconds: 600
+    # Warning alert when a data plane has had no connected config stream to a
+    # control plane for this many seconds. This is the hold time of the alert, so
+    # leave a data plane enough time to reconnect. The alert is silent for data
+    # planes on images up to 1.5.0: upgrade them before you rely on it. See
+    # "Metrics scrape" in the README.
     cpStaleConfigSeconds: 300
     policyDenyRatePerSecond: 1
     mtlsHandshakeFailureRatePerSecond: 0
@@ -768,11 +802,15 @@ nodeAgent:
   env: {}
   # Empty repository/tag inherit the top-level image repository/tag. When
   # captureMode=ebpf, the template automatically appends "-ebpf" to the
-  # resolved tag unless it is already present, selecting the real capture image
-  # instead of the default mock/no-op image. The node-agent always uses the
-  # DISTROLESS "-ebpf" variant; only the ambient proxy's UDP lifecycle and
-  # NodeWaypoint UDP/DTLS Service-path steering select the tools-capable
-  # "-ebpf-tools" superset (see ambient-daemonset.yaml).
+  # resolved tag, selecting the real capture image instead of the default
+  # mock/no-op image. A tag that already names "-ebpf" or its shell-capable
+  # superset "-ebpf-tools" is not changed. A tag that pins a digest must name one
+  # of the two: <tag>-ebpf@sha256:<digest>. The CNI uninstall hook uses the same
+  # image. With fallbackMode=fail the node-agent needs only the DISTROLESS
+  # "-ebpf" variant. If image.tag names "-ebpf-tools" for the ambient proxy, set
+  # the tag here to "<tag>-ebpf" to keep the node-agent distroless. The
+  # deprecated fallbackMode=iptables needs "-ebpf-tools" to remove stale host
+  # rules.
   image:
     repository: ""
     tag: ""
@@ -970,8 +1008,8 @@ nodeAgent:
     # and never setns()s into a pod network namespace.
     dropCapSysAdmin: true
     # Pod-wide seccomp profile. RuntimeDefault is the containerd default
-    # and permits every syscall the agent needs (bpf, setsockopt, sh -c
-    # iptables fallback, etc.). Override with type: Localhost and
+    # and permits every syscall the agent needs (bpf, setsockopt, execve of
+    # `ip` for the ingress redirect, etc.). Override with type: Localhost and
     # localhostProfile: <path> to load a custom tightened profile (see
     # docs/node_agent_security.md for a template). The whole map is
     # passed through verbatim, so any other fields the Kubernetes API

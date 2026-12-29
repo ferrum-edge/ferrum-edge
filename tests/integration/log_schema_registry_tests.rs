@@ -18,8 +18,9 @@ use ferrum_edge::plugins::api_chargeback_sink::{
 };
 use ferrum_edge::plugins::utils::log_schema::{
     CHARGE_EVENT_FIELDS, CHARGEBACK_REPORT_FIELDS, DEBUG_HTTP_FIELDS, DEBUG_STREAM_FIELDS,
-    DEBUG_WS_FIELDS, HTTP_FIELDS, STREAM_FIELDS, SchemaCapabilities, SchemaView, SummarySchema,
-    WS_DISCONNECT_FIELDS,
+    DEBUG_WS_FIELDS, FieldMeta, HTTP_FIELDS, NativeText, STREAM_FIELDS, SchemaCapabilities,
+    SchemaSerializable, SchemaView, SummarySchema, WS_DISCONNECT_FIELDS,
+    transform::TRANSFORMABLE_FIELDS,
 };
 use ferrum_edge::plugins::{
     Direction, DisconnectCause, StreamTransactionSummary, TransactionSummary,
@@ -189,6 +190,39 @@ fn stream_fields_declaration_order_matches_struct() {
             registry_order[i]
         );
     }
+}
+
+/// Every transformable field a record carries must reach the transform path as
+/// text. `NotTransformable` drops the field from a record whose schema
+/// transforms it. The WebSocket-disconnect record is private to `ws_logging`,
+/// so `ws_logging_tests.rs` covers it through an emitted batch.
+fn assert_transformable_fields_are_exposed<T: SchemaSerializable>(
+    record: &T,
+    registry: &[FieldMeta],
+    label: &str,
+) {
+    for name in TRANSFORMABLE_FIELDS {
+        if registry.iter().any(|f| f.name == *name) {
+            assert!(
+                matches!(record.native_text(name), NativeText::Text(_)),
+                "{label} carries transformable field `{name}` but does not expose it as text"
+            );
+        }
+    }
+}
+
+#[test]
+fn transformable_fields_are_exposed_as_text() {
+    assert_transformable_fields_are_exposed(
+        &fully_populated_http(),
+        HTTP_FIELDS,
+        "TransactionSummary",
+    );
+    assert_transformable_fields_are_exposed(
+        &fully_populated_stream(),
+        STREAM_FIELDS,
+        "StreamTransactionSummary",
+    );
 }
 
 /// Drift guard for the WebSocket-disconnect field registry.

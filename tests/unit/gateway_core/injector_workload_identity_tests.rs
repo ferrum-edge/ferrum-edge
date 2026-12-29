@@ -321,6 +321,23 @@ fn the_verified_token_cache_limit_follows_the_injector_into_the_sidecar() {
     );
 }
 
+/// A sidecar in a cluster whose DNS domain is not `cluster.local` must read
+/// Service host names with the domain the control plane uses.
+#[test]
+fn the_cluster_domain_follows_the_injector_into_the_sidecar() {
+    const DOMAIN: &str = "FERRUM_MESH_CLUSTER_DOMAIN";
+    let domain = |vars: &[(&str, &str)]| {
+        let config = parse(vars).expect("config");
+        let injected = apply(&pod(), &patch_ops(&admit(&config, &pod())));
+        env_entry(sidecar(&injected), DOMAIN).cloned()
+    };
+    assert_eq!(domain(&[]), None);
+    assert_eq!(
+        domain(&[(DOMAIN, "corp.local")]),
+        Some(json!({"name": DOMAIN, "value": "corp.local"}))
+    );
+}
+
 #[test]
 fn secret_key_id_is_read_from_the_signing_secret_in_the_pod_namespace() {
     let config = parse(&[

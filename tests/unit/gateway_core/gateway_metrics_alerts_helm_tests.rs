@@ -311,3 +311,35 @@ fn hosted_ci_asserts_runbook_and_dashboard_coverage() {
         );
     }
 }
+
+/// The gauge behind the expiry alert reads the configured source, so the alert
+/// clears without the listener having adopted the certificate. Live reload is
+/// off by default, and the runbook must say that a rollout is then needed.
+#[test]
+fn certificate_expiry_runbook_asks_for_a_rollout_without_live_reload() {
+    let defaults = ferrum_edge::config::EnvConfig::default();
+    assert!(!defaults.frontend_tls_live_reload_enabled);
+    assert!(!defaults.db_tls_live_reload_enabled);
+
+    let runbook = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/runbooks/gateway.md"),
+    )
+    .expect("read docs/runbooks/gateway.md");
+    let section = runbook
+        .split("\n## ")
+        .find(|section| section.starts_with("FerrumGatewayTlsCertExpiringSoon\n"))
+        .expect("certificate expiry runbook section");
+    let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needle in [
+        "only when `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED=true`",
+        "publish the certificate first, then restart or roll out the gateway",
+        "`FERRUM_DB_TLS_LIVE_RELOAD_ENABLED` (default `false`)",
+        "The gauge describes the certificate in the configured source, not the one the listener serves",
+        "it clears when every replica reports more than `certExpiringSeconds`",
+        "`ferrum_tls_inventory_snapshot_timestamp_seconds` of that replica with the time of the publication",
+        "three matchers: `alertname`, and the `cert_id` and `namespace` of that leaf",
+        "openssl s_client",
+    ] {
+        assert!(section.contains(needle), "the runbook must say: {needle}");
+    }
+}

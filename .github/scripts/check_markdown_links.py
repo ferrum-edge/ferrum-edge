@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate first-party Markdown relative links and GitHub heading slugs.
+"""Validate first-party Markdown relative links, heading slugs, and table rows.
 
 Checks first-party `*.md` files for relative file targets and `#fragment` anchors
 using GitHub's heading-slug algorithm (GFM / html-pipeline TableOfContentsFilter):
@@ -8,6 +8,10 @@ using GitHub's heading-slug algorithm (GFM / html-pipeline TableOfContentsFilter
 2. strip punctuation (keep Unicode word characters, hyphens, spaces, underscores)
 3. spaces → hyphens
 4. duplicate headings get `-1`, `-2`, …
+
+A table row must not have text in more cells than its header. GitHub ends a cell
+at every unescaped `|`, also inside a code span, and drops the cells beyond the
+header, so the rest of such a row is missing from the rendered page.
 
 External URLs (`http(s):`, `mailto:`, …) are ignored. Vendored and other
 generated trees are excluded explicitly rather than skipped silently.
@@ -54,6 +58,16 @@ ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
 CUSTOM_HEADING_ID_RE = re.compile(r"\s*\{#([A-Za-z0-9_-]+)\}\s*$")
 GITHUB_LINE_FRAGMENT_RE = re.compile(r"^L\d+(?:-L\d+)?$")
 FENCE_RE = re.compile(r"^(```|~~~)")
+TABLE_DELIMITER_RE = re.compile(r"^\|\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$")
+# The marker that opens a fenced code block, without its info string.
+CODE_FENCE_RE = re.compile(r"`{3,}(?=[^`]*$)|~{3,}")
+# HTML that GitHub passes through up to its end marker, blank lines included.
+RAW_HTML_RE = re.compile(r"<(!--|(?:pre|script|style|textarea)\b)", re.IGNORECASE)
+# A line that starts another block, and so ends a table: a block quote, heading,
+# HTML, footnote, list item, or thematic break.
+BLOCK_START_RE = re.compile(
+    r"[>#<]|\[\^|(?:[-+*]|\d{1,9}[.)])(?:\s|$)|([-_*])(?:\s*\1){2,}$"
+)
 
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
 
@@ -75,6 +89,21 @@ class LinkError:
     def format(self) -> str:
         rel = self.source.as_posix()
         return f"{rel}:{self.line}: unresolved target `{self.target}` ({self.reason})"
+
+
+@dataclass(frozen=True)
+class TableRowError:
+    source: Path
+    line: int
+    cells: int
+    columns: int
+
+    def format(self) -> str:
+        rel = self.source.as_posix()
+        return (
+            f"{rel}:{self.line}: table row has {self.cells} cells but its header has "
+            f"{self.columns}; write a literal `|` inside a cell as `\\|`"
+        )
 
 
 def posix_rel(path: Path, root: Path = REPO_ROOT) -> str:
@@ -192,6 +221,60 @@ def iter_inline_links(content: str, source: Path) -> Iterable[LinkRef]:
             yield LinkRef(source=source, line=lineno, target=match.group(2).strip())
 
 
+def table_cells(row: str) -> list[str]:
+    return row.replace("\\|", "\\").removeprefix("|").removesuffix("|").split("|")
+
+
+def iter_table_row_errors(content: str, source: Path) -> Iterable[TableRowError]:
+    """Yield table rows with text in a cell that the header has no column for.
+
+    Only the plain layout is read: a blank line, then a header and a delimiter row
+    that start with `|` at the same indentation, below that of a code block. A
+    table in any other layout is skipped, because a missed row is better than an
+    error for a row that GitHub renders in full.
+    """
+    fence = ""
+    html_end = ""
+    above = previous = ""
+    # Column count and indentation of the table being read; 0 columns outside one.
+    columns = table_indent = 0
+    for lineno, raw_line in enumerate(content.splitlines(), 1):
+        line = raw_line.expandtabs(4).rstrip()
+        row = line.lstrip()
+        indent = len(line) - len(row)
+        if fence:
+            if indent < 4 and row.startswith(fence) and not row.strip(fence[0]):
+                fence = ""
+            continue
+        if html_end:
+            if html_end in row.lower():
+                html_end = ""
+            continue
+        if indent < 4:
+            if opening := CODE_FENCE_RE.match(row):
+                fence = opening.group()
+            elif opening := RAW_HTML_RE.match(row):
+                tag = opening.group(1).lower()
+                end = "-->" if tag == "!--" else f"</{tag}>"
+                html_end = "" if end in row.lower() else end
+        if not row or indent != table_indent or fence or BLOCK_START_RE.match(row):
+            columns = 0
+        if columns:
+            cells = table_cells(row)
+            if any(cell.strip() for cell in cells[columns:]):
+                yield TableRowError(source=source, line=lineno, cells=len(cells), columns=columns)
+        elif (
+            indent < 4
+            and TABLE_DELIMITER_RE.match(row)
+            and previous.startswith(" " * indent + "|")
+            and not above
+            and len(table_cells(previous.lstrip())) == len(table_cells(row))
+        ):
+            columns = len(table_cells(row))
+            table_indent = indent
+        above, previous = previous, line
+
+
 def normalize_link_destination(raw: str) -> str | None:
     target = raw.strip()
     if not target or target in {"#", "/"}:
@@ -215,8 +298,8 @@ def check_file(
     *,
     root: Path,
     slug_cache: dict[Path, set[str]],
-) -> list[LinkError]:
-    errors: list[LinkError] = []
+) -> list[LinkError | TableRowError]:
+    errors: list[LinkError | TableRowError] = []
     try:
         content = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -287,12 +370,13 @@ def check_file(
                     f"missing heading slug `#{frag}`",
                 )
             )
+    errors.extend(iter_table_row_errors(content, path))
     return errors
 
 
-def check_repository(root: Path = REPO_ROOT) -> list[LinkError]:
+def check_repository(root: Path = REPO_ROOT) -> list[LinkError | TableRowError]:
     slug_cache: dict[Path, set[str]] = {}
-    errors: list[LinkError] = []
+    errors: list[LinkError | TableRowError] = []
     for path in first_party_markdown_files(root):
         errors.extend(check_file(path, root=root, slug_cache=slug_cache))
     return errors
@@ -353,6 +437,27 @@ def run_self_test(root: Path = REPO_ROOT) -> None:
         err.line == 4 and "missing heading slug" in err.reason for err in synth_errors
     ), synth_errors
     assert all(":" in err.format() and err.target in err.format() for err in synth_errors)
+
+    # Each case follows a two-column header, so its first line is line 3.
+    header = "| Key | Meaning |\n|---|---|\n"
+    split = "| `a|b` | split |\n"
+    row_cases: tuple[tuple[str, str, list[int]], ...] = (
+        ("split row", split, [3]),
+        ("escaped pipe", "| `a\\|b` | escaped |\n", []),
+        ("escaped pipe in an extra cell", "| a | b | \\| |\n", [3]),
+        ("empty extra cell", "| a | b | |\n", []),
+        ("row after a one-cell row", "short\n" + split, [4]),
+        ("block quote after the table", "> a | b | c\n" + split, []),
+        ("list item after the table", "- a | b | c\n", []),
+        ("text after the table", "\na | b | c\n", []),
+        ("deeper code block after the table", "    a | b | c\n", []),
+        ("fenced example", f"````text\n```\n\n{header}{split}````\n", []),
+        ("commented-out table", f"<!--\n\n{header}{split}-->\n", []),
+        ("table after a comment", f"<!-- note -->\n\n{header}{split}", [7]),
+    )
+    for name, body, expected_lines in row_cases:
+        found = [err.line for err in iter_table_row_errors(header + body, fixture)]
+        assert found == expected_lines, (name, found)
 
     # Discovery stays inside the checkout even when it contains a symlink to
     # an external Markdown tree. Directory symlinks must not be traversed.
@@ -449,14 +554,15 @@ def main(argv: list[str] | None = None) -> int:
         checked = len(first_party_markdown_files(root))
         print(
             f"Checked {checked} first-party Markdown files; "
-            "all first-party relative links and GitHub heading slugs resolved."
+            "all first-party relative links and GitHub heading slugs resolved, "
+            "and no checked table row has text beyond its header."
         )
         return 0
 
     for err in errors:
         print(f"::error file={err.source.as_posix()},line={err.line}::{err.format()}")
     print(
-        f"markdown link-check failed with {len(errors)} unresolved target(s)",
+        f"markdown link-check failed with {len(errors)} problem(s)",
         file=sys.stderr,
     )
     return 1

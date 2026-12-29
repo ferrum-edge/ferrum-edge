@@ -5,9 +5,9 @@
 //! `BatchingLogger<LokiEntry>` to decouple the proxy hot path from network I/O.
 //!
 //! Loki-specific features:
-//! - **Labels**: Low-cardinality indexed labels (service, environment, proxy
-//!   ID, status class, per-instance emitter) configurable via `labels` map in
-//!   plugin config.
+//! - **Labels**: Low-cardinality indexed labels: the static `labels` map from
+//!   plugin config, plus proxy ID, status class (HTTP entries), protocol
+//!   (stream entries), and a reserved per-instance emitter.
 //! - **Structured log lines**: Full transaction details serialized as JSON
 //!   strings inside Loki `values` entries.
 //! - **Batching by label set**: Entries are grouped by their label fingerprint
@@ -275,7 +275,8 @@ struct LabelConfig {
     static_labels: BTreeMap<String, String>,
     /// Whether to add `proxy_id` as a label (default true).
     include_proxy_id: bool,
-    /// Whether to add status class (2xx/3xx/4xx/5xx) as a label (default true).
+    /// Whether to add status class (2xx/3xx/4xx/5xx/other) as a label on HTTP
+    /// entries (default true).
     include_status_class: bool,
 }
 

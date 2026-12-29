@@ -215,7 +215,7 @@ Plugins execute by priority (lower = first):
 | `keyauth` | `{"key": "..."}` | `ConsumerIndex::find_by_api_key()` |
 | `basicauth` | `{"password_hash": "..."}` | `ConsumerIndex::find_by_username()` |
 | `jwt` | `{"secret": "..."}` | `ConsumerIndex::find_by_identity()` |
-| `hmac_auth` | `{"secret": "..."}` | `ConsumerIndex::find_by_identity()` |
+| `hmac_auth` | `{"secret": "..."}` | `ConsumerIndex::find_hmac_by_identity()` |
 
 ### HMAC Signing String
 

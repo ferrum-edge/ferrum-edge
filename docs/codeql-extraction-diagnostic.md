@@ -39,6 +39,6 @@ Warnings may repeat; absence of a warning does not prove complete modeling.
 The binding inventory proves file existence only, not extraction of every path.
 
 These two profiles are a diagnostic comparison. They do not cover every optional
-feature or platform, and must not replace the `codeql.yml` Rust analysis (daily
-and manual dispatch) without a separate coverage decision. Existing CodeQL baseline alerts still need independent
+feature or platform, and must not replace the `codeql.yml` Rust analysis (twice
+a week and manual dispatch) without a separate coverage decision. Existing CodeQL baseline alerts still need independent
 triage. This extraction-only workflow neither counts nor validates those alerts.

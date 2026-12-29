@@ -97,11 +97,17 @@ spec:
             {{- with (include "ferrum-mesh.adminTlsVolumeMount" (dict "resolved" $admin)) }}
             {{- . | nindent 12 }}
             {{- end }}
+            {{- with .Values.eastWest.extraVolumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
         {{- with (include "ferrum-mesh.adminTlsVolume" (dict "resolved" $admin)) }}
         {{- . | nindent 8 }}
+        {{- end }}
+        {{- with .Values.eastWest.extraVolumes }}
+        {{- toYaml . | nindent 8 }}
         {{- end }}
 ---
 apiVersion: v1

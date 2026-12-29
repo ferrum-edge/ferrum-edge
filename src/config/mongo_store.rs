@@ -6093,15 +6093,25 @@ mod inner {
             Ok(overage)
         }
 
-        /// Delete proxy_group-scoped plugin configs that are no longer referenced
-        /// by any proxy's embedded `plugins` array. Called after proxy deletion or
-        /// update (which may remove associations).
+        /// Delete the proxy_group-scoped plugin configs in `previously_associated`
+        /// that are no longer referenced by any proxy's embedded `plugins` array.
+        /// Called after a proxy or API-spec write that may have removed
+        /// associations.
+        ///
+        /// Only configs the written proxy referenced are candidates. A config
+        /// that no proxy has attached yet did not lose an association, so it
+        /// survives.
         async fn cleanup_orphaned_proxy_group_plugins(
             &self,
             namespace: &str,
+            previously_associated: &[String],
         ) -> Result<Vec<(String, String)>, anyhow::Error> {
-            self.cleanup_orphaned_proxy_group_plugins_opt_session(namespace, None)
-                .await
+            self.cleanup_orphaned_proxy_group_plugins_opt_session(
+                namespace,
+                previously_associated,
+                None,
+            )
+            .await
         }
 
         /// Same as [`Self::cleanup_orphaned_proxy_group_plugins`] but optionally
@@ -6109,109 +6119,42 @@ mod inner {
         async fn cleanup_orphaned_proxy_group_plugins_opt_session(
             &self,
             namespace: &str,
-            session: Option<&mut ClientSession>,
+            previously_associated: &[String],
+            mut session: Option<&mut ClientSession>,
         ) -> Result<Vec<(String, String)>, anyhow::Error> {
-            if let Some(s) = session {
-                let plugin_configs = self.plugin_configs();
-                let mut cursor = plugin_configs
-                    .find(doc! { "scope": "proxy_group", "namespace": namespace })
-                    // `_id` is composite (issue #4627); the bare plugin
-                    // config id lives in `id`.
-                    .projection(doc! { "_id": 0, "id": 1, "namespace": 1 })
-                    .session(&mut *s)
-                    .await?;
-                let mut group_plugins: Vec<(String, String)> = Vec::new();
-                while cursor.advance(&mut *s).await? {
-                    let doc = cursor.deserialize_current()?;
-                    if let Ok(id) = doc.get_str("id") {
-                        let namespace = doc
-                            .get_str("namespace")
-                            .map(str::to_string)
-                            .unwrap_or_else(|_| crate::config::types::default_namespace());
-                        group_plugins.push((id.to_string(), namespace));
-                    }
-                }
-                drop(cursor);
-
-                let mut deleted = Vec::new();
-                for (id, namespace) in &group_plugins {
-                    let count = self
-                        .proxies()
-                        .count_documents(doc! {
-                            "namespace": namespace,
-                            "plugins.plugin_config_id": id,
-                        })
-                        .session(&mut *s)
-                        .await?;
-                    if count == 0 {
-                        info!(
-                            "Cascade-deleting orphaned proxy_group plugin config {}",
-                            crate::startup::sanitize_startup_scalar(id)
-                        );
-                        let result = self
-                            .plugin_configs()
-                            .delete_one(doc! {
-                                "_id": namespaced_doc_id(namespace, id),
-                                "namespace": namespace,
-                            })
-                            .session(&mut *s)
-                            .await?;
-                        if result.deleted_count > 0 {
-                            deleted.push((id.clone(), namespace.clone()));
-                        }
-                    }
-                }
-                return Ok(deleted);
-            }
-
-            // Find all proxy_group-scoped plugin config IDs
+            let proxies = self.proxies();
             let plugin_configs = self.plugin_configs();
-            let mut cursor = plugin_configs
-                .find(doc! { "scope": "proxy_group", "namespace": namespace })
-                // `_id` is composite (issue #4627); the bare plugin config id
-                // lives in `id`.
-                .projection(doc! { "_id": 0, "id": 1, "namespace": 1 })
-                .await?;
-            let mut group_plugins: Vec<(String, String)> = Vec::new();
-            while cursor.advance().await? {
-                let doc = cursor.deserialize_current()?;
-                if let Ok(id) = doc.get_str("id") {
-                    let namespace = doc
-                        .get_str("namespace")
-                        .map(str::to_string)
-                        .unwrap_or_else(|_| crate::config::types::default_namespace());
-                    group_plugins.push((id.to_string(), namespace));
-                }
-            }
-
             let mut deleted = Vec::new();
-            for (id, namespace) in &group_plugins {
-                // Check if any proxy still references this plugin config
-                let count = self
-                    .proxies()
-                    .count_documents(doc! {
-                        "namespace": namespace,
-                        "plugins.plugin_config_id": id,
-                    })
-                    .await?;
-                if count == 0 {
+            for id in previously_associated {
+                let mut references = proxies.count_documents(doc! {
+                    "namespace": namespace,
+                    "plugins.plugin_config_id": id,
+                });
+                if let Some(session) = session.as_deref_mut() {
+                    references = references.session(session);
+                }
+                if references.await? > 0 {
+                    continue;
+                }
+                // The association names the config, so its `_id` is known. A
+                // stored `id` that disagrees with `_id` must not choose what is
+                // deleted.
+                let mut deletion = plugin_configs.delete_one(doc! {
+                    "_id": namespaced_doc_id(namespace, id),
+                    "namespace": namespace,
+                    "scope": "proxy_group",
+                });
+                if let Some(session) = session.as_deref_mut() {
+                    deletion = deletion.session(session);
+                }
+                if deletion.await?.deleted_count > 0 {
                     info!(
                         "Cascade-deleting orphaned proxy_group plugin config {}",
                         crate::startup::sanitize_startup_scalar(id)
                     );
-                    let result = self
-                        .plugin_configs()
-                        .delete_one(doc! {
-                            "_id": namespaced_doc_id(namespace, id),
-                            "namespace": namespace,
-                        })
-                        .await?;
-                    if result.deleted_count > 0 {
-                        deleted.push((id.clone(), namespace.clone()));
-                    }
+                    deleted.push((id.clone(), namespace.to_string()));
                 }
             }
-
             Ok(deleted)
         }
 
@@ -10477,6 +10420,21 @@ mod inner {
             .collect()
     }
 
+    /// Bare ids of the plugin configs a stored proxy document associates.
+    fn associated_plugin_config_ids(proxy_doc: &Document) -> Vec<String> {
+        proxy_doc
+            .get_array("plugins")
+            .map(|associations| {
+                associations
+                    .iter()
+                    .filter_map(|association| association.as_document())
+                    .filter_map(|association| association.get_str("plugin_config_id").ok())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// MongoDB filter document for an admin list query: the namespace, the
     /// `q` search (see [`crate::config::list_query`] for the matching rule)
     /// and the `ids` set. Every `$regex` is built by
@@ -12109,10 +12067,11 @@ mod inner {
                 .run()?;
 
             // Serving-mode repairability (issue #4526), parity with the SQL
-            // loader: quarantine stored plugin rows the shared construction
-            // gate refuses so `database` mode still reaches its admin listener
-            // and the offending row stays deletable in-band. CP loads keep
-            // rejecting so an unconstructible row is never broadcast.
+            // loader: quarantine enabled `OptionalFailOpen` rows the shared
+            // construction gate refuses so `database` mode still reaches its
+            // admin listener and the offending row stays deletable in-band. CP
+            // loads never quarantine: they admit and broadcast a refused
+            // `OptionalFailOpen` row, and each data plane omits the instance.
             if matches!(purpose, FullConfigLoadPurpose::Runtime) {
                 let quarantined =
                     crate::config::validation_pipeline::quarantine_unconstructible_plugin_configs(
@@ -13084,7 +13043,7 @@ mod inner {
                                 // Establish target existence before admission
                                 // guards so a concurrent delete surfaces as a
                                 // no-match update, not a route conflict.
-                                if this
+                                let Some(previous_doc) = this
                                     .proxies()
                                     .find_one(doc! {
                                         "_id": namespaced_doc_id(namespace.as_str(), id),
@@ -13092,10 +13051,9 @@ mod inner {
                                     })
                                     .session(&mut *s)
                                     .await?
-                                    .is_none()
-                                {
+                                else {
                                     return Ok((false, Vec::<(String, String)>::new()));
-                                }
+                                };
                                 // Route-bucket lock + uniqueness re-check +
                                 // upstream reference guard, all in-session so
                                 // concurrent admissions serialize (DB-H1/DB-H4).
@@ -13146,6 +13104,7 @@ mod inner {
                                 let orphaned = this
                                     .cleanup_orphaned_proxy_group_plugins_opt_session(
                                         namespace.as_str(),
+                                        &associated_plugin_config_ids(&previous_doc),
                                         Some(&mut *s),
                                     )
                                     .await
@@ -13202,6 +13161,7 @@ mod inner {
                 return Ok(false);
             };
             let previous_upstream_id = previous_doc.get_str("upstream_id").ok().map(str::to_string);
+            let previous_plugin_ids = associated_plugin_config_ids(&previous_doc);
             let upstream_ref_changed = proxy.upstream_id.is_some()
                 && proxy.upstream_id.as_deref() != previous_upstream_id.as_deref();
             if upstream_ref_changed
@@ -13316,9 +13276,9 @@ mod inner {
                 .await;
                 return Err(err);
             }
-            let orphaned_proxy_group_plugin_deletes =
-                self.cleanup_orphaned_proxy_group_plugins(&proxy.namespace)
-                    .await?;
+            let orphaned_proxy_group_plugin_deletes = self
+                .cleanup_orphaned_proxy_group_plugins(&proxy.namespace, &previous_plugin_ids)
+                .await?;
             for (plugin_id, namespace) in orphaned_proxy_group_plugin_deletes {
                 self.record_config_change(&namespace, "plugin_config", &plugin_id, "delete")
                     .await?;
@@ -13567,6 +13527,7 @@ mod inner {
                                 let orphaned_proxy_group_plugin_deletes = this
                                     .cleanup_orphaned_proxy_group_plugins_opt_session(
                                         namespace.as_str(),
+                                        &associated_plugin_config_ids(&proxy_doc),
                                         Some(&mut *s),
                                     )
                                     .await
@@ -13751,8 +13712,12 @@ mod inner {
                     }
                 }
             }
-            let orphaned_proxy_group_plugin_deletes =
-                self.cleanup_orphaned_proxy_group_plugins(namespace).await?;
+            let orphaned_proxy_group_plugin_deletes = self
+                .cleanup_orphaned_proxy_group_plugins(
+                    namespace,
+                    &associated_plugin_config_ids(&proxy_doc),
+                )
+                .await?;
             if result.deleted_count > 0 {
                 self.record_config_change(&proxy_namespace, "proxy", id, "delete")
                     .await?;
@@ -17942,7 +17907,6 @@ mod inner {
 
             Self::run_mtls_dns_mutations(&mut mtls_leases, async {
                 let use_replica_set = self.replica_set_configured();
-                let mut orphaned_proxy_group_plugin_deletes = Vec::new();
                 if use_replica_set {
                     // With a replica set: use a multi-document transaction.
                     let connection = self.connection();
@@ -17962,17 +17926,11 @@ mod inner {
                         upsert_changes.push((pc.namespace.clone(), "plugin_config", pc.id.clone()));
                     }
                     let guard_params = ProxyWriteGuardParams::from_proxy(&bundle.proxy);
-                    orphaned_proxy_group_plugin_deletes = session
+                    session
                         .start_transaction()
                         .and_run(
-                            (
-                                self,
-                                prepared_docs,
-                                guard_params,
-                                upsert_changes,
-                                spec.namespace.clone(),
-                            ),
-                            |s, (this, prepared_docs, guard_params, upsert_changes, namespace)| {
+                            (self, prepared_docs, guard_params, upsert_changes),
+                            |s, (this, prepared_docs, guard_params, upsert_changes)| {
                                 Box::pin(async move {
                                     if let Some((_, doc)) = &prepared_docs.upstream {
                                         this.upstreams()
@@ -18000,13 +17958,6 @@ mod inner {
                                         .insert_one(prepared_docs.spec.clone())
                                         .session(&mut *s)
                                         .await?;
-                                    let orphaned = this
-                                        .cleanup_orphaned_proxy_group_plugins_opt_session(
-                                            namespace.as_str(),
-                                            Some(&mut *s),
-                                        )
-                                        .await
-                                        .map_err(anyhow_to_mongo_error)?;
                                     for change in upsert_changes.iter() {
                                         let (namespace, resource_type, resource_id) = change;
                                         this.record_config_change_in_session(
@@ -18018,17 +17969,7 @@ mod inner {
                                         )
                                         .await?;
                                     }
-                                    for (plugin_id, namespace) in &orphaned {
-                                        this.record_config_change_in_session(
-                                            &mut *s,
-                                            namespace.as_str(),
-                                            "plugin_config",
-                                            plugin_id.as_str(),
-                                            "delete",
-                                        )
-                                        .await?;
-                                    }
-                                    Ok(orphaned)
+                                    Ok(())
                                 })
                             },
                         )
@@ -18088,15 +18029,6 @@ mod inner {
                             )
                             .await?;
                         }
-                        for (plugin_id, namespace) in &orphaned_proxy_group_plugin_deletes {
-                            self.record_config_change(
-                                namespace,
-                                "plugin_config",
-                                plugin_id,
-                                "delete",
-                            )
-                            .await?;
-                        }
 
                         Ok(())
                     }
@@ -18123,11 +18055,6 @@ mod inner {
                 }
                 namespaces_to_compact.insert(bundle.proxy.namespace.clone());
                 namespaces_to_compact.extend(bundle.plugins.iter().map(|pc| pc.namespace.clone()));
-                namespaces_to_compact.extend(
-                    orphaned_proxy_group_plugin_deletes
-                        .iter()
-                        .map(|(_, namespace)| namespace.clone()),
-                );
                 for namespace in namespaces_to_compact {
                     self.compact_config_changes_best_effort(&namespace).await;
                 }
@@ -18526,6 +18453,7 @@ mod inner {
             //
             // See the SQL parity test `replace_with_changed_resources_keeps_manual_proxy_plugin_association`
             // in admin_db_api_specs_tests.rs for the invariant being maintained.
+            let mut previous_plugin_ids: Vec<String> = Vec::new();
             let proxy_to_persist: std::borrow::Cow<'_, crate::admin::api_specs::ExtractedBundle> = {
                 // 2. Existing proxy doc (may be absent on first replace or orphaned).
                 let existing_proxy_doc = self
@@ -18537,6 +18465,7 @@ mod inner {
                     .await?;
 
                 if let Some(existing_doc) = existing_proxy_doc {
+                    previous_plugin_ids = associated_plugin_config_ids(&existing_doc);
                     // 3. Manual associations = existing plugins not in spec-owned set.
                     let existing_proxy = doc_to_proxy(existing_doc)?;
                     let new_spec_plugin_ids: std::collections::HashSet<&str> = bundle
@@ -18679,6 +18608,7 @@ mod inner {
                             upsert_changes,
                             removed_replaced_plugin_config_ids.clone(),
                             removed_replaced_upstream_ids.clone(),
+                            previous_plugin_ids.clone(),
                         ),
                         |s,
                          (
@@ -18691,6 +18621,7 @@ mod inner {
                             upsert_changes,
                             removed_plugin_ids,
                             removed_upstream_ids,
+                            previous_plugin_ids,
                         )| {
                             Box::pin(async move {
                                 this.ensure_no_external_spec_upstream_refs_opt_session(
@@ -18760,6 +18691,7 @@ mod inner {
                                 let orphaned = this
                                     .cleanup_orphaned_proxy_group_plugins_opt_session(
                                         namespace.as_str(),
+                                        previous_plugin_ids.as_slice(),
                                         Some(&mut *s),
                                     )
                                     .await
@@ -18941,7 +18873,7 @@ mod inner {
                     .await;
                     return Err(e);
                 }
-                self.cleanup_orphaned_proxy_group_plugins(&spec.namespace)
+                self.cleanup_orphaned_proxy_group_plugins(&spec.namespace, &previous_plugin_ids)
                     .await?
             };
 
@@ -19874,7 +19806,19 @@ mod inner {
                                     })
                                     .session(&mut *s)
                                     .await?;
+                                let mut previous_plugin_ids = Vec::new();
                                 if let Some(pid) = proxy_id.as_deref() {
+                                    previous_plugin_ids = this
+                                        .proxies()
+                                        .find_one(doc! {
+                                            "_id": namespaced_doc_id(namespace.as_str(), pid),
+                                            "namespace": namespace.as_str(),
+                                        })
+                                        .session(&mut *s)
+                                        .await?
+                                        .as_ref()
+                                        .map(associated_plugin_config_ids)
+                                        .unwrap_or_default();
                                     this.plugin_configs()
                                         .delete_many(doc! {
                                             "proxy_id": pid,
@@ -19893,6 +19837,7 @@ mod inner {
                                 let orphaned = this
                                     .cleanup_orphaned_proxy_group_plugins_opt_session(
                                         namespace.as_str(),
+                                        &previous_plugin_ids,
                                         Some(&mut *s),
                                     )
                                     .await
@@ -19973,7 +19918,18 @@ mod inner {
                 // returns Ok(true) so the caller knows the spec was found and the
                 // attempt was made.  Production MongoDB deployments should use a
                 // replica set (see FERRUM_MONGO_REPLICA_SET).
+                let mut previous_plugin_ids = Vec::new();
                 if let Some(ref pid) = proxy_id {
+                    previous_plugin_ids = self
+                        .proxies()
+                        .find_one(doc! {
+                            "_id": namespaced_doc_id(namespace, pid),
+                            "namespace": namespace,
+                        })
+                        .await?
+                        .as_ref()
+                        .map(associated_plugin_config_ids)
+                        .unwrap_or_default();
                     self.proxies()
                         .delete_one(doc! {
                             "_id": namespaced_doc_id(namespace, pid),
@@ -20021,7 +19977,10 @@ mod inner {
                             .extend(proxy_plugin_config_ids.iter().cloned());
                     }
                 }
-                match self.cleanup_orphaned_proxy_group_plugins(namespace).await {
+                match self
+                    .cleanup_orphaned_proxy_group_plugins(namespace, &previous_plugin_ids)
+                    .await
+                {
                     Ok(deleted) => orphaned_proxy_group_plugin_deletes = deleted,
                     Err(_error) => {
                         warn!(

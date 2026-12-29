@@ -16,9 +16,9 @@
 //! buffering: a pass-through stream inspector feeds every chunk to the shared
 //! bounded [`UsageStreamExtractor`] as it is forwarded, and the terminal
 //! stream hook publishes the observed usage exactly once before the
-//! transaction is logged. A streamed request (client `Accept:
-//! text/event-stream` or a `stream: true` request another AI plugin flagged)
-//! is therefore never buffered by default, on every backend dispatch path.
+//! transaction is logged. The response headers decide which of the two applies,
+//! on every backend dispatch path: a request that asked for a stream and is
+//! answered with one JSON document is metered from that document.
 //! Under retries the plugin also confirms release of every stream framing.
 //! `buffer_streaming_responses: true` instead collects the complete SSE
 //! response before inspection (disabling live delivery); buffered SSE joins
@@ -235,14 +235,80 @@ impl AiTokenMetrics {
         })
     }
 
-    /// Whether the request signals a streamed (SSE) response that must not be
-    /// buffered: either the client sent `Accept: text/event-stream`, or an
-    /// earlier request plugin (e.g. `ai_prompt_shield`) detected `stream: true`
-    /// in the request body and set the shared `ai_request_streaming` marker.
+    /// Whether the request signals a streamed (SSE) response: either the
+    /// client sent `Accept: text/event-stream`, or an earlier request plugin
+    /// (e.g. `ai_prompt_shield`) detected `stream: true` in the request body
+    /// and set the shared `ai_request_streaming` marker. Providers may still
+    /// answer such a request with a JSON document, so this only decides what
+    /// happens to a response that is labelled neither JSON nor a stream.
     #[inline]
     fn request_prefers_streaming(&self, ctx: &RequestContext) -> bool {
         is_sse_request(ctx)
             || ctx.metadata.get("ai_request_streaming").map(String::as_str) == Some("true")
+    }
+
+    /// The label the origin sent, stamped before a header rule could replace it.
+    fn origin_content_type(ctx: &RequestContext) -> Option<&str> {
+        ctx.metadata
+            .get(crate::proxy::ORIGINAL_RESPONSE_CONTENT_TYPE_METADATA_KEY)
+            .map(String::as_str)
+    }
+
+    /// The stream framing of a response, by its live or its origin label. A
+    /// provider stream that `ai_stream_router` claimed counts as SSE: Gemini's
+    /// JSON framing carries the same label as a document.
+    fn stream_format(
+        ctx: &RequestContext,
+        content_type: Option<&str>,
+        response_status: u16,
+    ) -> Option<UsageStreamFormat> {
+        let origin = Self::origin_content_type(ctx);
+        if ctx.is_claimed_provider_stream(response_status, origin.or(content_type)) {
+            return Some(UsageStreamFormat::Sse);
+        }
+        [content_type, origin]
+            .into_iter()
+            .flatten()
+            .find_map(UsageStreamFormat::from_content_type)
+    }
+
+    /// Whether this instance meters a response from its collected body: a JSON
+    /// document by its live or its origin label, and SSE on opt-in.
+    fn collects_response(
+        &self,
+        ctx: &RequestContext,
+        content_type: Option<&str>,
+        response_status: u16,
+    ) -> bool {
+        // `on_response_body` never inspects a non-2xx body, so collecting one
+        // (an upstream error storm included) would only retain and delay it.
+        (200..300).contains(&response_status)
+            && match Self::stream_format(ctx, content_type, response_status) {
+                Some(UsageStreamFormat::Sse) => self.buffer_streaming_responses,
+                Some(UsageStreamFormat::AwsEventStream | UsageStreamFormat::JsonRecords) => false,
+                None => [content_type, Self::origin_content_type(ctx)]
+                    .into_iter()
+                    .flatten()
+                    .any(is_json_content_type),
+            }
+    }
+
+    /// Whether live delivery wins over collection for this response: every
+    /// framing the stream observer meters and, for a request that asked for a
+    /// stream, everything this instance does not collect.
+    fn releases_response(
+        &self,
+        ctx: &RequestContext,
+        response_status: u16,
+        response_headers: &HashMap<String, String>,
+    ) -> bool {
+        if self.buffer_streaming_responses {
+            return false;
+        }
+        let content_type = header_value(response_headers, "content-type");
+        Self::stream_format(ctx, content_type, response_status).is_some()
+            || (self.request_prefers_streaming(ctx)
+                && !self.collects_response(ctx, content_type, response_status))
     }
 
     /// Parse an SSE (text/event-stream) response body to extract token usage.
@@ -588,16 +654,6 @@ impl AiTokenMetrics {
             .insert(self.unmetered_reason_key.clone(), reason.to_string());
     }
 
-    /// Whether the ORIGIN response of a stream was a usage-bearing streaming
-    /// representation, so a missing observation is worth labelling.
-    fn origin_stream_is_meterable(ctx: &RequestContext) -> bool {
-        ctx.metadata
-            .get(crate::proxy::ORIGINAL_RESPONSE_CONTENT_TYPE_METADATA_KEY)
-            .is_some_and(|content_type| {
-                UsageStreamFormat::from_content_type(content_type).is_some()
-            })
-    }
-
     /// Publish the usage of a stream that was collected, or label it unmetered.
     fn publish_collected_stream(&self, ctx: &mut RequestContext, usage: &UsageAccumulator) {
         let usage = self.label_stream_usage(usage.token_usage());
@@ -688,6 +744,12 @@ fn parse_model_pricing(config: &Value) -> Result<Vec<ModelPrice>, String> {
     Ok(prices)
 }
 
+/// Whether a `Content-Type` names a representation that can report usage.
+fn names_meterable_representation(content_type: &str) -> bool {
+    UsageStreamFormat::from_content_type(content_type).is_some()
+        || is_json_content_type(content_type)
+}
+
 fn metadata_key(prefix: &str, suffix: &str) -> String {
     let mut key = String::with_capacity(prefix.len() + 1 + suffix.len());
     key.push_str(prefix);
@@ -762,29 +824,37 @@ impl Plugin for AiTokenMetrics {
         true
     }
 
-    fn should_buffer_response_body(&self, ctx: &RequestContext) -> bool {
-        // Request hints avoid buffering before headers. When no hint exists,
-        // the response-header and retry-release hooks also recognize origin SSE.
-        self.buffer_streaming_responses || !self.request_prefers_streaming(ctx)
+    fn should_buffer_response_body(&self, _ctx: &RequestContext) -> bool {
+        // Only the response headers tell a stream from a JSON document. A
+        // client-chosen request hint cannot: skipping collection on it would
+        // leave a JSON answer both uncollected and unobserved. The header-time
+        // hooks below release every response that needs no collection.
+        true
     }
 
-    fn may_release_response_body_under_retries(&self, ctx: &RequestContext) -> bool {
-        !self.buffer_streaming_responses && self.should_buffer_response_body(ctx)
+    fn may_release_response_body_under_retries(&self, _ctx: &RequestContext) -> bool {
+        !self.buffer_streaming_responses
     }
 
     fn should_release_response_body_under_retries(
         &self,
         ctx: &RequestContext,
-        _response_status: u16,
+        response_status: u16,
         response_headers: &HashMap<String, String>,
     ) -> bool {
-        // Confirm every streamed representation the observer meters, so a
-        // retry-enabled route keeps live delivery for Bedrock and JSON record
-        // streams as well as SSE.
-        self.may_release_response_body_under_retries(ctx)
-            && header_value(response_headers, "content-type").is_some_and(|content_type| {
-                UsageStreamFormat::from_content_type(content_type).is_some()
-            })
+        self.releases_response(ctx, response_status, response_headers)
+    }
+
+    /// The release does not wait for the label a later `after_proxy` hook may
+    /// write: relabelling does not bound a stream.
+    fn should_release_response_body_before_content_type_rewrite(
+        &self,
+        ctx: &RequestContext,
+        response_status: u16,
+        response_headers: &HashMap<String, String>,
+    ) -> bool {
+        !(200..300).contains(&response_status)
+            || self.releases_response(ctx, response_status, response_headers)
     }
 
     fn should_buffer_response_body_for_content_type(
@@ -794,15 +864,7 @@ impl Plugin for AiTokenMetrics {
         response_status: u16,
         _response_headers: &HashMap<String, String>,
     ) -> bool {
-        // `on_response_body` never inspects a non-2xx body, so collecting one
-        // (an upstream error storm included) would only retain and delay it.
-        (200..300).contains(&response_status)
-            && self.should_buffer_response_body(ctx)
-            && content_type.is_some_and(|ct| match UsageStreamFormat::from_content_type(ct) {
-                Some(UsageStreamFormat::Sse) => self.buffer_streaming_responses,
-                Some(UsageStreamFormat::AwsEventStream | UsageStreamFormat::JsonRecords) => false,
-                None => is_json_content_type(ct),
-            })
+        self.collects_response(ctx, content_type, response_status)
     }
 
     fn requires_response_stream_hooks(&self) -> bool {
@@ -819,8 +881,9 @@ impl Plugin for AiTokenMetrics {
     /// bounded [`UsageStreamExtractor`] parses it, so live delivery is
     /// unaffected. Per-stream retention is one bounded parser carry plus a
     /// fixed-size accumulator, and the process-wide observer count is capped by
-    /// [`MAX_CONCURRENT_STREAM_OBSERVATIONS`]. A content-coded origin stream is
-    /// not a framing the parser can read and is left unobserved.
+    /// [`MAX_CONCURRENT_STREAM_OBSERVATIONS`]. A content-coded origin stream and
+    /// a JSON document are not framings the parser can read and are left
+    /// unobserved.
     fn response_stream_inspector(
         &self,
         ctx: &RequestContext,
@@ -831,14 +894,22 @@ impl Plugin for AiTokenMetrics {
             || ctx
                 .metadata
                 .contains_key(crate::proxy::SYNTHETIC_SHORT_CIRCUIT_METADATA_KEY)
-            || ctx
-                .metadata
-                .contains_key(crate::proxy::ORIGIN_ENCODED_RESPONSE_METADATA_KEY)
         {
             return None;
         }
-        let format = UsageStreamFormat::from_content_type(content_type?)?;
-        let handoff = ctx.response_stream_handoff()?;
+        let content_type = content_type.filter(|ct| names_meterable_representation(ct))?;
+        // Published before anything below declines: the terminal hook cannot see
+        // a label that a header rule wrote.
+        let shared = Arc::new(StreamUsageHandoff::default());
+        ctx.response_stream_handoff()?
+            .publish(self.stream_usage_handoff_key, Arc::clone(&shared));
+        if ctx
+            .metadata
+            .contains_key(crate::proxy::ORIGIN_ENCODED_RESPONSE_METADATA_KEY)
+        {
+            return None;
+        }
+        let format = UsageStreamFormat::from_content_type(content_type)?;
         let Some(permit) = StreamObservationPermit::acquire() else {
             let refused = STREAM_OBSERVATION_REFUSALS.fetch_add(1, Ordering::Relaxed);
             if refused.is_multiple_of(STREAM_OBSERVATION_REFUSAL_LOG_INTERVAL) {
@@ -851,8 +922,6 @@ impl Plugin for AiTokenMetrics {
             }
             return None;
         };
-        let shared = Arc::new(StreamUsageHandoff::default());
-        handoff.publish(self.stream_usage_handoff_key, Arc::clone(&shared));
         Some(Box::new(UsageObserver {
             extractor: UsageStreamExtractor::new(format, self.fixed_provider),
             shared,
@@ -880,15 +949,21 @@ impl Plugin for AiTokenMetrics {
         {
             return;
         }
-        let Some(shared) = captured else {
-            if Self::origin_stream_is_meterable(ctx) {
+        let accumulated = captured
+            .as_ref()
+            .and_then(|shared| match shared.usage.lock() {
+                Ok(usage) => usage.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            });
+        let Some(accumulated) = accumulated else {
+            // Without a handoff the final label names nothing to meter; the
+            // origin's label still counts.
+            if captured.is_some()
+                || Self::origin_content_type(ctx).is_some_and(names_meterable_representation)
+            {
                 self.record_unmetered(ctx, UNMETERED_STREAM_NOT_INSPECTED);
             }
             return;
-        };
-        let accumulated = match shared.usage.lock() {
-            Ok(usage) => usage.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
         };
         let usage = self.label_stream_usage(accumulated.token_usage());
         // A report that malformed categories invalidated is observed but
@@ -953,7 +1028,17 @@ impl Plugin for AiTokenMetrics {
             return PluginResult::Continue;
         }
 
-        let content_type = header_value(response_headers, "content-type").unwrap_or("");
+        // The live label wins, since a header rule may have corrected a wrong
+        // one. A rule that hides a meterable representation does not change the
+        // collected bytes, so the origin's label is read instead.
+        let live_content_type = header_value(response_headers, "content-type").unwrap_or("");
+        let content_type = if names_meterable_representation(live_content_type) {
+            live_content_type
+        } else {
+            Self::origin_content_type(ctx)
+                .filter(|origin| names_meterable_representation(origin))
+                .unwrap_or(live_content_type)
+        };
 
         // Buffering is a shared response-level decision: another plugin may
         // collect an SSE body even when this instance did not opt in. A
@@ -1134,11 +1219,12 @@ impl Drop for StreamObservationPermit {
 
 /// Usage captured by one stream observer, handed to
 /// [`Plugin::on_response_stream_terminated`] through the request-owned stream
-/// handoff. Locked only when the observer publishes at its end and when the
-/// terminal hook reads it — never per chunk.
+/// handoff; `None` when no observer read the response. Locked only when the
+/// observer publishes at its end and when the terminal hook reads it — never
+/// per chunk.
 #[derive(Debug, Default)]
 struct StreamUsageHandoff {
-    usage: std::sync::Mutex<UsageAccumulator>,
+    usage: std::sync::Mutex<Option<UsageAccumulator>>,
 }
 
 /// Pass-through stream inspector that extracts provider usage.
@@ -1157,7 +1243,7 @@ impl UsageObserver {
     /// Idempotent: `finish` only applies bytes already received.
     fn publish(&mut self) {
         self.extractor.finish();
-        let usage = self.extractor.usage().clone();
+        let usage = Some(self.extractor.usage().clone());
         match self.shared.usage.lock() {
             Ok(mut slot) => *slot = usage,
             Err(poisoned) => *poisoned.into_inner() = usage,

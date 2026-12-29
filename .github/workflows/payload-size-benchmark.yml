@@ -35,7 +35,7 @@ on:
         default: "all"
         type: string
       sizes:
-        description: "Comma-separated payload sizes (default: 10kb,50kb,100kb,1mb,5mb,9mb)"
+        description: "Comma-separated payload sizes (default: 10kb,50kb,100kb,1mb,5mb,9mb); ignored by tcp and udp, which use fixed lists"
         required: false
         default: "10kb,50kb,100kb,1mb,5mb,9mb"
         type: string

@@ -157,7 +157,7 @@ automatic primary failback until the process is restarted (process-local; see
   loss, not as a writable admin target in active/passive topologies.
 - Set `FERRUM_DB_FAILOVER_ALLOW_WRITES=true` only when the operator asserts
   **synchronously replicated multi-primary** replication. Do not enable it on
-  async streaming standbys.
+  async streaming standbys. None of the topologies recommended below needs it.
 
 Polling and admin reads stay available on failover URLs either way.
 
@@ -193,30 +193,24 @@ FERRUM_DB_READ_REPLICA_URL=postgres://user:pass@pg-west-replica:5432/ferrum
 - **Pro**: Mature, well-understood, strong consistency
 - **Con**: Single write primary; write failover takes seconds during promotion
 
-**Option B: CockroachDB or YugabyteDB (Active-Active)**
+**Not supported: CockroachDB and YugabyteDB**
 
-- All nodes accept reads and writes with distributed consensus
-- Data automatically replicates and survives node/region failures
-- Each CP points to its local node; no failover URLs needed
+Both speak the PostgreSQL protocol, but neither is tested with Ferrum Edge, and
+both lack PostgreSQL behavior that Ferrum relies on:
 
-```bash
-# US East CP
-FERRUM_DB_TYPE=postgres
-FERRUM_DB_URL=postgres://user:pass@crdb-east:26257/ferrum
+- Gateways poll the config change log by sequence, so a later change must get a
+  higher sequence. YugabyteDB caches a range of sequence values per connection
+  ([100 by default](https://docs.yugabyte.com/stable/reference/configuration/yb-tserver/)),
+  and CockroachDB [`SERIAL`](https://docs.cockroachlabs.com/docs/stable/serial)
+  values are not guaranteed to increase monotonically. A change recorded with a
+  lower sequence than a gateway has already read is acknowledged and stored, but
+  that gateway does not serve it until a restart or another full reload
+- Schema migrations take `pg_try_advisory_lock` so that only one instance runs
+  them. On CockroachDB that function
+  [always succeeds and locks nothing](https://docs.cockroachlabs.com/docs/stable/postgresql-compatibility),
+  so two instances can migrate at the same time
 
-# US West CP
-FERRUM_DB_TYPE=postgres
-FERRUM_DB_URL=postgres://user:pass@crdb-west:26257/ferrum
-
-# US Central CP
-FERRUM_DB_TYPE=postgres
-FERRUM_DB_URL=postgres://user:pass@crdb-central:26257/ferrum
-```
-
-- **Pro**: True multi-region active-active writes, automatic rebalancing, no single point of failure
-- **Con**: Higher write latency (cross-region consensus), more operational complexity
-
-**Option C: PostgreSQL Logical Replication (Multi-Primary)**
+**Option B: PostgreSQL Logical Replication (Multi-Primary)**
 
 - Multiple primaries, each owning a set of tables or publication/subscription pairs
 - Requires careful partitioning to avoid conflicts
@@ -226,19 +220,22 @@ FERRUM_DB_URL=postgres://user:pass@crdb-central:26257/ferrum
 
 **Option A: MySQL InnoDB Cluster / Group Replication**
 
-- Single-primary or multi-primary mode with automatic failover
+- Run the group in **single-primary mode** with automatic failover: one node
+  accepts writes, the others are read-only
+- Do not use multi-primary mode. Ferrum's schema has nested foreign keys with
+  `ON DELETE CASCADE`, which MySQL
+  [does not support in multi-primary groups](https://dev.mysql.com/doc/refman/8.4/en/group-replication-limitations.html):
+  conflicting writes can go undetected and leave the members inconsistent, and
+  with the recommended `group_replication_enforce_update_everywhere_checks=ON`
+  transactions on those tables fail at commit
 - Point `FERRUM_DB_URL` at the router/proxy **writer** endpoint; use
-  `FERRUM_DB_FAILOVER_URLS` only for read failover unless you operate true
-  multi-primary with `FERRUM_DB_FAILOVER_ALLOW_WRITES=true`
+  `FERRUM_DB_FAILOVER_URLS` only for read failover
 
 ```bash
 FERRUM_DB_TYPE=mysql
 FERRUM_DB_URL=mysql://user:pass@mysql-router-writer:3306/ferrum
 FERRUM_DB_FAILOVER_URLS=mysql://user:pass@mysql-west:3306/ferrum,mysql://user:pass@mysql-central:3306/ferrum
 ```
-
-- In **single-primary mode**: one node accepts writes, others are read-only. Failover is automatic within the group
-- In **multi-primary mode**: all nodes accept writes with optimistic conflict detection. Conflicts on the same row are resolved by aborting the later transaction
 
 **Option B: MySQL with ProxySQL or MySQL Router**
 
@@ -284,16 +281,16 @@ FERRUM_DB_URL=mongodb://mongo-east:27017,mongo-west:27017,mongo-central:27017/fe
 
 ### Database Comparison for Multi-Region
 
-| Feature | PostgreSQL (Patroni) | CockroachDB/Yugabyte | MySQL (InnoDB Cluster) | MongoDB (Replica Set) | SQLite |
-|---------|---------------------|---------------------|----------------------|---------------------|--------|
-| Multi-region writes | Single primary | All nodes | Single or multi-primary | Single primary | N/A |
-| Automatic failover | Via Patroni | Built-in | Built-in | Built-in | N/A |
-| Ferrum `FERRUM_DB_URL` target | Writer VIP/leader | Local node | Router writer | Replica set URL | N/A |
-| Ferrum `FERRUM_DB_FAILOVER_URLS` | Optional read failover | None (local node) | Optional read failover | None (replica set URL) | N/A |
-| Admin writes on Ferrum failover URL | 503 unless opt-in | N/A | 503 unless opt-in | N/A | N/A |
-| Write consistency | Strong (single primary) | Strong (consensus) | Strong (single) or eventual (multi) | Strong (single primary) | N/A |
-| Operational complexity | Medium | High | Medium | Low-Medium | N/A |
-| Ferrum DB type | `postgres` | `postgres` | `mysql` | `mongodb` | N/A |
+| Feature | PostgreSQL (Patroni) | MySQL (InnoDB Cluster) | MongoDB (Replica Set) | SQLite |
+|---------|---------------------|----------------------|---------------------|--------|
+| Multi-region writes | Single primary | Single primary | Single primary | N/A |
+| Automatic failover | Via Patroni | Built-in | Built-in | N/A |
+| Ferrum `FERRUM_DB_URL` target | Writer VIP/leader | Router writer | Replica set URL | N/A |
+| Ferrum `FERRUM_DB_FAILOVER_URLS` | Optional read failover | Optional read failover | None (replica set URL) | N/A |
+| Admin writes on Ferrum failover URL | 503 unless opt-in | 503 unless opt-in | N/A | N/A |
+| Write consistency | Strong (single primary) | Strong (single primary) | Strong (single primary) | N/A |
+| Operational complexity | Medium | Medium | Low-Medium | N/A |
+| Ferrum DB type | `postgres` | `mysql` | `mongodb` | N/A |
 
 ## Complete Multi-Region Example
 

@@ -3206,8 +3206,12 @@ pub struct EnvConfig {
     /// Enable watching the root-namespace `istio` ConfigMap for
     /// `meshConfig.extensionProviders` / `defaultProviders.tracing` lookup.
     /// Requires `configmaps` `get/list/watch` RBAC in the istio root
-    /// namespace. When `false`, Telemetry name-only provider references
-    /// resolve as unknown and inline-provider Telemetry continues to work.
+    /// namespace. `false` does not stop the Gateway API watch
+    /// (`k8s_watch_gateway_api_crds`), which reads every ConfigMap in the
+    /// watched namespaces: the providers are still used when these include the
+    /// istio root namespace. When neither watch reads the ConfigMap, Telemetry
+    /// provider references resolve as unknown, and every `AuthorizationPolicy`
+    /// with `action: CUSTOM` is rejected because its provider cannot be resolved.
     /// Default: true (only effective when `FERRUM_K8S_WATCH_ISTIO_CRDS=true`).
     pub k8s_watch_mesh_config: bool,
     /// Enable watching Gateway API CRDs (gateway.networking.k8s.io).
@@ -3370,8 +3374,8 @@ pub struct EnvConfig {
     /// before flushing to the underlying transport. Larger values reduce syscalls
     /// for large WS frames but increase per-connection memory. The default (128 KB)
     /// is optimal for 10KB-100KB payloads. Increase to 4 MB+ for workloads with
-    /// large WS frames (1 MB+). Only applies when frame-level plugins are active;
-    /// tunnel mode uses raw copy_bidirectional which bypasses tungstenite entirely.
+    /// large WS frames (1 MB+). Applies to every frame-parsed session, with or
+    /// without frame-level plugins; the raw relay bypasses tungstenite entirely.
     pub websocket_write_buffer_size: usize,
     /// When true AND no frame-level plugins are configured on a proxy, bypass
     /// WebSocket frame parsing entirely and use raw TCP bidirectional copy after
@@ -3827,17 +3831,18 @@ pub struct EnvConfig {
     ///
     /// # Bidirectional-relay performance modes
     ///
-    /// When **both** `tcp_idle_timeout_seconds` and
-    /// `tcp_half_close_max_wait_seconds` are `0` and the selected proxy's
-    /// `backend_read_timeout_ms` / `backend_write_timeout_ms` are also `0`,
-    /// the relay selects a **fast path** that delegates to
-    /// `tokio::io::copy_bidirectional_with_sizes` directly. Any non-zero
-    /// relay timeout selects the **direction-tracking path**:
+    /// When the effective idle timeout, `tcp_half_close_max_wait_seconds`, and
+    /// the selected proxy's `backend_read_timeout_ms` /
+    /// `backend_write_timeout_ms` are all `0` and the session has no
+    /// authorization deadline or revocation bound, the userspace relay selects a
+    /// **fast path** that delegates to
+    /// `tokio::io::copy_bidirectional_with_sizes` directly. Any active bound
+    /// selects the **direction-tracking path**:
     ///
     /// | Mode | Trigger | Benefits | Downsides |
     /// |------|---------|----------|-----------|
-    /// | Fast path | all four relay timeouts == 0 | no Phase 1/2 loop, max TCP throughput, per-direction bytes preserved on clean completion | no idle watchdog (OS TCP timers only), no half-close hard cap, `disconnect_direction` reported as `unknown` on error |
-    /// | Direction-tracking | any relay timeout != 0 (default) | idle timeout, half-close cap, per-direction byte counts, first-failure direction attribution in logs/metrics | manual relay state machine plus watchdog timer work |
+    /// | Fast path | no active bound | no Phase 1/2 loop, max TCP throughput, per-direction bytes preserved on clean completion | no idle timeout, no half-close hard cap, `disconnect_direction` reported as `unknown` on error |
+    /// | Direction-tracking | any active bound (default) | idle timeout, half-close cap, per-direction byte counts, first-failure direction attribution in logs/metrics | manual relay state machine plus watchdog timer work |
     ///
     /// Pick the fast path only when an external L4 load balancer already
     /// enforces per-connection timeouts and per-direction failure attribution
@@ -3925,7 +3930,7 @@ pub struct EnvConfig {
     ///          ECDHE-ECDSA-CHACHA20-POLY1305, ECDHE-RSA-CHACHA20-POLY1305,
     ///          ECDHE-ECDSA-AES256-GCM-SHA384, ECDHE-RSA-AES256-GCM-SHA384
     pub tls_cipher_suites: Option<String>,
-    /// Prefer server cipher order for TLS 1.2 (default: true)
+    /// Prefer server cipher order for TLS 1.2 and 1.3 (default: true)
     pub tls_prefer_server_cipher_order: bool,
     /// Comma-separated ECDH curves/groups: X25519, secp256r1, secp384r1 (default: "X25519,secp256r1")
     pub tls_curves: Option<String>,
@@ -4445,9 +4450,10 @@ pub struct EnvConfig {
     // ── Stream proxy performance optimizations (Linux only) ─────────────
     /// Enable kTLS (kernel TLS) probing/gating on TCP proxy TLS paths (Linux 4.13+).
     /// Startup still probes kernel ULP + dummy key install when `auto`/`true`.
-    /// Handoff from the buffered tokio-rustls accept path is currently refuse-closed
-    /// (issue #2955): the public buffered rustls API cannot prove inbound deframer
-    /// emptiness, so frontend-TLS connections retain the userspace relay.
+    /// Only a client that offers ChaCha20-Poly1305 (Linux 5.11+), no TLS 1.3 and
+    /// no TLS 1.2 AES-GCM suite that rustls supports is handed to the kernel,
+    /// from an unbuffered rustls handshake.
+    /// Every other frontend-TLS connection retains the userspace relay.
     /// Values: `auto` (detect kernel support), `true` (force on), `false` (force off).
     /// Default: `auto`.
     pub ktls_enabled: AutoBool,

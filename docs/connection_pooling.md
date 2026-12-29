@@ -311,7 +311,7 @@ The admin `/status` and `/health` endpoints include database connection pool sta
 
 On Linux, all pool outbound TCP connections (HTTP/2 direct pool and gRPC pool) have `IP_BIND_ADDRESS_NO_PORT` set, which defers ephemeral port allocation to `connect()` time. This enables the kernel to co-select the source port as part of the full 4-tuple (src_ip, src_port, dst_ip, dst_port), allowing port reuse across different destinations and reducing ephemeral port pressure under high connection rates.
 
-If the gateway exhausts available ephemeral ports (EADDRNOTAVAIL), the error is classified as `PortExhaustion`, logged at `error` level, and tracked in the `port_exhaustion_events` counter on authenticated `GET /overload` detail. To mitigate:
+If the gateway exhausts available ephemeral ports (EADDRNOTAVAIL), the error is classified as `PortExhaustion` and logged. For HTTP, gRPC, WebSocket, and TCP traffic it is also tracked in the `port_exhaustion_events` counter on authenticated `GET /overload` detail. To mitigate:
 
 - Widen the kernel port range: `sysctl net.ipv4.ip_local_port_range="1024 65535"`
 - Enable TIME_WAIT reuse: `sysctl net.ipv4.tcp_tw_reuse=1`

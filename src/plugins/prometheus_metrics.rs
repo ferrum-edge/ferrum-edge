@@ -1085,8 +1085,8 @@ pub struct MetricsRegistry {
     /// this is the alertable signal that the configured quota is currently
     /// being enforced once per gateway process instead of once per fleet.
     pub rate_limit_fallback_decisions: AtomicU64,
-    /// `rate_limiting` requests refused, and `ws_rate_limiting` sessions
-    /// closed, because centralized enforcement was unavailable and
+    /// Requests refused, WebSocket sessions closed, and UDP datagrams dropped by
+    /// rate-limit plugins because centralized enforcement was unavailable and
     /// `redis_failure_policy` is `fail_closed`.
     pub rate_limit_unavailable_denials: AtomicU64,
     pub ai_rate_limit_local_accounting_tokens: AtomicU64,
@@ -1714,6 +1714,12 @@ impl MetricsRegistry {
             .read()
             .map(|label| label.clone())
             .unwrap_or_default()
+    }
+
+    /// [`Self::namespace_label_fragment`] under the `gateway_namespace` name the
+    /// mesh families use, because `namespace` there can mean a mesh namespace.
+    pub fn gateway_namespace_label_fragment(&self) -> String {
+        gateway_namespace_label(&self.namespace_label_fragment())
     }
 
     pub fn record_stream(&self, summary: &StreamTransactionSummary) {

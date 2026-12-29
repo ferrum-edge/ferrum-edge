@@ -28,10 +28,11 @@ use ferrum_edge::modes::mesh::config_consumer::stock_xds_transport::{
 use ferrum_edge::modes::mesh::config_consumer::stream_lifecycle::{
     MESH_CONFIG_STREAM_HTTP2_KEEPALIVE_INTERVAL_SECS,
     MESH_CONFIG_STREAM_HTTP2_KEEPALIVE_TIMEOUT_SECS, MESH_CONFIG_STREAM_OUTBOUND_TIMEOUT_SECS,
-    MESH_CONFIG_STREAM_TCP_KEEPALIVE_SECS, MeshConfigStreamCredential, MeshStreamAttachment,
-    MeshStreamAttempt, MeshStreamConnectError, MeshStreamRetirement, MeshStreamTimings,
-    MeshStreamTracker, reconnect_backoff_after_attempt,
+    MESH_CONFIG_STREAM_TCP_KEEPALIVE_SECS, MeshConfigStreamCredential, MeshConfigStreamStatus,
+    MeshStreamAttachment, MeshStreamAttempt, MeshStreamConnectError, MeshStreamRetirement,
+    MeshStreamTimings, MeshStreamTracker, reconnect_backoff_after_attempt,
 };
+use ferrum_edge::plugins::mesh::prometheus_helpers::render_mesh_config_stream_connected;
 use ferrum_edge::util::backoff::{BACKOFF_INITIAL_SECS, BACKOFF_MAX_SECS};
 
 /// Every `MeshStreamRetirement` this build knows about. Kept as one list so a
@@ -497,6 +498,67 @@ fn connected_requires_both_an_established_stream_and_usable_state() {
     ));
     assert!(!tracker.is_established());
     assert_eq!(tracker.status(true).state, "serving_last_good");
+}
+
+fn connected_gauge(status: Option<MeshConfigStreamStatus>, gateway_ns_label: &str) -> String {
+    let mut output = String::new();
+    render_mesh_config_stream_connected(&mut output, status, gateway_ns_label);
+    output
+}
+
+/// The bundled stale-config alert fires on this gauge being 0, so it must be 0
+/// for the whole of an outage and never for a mesh that has no stream.
+#[test]
+fn connected_gauge_is_one_only_while_the_stream_state_is_connected() {
+    let mut tracker = tracker("native", MeshConfigStreamCredential::NotConfigured);
+    let gauge = |tracker: &MeshStreamTracker| {
+        let status = tracker.status(true);
+        let output = connected_gauge(Some(status), "");
+        let value = output
+            .lines()
+            .find_map(|line| line.strip_prefix("ferrum_mesh_config_stream_connected "))
+            .expect("a data plane with a config stream must export the gauge")
+            .to_string();
+        (status.state, value)
+    };
+    let read = |state: &'static str, value: &str| (state, value.to_string());
+
+    tracker.set_attachment(MeshStreamAttachment::Established);
+    tracker.record_usable_state();
+    assert_eq!(gauge(&tracker), read("connected", "1"));
+
+    // The control plane closes the stream cleanly.
+    tracker.record(MeshStreamAttempt::RemoteEof);
+    assert_eq!(gauge(&tracker), read("serving_last_good", "0"));
+    tracker.set_attachment(MeshStreamAttachment::Established);
+    assert_eq!(gauge(&tracker), read("connected", "1"));
+
+    // At the maximum stream lifetime the control plane ends the stream with an
+    // UNAUTHENTICATED status, which counts as an established transport failure.
+    // The next stream, here to a fallback, must deliver a slice first.
+    tracker.record(MeshStreamAttempt::TransportFailure {
+        delivered_usable_state: true,
+        after_established: true,
+    });
+    assert_eq!(gauge(&tracker), read("stream_liveness_failed", "0"));
+    tracker.set_endpoint_index(1);
+    tracker.set_attachment(MeshStreamAttachment::Established);
+    assert_eq!(gauge(&tracker), read("stream_liveness_failed", "0"));
+    tracker.record_usable_state();
+    assert_eq!(gauge(&tracker), read("connected", "1"));
+
+    // A control plane that accepts streams but delivers nothing must not reset
+    // the hold time of the alert on every attempt.
+    tracker.record(MeshStreamAttempt::FirstFrameTimeout);
+    assert_eq!(gauge(&tracker), read("stream_liveness_failed", "0"));
+    tracker.set_attachment(MeshStreamAttachment::Established);
+    assert_eq!(gauge(&tracker), read("stream_liveness_failed", "0"));
+
+    assert_eq!(connected_gauge(None, ""), "");
+    assert!(
+        connected_gauge(Some(tracker.status(true)), ",gateway_namespace=\"edge\"")
+            .ends_with("\nferrum_mesh_config_stream_connected{gateway_namespace=\"edge\"} 0\n")
+    );
 }
 
 #[test]

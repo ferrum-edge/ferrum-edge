@@ -1458,6 +1458,8 @@ fn build_h3_rustls_server_config(
             .with_cert_resolver(tls_config.cert_resolver.clone()),
     };
 
+    // The same cipher preference as the HTTPS and mesh listeners.
+    server_tls_config.ignore_client_order = tls_policy.prefer_server_cipher_order;
     server_tls_config.alpn_protocols = vec![b"h3".to_vec()];
     // 0-RTT early data: controlled by FERRUM_TLS_EARLY_DATA_METHODS.
     // When the policy reports 0 (default), 0-RTT is disabled — early data is
@@ -5220,11 +5222,10 @@ async fn handle_h3_request(
 
     // An exempted CORS preflight (issue #6110) exists only so the route's
     // `cors` plugin can answer it, which it does in the phase above. One that
-    // reaches here (`cors` forwards it, or a trigger skipped `cors`) gets the
-    // view's ordinary refusal rather than reaching the backend without the
-    // route's gRPC-only admission policy. It runs before any pre-auth body
-    // buffering and before authentication. Boxed so this cold arm does not widen
-    // `handle_h3_request`'s frame.
+    // reaches here (`cors` forwards it) gets the view's ordinary refusal rather
+    // than reaching the backend without the route's gRPC-only admission policy.
+    // It runs before any pre-auth body buffering and before authentication.
+    // Boxed so this cold arm does not widen `handle_h3_request`'s frame.
     if cors_preflight_exempted {
         Box::pin(async {
             record_h3_flavor_aware_reject(&state, http_flavor, 403);
@@ -11214,6 +11215,7 @@ async fn handle_h3_request(
                 None
             },
             response_trailer_governance,
+            stream_hooks_enabled,
             route,
         )
         .await?
@@ -11263,6 +11265,7 @@ async fn handle_h3_request(
                 &mut plugin_execution_ns,
                 backend_admission_start,
                 response_trailer_governance,
+                stream_hooks_enabled,
                 route,
             )
             .await;
@@ -14163,6 +14166,7 @@ async fn proxy_to_backend_h3_refined_response(
     backend_admission_start: std::time::Instant,
     retry_config: Option<&crate::config::types::RetryConfig>,
     trailer_governance: ResponseTrailerGovernance<'_>,
+    stream_hooks_enabled: bool,
     // The matched route rule's deadlines (#5646). This first attempt runs
     // under both; its budget then bounds the committed response body.
     route: crate::http3::route_deadline::H3RouteDeadlines,
@@ -14402,6 +14406,7 @@ async fn proxy_to_backend_h3_refined_response(
                 plugin_execution_ns,
                 backend_admission_elapsed,
                 trailer_governance,
+                stream_hooks_enabled,
                 route_body_deadline,
             )
             .await?;
@@ -14750,6 +14755,9 @@ async fn stream_h3_open_response_to_client(
     plugin_execution_ns: &mut u64,
     backend_admission_elapsed: std::time::Duration,
     trailer_governance: ResponseTrailerGovernance<'_>,
+    // The PluginCache's capability: whether any plugin may attach a response
+    // stream inspector.
+    stream_hooks_enabled: bool,
     // The matched route rule's body deadline (#5646): the earlier of its total
     // request deadline and the committed attempt's budget, or `None`.
     route_body_deadline: Option<tokio::time::Instant>,
@@ -14868,6 +14876,17 @@ async fn stream_h3_open_response_to_client(
         sticky_cookie_needed,
         &mut response_headers,
     );
+
+    let mut response_inspector = if stream_hooks_enabled && !response_omits_body {
+        crate::plugins::create_response_stream_inspector_for_enabled_plugins(
+            plugins,
+            ctx,
+            response_status,
+            response_headers.get("content-type").map(String::as_str),
+        )
+    } else {
+        None
+    };
 
     // Final protocol-aware strip after after_proxy (RFC 9114 §4.2). Ordinary
     // streaming framing removes Content-Length; only HEAD keeps a valid
@@ -15086,6 +15105,52 @@ async fn stream_h3_open_response_to_client(
             }
         };
     }
+    // Sends the bytes that an inspector released; `false` ends the relay loop.
+    // An inspector may release more than it received, so they are charged
+    // against the response ceiling on their own, as in the native H3 streaming
+    // loop.
+    macro_rules! send_inspected {
+        ($released:expr) => {{
+            let released: Bytes = $released;
+            let released_len = released.len();
+            if released.is_empty() {
+                true
+            } else if crate::proxy::body::response_output_crosses_ceiling(
+                effective_max_response_body_size_bytes,
+                bytes_streamed,
+                released_len,
+            ) {
+                warn!(
+                    proxy_id = %proxy.id,
+                    max_response_body_size_bytes = effective_max_response_body_size_bytes,
+                    "Inspected HTTP/3 response exceeded the body size limit while streaming"
+                );
+                h3_stream.abort_committed();
+                terminal_error_class = Some(crate::retry::ErrorClass::ResponseBodyTooLarge);
+                body_error_class = Some(crate::retry::ErrorClass::ResponseBodyTooLarge);
+                false
+            } else {
+                if let Some(observer) = grpc_web_passthrough.as_mut() {
+                    observer.push(&released);
+                }
+                let sent = authorized_send!(h3_stream.send_data(released));
+                if sent {
+                    bytes_streamed += released_len as u64;
+                }
+                sent
+            }
+        }};
+    }
+    // Ends the response where an inspector ended it: a normal end, not a backend
+    // fault, and without the backend's trailers.
+    macro_rules! finish_inspected {
+        ($released:expr) => {
+            if send_inspected!($released) && authorized_send!(h3_stream.finish()) {
+                body_completed = true;
+                h3_stream.record_clean_finish();
+            }
+        };
+    }
 
     'outer: loop {
         if response_omits_body {
@@ -15177,6 +15242,24 @@ async fn stream_h3_open_response_to_client(
                             terminal_error_class = Some(crate::retry::ErrorClass::ProtocolError);
                             body_error_class = Some(crate::retry::ErrorClass::ProtocolError);
                             break 'outer;
+                        }
+                        // An inspector decides when bytes are released, so they
+                        // bypass the coalescing buffer.
+                        if let Some(inspector) = response_inspector.as_mut() {
+                            let data =
+                                crate::http3::config::copy_remaining_response_chunk(&mut chunk);
+                            match inspector.on_chunk(&data).await {
+                                ResponseStreamAction::Forward(released) => {
+                                    if !send_inspected!(released) {
+                                        break 'outer;
+                                    }
+                                }
+                                ResponseStreamAction::Terminate(released) => {
+                                    finish_inspected!(released.unwrap_or_default());
+                                    break 'outer;
+                                }
+                            }
+                            continue;
                         }
                         if crate::http3::config::should_direct_send_response_chunk(
                             coalesce_buf.len(),
@@ -15312,7 +15395,19 @@ async fn stream_h3_open_response_to_client(
                 );
                 break 'outer;
             }
-            if !coalesce_buf.is_empty() {
+            if let Some(inspector) = response_inspector.as_mut() {
+                match inspector.on_end().await {
+                    ResponseStreamAction::Forward(released) => {
+                        if !send_inspected!(released) {
+                            break 'outer;
+                        }
+                    }
+                    ResponseStreamAction::Terminate(released) => {
+                        finish_inspected!(released.unwrap_or_default());
+                        break 'outer;
+                    }
+                }
+            } else if !coalesce_buf.is_empty() {
                 let data = coalesce_buf.take();
                 let data_len = data.len() as u64;
                 if !authorized_send!(h3_stream.send_data(data)) {
@@ -19717,6 +19812,7 @@ fn boxed_proxy_to_backend_h3_refined_response<'a>(
     backend_admission_start: std::time::Instant,
     retry_config: Option<&'a crate::config::types::RetryConfig>,
     trailer_governance: ResponseTrailerGovernance<'a>,
+    stream_hooks_enabled: bool,
     route: crate::http3::route_deadline::H3RouteDeadlines,
 ) -> BoxedH3RefinedDispatchFuture<'a> {
     Box::pin(async move {
@@ -19740,6 +19836,7 @@ fn boxed_proxy_to_backend_h3_refined_response<'a>(
             backend_admission_start,
             retry_config,
             trailer_governance,
+            stream_hooks_enabled,
             route,
         )
         .await
@@ -19788,6 +19885,7 @@ fn boxed_proxy_to_backend_h3_streaming<'a>(
     plugin_execution_ns: &'a mut u64,
     backend_admission_start: std::time::Instant,
     trailer_governance: ResponseTrailerGovernance<'a>,
+    stream_hooks_enabled: bool,
     route: crate::http3::route_deadline::H3RouteDeadlines,
 ) -> BoxedH3StreamingDispatchFuture<'a> {
     Box::pin(async move {
@@ -19809,6 +19907,7 @@ fn boxed_proxy_to_backend_h3_streaming<'a>(
             plugin_execution_ns,
             backend_admission_start,
             trailer_governance,
+            stream_hooks_enabled,
             route,
         )
         .await
@@ -19844,6 +19943,7 @@ async fn proxy_to_backend_h3_streaming(
     plugin_execution_ns: &mut u64,
     backend_admission_start: std::time::Instant,
     trailer_governance: ResponseTrailerGovernance<'_>,
+    stream_hooks_enabled: bool,
     // The matched route rule's deadlines (#5646): the single attempt runs under
     // both, and its budget then bounds the committed response body.
     route: crate::http3::route_deadline::H3RouteDeadlines,
@@ -20042,6 +20142,7 @@ async fn proxy_to_backend_h3_streaming(
         plugin_execution_ns,
         backend_admission_elapsed,
         trailer_governance,
+        stream_hooks_enabled,
         route_body_deadline,
     )
     .await
@@ -25527,9 +25628,20 @@ mod h3_ocsp_staple_tests {
     /// staple the client's verifier observed. An absent staple is an empty
     /// slice, which is how rustls reports "no `CertificateStatus`".
     fn observed_staple(server_config: Arc<rustls::ServerConfig>, alpn: &[u8]) -> Vec<u8> {
+        completed_handshake(server_config, alpn, crate::fips::base_crypto_provider()).0
+    }
+
+    /// Complete an in-memory handshake against `server_config` with a client on
+    /// `client_provider`. Returns the staple its verifier observed and the
+    /// negotiated cipher suite.
+    fn completed_handshake(
+        server_config: Arc<rustls::ServerConfig>,
+        alpn: &[u8],
+        client_provider: rustls::crypto::CryptoProvider,
+    ) -> (Vec<u8>, rustls::CipherSuite) {
         ensure_crypto_provider();
         let observed = Arc::new(Mutex::new(None));
-        let provider = Arc::new(crate::fips::base_crypto_provider());
+        let provider = Arc::new(client_provider);
         let mut client_config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .expect("client protocol versions")
@@ -25570,11 +25682,16 @@ mod h3_ocsp_staple_tests {
             }
 
             if !client.is_handshaking() && !server.is_handshaking() {
-                return observed
+                let staple = observed
                     .lock()
                     .expect("staple slot")
                     .clone()
                     .expect("the client verifier must have run");
+                let suite = client
+                    .negotiated_cipher_suite()
+                    .expect("a completed handshake has a cipher suite")
+                    .suite();
+                return (staple, suite);
             }
         }
         panic!("in-memory TLS handshake did not converge");
@@ -25582,8 +25699,16 @@ mod h3_ocsp_staple_tests {
 
     /// Run the production H3 conversion over `frontend`.
     fn convert(frontend: &Arc<rustls::ServerConfig>) -> rustls::ServerConfig {
+        convert_with_env(frontend, &EnvConfig::default())
+    }
+
+    /// [`convert`] under the TLS policy that `env_config` selects.
+    fn convert_with_env(
+        frontend: &Arc<rustls::ServerConfig>,
+        env_config: &EnvConfig,
+    ) -> rustls::ServerConfig {
         ensure_crypto_provider();
-        let tls_policy = TlsPolicy::from_env_config(&EnvConfig::default()).expect("tls policy");
+        let tls_policy = TlsPolicy::from_env_config(env_config).expect("tls policy");
         let crls: CrlList = Arc::new(Vec::new());
         let client_trust =
             super::load_configured_h3_client_trust(None, &crls).expect("client trust");
@@ -25648,6 +25773,37 @@ mod h3_ocsp_staple_tests {
             observed_staple(Arc::new(convert(&frontend)), b"h3").is_empty(),
             "an unstapled certificate must not acquire a staple through the H3 conversion"
         );
+    }
+
+    #[test]
+    fn the_h3_conversion_applies_the_server_cipher_order_setting() {
+        let aes128 = rustls::CipherSuite::TLS13_AES_128_GCM_SHA256;
+        let aes256 = rustls::CipherSuite::TLS13_AES_256_GCM_SHA384;
+        let frontend = frontend_config(false);
+        for (prefer_server_order, expected) in [(true, aes256), (false, aes128)] {
+            // The gateway lists AES-256 first and the client AES-128 first.
+            let env_config = EnvConfig {
+                tls_cipher_suites: Some(
+                    "TLS_AES_256_GCM_SHA384,TLS_AES_128_GCM_SHA256".to_string(),
+                ),
+                tls_prefer_server_cipher_order: prefer_server_order,
+                ..EnvConfig::default()
+            };
+            let converted = convert_with_env(&frontend, &env_config);
+            let mut client_provider = crate::fips::base_crypto_provider();
+            client_provider
+                .cipher_suites
+                .retain(|suite| [aes128, aes256].contains(&suite.suite()));
+            client_provider
+                .cipher_suites
+                .sort_by_key(|suite| suite.suite() != aes128);
+
+            let (_, negotiated) = completed_handshake(Arc::new(converted), b"h3", client_provider);
+            assert_eq!(
+                negotiated, expected,
+                "FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER={prefer_server_order}"
+            );
+        }
     }
 }
 

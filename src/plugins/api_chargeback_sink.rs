@@ -4525,36 +4525,27 @@ fn render_prometheus_for_sinks(
     let latency_total = process.latency.count.load(Ordering::Relaxed);
 
     let (received, persisted, dropped, pending) = process.event_counts();
-    for (name, kind, help, value) in [
-        (
-            "per_event_received_total",
-            "counter",
-            "New per-event rows presented to bounded sink admission, including refusals.",
-            received,
-        ),
-        (
-            "per_event_persisted_total",
-            "counter",
-            "New per-event rows acknowledged by ClickHouse or written to spool at least once.",
-            persisted,
-        ),
-        (
-            "per_event_dropped_total",
-            "counter",
-            "New per-event rows whose last memory owner was lost before acknowledgement or spooling.",
-            dropped,
-        ),
-        (
-            "per_event_pending",
-            "gauge",
-            "New per-event rows still awaiting acknowledgement or spooling, including retired workers.",
-            pending,
-        ),
-    ] {
-        output.push_str(&format!(
-            "# HELP chargeback_sink_{name} {help}\n# TYPE chargeback_sink_{name} {kind}\nchargeback_sink_{name} {value}\n"
-        ));
-    }
+    output.push_str("# HELP chargeback_sink_per_event_received_total New per-event rows presented to bounded sink admission, including refusals.\n");
+    output.push_str("# TYPE chargeback_sink_per_event_received_total counter\n");
+    output.push_str(&format!(
+        "chargeback_sink_per_event_received_total {}\n",
+        received
+    ));
+    output.push_str("# HELP chargeback_sink_per_event_persisted_total New per-event rows acknowledged by ClickHouse or written to spool at least once.\n");
+    output.push_str("# TYPE chargeback_sink_per_event_persisted_total counter\n");
+    output.push_str(&format!(
+        "chargeback_sink_per_event_persisted_total {}\n",
+        persisted
+    ));
+    output.push_str("# HELP chargeback_sink_per_event_dropped_total New per-event rows whose last memory owner was lost before acknowledgement or spooling.\n");
+    output.push_str("# TYPE chargeback_sink_per_event_dropped_total counter\n");
+    output.push_str(&format!(
+        "chargeback_sink_per_event_dropped_total {}\n",
+        dropped
+    ));
+    output.push_str("# HELP chargeback_sink_per_event_pending New per-event rows still awaiting acknowledgement or spooling, including retired workers.\n");
+    output.push_str("# TYPE chargeback_sink_per_event_pending gauge\n");
+    output.push_str(&format!("chargeback_sink_per_event_pending {}\n", pending));
 
     output.push_str("# HELP chargeback_sink_events_enqueued_total Chargeback sink events admitted to the in-memory channel or accepted by a durable overflow handoff.\n");
     output.push_str("# TYPE chargeback_sink_events_enqueued_total counter\n");
@@ -5452,12 +5443,10 @@ fn classify_reqwest_failure(error: &reqwest::Error) -> FailureReason {
     if error.is_timeout() {
         return FailureReason::Timeout;
     }
-    let lower = error.to_string().to_ascii_lowercase();
-    if lower.contains("tls")
-        || lower.contains("certificate")
-        || lower.contains("handshake")
-        || lower.contains("rustls")
-    {
+    // The rendered error holds the request URL but not its source, so matching
+    // text would miss a failed handshake and match a hostname such as
+    // `clickhouse-tls`. Only the typed source tells them apart.
+    if crate::retry::rustls_error_in_chain(error) {
         FailureReason::Tls
     } else {
         FailureReason::Network
@@ -5796,7 +5785,7 @@ fn validate_config(config: &ApiChargebackSinkConfig) -> Result<(), String> {
     if config.currency.trim().is_empty() {
         return Err(format!("{PLUGIN_NAME}: `currency` must not be empty"));
     }
-    // Both labels are copied verbatim into every exported row and count
+    // Both labels are copied verbatim into exported rows and count
     // against `MAX_CHARGE_EVENT_BYTES`. An unbounded label therefore admits a
     // configuration in which every per-event charge is refused after the
     // request already succeeded, silently disabling billing export. Reject the

@@ -1116,7 +1116,7 @@ pub fn udp_dns_capture_enabled_from_env() -> Result<bool, String> {
 }
 
 /// UDP TPROXY capture settings parsed from the environment (F3 §3.3 Stage 2).
-/// Shared by [`CaptureConfig::from_env`] (node-agent capture fallback) and the
+/// Shared by [`CaptureConfig::from_env`] (node-agent and Ambient producer) and the
 /// injector so the three vars are parsed in exactly one place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpCaptureSettings {
@@ -2758,8 +2758,8 @@ fn udp_guard_switch_commands(
 /// are FORWARDED, not `LOCAL`, so inbound UDP to a pod would match the OUTBOUND
 /// `! --dst-type LOCAL` discriminator and be TPROXY'd by the outbound chain
 /// (bypassing inbound exclusions). There is no host-netns-safe `addrtype`-style
-/// discriminator here without per-pod IP knowledge the iptables fallback does not
-/// carry, and the node-agent host-netns fallback has no UDP path (host UDP
+/// discriminator here without per-pod IP knowledge this generator does not
+/// carry, and the node-agent has no UDP path (host UDP
 /// capture is the separate interface-scoped generator; eBPF UDP capture is a
 /// non-goal), so the host-netns case emits NO UDP TPROXY rules rather than silently
 /// mis-capturing inbound as outbound. See [`CaptureConfig::host_netns`].
@@ -2774,11 +2774,11 @@ fn udp_tproxy_commands_for_family(
     // Host-netns UDP suppression (codex r5, finding #1). The `addrtype --dst-type
     // LOCAL` direction split below is only valid in the pod netns; in the host
     // netns it mis-captures inbound-to-pod UDP as outbound. Rather than wire a
-    // wrong direction split, the host-netns iptables fallback emits no UDP TPROXY
+    // wrong direction split, a host-netns config emits no UDP TPROXY
     // rules at all — host UDP capture is the separate interface-scoped
     // generator. The node-agent never relies on these rules: UDP capture is
     // owned by the mesh proxy's producers (see `NodeAgentConfig::from_env_config`),
-    // and an Ambient node-agent refuses the iptables fallback outright
+    // and an Ambient node-agent without eBPF support refuses to start
     // (`ambient_udp_registry_requires_ebpf`).
     if config.host_netns {
         return Vec::new();
@@ -3070,8 +3070,8 @@ fn udp_tproxy_commands_for_family(
     // so the adds run only when `ip` exists.) Only the delete-before-add stays
     // best-effort (`|| true`).
     //
-    // Idempotency: `ip rule add` APPENDS, so a retry (e.g. a node-agent fallback
-    // crash before cleanup ran) would stack a duplicate rule. We assign an
+    // Idempotency: `ip rule add` APPENDS, so a retry (e.g. an Ambient per-pod
+    // producer retry before cleanup ran) would stack a duplicate rule. We assign an
     // EXPLICIT priority and delete-by-priority before adding; cleanup deletes the
     // same exact priority. The local route is likewise delete-before-add so a
     // rerun never errors on an already-present route.
@@ -6038,7 +6038,7 @@ iptables() {{
 
     #[test]
     fn udp_setup_ip_rule_and_route_are_idempotent_delete_before_add() {
-        // A node-agent fallback crash before cleanup then a re-run must not stack
+        // An Ambient per-pod producer retry before cleanup ran must not stack
         // a duplicate `ip rule`: setup deletes by explicit priority before adding,
         // and deletes the exact route before adding it.
         let plan = IptablesPlan::for_config(&udp_enabled_iptables_config()).unwrap();
@@ -6944,10 +6944,9 @@ iptables() {{
     fn udp_host_netns_emits_no_udp_tproxy_rules() {
         // codex r5 (finding #1): the node-agent runs `hostNetwork: true` (host
         // netns), where the `addrtype --dst-type LOCAL` direction split is wrong
-        // (pod IPs are FORWARDED, not LOCAL). The host-netns iptables fallback must
-        // therefore emit NO UDP TPROXY rules at all (eBPF is the supported
-        // node-agent UDP path) rather than silently mis-capturing inbound as
-        // outbound. TCP capture is unaffected.
+        // (pod IPs are FORWARDED, not LOCAL). A host-netns config must
+        // therefore emit NO UDP TPROXY rules at all rather than silently
+        // mis-capturing inbound as outbound. TCP capture is unaffected.
         let mut config = udp_enabled_iptables_config();
         config.host_netns = true;
         config.include_cidrs = vec!["10.0.0.0/8".to_string(), "fd00::/8".to_string()];

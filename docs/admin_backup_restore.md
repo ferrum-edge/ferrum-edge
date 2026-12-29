@@ -13,7 +13,7 @@ Both endpoints require JWT authentication. File/DP restore returns `503` (`{"err
 
 ## Backup — `GET /backup`
 
-Returns the entire gateway configuration as a single JSON document that can be passed unchanged to `POST /restore` (full replacement) or `POST /batch` (additive import). Every resource in a backup carries a non-empty `id`. `POST /restore` requires those ids and returns `400` without deleting existing config if any resource omits one; `POST /batch` generates omitted ids, so a backup with ids stripped can still be imported additively.
+Returns the entire gateway configuration as a single JSON document that can be passed unchanged to `POST /restore` (full replacement) or `POST /batch` (additive import). `POST /batch` cannot import every backup: see [Additive import and `openapi_validator`](#additive-import-and-openapi_validator). Every resource in a backup carries a non-empty `id`. `POST /restore` requires those ids and returns `400` without deleting existing config if any resource omits one; `POST /batch` generates omitted ids, so a backup with ids stripped can still be imported additively.
 
 ### Key Behaviors
 
@@ -170,7 +170,8 @@ snapshot and the clear:
 - **Unknown top-level keys are rejected.** A misspelled collection
   (`{"proxise": [ ... ]}`) is `400`, not "restore zero proxies". The accepted
   keys are `version`, `proxies`, `consumers`, `plugin_configs`, `upstreams`,
-  `api_specs`, `gateway_trust_bundles`, and the `GET /backup` metadata members
+  `api_specs`, `gateway_trust_bundles`, `namespace_registry`, and the
+  `GET /backup` metadata members
   `ferrum_version`, `exported_at`, `source`, and `counts`, which are accepted
   and ignored so an unmodified backup artifact round-trips. A conditional
   export's `conditional` object is accepted and ignored as well (see
@@ -228,8 +229,11 @@ values in a conditional export may need repair before restore admits them.
 
 The namespace tag covers all four resource families, proxy/plugin associations,
 API-spec documents and ownership, gateway trust bundles, namespace registry
-metadata, and the durable namespace change watermark. The registry metadata is
-covered but is not exported or restored. Delete/recreate and reverted resource
+metadata, and the durable namespace change watermark. The export carries the
+registry row's `name` and `description`, and a restore into that namespace
+writes them back; only its timestamps are left out (see
+[The namespace registry row](#the-namespace-registry-row-is-part-of-a-full-backup)).
+Delete/recreate and reverted resource
 mutations invalidate old namespace tags. Read timestamps, lease maintenance,
 audit events, and missing-resource no-ops do not. Tokens use keyed HMACs under
 the admin JWT secret, so replicas need the same secret to share tokens; tags
@@ -552,7 +556,7 @@ existing configuration is deleted.
 | Very large | 10,000+ proxies, 5,000+ consumers | 15+ MB |
 | Enterprise | 30,000 proxies, 30,000 consumers, 90,000 plugins | ~80 MB |
 
-For deployments exceeding the body limit, use partial backups via `?resources=` and restore with `POST /batch` (additive).
+For deployments exceeding the body limit, raise `FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB`. `POST /batch` is not a substitute for a large restore: it accepts at most 1 MiB per request and ignores the `api_specs` section. Partial backups split with `?resources=` do not help, because a proxy and its proxy-scoped plugin configs refer to each other and batch refuses either one without the other. [Additive import](#additive-import-and-openapi_validator) says what batch can import.
 
 ### Memory and Performance
 
@@ -717,6 +721,52 @@ whose `_id` is not `<namespace>:<id>` is reported with its whole `_id`.
 | Use case | Disaster recovery, environment migration | Incremental provisioning |
 | Body size limit | 100 MiB (configurable) | 1 MiB |
 | Response key | `restored` | `created` |
+
+### Additive import and `openapi_validator`
+
+`POST /batch` refuses, with nothing applied, a backup that holds an
+`openapi_validator` plugin config together with its proxy. That plugin needs a
+proxy with an attached API spec, and a proxy that batch creates never has one.
+A single spec with `x-ferrum-validate: true` puts such a plugin config into the
+backup.
+
+Import such a backup, or one over 1 MiB, with a full `POST /restore` into an
+empty namespace, which `X-Ferrum-Namespace` selects.
+
+If the target must keep its own resources, import additively, but only while the
+target serves **no traffic**, until step 5 is done. A route can go live before
+all of its plugins are imported, for example without its authentication. First
+take a `GET /backup` of the target. If a step fails, a full restore of it undoes
+the earlier steps.
+
+Do not import additively if a spec's proxy, upstream or plugin configs were
+changed directly after the spec was submitted, for example if the proxy was
+pointed at another upstream or given a `proxy_group` plugin config. The spec
+document does not contain such changes. Use the full restore. Only added
+`proxy`-scoped plugin configs are no obstacle; step 3 imports them.
+
+1. `POST /batch` with all resources that have no `api_spec_id`, except the
+   `proxy`-scoped plugin configs of a spec's proxy. Send the proxies and plugin
+   configs in **one** request, because some need each other: a `global`
+   `tcp_connection_throttle`, for example, is refused when the namespace has
+   proxies but none for TCP. Only consumers and upstreams can go ahead in requests
+   of their own, if the request is over 1 MiB.
+2. `POST /api-specs` with each spec document (`GET /api-specs/{id}` on the source
+   returns it), after setting the `id`s in its `x-ferrum-proxy`,
+   `x-ferrum-upstream` and `x-ferrum-plugins` to those in the backup.
+3. `POST /batch` with the plugin configs that step 1 left out.
+4. Batch ignores the gateway trust bundle and the namespace description, so the
+   target keeps its own. To import the trust bundle, send the record in
+   `gateway_trust_bundles` to `POST /gateway-trust-bundles`. If the target already
+   has one, that answers `409`: combine the two with
+   `PUT /gateway-trust-bundles/{id}`. To import the description in
+   `namespace_registry`, send it to `PUT /namespaces/{name}`.
+5. Compare the resources in `GET /backup` of the target with the original.
+
+Leave the resources with an `api_spec_id` out of steps 1 and 3, because step 2
+creates them. Only the full restore into an empty namespace works if the proxies
+and plugin configs of step 1 are over 1 MiB, or if step 1 needs a resource of a spec,
+for example the upstream that a `mesh_route_dispatch` config names.
 
 ## Backup in File Mode and Data Plane Mode
 

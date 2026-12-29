@@ -32,8 +32,8 @@ use super::utils::ai_response_shapes::{
     JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField, RecordTextAssembler,
     cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
     is_responses_event, looks_like_json, parse_json_records, part_annotations,
-    response_error_message, stream_frame_array, strip_json_bom, visit_annotation_texts,
-    visit_message_side_texts, visit_output_item_fields,
+    response_error_message, stream_frame_array, strip_json_bom, tool_call_values,
+    visit_annotation_texts, visit_message_side_texts, visit_output_item_fields,
 };
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
@@ -271,6 +271,11 @@ const MAX_TOTAL_EXAMPLES: usize = 512;
 
 /// Ceilings for the windowed streaming knobs.
 const MAX_STREAM_WINDOW_BYTES: u64 = 1024 * 1024;
+/// Default cap for windows that close at a text boundary. It only has to be
+/// large enough for one event, which counts three times.
+const DEFAULT_STREAM_WINDOW_BYTES: u64 = 64 * 1024;
+/// Default for `window: bytes`, where the cap alone closes a window.
+const DEFAULT_BYTE_WINDOW_BYTES: u64 = 4 * 1024;
 const MAX_STREAM_INSPECTIONS: u64 = 10_000;
 
 /// Header names `provider.auth_header` may not take: they frame or route the
@@ -6365,7 +6370,12 @@ fn parse_streaming_inspect_config(config: &Value) -> Result<StreamingInspectConf
         );
     }
 
-    let max_window_bytes = streaming_u64(streaming, "max_window_bytes")?.unwrap_or(4096);
+    let max_window_bytes = streaming_u64(streaming, "max_window_bytes")?.unwrap_or(match window {
+        StreamWindowKind::Bytes => DEFAULT_BYTE_WINDOW_BYTES,
+        StreamWindowKind::Sentence | StreamWindowKind::Paragraph | StreamWindowKind::Tokens(_) => {
+            DEFAULT_STREAM_WINDOW_BYTES
+        }
+    });
     if max_window_bytes == 0 {
         return Err(
             "ai_semantic_firewall: `streaming.max_window_bytes` must be greater than 0".to_string(),
@@ -8490,20 +8500,21 @@ fn extract_message_tool_calls(
             let role = message.get("role").and_then(Value::as_str);
             if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
                 for (call_index, call) in tool_calls.iter().enumerate() {
-                    let function = call.get("function").unwrap_or(call);
-                    extract_text_value(
-                        function.get(field),
-                        direction,
-                        kind,
-                        role.map(str::to_string),
-                        Some(prefixed_json_path(
-                            prefix,
-                            format!(
-                                "$.messages[{message_index}].tool_calls[{call_index}].function.{field}"
-                            ),
-                        )),
-                        segments,
-                    );
+                    for (wrapper, member, value) in tool_call_values(call, field) {
+                        extract_text_value(
+                            Some(value),
+                            direction,
+                            kind,
+                            role.map(str::to_string),
+                            Some(prefixed_json_path(
+                                prefix,
+                                format!(
+                                    "$.messages[{message_index}].tool_calls[{call_index}].{wrapper}.{member}"
+                                ),
+                            )),
+                            segments,
+                        );
+                    }
                 }
             }
         }
@@ -8604,20 +8615,21 @@ fn extract_choice_tool_calls(
                 .and_then(Value::as_array)
             {
                 for (call_index, call) in tool_calls.iter().enumerate() {
-                    let function = call.get("function").unwrap_or(call);
-                    extract_text_value(
-                        function.get(tool_field),
-                        direction,
-                        kind,
-                        Some("assistant".to_string()),
-                        Some(prefixed_json_path(
-                            prefix,
-                            format!(
-                                "$.choices[{choice_index}].{choice_field}.tool_calls[{call_index}].function.{tool_field}"
-                            ),
-                        )),
-                        segments,
-                    );
+                    for (wrapper, member, value) in tool_call_values(call, tool_field) {
+                        extract_text_value(
+                            Some(value),
+                            direction,
+                            kind,
+                            Some("assistant".to_string()),
+                            Some(prefixed_json_path(
+                                prefix,
+                                format!(
+                                    "$.choices[{choice_index}].{choice_field}.tool_calls[{call_index}].{wrapper}.{member}"
+                                ),
+                            )),
+                            segments,
+                        );
+                    }
                 }
             }
         }

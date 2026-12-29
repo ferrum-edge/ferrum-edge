@@ -1219,7 +1219,7 @@ pub(crate) async fn validate_api_spec_recovered_plugin_graph(
         crate::plugins::transaction_log_schema::validate_config_graph(
             &candidate,
             &http_client,
-            true,
+            |_| true,
         )
         .map_err(|errors| {
             anyhow::anyhow!(
@@ -3641,7 +3641,8 @@ pub trait DatabaseBackend: NamespaceConfigAdmissionLeaseBackend + Send + Sync {
     /// The default implementation returns an empty list — appropriate for
     /// backends that do not support SQL-based plugin migrations (e.g.,
     /// MongoDB; per the docs, `CustomPluginMigration` is SQL-only and
-    /// MongoDB plugins create collections/indexes inside `create_plugin()`).
+    /// MongoDB plugins create collections/indexes from their own background
+    /// worker, never inside `create_plugin()`).
     async fn pending_plugin_migrations(
         &self,
         _plugin_migrations: &[(&str, Vec<crate::config::migrations::CustomPluginMigration>)],

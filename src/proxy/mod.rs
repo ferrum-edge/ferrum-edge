@@ -8257,7 +8257,7 @@ async fn run_finalized_request_egress_hooks_inner(
 /// Re-assert every configured backend-boundary header policy over the finalized
 /// outbound header map (`GHSA-xhp5-hqj8-3mwg`).
 ///
-/// A plugin that installs a third-party credential from `before_proxy` (today:
+/// A plugin that installs a third-party credential from `before_proxy` (such as
 /// `ai_stream_router`) is only protected against plugins ordered before it. The
 /// generic `request_transformer` runs later and can add, overwrite, or rename
 /// any header; a `pre_proxy` function's backend overlay and the deferred
@@ -18971,6 +18971,7 @@ async fn handle_websocket_request_authenticated(
                 // `retry_on_connect_failure` and do NOT charge passive
                 // health as a connect-class failure.
                 let ws_transport_class = retry::classify_boxed_setup_error(e.as_ref());
+                record_port_exhaustion_if_class(&state.overload, ws_transport_class);
                 // The upgrade is an HTTP/1.1 request, so a backend that serves
                 // only HTTP/2 cannot answer it. The wire facts below stay those
                 // of the transport class.
@@ -41813,9 +41814,8 @@ async fn handle_proxy_request_inner(
 
     // An exempted CORS preflight (issue #6110) exists only so the route's
     // `cors` plugin can answer it, which it does in the phase above. One that
-    // reaches here (`cors` forwards it, or a trigger skipped `cors`) gets the
-    // view's ordinary refusal rather than reaching the backend without the
-    // route's gRPC-only admission policy.
+    // reaches here (`cors` forwards it) gets the view's ordinary refusal rather
+    // than reaching the backend without the route's gRPC-only admission policy.
     if cors_preflight_exempted {
         let mut reject = normalize_reject_response(
             StatusCode::FORBIDDEN,
@@ -46445,6 +46445,9 @@ async fn handle_proxy_request_inner(
                     Err(error) => Some(retry::classify_grpc_proxy_error(error)),
                     Ok(_) => None,
                 };
+                if let Some(error_class) = grpc_retry_error_class {
+                    record_port_exhaustion_if_class(&state.overload, error_class);
+                }
                 record_grpc_backend_dispatch_outcome(
                     &state,
                     &proxy,
@@ -47004,6 +47007,11 @@ async fn handle_proxy_request_inner(
             .as_ref()
             .err()
             .map(retry::classify_grpc_proxy_error);
+        if let Some(error_class) = dispatch_error
+            && !grpc_last_attempt_recorded
+        {
+            record_port_exhaustion_if_class(&state.overload, error_class);
+        }
         // A refusal the gateway made before the request was handed to the
         // connection (GHSA-xcg4-wj3x-gjj2) never reached the wire, whatever its
         // health-neutral class.
@@ -49014,9 +49022,6 @@ async fn handle_proxy_request_inner(
                     );
                 }
                 drop(grpc_lb_connection_guard.take());
-                if grpc_error_class == retry::ErrorClass::PortExhaustion {
-                    state.overload.record_port_exhaustion();
-                }
                 // A backend that did not serve HTTP/2 has its own status and
                 // fixed message.
                 let protocol_mismatch = e.protocol_mismatch_status();
@@ -74370,7 +74375,8 @@ fn classify_h3_error(err: &(dyn std::error::Error + 'static)) -> (&'static str, 
 /// Used by the native HTTP/3 dispatch sites (
 /// [`proxy_to_backend_http3`] / [`proxy_to_backend_http3_retry`] in this
 /// module, plus the H3 frontend → H3 backend fast paths in
-/// [`crate::http3::server`]) to bring the H3 native paths in line with
+/// [`crate::http3::server`]), both WebSocket handshake loops, and both gRPC
+/// retry loops (one count per settled attempt) to bring them in line with
 /// the reqwest path ([`mod@crate::proxy`] line 8113-style sites), the
 /// gRPC pool, the H2 pool, the TCP backend connect, and the H3
 /// cross-protocol bridge — all of which already record port exhaustion

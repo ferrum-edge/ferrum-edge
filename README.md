@@ -33,7 +33,7 @@ Ferrum Edge is a lightweight, extensible edge proxy designed for modern microser
 - **Eight operating modes**: Database, File, Control Plane, Data Plane, Mesh, Injector, Node Agent, and Migrate
 - **Lock-free cached reads**: Configuration snapshots and cached request-path lookups use `ArcSwap` or `DashMap` without a mutex; on a cache miss, request-driven connection creation may briefly coalesce on a creation lock so concurrent misses share one dial
 - **Zero-downtime config reloads**: Atomic config swap via DB polling (database/cp), CP push (dp), or SIGHUP (file mode, and mesh with a local file/xDS config source — other modes log and ignore SIGHUP)
-- **Service mesh**: Six topologies (sidecar, ambient, **Experimental** node waypoint, service waypoint, east-west gateway, egress), native MeshSubscribe, xDS ADS, or localized file config consumption, SPIFFE identity, HBONE, transparent DNS proxy, mesh authorization, REGISTRY_ONLY outbound policy, and Istio/GAMMA RED metrics. See [docs/mesh.md](docs/mesh.md)
+- **Service mesh**: Six topologies (sidecar, ambient, **Experimental** node waypoint, service waypoint, east-west gateway, egress), native MeshSubscribe, xDS ADS, or localized file config consumption, SPIFFE identity, HBONE, transparent DNS proxy (you provide the port 53 redirect), mesh authorization, REGISTRY_ONLY outbound policy, and Istio/GAMMA RED metrics. See [docs/mesh.md](docs/mesh.md)
 - **Runtime observability**: JWT-gated `/metrics/runtime` JSON snapshot with system/process state, HTTP status windows, error classes, DNS outcomes, backend pool churn, TCP resets, log counters, and overload state
 - **Operable alerts**: the `ferrum-gateway` chart ships Prometheus alerts and Grafana dashboards, and every alert links a first-response procedure in [docs/runbooks/gateway.md](docs/runbooks/gateway.md)
 - **Kubernetes mesh translation**: Gateway API and Istio VirtualService route splits (on gateways and the Sidecar, NodeWaypoint and ServiceWaypoint data planes; Ambient data planes do not apply VirtualService `http[]` routes), Istio AuthorizationPolicy/RequestAuthentication/PeerAuthentication, and sidecar injection webhook
@@ -320,7 +320,7 @@ Ferrum Edge is configured through environment variables, with an optional `ferru
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `FERRUM_MODE` | **Yes** | — | `database`, `file`, `cp`, `dp`, `mesh`, `injector`, `node_agent`, `migrate` |
-| `FERRUM_LOG_LEVEL` | No | `warn` | `error`, `warn`, `info`, `debug`, `trace` |
+| `FERRUM_LOG_LEVEL` | No | `warn` | `error`, `warn`, `info`, `debug`, `trace`; replaced by a valid `RUST_LOG` |
 | `FERRUM_LOG_BUFFER_CAPACITY` | No | `4096` | Per-sink hard record limit; aggregate bytes are separately bounded by `FERRUM_LOG_BUFFER_BYTES` |
 | `FERRUM_PROXY_HTTP_PORT` | No | `8000` | HTTP proxy port (`0` = disabled) |
 | `FERRUM_PROXY_HTTPS_PORT` | No | `8443` | HTTPS proxy port |
@@ -467,7 +467,7 @@ See [docs/routing.md](docs/routing.md) for detailed routing behavior.
 | **HTTP/2** | ALPN-negotiated on `https` | Automatic via `pool_enable_http2: true`; startup capability classification decides when the direct H2 pool is used; body-size limits are enforced in-path on that pool |
 | **HTTP/3** | `backend_scheme: https` | Startup capability classification probes HTTPS backends for H3 support; ordinary (non-gRPC, non-WebSocket) requests to targets classified as H3-capable use QUIC automatically |
 | **WebSocket** | Runtime-detected from `Upgrade: websocket` (H1.1) or `:protocol=websocket` Extended CONNECT (H2 RFC 8441, H3 RFC 9220) on any HTTP-family proxy | `backend_scheme: http` → `ws://` upstream; `https` → `wss://`. Same plugin pipeline across all three frontends; H3 sessions controlled by `FERRUM_HTTP3_WEBSOCKET_ENABLED` (default on) |
-| **gRPC** | Runtime-detected from `content-type: application/grpc*` on any HTTP-family proxy | HTTP/2 with trailer support on both `http` (h2c) and `https` (ALPN) schemes |
+| **gRPC** | Runtime-detected from `content-type: application/grpc` or `application/grpc+…` on any HTTP-family proxy | HTTP/2 with trailer support on both `http` (h2c) and `https` (ALPN) schemes |
 | **TCP** | `backend_scheme: tcp` / `tcps` | Dedicated-port stream proxy (plaintext or TLS) |
 | **UDP** | `backend_scheme: udp` / `dtls` | Datagram proxy with session tracking (plaintext or DTLS) |
 
@@ -545,8 +545,8 @@ See [`comparison/README.md`](comparison/README.md) and [`comparison/run_comparis
 | Issue | Solution |
 |---|---|
 | `FERRUM_MODE is not set` | Set `FERRUM_MODE` (or pass `--mode`). File mode is inferred only when a spec path is available; see [docs/cli.md](docs/cli.md) |
-| `duplicate listen_path(s) found` | Ensure all proxy `listen_path` values are unique |
-| `Database connection failed` | Verify `FERRUM_DB_TYPE` and `FERRUM_DB_URL` |
+| `route conflict(s) found` | The log lines above the summary give the kind of each conflict, without proxy IDs or paths. Find the pair in your configuration and change the `hosts`, `listen_path`, or `listen_port` of one of them; see [docs/routing.md](docs/routing.md) |
+| Startup fails with a database error | Verify `FERRUM_DB_TYPE` and `FERRUM_DB_URL` |
 | `401 on Admin API` | Check JWT is signed with `FERRUM_ADMIN_JWT_SECRET` |
 | `404 on proxy request` | Verify request path matches a configured `listen_path` |
 | `502 Bad Gateway` | Backend unreachable or returned an invalid response — check `X-Gateway-Error` header for details |
@@ -599,9 +599,7 @@ Start at the [documentation index](docs/README.md) — every document under
 
 ## Contracts
 
-Ferrum Edge owns five shared vocabularies — gateway errors, gateway headers,
-`provisioned-by`, the plugin catalog, and the gateway diagnostic reference — and
-publishes them in
+Ferrum Edge owns the shared contracts in the table below and publishes them in
 [ferrum-edge/ferrum-contracts](https://github.com/ferrum-edge/ferrum-contracts).
 Consumers (Nexus, Foundry, Anvil, Alloy, GitForgeOps) pin the
 `contracts-edge-<edge-version>` tags from that repository rather than reading
@@ -626,17 +624,26 @@ review before upgrading, and the
 [1.0.0 section](docs/upgrade_guide.md#upgrading-to-100) for upgrading from
 `0.x`.
 
-Changing any of the Edge source files below changes an Edge-owned contract and
-requires a matching ferrum-contracts PR that refreshes the vocabulary from the
-new release tag:
+A change to one of these contracts in the Edge sources below requires a matching
+ferrum-contracts PR that refreshes the contract from the new release tag:
 
 | Contract | Edge sources |
 |----------|--------------|
 | `gateway-errors` | `src/retry.rs` (`ErrorClass`, `OBS_*`, `x_gateway_error_token_for_class`, `token_for_rejection_phase`), `docs/error_classification.md` |
-| `gateway-headers` | `src/proxy/headers.rs`, `docs/admin_api.md`, `openapi.yaml` |
+| `gateway-headers` | `src/proxy/headers.rs`, `src/proxy/mod.rs`, `src/plugins/mod.rs` (`RequestContext` identity accessors), `src/plugins/mesh/{spiffe_identity,ext_authz}.rs`, `docs/plugins.md`, `docs/admin_api.md`, `openapi.yaml` |
 | `provisioned-by` | `src/admin/provisioning.rs`, `docs/admin_api.md` |
 | `plugin-catalog` | `src/plugins/mod.rs` (`BUILTIN_PLUGIN_REGISTRATIONS`, `REMOVED_PLUGIN_REGISTRATIONS`), `src/plugins/builtin_parity.rs`, and the `PluginConfigBase` `if`/`then` blocks in `openapi.yaml` |
 | `diagnostic-ref` | `src/diagnostic_ref.rs`, `openapi.yaml` (`DiagnosticRefLookup` family of component schemas) |
+| `plugin-config-sensitivity` | `src/admin/plugin_config_projection.rs` (`PLUGIN_SENSITIVITY_SCHEMAS`, `KAFKA_SAFE_PRODUCER_PROPERTIES`), `src/plugins/utils/metadata_redaction.rs` (placeholders) |
+| `reserved-header-names` | `src/plugins/correlation_id.rs` (`RESERVED_HEADER_NAMES`) |
+| `mcp-openapi-bridge` | `src/admin/api_specs/extractor.rs` (`X_FERRUM_MCP_*`), `src/plugins/mcp_openapi_bridge.rs` (bounds, `ANNOTATION_KEYS`, `RESERVED_BRIDGE_HEADER_*`) |
+| `admin-conditional-snapshot` | `src/admin/conditional_snapshots.rs`, `src/admin/preconditions.rs`, `src/admin/backup.rs`, `openapi.yaml` (`ConditionalBackupMetadata`, `ResourceETagMap`) |
+| `backend-egress-policy` | `src/admin/backend_egress_policy.rs`, `src/grpc/backend_egress_attestation.rs`, `src/config/env_config.rs`, `openapi.yaml` (`BackendEgressPolicyResponse`, `DataPlaneEgressAttestation`) |
+| `admin-deployment-snapshot` | `src/admin/deployment_mutations.rs`, `src/config/deployment_mutation.rs`, `src/config/{db_backend,db_loader,mongo_store}.rs`, `openapi.yaml` (`DeploymentSnapshot`, `StoredContentDigest`) |
+| `admin-deployment-mutation-acknowledgement` | `src/admin/deployment_mutations.rs`, `src/config/deployment_mutation.rs`, `openapi.yaml` (`DeploymentMutationAcknowledgement`, `NamespaceSnapshotTooLarge`) |
+
+The [ownership table](https://github.com/ferrum-edge/ferrum-contracts/blob/main/docs/ownership.md)
+in ferrum-contracts is the full list of contracts, owners, and sources.
 
 ## CI/CD
 

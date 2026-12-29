@@ -35,9 +35,10 @@ use crate::capture::{
     include_outbound_ports_from_annotations,
 };
 use crate::cni::ownership::{
-    DurableCniCleanupSnapshot, DurableCniOwnershipRecord, cni_ownership_store_state,
-    configure_cni_ownership_store, is_safe_cni_pod_uid, load_configured_cni_ownership,
-    ownership_store_path_for_socket, persist_configured_cni_ownership,
+    DurableCniCleanupSnapshot, DurableCniOwnershipRecord, ExceededCniBound,
+    cni_ownership_store_state, configure_cni_ownership_store, is_safe_cni_pod_uid,
+    load_configured_cni_ownership, ownership_store_path_for_socket,
+    persist_configured_cni_ownership,
 };
 use crate::cni::rpc::{CniRpcRequest, CniRpcResponse, RpcVerb};
 use crate::cni::spec::{
@@ -485,7 +486,7 @@ impl NodeAgentConfig {
         let mut capture_config = CaptureConfig::from_env()?;
         // The node-agent DaemonSet runs `hostNetwork: true` (host netns), so the
         // UDP TPROXY `addrtype --dst-type LOCAL` direction split (valid only in a
-        // pod netns) is suppressed for the iptables fallback — see
+        // pod netns) is suppressed for it — see
         // `CaptureConfig::host_netns` and `udp_tproxy_commands_for_family`.
         //
         // The node-agent itself never emits UDP rules: it has no UDP listener, and
@@ -1344,18 +1345,15 @@ pub async fn run(
     let cni_config = CniListenerConfig::from_env_config(&env_config);
 
     // Fail closed when Ambient UDP capture needs the per-pod registry but the
-    // node would take the iptables `handle_fallback()` path (#2013). The
-    // `NetnsUdpCaptureManager` producer and disabled `NetnsUdpCleanupManager`
-    // on the mesh proxy poll the per-pod
+    // node cannot run eBPF capture (#2013). The `NetnsUdpCaptureManager` producer
+    // and disabled `NetnsUdpCleanupManager` on the mesh proxy poll the per-pod
     // registry (`node_waypoint_pod_registry_dir`) as its ONLY source of enrolled
     // pods, and that registry is populated exclusively by the eBPF-backed pod
     // watcher (`run_with_backend` → `handle_kube_pod_applied` → `publish_pod_
-    // registry`). `handle_fallback()` only applies host-netns iptables and never
-    // runs the pod watcher, so it would leave the producer polling an empty
-    // directory while enabled capture bypasses authz or disabled cleanup strands
-    // stale fail-closed guards. Host-netns iptables also cannot install pod-netns UDP TPROXY
-    // rules at all (the `addrtype --dst-type LOCAL` direction split is
-    // pod-netns-only; see `handle_fallback`). Refuse startup with an
+    // registry`). Without it the producer would poll an empty directory while
+    // enabled capture bypasses authz or disabled cleanup strands stale
+    // fail-closed guards. `handle_fallback()` refuses startup too, but knows
+    // nothing about the Ambient UDP lifecycle. Refuse startup with an
     // actionable error rather than silently break either lifecycle phase,
     // mirroring `create_backend`'s refusal to no-op when eBPF is unavailable.
     if ambient_udp_registry_requires_ebpf(
@@ -1372,15 +1370,14 @@ pub async fn run(
             }
         }
         anyhow::bail!(
-            "Ambient UDP lifecycle cleanup requires the per-pod registry, but this node \
-             cannot run eBPF capture (kernel_release={}, cgroup_v2={}, bpf_fs={}, reason={}), so the \
-             node-agent would fall back to host-netns iptables — which never runs the pod watcher \
-             that publishes the per-pod registry the mesh proxy's UDP capture producer polls, and \
-             cannot install pod-netns UDP TPROXY rules from the host netns. Continuing would leave \
-             pod UDP egress uncaptured and unauthorized (fail-open). Remediation: upgrade this node \
-             to kernel >= 5.7 with cgroup v2 + bpffs mounted (use the -ebpf image variant), or \
-             disable the Ambient topology on this node. FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
-             does not support the Ambient UDP producer or its disabled stale-rule cleanup.",
+            "Ambient UDP capture and its cleanup require the per-pod registry, but this node \
+             cannot run eBPF capture (kernel_release={}, cgroup_v2={}, bpf_fs={}, reason={}), and \
+             only the eBPF pod watcher publishes that registry. Without it, enabled UDP capture \
+             would leave pod UDP uncaptured and unauthorized, and disabled UDP capture would leave \
+             stale fail-closed guards in place. Remediation: upgrade this node to kernel >= 5.7 \
+             with cgroup v2 + bpffs mounted (use the -ebpf image variant), and keep workloads that \
+             require capture off it until then. FERRUM_NODE_AGENT_FALLBACK_MODE=iptables does not \
+             help.",
             probe.kernel_release,
             probe.cgroup_v2_available,
             probe.bpf_fs_available,
@@ -1424,15 +1421,16 @@ pub async fn run(
 /// pod watcher that populates it?
 ///
 /// Returns `true` when ALL hold:
-/// - `supports_ebpf` is `false` (the node would take the `handle_fallback()`
-///   iptables path, which never runs the pod watcher / `publish_pod_registry`),
+/// - `supports_ebpf` is `false` (the pod watcher and `publish_pod_registry`
+///   never run),
 /// - `ambient_topology` is `true` (the registry is needed for the Ambient UDP
 ///   producer or disabled stale-rule cleanup), and
 /// - `registry_dir_configured` is `true` (a registry directory is actually set,
 ///   so either the producer or disabled cleanup manager has somewhere to poll).
 ///
 /// When `true`, the node-agent must fail startup rather than silently run in a
-/// state where pod UDP egress bypasses capture/authz (fail-open, #2013). This is
+/// state where pod UDP egress bypasses capture/authz (enabled capture, fail-open,
+/// #2013) or stale fail-closed guards stay in place (disabled capture). This is
 /// split out as a pure function so the fail-closed decision is unit-testable
 /// without the Linux-gated capture path.
 fn ambient_udp_registry_requires_ebpf(
@@ -4076,6 +4074,11 @@ fn apply_cni_add_from_pod(
     // ADD is passed through by ferrum-cni, which would start the sandbox
     // without the node-agent having evaluated THIS pod's enrollment.
     let Some(api_uid) = pod_uid(pod) else {
+        warn!(
+            namespace = %crate::startup::sanitize_k8s_identifier(&request.pod_namespace),
+            pod_name = %crate::startup::sanitize_k8s_identifier(&request.pod_name),
+            "CNI ADD refused: the Kubernetes API pod has no metadata.uid; failing closed (kubelet retries the sandbox)"
+        );
         return (
             CniRpcResponse::Error {
                 reason: "Kubernetes API pod is missing metadata.uid; ADD fails closed until it can be evaluated"
@@ -4087,6 +4090,11 @@ fn apply_cni_add_from_pod(
     if let Some(request_uid) = request.pod_uid.as_deref()
         && request_uid != api_uid
     {
+        warn!(
+            namespace = %crate::startup::sanitize_k8s_identifier(&request.pod_namespace),
+            pod_name = %crate::startup::sanitize_k8s_identifier(&request.pod_name),
+            "CNI ADD refused: the CNI pod UID does not match the Kubernetes API pod UID; failing closed (kubelet retries the sandbox)"
+        );
         return (
             CniRpcResponse::Error {
                 reason: "CNI pod UID does not match Kubernetes API pod UID; ADD fails closed until the API view catches up"
@@ -4192,7 +4200,7 @@ fn apply_cni_add_from_pod(
     }
     if let Some(uid) = enrolled_uid.as_deref()
         && let Some(ifname) = request.ifname.as_deref()
-        && let Err(reason) = remember_cni_owned_attachment(
+        && let Err(refusal) = remember_cni_owned_attachment(
             pod_states,
             uid,
             &request.network_name,
@@ -4203,7 +4211,28 @@ fn apply_cni_add_from_pod(
         // Enrollment may have succeeded, but GC ownership was not durably
         // claimed. Fail closed so kubelet retries ADD rather than reporting
         // a false durable-ownership success.
-        return (CniRpcResponse::Error { reason }, enrolled_uid);
+        match &refusal {
+            CniClaimRefusal::ExceededBound(exceeded) => warn!(
+                namespace = %crate::startup::sanitize_k8s_identifier(namespace),
+                pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
+                bound = exceeded.bound,
+                count = exceeded.count,
+                limit = exceeded.limit,
+                "CNI ADD refused: the pod exceeds a limit of the CNI ownership store; failing closed (every retry fails until the pod changes)"
+            ),
+            CniClaimRefusal::Other(reason) => warn!(
+                namespace = %crate::startup::sanitize_k8s_identifier(namespace),
+                pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
+                reason = %crate::startup::sanitize_startup_cause(reason, &[]),
+                "CNI ADD refused: attachment ownership was not recorded; failing closed (kubelet retries the sandbox)"
+            ),
+        }
+        return (
+            CniRpcResponse::Error {
+                reason: refusal.to_string(),
+            },
+            enrolled_uid,
+        );
     }
     (CniRpcResponse::Ok, enrolled_uid)
 }
@@ -5262,13 +5291,36 @@ fn cni_owned_claims_for_pod(
         .collect()
 }
 
+/// Why [`remember_cni_owned_attachment`] refused a claim.
+#[derive(Debug)]
+enum CniClaimRefusal {
+    /// The pod itself exceeds a bound of the durable store.
+    ExceededBound(ExceededCniBound),
+    Other(String),
+}
+
+impl From<String> for CniClaimRefusal {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
+impl std::fmt::Display for CniClaimRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExceededBound(bound) => write!(f, "refusing CNI ownership claim: {bound}"),
+            Self::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
 fn remember_cni_owned_attachment(
     pod_states: &DashMap<String, PodAttachmentState>,
     pod_uid: &str,
     network_name: &str,
     container_id: &str,
     ifname: &str,
-) -> Result<(), String> {
+) -> Result<(), CniClaimRefusal> {
     if pod_uid.is_empty()
         || !is_safe_cni_pod_uid(pod_uid)
         || !crate::cni::spec::is_safe_cni_network_name(network_name)
@@ -5277,30 +5329,39 @@ fn remember_cni_owned_attachment(
     {
         // Fail closed: never claim GC ownership for unsafe identity fields.
         return Err(
-            "refusing CNI ownership claim for unsafe containerID, ifname, or pod UID".to_string(),
+            "refusing CNI ownership claim for unsafe containerID, ifname, or pod UID"
+                .to_string()
+                .into(),
         );
     }
     if let Some(refusal) = cni_ownership_store_state().refusal() {
         return Err(format!(
             "refusing CNI ownership claim while durable ownership state is {refusal}"
-        ));
+        )
+        .into());
     }
     let Some(state_entry) = pod_states.get(pod_uid) else {
         // Cleanup keys cannot be reconstructed after the sandbox dies; refuse
         // to claim ownership without a live attachment projection.
         return Err(
             "refusing CNI ownership claim without live pod attachment state for cleanup"
-                .to_string(),
+                .to_string()
+                .into(),
         );
     };
     let cleanup = durable_cleanup_snapshot_from_state(state_entry.value());
     drop(state_entry);
+    let exceeded_bound = cleanup.exceeded_bound();
 
     let claim_key = cni_owned_attachment_key(pod_states, network_name, container_id, ifname);
     if let Some(existing) = CNI_OWNED_ATTACHMENTS.get(&claim_key)
         && existing.pod_uid != pod_uid
     {
-        return Err("refusing to replace a CNI attachment claim owned by another pod".to_string());
+        return Err(
+            "refusing to replace a CNI attachment claim owned by another pod"
+                .to_string()
+                .into(),
+        );
     }
     let owned = CniOwnedAttachment {
         network_name: network_name.to_string(),
@@ -5318,7 +5379,12 @@ fn remember_cni_owned_attachment(
         } else {
             CNI_OWNED_ATTACHMENTS.remove(&claim_key);
         }
-        return Err(err);
+        // Retrying cannot shrink the pod, so name the bound it exceeds instead
+        // of the store's generic refusal.
+        return Err(match exceeded_bound {
+            Some(bound) => CniClaimRefusal::ExceededBound(bound),
+            None => err.into(),
+        });
     }
     forget_failed_pod_enrollment(&pod_state_key(pod_states, pod_uid));
     Ok(())
@@ -10197,19 +10263,17 @@ fn ip6tables_best_effort_wrapped_command_for_table(cmd: &str, table: &str) -> St
     crate::capture::ip6tables_probe_guard(cmd, table)
 }
 
-/// Execute a list of shell commands (iptables/ip6tables setup or cleanup)
-/// sequentially.
+/// Execute a list of shell commands (iptables/ip6tables cleanup) sequentially.
 ///
 /// Each command is run via `sh -c` so that shell operators (`||`, `2>/dev/null`)
-/// are interpreted correctly. Execution stops on the first command failure so
-/// setup never reports success after a partially applied ruleset. Cleanup
-/// commands include their own best-effort `|| true` guards where continuing
+/// are interpreted correctly. Execution stops on the first command failure.
+/// Commands include their own best-effort `|| true` guards where continuing
 /// after an absent chain is safe.
 ///
-/// Only invoked from `handle_fallback`, which is reached only on `node_agent`
-/// mode after kernel-probe failure with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`.
-/// The commands are the fixed, exact deletions from [`cleanup_commands_for_plan`]
-/// and [`udp_pre_setup_teardown_commands`]; no operator input reaches them.
+/// Only invoked through [`remove_stale_fallback_host_rules`], which `run` calls
+/// at startup with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`. The commands are
+/// the fixed, exact deletions from [`cleanup_commands_for_plan`] and
+/// [`udp_pre_setup_teardown_commands`]; no operator input reaches them.
 async fn execute_iptables_commands(
     commands: &[String],
     phase: &'static str,
@@ -11693,12 +11757,11 @@ mod tests {
     #[test]
     fn ambient_udp_registry_requires_ebpf_fails_closed_on_iptables_fallback() {
         // Ambient UDP lifecycle + a configured registry + a node that
-        // cannot run eBPF (would take the iptables `handle_fallback()` path) must
-        // refuse startup: `handle_fallback()` never runs the pod watcher that
+        // cannot run eBPF must refuse startup: without the pod watcher nothing
         // populates the registry, so producer startup or disabled stale-rule
         // cleanup would poll an empty directory (#2013). The predicate has no
         // UDP-enabled input: disabled capture still runs the registry-dependent
-        // stale-rule cleanup, so fallback refuses in both cases.
+        // stale-rule cleanup, so the agent refuses in both cases.
         assert!(
             ambient_udp_registry_requires_ebpf(false, true, true),
             "no eBPF + configured Ambient lifecycle registry must fail closed"
@@ -11711,9 +11774,8 @@ mod tests {
             "eBPF-capable node publishes the registry; must not refuse"
         );
 
-        // NodeWaypoint also has a registry-backed in-netns path, but its
-        // established iptables fallback remains valid when Ambient lifecycle
-        // cleanup is not selected.
+        // NodeWaypoint also has a registry-backed in-netns path, but without the
+        // Ambient lifecycle the general refusal in `handle_fallback()` covers it.
         assert!(!ambient_udp_registry_requires_ebpf(false, false, true));
 
         // Without a configured registry directory there is nothing for the
@@ -18525,6 +18587,75 @@ mod tests {
         }
     }
 
+    /// An operator who reads only the node-agent log must see which limit the
+    /// pod exceeds, so the bound, count and limit are plain fields.
+    #[test]
+    fn cni_add_refusal_logs_the_port_limit_the_pod_exceeds() {
+        use k8s_openapi::api::core::v1::{Container, PodSpec, Probe, TCPSocketAction};
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+
+        let _cni_guard = lock_cni_ownership_tests();
+        let store_dir = tempfile::tempdir().unwrap();
+        configure_cni_ownership_store(Some(store_dir.path().join("cni-owned-attachments.v2")));
+        let _veth_guard = crate::ebpf::veth::tests::TestOverrideGuard::new("veth_test");
+        let mut backend = MockEbpfBackend::default();
+        backend.load_programs().unwrap();
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        let metrics = NodeAgentMetrics::default();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cgroup_root.path().join("kubepods/podlimit-uid")).unwrap();
+        let config = cni_add_test_config(cgroup_root.path());
+        let mut pod = cni_add_test_pod("limit-uid", true, None);
+        pod.spec = Some(PodSpec {
+            containers: (0..65)
+                .map(|offset| Container {
+                    name: format!("app-{offset}"),
+                    readiness_probe: Some(Probe {
+                        tcp_socket: Some(TCPSocketAction {
+                            port: IntOrString::Int(20000 + offset),
+                            ..TCPSocketAction::default()
+                        }),
+                        ..Probe::default()
+                    }),
+                    ..Container::default()
+                })
+                .collect(),
+            ..PodSpec::default()
+        });
+        let req = cni_add_test_request(
+            Some("limit-uid"),
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 9))],
+        );
+
+        let ((response, _), logs) = crate::modes::tests::capture_logs(|| {
+            apply_cni_add_from_pod(&mut backend, &pod_states, &config, &metrics, &req, &pod)
+        });
+        assert_eq!(
+            response,
+            crate::cni::rpc::CniRpcResponse::Error {
+                reason: "refusing CNI ownership claim: pod has 65 distinct probe ports, above \
+                         the limit of 64"
+                    .to_string(),
+            }
+        );
+        let refusal = logs
+            .lines()
+            .find(|line| line.contains("CNI ADD refused"))
+            .unwrap_or_else(|| panic!("no refusal logged: {logs}"));
+        for field in [
+            "namespace=default",
+            "pod_name=alpha",
+            "bound=\"distinct probe ports\"",
+            "count=65",
+            "limit=64",
+        ] {
+            assert!(refusal.contains(field), "{field} missing from: {refusal}");
+        }
+        assert!(cni_owned_claims_for_pod(&pod_states, "limit-uid").is_empty());
+
+        crate::cni::ownership::reset_cni_ownership_store_for_tests();
+    }
+
     /// GHSA-7x6j-vmqm-xx2v: an opted-in pod whose enrollment does not land (no
     /// dedicated host route for its address here) fails ADD closed instead of
     /// starting outside the mesh. A pod that is not opted in is unaffected.
@@ -19581,7 +19712,8 @@ mod tests {
 
         let err =
             remember_cni_owned_attachment(&pod_states, "pod-uid", "ferrum-mesh", "ctr-1", "eth0")
-                .expect_err("persist fault must fail closed");
+                .expect_err("persist fault must fail closed")
+                .to_string();
         assert!(
             err.contains("I/O") || err.contains("ownership"),
             "sanitized persist failure, got: {err}"
@@ -19590,6 +19722,64 @@ mod tests {
             cni_owned_claims_for_pod(&pod_states, "pod-uid").is_empty(),
             "failed durable claim must not leave in-memory ownership"
         );
+
+        reset_cni_ownership_store_for_tests();
+    }
+
+    #[test]
+    fn cni_ownership_claim_names_the_port_limit_a_pod_exceeds() {
+        use crate::cni::ownership::reset_cni_ownership_store_for_tests;
+
+        let _cni_guard = lock_cni_ownership_tests();
+        let dir = tempfile::tempdir().expect("tempdir");
+        configure_cni_ownership_store(Some(dir.path().join("cni-owned-attachments.v2")));
+        let ports = |count: u16| {
+            (0..count)
+                .map(|offset| 20000 + offset)
+                .collect::<Vec<u16>>()
+        };
+        let claim = |inbound: u16, probes: u16| {
+            let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+            let mut state = enrolled_pod_state("pod-uid-limits");
+            state.inbound_redirect_ports = ports(inbound);
+            state.node_probe_ports = ports(probes);
+            pod_states.insert("pod-uid-limits".to_string(), state);
+            let result = remember_cni_owned_attachment(
+                &pod_states,
+                "pod-uid-limits",
+                "ferrum-mesh",
+                "ctr-limits",
+                "eth0",
+            );
+            let claims = cni_owned_claims_for_pod(&pod_states, "pod-uid-limits");
+            for (key, _) in &claims {
+                CNI_OWNED_ATTACHMENTS.remove(key);
+            }
+            (result, claims.len())
+        };
+
+        let (result, claims) = claim(65, 0);
+        assert_eq!(
+            result
+                .expect_err("65 redirect ports exceed the limit")
+                .to_string(),
+            "refusing CNI ownership claim: pod has 65 distinct TCP container ports to redirect, \
+             above the limit of 64"
+        );
+        assert_eq!(claims, 0, "a refused claim must not stay in memory");
+
+        let (result, claims) = claim(0, 65);
+        assert_eq!(
+            result
+                .expect_err("65 probe ports exceed the limit")
+                .to_string(),
+            "refusing CNI ownership claim: pod has 65 distinct probe ports, above the limit of 64"
+        );
+        assert_eq!(claims, 0, "a refused claim must not stay in memory");
+
+        let (result, claims) = claim(64, 64);
+        result.expect("a pod at both limits is claimed");
+        assert_eq!(claims, 1);
 
         reset_cni_ownership_store_for_tests();
     }

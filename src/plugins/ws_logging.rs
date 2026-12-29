@@ -276,6 +276,7 @@ impl SchemaSerializable for WsDisconnectLogEntry<'_> {
             "client_ip" => NativeText::Text(self.client_ip),
             "consumer_username" => NativeText::from_option(self.consumer_username),
             "backend_target" => NativeText::Text(self.backend_target),
+            "request_path" => NativeText::Text(self.request_path),
             _ => NativeText::NotTransformable,
         }
     }

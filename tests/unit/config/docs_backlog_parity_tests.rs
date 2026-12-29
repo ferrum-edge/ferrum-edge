@@ -15,6 +15,7 @@ const SCRIPTED_BACKEND_PLAN: &str =
     include_str!("../../../docs/plans/test_framework_scripted_backends.md");
 const PLUGINS_DOC: &str = include_str!("../../../docs/plugins.md");
 const FEATURES: &str = include_str!("../../../FEATURES.md");
+const UPGRADE_GUIDE: &str = include_str!("../../../docs/upgrade_guide.md");
 const RATE_LIMITING_SRC: &str = include_str!("../../../src/plugins/rate_limiting.rs");
 
 #[test]
@@ -283,6 +284,46 @@ fn features_cli_section_counts_every_shipped_subcommand() {
     assert!(
         FEATURES.contains("ambient-udp-preflight"),
         "FEATURES.md CLI section must list the ambient-udp-preflight subcommand"
+    );
+}
+
+#[test]
+fn features_do_not_claim_behaviour_without_an_implementation() {
+    for claim in [
+        "graceful queuing",
+        "UDP jitter-based adaptive buffering",
+        "identity-collation startup probe",
+        "indexed `updated_at` queries",
+        "(`grpc`/`grpcs`)",
+    ] {
+        assert!(
+            !FEATURES.contains(claim),
+            "FEATURES.md must not claim `{claim}`; the gateway does not implement it"
+        );
+    }
+}
+
+#[test]
+fn features_describe_discovery_staleness_expiry() {
+    assert!(
+        !FEATURES.contains("retains its last-known target list and continues routing normally"),
+        "FEATURES.md must not promise that discovered targets outlive the staleness bound"
+    );
+    assert!(
+        FEATURES.contains("the discovered targets are withdrawn and the static ones stay"),
+        "FEATURES.md must state what happens to discovered targets by default"
+    );
+}
+
+#[test]
+fn upgrade_guide_matches_the_retained_cache_key_rules() {
+    assert!(
+        !UPGRADE_GUIDE.contains("`cache_key_include_query: false` remains accepted"),
+        "response_caching refuses cache_key_include_query as an unknown key"
+    );
+    assert!(
+        !UPGRADE_GUIDE.contains("neither cache can hit"),
+        "gateway-generated trace and correlation headers are not part of either cache key"
     );
 }
 

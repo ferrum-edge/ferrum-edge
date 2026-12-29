@@ -173,6 +173,7 @@ class MissingSampleTests(unittest.TestCase):
             """
             MISSING_MEASUREMENTS=()
             ENVOY_MODE=false
+            JSON_OUTPUT=false
             DURATION=3; CONCURRENCY=2; SIZES=10kb; TCP_SIZES=10kb; UDP_SIZES=64
             check_ports_available() { :; }
             build_all() { :; }
@@ -212,6 +213,7 @@ class MissingSampleTests(unittest.TestCase):
         script = textwrap.dedent(
             f"""
             MISSING_MEASUREMENTS=()
+            JSON_OUTPUT=false
             SKIP_DIRECT=false
             CONTENT_TYPES="json:http3"
             SIZE_ARRAY=(10kb); TCP_SIZE_ARRAY=(10kb); UDP_SIZE_ARRAY=(64)
@@ -235,7 +237,7 @@ class MissingSampleTests(unittest.TestCase):
             """
         ) + functions(
             "get_config_and_flags", "get_sizes_for_ct", "extract_json_field", "bench_valid",
-            "bench_has_samples", "note_missing_samples", "run_standard_test",
+            "bench_has_samples", "note_missing_samples", "record_report", "run_standard_test",
         ) + '\nrun_standard_test\nprintf "missing=%s\\n" "${MISSING_MEASUREMENTS[@]}"\n'
         with tempfile.TemporaryDirectory() as results_dir:
             proc = run_bash(f'RESULTS_DIR="{results_dir}"\n' + script)

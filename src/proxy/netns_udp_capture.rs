@@ -1,8 +1,8 @@
 //! Ambient per-pod-netns UDP capture producer (F3 §3.3, #2013).
 //!
 //! Ambient's proxy runs OUTSIDE the workload pods' network namespaces (unlike a
-//! Sidecar, which shares the pod netns), and the host-netns iptables fallback
-//! emits NO UDP TPROXY rules (there is no host-netns-safe direction
+//! Sidecar, which shares the pod netns), and the node-agent installs
+//! NO UDP TPROXY rules in the host netns (there is no host-netns-safe direction
 //! discriminator — see `capture::udp_tproxy_commands_for_family`). So an Ambient
 //! deployment had NO UDP capture producer: captured-and-relayed UDP existed only
 //! on the destination (relay) half. This module is the missing source-capture

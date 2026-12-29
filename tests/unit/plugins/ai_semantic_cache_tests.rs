@@ -4944,9 +4944,9 @@ async fn provider_family_semantic_hit_and_instruction_isolation() {
 #[tokio::test]
 async fn messages_semantic_scope_isolates_tool_state_and_native_controls() {
     let mock_server = MockServer::start().await;
-    // One embedding for the staged base entry plus one for each of the seven
+    // One embedding for the staged base entry plus one for each of the eight
     // deliberately isolated variants below.
-    mount_embedding_mock(&mock_server, 8).await;
+    mount_embedding_mock(&mock_server, 9).await;
     let plugin = make_plugin(semantic_config(&mock_server));
 
     let base = json!({
@@ -4989,6 +4989,9 @@ async fn messages_semantic_scope_isolates_tool_state_and_native_controls() {
     let mut changed_tool_call_id = base.clone();
     changed_tool_call_id["messages"][1]["tool_call_id"] = json!("call_2");
     variants.push(changed_tool_call_id);
+    let mut changed_tool_result = base.clone();
+    changed_tool_result["messages"][1]["content"] = json!("storm warning");
+    variants.push(changed_tool_result);
     let mut changed_max = base.clone();
     changed_max["max_completion_tokens"] = json!(2048);
     variants.push(changed_max);
@@ -5007,6 +5010,58 @@ async fn messages_semantic_scope_isolates_tool_state_and_native_controls() {
             !run_lookup_get_status(&plugin, &serde_json::to_string(&variant).unwrap(), None).await,
             "semantic lookup must not cross message tool state or provider-native controls"
         );
+    }
+}
+
+/// A tool result is data the answer reports: it is compared exactly and never
+/// sent to the embedding provider. A legacy `function` message has no call ID
+/// that could keep two results apart.
+#[tokio::test]
+async fn tool_results_are_exact_scope_and_not_embedded() {
+    for role in ["tool", "function"] {
+        let mock_server = MockServer::start().await;
+        mount_embedding_mock(&mock_server, 3).await;
+        let plugin = make_plugin(semantic_config(&mock_server));
+        let request = |balance: &str, question: &str| {
+            json!({
+                "model": "gpt-4.1",
+                "messages": [
+                    {"role": role, "name": "get_balance", "content": balance},
+                    {"role": "user", "content": question}
+                ]
+            })
+            .to_string()
+        };
+
+        store_response(
+            &plugin,
+            &request("balance-is-100", "What is my balance?"),
+            None,
+            br#""100""#,
+        )
+        .await;
+        assert!(
+            run_lookup_get_status(
+                &plugin,
+                &request("balance-is-100", "Tell me my balance."),
+                None
+            )
+            .await,
+            "{role}: a similar question about the same result still hits"
+        );
+        assert!(
+            !run_lookup_get_status(
+                &plugin,
+                &request("balance-is-900", "Tell me my balance now."),
+                None
+            )
+            .await,
+            "{role}: another result needs another answer"
+        );
+        for call in mock_server.received_requests().await.unwrap() {
+            let body = String::from_utf8_lossy(&call.body).into_owned();
+            assert!(!body.contains("balance-is-"), "{role}: {body}");
+        }
     }
 }
 

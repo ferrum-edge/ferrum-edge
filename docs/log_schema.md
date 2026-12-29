@@ -150,6 +150,11 @@ logger submitted immediately after its schema definition resolves from the
 database snapshot; validation does not depend on whether a runtime poll has
 already refreshed the live registry.
 
+A stored row of an `OptionalFailOpen` plugin whose `schema_ref` resolves but
+whose constructor refuses the config blocks such a mutation only when the
+mutation submits that row or the schema it names. Several such rows can
+therefore be repaired or deleted one at a time.
+
 Graph-relevant direct CRUD, batch, restore, and API-spec mutations for the same
 namespace hold a renewable datastore lease from the authoritative snapshot read
 through persistence. The process-local admission guard remains as a cheap first
@@ -183,9 +188,13 @@ configurations defer construction and graph validation until they are enabled.
 Enabled `schema_ref` consumers also receive the policy-only checks that follow
 prospective graph construction, including custom plugins and plugins that ignore
 an unrecognized `schema_ref` key. SQL, MongoDB, and control-plane runtime
-snapshots reject dangling/non-string references before cache publication, while
-unrelated constructor failures on optional logging sinks retain their existing
-fail-open warning behavior.
+snapshots reject dangling/non-string references before cache publication. A
+constructor failure that is unrelated to the schema graph follows the plugin's
+failure policy. Every log sink is `KeepLastKnownGood`, so an invalid enabled
+sink is refused; of the plugins that accept a log schema, only
+`transaction_debugger` is `OptionalFailOpen`, and a refused one leaves out only
+that instance. See
+[Config admission and failure policy](plugins.md#config-admission-and-failure-policy).
 
 Upgrade note: every **enabled** plugin carrying a top-level `schema_ref`
 participates in this fail-closed graph, even if that plugin does not otherwise
@@ -868,17 +877,56 @@ schema:
     - request_path
     - response_status_code
     - latency_total_ms
-    - "*"
   omit:
-    - latency_plugin_execution_ms
-    - latency_plugin_external_io_ms
-    - latency_gateway_overhead_ms
+    - namespace
+    - client_ip
+    - consumer_username
+    - auth_method
+    - proxy_id
+    - proxy_name
+    - backend_target
+    - backend_resolved_ip
+    - grpc_status
     - latency_gateway_processing_ms
     - latency_backend_ttfb_ms
     - latency_backend_total_ms
+    - latency_plugin_execution_ms
+    - latency_plugin_external_io_ms
+    - latency_gateway_overhead_ms
     - request_user_agent
+    - response_streamed
+    - client_disconnected
+    - error_class
+    - body_error_class
+    - body_completed
+    - response_delivery
+    - bytes_sent
+    - bytes_received
+    - grpc_request_messages
+    - grpc_response_messages
     - mirror
+    - metadata
 ```
+
+`order` has no `"*"`, so every native field must be either listed or omitted,
+and an HTTP record carries only the five listed fields, plus `truncated_fields`
+when it is [shortened](#shortened-records). A release that adds a
+native field makes this schema fail at construction (`order` missing entries)
+until you list or omit the new field, instead of shipping it: run
+`ferrum-edge validate` with the new version before you upgrade. Two record
+types are not covered:
+
+- `summary_type: http` leaves TCP/UDP records in their native shape. For a sink
+  that also receives them, use `summary_type: both` and list or omit the stream
+  fields as well.
+- `ws_logging` still appends the WebSocket-disconnect fields that are neither
+  listed nor omitted to its disconnect records. Omit them in an inline
+  `ws_logging` schema (see
+  [WebSocket Disconnect Fields](#websocket-disconnect-fields-ws_logging-only)).
+
+To only reorder and trim, end `order` with `"*"`: every field that is neither
+listed nor omitted is then emitted after the listed ones, including fields that
+later releases add.
 
 ### statsd tag rename for a Datadog migration
 

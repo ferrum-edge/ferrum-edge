@@ -855,10 +855,10 @@ async fn a_reloaded_policy_does_not_reuse_verified_tokens() {
     assert_eq!(before.verified_token_cached_for_test(&token), [true]);
 }
 
-/// An issuer-less provider still may not vouch for a token from a realm that
-/// requires a sender constraint, although it verified that token before.
+/// An issuer-less provider may not vouch for a token from a realm that requires
+/// a sender constraint, so it is never asked to verify one and caches none.
 #[tokio::test]
-async fn a_cached_token_from_a_sender_constrained_realm_stays_refused() {
+async fn a_token_from_a_sender_constrained_realm_is_refused_and_not_cached() {
     let key = signing_key("k1");
     let jwks = jwks_document(&[&key]);
     let plugin = plugin(&json!({"providers": [
@@ -874,7 +874,10 @@ async fn a_cached_token_from_a_sender_constrained_realm_stays_refused() {
     for _ in 0..5 {
         assert_reject(authenticate(&plugin, &token).await, Some(401));
     }
-    assert_eq!(plugin.verified_token_cached_for_test(&token), [false, true]);
+    assert_eq!(
+        plugin.verified_token_cached_for_test(&token),
+        [false, false]
+    );
 }
 
 // ─── Sender constraint ──────────────────────────────────────────────────

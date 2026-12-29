@@ -1008,6 +1008,39 @@ fn builtin_safe_metadata_keys_stay_sorted_unique_and_found() {
     assert!(!is_builtin_safe_metadata_name("a2a.unlisted_7150"));
 }
 
+/// The per-instance `ai_rate_limiter` fields its guide documents hold counts
+/// and fixed markers, so log sinks emit them. Only the reviewed base names with
+/// a decimal instance id qualify.
+#[test]
+fn documented_ai_rate_limiter_instance_fields_are_emitted() {
+    use ferrum_edge::plugins::utils::metadata_redaction::metadata_value_is_redacted_with;
+
+    for base in [
+        "ai_ratelimit_limit",
+        "ai_ratelimit_window",
+        "ai_ratelimit_remaining",
+        "ai_ratelimit_usage",
+        "ai_ratelimit_locally_accounted",
+    ] {
+        let key = format!("{base}#7");
+        let summary = summary_with(HashMap::from([(key.clone(), "true".to_string())]));
+        assert_eq!(serialize_native(&summary)["metadata"][&key], "true");
+        assert!(!metadata_value_is_redacted_with(&key, &[], &[]), "{key}");
+        assert!(
+            metadata_value_is_redacted_with(&key, &[], std::slice::from_ref(&key)),
+            "{key} must stay redactable by FERRUM_LOG_REDACT_METADATA_KEYS"
+        );
+    }
+    for key in [
+        "ai_ratelimit_locally_accounted",
+        "ai_ratelimit_locally_accounted#",
+        "ai_ratelimit_locally_accounted#prod",
+        "ai_ratelimit_locally_accounted_by#7",
+    ] {
+        assert!(metadata_value_is_redacted_with(key, &[], &[]), "{key}");
+    }
+}
+
 /// Issue #7654: plugin-owned, value-free fields documented for transaction
 /// logs are reviewed built-in names, so log sinks emit their values instead of
 /// `[REDACTED]`. The request_size_limiting names come from the plugin's own

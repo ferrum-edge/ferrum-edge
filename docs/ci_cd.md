@@ -83,7 +83,7 @@ adding, removing, or materially changing a workflow.
 | `gateways-protocol-benchmark.yml` | Gateways Protocol Benchmark | Manual; dispatched weekly on `main` by `gateways-protocol-benchmark-daily.yml` | Gateway/protocol benchmark harness. Dispatch inputs select a 64 KiB HTTP/2 stream window, a connection-per-RPC gRPC client and a published `main-<sha>` revision baseline; see the harness README. |
 | `gateways-protocol-benchmark-daily.yml` | Gateways Protocol Benchmark (Weekly) | Weekly schedule (Wed), manual | Dispatches the full `gateways-protocol-benchmark.yml` matrix (every protocol and gateway, 30 s per payload size, 100 connections, 3 iterations, no baseline arm) on `main` once a week, so cross-run trends exist within the artifact retention window. It holds only `actions: write` to dispatch, runs nothing itself, and skips a tick while an earlier bot-dispatched run is unfinished. A separate dispatcher is needed because the benchmark's `benchmark` job is frozen by the trusted Cross policy and reads its workload from `inputs.*`, which a `schedule` event leaves empty. Not a required check. |
 | `alloc-per-request.yml` | Allocations Per Request | Manual; PRs on its own paths run contracts only | Allocator calls per proxied request on the H1, reqwest, direct H2, gRPC and H3 paths from a `bench-h1-profile` build, optionally against a baseline SHA on the same runner ([#6022](https://github.com/ferrum-edge/ferrum-edge/issues/6022)). Not a required check. |
-| `benchmark-harness-tests.yml` | Benchmark Harness Tests | PRs and push to `main` on `tests/performance/multi_protocol/**`, manual | Runs the multi-protocol benchmark harness's own tests: `cargo test --test metrics_tests` for worker/error accounting and `python3 -m unittest` for the `benchmark_validity.py` sample and scenario rules. That package is not a workspace member, so the `Tests` aggregate never builds it. Not a required check. |
+| `benchmark-harness-tests.yml` | Benchmark Harness Tests | PRs and push to `main` on `tests/performance/**`, `comparison/run_comparison.sh`, `comparison/{scripts,configs}/**`, and the `benchmark-harness-tests.yml`, `gateways-protocol-benchmark.yml` and `payload-size-benchmark.yml` workflows, manual | Runs the benchmark harnesses' own tests: `cargo test` for `multi_protocol` (worker/error accounting, TCP echo shutdown) and `payload_size` (bounded completion, payload validity), the comparison report contract tests, and `python3 -m unittest` over `tests/performance/multi_protocol/tests`, which includes the `benchmark_validity.py` sample and scenario rules and the payload runner. The two Cargo packages are not workspace members, so the `Tests` aggregate never builds them. Not a required check. |
 | `pool-internal-profile.yml` | Pool Internal Profile | PRs on the pool profiler's own paths, twice-weekly schedule (Mon, Thu) on `main`, manual | Observer-feature lint/contract checks; manual same-host measurement campaign. Optional. See [Optional PR lanes](#optional-pr-lanes-and-post-merge-validation). |
 | `h1-internal-profile.yml` | H1 Internal Profile | PRs on the H1 profiler's own paths, twice-weekly schedule (Mon, Thu) on `main`, manual | Observer-feature lint/cadence/trace-fixture checks; manual measurement campaign. Optional. |
 | `udp-internal-profile.yml` | UDP Internal Profile | PRs on the UDP profiler's own paths, twice-weekly schedule (Mon, Thu) on `main`, manual | Observer-feature lint/contract checks; manual measurement campaign. Optional. |
@@ -448,8 +448,8 @@ tests share one cache layer plus an immutable artifact handoff:
   contract hash must live in `shared-key` (no ignored `key:` /
   `add-job-id-key` wiring). Automatic toolchain, environment, manifest, and
   lockfile hashing stays enabled. This layer is **not** SHA-scoped, so
-  AWS-LC/compiler work stays warm across commits. `fips-compile` may save it
-  (`save-if` false for fork PRs); the three ordinal `fips-claimed-checks`
+  AWS-LC/compiler work stays warm across commits. `fips-compile` saves it only
+  on a push to `main`; the three ordinal `fips-claimed-checks`
   shards, `fips-clippy`, and `fips-test-build` restore it with `save-if: false`
   and never publish. The test job does not restore build caches.
 - **Immutable producer handoff (same-run channel and inter-run warm
@@ -546,9 +546,8 @@ from the successful `fips-test-build` prerequisite that GitHub skipped in the
 new attempt. Fresh-checkout source mtimes cannot make Cargo repeat test-only
 compile/link work.
 Non-cold consumers fail closed if no producer handoff for their source
-SHA/run_id exists. Fork pull requests restore the rust-cache fallback only
-and cannot save it; GitHub confines
-`pull_request` writes to `refs/pull/.../merge`, not the default branch.
+SHA/run_id exists. Only a push to `main` saves the rust-cache fallback; every
+pull request (fork or not), merge group, and manual run only restores it.
 
 `force_cold_cache` skips every cache restore/save and the producer-handoff
 download, packaging, and upload while still executing the
@@ -931,14 +930,14 @@ part of the machine-enforced publication gate
 
 | Workflow | Pull-request trigger | Post-merge trigger |
 |---|---|---|
-| `pool-internal-profile.yml` | `src/pool_profile/**`, its macros, `tests/unit/gateway_core/pool_profile*`, its harness script/manifests/doc, the workflow | daily schedule on the `main` tip, covering every shared surface the observers hook into |
-| `h1-internal-profile.yml` | `src/h1_profile/**`, `tests/unit/gateway_core/h1_profile*`, `tests/functional/h1_cadence_tests.rs`, its harness scripts/doc, the workflow | daily schedule on the `main` tip, covering every shared surface the observers hook into |
-| `udp-internal-profile.yml` | `src/udp_profile/**`, its macros, `tests/unit/gateway_core/udp_profile*`, its harness script/manifests/doc, the workflow | daily schedule on the `main` tip, covering every shared surface the observers hook into |
+| `pool-internal-profile.yml` | `src/pool_profile/**`, its macros, `tests/unit/gateway_core/pool_profile*`, its harness script/manifests/doc, the workflow | twice-weekly schedule (Monday, Thursday) on the `main` tip, covering every shared surface the observers hook into |
+| `h1-internal-profile.yml` | `src/h1_profile/**`, `tests/unit/gateway_core/h1_profile*`, `tests/functional/h1_cadence_tests.rs`, its harness scripts/doc, the workflow | twice-weekly schedule (Monday, Thursday) on the `main` tip, covering every shared surface the observers hook into |
+| `udp-internal-profile.yml` | `src/udp_profile/**`, its macros, `tests/unit/gateway_core/udp_profile*`, its harness script/manifests/doc, the workflow | twice-weekly schedule (Monday, Thursday) on the `main` tip, covering every shared surface the observers hook into |
 
 In the 30 days before this change (646 merged pull requests), these three
 workflows ran on 281, 203 and 131 pull requests. Only 5 of those 615 runs
 would still trigger on the narrowed paths. The rest, at least 30,000
-runner-minutes a month net of the daily runs, came from shared paths. See
+runner-minutes a month net of the scheduled runs, came from shared paths. See
 [ci_pr_validation_review_2026_09_24.md](ci_pr_validation_review_2026_09_24.md).
 
 **Auxiliary workflow concurrency.** Each path-filtered auxiliary workflow that
@@ -1220,7 +1219,9 @@ scans, so a pull request that skips the job cannot contain a violation for it to
 find. The required `Tests` aggregate runs the first-party
 Markdown link checker through its CI contract verifier
 (`.github/scripts/check_markdown_links.py`), including in light mode, so
-docs-only PRs still validate relative file targets and GitHub heading slugs.
+docs-only PRs still validate relative file targets and GitHub heading slugs. The
+checker also refuses a table row with text in more cells than its header, because
+GitHub hides that text; write a literal `|` inside a cell as `\|`.
 
 Both live-datapath suites validate their emitted `live-assertions.json`, but by
 different mechanisms, because the trusted ARM64 Cross build policy freezes each
@@ -1911,8 +1912,8 @@ PR-merge-ref-scoped entries would otherwise evict the default-branch entries
 under the shared 10 GB quota. The known cost: re-runs of a pull request's
 failed jobs do not restore a same-PR warm cache and compile from the `main`
 baseline instead. The FIPS workflow's own
-rust-cache producer/consumer sites keep their existing fork-only `save-if`
-contract — that workflow's caching architecture is generation-pinned
+rust-cache producer saves only on a push to `main`, and its consumers never
+save — that workflow's caching architecture is generation-pinned
 separately (PR #3889).
 
 **Rust-cache quota diet (#4643).** The shared `setup-rust-ci` action archives
@@ -1994,12 +1995,13 @@ was proven `false`, and otherwise reports the live job's result.
 
 #### 6. Performance Regression Job (`performance-regression.yml`)
 
-**Runs**: `ubuntu-26.04`, once a day (`schedule`, 06:17 UTC) against the tip
-of `main`, and on manual dispatch. It is not part of `ci.yml`, the `Tests`
-aggregate, or any pull-request or main-push validation: the ci-release build,
-the self-relative overhead benchmark, and the Criterion microbenchmarks are
-deliberately out of band so they never sit on the PR or merge critical path.
-A red daily run marks that `main` tip as performance-regressed for triage.
+**Runs**: `ubuntu-26.04`, twice a week (`schedule`, Monday and Thursday 06:17
+UTC) against the tip of `main`, and on manual dispatch. It is not part of
+`ci.yml`, the `Tests` aggregate, or any pull-request or main-push validation:
+the ci-release build, the self-relative overhead benchmark, and the Criterion
+microbenchmarks are deliberately out of band so they never sit on the PR or
+merge critical path.
+A red scheduled run marks that `main` tip as performance-regressed for triage.
 Immediately after checkout, the job always runs lightweight protocol-perf static
 validation (no benchmarks): workflow verifier `--self-test`,
 repository-contract verification, evaluator `--self-test`, and
@@ -2055,9 +2057,9 @@ this cache is intended to accelerate.
 Hosted follow-ups that still need measured evidence before changing
 measurement fidelity:
 
-- sccache hit rates on the `ci-release` gateway build (thin LTO). Do not
-  introduce a dedicated non-LTO perf profile until those stats are attached
-  and budgets are re-baselined.
+- sccache hit rates on the `ci-release` gateway build, which already compiles
+  without LTO (`lto = "off"`). Do not introduce a dedicated perf profile until
+  those stats are attached and budgets are re-baselined.
 
 Every scheduled or manual run executes all four Criterion microbenchmarks (IP
 restriction, WRR, RoundRobin, AI semantic-cache cleanup); the workflow has no
@@ -2134,7 +2136,8 @@ unchanged.
 
 **Failures**:
 - Indicate a performance regression on the `main` tip
-- Triage the day's merges and fix or revert; the check does not block merges
+- Triage the merges since the previous run and fix or revert; the check does
+  not block merges
 
 #### 7. Cross-Platform Build Jobs
 
@@ -3451,13 +3454,6 @@ same script supports manual verification:
 The GHCR path is `ghcr.io/${{ github.repository }}` in the workflows, so it auto-tracks the GitHub repository owner/name if the repository is moved or forked. The Docker Hub repo `ferrumedge/ferrum-edge` is hardcoded in `release.yml` and `main-latest-image.yml`; forks must edit that `name=` value (and configure their own `DOCKERHUB_USERNAME` / `DOCKERHUB_TOKEN`) before Docker Hub pushes will succeed.
 
 ## Image Signatures, SBOMs, and Provenance
-
-`release-sbom-smoke.yml` (see the workflow inventory) re-checks the release SPDX
-predicates anonymously against recorded Docker Hub digests. It was built to
-diagnose the closed #4856 release failure, whose predicate mismatch
-[commit c27e5e55e](https://github.com/ferrum-edge/ferrum-edge/commit/c27e5e55eda97047a35af0bb0fd87fea760dcb82)
-fixed. It uses no credentials and does not change the release job described
-below.
 
 Every version-tag release signs and attests the final standard, `-ebpf`, and
 `-ebpf-tools` multi-architecture image digests in both Docker Hub and GHCR. The

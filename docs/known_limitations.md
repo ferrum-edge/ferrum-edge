@@ -28,6 +28,7 @@ The mesh product contract, including every open mesh deferral, is
 | Limitation | What happens | What to do | Detail |
 |---|---|---|---|
 | HTTPRoute / GRPCRoute filters `RequestMirror`, `CORS`, `ExternalAuth`, `ExtensionRef`, and `backendRefs[].filters` | Not implemented. The route is refused with `Accepted=False` / `IncompatibleFilters` and `Programmed=False`; other valid routes stay programmed. | Remove the filter, or use the equivalent Ferrum plugin (`request_mirror`, `cors`, an auth plugin) on a natively configured proxy. | [gateway_api_conformance.md → Rule-filter admission](gateway_api_conformance.md#rule-filter-admission), [CONFORMANCE.md](../CONFORMANCE.md) |
+| HTTPRoute `matches[].headers[]` and `matches[].queryParams[]` with a `type` other than `Exact` | Refused with `Accepted=False` / `UnsupportedValue`. Path matches support `Exact`, `PathPrefix` and `RegularExpression`. | List each value as an `Exact` match of its own. | [Rule-filter admission](gateway_api_conformance.md#rule-filter-admission) |
 | GRPCRoute `timeouts` and `retry` | Refused with `Accepted=False` / `UnsupportedValue` (upstream does not define them for GRPCRoute). | Set timeouts and retries on the gRPC client, or on a natively configured proxy. | [CONFORMANCE.md](../CONFORMANCE.md) |
 
 ## Service mesh

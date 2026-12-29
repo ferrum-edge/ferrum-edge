@@ -2,8 +2,8 @@
 //!
 //! The node agent checks kernel version, cgroup v2 availability and a mounted
 //! bpffs before attempting BPF program loading. On kernels < 5.7 (or when cgroup v2 is
-//! unavailable) the agent falls back to iptables or exits, depending on
-//! `FERRUM_NODE_AGENT_FALLBACK_MODE`.
+//! unavailable) the agent refuses to start, whatever
+//! `FERRUM_NODE_AGENT_FALLBACK_MODE` says.
 
 use std::path::Path;
 

@@ -158,6 +158,55 @@ extensionProviders:
 }
 
 #[test]
+fn k8s_telemetry_provider_resolves_when_only_the_gateway_api_watch_reads_mesh_config() {
+    // FERRUM_K8S_WATCH_MESH_CONFIG=false stops the name-scoped watch and clears
+    // this option, but the Gateway API watch still delivers the root ConfigMap
+    // when it covers that namespace. The providers are used; the mesh-wide
+    // outbound policy is not.
+    let options = options().with_mesh_config_outbound_policy_enabled(false);
+    for tracing_entry in [
+        json!({"providers": [{"name": "zipkin-prod"}]}),
+        json!({"randomSamplingPercentage": 50.0}),
+    ] {
+        let result = translate_k8s_objects(
+            &[
+                istio_mesh_config(
+                    r#"
+outboundTrafficPolicy:
+  mode: REGISTRY_ONLY
+defaultProviders:
+  tracing:
+  - zipkin-prod
+extensionProviders:
+- name: zipkin-prod
+  zipkin:
+    service: zipkin.istio-system.svc.cluster.local
+    port: 9411
+"#,
+                ),
+                telemetry(json!({"tracing": [tracing_entry.clone()]})),
+            ],
+            options.clone(),
+        )
+        .expect("translation succeeds");
+        let mesh = result.config.mesh.expect("mesh config");
+        assert_eq!(mesh.outbound_traffic_policy, None, "{tracing_entry}");
+        let tracing = mesh.telemetry_resources[0]
+            .config
+            .tracing
+            .as_ref()
+            .expect("tracing config");
+        match tracing.providers.as_slice() {
+            [TracingProvider::Zipkin { url }] => assert_eq!(
+                url, "http://zipkin.istio-system.svc.cluster.local:9411/api/v2/spans",
+                "{tracing_entry}"
+            ),
+            other => panic!("{tracing_entry}: expected one Zipkin provider, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn k8s_telemetry_missing_mesh_config_provider_warns_and_skips() {
     let (tracing, warnings) = translated_tracing(&[telemetry(json!({
         "tracing": [{

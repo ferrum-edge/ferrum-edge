@@ -9805,6 +9805,9 @@ where
                 .as_ref()
                 .err()
                 .map(crate::retry::classify_grpc_proxy_error);
+            if let Some(error_class) = retry_error_class {
+                crate::proxy::record_port_exhaustion_if_class(&state.overload, error_class);
+            }
             record_cross_protocol_backend_admission_outcome(
                 &mut backend_admission_permits,
                 502,
@@ -10056,11 +10059,16 @@ where
     }
     // The final attempt's dispatch provenance, as proxy core's gRPC path
     // records it; re-recording an attempt the loop already recorded leaves the
-    // state unchanged.
+    // state unchanged. The port-exhaustion counter would count it twice.
     let dispatch_error = result
         .as_ref()
         .err()
         .map(crate::retry::classify_grpc_proxy_error);
+    if let Some(error_class) = dispatch_error
+        && !last_attempt_recorded
+    {
+        crate::proxy::record_port_exhaustion_if_class(&state.overload, error_class);
+    }
     let dispatch_on_wire = grpc_proxy::grpc_dispatch_reached_wire(&result, dispatch_error);
     ctx.record_backend_dispatch_outcome(dispatch_error, dispatch_on_wire);
     if !last_attempt_recorded {
@@ -11931,6 +11939,9 @@ pub(crate) async fn dispatch_grpc_streaming(
         .as_ref()
         .err()
         .map(crate::retry::classify_grpc_proxy_error);
+    if let Some(error_class) = dispatch_error {
+        crate::proxy::record_port_exhaustion_if_class(&state.overload, error_class);
+    }
     // Its TLS failure detail, as the other gRPC paths note it (issue #5875).
     if dispatch_error == Some(crate::retry::ErrorClass::TlsError)
         && let Err(error) = &result

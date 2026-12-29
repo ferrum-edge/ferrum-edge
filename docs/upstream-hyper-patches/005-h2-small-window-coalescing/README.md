@@ -313,5 +313,7 @@ group. Retire it with them, or earlier if hyper or h2 adopts sender-side
 coalescing of small window increments that keeps every positive window live.
 Before retirement, hosted tests must show that the replacement avoids runs of
 sub-256-byte DATA frames against a trickling window and still completes
-against a window that never reaches 256 bytes. h2 patch 003 exists only for
-this patch and retires with it.
+against a window that never reaches 256 bytes. h2 patch 003 does not retire
+with this patch alone: the response write timeout of
+[patch 008](../008-h2-response-write-timeout/README.md) needs it too, so it stays
+until neither patch does.

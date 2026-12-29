@@ -218,6 +218,41 @@ const CONFIG_ADMISSION_LEASE_RELEASE_TIMEOUT: Duration = CONFIG_ADMISSION_LEASE_
 /// retryable admission-unavailable failure (503) instead.
 const CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT: Duration = CONFIG_ADMISSION_LEASE_DURATION;
 
+/// Per-namespace replacements for [`CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT`],
+/// so a test can reach the contention refusal without holding a lease for a
+/// full lease duration.
+#[cfg(feature = "test-support")]
+static CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT_OVERRIDES: std::sync::Mutex<
+    std::collections::BTreeMap<String, Duration>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Test-only: replace the lease wait of one admission key.
+#[cfg(feature = "test-support")]
+pub(crate) fn set_config_admission_lease_acquire_max_wait_for_test(
+    namespace: &str,
+    max_wait: Duration,
+) {
+    CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT_OVERRIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(namespace.to_string(), max_wait);
+}
+
+#[cfg(feature = "test-support")]
+fn config_admission_lease_acquire_max_wait(namespace: &str) -> Duration {
+    CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT_OVERRIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(namespace)
+        .copied()
+        .unwrap_or(CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn config_admission_lease_acquire_max_wait(_namespace: &str) -> Duration {
+    CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT
+}
+
 /// Timing envelope for one admission lease renewer.
 ///
 /// Production uses [`Self::PRODUCTION`]. Tests scale the same ratios down so
@@ -948,7 +983,8 @@ async fn lock_namespace_config_admission_with_local(
     let owner = Uuid::new_v4().to_string();
     // Bound the wait rather than spin forever: see
     // `CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT`.
-    let acquisition_deadline = Instant::now() + CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT;
+    let max_wait = config_admission_lease_acquire_max_wait(namespace);
+    let acquisition_deadline = Instant::now() + max_wait;
     let (lease_started_at, generation) = loop {
         let acquire_db = db.clone();
         let acquire_namespace = namespace.to_string();
@@ -998,7 +1034,7 @@ async fn lock_namespace_config_admission_with_local(
         if Instant::now() >= acquisition_deadline {
             tracing::warn!(
                 %namespace,
-                waited_seconds = CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT.as_secs(),
+                waited_seconds = max_wait.as_secs(),
                 "Namespace config admission lease stayed held for a full lease duration; \
                  refusing the mutation as retryable congestion instead of waiting longer"
             );
@@ -1938,15 +1974,37 @@ async fn finish_write_success<R: AdminResource>(
     }
 }
 
+/// Validate the named log-schema graph of `candidate`, the namespace as a write
+/// of the `submitted` rows leaves it.
+///
+/// A stored row of an `OptionalFailOpen` plugin that cannot be constructed is
+/// already left out by every serving mode. It refuses the write only when the
+/// write submits the row or the schema it names: otherwise one refused row would
+/// block the repair of another.
 pub(super) async fn validate_transaction_log_schema_graph_on_blocking_pool(
     candidate: GatewayConfig,
+    submitted: &[PluginConfig],
     http_client: crate::plugins::PluginHttpClient,
 ) -> Result<(), AfterValidateError> {
+    let submitted_ids: HashSet<String> = submitted.iter().map(|plugin| plugin.id.clone()).collect();
+    let submitted_schemas: HashSet<String> = submitted
+        .iter()
+        .filter(|plugin| plugin.plugin_name == "transaction_log_schema")
+        .filter_map(|plugin| plugin.config.get("schemas")?.as_object())
+        .flat_map(|schemas| schemas.keys().cloned())
+        .collect();
     tokio::task::spawn_blocking(move || {
         crate::plugins::transaction_log_schema::validate_config_graph(
             &candidate,
             &http_client,
-            true,
+            |row| {
+                submitted_ids.contains(&row.id)
+                    || row
+                        .config
+                        .get("schema_ref")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| submitted_schemas.contains(name))
+            },
         )
     })
     .await
@@ -1958,14 +2016,18 @@ pub(super) async fn validate_transaction_log_schema_graph_on_blocking_pool(
     .map_err(AfterValidateError::BadRequest)
 }
 
+/// Whether the stored graph is still valid after a write of the `written` rows.
 pub(crate) async fn current_transaction_log_schema_graph_is_valid(
     db: &dyn DatabaseBackend,
     state: &AdminState,
     namespace: &str,
+    written: &[PluginConfig],
 ) -> DbResult<bool> {
     let candidate = db.load_namespace_snapshot(namespace).await?;
     let http_client = super::plugin_validation_http_client(state).map_err(anyhow::Error::msg)?;
-    match validate_transaction_log_schema_graph_on_blocking_pool(candidate, http_client).await {
+    match validate_transaction_log_schema_graph_on_blocking_pool(candidate, written, http_client)
+        .await
+    {
         Ok(()) => Ok(true),
         Err(AfterValidateError::BadRequest(_) | AfterValidateError::Conflict(_)) => Ok(false),
         Err(AfterValidateError::Db(error)) => Err(error),
@@ -2324,9 +2386,13 @@ pub(crate) fn overlay_resources_by_id<'a, T: Clone + 'a>(
     }
 }
 
-/// Validate the exact graph produced by deleting a Proxy, including the
-/// proxy-scoped plugin FK cascade and orphaned proxy-group cleanup performed by
-/// both direct Proxy deletion and API-spec cascade deletion.
+/// Validate the graph produced by deleting a Proxy, including the proxy-scoped
+/// plugin FK cascade and orphaned proxy-group cleanup performed by both direct
+/// Proxy deletion and API-spec cascade deletion.
+///
+/// Every proxy-group config without a remaining association is left out, also
+/// one that no proxy has listed yet. The store keeps such a config, but it
+/// applies to no proxy.
 pub(crate) async fn validate_plugin_graph_proxy_deletion_candidate(
     db: &dyn DatabaseBackend,
     state: &AdminState,
@@ -2520,7 +2586,7 @@ pub(crate) async fn validate_transaction_log_schema_candidates(
 
     let http_client = super::plugin_validation_http_client(state)
         .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
-    validate_transaction_log_schema_graph_on_blocking_pool(candidate, http_client).await
+    validate_transaction_log_schema_graph_on_blocking_pool(candidate, plugins, http_client).await
 }
 
 /// Validate the exact post-PUT API-spec replacement candidate.
@@ -2700,7 +2766,7 @@ pub(crate) async fn validate_transaction_log_schema_api_spec_replacement_candida
 
     let http_client = super::plugin_validation_http_client(state)
         .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
-    validate_transaction_log_schema_graph_on_blocking_pool(candidate, http_client).await
+    validate_transaction_log_schema_graph_on_blocking_pool(candidate, plugins, http_client).await
 }
 
 /// Validate the named log-schema graph produced by deleting an API spec.
@@ -2773,7 +2839,7 @@ pub(crate) async fn validate_transaction_log_schema_api_spec_deletion_candidate(
         .retain(|plugin| !removed_plugin_ids.contains(&plugin.id));
     let http_client = super::plugin_validation_http_client(state)
         .map_err(|error| AfterValidateError::Db(anyhow::anyhow!(error)))?;
-    validate_transaction_log_schema_graph_on_blocking_pool(candidate, http_client).await
+    validate_transaction_log_schema_graph_on_blocking_pool(candidate, &[], http_client).await
 }
 
 async fn consumer_candidate_config(
@@ -3022,6 +3088,9 @@ pub(crate) trait AdminResource:
     }
 
     fn map_precheck_db_error(error: &anyhow::Error) -> Response<Full<Bytes>> {
+        if is_mtls_dns_admission_unavailable(error) {
+            return super::mtls_dns_admission_unavailable_response();
+        }
         super::json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &super::db_error_response(error),
@@ -4215,8 +4284,8 @@ pub(crate) async fn check_port_available(
 /// Validate the exact stream-listener group produced by creating or updating
 /// `resource` in `namespace`.
 ///
-/// Stream ports are no longer unconditionally unique: an opaque-TLS SNI group
-/// or an L4 `stream_match` group deliberately stores multiple proxy rows on one
+/// Stream ports are no longer unconditionally unique: a TLS SNI group or an
+/// L4 `stream_match` group deliberately stores multiple proxy rows on one
 /// port. Persistence therefore cannot use a unique `(namespace, listen_port)`
 /// index as its admission rule. Instead, admin writes load the authoritative
 /// namespace snapshot under the namespace admission lease, replace this
@@ -5195,8 +5264,12 @@ impl AdminResource for PluginConfig {
         http_client: crate::plugins::PluginHttpClient,
     ) -> DbResult<InterveningWriteRecovery> {
         let mut candidate = db.load_namespace_snapshot(namespace).await?;
+        // The late write replaced the row that `previous` holds, and the
+        // compensation below would write `previous` back.
+        let written = previous.map(std::slice::from_ref).unwrap_or_default();
         if validate_transaction_log_schema_graph_on_blocking_pool(
             candidate.clone(),
+            written,
             http_client.clone(),
         )
         .await
@@ -5217,7 +5290,13 @@ impl AdminResource for PluginConfig {
         } else {
             candidate.plugin_configs.push(previous.clone());
         }
-        match validate_transaction_log_schema_graph_on_blocking_pool(candidate, http_client).await {
+        match validate_transaction_log_schema_graph_on_blocking_pool(
+            candidate,
+            written,
+            http_client,
+        )
+        .await
+        {
             Ok(()) => Ok(InterveningWriteRecovery::Compensate),
             Err(AfterValidateError::BadRequest(errors)) => anyhow::bail!(
                 "late plugin recovery could not produce a valid transaction-log schema graph: {}",
@@ -5266,7 +5345,7 @@ impl AdminResource for PluginConfig {
                 .retain(|association| association.plugin_config_id != written.id);
         }
         Ok(
-            validate_transaction_log_schema_graph_on_blocking_pool(candidate, http_client)
+            validate_transaction_log_schema_graph_on_blocking_pool(candidate, &[], http_client)
                 .await
                 .is_ok(),
         )
@@ -6035,6 +6114,9 @@ impl AdminResource for Proxy {
                 StatusCode::BAD_REQUEST,
                 &json!({"error": validation.to_string()}),
             );
+        }
+        if is_mtls_dns_admission_unavailable(error) {
+            return super::mtls_dns_admission_unavailable_response();
         }
         super::json_response(
             StatusCode::SERVICE_UNAVAILABLE,

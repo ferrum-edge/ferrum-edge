@@ -11,6 +11,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ferrum_edge::plugins::utils::log_schema::{
+    WS_DISCONNECT_FIELDS, transform::TRANSFORMABLE_FIELDS,
+};
 use ferrum_edge::plugins::utils::sink_loss::{
     SinkLossReason, accepted_total, dropped_total, render_prometheus, snapshot,
 };
@@ -611,6 +614,82 @@ async fn test_ws_logging_custom_schema_applies_to_ws_disconnect() {
 
     drop(plugin);
     let _ = await_within("custom-schema server shutdown", server).await;
+}
+
+/// A transformed field that the record carries is emitted transformed, for
+/// every transformable field of the disconnect record.
+#[tokio::test]
+async fn test_ws_logging_schema_transforms_apply_to_every_disconnect_field() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let endpoint = format!("ws://{addr}/logs");
+    let (payload_tx, payload_rx) = tokio::sync::oneshot::channel::<String>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let ws = tokio_tungstenite::accept_async(stream)
+            .await
+            .expect("handshake");
+        let (_sink, mut read) = ws.split();
+        let payload = match read.next().await {
+            Some(Ok(Message::Text(payload))) => payload.to_string(),
+            other => panic!("expected text log batch, got {other:?}"),
+        };
+        let _ = payload_tx.send(payload);
+    });
+
+    let carried: Vec<&str> = TRANSFORMABLE_FIELDS
+        .iter()
+        .copied()
+        .filter(|name| WS_DISCONNECT_FIELDS.iter().any(|f| f.name == *name))
+        .collect();
+    assert!(carried.contains(&"request_path"));
+    let transforms: serde_json::Map<String, serde_json::Value> = carried
+        .iter()
+        .map(|name| {
+            (
+                name.to_string(),
+                json!({ "type": "truncate", "max_bytes": 3 }),
+            )
+        })
+        .collect();
+
+    let plugin = WsLogging::new(
+        &json!({
+            "endpoint_url": endpoint,
+            "batch_size": 1,
+            "flush_interval_ms": 100,
+            "max_retries": 0,
+            "reconnect_delay_ms": 100,
+            "buffer_capacity": 16,
+            "schema": { "summary_type": "http", "transforms": transforms }
+        }),
+        default_client(),
+    )
+    .expect("build plugin");
+    plugin.start_background_tasks().expect("live start");
+
+    plugin.commit_background_tasks();
+    let mut ctx = test_ws_disconnect_context();
+    ctx.request_path = "/chat/rooms/7".to_string();
+    plugin.on_ws_disconnect(&ctx).await;
+
+    let payload = await_within("transformed disconnect batch", payload_rx)
+        .await
+        .expect("payload channel closed");
+    let batch: serde_json::Value = serde_json::from_str(&payload).expect("valid JSON batch");
+    let entry = &batch[0];
+    for name in &carried {
+        let value = entry[*name]
+            .as_str()
+            .unwrap_or_else(|| panic!("`{name}` is missing from the transformed record"));
+        assert_eq!(value.len(), 3, "`{name}` was not truncated: {value}");
+    }
+    assert_eq!(entry["request_path"], "/ch");
+    assert_eq!(entry["client_ip"], "127");
+
+    drop(plugin);
+    let _ = await_within("transformed disconnect server shutdown", server).await;
 }
 
 #[tokio::test]

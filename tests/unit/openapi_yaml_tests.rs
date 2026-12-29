@@ -11768,6 +11768,24 @@ fn upstream_runtime_serialization_is_covered_by_openapi() {
 }
 
 #[test]
+fn subset_name_max_length_matches_runtime_validation() {
+    use ferrum_edge::config::types::MAX_SUBSET_NAME_LENGTH;
+
+    let spec: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
+    for pointer in [
+        "/components/schemas/Proxy/properties/upstream_subset/maxLength",
+        "/components/schemas/SubsetDefinition/properties/name/maxLength",
+    ] {
+        assert_eq!(
+            spec.pointer(pointer).and_then(serde_json::Value::as_u64),
+            Some(MAX_SUBSET_NAME_LENGTH as u64),
+            "{pointer} must match the limit config validation enforces"
+        );
+    }
+}
+
+#[test]
 fn proxy_allowed_ws_origins_description_rejects_star_wildcard() {
     let spec: serde_json::Value =
         serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
@@ -12151,6 +12169,11 @@ fn health_failover_topology_and_admin_writes_openapi_parity() {
             || admin_writes.contains("config-store")
             || admin_writes.contains("managed TLS"),
         "admin_writes_enabled must clarify it is the config-database mutation signal, not managed TLS/ACME"
+    );
+    assert!(
+        admin_writes.contains("FERRUM_ADMIN_AUDIT_UNAVAILABLE_POLICY=fail_closed")
+            && admin_writes.contains("audit_pipeline.last_unavailable_reason"),
+        "admin_writes_enabled must document the fail_closed audit condition"
     );
 
     let topology_desc = spec["components"]["schemas"]["DatabaseFailoverTopology"]["description"]

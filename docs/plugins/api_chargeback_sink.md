@@ -442,9 +442,9 @@ OpenAPI 3.1 cannot express safely — notably
 cumulative inter-attempt delay budget, and
 `snapshot.stale_entry_ttl_secs >= snapshot.interval_secs` — plus shape checks
 that need no I/O: ClickHouse egress screening of a literal-IP `clickhouse.url`,
-that a nonempty `password_ref` *is spelled* `FERRUM_*`, that `spool.dir` is a
-nonempty NUL-free path that neither starts with a `.` component nor contains
-any `..` component when spooling is enabled
+that a nonempty `password_ref` *is spelled* `FERRUM_PLUGIN_SECRET_<NAME>`, that
+`spool.dir` is a nonempty NUL-free path that neither starts with a `.`
+component nor contains any `..` component when spooling is enabled
 (an absolute path is recommended; a plain relative path such as `spool` resolves
 against the gateway's working directory), that
 `clickhouse.tls.client_cert_file` and `client_key_file` are either both set or
@@ -452,26 +452,41 @@ both absent, that `currency` and `pricing_version` are non-blank and at most
 512 UTF-8 bytes, and that `wait_for_async_insert` falsy values require
 `clickhouse.allow_lossy_async_insert=true`.
 
-`currency` and `pricing_version` are copied verbatim into every exported row
+`currency` and `pricing_version` are copied verbatim into exported rows
 and count against the bounded charge-event budget, so a longer label is
 rejected here rather than silently truncated — truncation would merge two
 distinct pricing or currency identities into one ClickHouse row.
 
 ### 3. Activation (serving startup only)
 
-These checks require local files, the process environment, or the filesystem
-and therefore **do not run under `validate`**:
+These checks require local files or the process environment and therefore
+**do not run under `validate`**:
 
 - resolving `clickhouse.password_ref` to a set environment variable,
 - reading and parsing `clickhouse.tls.ca_file` and the client certificate/key
-  pair into a dedicated TLS client,
-- creating the spool directory tree and enforcing its private permissions
-  (`ensure_private_dir`), the ownership lock, and `spool.meta.json` identity.
+  pair into a dedicated TLS client.
 
 A configuration that passes `validate` on a workstation can still abort
-`ferrum-edge run` on a node where the referenced secret or file is missing, or
-where the spool path is not privately writable. Validate the shape in CI;
-verify secrets and storage on the node.
+`ferrum-edge run` on a node where the referenced secret or file is missing.
+Validate the shape in CI; verify secrets on the node.
+
+### After activation: spool preparation
+
+No admission phase touches `spool.dir`, so a missing or unwritable spool volume
+does **not** stop the gateway from starting and serving. Once the configuration
+is live, a background task creates the spool directory tree, enforces its
+private permissions (`ensure_private_dir`), and checks the ownership lock and
+the `spool.meta.json` identity. The first spool write does the same if it comes
+earlier.
+
+While this fails, nothing can be spooled. In `per_event` mode, charges still go
+to ClickHouse, but failed batches and queue overflow are lost. In `snapshot`
+mode, charges stay in memory and are not delivered, because every delta is
+spooled first. The sink logs a warning, retries every
+`spool.replay_interval_secs`, and reports `totals.spool.available` and
+`instances[].spool.available` as `false` in `GET /charges/sink/status` and
+`chargeback_sink_spool_available` as `0`. Alert on that metric, and check it
+after every rollout or change of the spool volume.
 
 ## ClickHouse Setup
 
@@ -682,7 +697,7 @@ Apart from the pricing, credential, and label fields, every `clickhouse`,
 one pricing dimension are required.
 
 `currency` (default `USD`) and `pricing_version` (default `default`) are
-operator labels copied verbatim into every exported row. Each must not be blank
+operator labels copied verbatim into exported rows. Each must not be blank
 after trimming and is admitted only up to 512 UTF-8 bytes.
 
 Fire-and-forget (lossy) async inserts require an explicit opt-in that cannot be
@@ -1372,7 +1387,7 @@ Prometheus counters are cumulative. Metrics:
 
 - `chargeback_sink_events_enqueued_total`
 - `chargeback_sink_events_exported_total`
-- `chargeback_sink_export_failures_total{reason}`
+- `chargeback_sink_export_failures_total{reason}` (see [Export failure reasons](#export-failure-reasons))
 - `chargeback_sink_queue_depth`
 - `chargeback_sink_queue_outstanding`
 - `chargeback_sink_per_event_received_total`
@@ -1409,6 +1424,33 @@ from the authenticated status endpoint. Prometheus deliberately does not add a
 generation label: repeated reloads therefore cannot create an unbounded stream
 of historical time series, and ordinary sums cannot double-count aggregate plus
 component samples.
+
+### Export failure reasons
+
+`chargeback_sink_export_failures_total` counts failures, not rows. Each failed
+insert attempt counts once, so a batch that is retried or split can count several
+times. `reason` is one of six values:
+
+| `reason` | Typically recorded when |
+|---|---|
+| `network` | The request did not reach ClickHouse or its response was lost, for example on a DNS failure or a refused connection. Also recorded when the acknowledgement could not be read in full, or was not empty and held no ClickHouse exception, and when ClickHouse answered with a status outside `200`, `204`, `4xx`, and `5xx`. |
+| `timeout` | The request, or reading its acknowledgement, timed out. |
+| `tls` | The TLS handshake with ClickHouse failed, for example on an untrusted certificate, or the gateway could not build its HTTP client. |
+| `http_4xx` | ClickHouse answered with a `4xx` status, or with `200` or `204` and an exception that a retry cannot fix. An exception whose code cannot be read counts here. |
+| `http_5xx` | ClickHouse answered with a `5xx` status, or with `200` or `204` and an exception that is known to be transient. |
+| `serialize` | The gateway failed before or after the HTTP exchange. Typical causes are listed below. |
+
+`serialize` rarely means a data-format error. It typically covers these cases:
+
+- A batch could not be encoded, or its body did not fit in the retained-byte
+  ceiling.
+- A snapshot could not be prepared or written to the spool, no spool was
+  available for it, or its worker did not complete.
+- Replay could not read a spool file, the file changed or was replaced during
+  replay, or the retained-byte ceiling left no room to read it.
+
+Alert on `reason="serialize"` together with `chargeback_sink_spool_available`,
+because it can mean that billing rows are not being spooled or replayed.
 
 ## Security Notes
 

@@ -125,6 +125,22 @@ Ordinary plain-HTTPS traffic prefers the multiplexed direct HTTP/2 pool whenever
 
 Backend TLS SNI overrides use the same in-path enforcement. Combinations direct-H2 cannot serve (retry body replay, request-body-buffering plugins, `pool_enable_http2: false`) fall through to the reqwest HTTP/1.1 SNI dial when an SNI override is present; they are **admitted**, not rejected at config admission. A dial that genuinely cannot be constructed still fails closed at runtime with a `502` — see [DestinationRule TLS SNI](mesh.md).
 
+## Backend Response Headers
+
+The headers a backend returns have their own limits, which depend on the backend transport. A response head that breaks one fails the request. `FERRUM_MAX_HEADER_SIZE_BYTES` changes only the rows that name it.
+
+| Backend transport | Limit on the response headers |
+|-------------------|-------------------------------|
+| HTTP/1.1 (direct pool, reqwest pool, Unix socket, inside an Ambient HBONE tunnel) | 100 header fields. A head that is still incomplete when the read buffer holds 408 KiB fails too. No setting |
+| WebSocket upgrade over HTTP/1.1 | 64 KiB for the upgrade response and 124 header fields. No setting |
+| HTTP/2 through the reqwest pool | `FERRUM_MAX_HEADER_SIZE_BYTES`, at least 16 KiB |
+| HTTP/2 through the direct pool, the gRPC pool, or the Sidecar mesh-mTLS pool | 16 KiB. No setting |
+| h2c over a Unix socket | 16 KiB. No setting |
+| HTTP/3 | Derived from `FERRUM_MAX_HEADER_SIZE_BYTES`; see [HTTP/3 header size limits](http3.md#header-size-limits) |
+| Answer to an Ambient HBONE `CONNECT` | `FERRUM_MAX_HEADER_SIZE_BYTES`, at least 16 KiB |
+
+The HTTP/2 limits apply to the decoded header list, which counts 32 bytes for each field on top of its name and value.
+
 ## HTTP/3 (QUIC) Enforcement
 
 The same size-limit knobs apply to HTTP/3, but client-visible outcomes are **not** identical on every path:
@@ -353,6 +369,7 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `backend_connect_timeout_ms` | 1–86,400,000 | Connect timeout (max 24 hours) |
 | `backend_read_timeout_ms` | 0–86,400,000 | Read timeout (0 = disabled, max 24 hours) |
 | `backend_write_timeout_ms` | 0–86,400,000 | Write timeout (0 = disabled, max 24 hours) |
+| `upstream_subset` | 255 UTF-8 bytes | Name of a subset defined on the referenced upstream |
 | `dns_override` | 255 UTF-8 bytes | DNS resolution override |
 | `dns_cache_ttl_seconds` | 1–86,400 | DNS cache TTL (max 24 hours) |
 | `pool_idle_timeout_seconds` | 1–3,600 | Connection pool idle timeout (max 1 hour) |
@@ -397,6 +414,9 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `targets[].weight` | 1–65,535 | Target weight |
 | `targets[].path` | 2048 UTF-8 bytes | Optional per-target backend path override |
 | `targets[].tags` | 50 entries, 255 UTF-8 bytes key/value | Target metadata tags; operator-provided keys beginning with reserved `mesh.` are rejected |
+| `subsets` | 1–100 entries when set | Named target subsets |
+| `subsets[].name` | 255 UTF-8 bytes, non-empty | Subset name, unique within the upstream |
+| `subsets[].labels` | 1 or more entries, 255 UTF-8 bytes key/value | Tags a target must carry to belong to the subset |
 
 ### Upstream Health Check Fields
 
@@ -410,7 +430,7 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `active.healthy_status_codes` | 500 entries, 100–599 | Valid HTTP status code range |
 | `active.udp_probe_payload` | 2048 UTF-8 bytes | UDP probe hex payload |
 | `passive.unhealthy_status_codes` | 500 entries, 100–599 | Valid HTTP status code range |
-| `passive.unhealthy_threshold` | 1–10,000 | Failure threshold |
+| `passive.unhealthy_threshold` | 1–1,000 | Failure threshold |
 | `passive.unhealthy_window_seconds` | 1–86,400 | Sliding window duration |
 | `passive.healthy_after_seconds` | 0–86,400 | Auto-recovery timer (0 = disabled) |
 
@@ -433,7 +453,7 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `consul.token` | 4096 UTF-8 bytes | Optional ACL token |
 | `consul.poll_interval_seconds` | 1–3,600 | Consul poll interval |
 | `mesh.service_name` | 255 UTF-8 bytes, non-empty | Mesh service name |
-| `mesh.namespace` | 254 UTF-8 bytes | Optional mesh namespace override |
+| `mesh.namespace` | 254 UTF-8 bytes | Optional mesh namespace; must equal the upstream's namespace when set |
 | `mesh.port` | 1–65,535 | Optional mesh service port |
 | `mesh.poll_interval_seconds` | 1–3,600 | Mesh snapshot poll interval |
 
@@ -454,6 +474,10 @@ DNS/Kubernetes/Consul name syntax) can independently restrict valid values.
 | `plugin_name` | 255 UTF-8 bytes | Plugin name |
 | `config` (JSON size) | 1 MiB | Maximum serialized config size (14 MiB for `openapi_validator` and for an `mcp_gateway` that declares an OpenAPI bridge server — an object-valued `servers.*.openapi` block; upstream-only `mcp_gateway` configs and `mcp_gateway` configs without such a block keep the ordinary budget) |
 | `config` (nesting depth) | 10 levels | Maximum JSON nesting (64 for `openapi_validator` and for an `mcp_gateway` with the same OpenAPI bridge-server shape). `body_validator`'s `json_schema` and `response_json_schema` are bounded by the plugin's own 32-level schema audit instead (34 levels counted from `config`); its other fields keep 10 |
+
+The API-spec importer has a lower limit of its own for the schemas it reads: at
+most 32 levels, where every schema object, map of schemas and list of schemas
+counts as one. See [api_specs.md](api_specs.md#x-ferrum-validate-optional).
 
 ### Circuit Breaker Fields
 

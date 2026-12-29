@@ -41,6 +41,31 @@ of the supported sources, set through the component's `env`:
   `FERRUM_MESH_PRODUCTION_MODE=true`) and process-local, so two processes using
   it cannot mTLS each other.
 
+The first two also need a volume. `ambient.spire` mounts the SPIRE Agent socket
+and sets the `env` entries for the ambient DaemonSet. The injector mounts the
+socket into sidecars when `injector.env` sets
+`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` or
+`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER`. For the east-west gateway, add
+the volume with `eastWest.extraVolumes` and `eastWest.extraVolumeMounts`:
+
+```yaml
+eastWest:
+  enabled: true
+  env:
+    FERRUM_MESH_CA_BACKEND: spire
+    FERRUM_MESH_SPIRE_AGENT_SOCKET: /run/spire/sockets/agent.sock
+    FERRUM_MESH_WORKLOAD_SPIFFE_ID: spiffe://<trust-domain>/ns/<release namespace>/sa/ferrum-mesh-east-west
+  extraVolumes:
+    - name: spire-agent-socket
+      csi:                        # or hostPath: {path: /run/spire/sockets, type: Directory}
+        driver: csi.spiffe.io
+        readOnly: true
+  extraVolumeMounts:
+    - name: spire-agent-socket
+      mountPath: /run/spire/sockets
+      readOnly: true
+```
+
 The earlier standalone `ca` component (`ca.enabled`) was removed: it ran a
 second `FERRUM_MODE=cp` process and issued no certificates. See
 `docs/upgrade_guide.md`.
@@ -71,6 +96,33 @@ a moving development build of the newest built `main` commit that passed CI
 (intermediate commits may be skipped; only built commits get a `main-<sha>`
 tag), not a release; the mesh injector refuses it for
 `FERRUM_INJECTOR_SIDECAR_IMAGE`.
+
+### Pinning a digest
+
+`image.tag` and `nodeAgent.image.tag` accept a digest after the tag, as
+`<tag>@sha256:<digest>`. `injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE` takes a
+full image reference and accepts a digest too. A digest names one image, so the
+chart renders a pinned value unchanged and never adds a variant suffix to it. A
+workload that needs a variant fails the render when the pinned tag does not name
+it:
+
+| Workload | Variant the pin must name | Values key |
+|----------|---------------------------|------------|
+| Node agent with `nodeAgent.captureMode: ebpf` (the default), and the CNI uninstall hook | `-ebpf` or `-ebpf-tools` | `nodeAgent.image.tag`, else `image.tag` |
+| Ambient DaemonSet in the `ambient` topology (the default), or with NodeWaypoint UDP/DTLS listeners (also when their flag comes from an external source) | `-ebpf-tools` | `image.tag` |
+| Ambient DaemonSet in the `node_waypoint` topology without those listeners, or in another topology with `ambient.captureMode: ebpf` | `-ebpf` or `-ebpf-tools` | `image.tag` |
+| Injected sidecar with `injector.env.FERRUM_MESH_CAPTURE_MODE: iptables` | `-ebpf-tools` | `injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE`, else `image.tag` |
+
+Every variant has its own digest. A shared `-ebpf-tools` pin also reaches the
+node agent. With `nodeAgent.fallbackMode: fail` (the default) the node agent
+needs only the distroless `-ebpf` image. The deprecated `fallbackMode: iptables`
+needs `-ebpf-tools` to remove stale host rules. To pin the node agent on its own:
+
+```bash
+helm install ferrum ./charts/ferrum-mesh --namespace ferrum \
+  --set nodeAgent.enabled=true \
+  --set-string 'nodeAgent.image.tag=<tag>-ebpf@sha256:<digest of that image>'
+```
 
 ## Private registries
 
@@ -219,6 +271,20 @@ an X.509 CA certificate, so operators must separately provide a valid PEM CA
 certificate appropriate for the serving certificate. The chart never changes
 `failurePolicy` to `Ignore` to make a broken configuration render.
 
+## NodeWaypoint outbound capture port
+
+With `nodeAgent.proxyMode: node_waypoint` the chart passes a plain
+`ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR` to the node agent too, unless
+`nodeAgent.env` sets the variable. Port `0` turns outbound capture off.
+
+Port `0` does not work together with the NodeWaypoint UDP/DTLS listeners, which
+need outbound capture in the node agent. When
+`ambient.env.FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED` is on, or comes
+from an external source such as `_FILE`, the chart does not pass port `0` to the
+node agent. Captured outbound TCP connections then go to port `15001`, where the
+proxy does not listen, and fail. Set a nonzero port, or remove the UDP listener
+setting.
+
 ## Injected pod capture
 
 With `injector.env.FERRUM_MESH_CAPTURE_MODE: iptables`, injected pods capture
@@ -298,7 +364,7 @@ instead of silently omitting the probe — including ambient, where a missing
 readiness probe would leave the host-network datapath unprobed. Supply
 `probes.<probe>.override` or set `probes.<probe>.enabled: false` instead.
 `probes.startup.override` is classified independently of liveness on every
-workload (controlPlane, ca, eastWest, ambient, injector, node-agent).
+workload (controlPlane, eastWest, ambient, injector, node-agent).
 
 ## Kubernetes version
 
@@ -378,8 +444,18 @@ host-network DaemonSets. Alerts and monitors fail render without a scrape
 credential (`observability.metrics.allowedCidrs` or
 `bearerToken.existingSecret.name`). Inline `bearerToken.value` wires pod env
 only. Optional Prometheus Operator CRDs stay gated on `observability.enabled`.
-`FerrumMeshControlPlaneConfigStale` does not use `absent()` — it is silent
-no-data until a scraped data plane emits the freshness timestamp.
+`FerrumMeshControlPlaneConfigStale` fires when
+`ferrum_mesh_config_stream_connected` stays `0` for
+`observability.alerts.cpStaleConfigSeconds` (default `300`). It does not use
+`absent()`: it stays silent for a data plane that does not export the gauge.
+Images up to 1.5.0 do not export it, so upgrade every data plane, injected
+sidecars included, before you rely on the alert. With
+`FERRUM_MESH_CONFIG_PROTOCOL=file` there is no stream and no gauge. This query
+lists the instances that export it:
+
+```promql
+group by (instance) (ferrum_mesh_config_stream_connected)
+```
 
 Scraping alone does not record mesh request traffic. The mesh request, latency
 and mTLS families behind the bundled dashboards and the policy-deny alert are

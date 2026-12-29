@@ -12,11 +12,23 @@ invalid CP settings so an unusable control-plane pod is not rendered.
 {{- printf "%s:%s" .Values.image.repository (include "ferrum-mesh.imageTag" .) -}}
 {{- end -}}
 
+{{/* A tag value may pin a digest ("<tag>@sha256:<digest>"). The digest names one
+     image, so the variant selectors below compare only the part before "@",
+     return a matching pin unchanged, and refuse any other pin: a suffix would
+     land on the digest, and another variant has another digest.
+     Input: dict "tag" <value> "variant" <required suffix>. */}}
+{{- define "ferrum-mesh.refuseOtherVariantPin" -}}
+{{- if contains "@" .tag -}}
+{{- fail (printf "image tag %q pins a digest, but this workload needs the %s image variant and the chart cannot derive its digest. Pin that variant as <tag>%s@sha256:<digest> in image.tag, in nodeAgent.image.tag for the node agent only, or as the full image reference in injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE for the injected sidecar only" .tag .variant .variant) -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Promote only a tag, never an explicit digest, to the shell-capable image. */}}
 {{- define "ferrum-mesh.toolsImageTag" -}}
-{{- if hasSuffix "-ebpf-tools" . -}}
+{{- if hasSuffix "-ebpf-tools" (first (splitList "@" .)) -}}
 {{- . -}}
 {{- else -}}
+{{- include "ferrum-mesh.refuseOtherVariantPin" (dict "tag" . "variant" "-ebpf-tools") -}}
 {{- printf "%s-ebpf-tools" (trimSuffix "-ebpf" .) -}}
 {{- end -}}
 {{- end -}}
@@ -25,9 +37,11 @@ invalid CP settings so an unusable control-plane pod is not rendered.
      superset of "-ebpf") both already satisfy it, so neither is suffixed again;
      any other tag gains "-ebpf". */}}
 {{- define "ferrum-mesh.ebpfImageTag" -}}
-{{- if or (hasSuffix "-ebpf" .) (hasSuffix "-ebpf-tools" .) -}}
+{{- $tag := first (splitList "@" .) -}}
+{{- if or (hasSuffix "-ebpf" $tag) (hasSuffix "-ebpf-tools" $tag) -}}
 {{- . -}}
 {{- else -}}
+{{- include "ferrum-mesh.refuseOtherVariantPin" (dict "tag" . "variant" "-ebpf") -}}
 {{- printf "%s-ebpf" . -}}
 {{- end -}}
 {{- end -}}
@@ -51,6 +65,51 @@ Input: dict "env" <ambient.env> "name" <env var> "default" <default address>.
 {{- if ne ($port | int) 0 -}}
 {{- $port | int -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Renders "true" when a component env map names an external source for one
+variable (the binary resolves <NAME>_FILE, _VAULT, _AWS, _AZURE and _GCP at
+startup, src/secrets/registry.rs), else nothing. The chart cannot see such a
+value, and a plain value next to it makes the binary refuse to start. The
+binary ignores an empty source, so it does not count here either.
+Input: dict "env" <component env> "name" <env var>.
+*/}}
+{{- define "ferrum-mesh.envHasExternalSource" -}}
+{{- $env := .env -}}
+{{- $name := .name -}}
+{{- $found := false -}}
+{{- range $suffix := list "_FILE" "_VAULT" "_AWS" "_AZURE" "_GCP" -}}
+{{- $key := printf "%s%s" $name $suffix -}}
+{{- if and (hasKey $env $key) (ne (toString (index $env $key)) "") -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $found -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Renders "true" when ambient.env turns the NodeWaypoint UDP/DTLS listeners on,
+else nothing. Only `true` and `1` do, as in the binary. A flag from an external
+source counts as on, because the chart cannot read it.
+Input: ambient.env of a NodeWaypoint install.
+*/}}
+{{- define "ferrum-mesh.nodeWaypointUdpListeners" -}}
+{{- $flag := "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED" -}}
+{{- if or (has (lower (trim (toString (index . $flag)))) (list "true" "1")) (include "ferrum-mesh.envHasExternalSource" (dict "env" . "name" $flag)) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Renders "true" when ambient.env turns the outbound listener off (port 0) while
+the NodeWaypoint UDP/DTLS listeners are on, else nothing. Those listeners
+need the pod registry, which a NodeWaypoint node-agent publishes only with
+outbound capture on, so the chart does not pass port 0 to the node-agent then.
+Input: ambient.env of a NodeWaypoint install.
+*/}}
+{{- define "ferrum-mesh.udpListenersWithOutboundPortZero" -}}
+{{- $udp := include "ferrum-mesh.nodeWaypointUdpListeners" . -}}
+{{- $port := include "ferrum-mesh.ambientListenPort" (dict "env" . "name" "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" "default" "127.0.0.1:15001") -}}
+{{- if and $udp (eq $port "") -}}true{{- end -}}
 {{- end -}}
 
 {{/* The injector's capture mode comes from its own env, not Ambient's mode. */}}
@@ -1195,7 +1254,7 @@ Component admin validation.
 
 1. The bind must be an IP literal and the allowlist must parse strictly, in
    EVERY component — the runtime parses both the same way regardless of mode.
-2. CP/CA (`hardFail`) additionally refuse a non-loopback PLAINTEXT admin bind
+2. The CP (`hardFail`) additionally refuses a non-loopback PLAINTEXT admin bind
    without an EFFECTIVE allowlist or the explicit insecure opt-in. "Effective"
    means it does not cover a whole IP family: `0.0.0.0/0`, an IPv4-mapped `/96`,
    and a full-coverage union all restrict nothing, so none of them count as
@@ -1226,7 +1285,7 @@ Dict: component, resolved, hardFail, probes.
 {{- if $permitsAll -}}
 {{- fail (printf "%s.admin.allowedCidrs permits every address in an IP family (for example via /0, an IPv4-mapped /96, or a full-coverage CIDR union), which does not restrict the non-loopback plaintext admin listener on bind %q. Use a narrower allowlist, keep the loopback default, or set %s.admin.allowInsecureHttp=true (insecure development only)." $component $resolved.bind $component) -}}
 {{- end -}}
-{{- fail (printf "%s admin bind %q is a non-loopback plaintext listener. Set %s.admin.allowedCidrs to a narrower allowlist, set %s.admin.allowInsecureHttp=true (insecure development only), or keep the loopback default. Control-plane/CA mode refuses to start otherwise." $component $resolved.bind $component $component) -}}
+{{- fail (printf "%s admin bind %q is a non-loopback plaintext listener. Set %s.admin.allowedCidrs to a narrower allowlist, set %s.admin.allowInsecureHttp=true (insecure development only), or keep the loopback default. Control-plane mode refuses to start otherwise." $component $resolved.bind $component $component) -}}
 {{- end -}}
 {{- end -}}
 {{- $startup := $probes.startup | default dict -}}

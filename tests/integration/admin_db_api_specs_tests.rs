@@ -2522,6 +2522,14 @@ async fn delete_api_spec_cleans_orphaned_proxy_group_plugin() {
     );
 }
 
+#[tokio::test]
+async fn proxy_and_api_spec_writes_delete_only_detached_proxy_group_plugins() {
+    let dir = TempDir::new().unwrap();
+    let store = make_store(&dir).await;
+    crate::common::proxy_group_cleanup::assert_only_detached_group_plugins_are_deleted(&store)
+        .await;
+}
+
 /// delete_api_spec returns false for a non-existent spec.
 ///
 /// Mongo invariant (non-RS path): `delete_api_spec` in `mongo_store.rs` uses

@@ -8744,3 +8744,43 @@ async fn test_api_gateway_v2_string_result_is_the_decoded_body() {
         other => panic!("expected the JSON body, got {other:?}"),
     }
 }
+
+/// A client or operator who sees an error class must find it in the plugin
+/// page, so the "Failure responses and metadata" table lists every class the
+/// source can produce.
+#[test]
+fn every_error_class_is_listed_in_the_plugin_page() {
+    let source = include_str!("../../../src/plugins/serverless_function.rs");
+    let docs = include_str!("../../../docs/plugins/serverless_function.md");
+
+    // Classes the source names through a constant.
+    let mut classes = vec![
+        "lambda_service_error",
+        "aws_credentials_unavailable",
+        "invalid_api_gateway_response",
+        "ambient_credential_endpoint_refused",
+    ];
+    for class in &classes {
+        assert!(source.contains(&format!("&str = \"{class}\";")), "{class}");
+    }
+    // Classes given as a literal first argument of a failure constructor.
+    for call in source.split("InvocationFailure::").skip(1) {
+        if let Some((_, arguments)) = call.split_once('(')
+            && let Some(literal) = arguments.trim_start().strip_prefix('"')
+            && let Some((class, _)) = literal.split_once('"')
+        {
+            classes.push(class);
+        }
+    }
+    assert!(
+        classes.contains(&"invocation_failed") && classes.contains(&"function_non_success_status"),
+        "the source scan must find the literal classes: {classes:?}"
+    );
+
+    for class in classes {
+        assert!(
+            docs.contains(&format!("| `{class}` |")),
+            "docs/plugins/serverless_function.md must list the error class `{class}`"
+        );
+    }
+}

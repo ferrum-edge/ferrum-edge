@@ -14,12 +14,13 @@ spec:
       rules:
         - alert: FerrumMeshCertificateExpiringSoon
           expr: min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < {{ .Values.observability.alerts.certExpiringSeconds }}
-          for: 15m
+          # Short enough to fire before FerrumMeshSvidExpiringCritical does.
+          for: 5m
           labels:
             severity: warning
           annotations:
             summary: Ferrum mesh certificate is expiring soon
-            description: "SVID {{ "{{ $labels.spiffe_id }}" }} from {{ "{{ $labels.source }}" }} expires in {{ "{{ $value }}" }} seconds."
+            description: "SVID {{ "{{ $labels.spiffe_id }}" }} from {{ "{{ $labels.source }}" }} expires in {{ "{{ $value }}" }} seconds and has not been replaced. An SVID is normally replaced at about half its lifetime."
         - alert: FerrumMeshSvidExpiringCritical
           expr: min by (spiffe_id, source) (ferrum_mesh_cert_expiry_seconds) < {{ .Values.observability.alerts.svidExpiringCriticalSeconds }}
           for: 2m
@@ -65,13 +66,13 @@ spec:
     - name: ferrum.mesh.control-plane
       rules:
         - alert: FerrumMeshControlPlaneConfigStale
-          expr: time() - ferrum_mesh_config_last_received_timestamp_seconds > {{ .Values.observability.alerts.cpStaleConfigSeconds }}
-          for: 10m
+          expr: ferrum_mesh_config_stream_connected == 0
+          for: {{ .Values.observability.alerts.cpStaleConfigSeconds | int64 }}s
           labels:
             severity: warning
           annotations:
-            summary: Ferrum mesh data plane has stale control-plane config
-            description: "No fresh mesh config has been observed within the configured freshness window. Data plane {{ "{{ $labels.instance }}" }} namespace {{ "{{ $labels.namespace }}" }}. This alert is silent (no-data) until a scraped data plane emits ferrum_mesh_config_last_received_timestamp_seconds — it does not fire when that optional mesh series has never been scraped."
+            summary: Ferrum mesh data plane has lost its control-plane config stream
+            description: "Data plane {{ "{{ $labels.instance }}" }} has no connected config stream and keeps serving the last configuration it accepted. Check config_stream on its authenticated /health. This alert is silent for a data plane that does not export ferrum_mesh_config_stream_connected, such as one on an image up to 1.5.0."
     - name: ferrum.mesh.security
       rules:
         - alert: FerrumMeshMtlsHandshakeFailureSpike

@@ -506,7 +506,7 @@ impl CompiledStreamCohort {
         std::ptr::eq(self.config.as_ptr(), Arc::as_ptr(&epoch.config))
     }
 
-    /// Whether the listener is an opaque-TLS SNI group rather than an L4
+    /// Whether the listener is a TLS SNI group rather than an L4
     /// `stream_match` group.
     #[inline]
     pub fn uses_sni(&self) -> bool {
@@ -579,7 +579,7 @@ fn first_accepted<'e>(
         .find(|proxy| accepts(proxy))
 }
 
-/// Whether this shared-port candidate makes its listener an opaque-TLS SNI
+/// Whether this shared-port candidate makes its listener a TLS SNI
 /// group rather than an L4 `stream_match` group.
 ///
 /// An `__l4_{port}` group is only built on a port that carries no passthrough

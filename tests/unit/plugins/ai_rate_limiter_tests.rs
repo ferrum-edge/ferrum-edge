@@ -6803,8 +6803,9 @@ async fn expose_headers_non_2xx_release_refreshes_remaining() {
 // Admission reserves an *estimate*; the authoritative charge is the actual
 // provider token count applied after the response. If centralized enforcement
 // disappears between the two, terminal accounting falls back to local state.
-// The buffered/federated response still refuses with the generic 503 under
-// `fail_closed`; committed streams cannot be replaced but must still be charged.
+// The buffered response still refuses with the generic 503 under `fail_closed`;
+// committed streams and federated responses cannot be replaced but must still be
+// charged.
 //
 // These drive the production failover seam — a real Redis-backed limiter
 // pointed at an endpoint that is never listening — not a hand-built
@@ -6915,6 +6916,97 @@ async fn fail_closed_admission_refuses_when_enforcement_is_unavailable() {
     assert_generic_enforcement_unavailable(admission);
 }
 
+/// Every `503` that the client receives for unavailable enforcement, at
+/// admission or for a buffered response, counts once in
+/// `ferrum_rate_limit_enforcement_unavailable_total`.
+#[tokio::test]
+async fn unavailable_enforcement_refusals_increment_their_own_metric() {
+    use ferrum_edge::_test_support::ai_rate_limiter_with_metrics_registry_for_test;
+    use ferrum_edge::plugins::prometheus_metrics::MetricsRegistry;
+
+    // Only this plugin owns the registry, so no concurrent test can change the
+    // counts.
+    let registry = Arc::new(MetricsRegistry::new());
+    let plugin = ai_rate_limiter_with_metrics_registry_for_test(
+        &unreachable_redis_ai_config(None),
+        Arc::clone(&registry),
+    )
+    .unwrap();
+    let unavailable = || {
+        registry
+            .rate_limit_unavailable_denials
+            .load(Ordering::Relaxed)
+    };
+
+    let mut admitted = ai_request_ctx(200, "hello metric");
+    assert_generic_enforcement_unavailable(
+        plugin
+            .before_proxy(&mut admitted, &mut HashMap::new())
+            .await,
+    );
+    assert_eq!(unavailable(), 1);
+
+    let mut buffered = reconcilable_ai_ctx(&plugin, 120);
+    assert_generic_enforcement_unavailable(
+        plugin
+            .on_response_body(
+                &mut buffered,
+                200,
+                &mut json_headers(),
+                &openai_response(40, 60),
+            )
+            .await,
+    );
+    assert_eq!(unavailable(), 2);
+    assert_eq!(registry.rate_limit_exceeded.load(Ordering::Relaxed), 0);
+}
+
+/// The proxy keeps a federated provider response when the limiter refuses it
+/// after the fact, so the client receives no `503` and none may be counted. The
+/// usage is still charged locally.
+#[tokio::test]
+async fn delivered_federated_response_is_not_counted_as_a_refusal() {
+    use ferrum_edge::_test_support::{
+        ai_rate_limiter_with_metrics_registry_for_test, finalize_synthetic_response_for_test,
+    };
+    use ferrum_edge::plugins::prometheus_metrics::MetricsRegistry;
+
+    let registry = Arc::new(MetricsRegistry::new());
+    let plugin = Arc::new(
+        ai_rate_limiter_with_metrics_registry_for_test(
+            &unreachable_redis_ai_config(None),
+            Arc::clone(&registry),
+        )
+        .unwrap(),
+    );
+    let mut ctx = reconcilable_ai_ctx(&plugin, 120);
+    mark_federated(&mut ctx, "200", "100");
+
+    let provider_body = bytes::Bytes::from(openai_response(40, 60));
+    let mut status = 200;
+    let mut headers = json_headers();
+    let mut body = provider_body.clone();
+    let plugins: [Arc<dyn Plugin>; 1] = [plugin];
+    finalize_synthetic_response_for_test(&plugins, &mut ctx, &mut status, &mut headers, &mut body)
+        .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(body, provider_body);
+    assert_eq!(
+        registry
+            .ai_rate_limit_local_accounting_tokens
+            .load(Ordering::Relaxed),
+        100,
+        "the finalizer must have reconciled the federated usage"
+    );
+    assert_eq!(
+        registry
+            .rate_limit_unavailable_denials
+            .load(Ordering::Relaxed),
+        0
+    );
+}
+
 #[tokio::test]
 async fn redis_unavailable_stream_reconcile_charges_local_window_and_finalizes_reservation() {
     let plugin = Arc::new(
@@ -6959,6 +7051,14 @@ async fn redis_unavailable_stream_reconcile_charges_local_window_and_finalizes_r
         assert_eq!(
             scoped_meta(&ctx, "ai_ratelimit_locally_accounted").map(String::as_str),
             Some("true")
+        );
+        // The marker is for operators, so log sinks must print its value.
+        assert!(
+            !ferrum_edge::plugins::utils::metadata_redaction::metadata_value_is_redacted_with(
+                &plugin.metadata_key_for_test("ai_ratelimit_locally_accounted"),
+                &[],
+                &[],
+            )
         );
         assert_eq!(
             scoped_meta(&ctx, "ai_ratelimit_reservation_reconciled").map(String::as_str),
@@ -7007,9 +7107,9 @@ async fn fail_closed_reconcile_refuses_uncharged_successful_response() {
     );
 }
 
-/// Federation/after-proxy reconciliation observes actual usage too (its provider
-/// response is delivered as a synthetic short-circuit), so it must fail closed
-/// on the same terms.
+/// Federation/after-proxy reconciliation observes actual usage too, so the hook
+/// refuses on the same terms. The proxy then keeps the provider response, see
+/// `delivered_federated_response_is_not_counted_as_a_refusal`.
 #[tokio::test]
 async fn fail_closed_reconcile_refuses_uncharged_federated_response() {
     let config = unreachable_redis_ai_config(None);
@@ -10961,6 +11061,294 @@ async fn a_batch_classified_in_the_final_hook_reserves_its_estimate() {
             .await,
     );
     assert_eq!(observed_usage(&plugin).await, reserved);
+}
+
+/// Request bodies that carry `payload` as an image or file outside a direct
+/// content part, with the number of media items each one has.
+fn media_outside_direct_parts(payload: &str) -> [(&'static str, serde_json::Value, u64); 8] {
+    let data_url = format!("data:image/png;base64,{payload}");
+    let anthropic_image = json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": payload}
+    });
+    [
+        (
+            "Anthropic tool_result",
+            json!({"model": "m", "messages": [{"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": [{"type": "text", "text": "two pages"}, anthropic_image, anthropic_image]
+            }]}]}),
+            2,
+        ),
+        (
+            "Converse blocks",
+            json!({"modelId": "m", "messages": [{"role": "user", "content": [
+                {"image": {"format": "png", "source": {"bytes": payload}}},
+                {"document": {"format": "pdf", "name": "d", "source": {"bytes": payload}}},
+                {"video": {"format": "mp4", "source": {"bytes": payload}}}
+            ]}]}),
+            3,
+        ),
+        (
+            "Converse toolResult",
+            json!({"modelId": "m", "messages": [{"role": "user", "content": [{"toolResult": {
+                "toolUseId": "t1",
+                "content": [{"image": {"format": "png", "source": {"bytes": payload}}}]
+            }}]}]}),
+            1,
+        ),
+        (
+            "Ollama chat",
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": "compare", "images": [payload, payload]}
+            ]}),
+            2,
+        ),
+        (
+            "Ollama generate",
+            json!({"model": "m", "prompt": "describe", "images": [payload]}),
+            1,
+        ),
+        (
+            "Responses function_call_output",
+            json!({"model": "m", "input": [{
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [{"type": "input_image", "image_url": data_url}]
+            }]}),
+            1,
+        ),
+        (
+            "Responses custom_tool_call_output",
+            json!({"model": "m", "input": [{
+                "type": "custom_tool_call_output",
+                "call_id": "c1",
+                "output": [{"type": "input_image", "image_url": data_url}]
+            }]}),
+            1,
+        ),
+        (
+            "Responses computer_call_output",
+            json!({"model": "m", "input": [{
+                "type": "computer_call_output",
+                "call_id": "c1",
+                "output": {"type": "computer_screenshot", "image_url": data_url}
+            }]}),
+            1,
+        ),
+    ]
+}
+
+/// One limiter per case: an admitted reservation stays charged to its window.
+fn media_limiter(media_token_estimate: u64) -> AiRateLimiter {
+    AiRateLimiter::new(
+        &json!({
+            "token_limit": 100_000,
+            "window_seconds": 60,
+            "count_mode": "prompt_tokens",
+            "limit_by": "ip",
+            "media_token_estimate": media_token_estimate
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn media_outside_direct_parts_is_reserved_as_media() {
+    // Counted as text, one payload alone would exceed the whole budget.
+    let payload = "A".repeat(900_000);
+    for (label, body, items) in media_outside_direct_parts(&payload) {
+        let text = admitted_reservation(&media_limiter(0), &body).await;
+        assert!(text > 0 && text < 150, "{label}: {text}");
+        assert_eq!(
+            admitted_reservation(&media_limiter(500), &body).await,
+            text + 500 * items,
+            "{label}"
+        );
+    }
+}
+
+/// The same places count in full when they hold prose.
+#[tokio::test]
+async fn text_in_media_places_is_counted() {
+    let prose = "billed words ".repeat(400);
+    for (label, body, items) in media_outside_direct_parts(&prose) {
+        // The data URL prefix makes any payload a URL leaf.
+        if label.starts_with("Responses") {
+            continue;
+        }
+        let reserved = prompt_tokens_reserved(body).await;
+        assert!(reserved >= 1300 * items, "{label}: {reserved}");
+    }
+
+    let converse_text = json!({"modelId": "m", "messages": [{"role": "user", "content": [
+        {"document": {"format": "txt", "name": "d", "source": {"text": prose}}}
+    ]}]});
+    let reserved = admitted_reservation(&media_limiter(50_000), &converse_text).await;
+    assert!((1300..50_000).contains(&reserved), "{reserved}");
+}
+
+/// A tool result admits only the media of its own provider, and only in its own
+/// item. Anywhere else the payload is text.
+#[tokio::test]
+async fn media_in_a_wrong_parent_or_family_is_counted_as_text() {
+    let payload = "A".repeat(8_000);
+    let data_url = format!("data:image/png;base64,{payload}");
+    let input_image = json!({"type": "input_image", "image_url": data_url});
+    let screenshot = json!({"type": "computer_screenshot", "image_url": data_url});
+    let openai_image = json!({"type": "image_url", "image_url": {"url": data_url}});
+    let anthropic_image = json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": payload}
+    });
+    let converse_image = json!({"image": {"format": "png", "source": {"bytes": payload}}});
+    let input = |item: serde_json::Value| json!({"model": "m", "input": [item]});
+    let tool_result = |part: &serde_json::Value| {
+        json!({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": [part]}
+        ]}]})
+    };
+    let converse_result = |part: &serde_json::Value| {
+        json!({"modelId": "m", "messages": [{"role": "user", "content": [
+            {"toolResult": {"toolUseId": "t1", "content": [part]}}
+        ]}]})
+    };
+    for (label, body) in [
+        (
+            "output of a message",
+            input(json!({"type": "message", "role": "user", "content": "hi",
+                "output": [input_image]})),
+        ),
+        (
+            "output of an untyped item",
+            input(json!({"role": "user", "content": "hi", "output": [input_image]})),
+        ),
+        (
+            "screenshot in a message",
+            input(json!({"role": "user", "content": [screenshot]})),
+        ),
+        (
+            "screenshot of a function call",
+            input(json!({"type": "function_call_output", "call_id": "c", "output": [screenshot]})),
+        ),
+        (
+            "input image of a computer call",
+            input(json!({"type": "computer_call_output", "call_id": "c", "output": input_image})),
+        ),
+        ("OpenAI part in tool_result", tool_result(&openai_image)),
+        ("Converse part in tool_result", tool_result(&converse_image)),
+        ("OpenAI part in toolResult", converse_result(&openai_image)),
+        (
+            "Anthropic part in toolResult",
+            converse_result(&anthropic_image),
+        ),
+        (
+            "toolResult in a typed part",
+            json!({"model": "m", "messages": [{"role": "user", "content": [
+                {"type": "text", "text": "hi", "toolResult": {"content": [converse_image]}}
+            ]}]}),
+        ),
+        (
+            "toolResult beside another block",
+            json!({"modelId": "m", "messages": [{"role": "user", "content": [
+                {"text": "hi", "toolResult": {"content": [converse_image]}}
+            ]}]}),
+        ),
+        (
+            "Converse image beside another block",
+            json!({"modelId": "m", "messages": [{"role": "user", "content": [
+                {"text": "hi", "image": {"format": "png", "source": {"bytes": payload}}}
+            ]}]}),
+        ),
+        (
+            "Converse block with two media",
+            converse_result(&json!({
+                "image": {"format": "png", "source": {"bytes": payload}},
+                "document": {"format": "pdf", "name": "d", "source": {"bytes": payload}}
+            })),
+        ),
+        (
+            "parts of a chat message",
+            json!({"modelId": "m", "messages": [{"role": "user", "parts": [converse_image]}]}),
+        ),
+        (
+            "content of a Gemini message",
+            json!({"contents": [{"role": "user", "content": [
+                {"inline_data": {"mime_type": "image/png", "data": payload}}
+            ]}]}),
+        ),
+    ] {
+        let reserved = admitted_reservation(&media_limiter(50_000), &body).await;
+        assert!((2_000..50_000).contains(&reserved), "{label}: {reserved}");
+    }
+}
+
+/// A payload that the estimate counts as text is not charged as a medium too.
+/// A stored file has no payload in the request, so only its name counts.
+#[tokio::test]
+async fn media_and_text_payloads_are_told_apart() {
+    let prose = "billed words ".repeat(400);
+    let text_document = json!({
+        "type": "document",
+        "source": {"type": "text", "media_type": "text/plain", "data": prose}
+    });
+    let anthropic = |part: serde_json::Value| json!({"model": "m", "messages": [{"role": "user", "content": [part]}]});
+    let in_result = |part: serde_json::Value| {
+        anthropic(json!({"type": "tool_result", "tool_use_id": "t1", "content": [part]}))
+    };
+    let converse = |source: serde_json::Value| {
+        json!({"modelId": "m", "messages": [{"role": "user", "content": [{"toolResult": {
+            "toolUseId": "t1",
+            "content": [{"document": {"format": "txt", "name": "d", "source": source}}]
+        }}]}]})
+    };
+    let stored = json!({"type": "image", "source": {"type": "file", "file_id": "file_1"}});
+    let input = |item: serde_json::Value| json!({"model": "m", "input": [item]});
+    for (label, body) in [
+        ("text document", anthropic(text_document.clone())),
+        ("text document in a tool result", in_result(text_document)),
+        ("Converse text", converse(json!({"text": prose}))),
+        ("Converse prose as bytes", converse(json!({"bytes": prose}))),
+    ] {
+        let reserved = admitted_reservation(&media_limiter(50_000), &body).await;
+        assert!((1_300..50_000).contains(&reserved), "{label}: {reserved}");
+    }
+    // Too short to be told from a word.
+    let short = converse(json!({"bytes": "aGVsbG8="}));
+    let reserved = admitted_reservation(&media_limiter(50_000), &short).await;
+    assert!(reserved < 200, "{reserved}");
+    for (label, body) in [
+        ("stored file", anthropic(stored.clone())),
+        ("stored file in a tool result", in_result(stored)),
+        (
+            "S3 object",
+            converse(json!({"s3Location": {"uri": "s3://bucket/key"}})),
+        ),
+        (
+            "Responses image",
+            input(json!({"role": "user", "content": [
+                {"type": "input_image", "file_id": "file_1"}
+            ]})),
+        ),
+        (
+            "Responses file in a function call result",
+            input(
+                json!({"type": "function_call_output", "call_id": "c", "output": [
+                    {"type": "input_file", "file_id": "file_1"}
+                ]}),
+            ),
+        ),
+        (
+            "Responses screenshot",
+            input(json!({"type": "computer_call_output", "call_id": "c",
+                "output": {"type": "computer_screenshot", "file_id": "file_1"}})),
+        ),
+    ] {
+        let reserved = admitted_reservation(&media_limiter(50_000), &body).await;
+        assert!((50_000..50_200).contains(&reserved), "{label}: {reserved}");
+    }
 }
 
 /// Gemini takes a bare object for a list of one.

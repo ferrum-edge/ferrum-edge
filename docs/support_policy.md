@@ -106,10 +106,10 @@ public surface:
 - The `ferrum-gateway` and `ferrum-mesh` Helm chart values. The charts are
   versioned with Ferrum Edge through `appVersion`; they are not published to a
   Helm repository, and the chart `version` field is not a compatibility signal.
-- The Edge-owned vocabularies published in
-  [ferrum-contracts](https://github.com/ferrum-edge/ferrum-contracts) (gateway
-  errors, gateway headers, `provisioned-by`, the plugin catalog, and the
-  diagnostic reference), released as `contracts-edge-<edge version>` tags.
+- The Edge-owned contracts published in
+  [ferrum-contracts](https://github.com/ferrum-edge/ferrum-contracts) (listed in
+  its [ownership table](https://github.com/ferrum-edge/ferrum-contracts/blob/main/docs/ownership.md)),
+  released as `contracts-edge-<edge version>` tags.
 
 Explicitly **not** part of the SemVer surface: internal Rust APIs, including the
 custom-plugin API ([below](#custom-plugin-rust-api)); the gRPC protocols between

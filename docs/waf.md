@@ -497,6 +497,30 @@ Runtime aliases map onto those targets: `request_headers` → `header_values`,
 `request_body` → `body_text`. `path` is valid only on `body_json_path`;
 `names` is valid only on `header_values` / `request_headers`.
 
+A `response_headers` rule is matched against one `name: value` text per response
+header, not against the value alone as `header_values` is. The name is in
+lowercase and is followed by a colon and one space. When the backend sent a
+header several times, its values are joined first: `set-cookie` values with a
+line break, all others with `, `. The rule's `fp_filters` and
+`global_exemptions.fp_capture_filters` see the same text. `names` is refused for
+this target, so select the header in the pattern, or skip headers with
+[`exclude.headers`](#field-exclusions):
+
+| To match | Write |
+| --- | --- |
+| One exact value with `equals` | `"pattern": "server: nginx/1.18.0"` |
+| The start of a value with `regex` | `"pattern": "^server: nginx/1\\.18\\."` |
+| A false positive with `fp_filters` | `"fp_filters": ["^x-powered-by: Express/"]` |
+
+The `path` of a `body_json_path` rule is a list of segments separated by `.`. A
+segment that is a number selects that element of an array, counted from 0. Every
+other segment is an exact, case-sensitive member name. `messages.0.content`
+selects the content of the first message. There is no root symbol, no wildcard,
+no bracket notation, and no escape for a dot inside a member name: a path such
+as `$.messages[*].content` loads without an error, but looks for a member called
+`$`. To cover every element of an array, select the array itself (`messages`);
+it is matched against its compact JSON, as described below.
+
 A `body_json_path` rule parses every reading of the body the WAF inspects: the
 raw bytes (a leading UTF-8 byte-order mark is skipped) and each UTF-16 / UTF-32
 view described under [Decode / normalization](#decode--normalization) above, so a JSON body re-encoded in a
@@ -668,7 +692,7 @@ Semantics:
 | `regex` | Operator-authored Rust regex. Case sensitivity follows the pattern; use `(?i)…` when you need folding. |
 | `literal` | Case-sensitive Unicode substring. `EVIL-LITERAL` does not match `evil-literal`; the value need not equal the whole field (unlike `equals`). |
 | `contains` | Case-insensitive substring (same substring semantics as `literal`, but folded). |
-| `equals` | Case-insensitive full-value match (anchored; does not prefix-match). |
+| `equals` | Case-insensitive full-value match (anchored; does not prefix-match). For `response_headers` the full value is the whole `name: value` text. |
 | `luhn` | Valid credit-card Luhn checksum on digit runs (body targets only). |
 | `cidr` | IP membership test. An IPv4-mapped IPv6 address (`::ffff:10.0.0.1`) is tested as the IPv4 address it carries, so an IPv4 network (or `::ffff:a.b.c.d/96`-or-longer mapped network) matches both spellings. Any other IPv6 network, including `::/0`, matches IPv6 addresses only: it never matches a native IPv4 address, so an IPv6 `global_exemptions.ips` entry cannot exempt IPv4 callers. |
 
@@ -691,7 +715,7 @@ and `rule_overrides`. Categories:
 | `xss` | FE-XSS-001..005 plus `-B`/`-Q`/`-C` body/query/cookie mirrors, FE-XSS-006-{Q,B} | script-tag and script-URL cover query, body, and cookie values. The script-URL rule (002) tolerates the ASCII tab/LF/CR that browsers delete inside a URL (`java&#x09;script:`, `jav%0Aascript:`) and covers `vbscript:`; a real space (`java script:`) is prose, not a scheme. 006 flags active-content elements (`<svg`, `<iframe`, `<object`, `<embed`, `<base`, `<meta`, `<math>`, frames) at level 1 in query values and level 2 in bodies, where rich-text APIs carry markup. |
 | `path_traversal` | FE-PATHTRAV-001..003, FE-PATHTRAV-001-{B,C} | FE-PATHTRAV-001..003 (FullUrl) also scan percent-decoded query values (including `%2f`); 001-B covers request bodies and 001-C cookie values. Category labels do not select scan targets. |
 | `lfi` / `rfi` | FE-LFI-001(+ -B), FE-RFI-001 (L2) | FE-LFI-001 (FullUrl) also inspects canonical query values; 001-B covers bodies. The `lfi` label itself does not. |
-| `ssrf` | FE-SSRF-001(+ -Q), FE-SSRF-002(+ -Q), FE-SSRF-003-{Q,B} (L2) | metadata/private-IP and dangerous schemes; **level 1** across body and decoded query values (not the raw whole URI). Same dotted-IPv4 / cloud-metadata / `file|gopher|dict|jar|ldap://` claims as the body rules. Metadata endpoints are the IMDS address `169.254.169.254`, the AWS ECS and EKS credential endpoints `169.254.170.2` and `169.254.170.23`, Scaleway's `169.254.42.42`, the [metadata hosts outside link-local](configuration.md#backend-egress--ssrf-protection), `metadata.google.internal`, and `metadata.goog`. FE-SSRF-003 is **level 2** and needs a URL scheme in front, because development tooling legitimately passes `http://localhost:…` around. It covers `localhost` and `localhost.`, `0`, `0.0.0.0`, short dotted loopback (`127.1`, `127.0.1`), mixed dotted hex/octal (`0x7f.1`), and bracketed IPv6 (`[::1]`, `[::ffff:127.0.0.1]`, `[fe80::…]`). A host written as a single decimal, hex, or octal integer (`2130706433`, `0x7f000001`, `017700000001`) matches whatever address it encodes, loopback or not: legitimate URLs do not spell hosts that way, and the encoded address is exactly what the dotted-quad rules cannot see. |
+| `ssrf` | FE-SSRF-001(+ -Q), FE-SSRF-002(+ -Q), FE-SSRF-003-{Q,B} (L2) | metadata/private-IP and dangerous schemes; **level 1** across body and decoded query values (not the raw whole URI). Same dotted-IPv4 / cloud-metadata / `file\|gopher\|dict\|jar\|ldap://` claims as the body rules. Metadata endpoints are the IMDS address `169.254.169.254`, the AWS ECS and EKS credential endpoints `169.254.170.2` and `169.254.170.23`, Scaleway's `169.254.42.42`, the [metadata hosts outside link-local](configuration.md#backend-egress--ssrf-protection), `metadata.google.internal`, and `metadata.goog`. FE-SSRF-003 is **level 2** and needs a URL scheme in front, because development tooling legitimately passes `http://localhost:…` around. It covers `localhost` and `localhost.`, `0`, `0.0.0.0`, short dotted loopback (`127.1`, `127.0.1`), mixed dotted hex/octal (`0x7f.1`), and bracketed IPv6 (`[::1]`, `[::ffff:127.0.0.1]`, `[fe80::…]`). A host written as a single decimal, hex, or octal integer (`2130706433`, `0x7f000001`, `017700000001`) matches whatever address it encodes, loopback or not: legitimate URLs do not spell hosts that way, and the encoded address is exactly what the dotted-quad rules cannot see. |
 | `xxe` | FE-XXE-001 | external-entity markers; does not trip on `<!DOCTYPE html>` |
 | `deserialization` | FE-DESER-001..005 | Java (base64 `rO0AB` or hex `aced0005`) / .NET BinaryFormatter / PHP serialized markers; unsafe YAML type tags (004: PyYAML `!!python/object/apply`, SnakeYAML CVE-2022-1471 gadgets, Psych `!ruby/object`); and polymorphic JSON type discriminators naming a gadget namespace (005: Fastjson/Jackson `@type`/`@class` in `com.sun.`, `java.net.`, `org.apache.`, …, and Json.NET `$type` in `System.Windows.Data.ObjectDataProvider`, …). 005 also matches the Fastjson autoType bypass spellings (`"Lcom.sun…;"`, `"LLcom…;;"`, `"[com.sun…"`) and Jackson's `WRAPPER_ARRAY` form, `["com.sun…", {…}]`, which has no discriminator key. Spring is matched only by its gadget packages (`org.springframework.aop.`, `beans.`, `context.`, `jndi.`, `transaction.`, `expression.`, `jdbc.`, `jms.`, `jmx.`, `remoting.`, `scripting.`, `web.context.support.`), so Spring Session / Spring Security JSON — `"@class":"org.springframework.security…"`, `WRAPPER_ARRAY` `["org.springframework.security…",{…}]`, `["java.util.ArrayList",[…]]`, `["java.lang.Long",1]` — stays clean. The `WRAPPER_ARRAY` form also counts with a string argument (double-quoted and possibly holding a `'`, or single-quoted and possibly holding a `"`) when the array is exactly `[class, string]` and the first element ends in a capitalised class name — the CVE-2017-17485 payload `["org.springframework.context.support.FileSystemXmlApplicationContext","http://…/spel.xml"]` — outside the `java.*` and .NET namespaces, so a pair of package names, a longer class list, a Maven coordinate, and a JDK value type such as `["java.net.URL","https://…"]` stay clean. JSON-LD `"@type": "Product"` and application-owned type names stay clean. |
 | `header_anomaly` | FE-HEADER-001..003 | control chars, method-override, header-borne injection (L2). 002 fires only when `X-HTTP-Method-Override` names a different method than the request; an override that restates the request method is not a hit. |
@@ -790,7 +814,8 @@ fields (see [Field exclusions](#field-exclusions)). Per-rule
 `fp_filters` are unanchored regular expressions evaluated against the **complete
 inspected target value** after the rule matcher finds a hit — for example the
 full query value, header value, or `body_json_path` scalar string — not merely
-the substring that satisfied `contains`/`regex`/…. A body carrying non-UTF-8
+the substring that satisfied `contains`/`regex`/…. For `response_headers` it is
+the [`name: value` text](#rule-targets) of the header. A body carrying non-UTF-8
 bytes is filtered too: the filter (and `global_exemptions.fp_capture_filters`)
 sees the same lossy text view the wide-charset path uses, with invalid bytes
 replaced by `U+FFFD`, so binary and legacy-encoded content is suppressed on the
@@ -863,14 +888,19 @@ Exclusions do not enable enforcement.
   crumb's percent-decoded views: the name always comes from the raw crumb, so
   an encoded `prefs%3D=…` is not the `prefs` cookie.
 
-The exclusion boundary is the WAF's own split: query pairs on `&` only (as
-CRS and current query parsers split them) and cookie crumbs on `;` only.
-With `html` excluded, `html=x;evil=…` is one `html` pair to the WAF, so the
-excluding rule skips all of it, while a backend that also splits a query on
-`;` (Go before 1.17, older Python `parse_qs`) reads a second parameter,
-`evil`. The same applies to a legacy cookie parser that also splits on `,`.
-Every other rule still inspects that value; if such a backend sits behind the
-WAF, keep exclusions narrow or rely on `fp_filters` instead.
+A query exclusion covers only the parts that carry the excluded name. Some
+backends split a query on `;` as well as on `&` (Go before 1.17, older Python
+`parse_qs`), so the WAF also splits a pair at each unencoded `;` and inspects
+every part under its own name. With `html` excluded, `html=x;evil=…` is still
+inspected as a parameter `evil`, and a hit there is reported even when the
+application reads one `html` value. An encoded `%3B` is part of the value and
+does not split it, so an application that needs a literal `;` inside an
+excluded value should send it as `%3B`.
+
+Cookie crumbs are split on `;` only. A legacy cookie parser that also splits on
+`,` can read a further cookie inside an excluded one, which the excluding rule
+skips. Every other rule still inspects that value; if such a backend sits behind
+the WAF, keep cookie exclusions narrow or rely on `fp_filters` instead.
 
 Every other rule still inspects an excluded field, and the excluding rule
 still inspects every other field. Exclusions must fit the rule: naming
@@ -986,14 +1016,14 @@ suppresses the hit while an ordinary `<script>…</script>` payload still blocks
 | `name` | string | `id` | Human-readable rule name. |
 | `category` | string | required | Category label, such as `sqli`, `xss`, or `custom`. |
 | `severity` | string | `medium` | `info`, `low`, `medium`, `high`, or `critical`. |
-| `target` | string/object | required | Scan target. Strings cover every target except `body_json_path` (object-only). Object form uses `type`; optional non-empty `names` only for `header_values`/`request_headers`; required non-empty `path` only for `body_json_path`. Aliases `request_headers`, `request_query`, `request_path`, `request_url`, `request_method`, and `request_body` are accepted. |
+| `target` | string/object | required | Scan target. Strings cover every target except `body_json_path` (object-only). Object form uses `type`; optional non-empty `names` only for `header_values`/`request_headers`; required non-empty `path` only for `body_json_path` ([syntax](#rule-targets)). Aliases `request_headers`, `request_query`, `request_path`, `request_url`, `request_method`, and `request_body` are accepted. |
 | `match_kind` | string | `regex` | `regex`, `literal`, `contains`, `equals`, `luhn`, or `cidr`. `literal` is a case-sensitive substring; `contains` is the case-insensitive substring form; `equals` is a case-insensitive full-value match. For folding with `regex`, write `(?i)…` explicitly. |
 | `pattern` | string | `""` | Pattern text. Required except for `luhn` rules. CIDR rules accept an IP or CIDR range. |
 | `action` | string | global default | `enforce`, `monitor`, or `disabled`. |
 | `score` | integer | severity weight | Anomaly-score contribution when `scoring` is enabled. |
 | `fp_filters` | string[] | `[]` | Unanchored regex filters evaluated against the complete inspected target value after a rule match; if any filter matches anywhere in that value, the hit is suppressed. For `body_json_path`, this is the selected JSON scalar's string form, not only the matched substring. A body containing non-UTF-8 bytes is filtered against its lossy text view (invalid bytes become `U+FFFD`), so binary content is filtered on the same terms as text. |
 | `paranoia_min` | u8 | `1` | Minimum paranoia level required for this rule. |
-| `conditions` | object | `{}` | Optional request conditions: `paths`, `methods`, `headers`, and `consumers` (mapped Consumer usernames only; an unmapped external identity never matches). Path entries share exact-match and trailing-`*` prefix forms with `global_exemptions.paths`, but `~regex` anchoring differs: rule `conditions.paths` compile the text after `~` as an operator-authored, unanchored regex evaluated with Rust regex `is_match`, so they may match anywhere in the path unless the pattern itself is anchored (for example `~^/admin(?:/|$)`). A floating match such as `~api` therefore matches both `/api/users` and `/v1/api-keys`. Exact and prefix forms are unchanged and are not regex-anchored. |
+| `conditions` | object | `{}` | Optional request conditions: `paths`, `methods`, `headers`, and `consumers` (mapped Consumer usernames only; an unmapped external identity never matches). Path entries share exact-match and trailing-`*` prefix forms with `global_exemptions.paths`, but `~regex` anchoring differs: rule `conditions.paths` compile the text after `~` as an operator-authored, unanchored regex evaluated with Rust regex `is_match`, so they may match anywhere in the path unless the pattern itself is anchored (for example `~^/admin(?:/\|$)`). A floating match such as `~api` therefore matches both `/api/users` and `/v1/api-keys`. Exact and prefix forms are unchanged and are not regex-anchored. |
 
 The `url_path` / `full_url` targets, `conditions.paths`, and
 `global_exemptions.paths` all evaluate the **canonical policy path**, derived

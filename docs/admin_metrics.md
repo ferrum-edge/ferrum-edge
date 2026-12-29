@@ -437,18 +437,18 @@ Pre-built hash map indexes for O(1) credential lookup during authentication. The
 | `mtls_credentials` | integer | mTLS identity credential entries indexed (for `mtls_auth` plugin). May exceed `total_consumers` when consumers have multiple identities for rotation |
 | `jwt_credentials` | integer | JWT credential entries across all consumers (for `jwt_auth` plugin). May exceed `total_consumers` when consumers have multiple JWT secrets for rotation |
 | `hmac_credentials` | integer | HMAC credential entries across all consumers (for `hmac_auth` plugin). May exceed `total_consumers` when consumers have multiple HMAC secrets for rotation |
-| `identity_credentials` | integer | Identity index entries shared by `jwt_auth`, `jwks_auth`, `hmac_auth`, and `ldap_auth` plugins. Each consumer contributes up to 3 entries (username, id, custom_id) |
+| `identity_credentials` | integer | Identity index entries (for `jwt_auth` plugin, and for custom plugins that call `find_by_identity`). Each consumer contributes up to 3 entries (username, id, custom_id). `hmac_auth` uses its own index per namespace, which is not counted here; `jwks_auth` and `ldap_auth` never look up a consumer |
 
 ### `rate_limiting`
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `tracked_key_count` | integer | Total keys currently tracked across deduplicated plugin instances that report a tracked-key count: rate limiters (`rate_limiting` and the other rate-limiting plugins) plus other state/cache plugins such as `request_deduplication`, `ai_semantic_cache`, and `adaptive_concurrency`. For `rate_limiting`, each key represents a unique client (by IP, consumer identity, or SPIFFE identity) with an active rate-limit window. Capacity depends on each contributing plugin; `rate_limiting` instances are bounded by `max_state_entries` (default 100,000) with automatic stale entry eviction |
+| `tracked_key_count` | integer | Total keys currently tracked across deduplicated plugin instances that report a tracked-key count: rate limiters (`rate_limiting` and the other rate-limiting plugins) plus other state/cache plugins such as `request_deduplication`, `ai_semantic_cache`, and `adaptive_concurrency`. For `rate_limiting`, each key is one rate-limit budget, for example that of one client IP or consumer. Idle keys count until they are evicted; with Redis, only local fallback keys count. Capacity depends on each contributing plugin; a `rate_limiting` instance admits no new local or Redis-fallback key at its `max_state_entries` (default 100,000) |
 
 **What to look for:**
 
 - Interpret `tracked_key_count` growth against the configured capacity of the contributing plugins and the observed client cardinality; unexpected growth well beyond the normal client count may indicate a DDoS or scanner generating many unique source IPs
-- Under normal traffic, this count should correlate with the number of unique clients in your active window duration
+- For limiters that count per client without Redis, this count should correlate with the number of recently active clients under normal traffic
 
 ### `adaptive_concurrency`
 

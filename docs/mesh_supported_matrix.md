@@ -104,7 +104,8 @@ enrolled rows and required live assertion IDs; fixture detail is in the
   cgroup/bpffs views and `SYS_ADMIN`/`SYS_PTRACE` netns capabilities for
   `node_waypoint`), eBPF ambient capture (Dev-only; enabled chart topologies
   auto-select `-ebpf` images -- or the tools-capable `-ebpf-tools` superset for
-  the Ambient UDP lifecycle, which shells out -- and non-eBPF builds cannot
+  the Ambient UDP lifecycle, which shells out -- unless the tag pins a digest,
+  which must already name the variant; non-eBPF builds cannot
   report Ready),
   stream-family egress.
 - **VirtualService on mesh data planes.** Every mesh data plane is built from
@@ -252,6 +253,12 @@ section is canonical for the detail.
   enforced as a reinterpreted 503-on-overflow in-flight HTTP/1.1 request gate
   keyed by logical destination; issue #3778.) See
   [DestinationRule limitations](mesh.md#destinationrule-limitations--approximations--deferred-fields).
+- **DR `trafficPolicy` `proxyProtocol`, `retryBudget`, `tunnel`,
+  `connectionPool.tcp.maxConnectionDuration`,
+  `connectionPool.http.useClientProtocol`, `loadBalancer.warmup` and
+  `loadBalancer.warmupDurationSecs`** — **Deferred** with a translate-time
+  warning. See
+  [DestinationRule limitations](mesh.md#destinationrule-limitations--approximations--deferred-fields).
 - **DR `subsets[].trafficPolicy.portLevelSettings`** — **Deferred** with a
   translate-time warning; only top-level `trafficPolicy.portLevelSettings` is
   honored. Express per-port policy at top level or via subset `connectionPool`
@@ -262,8 +269,8 @@ section is canonical for the detail.
   or to the whole mesh in the Istio root namespace. Scope these with a workload
   selector. See [RequestAuthentication](mesh.md#requestauthentication) and
   [Telemetry API](mesh.md#telemetry-api).
-- **`RequestAuthentication` `jwtRules[].outputPayloadToHeader` / `fromCookies`**
-  — **Deferred** (issue #4277), reported by field name only.
+- **`RequestAuthentication` `jwtRules[].outputPayloadToHeader` / `fromCookies` /
+  `timeout`** — **Deferred** (issue #4277), reported by field name only.
   `outputClaimToHeaders` IS applied: every declared header is stripped from the
   inbound request and re-asserted only from a validated claim. See
   [RequestAuthentication](mesh.md#requestauthentication).
@@ -272,13 +279,19 @@ section is canonical for the detail.
   bind the transform to. Single-destination routes apply it before the
   route-level `http[].headers` block, and a route-level `set` wins. See
   [Header Transforms](mesh.md#header-transforms).
-- **VS `http[].retries` `perTryTimeout` / `retryRemoteLocalities` and `retryOn`
-  policies outside Ferrum's retry model** (`retriable-4xx`, `retriable-headers`,
+- **VS `http[].retries` `perTryTimeout` / `retryRemoteLocalities` / `backoff` /
+  `retryIgnorePreviousHosts` and `retryOn` policies outside Ferrum's retry
+  model** (`retriable-4xx`, `retriable-headers`,
   `envoy-ratelimited`, `reset-before-request`, `http3-post-connect-failure`,
   gRPC status policies) — **Deferred**, reported in `deferred_fields`; the
   enforced tokens still apply. A `retryOn` token that is neither an Istio policy
-  nor an HTTP status code refuses the VirtualService. See
-  [Retries](mesh.md#retries).
+  nor an HTTP status code refuses the VirtualService. Status-code retries replay
+  only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE`; Istio has no method limit.
+  Unlike in Istio, `5xx` and `gateway-error` do not retry a failed connection to
+  the backend. Write `5xx,connect-failure` to retry that too, but not on routes
+  with bidirectional streaming gRPC: the gateway then holds the request body.
+  Every retry needs an attempt that is left and a request that the gateway can
+  send again. See [Retries](mesh.md#retries).
 - **`Telemetry` `metrics[]` / `accessLogging[]` entries after the first** —
   **Deferred**, reported in `deferred_fields`: one metrics and one access-log
   pipeline per workload, so only the first entry of each is translated (every

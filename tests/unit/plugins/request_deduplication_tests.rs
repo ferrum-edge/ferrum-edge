@@ -3259,7 +3259,7 @@ async fn total_capacity_barrier_overflow_outlives_short_replay_ttl() {
 }
 
 /// Per-key execution barriers are hard-capped. Additional completed operations
-/// collapse into one fixed process-global refusal deadline rather than growing
+/// collapse into one fixed refusal deadline per policy rather than growing
 /// attacker-influenced key storage or failing open.
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // the policy guard must span plugin awaits to serialize overlay state

@@ -3000,7 +3000,7 @@ def workflow_inputs(job_body: str, root: Path) -> set[str]:
 def missing_workflow_inputs(job_body: str, root: Path) -> list[str]:
     """Return the checked-in files a job reads that do not exist.
 
-    `performance-regression.yml` runs only on its daily schedule and on manual
+    `performance-regression.yml` runs only on its schedule and on manual
     dispatch, never on a pull request. A pull request that deletes a file the
     job reads therefore goes green, and the next scheduled run fails instead.
     #7300 deleted `tests/performance/perf_config.yaml` as dead while the job's
@@ -3798,7 +3798,7 @@ def main() -> int:
             "pull request's own copy"
         )
 
-    # The performance regression check runs out of band (daily schedule and
+    # The performance regression check runs out of band (twice-weekly schedule and
     # manual dispatch) in its own workflow; its static-contract steps stay pinned.
     performance_regression_yml = Path(
         ".github/workflows/performance-regression.yml"

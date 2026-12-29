@@ -209,7 +209,7 @@ HTTP and HTTPS are served on separate listeners (defaults: HTTP `8000`, HTTPS
 - For frontend DTLS, certificates must be leaf-first. Ferrum transmits every
   configured certificate in order in DTLS 1.2 and 1.3 and validates the first
   certificate against the configured ECDSA P-256/P-384 private key.
-- Common name (CN) or Subject Alternative Name (SAN) should match the gateway hostname
+- Subject Alternative Name (SAN) should contain the gateway hostname. Many TLS clients, including rustls, ignore the common name (CN)
 - Private key must be unencrypted (or gateway must have access to decryption key)
 
 ### Client CA Bundle
@@ -343,8 +343,8 @@ openssl genrsa -out server.key 2048
 # Generate server CSR
 openssl req -new -key server.key -out server.csr -subj "/CN=localhost"
 
-# Sign server certificate with CA. The subjectAltName is what TLS clients
-# (curl, rustls) check the hostname against; CN alone is not enough.
+# Sign server certificate with CA. TLS clients check the hostname against the
+# subjectAltName; many, including rustls, ignore the CN.
 printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > server.ext
 openssl x509 -req -days 365 -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
   -extfile server.ext -out server.crt
@@ -1098,7 +1098,7 @@ Prometheus `/metrics` deliberately does not. Its `ferrum_tls_cert_expiry_seconds
 
 The snapshot is produced off the request path by a bounded, single-flight background refresh:
 
-- It reads only public certificate-family material — certificate, CA bundle, CRL. Private-key, JWKS, and OCSP sources are never materialized for metrics; those entries report health from the owning validated config/reload state (startup and every reload validate a source before adopting it, and a recorded watcher load/rebuild failure downgrades the entry without re-reading a byte).
+- It reads only public certificate-family material — certificate, CA bundle, CRL, OCSP response. Private-key and JWKS sources are never materialized for metrics; those entries report health from the owning validated config/reload state (startup and every reload validate a source before adopting it, and a recorded watcher load/rebuild failure downgrades the entry without re-reading a byte).
 - A scrape refreshes nothing itself. When the snapshot is older than `FERRUM_TLS_INVENTORY_SNAPSHOT_TTL_SECONDS` (default 300; `0` disables the refresh and leaves the gauges absent) the scrape only schedules the refresh, and at most one refresh runs process-wide at a time.
 - Validated rotation and reload outcomes mark the snapshot stale, so a rotated certificate is picked up on the next scrape instead of at the end of the TTL window.
 - Freshness is explicit: `ferrum_tls_inventory_snapshot_timestamp_seconds` carries the snapshot's collection time and `ferrum_tls_inventory_snapshot_max_age_seconds` carries the configured bound. Alert on `time() - ferrum_tls_inventory_snapshot_timestamp_seconds` exceeding that bound rather than assuming scrape-time collection.

@@ -81,11 +81,11 @@ pub trait SchemaSerializable {
     /// entry kind. A native spec reserves its flatten output key only when the
     /// concrete entry owns it, so a field owned by *another* entry kind — a
     /// WebSocket-disconnect field (`event`, `direction`, `io_side`) on an HTTP
-    /// summary, or an HTTP-only field (`http_method`, `request_path`,
-    /// `response_status_code`) on a WebSocket-disconnect entry — does not
-    /// reserve, and a flattened metadata key of that name survives instead of
-    /// being silently dropped. BASE schemas reserve every native key
-    /// unconditionally and never consult this, so BASE callers are unaffected.
+    /// summary, or an HTTP-only field (`response_status_code`) on a
+    /// WebSocket-disconnect entry — does not reserve, and a flattened metadata
+    /// key of that name survives instead of being silently dropped. BASE
+    /// schemas reserve every native key unconditionally and never consult this,
+    /// so BASE callers are unaffected.
     fn owns_native(&self, source: &str) -> bool;
 
     /// Emit a derived value under `out_key`. Returns `Ok(false)` when the
@@ -247,7 +247,7 @@ impl<'a, T: SchemaSerializable> Serialize for SchemaView<'a, T> {
                     // `summary_type` (`http` / `both`) across more than one
                     // entry kind: a `WsDisconnectLogEntry` flows through an
                     // `http` schema whose native specs include HTTP-only fields
-                    // (`http_method`, `request_path`, `response_status_code`, …)
+                    // (`response_status_code`, `latency_total_ms`, …)
                     // that the disconnect entry never serializes — and,
                     // symmetrically, an ordinary HTTP summary flows through the
                     // same schema whose specs include WebSocket-disconnect

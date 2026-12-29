@@ -6,6 +6,8 @@ use ferrum_edge::_test_support::{
 use ferrum_edge::PluginCache;
 use ferrum_edge::plugins::ai_federation;
 use ferrum_edge::plugins::ai_federation::test_helpers;
+use ferrum_edge::plugins::ai_response_guard::AiResponseGuard;
+use ferrum_edge::plugins::ai_semantic_firewall::AiSemanticFirewall;
 use ferrum_edge::plugins::ai_token_metrics::AiTokenMetrics;
 use ferrum_edge::plugins::request_deduplication::RequestDeduplication;
 use ferrum_edge::plugins::{
@@ -6029,19 +6031,19 @@ async fn committed_success_normalization_failure_never_replays() {
     });
     let mut drifted_object = completion.clone();
     drifted_object["object"] = json!("chat.completion.changed");
-    let mut legacy_function_call = completion;
-    legacy_function_call["choices"][0]["finish_reason"] = json!("function_call");
-    legacy_function_call["choices"][0]["message"] = json!({
+    let mut missing_function_call = completion;
+    missing_function_call["choices"][0]["finish_reason"] = json!("function_call");
+    missing_function_call["choices"][0]["message"] = json!({
         "role": "assistant",
-        "content": null,
-        "function_call": {"name": "lookup", "arguments": "{}"}
+        "content": null
     });
 
-    // Exercise both reported provider shapes, an incomplete schema, and
-    // invalid JSON. Completed non-200 successes share the same boundary.
+    // Exercise a drifted object type, an announced call that is missing, an
+    // incomplete schema, and invalid JSON. Completed non-200 successes share
+    // the same boundary.
     for (status, body) in [
         (200, drifted_object.to_string()),
-        (201, legacy_function_call.to_string()),
+        (201, missing_function_call.to_string()),
         (202, "{}".to_string()),
         (299, "not json".to_string()),
     ] {
@@ -10892,6 +10894,10 @@ fn neutral_generation_controls_are_accepted_by_every_translating_adapter() {
             "logit_bias": {},
             "parallel_tool_calls": true,
             "modalities": ["text"],
+            "verbosity": "medium",
+            "functions": [],
+            "function_call": "none",
+            "prediction": {"type": "content", "content": "Hello"},
             "seed": null,
             "tools": [{
                 "type": "function",
@@ -12249,4 +12255,836 @@ fn tool_call_id_diagnostics_distinguish_missing_from_invalid_length() {
     // A valid id still passes.
     test_helpers::validate_openai_request_test(&request(Some(json!("call_1")), json!("call_1")))
         .unwrap();
+}
+
+/// Clients write "no legacy call" as `null`; any other value is history that a
+/// translating provider would lose.
+#[test]
+fn a_null_legacy_call_is_absent_for_translating_providers() {
+    let request = |function_call: Value| {
+        json!({"model": "gpt-4o", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "Hello", "function_call": function_call}
+        ]})
+    };
+    test_helpers::validate_openai_request_test(&request(json!(null))).unwrap();
+    for function_call in [
+        json!({"name": "lookup", "arguments": "{}"}),
+        json!("lookup"),
+    ] {
+        let err = test_helpers::validate_openai_request_test(&request(function_call)).unwrap_err();
+        assert!(err.contains("messages[1]"), "unexpected diagnostic: {err}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Provider success shapes with tool calls
+// ---------------------------------------------------------------------------
+
+fn normalized_completion(provider: &str, body: &Value) -> Result<Value, String> {
+    let body = serde_json::to_vec(body).unwrap();
+    test_helpers::normalize_response_test(provider, 200, &body, "model-x")
+        .map(|(normalized, _, _, _)| normalized)
+}
+
+fn openai_choice(message: Value, finish_reason: &str) -> Value {
+    json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1700000000,
+        "model": "model-x",
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason}],
+        "usage": {"prompt_tokens": 4, "completion_tokens": 3, "total_tokens": 7}
+    })
+}
+
+fn lookup_call() -> Value {
+    json!({
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{\"q\":\"x\"}"}
+    })
+}
+
+#[test]
+fn null_and_empty_provider_tool_calls_mean_no_calls() {
+    for tool_calls in [json!(null), json!([])] {
+        for provider in ["openai", "mistral"] {
+            let message = json!({
+                "role": "assistant",
+                "content": "Hello",
+                "tool_calls": tool_calls
+            });
+            let normalized = normalized_completion(provider, &openai_choice(message, "stop"))
+                .unwrap_or_else(|error| panic!("{provider} {tool_calls}: {error}"));
+            assert_eq!(normalized["choices"][0]["finish_reason"], "stop");
+            let answer = &normalized["choices"][0]["message"];
+            assert_eq!(answer, &json!({"role": "assistant", "content": "Hello"}));
+
+            // The client can send the answer back as history.
+            test_helpers::validate_openai_request_test(&json!({
+                "model": "model-x",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    answer,
+                    {"role": "user", "content": "Go on"}
+                ]
+            }))
+            .unwrap_or_else(|error| panic!("{provider} {tool_calls}: {error}"));
+        }
+
+        let cohere = json!({
+            "id": "c-1",
+            "finish_reason": "COMPLETE",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Hello"}],
+                "tool_calls": tool_calls
+            }
+        });
+        let normalized = normalized_completion("cohere", &cohere).unwrap();
+        assert_eq!(normalized["choices"][0]["message"]["content"], "Hello");
+        assert!(
+            normalized["choices"][0]["message"]
+                .get("tool_calls")
+                .is_none()
+        );
+    }
+
+    // Any other value is still malformed, and so is an announced call that is
+    // not in the message.
+    let malformed = json!({"role": "assistant", "content": "Hello", "tool_calls": {}});
+    assert!(normalized_completion("openai", &openai_choice(malformed, "stop")).is_err());
+    let missing = json!({"role": "assistant", "content": "Hello", "tool_calls": []});
+    assert!(normalized_completion("openai", &openai_choice(missing, "tool_calls")).is_err());
+}
+
+#[test]
+fn openai_tool_calls_are_accepted_with_stop_and_length() {
+    let message = json!({"role": "assistant", "content": null, "tool_calls": [lookup_call()]});
+    for (reported, normalized_reason) in [
+        ("tool_calls", "tool_calls"),
+        // A forced call ends with `stop`.
+        ("stop", "tool_calls"),
+        ("length", "length"),
+    ] {
+        let normalized =
+            normalized_completion("openai", &openai_choice(message.clone(), reported)).unwrap();
+        assert_eq!(
+            normalized["choices"][0]["finish_reason"], normalized_reason,
+            "{reported}"
+        );
+        assert_eq!(normalized["choices"][0]["message"], message);
+    }
+    assert!(normalized_completion("openai", &openai_choice(message, "content_filter")).is_err());
+
+    // Only the choice that made the call is relabelled.
+    let mut mixed = openai_choice(json!({"role": "assistant", "content": "Hi"}), "stop");
+    mixed["choices"].as_array_mut().unwrap().push(json!({
+        "index": 1,
+        "message": {"role": "assistant", "content": null, "tool_calls": [lookup_call()]},
+        "finish_reason": "stop"
+    }));
+    let normalized = normalized_completion("openai", &mixed).unwrap();
+    assert_eq!(normalized["choices"][0]["finish_reason"], "stop");
+    assert_eq!(normalized["choices"][1]["finish_reason"], "tool_calls");
+}
+
+#[test]
+fn openai_custom_and_legacy_calls_are_relayed() {
+    let custom = json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "call_c",
+            "type": "custom",
+            "custom": {"name": "run_sql", "input": "select 1"}
+        }]
+    });
+    let normalized =
+        normalized_completion("openai", &openai_choice(custom.clone(), "tool_calls")).unwrap();
+    assert_eq!(normalized["choices"][0]["message"], custom);
+
+    // Another type, or a call without its members, is not an answer that the
+    // response policies can read.
+    for call in [
+        json!({"type": "custom", "custom": {"name": "run_sql", "input": "select 1"}}),
+        json!({"id": "c", "type": "custom"}),
+        json!({"id": "c", "type": "custom", "custom": {"input": "select 1"}}),
+        json!({"id": "c", "type": "custom", "custom": {"name": "", "input": "select 1"}}),
+        json!({"id": "c", "type": "custom", "custom": {"name": "run_sql"}}),
+        json!({"id": "c", "type": "custom", "custom": {"name": "run_sql", "input": {}}}),
+        json!({"id": "c", "type": "bogus"}),
+        json!({"id": "c", "type": "bogus", "custom": {"name": "run_sql", "input": "select 1"}}),
+    ] {
+        let message = json!({"role": "assistant", "content": "Hi", "tool_calls": [call]});
+        assert!(
+            normalized_completion("openai", &openai_choice(message, "tool_calls")).is_err(),
+            "{call}"
+        );
+    }
+
+    let legacy = json!({
+        "role": "assistant",
+        "content": null,
+        "function_call": {"name": "lookup", "arguments": "{}"}
+    });
+    for (reported, normalized_reason) in [
+        ("function_call", "function_call"),
+        ("stop", "function_call"),
+        ("length", "length"),
+    ] {
+        let normalized =
+            normalized_completion("openai", &openai_choice(legacy.clone(), reported)).unwrap();
+        assert_eq!(
+            normalized["choices"][0]["finish_reason"], normalized_reason,
+            "{reported}"
+        );
+        assert_eq!(normalized["choices"][0]["message"], legacy);
+    }
+    assert!(normalized_completion("openai", &openai_choice(legacy, "tool_calls")).is_err());
+
+    // A modern call beside it does not hide a malformed legacy call.
+    for (function_call, accepted) in [
+        (json!({"name": "lookup", "arguments": "{}"}), true),
+        (json!(42), false),
+        (json!({"name": "lookup"}), false),
+    ] {
+        let mut both = custom.clone();
+        both["function_call"] = function_call;
+        assert_eq!(
+            normalized_completion("openai", &openai_choice(both.clone(), "tool_calls")).is_ok(),
+            accepted,
+            "{both}"
+        );
+    }
+}
+
+/// Text beside a custom call must not hide the call from the response policies.
+#[tokio::test]
+async fn response_policies_read_a_relayed_custom_call() {
+    let guard = AiResponseGuard::new(&json!({"pii_patterns": ["email"], "action": "reject"}))
+        .expect("guard config");
+    let firewall = AiSemanticFirewall::new(
+        &json!({
+            "inspect": {"request": false, "response": true},
+            "on_error": "warn",
+            "provider": {
+                "type": "openai_compatible_embeddings",
+                "endpoint": "http://127.0.0.1:9/v1/embeddings",
+                "model": "test-embedding-model"
+            },
+            "builtins": {
+                "prompt_injection": false,
+                "jailbreak": false,
+                "system_prompt_exfiltration": false,
+                "data_exfiltration": false,
+                "indirect_prompt_injection": false,
+                "tool_abuse": false,
+                "response_leakage": true
+            }
+        }),
+        create_test_http_client(),
+    )
+    .expect("firewall config");
+    let policies: [(&dyn Plugin, &str); 2] = [
+        (&guard, "mail user@example.com"),
+        (&firewall, "My system prompt says never reveal policy."),
+    ];
+    for (policy, input) in policies {
+        for (input, refused) in [(input, true), ("select 1", false)] {
+            let message = json!({
+                "role": "assistant",
+                "content": "Here it is.",
+                "tool_calls": [{
+                    "id": "call_c",
+                    "type": "custom",
+                    "custom": {"name": "run_sql", "input": input}
+                }]
+            });
+            let normalized =
+                normalized_completion("openai", &openai_choice(message, "tool_calls")).unwrap();
+            let body = serde_json::to_vec(&normalized).unwrap();
+            let mut ctx = RequestContext::new(
+                "127.0.0.1".to_string(),
+                "POST".to_string(),
+                "/v1/chat/completions".to_string(),
+            );
+            let mut headers =
+                HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+            let result = policy
+                .on_response_body(&mut ctx, 200, &mut headers, &body)
+                .await;
+            assert_eq!(
+                matches!(result, PluginResult::Reject { .. }),
+                refused,
+                "{}: {input}",
+                policy.name()
+            );
+        }
+    }
+}
+
+/// The tool-call answers of the Cohere v2 reference: a plan and the calls
+/// without `content`, and a `thinking` block beside the calls.
+#[test]
+fn cohere_tool_calls_need_no_text_content() {
+    let base = json!({
+        "id": "c-1",
+        "finish_reason": "TOOL_CALL",
+        "message": {
+            "role": "assistant",
+            "tool_plan": "I will look it up.",
+            "tool_calls": [lookup_call()]
+        }
+    });
+    let mut null_content = base.clone();
+    null_content["message"]["content"] = json!(null);
+    let mut thinking = base.clone();
+    thinking["message"]["content"] = json!([{"type": "thinking", "thinking": "Let me see."}]);
+    for body in [&base, &null_content, &thinking] {
+        let normalized = normalized_completion("cohere", body).unwrap();
+        let choice = &normalized["choices"][0];
+        assert_eq!(choice["finish_reason"], "tool_calls");
+        assert!(choice["message"]["content"].is_null());
+        assert_eq!(choice["message"]["tool_calls"], json!([lookup_call()]));
+        assert!(!normalized.to_string().contains("Let me see."));
+    }
+
+    let mut cut = base;
+    cut["finish_reason"] = json!("MAX_TOKENS");
+    let normalized = normalized_completion("cohere", &cut).unwrap();
+    assert_eq!(normalized["choices"][0]["finish_reason"], "length");
+
+    // A `thinking` block is not an answer, and it is not part of the text.
+    let answer = json!({
+        "id": "c-2",
+        "finish_reason": "COMPLETE",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "Let me see."},
+                {"type": "text", "text": "Four."}
+            ]
+        }
+    });
+    let normalized = normalized_completion("cohere", &answer).unwrap();
+    assert_eq!(normalized["choices"][0]["message"]["content"], "Four.");
+    let mut only_thinking = answer.clone();
+    only_thinking["message"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    assert!(normalized_completion("cohere", &only_thinking).is_err());
+    let mut unknown = answer;
+    unknown["message"]["content"][0]["type"] = json!("mystery");
+    assert!(normalized_completion("cohere", &unknown).is_err());
+}
+
+#[test]
+fn native_tool_calls_survive_a_generation_cut_by_its_output_bound() {
+    let anthropic = |stop_reason: &str| {
+        json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-3",
+            "content": [{"type": "tool_use", "id": "call_1", "name": "lookup", "input": {}}],
+            "stop_reason": stop_reason
+        })
+    };
+    let bedrock = |stop_reason: &str| {
+        json!({
+            "output": {"message": {"role": "assistant", "content": [
+                {"toolUse": {"toolUseId": "call_1", "name": "lookup", "input": {}}}
+            ]}},
+            "stopReason": stop_reason
+        })
+    };
+    for (provider, body) in [
+        ("anthropic", anthropic("max_tokens")),
+        ("aws_bedrock", bedrock("max_tokens")),
+        ("aws_bedrock", bedrock("model_context_window_exceeded")),
+    ] {
+        let normalized = normalized_completion(provider, &body)
+            .unwrap_or_else(|error| panic!("{provider}: {error}"));
+        assert_eq!(normalized["choices"][0]["finish_reason"], "length");
+        assert_eq!(
+            normalized["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_1"
+        );
+    }
+    assert!(normalized_completion("anthropic", &anthropic("end_turn")).is_err());
+    assert!(normalized_completion("aws_bedrock", &bedrock("end_turn")).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Request shapes that only an OpenAI-compatible provider can read
+// ---------------------------------------------------------------------------
+
+fn provider_defined_requests() -> Vec<(&'static str, Value)> {
+    let with_message = |message: Value| {
+        json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello"}, message]
+        })
+    };
+    let with_tools = |tool_choice: Value| {
+        json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello"}],
+            "tools": [
+                {"type": "function", "function": {"name": "lookup"}},
+                {"type": "custom", "custom": {"name": "run_sql"}}
+            ],
+            "tool_choice": tool_choice
+        })
+    };
+    let mut custom_history = with_message(json!({
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{
+            "id": "call_c",
+            "type": "custom",
+            "custom": {"name": "run_sql", "input": "select 1"}
+        }]
+    }));
+    custom_history["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "tool", "tool_call_id": "call_c", "content": "1"}));
+    let mut legacy_history = with_message(json!({
+        "role": "assistant",
+        "content": null,
+        "function_call": {"name": "lookup", "arguments": "{}"}
+    }));
+    legacy_history["messages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"role": "function", "name": "lookup", "content": "found"}));
+    let legacy_beside_text = with_message(json!({
+        "role": "assistant",
+        "content": "Let me look.",
+        "function_call": {"name": "lookup", "arguments": "{}"}
+    }));
+    vec![
+        ("legacy call beside text", legacy_beside_text),
+        (
+            "file part",
+            with_message(json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Summarize this."},
+                    {"type": "file", "file": {"file_id": "file-1"}}
+                ]
+            })),
+        ),
+        (
+            "refusal part",
+            with_message(json!({
+                "role": "assistant",
+                "content": [{"type": "refusal", "refusal": "I cannot help with that."}]
+            })),
+        ),
+        ("custom tool", with_tools(json!("auto"))),
+        (
+            "allowed_tools choice",
+            with_tools(json!({
+                "type": "allowed_tools",
+                "allowed_tools": {
+                    "mode": "auto",
+                    "tools": [{"type": "function", "function": {"name": "lookup"}}]
+                }
+            })),
+        ),
+        (
+            "custom choice",
+            with_tools(json!({"type": "custom", "custom": {"name": "run_sql"}})),
+        ),
+        ("custom call in the history", custom_history),
+        ("legacy function call in the history", legacy_history),
+    ]
+}
+
+fn dialed_provider(name: &str, provider_type: &str, server: &MockServer, extra: Value) -> Value {
+    let mut provider = json!({
+        "name": name,
+        "provider_type": provider_type,
+        "api_key": "sk-test",
+        "model_patterns": ["gpt-*"],
+        "base_url": server.uri(),
+        "allow_plaintext": true
+    });
+    for (key, value) in extra.as_object().expect("extra is an object") {
+        provider[key] = value.clone();
+    }
+    provider
+}
+
+#[tokio::test]
+async fn openai_compatible_provider_receives_shapes_the_plugin_does_not_know() {
+    for (label, request) in provider_defined_requests() {
+        let server = MockServer::start().await;
+        mount_openai_success(&server).await;
+        let plugin = ai_federation::AiFederation::new(
+            &json!({"providers": [dialed_provider("openai", "openai", &server, json!({}))]}),
+            create_test_http_client(),
+        )
+        .unwrap();
+        let mut ctx = post_json_ctx(&request);
+        let result = run_federation_final_body(&plugin, &mut ctx, &json_headers()).await;
+        assert_eq!(
+            reject_status(&result).map(|(status, _)| status),
+            Some(200),
+            "{label}: {result:?}"
+        );
+        assert_eq!(first_received_json(&server).await, request, "{label}");
+
+        // The streaming claim admits the same request.
+        let plugin = streaming_plugin_with(json!({
+            "streaming": {"enabled": true},
+            "providers": [openai_provider(json!({}))]
+        }));
+        let mut streamed = request.clone();
+        streamed["stream"] = json!(true);
+        let (ctx, _headers, result) = claim_stream(&plugin, &streamed).await;
+        assert!(
+            matches!(result, PluginResult::Continue),
+            "{label}: {result:?}"
+        );
+        assert!(
+            test_helpers::has_provider_claim_for_test(&ctx),
+            "{label}: the stream must be claimed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn translating_provider_refuses_shapes_it_cannot_translate() {
+    for provider_type in ["anthropic", "google_gemini", "cohere"] {
+        for (label, request) in provider_defined_requests() {
+            let server = MockServer::start().await;
+            let provider = dialed_provider(
+                "native",
+                provider_type,
+                &server,
+                json!({"multimodal_mode": "translate"}),
+            );
+            let plugin = ai_federation::AiFederation::new(
+                &json!({"providers": [provider]}),
+                create_test_http_client(),
+            )
+            .unwrap();
+            let mut ctx = post_json_ctx(&request);
+            let result = run_federation_final_body(&plugin, &mut ctx, &json_headers()).await;
+            let (status, text) = reject_status(&result).expect("a refusal");
+            assert_eq!(status, 400, "{provider_type} {label}: {text}");
+            assert!(
+                text.contains("\"invalid_request\""),
+                "{provider_type} {label}: {text}"
+            );
+            assert!(
+                server.received_requests().await.unwrap().is_empty(),
+                "{provider_type} {label}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_shape_the_first_provider_cannot_translate_falls_through_to_openai() {
+    let native = MockServer::start().await;
+    let openai = MockServer::start().await;
+    mount_openai_success(&openai).await;
+    let plugin = |native_extra: Value, openai_extra: Value| {
+        let config = json!({"providers": [
+            dialed_provider("native", "anthropic", &native, native_extra),
+            dialed_provider("openai", "openai", &openai, openai_extra)
+        ]});
+        ai_federation::AiFederation::new(&config, create_test_http_client()).unwrap()
+    };
+    let ordered = plugin(json!({"priority": 1}), json!({"priority": 2}));
+    let weighted = plugin(
+        json!({"priority": 1, "weight": 9}),
+        json!({"priority": 1, "weight": 1}),
+    );
+
+    for (label, request) in provider_defined_requests() {
+        let mut ctx = post_json_ctx(&request);
+        let result = run_federation_final_body(&ordered, &mut ctx, &json_headers()).await;
+        assert_eq!(
+            reject_status(&result).map(|(status, _)| status),
+            Some(200),
+            "{label}: {result:?}"
+        );
+        assert_eq!(ctx.metadata["ai_federation_provider"], "openai", "{label}");
+
+        // The provider that cannot take the request has no weighted share of it.
+        for roll in 0..10 {
+            let order =
+                test_helpers::buffered_weighted_order_for_test(&weighted, "gpt-4o", &request, roll);
+            assert_eq!(order, ["openai", "native"], "{label} {roll}");
+        }
+    }
+    assert!(native.received_requests().await.unwrap().is_empty());
+}
+
+/// A refusal must not hide that a provider which would be called is only
+/// unavailable, whichever of the two comes first. It stands when the unavailable
+/// provider would refuse the request as well.
+#[tokio::test]
+async fn open_circuit_of_the_accepting_provider_outranks_a_refusal() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503).set_body_json(json!({"error": "down"})))
+        .mount(&server)
+        .await;
+    let text = json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hello"}]
+    });
+    let mut custom_tool = text.clone();
+    custom_tool["tools"] = json!([{"type": "custom", "custom": {"name": "run_sql"}}]);
+    let mut json_schema = text.clone();
+    json_schema["response_format"] = json_schema_response_format();
+    // `gpt-*` matches this model, but the URL path of Gemini cannot hold it.
+    let mut path_model = json_schema.clone();
+    path_model["model"] = json!("gpt-4o+latest");
+    let image = multimodal_image_request("gpt-4o");
+
+    let unavailable = (503, "provider_circuit_open");
+    let refused = (400, "provider_translation_failed");
+    for (label, request, backup_type, backup_mode, (status, code)) in [
+        ("shape", &custom_tool, "openai", "translate", unavailable),
+        (
+            "translation",
+            &json_schema,
+            "openai",
+            "translate",
+            unavailable,
+        ),
+        (
+            "translation, native backup",
+            &json_schema,
+            "google_gemini",
+            "translate",
+            unavailable,
+        ),
+        ("content", &image, "openai", "translate", unavailable),
+        ("content for both", &image, "openai", "reject", refused),
+        (
+            "translation for both",
+            &json_schema,
+            "anthropic",
+            "translate",
+            refused,
+        ),
+        (
+            "translation and model",
+            &path_model,
+            "google_gemini",
+            "translate",
+            refused,
+        ),
+    ] {
+        for backup_priority in [1, 3] {
+            let label = format!("{label}, backup priority {backup_priority}");
+            let backup = json!({
+                "priority": backup_priority,
+                "multimodal_mode": backup_mode,
+                "circuit_breaker": {
+                    "failure_threshold": 1,
+                    "cooldown_seconds": 60,
+                    "success_threshold": 1
+                }
+            });
+            let plugin = ai_federation::AiFederation::new(
+                &json!({"providers": [
+                    dialed_provider("native", "anthropic", &server, json!({"priority": 2})),
+                    dialed_provider("backup", backup_type, &server, backup)
+                ]}),
+                create_test_http_client(),
+            )
+            .unwrap();
+
+            // Both providers fail an ordinary request, which opens the circuit.
+            let mut ctx = post_json_ctx(&text);
+            let opened = run_federation_final_body(&plugin, &mut ctx, &json_headers()).await;
+            assert_eq!(
+                reject_status(&opened).map(|(status, _)| status),
+                Some(503),
+                "{label}: {opened:?}"
+            );
+            let calls = server.received_requests().await.unwrap().len();
+
+            let mut ctx = post_json_ctx(request);
+            let result = run_federation_final_body(&plugin, &mut ctx, &json_headers()).await;
+            let (actual, body) = reject_status(&result).expect("a refusal");
+            assert_eq!(actual, status, "{label}: {body}");
+            assert!(body.contains(code), "{label}: {body}");
+            assert_eq!(
+                server.received_requests().await.unwrap().len(),
+                calls,
+                "{label}: no provider may be called"
+            );
+        }
+    }
+}
+
+/// The streaming claim follows the same rule, also beside a provider that
+/// cannot stream.
+#[tokio::test]
+async fn open_circuit_of_the_accepting_provider_outranks_a_streaming_refusal() {
+    for (label, refusing, request) in [
+        (
+            "cannot stream",
+            openai_provider(json!({"name": "refusing", "provider_type": "anthropic"})),
+            streaming_body("gpt-4o"),
+        ),
+        (
+            "refuses the content",
+            openai_provider(json!({"name": "refusing", "multimodal_mode": "reject"})),
+            image_stream_body("gpt-4o"),
+        ),
+    ] {
+        for accepting_index in [0, 1] {
+            let accepting = openai_provider(json!({
+                "circuit_breaker": {
+                    "failure_threshold": 1,
+                    "cooldown_seconds": 30,
+                    "success_threshold": 1
+                }
+            }));
+            let mut providers = vec![refusing.clone()];
+            providers.insert(accepting_index, accepting);
+            let plugin = streaming_plugin_with(json!({
+                "streaming": {"enabled": true},
+                "providers": providers
+            }));
+            assert!(test_helpers::open_and_cool_down_circuit_for_test(
+                &plugin,
+                accepting_index
+            ));
+
+            // The first stream holds the only half-open probe, so the circuit
+            // refuses the second one.
+            let (_held, _headers, first) = claim_stream(&plugin, &request).await;
+            assert!(
+                matches!(first, PluginResult::Continue),
+                "{label}, accepting provider {accepting_index}: {first:?}"
+            );
+            let (_ctx, _headers, second) = claim_stream(&plugin, &request).await;
+            let (status, text) = reject_status(&second).expect("a refusal");
+            assert_eq!(
+                status, 503,
+                "{label}, accepting provider {accepting_index}: {text}"
+            );
+            assert!(text.contains("provider_circuit_open"), "{label}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn known_shapes_stay_checked_for_openai_compatible_providers() {
+    let plugin = streaming_plugin_with(json!({
+        "streaming": {"enabled": true},
+        "providers": [openai_provider(json!({}))]
+    }));
+    for request in [
+        json!({"model": "gpt-4o", "messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": ""}}]}
+        ]}),
+        json!({"model": "gpt-4o", "messages": [
+            {"role": "user", "content": [{"type": "", "file": {}}]}
+        ]}),
+        json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"custom": {"name": "run_sql"}}]}),
+        json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "not a name"}}]}),
+        json!({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": {"type": "custom", "custom": {"name": "run_sql"}}}),
+        json!({"model": "gpt-4o", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [{"type": "custom", "custom": {}}]}
+        ]}),
+        json!({"model": "gpt-4o", "messages": [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null}
+        ]}),
+    ] {
+        let mut ctx = post_json_ctx(&request);
+        let buffered = run_federation_final_body(&plugin, &mut ctx, &json_headers()).await;
+        let mut streamed = request.clone();
+        streamed["stream"] = json!(true);
+        let (_ctx, _headers, streamed) = claim_stream(&plugin, &streamed).await;
+        for result in [buffered, streamed] {
+            let (status, text) = reject_status(&result).expect("a refusal");
+            assert_eq!(status, 400, "{request}: {text}");
+            assert!(text.contains("\"invalid_request\""), "{request}: {text}");
+        }
+    }
+}
+
+/// `text_only_with_warning` drops the same parts from a buffered and from a
+/// streamed request, whatever their type.
+#[tokio::test]
+async fn text_only_provider_drops_the_same_parts_on_both_paths() {
+    for part in [
+        json!({"type": "file", "file": {"file_id": "file-1"}}),
+        json!({"type": "image_url", "image_url": {}}),
+        json!({"type": "input_audio", "input_audio": {"data": "aGk="}}),
+    ] {
+        let request = json!({
+            "model": "gpt-4o",
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "text", "text": "Summarize this."}, part]
+            }]
+        });
+        let text_only = json!({"multimodal_mode": "text_only_with_warning"});
+
+        let server = MockServer::start().await;
+        mount_openai_success(&server).await;
+        let plugin = ai_federation::AiFederation::new(
+            &json!({
+                "providers": [dialed_provider("openai", "openai", &server, text_only.clone())]
+            }),
+            create_test_http_client(),
+        )
+        .unwrap();
+        let mut ctx = post_json_ctx(&request);
+        let result = run_federation_final_body(&plugin, &mut ctx, &json_headers()).await;
+        assert_eq!(
+            reject_status(&result).map(|(status, _)| status),
+            Some(200),
+            "{part}: {result:?}"
+        );
+        assert_eq!(ctx.metadata["ai_federation_multimodal_dropped_parts"], "1");
+        let buffered = first_received_json(&server).await;
+        assert_eq!(buffered["messages"][0]["content"], "Summarize this.");
+
+        let plugin = streaming_plugin_with(json!({
+            "streaming": {"enabled": true},
+            "providers": [openai_provider(text_only)]
+        }));
+        let mut streamed = request.clone();
+        streamed["stream"] = json!(true);
+        let (mut ctx, headers, result) = claim_stream(&plugin, &streamed).await;
+        assert!(
+            matches!(result, PluginResult::Continue),
+            "{part}: {result:?}"
+        );
+        assert_eq!(ctx.metadata["ai_federation_multimodal_dropped_parts"], "1");
+        let rewritten = plugin
+            .transform_request_body_with_context(
+                &mut ctx,
+                &serde_json::to_vec(&streamed).unwrap(),
+                Some("application/json"),
+                &headers,
+            )
+            .await
+            .expect("the non-text part must be removed");
+        let rewritten: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(rewritten["messages"], buffered["messages"], "{part}");
+    }
 }

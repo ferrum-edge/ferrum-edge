@@ -138,9 +138,9 @@ while its drain or endpoint close is waiting, that wait observes publication
 and is capped by the earlier of its retirement deadline and the process deadline.
 A repeated SIGTERM/SIGINT stops the H3 wait
 and the close wait as well as the global drain. With
-`FERRUM_SHUTDOWN_DRAIN_SECONDS=0` neither wait runs. Each H3 Incoming is
-registered with exactly one `ConnectionGuard` in the accept-loop spawn
-wrapper; handshake refuse, handshake timeout, GOAWAY completion, peer reset,
+`FERRUM_SHUTDOWN_DRAIN_SECONDS=0` neither wait runs. Each H3 connection task
+holds at most one `ConnectionGuard`; handshake refuse, handshake timeout,
+GOAWAY completion, peer reset,
 and deadline force-close all drop that guard once. H3 WebSocket sessions still
 take a fresh session `ConnectionGuard` after the request guard is released,
 and they observe the cloned process shutdown watch so drain can emit Close
@@ -305,14 +305,12 @@ the guard borrows rather than owns. Every reset site in the committed region
 goes through `abort_committed()`, so no write can reach the send half around
 the guard and a no-op abort cannot skip Drop's retry.
 
-In both borrowing relays the disarm is a SINGLE site, and the invariant that
-makes that safe is stronger than the native relay's: inside the committed region
-neither has an inline `finish()` at all. The only client-facing FIN comes from
-`finish_h3_response_with_backend_trailers`, which returns `Ok(())` exactly when
-its `h3_stream.finish()` produced `H3AuthorizedWrite::Written`, and that one
-match arm is also the relay's only `body_completed = true`. One disarm per
-relay, coinciding with one clean-completion latch, is therefore the complete
-set — locked by
+The borrowing relay disarms at three sites, each together with its
+`body_completed = true`: the ordinary end, where
+`finish_h3_response_with_backend_trailers` returns `Ok(())` exactly when its
+`h3_stream.finish()` produced `H3AuthorizedWrite::Written`; a response without a
+body; and a response that a stream inspector ended. The last two call `finish()`
+through the relay's own authorized write. That set is locked by
 `committed_borrowed_h3_streaming_responses_reset_unless_a_finish_landed` and
 `native_plain_h3_streaming_relays_are_authorization_first_at_backend_eos` in
 `tests/unit/gateway_core/http3_server_dispatch_tests.rs`.
@@ -407,7 +405,7 @@ means, so the pool keeps it as a typed `H3BackendStreamTerminated` and
 
 ### Interim (1xx) backend responses (issue #7828)
 
-An HTTP/3 backend may send any number of interim responses (`103 Early Hints`, `100 Continue`, `102 Processing`) before its final response (RFC 9114 §4.1). Every native-H3 response read (buffered, streaming, H1/H2-frontend streaming upload, native gRPC drain-then-read and full-duplex) skips them and returns the final response; they are not forwarded to the client, as on the HTTP/1.1 and HTTP/2 backend paths. The response-header wait (`backend_read_timeout_ms`, or the full-duplex gRPC dispatch deadline) covers the interim responses too: a backend that keeps sending `1xx` does not extend it.
+An HTTP/3 backend may send interim responses (`103 Early Hints`, `100 Continue`, `102 Processing`) before its final response (RFC 9114 §4.1). The gateway accepts at most 32 per response; one more fails the request as a backend failure. Every native-H3 response read (buffered, streaming, H1/H2-frontend streaming upload, native gRPC drain-then-read and full-duplex) skips them and returns the final response; they are not forwarded to the client, as on the HTTP/1.1 and HTTP/2 backend paths. The response-header wait (`backend_read_timeout_ms`, or the full-duplex gRPC dispatch deadline) covers the interim responses too: a backend that keeps sending `1xx` does not extend it.
 
 ### Graceful close handling at recv_response
 
@@ -421,8 +419,8 @@ Out of scope: the `recv_data` Err path is recovered by `drain_h3_response_body` 
 
 **Retry semantics for graceful-close 502s.** `GracefulRemoteClose` is post-wire by construction: the request reached the backend (and may have been processed) before the close arrived. The synthetic 502 it produces therefore reports `connection_error=false`, which means the gateway-level retry loop respects `retryable_methods` instead of treating it as a free idempotent replay. In practice:
 
-- **Idempotent methods (GET / HEAD / OPTIONS) with `retry_on_connect_failure: true`**: NOT retried — these requests reached the wire, so `retry_on_connect_failure` does not apply. To retry them on a graceful-close 502, add `502` to `retryable_status_codes` (and ensure GET is in `retryable_methods`).
-- **Non-idempotent methods (POST / PUT / DELETE / PATCH)**: NOT retried under any default config — replaying a request the backend may have processed risks duplicate side effects. Operators who want retry-on-502 for POST must explicitly opt in via both `retryable_status_codes: [502]` AND adding the method to `retryable_methods`.
+- **Methods in the default `retryable_methods` (GET / HEAD / OPTIONS / PUT / DELETE) with `retry_on_connect_failure: true`**: NOT retried — these requests reached the wire, so `retry_on_connect_failure` does not apply. Adding `502` to `retryable_status_codes` retries all of them on a graceful-close 502, including a PUT or DELETE the backend may already have processed. To keep PUT and DELETE out, set `retryable_methods` explicitly.
+- **POST / PATCH**: NOT retried under any default config — replaying a request the backend may have processed risks duplicate side effects. Operators who want retry-on-502 for them must explicitly opt in via both `retryable_status_codes: [502]` AND adding the method to `retryable_methods` (see [Retry](retry.md#configuration-reference)).
 - **Pre-wire failures (DNS / TLS / connect refused)** honor `retry_on_connect_failure` regardless of method.
 
 The same `request_reached_wire`-derived predicate drives the circuit breaker (`BreakerOutcome::Failure { connection_error: false, .. }`) and the load-balancer outcome reporting in `record_backend_outcome`, so a graceful close does not trip `failure_threshold` counters as a transport fault and the target's least-latency EWMA receives its real backend-processing latency. Every other post-wire class (`ConnectionReset`, `ConnectionClosed`, `ProtocolError`, `ReadWriteTimeout`) is likewise not a connection error.
@@ -1254,7 +1252,7 @@ This means every WebSocket plugin works on H3 sessions unchanged:
 - All authentication, authorization, and `before_proxy` plugins (run BEFORE the bridge accepts the upgrade)
 - Method policy sees `GET`, the method of the backend WebSocket handshake: route `allowed_methods`, `mesh_authz` `:method`, and `opa` `input.method` evaluate an H3 Extended CONNECT exactly like an H1 `GET` Upgrade or an H2 Extended CONNECT. The `FERRUM_TLS_EARLY_DATA_METHODS` 0-RTT gate still matches the wire method (`CONNECT`): on HTTP/3 it runs before the rewrite, and the HTTP/2 Extended CONNECT gate, which runs after it, reads the request's own wire method; plain CONNECT and CONNECT-UDP keep `CONNECT`
 - Sticky-session cookies on the 200 response (same as H1/H2)
-- All logging plugins. WebSocket session records — the `TransactionSummary` emitted at upgrade time, the `websocket_backend_error` record for a failed backend handshake, and the session-end disconnect context — carry the wire method `http_method = "CONNECT"`, with status `200` for the upgrade and session-end records and `502` for `websocket_backend_error`, matching the H2 Extended CONNECT path (an H1 Upgrade logs `GET`/`101`). A request refused by routing, `allowed_methods`, or a plugin rejection is logged with the policy method `GET`; a gateway egress-policy denial is logged as `websocket_backend_error` with `CONNECT`/`502`
+- All logging plugins. WebSocket session records — the `TransactionSummary` emitted at upgrade time, the `websocket_backend_error` record for a failed backend handshake, and the session-end disconnect context — carry the wire method `http_method = "CONNECT"`, with status `200` for the upgrade and session-end records and `502` for `websocket_backend_error` (`504` for a connect or handshake timeout), matching the H2 Extended CONNECT path (an H1 Upgrade logs `GET`/`101`). A backend's own `3xx`-`5xx` answer to the upgrade is logged with `CONNECT` and that status, without `websocket_backend_error`. A request refused by routing, `allowed_methods`, a plugin rejection, or the DestinationRule `maxConnections` ceiling is logged with the policy method `GET`; a gateway egress-policy denial is logged as `websocket_backend_error` with `CONNECT`/`502`
 
 ### Frame masking — RFC 6455 §5.1 applies unchanged on HTTP/3
 
@@ -1310,12 +1308,16 @@ for this H3 behavior.
 H3 WebSocket sessions participate in the same backend-isolation +
 session-accounting infrastructure the H1/H2 path uses:
 
-- **Circuit breaker** — backend connect failure settles the admission's
-  probe ticket as `Failure { 502, connection_error: is_pre_wire }` against
-  the resolved target, where `is_pre_wire` follows the unified
-  `retry::request_reached_wire` boundary (a backend that received the
-  upgrade and rejected it post-wire does NOT charge the breaker's
-  connect-error counter). Successful 200 upgrades settle the ticket as
+- **Circuit breaker** — a failed backend dial or handshake settles the
+  admission's probe ticket as `Failure { status, connection_error: is_pre_wire }`
+  against the resolved target, where `status` is `504` for a connect or handshake
+  timeout and `502` otherwise, and `is_pre_wire` follows the unified
+  `retry::request_reached_wire` boundary. A backend that answers the upgrade with
+  its own `3xx`-`5xx` settles the ticket by that status, as on the HTTP path:
+  `Failure` when `failure_status_codes` lists it, `Success` otherwise. A failure
+  that says nothing about the backend's health (the `maxConnections` ceiling,
+  egress policy, or the error class `backend_protocol_mismatch`) settles it as
+  `Neutral`. Successful 200 upgrades settle the ticket as
   `Success` so a half-open probe that
   bootstraps a WebSocket counts as a recovery sample.
 - **Load balancer** — `LoadBalancerConnectionGuard` increments the

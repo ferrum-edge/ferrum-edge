@@ -99,6 +99,10 @@ FERRUM_OVERLOAD_LOOP_WARN_US=10000            # log warning (10ms)
 FERRUM_OVERLOAD_LOOP_CRITICAL_US=500000       # reject connections (500ms)
 ```
 
+In each FD, connection, and request pair, the critical threshold must be greater
+than the pressure threshold. Equal thresholds are rejected at startup; inverted
+ones are swapped with a warning.
+
 Each monitor tick spawns one `yield_now()` probe per main runtime worker and
 per active relay shard and waits for them for at most
 `FERRUM_OVERLOAD_LOOP_CRITICAL_US`, bounded by
@@ -178,7 +182,7 @@ The authenticated snapshot also includes `node_waypoint_drops` (per-reason fail-
 
 ## Port Exhaustion Monitoring
 
-The `port_exhaustion_events` counter in the authenticated `/overload` detail tier is a monotonic count of EADDRNOTAVAIL errors (OS error 99 on Linux, 49 on macOS) encountered across all outbound connection paths. This counter never resets and indicates that the gateway ran out of ephemeral ports for outbound connections.
+The `port_exhaustion_events` counter in the authenticated `/overload` detail tier is a monotonic count of backend connection failures that the gateway reported as `PortExhaustion` (EADDRNOTAVAIL: OS error 99 on Linux, 49 on macOS) for proxied HTTP, gRPC, WebSocket, and TCP traffic. It does not count individual socket errors. A reported failure counts even if a retry then succeeds. This counter never resets and indicates that the gateway ran out of ephemeral ports for outbound connections. UDP and DTLS sessions, CONNECT-UDP tunnels, captured mesh TCP connections, and health probes are not counted.
 
 **When this counter increases:**
 - Widen the kernel ephemeral port range: `sysctl net.ipv4.ip_local_port_range="1024 65535"`
@@ -186,7 +190,13 @@ The `port_exhaustion_events` counter in the authenticated `/overload` detail tie
 - Reduce pool idle timeout: `FERRUM_POOL_IDLE_TIMEOUT_SECONDS=30`
 - Reduce max idle connections per host: `FERRUM_POOL_MAX_IDLE_PER_HOST=16`
 
-All port exhaustion events are also logged at `error` level with the message prefix `PORT EXHAUSTION` and include remediation guidance.
+The log text depends on the path:
+
+- The direct HTTP/1.1, direct HTTP/2, and gRPC pools and the TCP stream proxy log `PORT EXHAUSTION` at `error` level with remediation guidance. The text follows a component name, for example `tcp_proxy: PORT EXHAUSTION connecting to backend`, so match it anywhere in the message, not as a prefix.
+- HTTP, TCP, and gRPC health probes log `PORT EXHAUSTION` too, without the guidance.
+- Other paths (the reqwest pool, HTTP/3, WebSocket, and the mesh transports) log an ordinary connection failure. The transaction log carries `error_class: "port_exhaustion"` only when the last attempt failed this way.
+
+Alert on the counter (`ferrum_overload_port_exhaustion_events_total` in Prometheus) rather than on the log text.
 
 ## DTLS Pre-Handshake Monitoring
 
@@ -320,6 +330,7 @@ fails closed, because that is a bug signal rather than a load signal.
 The concurrent io_uring splice relay cap is derived from
 `FERRUM_BLOCKING_THREADS`: at most a quarter of the pool in relays, so at most
 half of it in blocking threads, leaving the other half for the monitor, config
-reload, and every other `spawn_blocking` user. At the default 512-thread pool
+reload, and every other `spawn_blocking` user. A pool smaller than 4 has no such
+reserve, because one relay is always admitted. At the default 512-thread pool
 that is 128 concurrent relays; relays beyond the cap fall back to the async
 splice path rather than queueing.

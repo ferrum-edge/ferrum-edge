@@ -1,12 +1,17 @@
 //! Tests for ai_token_metrics plugin
 
 use base64::Engine;
+use ferrum_edge::_test_support::{
+    refine_stream_response_for_content_type_for_test, retry_response_decision_context_for_test,
+};
 use ferrum_edge::plugins::{
-    Plugin, PluginResult, ProxyProtocol, RequestContext, ResponseStreamAction,
+    Plugin, PluginHttpClient, PluginResult, ProxyProtocol, RequestContext, ResponseStreamAction,
     ai_response_guard::AiResponseGuard,
+    ai_stream_router::AiStreamRouter,
     ai_token_metrics::AiTokenMetrics,
     create_response_stream_inspector,
     prometheus_metrics::MetricsRegistry,
+    response_transformer::ResponseTransformer,
     utils::ai_providers::{AiProvider, parse_ai_provider},
     utils::content_encoding::{DecodeLimits, decode_content_encoding},
     validate_plugin_config,
@@ -18,7 +23,9 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 
-use super::plugin_utils::{create_test_context, create_test_transaction_summary};
+use super::plugin_utils::{
+    create_test_context, create_test_proxy, create_test_transaction_summary,
+};
 
 // Marker set by the proxy on `ctx.metadata` while the response-body hooks run
 // over a synthetic 2xx plugin short-circuit body (mirrors
@@ -512,39 +519,381 @@ fn retry_release_requires_origin_sse_and_no_buffering_opt_in() {
     }
 }
 
-// The pre-header `should_buffer_response_body` decision drives every backend
-// dispatch path. These tests pin the request-shape gating that avoids buffering
-// before origin headers and the retry-release refinement are available.
+// A request hint cannot tell whether the provider streams its answer, so the
+// decision waits for the response headers on every dispatch path.
 
-#[test]
-fn test_pre_header_decision_streams_sse_accept_requests() {
-    let default_plugin = AiTokenMetrics::new(&json!({})).unwrap();
-    let opt_in_plugin = AiTokenMetrics::new(&json!({"buffer_streaming_responses": true})).unwrap();
-
-    let mut ctx = ctx_with_content_type("POST", "application/json");
-    ctx.headers
+/// Contexts of requests that asked for a stream: through `Accept`, and through
+/// the marker an earlier AI plugin sets for `stream: true`.
+fn stream_requesting_contexts() -> [(&'static str, RequestContext); 2] {
+    let mut accept = ctx_with_content_type("POST", "application/json");
+    accept
+        .headers
         .insert("accept".to_string(), "text/event-stream".to_string());
+    let mut marker = ctx_with_content_type("POST", "application/json");
+    marker
+        .metadata
+        .insert("ai_request_streaming".to_string(), "true".to_string());
+    [("accept", accept), ("marker", marker)]
+}
 
-    // A client asking for a stream must not be buffered by default, even on the
-    // retry / H3-backend paths before the content-type refinement.
-    assert!(!default_plugin.should_buffer_response_body(&ctx));
-    // Opt-in restores buffering for operators who want streamed token metrics.
-    assert!(opt_in_plugin.should_buffer_response_body(&ctx));
+/// The shared header-time decision, with and without retries.
+fn stream_decisions(
+    plugins: &[Arc<dyn Plugin>],
+    ctx: &RequestContext,
+    status: u16,
+    content_type: Option<&str>,
+) -> [bool; 2] {
+    let proxy = create_test_proxy();
+    let headers = content_type
+        .map(|value| HashMap::from([("content-type".to_string(), value.to_string())]))
+        .unwrap_or_default();
+    [ctx.clone(), retry_response_decision_context_for_test(ctx)].map(|ctx| {
+        refine_stream_response_for_content_type_for_test(&proxy, plugins, &ctx, status, &headers)
+    })
 }
 
 #[test]
-fn test_pre_header_decision_streams_request_streaming_marker() {
-    let default_plugin = AiTokenMetrics::new(&json!({})).unwrap();
-    let opt_in_plugin = AiTokenMetrics::new(&json!({"buffer_streaming_responses": true})).unwrap();
+fn json_answer_to_a_streaming_request_is_collected() {
+    let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(AiTokenMetrics::new(&json!({})).unwrap())];
+    for (label, ctx) in stream_requesting_contexts() {
+        // Every dispatch path asks this before the backend request.
+        assert!(plugins[0].should_buffer_response_body(&ctx), "{label}");
+        for (status, content_type, streams) in [
+            (200, Some("application/json"), false),
+            (201, Some("application/json; charset=utf-8"), false),
+            (200, Some("text/event-stream"), true),
+            (200, Some("application/vnd.amazon.eventstream"), true),
+            (200, Some("application/x-ndjson"), true),
+            (200, Some("text/plain"), true),
+            (200, None, true),
+            (503, Some("application/json"), true),
+        ] {
+            assert_eq!(
+                stream_decisions(&plugins, &ctx, status, content_type),
+                [streams; 2],
+                "{label} {status} {content_type:?}"
+            );
+        }
+    }
+}
 
+/// A header rule that replaces the response `Content-Type`.
+fn content_type_rule(value: &str) -> Arc<dyn Plugin> {
+    let rules = json!({"rules": [{
+        "operation": "update",
+        "target": "header",
+        "key": "content-type",
+        "value": value
+    }]});
+    Arc::new(ResponseTransformer::new(&rules).unwrap())
+}
+
+/// Streaming and ordinary request contexts whose origin labelled its 200 answer
+/// `content_type`, as the live response phase stamps it.
+fn answered_contexts(content_type: &str) -> [(&'static str, RequestContext); 3] {
+    let [accept, marker] = stream_requesting_contexts();
+    let ordinary = (
+        "ordinary",
+        ctx_with_content_type("POST", "application/json"),
+    );
+    let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+    [accept, marker, ordinary].map(|(label, mut ctx)| {
+        ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
+            &mut ctx, 200, &headers,
+        );
+        (label, ctx)
+    })
+}
+
+const COMPLETION: &str = concat!(
+    "{\"object\":\"chat.completion\",\"model\":\"m\",",
+    "\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"}}],",
+    "\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":7,\"total_tokens\":18}}",
+);
+
+/// The origin's JSON label keeps a document collected and metered when a header
+/// rule hides it, whichever plugin runs first.
+#[tokio::test]
+async fn relabelled_json_document_is_collected_and_metered() {
+    let metrics = priced_streaming_plugin(json!({}));
+    let rule = content_type_rule("text/plain");
+    for plugins in [
+        vec![rule.clone(), metrics.clone() as Arc<dyn Plugin>],
+        vec![metrics.clone() as Arc<dyn Plugin>, rule],
+    ] {
+        for (label, mut ctx) in answered_contexts("application/json") {
+            assert_eq!(
+                stream_decisions(&plugins, &ctx, 200, Some("application/json")),
+                [false; 2],
+                "{label}"
+            );
+            let mut headers =
+                HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+            assert_continue(
+                metrics
+                    .on_response_body(&mut ctx, 200, &mut headers, COMPLETION.as_bytes())
+                    .await,
+            );
+            assert_usage_and_metrics(&ctx, "openai", Some(11), 7, Some(18), "0.000025");
+        }
+    }
+}
+
+/// A rule that corrects a document's label before this plugin gets it collected.
+/// Behind this plugin, a request that asked for a stream stays live: nothing
+/// parses the answer, and the reason says so.
+#[tokio::test]
+async fn document_labelled_json_by_a_later_rule_is_not_inspected() {
+    let metrics = priced_streaming_plugin(json!({}));
+    let rule = content_type_rule("application/json");
+    let rule_first = vec![rule.clone(), metrics.clone() as Arc<dyn Plugin>];
+    let rule_last = vec![metrics.clone() as Arc<dyn Plugin>, rule];
+    for (label, ctx) in answered_contexts("text/plain") {
+        assert_eq!(
+            stream_decisions(&rule_first, &ctx, 200, Some("text/plain")),
+            [false; 2],
+            "{label}"
+        );
+        assert_eq!(
+            stream_decisions(&rule_last, &ctx, 200, Some("text/plain")),
+            [label != "ordinary"; 2],
+            "{label}"
+        );
+    }
+
+    for (coding, final_type) in [
+        ("identity", "application/json"),
+        ("gzip", "application/json"),
+        ("gzip", "text/event-stream"),
+    ] {
+        for (label, mut ctx) in stream_requesting_contexts() {
+            let origin_headers = HashMap::from([
+                ("content-type".to_string(), "text/plain".to_string()),
+                ("content-encoding".to_string(), coding.to_string()),
+            ]);
+            ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
+                &mut ctx,
+                200,
+                &origin_headers,
+            );
+            assert!(
+                drive_token_stream(
+                    &metrics,
+                    &mut ctx,
+                    200,
+                    final_type,
+                    &[COMPLETION.as_bytes()],
+                    true,
+                )
+                .await
+                .is_none(),
+                "{label} {coding} {final_type}"
+            );
+            assert!(ctx.authoritative_ai_usage_export().is_none());
+            assert_eq!(
+                ctx.metadata["ai_unmetered_reason"], "stream_not_inspected",
+                "{label} {coding} {final_type}"
+            );
+        }
+    }
+}
+
+/// Without retries an error answer is never collected for this plugin. With
+/// retries only a request that asked for a stream releases it.
+#[test]
+fn error_answers_are_released_unless_retries_hold_them() {
+    let metrics: Arc<dyn Plugin> = Arc::new(AiTokenMetrics::new(&json!({})).unwrap());
+    for plugins in [
+        vec![metrics.clone()],
+        vec![metrics.clone(), content_type_rule("text/plain")],
+    ] {
+        for (label, ctx) in stream_requesting_contexts() {
+            assert_eq!(
+                stream_decisions(&plugins, &ctx, 400, Some("application/json")),
+                [true; 2],
+                "{label}"
+            );
+        }
+        let ordinary = ctx_with_content_type("POST", "application/json");
+        assert_eq!(
+            stream_decisions(&plugins, &ordinary, 400, Some("application/json")),
+            [true, false]
+        );
+    }
+}
+
+/// `ai_stream_router` with a Gemini provider, and a streaming request that it
+/// claimed.
+async fn claimed_gemini_stream(normalize: bool) -> (Arc<dyn Plugin>, RequestContext) {
+    let router = AiStreamRouter::new(
+        &json!({"normalize_response_stream": normalize, "providers": [{
+            "name": "gemini",
+            "provider_type": "google_gemini",
+            "endpoint": "https://generativelanguage.googleapis.com/v1beta/models/{model}:streamGenerateContent",
+            "api_key": "test-key",
+            "model_patterns": ["gemini-*"],
+            "priority": 1
+        }]}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
     let mut ctx = ctx_with_content_type("POST", "application/json");
-    ctx.metadata
-        .insert("ai_request_streaming".to_string(), "true".to_string());
+    ctx.metadata.insert(
+        "request_body".to_string(),
+        json!({
+            "model": "gemini-1.5-flash",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+        .to_string(),
+    );
+    let mut request_headers = json_headers();
+    assert_continue(router.before_proxy(&mut ctx, &mut request_headers).await);
+    (Arc::new(router), ctx)
+}
 
-    // A `stream: true` request flagged by an earlier AI plugin must not be
-    // buffered by default.
-    assert!(!default_plugin.should_buffer_response_body(&ctx));
-    assert!(opt_in_plugin.should_buffer_response_body(&ctx));
+/// Without normalization the client gets Gemini's own JSON array. It stays live
+/// like the rewritten stream, but no stream parser reads it.
+#[tokio::test]
+async fn native_gemini_json_stream_stays_live_and_is_labelled() {
+    let metrics = priced_streaming_plugin(json!({}));
+    let (router, mut ctx) = claimed_gemini_stream(false).await;
+    let plugins = vec![router.clone(), metrics.clone() as Arc<dyn Plugin>];
+    for content_type in ["application/json", "text/event-stream"] {
+        assert_eq!(
+            stream_decisions(&plugins, &ctx, 200, Some(content_type)),
+            [true; 2],
+            "{content_type}"
+        );
+    }
+    let opt_in = priced_streaming_plugin(json!({"buffer_streaming_responses": true}));
+    assert_eq!(
+        stream_decisions(
+            &[router, opt_in as Arc<dyn Plugin>],
+            &ctx,
+            200,
+            Some("application/json")
+        ),
+        [false; 2]
+    );
+
+    ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
+        &mut ctx,
+        200,
+        &json_headers(),
+    );
+    assert!(
+        drive_token_stream(
+            &metrics,
+            &mut ctx,
+            200,
+            "application/json",
+            &[br#"[{"candidates":[]}]"#.as_slice()],
+            true,
+        )
+        .await
+        .is_none()
+    );
+    assert_eq!(ctx.metadata["ai_unmetered_reason"], "stream_not_inspected");
+}
+
+/// Gemini can frame its stream as one JSON array. `ai_stream_router` has
+/// committed to rewriting it into SSE, so the first frame is delivered before
+/// the last one arrives, and the usage is observed on the rewritten stream.
+#[tokio::test]
+async fn normalized_gemini_json_stream_stays_live_and_is_metered() {
+    let metrics = priced_streaming_plugin(json!({}));
+    let (router, mut ctx) = claimed_gemini_stream(true).await;
+    let plugins = vec![router.clone(), metrics.clone() as Arc<dyn Plugin>];
+    for content_type in ["application/json", "text/event-stream"] {
+        assert_eq!(
+            stream_decisions(&plugins, &ctx, 200, Some(content_type)),
+            [true; 2],
+            "{content_type}"
+        );
+    }
+
+    let mut response_headers = json_headers();
+    ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
+        &mut ctx,
+        200,
+        &response_headers,
+    );
+    assert_continue(
+        router
+            .after_proxy(&mut ctx, 200, &mut response_headers)
+            .await,
+    );
+    assert_eq!(response_headers["content-type"], "text/event-stream");
+    let mut inspector =
+        create_response_stream_inspector(&plugins, &mut ctx, 200, Some("text/event-stream"))
+            .expect("the normalizer and the usage observer attach");
+    let first = concat!(
+        "[{\"responseId\":\"r\",\"candidates\":[{\"index\":0,\"content\":",
+        "{\"role\":\"model\",\"parts\":[{\"text\":\"first\"}]}}]},",
+    );
+    let last = concat!(
+        "{\"candidates\":[{\"index\":0,\"content\":{\"role\":\"model\",\"parts\":",
+        "[{\"text\":\" last\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":",
+        "{\"promptTokenCount\":11,\"candidatesTokenCount\":7,\"totalTokenCount\":18}}]",
+    );
+    for (chunk, text) in [
+        (first, "\"content\":\"first\""),
+        (last, "\"content\":\" last\""),
+    ] {
+        let ResponseStreamAction::Forward(bytes) = inspector
+            .on_chunk(&bytes::Bytes::from_static(chunk.as_bytes()))
+            .await
+        else {
+            panic!("a well-formed stream must not be cut");
+        };
+        let sent = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(sent.contains(text), "{sent}");
+    }
+    // A normalizer always ends its stream itself, here with the usage chunk.
+    let ResponseStreamAction::Terminate(Some(bytes)) = inspector.on_end().await else {
+        panic!("the normalizer must close the stream");
+    };
+    let sent = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(sent.contains("\"total_tokens\":18"), "{sent}");
+    assert!(sent.trim_end().ends_with("data: [DONE]"), "{sent}");
+    drop(inspector);
+    metrics
+        .on_response_stream_terminated(&mut ctx, 200, &BodyOutcome::success(0))
+        .await;
+    assert_eq!(ctx.metadata["ai_streaming"], "true");
+    assert_usage_and_metrics(&ctx, "openai", Some(11), 7, Some(18), "0.000025");
+}
+
+#[test]
+fn content_type_rewrite_does_not_pin_a_stream_to_collection() {
+    for relabel in ["text/plain", "application/json"] {
+        let plugins: Vec<Arc<dyn Plugin>> = vec![
+            content_type_rule(relabel),
+            Arc::new(AiTokenMetrics::new(&json!({})).unwrap()),
+        ];
+        for (label, ctx) in stream_requesting_contexts() {
+            assert_eq!(
+                stream_decisions(&plugins, &ctx, 200, Some("text/event-stream")),
+                [true; 2],
+                "{relabel} {label}"
+            );
+        }
+    }
+}
+
+#[test]
+fn opt_in_still_collects_event_streams() {
+    let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(
+        AiTokenMetrics::new(&json!({"buffer_streaming_responses": true})).unwrap(),
+    )];
+    for (label, ctx) in stream_requesting_contexts() {
+        assert_eq!(
+            stream_decisions(&plugins, &ctx, 200, Some("text/event-stream")),
+            [false; 2],
+            "{label}"
+        );
+    }
 }
 
 #[test]
@@ -2190,9 +2539,11 @@ async fn default_config_meters_a_live_sse_stream_without_buffering() {
         let mut ctx = create_test_context();
         ctx.headers
             .insert("accept".to_string(), "text/event-stream".to_string());
-        assert!(
-            !plugin.should_buffer_response_body(&ctx),
-            "a streamed request must stay unbuffered"
+        let chain: Vec<Arc<dyn Plugin>> = vec![plugin.clone()];
+        assert_eq!(
+            stream_decisions(&chain, &ctx, 200, Some("text/event-stream")),
+            [true; 2],
+            "a streamed answer must stay unbuffered"
         );
         let (first, rest) = body.split_at(split);
         let forwarded = drive_token_stream(

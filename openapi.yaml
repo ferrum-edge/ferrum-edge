@@ -2458,7 +2458,8 @@ paths:
         and recoveries. These labels never include raw resource IDs.
         Mesh mode adds identity and control-plane telemetry families for
         certificate expiry, rotation failures, CA health, trust-bundle
-        versions, config freshness, and mTLS handshake failures.
+        versions, config freshness, config stream state, and mTLS handshake
+        failures.
         The admin/management-plane connection limiter is always exposed:
         `ferrum_admin_active_connections` (gauge of admin connections in
         flight), `ferrum_admin_max_connections` and
@@ -2701,7 +2702,7 @@ paths:
         Returns a comprehensive snapshot of the gateway's runtime state including
         request throughput, connection pool sizes, circuit breaker states, health
         check results, load balancer active connections, cache statistics, consumer
-        index breakdowns, rate limiter tracked keys, and database rejected-delta
+        index breakdowns, tracked plugin keys, and database rejected-delta
         polling state in `database` and `cp` modes. The `tcp_connection_throttle` status
         object states that its configured concurrent-connection limit is
         process-local and independently enforced per replica.
@@ -4574,7 +4575,9 @@ paths:
                           `now - last_received_at` in seconds. Omitted
                           when `last_received_at` is absent. A slice
                           installed in the future (clock skew) clamps to
-                          zero rather than wrapping around.
+                          zero rather than wrapping around. The control
+                          plane does not resend an unchanged slice, so a
+                          large value is normal on a quiet mesh.
                       version:
                         type: string
                         description: |
@@ -5395,9 +5398,13 @@ paths:
       operationId: listAuditEvents
       summary: List admin audit events
       description: |
-        Returns successful admin API mutation events for the selected namespace,
+        Returns admin API mutation events for the selected namespace,
         plus unconditional security-sensitive backup export and authenticated
-        backup-attempt records. Requires an admin-role JWT. Each event
+        backup-attempt records. A mutation that was refused or failed without an
+        event of its own normally appears with `resource_type: admin_mutation`
+        and `outcome: failure`; see "Requests that did not complete" in
+        docs/admin_api.md for exceptions.
+        Requires an admin-role JWT. Each event
         includes actor, action, resource identity, timestamp, and a JSON diff.
         The list is filtered by the request `X-Ferrum-Namespace` (the
         authorization-scoping field). Namespace-scoped mutations are labeled
@@ -5540,9 +5547,14 @@ paths:
 
         The envelope is closed: unknown top-level keys return `400`. There is
         no `updates`, `deletes`, or `dry_run`. `GET /backup` metadata
-        (`version`, `ferrum_version`, `exported_at`, `source`, `counts`) and
-        the backup-only `api_specs` / `gateway_trust_bundles` sections are
+        (`version`, `ferrum_version`, `exported_at`, `source`, `counts`,
+        `conditional`) and the backup-only `api_specs` /
+        `gateway_trust_bundles` / `namespace_registry` sections are
         accepted and ignored so a backup file remains a valid additive import.
+        A backup that holds an `openapi_validator` plugin config together with
+        its proxy is refused, because a proxy that batch creates never has an
+        attached API spec. See "Additive import and `openapi_validator`" in
+        docs/admin_backup_restore.md.
 
         ### Backend support
 
@@ -5756,6 +5768,8 @@ paths:
         included **unredacted** since this is a backup endpoint. Backup
         resources always include `id`s; `POST /restore` requires those ids,
         while `POST /batch` will auto-generate them if a caller strips them.
+        `POST /batch` refuses a backup that holds an `openapi_validator` plugin
+        config together with its proxy; restore accepts it.
 
         The payload carries the namespace-**scoped configuration resources**
         and, on a full (unfiltered) database-backed export of a namespace that
@@ -6053,9 +6067,10 @@ paths:
         Conditional restores (with `If-Match`) commit the complete namespace
         replacement in one atomic transaction without chunked fallback.
 
-        For configurations exceeding the body limit, restore resource types
-        separately using `POST /batch` with partial backup files
-        (generated via `GET /backup?resources=proxies`, etc.).
+        For configurations exceeding the body limit, raise
+        `FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB`. `POST /batch` accepts at most
+        1 MiB per request and is not a substitute; see "Additive import and
+        `openapi_validator`" in docs/admin_backup_restore.md.
       tags: [Backup & Restore]
       parameters:
         - $ref: "#/components/parameters/NamespaceIfMatch"
@@ -6473,7 +6488,8 @@ paths:
 
             HTTP-family `backend_scheme` defaults to `https` when omitted and
             the stored scheme is returned on this response. Plaintext backends
-            must set `backend_scheme: http`.
+            must set `backend_scheme: http`. Some proxies with a `listen_port`
+            get no default; see `backend_scheme` in the `Proxy` schema.
           headers:
             X-Ferrum-Config-Cursor:
               $ref: "#/components/headers/X-Ferrum-Config-Cursor"
@@ -6543,10 +6559,11 @@ paths:
         Replaces the proxy with the given body. The `id` field in the body is
         ignored — the path parameter is authoritative. `updated_at` is set
         automatically. This is a full replace: any field the body omits is
-        reset to its schema default. The one exception is `plugins` — an
-        omitted `plugins` key preserves the existing plugin associations
+        reset to its schema default. There are two exceptions. An omitted
+        `plugins` key preserves the existing plugin associations
         instead of detaching them; send `"plugins": []` to clear them
-        explicitly.
+        explicitly. An omitted `labels` key preserves the stored labels; send
+        `"labels": {}` to clear them.
 
         **Masked secrets.** Stored backend TLS private-key material (an inline
         PEM key in `backend_tls_client_key_path`, or a private-key block in the
@@ -7725,6 +7742,8 @@ paths:
         Replaces the plugin configuration with the given body. The `id` field in
         the body is ignored — the path parameter is authoritative. This is a
         full replace: any field the body omits is reset to its schema default.
+        The one exception is `labels`: an omitted key preserves the stored
+        labels, and `"labels": {}` clears them.
 
         `enabled` must be sent explicitly. Because its default is `true`, a body
         that omits it would silently re-enable a deliberately disabled
@@ -8003,9 +8022,11 @@ paths:
       description: |
         Replaces the upstream with the given body. The `id` field in the body is
         ignored — the path parameter is authoritative. This is a full replace:
-        any field the body omits is reset to its schema default. `targets` is
-        required by the schema, so a body that omits it is rejected with `400`
-        rather than silently emptying the target list.
+        any field the body omits is reset to its schema default. The one
+        exception is `labels`: an omitted key preserves the stored labels if the
+        stored resource can be decoded, and `"labels": {}` clears them.
+        `targets` is required by the schema, so a body that omits it is rejected
+        with `400` rather than silently emptying the target list.
 
         **Masked secrets.** An `operator` read returns
         `service_discovery.consul.token` as `[REDACTED]`. A `PUT` (or
@@ -8758,7 +8779,7 @@ paths:
 
         Supports the following optional filters: `proxy_id`, `spec_version`
         (prefix match), `title_contains` (case-insensitive substring),
-        `updated_since` (ISO-8601 timestamp), and `has_tag` (exact tag name).
+        `updated_since` (ISO-8601 timestamp), and `has_tag` (tag name).
 
         This read-only metadata endpoint requires at least the `viewer` role.
 
@@ -8827,8 +8848,9 @@ paths:
           schema:
             type: string
           description: |
-            Exact tag membership filter. Returns only specs whose `tags` array
-            contains this tag name.
+            Filter by tag name in the `tags` array, which holds at most 64 names
+            per spec. SQL backends match it as text, and MySQL and SQLite can
+            ignore letter case.
         - name: sort_by
           in: query
           required: false
@@ -11849,13 +11871,20 @@ components:
           type: string
           description: >-
             Mutation or security-sensitive action, such as `create`, `update`,
-            `delete`, `restore`, or `backup`
+            `delete`, `restore`, or `backup`. An `admin_mutation` event carries
+            `<METHOD> <path>` instead, such as `PUT /proxies/orders`, with
+            `invalid` for a path that cannot be recorded
         resource_type:
           type: string
-          description: Mutated resource category
+          description: >-
+            Mutated resource category, or `admin_mutation` for an admitted
+            request whose handler recorded no event of its own, usually because
+            the request was refused or failed
         resource_id:
           type: string
-          description: Mutated resource ID
+          description: >-
+            Mutated resource ID. On an `admin_mutation` event, the request path,
+            or `invalid` for a path that cannot be recorded
         namespace:
           type: string
           description: >-
@@ -11904,8 +11933,11 @@ components:
           type: object
           additionalProperties: true
           description: >-
-            Redacted JSON diff for the successful mutation, or a fixed-shape
-            backup audit payload. Backup success diffs carry only
+            Redacted JSON diff for the mutation, or a fixed-shape
+            backup audit payload. An `admin_mutation` event carries only
+            `outcome_evidence`, a fixed label for how its outcome was
+            determined, and the response `status` when one is known.
+            Backup success diffs carry only
             `data_source`, `resources`, `counts`, and `bytes` — never backup
             body bytes or secrets. Backup failure diffs carry only
             `failure_category` and `resources`. `resources` is either the
@@ -12146,8 +12178,10 @@ components:
             400 rather than silently ignored. Proxies sharing one `listen_port`
             resolve in a fixed tier order (exact host, wildcard, then the single
             empty-`hosts` catch-all); admission rejects a tie inside one tier,
-            more than one catch-all, mixed `passthrough`, and mixed
-            `frontend_tls` on a port.
+            more than one catch-all, mixed `passthrough`, mixed
+            `frontend_tls`, and mixed `backend_scheme` on a port. Two
+            proxies that both set a non-empty `stream_match` may tie. When all
+            of them set one, the first declared match wins instead.
           examples:
             - ["api.example.com", "*.internal.example.com"]
         backend_scheme:
@@ -12160,7 +12194,13 @@ components:
             omitted. Plaintext backends must set `backend_scheme: http`;
             otherwise an HTTPS dial of an HTTP origin fails with a generic
             502. **Required for stream-family proxies** (`tcp`, `tcps`,
-            `udp`, `dtls`); validation rejects stream proxies that omit it.
+            `udp`, `dtls`) and for any proxy that sets `listen_port` without
+            `listen_path`, or together with a field that only stream proxies
+            use: `frontend_tls`, `passthrough`, `stream_proxy_protocol`,
+            `backend_proxy_protocol`, `stream_match`,
+            `tcp_idle_timeout_seconds`, `udp_idle_timeout_seconds` or
+            `udp_max_response_amplification_factor` with a value other than its
+            default. Validation rejects these proxies when they omit it.
 
             gRPC and WebSocket are no longer schemes — they are detected
             per-request from the incoming traffic (content-type,
@@ -12343,7 +12383,7 @@ components:
             $ref: "#/components/schemas/PluginAssociation"
           description: >-
             Plugin configurations applied to this proxy. `PUT /proxies/{id}` is
-            presence-aware for this one field: an omitted `plugins` key
+            presence-aware for this field: an omitted `plugins` key
             preserves the stored associations rather than detaching them (the
             `default: []` would otherwise silently remove an authentication
             plugin on a partial replace body). Send `"plugins": []` explicitly
@@ -12448,9 +12488,10 @@ components:
             by a proxy is blocked.
         upstream_subset:
           type: [string, "null"]
-          maxLength: 128
+          maxLength: 255
           description: |
-            Named subset within `upstream_id` to route to. The subset must be
+            Named subset within `upstream_id` to route to, at most 255 UTF-8
+            bytes (`maxLength` counts characters). The subset must be
             defined in the referenced upstream's `subsets` list; invalid subset
             references are rejected during config/admin validation. Matching is
             exact: a target belongs to a subset when its `tags` contain every
@@ -12494,7 +12535,7 @@ components:
           description: |
             Terminate encryption on the gateway side for incoming connections.
             For TCP: uses the gateway's TLS certificate.
-            For UDP: uses DTLS with ECDSA P-256 or Ed25519 certificates
+            For UDP: uses DTLS with ECDSA P-256 or P-384 certificates
             (configured via FERRUM_DTLS_CERT_PATH/FERRUM_DTLS_KEY_PATH env vars).
         passthrough:
           type: boolean
@@ -12881,6 +12922,43 @@ components:
             properties:
               listen_port:
                 type: integer
+            anyOf:
+              - properties:
+                  listen_path:
+                    type: "null"
+              - required: [frontend_tls]
+                properties:
+                  frontend_tls:
+                    const: true
+              - required: [passthrough]
+                properties:
+                  passthrough:
+                    const: true
+              - required: [stream_proxy_protocol]
+                properties:
+                  stream_proxy_protocol:
+                    const: true
+              - required: [backend_proxy_protocol]
+                properties:
+                  backend_proxy_protocol:
+                    type: string
+              - required: [stream_match]
+                properties:
+                  stream_match:
+                    type: object
+              - required: [tcp_idle_timeout_seconds]
+                properties:
+                  tcp_idle_timeout_seconds:
+                    type: integer
+              - required: [udp_idle_timeout_seconds]
+                properties:
+                  udp_idle_timeout_seconds:
+                    not:
+                      const: 60
+              - required: [udp_max_response_amplification_factor]
+                properties:
+                  udp_max_response_amplification_factor:
+                    type: number
           then:
             required: [backend_scheme]
             properties:
@@ -12912,7 +12990,9 @@ components:
           MUST be null/omitted, and `listen_port` MUST be set,
           and `backend_scheme` MUST be set explicitly.
         - HTTP-family `backend_scheme` defaults to `https` when omitted.
-          Plaintext backends must set `backend_scheme: http`.
+          Plaintext backends must set `backend_scheme: http`. With
+          `listen_port`, the default needs a `listen_path` and no field that
+          only stream proxies use; otherwise set `backend_scheme`.
         - Unknown fields are rejected. Backend H3 selection is runtime
           capability-driven for `Https` backends — there is no scheme for it.
         - `backend_host` and `backend_port` may be omitted when `upstream_id`
@@ -13314,7 +13394,7 @@ components:
           items:
             $ref: "#/components/schemas/HmacAuthCredential"
           minItems: 1
-          description: Multiple HMAC secrets for zero-downtime rotation. Looked up by username within the matched proxy namespace; all secrets tried.
+          description: Multiple HMAC secrets for zero-downtime rotation. Looked up by `username`, `id`, or `custom_id` within the matched proxy namespace; all secrets tried.
         mtls_auth:
           type: array
           items:
@@ -13659,9 +13739,10 @@ components:
             bytes or be shared by different Consumers within one namespace.
             Separate namespaces may reuse the same secret.
       description: >-
-        HMAC auth credential for the `hmac_auth` plugin. Consumer is looked up
-        by username within the matched proxy namespace; all secrets are tried
-        until one verifies the namespace-bound signature.
+        HMAC auth credential for the `hmac_auth` plugin. The `username` or
+        RFC 9421 `keyid` that a client sends may be the Consumer's `username`,
+        `id`, or `custom_id` within the matched proxy namespace. Any one of
+        its secrets can verify the signature.
 
     MtlsAuthCredential:
       type: object
@@ -13901,7 +13982,14 @@ components:
         later plugin rewrites the path, headers, or query.
 
         Plugins that publish fixed core body ceilings or contextless initial-
-        header/response-trailer policy are rejected rather than half-gated. A
+        header/response-trailer policy are rejected rather than half-gated.
+        That always refuses a trigger on `ai_semantic_cache`, `compression`,
+        `correlation_id`, `cors`, `grpc_web`, `otel_tracing`,
+        `request_size_limiting`, `response_size_limiting`,
+        `security_headers`, and `sse`, and depends on the config of
+        `ai_rate_limiter`, `ai_stream_router`, `rate_limiting`,
+        `response_caching`, `response_transformer`, and `workload_metrics`
+        (see docs/plugins.md, "Plugins that cannot carry a trigger"). A
         trigger on a response-presentation transform also makes finalized cache
         or dedup replay provenance unprovable, so replay consumers fail closed.
       properties:
@@ -14303,8 +14391,11 @@ components:
             Must be null (or omitted) when scope is `global` or `proxy_group`.
             The referenced proxy must exist. When a proxy is deleted, its
             proxy-scoped plugin configs are automatically deleted (cascade).
-            Proxy-group-scoped plugins survive proxy deletion — only the
-            association is removed.
+            Proxy-group-scoped plugins survive proxy deletion while another
+            proxy still lists them. An ordinary proxy or API-spec write that
+            removes the last association also deletes the config; a conditional
+            deployment mutation keeps it. A config that no proxy lists yet is
+            kept.
         enabled:
           type: boolean
           default: true
@@ -16646,8 +16737,10 @@ components:
       properties:
         name:
           type: string
-          maxLength: 128
-          description: Name selected by `Proxy.upstream_subset`.
+          maxLength: 255
+          description: >-
+            Name selected by `Proxy.upstream_subset`, at most 255 UTF-8 bytes
+            (`maxLength` counts characters).
         labels:
           type: object
           additionalProperties:
@@ -17548,7 +17641,9 @@ components:
               description: Mesh service name from the CP-delivered mesh model
             namespace:
               type: [string, "null"]
-              description: Mesh namespace override. Defaults to the upstream namespace when omitted.
+              description: >-
+                Mesh service namespace. Must equal the upstream's namespace when set; any other
+                value fails validation. Defaults to the upstream namespace when omitted.
             port:
               type: [integer, "null"]
               format: uint16
@@ -18216,12 +18311,18 @@ components:
             `true` when the admin API will accept **config-database** mutations
             (proxies/upstreams/consumers/plugins/credentials/API specs/batch/
             restore). `false` when the admin API is in read-only mode, when the
-            database is currently unavailable, or when the active config-store
+            database is currently unavailable, when the active config-store
             pool is on a `FERRUM_DB_FAILOVER_URLS` topology without
-            `FERRUM_DB_FAILOVER_ALLOW_WRITES=true`. This signal does **not** gate
+            `FERRUM_DB_FAILOVER_ALLOW_WRITES=true`, or when admin audit is
+            enabled with `FERRUM_ADMIN_AUDIT_UNAVAILABLE_POLICY=fail_closed` and
+            the audit pipeline last failed to record an event durably
+            (`audit_pipeline.last_unavailable_reason` says why). A mutation sent
+            in that last case still tries its audit record again, and a success
+            sets this field back to `true`; `spool_saturated` also clears once
+            the spool has capacity again. This signal does **not** gate
             managed TLS / ACME store mutations, which use independent stores and
-            only the read-only / database-unavailable gates. When `false` and
-            read-only mode is not configured, `status` is forced to
+            only the read-only, database-unavailable and audit gates. When
+            `false` and read-only mode is not configured, `status` is forced to
             `degraded`.
         timestamp:
           type: string
@@ -21497,21 +21598,28 @@ components:
           description: Number of HMAC credential entries across all consumers (for hmac_auth plugin)
         identity_credentials:
           type: integer
-          description: Number of identity index entries (shared by jwt_auth, jwks_auth, hmac_auth, and ldap_auth plugins). Includes username, id, and custom_id entries per consumer
+          description: Number of identity index entries (for jwt_auth and custom plugins that look up a consumer by identity). Includes username, id, and custom_id entries per consumer. hmac_auth uses its own index, which is not counted here
 
     AdminMetricsRateLimiting:
       type: object
       description: |
-        Rate limiter state across all plugin instances. Each tracked key
-        represents a unique client (by IP or consumer) with an active
-        rate-limit window. Bounded to 100K entries per plugin instance.
+        Tracked-key state across all plugin instances that report a key count:
+        rate limiters plus other state/cache plugins. The capacity depends on
+        each contributing plugin; a `rate_limiting` instance admits no new local
+        or Redis-fallback key at its `max_state_entries` (default 100,000).
       required: [tracked_key_count]
       properties:
         tracked_key_count:
           type: integer
           description: |
-            Total number of rate-limit keys currently tracked across all
-            rate_limiting plugin instances (deduplicated by plugin identity)
+            Total keys currently tracked across deduplicated plugin instances
+            that report a tracked-key count: rate limiters (`rate_limiting` and
+            the other rate-limiting plugins) plus other state/cache plugins such
+            as `request_deduplication`, `ai_semantic_cache`, and
+            `adaptive_concurrency`. For `rate_limiting`, each key is one
+            rate-limit budget, for example that of one client IP or consumer.
+            Idle keys count until they are evicted; with Redis, only local
+            fallback keys count.
 
     AdminMetricsAdaptiveConcurrency:
       type: object
@@ -21954,9 +22062,11 @@ components:
         resource types you want to create. Unknown top-level keys are rejected
         (`400`); there is no `updates`, `deletes`, or `dry_run`. Backup
         metadata and backup-only sections are accepted and ignored so
-        `GET /backup` output remains a valid additive import. Batch does not
-        persist `api_specs` or `gateway_trust_bundles` — use `POST /restore`
-        or the dedicated endpoints.
+        `GET /backup` output remains a valid additive import, except that an
+        `openapi_validator` plugin config is refused together with its proxy.
+        Batch does not
+        persist `api_specs`, `gateway_trust_bundles` or `namespace_registry` —
+        use `POST /restore` or the dedicated endpoints.
       properties:
         conditional:
           type: object
@@ -22267,7 +22377,9 @@ components:
         same complete primary snapshot as the exported rows. Tokens are keyed
         HMACs, never unkeyed credential digests. Read timestamps and audit events
         do not advance the namespace revision. Real resource mutations, including
-        delete/recreate, do. Namespace registry metadata is covered but not exported.
+        delete/recreate, do. The namespace token also covers the namespace
+        registry row, whose `name` and `description` the export carries in
+        `namespace_registry`; its timestamps are covered but not exported.
       properties:
         namespace_etag:
           type: string
@@ -22533,9 +22645,8 @@ components:
           type: string
           description: |
             Optional standard Base64 of the gzip-compressed external-`$ref`
-            admission snapshot (section version `"2"`+). Omitted on version
-            `"1"` backups and when external refs were not enabled for the
-            import. Do not log this field.
+            admission snapshot. Omitted when external refs were not enabled for
+            the import. Do not log this field.
         external_ref_digest:
           type: string
           description: |
@@ -23893,11 +24004,11 @@ components:
             # is still bound-checked at admission.
             queue.buffering.max.messages:
               type: string
-              description: "librdkafka producer queue depth, 1-100000."
+              description: "librdkafka producer queue depth, 1-100000. Ferrum Edge sets 10000 when omitted, not librdkafka's own default."
               pattern: '^([1-9][0-9]{0,4}|100000)$'
             queue.buffering.max.kbytes:
               type: string
-              description: "librdkafka producer queue size in KiB, 1-262144."
+              description: "librdkafka producer queue size in KiB, 1-262144. Ferrum Edge sets 65536 when omitted, not librdkafka's own default."
               pattern: '^([1-9][0-9]{0,4}|1[0-9]{5}|2[0-5][0-9]{4}|26[01][0-9]{3}|2620[0-9]{2}|2621[0-3][0-9]|26214[0-4])$'
             message.max.bytes:
               type: string
@@ -24205,7 +24316,10 @@ components:
             ordered emitters never share a Loki stream. Each replica and each
             rebuilt plugin generation therefore consumes a distinct active
             stream for every other label combination; size Loki
-            max_streams_per_user limits and reload cadence accordingly.
+            max_streams_per_user limits and reload cadence accordingly. Stream
+            (TCP/UDP) entries also always carry a protocol label (tcp, tcps, udp,
+            or dtls). A label that Ferrum Edge adds replaces a static label of
+            the same name.
         include_proxy_id_label:
           type: boolean
           default: true
@@ -24213,7 +24327,10 @@ components:
         include_status_class_label:
           type: boolean
           default: true
-          description: Add status_class (2xx/3xx/4xx/5xx) as a Loki label
+          description: >-
+            Add status_class (2xx/3xx/4xx/5xx/other) as a Loki label on
+            HTTP-family entries. `other` is every status outside 200-599,
+            including the 101 of an HTTP/1.1 WebSocket upgrade.
         gzip:
           type: boolean
           default: true
@@ -24384,6 +24501,7 @@ components:
             `[A-Za-z_][A-Za-z0-9_.-]*` (max 64 ASCII bytes) and cannot
             override reserved runtime tags or effective schema-renamed runtime
             keys (enforced at construction).
+            Values are cut to at most 64 bytes.
             Encoded global_tags (+ authoritative namespace) are capped at
             400 bytes.
         flush_interval_ms:
@@ -25009,7 +25127,9 @@ components:
             Number of re-attempts after the initial send for transient
             transport/HTTP failures (408/429/5xx and connect/timeout errors).
             Retries hold the dispatch semaphore permit and never enqueue extra
-            work. Permanent failures (other 4xx) are not retried.
+            work. Permanent failures (other 4xx) are not retried. The email
+            channel retries temporary SMTP failures, for example a `4yz` reply
+            or a timeout, but not permanent ones, for example a `5yz` reply.
         delivery_retry_base_ms:
           type: integer
           format: uint32
@@ -25438,7 +25558,7 @@ components:
           minimum: 100
           maximum: 120000
           default: 10000
-          description: Bounds each SMTP command/reply exchange, including DATA.
+          description: Applied independently to each SMTP command write and each reply read, so one command/reply exchange can take up to two times this value. After the `DATA` reply, the message write, the terminator write, and the final reply read each get their own budget, so completing a message can take up to three times this value.
 
     ProxyAlertsPagerDutyChannel:
       type: object
@@ -26109,6 +26229,8 @@ components:
           description: >-
             Max retained bytes per request-derived string span attribute (consumer,
             user agent, route, namespace, addresses, url.path, mesh attributes).
+            url.path also has a fixed 512-byte cap, which this option can lower
+            but not raise.
             Configured identity — service_name and deployment_environment, in both the
             span and resource attribute sets — is retained as configured.
         max_retries:
@@ -26156,7 +26278,9 @@ components:
         include_url_path:
           type: boolean
           default: true
-          description: Include bounded url.path attribute (never used as span name)
+          description: >-
+            Include the url.path attribute (never used as span name), cut at 512
+            bytes or at max_attribute_bytes, whichever is smaller.
         compression:
           type: string
           pattern: '^\s*([Nn][Oo][Nn][Ee]|[Gg][Zz][Ii][Pp])\s*$'
@@ -26637,6 +26761,9 @@ components:
                   nonblank exact issuer (the replay realm) and
                   dpop_replay_scope, because an accepted proof must be made
                   single-use against a declared replay authority. The access
+                  token must carry a sub or client_id claim that is a
+                  nonblank string, whatever consumer_identity_claim says; a
+                  token with neither is refused with 401. The access
                   token is accepted under either the DPoP (RFC 9449 7.1) or
                   Bearer authorization scheme, and the DPoP scheme is matched
                   only against providers that set this flag. Validated proof
@@ -28136,7 +28263,7 @@ components:
           pattern: '^\s*(?:[A-Za-z][A-Za-z0-9-]*|(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))+)(?:;[A-Za-z0-9-]+)*\s*$'
           not:
             pattern: '^\s*1\.1\s*$'
-          description: "Required in both bind modes. Exactly one value from the authenticated entry (the uniquely selected search entry, or a base-scope read of the directly bound DN) becomes the authenticated identity, Consumer mapping key, custom group-filter {username}, and default memberUid value (for example uid or sAMAccountName). Choose the authoritative attribute whose value username-based groups store; mismatches fail closed and never fall back to the presented login. Attribute-name matching is LDAP case-insensitive. The value must be an RFC 4512 attribute description (a name or numeric OID with optional ;options); 1.1 is refused."
+          description: "Required in both bind modes. Exactly one value from the authenticated entry (the uniquely selected search entry, or a base-scope read of the directly bound DN) becomes the authenticated identity, custom group-filter {username}, and default memberUid value (for example uid or sAMAccountName). Choose the authoritative attribute whose value username-based groups store; mismatches fail closed and never fall back to the presented login. Attribute-name matching is LDAP case-insensitive. The value must be an RFC 4512 attribute description (a name or numeric OID with optional ;options); 1.1 is refused."
         service_account_dn:
           type: string
           minLength: 1
@@ -30462,6 +30589,10 @@ components:
                       sides carry a `/`. An empty string strips nothing and
                       prepends `uri` (the Gateway API root `PathPrefix: /`
                       case); omit the field for whole-path replacement. A
+                      request path that does not start with it (ignoring ASCII
+                      case) is also replaced as a whole by `uri`, so the value
+                      should equal `match.uri.prefix` or be a prefix of it;
+                      this is not checked at load. A
                       `match_prefix` with no `uri` is inert and dropped.
                       Normally set by the VirtualService or Gateway API
                       translator, not hand-authored.
@@ -30520,7 +30651,9 @@ components:
                       `rewrite.match_prefix` (no separator is synthesized at a
                       boundary that had none). An empty string strips nothing
                       and prepends `uri`; omit the field for whole-path
-                      replacement. Normally emitted by the VirtualService or
+                      replacement. A request path that does not start with it
+                      is replaced as a whole, as for `rewrite.match_prefix`.
+                      Normally emitted by the VirtualService or
                       Gateway API translator.
                   authority:
                     type: [string, "null"]
@@ -32657,7 +32790,13 @@ components:
           items:
             type: string
           default: [result]
-          description: JSON object-key path to the decision value in OPA's response.
+          description: >-
+            JSON object-key path to the decision value in OPA's response. OPA
+            returns the value found at policy_path in `result`, so keep the
+            default when policy_path names the decision rule itself
+            (ferrum/authz/allow) and use [result, allow] when it names the
+            package (ferrum/authz). A path that finds nothing denies the
+            request.
         include_method:
           type: boolean
           default: true
@@ -35070,10 +35209,12 @@ components:
                   cookies are cookie names and apply to cookies rules. An
                   exclusion that does not fit the rule's target, or one that
                   names no field (an empty object, or only null or empty
-                  lists), is rejected. Query pairs are split on & only and
-                  cookies on ; only, so a backend that also splits on ; (query)
-                  or , (cookie) can read an excluded pair's value as a further
-                  field the excluding rule does not inspect.
+                  lists), is rejected. A query pair is also split at each
+                  unencoded ; and every part is inspected under its own name, so
+                  send a literal ; inside an excluded value as %3B. Cookies are
+                  split on ; only, so a backend that also splits them on , can
+                  read an excluded cookie's value as a further cookie the
+                  excluding rule does not inspect.
                 properties:
                   query_params:
                     type: [array, "null"]
@@ -35421,7 +35562,12 @@ components:
             `header_values`/`request_headers`, and required non-empty `path`
             only for `body_json_path`. Aliases `request_headers`,
             `request_query`, `request_path`, `request_url`, `request_method`,
-            and `request_body` match runtime parsing.
+            and `request_body` match runtime parsing. `response_headers` is
+            matched against one `name: value` text per header (lowercase name,
+            colon, one space), so an `equals` pattern and an anchored `regex`
+            or `fp_filters` entry must include the name, for example
+            `server: nginx/1.18.0`. Repeated `set-cookie` values are joined
+            with a line break and those of any other header with `, `.
           oneOf:
             - type: string
               enum:
@@ -35473,6 +35619,12 @@ components:
                   minLength: 1
                   description: >-
                     Required dotted JSON path for body_json_path targets.
+                    Segments are separated by `.`; a number selects an array
+                    element (from 0) and every other segment is an exact member
+                    name, for example `messages.0.content`. `$`, `*`, brackets,
+                    and escaped dots have no special meaning. A path that
+                    selects an array or object is matched against its compact
+                    JSON.
             - type: object
               additionalProperties: false
               required: [type]
@@ -37524,8 +37676,13 @@ components:
         forwarded under the ordinary request-body limits and no load test
         starts. Known limitation: an undeclared-length (chunked, or H2/H3
         without Content-Length) trigger body above 10 MiB is refused with 413,
-        since the ceiling also bounds collection. Fan-out peers acknowledge an admitted trigger with 204
-        plus X-Loadtesting-Ack echoing the controller's X-Loadtesting-Run-Id;
+        since the ceiling also bounds collection. A client trigger that arrives
+        while a test is running starts nothing and is forwarded normally.
+        Fan-out peers answer a trigger with 204
+        plus X-Loadtesting-Ack echoing the controller's X-Loadtesting-Run-Id,
+        also when a running test makes them ignore it (only a warning in the
+        peer's log tells the two apart), or with 503 when a client or request
+        body limit refuses it;
         a request carrying X-Loadtesting-Fanout whose key fails is refused
         with 403 before backend dispatch.
       required:
@@ -38109,7 +38266,7 @@ components:
         byte-identical, escaped-equivalent, or nested inside `trailers` — so a
         document whose terminal outcome depends on which parser reads it is
         refused instead of resolved.
-        gRPC-Web terminate is rejected with 500. Streaming and compression
+        gRPC-Web terminate fails with grpc-status 13. Streaming and compression
         contract shapes fail closed. Malformed or oversized function output
         fails closed without reflecting untrusted bodies. The validated
         framed response enters the shared response-body policy lifecycle, so
@@ -38597,7 +38754,13 @@ components:
         `operations`). The plugin attaches to HTTP and WebSocket proxies so
         WebSocket upgrade handshakes are refused before uninspectable
         GraphQL-over-WebSocket frames can be admitted; it does not inspect
-        post-upgrade frames. gRPC, TCP, and UDP are unsupported. Rate-limit
+        post-upgrade frames. gRPC, TCP, and UDP are unsupported. A disallowed
+        introspection query is refused with 403, and an exceeded `max_depth`,
+        `max_complexity`, or `max_aliases` with 400. A quota 429 carries
+        x-graphql-ratelimit-limit (the exhausted entry's max_requests) and
+        x-graphql-ratelimit-remaining (0); the state-capacity 429 (a previously
+        unseen caller key while the local map is full) and the 503 of a
+        fail_closed Redis outage carry neither. Rate-limit
         counter storage supports only local memory and Redis; database-backed
         counters are intentionally unsupported. When `sync_mode` is `redis`,
         `redis_url` is required. Explicit Redis fields are validated even in
@@ -39425,7 +39588,7 @@ components:
             always_capture_on_guardrail:
               type: [boolean, "null"]
               default: true
-              description: "Override a losing sampling roll for a fired guardrail. A non-empty ai_tool_governor.decision other than allow (deny, dry_run, require_approval, or redact_args) fires this override on request, buffered-response, and terminal-stream paths; ordinary allow does not. Exported guardrails include bounded ai_tool_governor.enabled, mode, decision, tool_names, risk, policy_ids, approval_id, and redacted_tools fields. The governor's ai_tool_governor.arguments_hashes (an unkeyed SHA-256 of each call's arguments, an offline guessing oracle) is never exported; mcp.calls[].arguments_hash is the keyed equivalent."
+              description: "Override a losing sampling roll for a fired guardrail. A non-empty ai_tool_governor.decision other than allow (for example deny, approved, or dry_run) fires this override on request, buffered-response, and terminal-stream paths; ordinary allow does not. Exported guardrails include bounded ai_tool_governor.enabled, mode, decision, tool_names, risk, policy_ids, approval_id, and redacted_tools fields. The governor's ai_tool_governor.arguments_hashes (an unkeyed SHA-256 of each call's arguments, an offline guessing oracle) is never exported; mcp.calls[].arguments_hash is the keyed equivalent."
             always_capture_on_error:
               type: [boolean, "null"]
               default: true
@@ -40043,8 +40206,7 @@ components:
               format: uint
               minimum: 1
               maximum: 1048576
-              default: 4096
-              description: "Hard aggregate cap for the current window's input and retained raw/frame/reassembled state. Coalesced chunks are expanded event-by-event: only one complete event's bytes are taken at a time and a ready window is inspected and released before more events are absorbed, so transport batching never changes a clean completion's disposition. Only an event that cannot fit with nothing else retained is uninspectable (fails closed under on_error=reject, forwarded under warn/allow). The start of an event kept after a fail-open hold timeout forwarded it (see on_hold_timeout) counts toward the cap together with the rest of that event; when the two do not fit together, the rest of that event is uninspectable."
+              description: "NO static default is advertised because the effective default is CONDITIONAL on window: 65536 for sentence, paragraph and tokens, and 4096 for bytes, where this cap alone closes a window. Hard aggregate cap for the current window's input and retained raw/frame/reassembled state. Coalesced chunks are expanded event-by-event: only one complete event's bytes are taken at a time and a ready window is inspected and released before more events are absorbed, so transport batching never changes a clean completion's disposition. Only an event that cannot fit with nothing else retained is uninspectable (fails closed under on_error=reject, forwarded under warn/allow). One event counts up to three times at its full length (held raw bytes with enforcement=block, parsed frame, reassembled text), so with enforcement=block it can have at most a third of what the retained overlap leaves of this value (about 21 KiB with 65536, 1280 to 1365 bytes with 4096). An OpenAI Responses API stream closes with an event that repeats the whole answer; when it can be larger, set at least three times the largest expected event plus overlap_bytes. Windows other than bytes hold text without a boundary until the cap is reached. Each inspected stream can retain up to this many counted bytes. Set 4096 to restore the default that every window had in earlier releases. The start of an event kept after a fail-open hold timeout forwarded it (see on_hold_timeout) counts toward the cap together with the rest of that event; when the two do not fit together, the rest of that event is uninspectable."
             overlap_bytes:
               type: integer
               format: uint
@@ -40537,14 +40699,16 @@ components:
         path, the effective outbound query, and every non-credential request
         header; credential header values are digested, never embedded).
         Only transport/hop-by-hop framing fields Ferrum provably regenerates for
-        the backend hop are excluded from that binding (Host/authority is bound
-        separately); tracing and correlation headers such as traceparent,
-        tracestate, b3, X-B3-*, X-Request-Id and X-Correlation-Id ARE bound,
-        because a client-supplied value can be preserved and reaches the origin.
-        The one exception is a correlation_id header whose live value private
-        request provenance records as generated by the gateway on this request
-        (the rule response_caching applies), plus the x-ratelimit-* values the
-        owning rate_limiting instance staged; both change on every request.
+        the backend hop, Content-Length, and Content-Encoding are excluded from
+        that binding (Host/authority is bound separately); tracing and
+        correlation headers such as traceparent, tracestate, b3, X-B3-*,
+        X-Request-Id and X-Correlation-Id ARE bound, because a client-supplied
+        value can be preserved and reaches the origin.
+        The exceptions are values the gateway itself created for this request, as
+        private request provenance records (the rule response_caching applies): a
+        generated correlation_id header, the traceparent the gateway trace owner
+        minted, and the x-ratelimit-* values the owning rate_limiting instance
+        staged.
         A conservative miss is preferred over an unbound dimension.
         Lookup runs at priority 4057 in the final-request-body hook, not
         before_proxy, so the partition and the prompt digest describe the fully
@@ -40675,7 +40839,7 @@ components:
           type: string
           pattern: '^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*(?:[cC][aA][lL][lL][eE][rR]_[aA][dD][dD][rR][eE][sS][sS]|[cC][aA][lL][lL][eE][rR]-[aA][dD][dD][rR][eE][sS][sS]|[sS][hH][aA][rR][eE][dD])[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*(?![\s\S])'
           default: "caller_address"
-          description: "How anonymous callers (no gateway identity, no credential header, no peer SPIFFE identity) are partitioned. caller_address (default) binds the gateway-resolved canonical peer address, which the origin observes through Ferrum's regenerated X-Forwarded-For; a request whose canonical address cannot be parsed is refused rather than keyed incompletely. shared is an explicit operator attestation that the origin does not vary its result by caller address on this route — only set it when that is known-safe, because it re-opens cross-caller replay for address-sensitive origins. It applies to anonymous callers only: an authenticated caller always binds its canonical peer address, because the backend receives Ferrum's regenerated forwarding identity for that caller too and may vary policy or content by it."
+          description: "How anonymous callers (no gateway identity, no credential header, no peer SPIFFE identity) are partitioned. caller_address (default) binds the gateway-resolved canonical peer address, which the origin observes through Ferrum's regenerated X-Forwarded-For; a request whose canonical address cannot be parsed bypasses the cache rather than being keyed incompletely. shared is an explicit operator attestation that the origin does not vary its result by caller address on this route — only set it when that is known-safe, because it re-opens cross-caller replay for address-sensitive origins. It applies to anonymous callers only: an authenticated caller always binds its canonical peer address, because the backend receives Ferrum's regenerated forwarding identity for that caller too and may vary policy or content by it."
         cache_multimodal:
           type: string
           pattern: '^[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*(?:[rR][eE][jJ][eE][cC][tT]|[eE][xX][aA][cC][tT]_[oO][nN][lL][yY]|[eE][xX][aA][cC][tT]-[oO][nN][lL][yY]|[iI][nN][cC][lL][uU][dD][eE]_[fF][iI][nN][gG][eE][rR][pP][rR][iI][nN][tT][sS]|[iI][nN][cC][lL][uU][dD][eE]-[fF][iI][nN][gG][eE][rR][pP][rR][iI][nN][tT][sS])[\t-\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]*(?![\s\S])'
@@ -41105,7 +41269,7 @@ components:
     AiRateLimiterConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_rate_limiter — HTTP-only token-aware rate limiting for LLM APIs. Native gRPC is unsupported (not registered for the Grpc protocol view): protobuf message frames have no supported usage schema, so an attachment there would never charge the budget. Framed gRPC-Web bodies are likewise never classified as JSON AI traffic and are never charged as zero usage. Pre-dispatch prompt estimates walk the request JSON once, counting billable string values, visited object member names (including tool/function schema property names), and JSON scalar literals at serialized width so a present recognized field cannot suppress unknown billed text; exclusions are path/context aware (unsigned numeric output caps only at the exact paths also read for completion-budget reservation — negative/fractional values count fail-closed; multimodal URL/base64/file leaves only inside matching provider content-part family and part type — member names and unrelated textual siblings still count; wrong-family/malformed parts and ordinary strings including data: URLs in instructions/schemas always count). The estimate weights each character by its UTF-8 width (ASCII at chars/4 as before; two-byte scalars such as Cyrillic or Greek at two per token; CJK, kana, Hangul, Indic, and emoji at one token each) and adds media_token_estimate per recognized image/audio/file part; it is a reservation heuristic, not provider tokenizer parity. Only identified AI calls (or POST bodies it cannot inspect) consult the budget: GETs, framed gRPC-Web, and parsed non-LLM JSON are never refused or counted. Every POST is classified from its bytes whatever its Content-Type label: an encoded body under a label that does not declare JSON is decoded by the shared representation gate and classified at the final request-body stage (a coding the gate cannot decode is refused with 400), and a body that may be a JSON document but cannot be read as UTF-8 JSON, or that declares a charset other than UTF-8, is an uninspectable AI candidate. A body a request transform turns into an AI call is re-classified and admitted at the final request-body stage. Budget refusals (429) carry Retry-After. A request whose own reservation estimate exceeds the effective token ceiling can never be admitted and is refused with a non-retryable 400 without Retry-After. Supports centralized Redis-backed mode for cross-instance token budget coordination. Counter storage supports only local memory and Redis; database-backed counters are intentionally unsupported. When Redis is unavailable at terminal reconciliation, actual usage is charged locally within the existing identity cap and the reservation lifecycle is finalized, including zero-token reservations and committed streams. Successful fallback sets instance-scoped ai_ratelimit_locally_accounted=true. Local usage is not replayed to Redis. Process counters ferrum_ai_rate_limit_local_accounting_tokens_total and ferrum_ai_rate_limit_unaccounted_tokens_total expose fallback charges and capacity-limited accounting gaps. Admission remains fail closed; buffered/federated successful responses still receive 503 and committed streams retain their response."
+      description: "Plugin: ai_rate_limiter — HTTP-only token-aware rate limiting for LLM APIs. Native gRPC is unsupported (not registered for the Grpc protocol view): protobuf message frames have no supported usage schema, so an attachment there would never charge the budget. Framed gRPC-Web bodies are likewise never classified as JSON AI traffic and are never charged as zero usage. Pre-dispatch prompt estimates walk the request JSON once, counting billable string values, visited object member names (including tool/function schema property names), and JSON scalar literals at serialized width so a present recognized field cannot suppress unknown billed text; exclusions are path/context aware (unsigned numeric output caps only at the exact paths also read for completion-budget reservation — negative/fractional values count fail-closed; multimodal URL/base64/file leaves only inside matching provider content-part family and part type, tool results included, and in Ollama images lists — member names and unrelated textual siblings still count; wrong-family/malformed parts and ordinary strings including data: URLs in instructions/schemas always count). The estimate weights each character by its UTF-8 width (ASCII at chars/4 as before; two-byte scalars such as Cyrillic or Greek at two per token; CJK, kana, Hangul, Indic, and emoji at one token each) and adds media_token_estimate per recognized image/audio/file part; it is a reservation heuristic, not provider tokenizer parity. Only identified AI calls (or POST bodies it cannot inspect) consult the budget: GETs, framed gRPC-Web, and parsed non-LLM JSON are never refused or counted. Every POST is classified from its bytes whatever its Content-Type label: an encoded body under a label that does not declare JSON is decoded by the shared representation gate and classified at the final request-body stage (a coding the gate cannot decode is refused with 400), and a body that may be a JSON document but cannot be read as UTF-8 JSON, or that declares a charset other than UTF-8, is an uninspectable AI candidate. A body a request transform turns into an AI call is re-classified and admitted at the final request-body stage. Budget refusals (429) carry Retry-After. A request whose own reservation estimate exceeds the effective token ceiling can never be admitted and is refused with a non-retryable 400 without Retry-After. Supports centralized Redis-backed mode for cross-instance token budget coordination. Counter storage supports only local memory and Redis; database-backed counters are intentionally unsupported. When Redis is unavailable at terminal reconciliation, actual usage is charged locally within the existing identity cap and the reservation lifecycle is finalized, including zero-token reservations and committed streams. Successful fallback sets instance-scoped ai_ratelimit_locally_accounted=true. Local usage is not replayed to Redis. Process counters ferrum_ai_rate_limit_local_accounting_tokens_total and ferrum_ai_rate_limit_unaccounted_tokens_total expose fallback charges and capacity-limited accounting gaps. Admission remains fail closed; buffered successful responses still receive 503, while committed streams and ai_federation responses retain their response."
       required: [token_limit]
       allOf:
         - if:
@@ -41247,10 +41411,11 @@ components:
           maximum: 1000000
           default: 0
           description: >-
-            Tokens pre-reserved for each recognized image, audio, or file
-            content part (the parts whose binary payload the prompt estimate
-            excludes). 0 reserves nothing for media; reconciliation still
-            charges the provider-reported usage.
+            Tokens pre-reserved for each recognized image, audio, video, or
+            file item (the items whose binary payload the prompt estimate
+            excludes, and items that name a stored file). A bare base64 payload
+            shorter than 48 characters counts as text instead. 0 reserves nothing
+            for media; reconciliation still charges the provider-reported usage.
         sync_mode:
           type: string
           pattern: "^([lL][oO][cC][aA][lL]|[rR][eE][dD][iI][sS])$"
@@ -41727,7 +41892,7 @@ components:
 
     AiToolGovernorConfig:
       type: object
-      description: "Plugin: ai_tool_governor — Deterministic allow/deny/approval policy for AI tool/function calls. Inspects request tool definitions across every provider shape (OpenAI tools[].function.name / functions[].name, Anthropic tools[].name, Google tools[].functionDeclarations[].name, Bedrock toolConfig.tools[].toolSpec.name), buffered response tool calls (OpenAI choices[].message.tool_calls[] and legacy function_call, OpenAI Responses output[] function_call items, Anthropic content[] tool_use blocks, Google candidates[].content.parts[].functionCall, Cohere v2 message.tool_calls[], Bedrock Converse output.message.content[].toolUse), streaming SSE tool-call deltas in the OpenAI Chat Completions, OpenAI Responses (response.output_item.added / response.function_call_arguments.delta, with every .done / response.completed restatement required to match the accumulated call exactly), Anthropic (content_block_start / input_json_delta), Cohere v2 (tool-call-start / tool-call-delta), and Google shapes (held until complete and cleared by policy/approval, then released — or the stream is cut with an SSE error event, never leaking the held call), and optionally MCP tools/call and A2A JSON-RPC methods. A payload carrying a tool-call marker this plugin cannot read is ungovernable and fails closed in enforce mode by default (see unknown_shape_action). Complements ai_semantic_firewall (which catches intent): every decision here is a deterministic function of names, arguments, JSON Schema, regexes, identity, and an optional approval webhook. In enforce mode, governed bodies the plugin cannot inspect fail closed: Content-Encoding'd, oversized (>4 MiB), non-UTF-8, or unparseable JSON request bodies, and ones whose Content-Type declares a charset other than UTF-8, are rejected when request inspection is enabled; the request Content-Type does not narrow the scope, so a POST body under any other label (native gRPC excepted) is governed like declared JSON when it may be a JSON document, and an encoded one is decoded by the shared representation gate first; oversized JSON responses are rejected, a JSON response that is well-formed but beyond the inspection parser's nesting/numeric limits is rejected (malformed JSON is still forwarded), an SSE event that is not valid UTF-8 or carries such JSON cuts the stream, and streaming holds past the 4 MiB cap cut the stream. Configuration is strict: unknown root, inspect, tool-policy, blocked-pattern, approval, response, and observability properties are rejected (with path-qualified diagnostics). The free-form `tools` name map and arbitrary per-tool `json_schema` document remain open. Does not execute tools or replace mcp_gateway/A2A routing. HTTP-family only."
+      description: "Plugin: ai_tool_governor — Deterministic allow/deny/approval policy for AI tool/function calls. Inspects request tool definitions across every provider shape (among them OpenAI tools[].function.name / functions[].name, Anthropic tools[].name, Google tools[].functionDeclarations[].name, Bedrock toolConfig.tools[].toolSpec.name), buffered response tool calls (OpenAI choices[].message.tool_calls[] and legacy function_call, OpenAI Responses output[] function_call items, Anthropic content[] tool_use blocks, Google candidates[].content.parts[].functionCall, Cohere v2 and Ollama message.tool_calls[], Bedrock Converse output.message.content[].toolUse), streaming SSE tool-call deltas in the OpenAI Chat Completions, OpenAI Responses (response.output_item.added / response.function_call_arguments.delta, with every .done / response.completed restatement required to match the accumulated call exactly), Anthropic (content_block_start / input_json_delta), Cohere v2 (tool-call-start / tool-call-delta), and Google shapes (held until complete and cleared by policy/approval, then released — or the stream is cut, by default with an SSE error event, never leaking the held call), and optionally MCP tools/call and A2A JSON-RPC methods. A stream of JSON records (newline-delimited JSON) and a JSON array of frames (Gemini) are governed by either response surface. A Bedrock binary event stream (application/vnd.amazon.eventstream) is never read: with streaming_response_tool_calls off (the default) it passes uninspected, and with it on, enforce mode refuses a 2xx one with 502. A payload carrying a tool-call marker this plugin cannot read is ungovernable and fails closed in enforce mode by default (see unknown_shape_action). Complements ai_semantic_firewall (which catches intent): every decision here is a deterministic function of names, arguments, JSON Schema, regexes, identity, and an optional approval webhook. In enforce mode, governed bodies the plugin cannot inspect fail closed: Content-Encoding'd, oversized (>4 MiB), non-UTF-8, or unparseable JSON request bodies, and ones whose Content-Type declares a charset other than UTF-8, are rejected when request inspection is enabled; the request Content-Type does not narrow the scope, so a POST body under any other label (native gRPC excepted) is governed like declared JSON when it may be a JSON document, and an encoded one is decoded by the shared representation gate first; oversized JSON responses are rejected, a JSON response that is well-formed but beyond the inspection parser's nesting/numeric limits is rejected (malformed JSON is still forwarded), an SSE event that is not valid UTF-8 or carries such JSON cuts the stream, and streaming holds past the 4 MiB cap cut the stream. Configuration is strict: unknown root, inspect, tool-policy, blocked-pattern, approval, response, and observability properties are rejected (with path-qualified diagnostics). The free-form `tools` name map and arbitrary per-tool `json_schema` document remain open. Does not execute tools or replace mcp_gateway/A2A routing. HTTP-family only."
       properties:
         enabled:
           type: boolean
@@ -41955,7 +42120,7 @@ components:
             streaming_response_tool_calls:
               type: boolean
               default: false
-              description: "Govern OpenAI SSE tool-call deltas. Held tool-call frames are released only after policy/approval clears the call; a block cuts the stream with a terminal SSE error event. Duplicate choice/tool indexes, empty-string or non-string IDs, conflicting IDs, or an ID introduced after an untagged fragment are ungovernable and fail closed in enforce mode. JSON null for tool_calls[].id is treated as omitted (same as a missing field). At most 64 concrete tool calls are governed per SSE batch. In streaming, a redact_args match fails closed (denies) since mid-stream surgical redaction of split-JSON arguments is out of scope."
+              description: "Govern SSE tool-call deltas in the OpenAI Chat Completions, OpenAI Responses, Anthropic, Cohere v2, and Google shapes. Held tool-call frames are released only after policy/approval clears the call; a block cuts the stream, by default with a terminal SSE error event (response.streaming_deny_event). Duplicate choice/tool indexes, empty-string or non-string IDs, conflicting IDs, or an ID introduced after an untagged fragment are ungovernable and fail closed in enforce mode. JSON null for tool_calls[].id is treated as omitted (same as a missing field). At most 64 concrete tool calls are governed per SSE batch. In streaming, a redact_args match fails closed (denies) since mid-stream surgical redaction of split-JSON arguments is out of scope."
             mcp_tool_calls:
               type: boolean
               default: false
@@ -41992,7 +42157,7 @@ components:
               action:
                 type: string
                 enum: [allow, deny, redact_args, require_approval, dry_run]
-                description: "allow forwards; deny blocks; redact_args replaces blocked_arg_patterns matches with redaction_placeholder (buffered path); require_approval calls the approval webhook; dry_run forwards and records ai_tool_governor.decision=dry_run distinctly from a real allow. At most 64 concrete tool calls are governed per request/response/SSE batch regardless of action."
+                description: "allow forwards; deny blocks; redact_args replaces blocked_arg_patterns matches with redaction_placeholder (buffered path); require_approval calls the approval webhook for a concrete call and refuses a request tool definition like deny; dry_run forwards and records ai_tool_governor.decision=dry_run distinctly from a real allow. At most 64 concrete tool calls are governed per request/response/SSE batch regardless of action."
               risk:
                 type: string
                 enum: [low, medium, high, critical]
@@ -42148,7 +42313,7 @@ components:
     AiFederationConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_federation — HTTP-family OpenAI Chat Completions gateway. Dispatches from the finalized-request-egress phase after request-body transforms and the complete final request-policy hook pass, so priority_override cannot move provider I/O ahead of WAF/OpenAPI/body/size policy. Translates final request bodies to provider-native JSON with a 64 MiB serialization cap and normalizes bounded, non-streaming responses back to OpenAI format. Native gRPC is not supported or advertised. Provider and OAuth redirects are never followed. Configuration is strict: unknown root, provider, and circuit fields are rejected. Streaming Chat Completions (`stream: true`) are served by a separate non-buffering path that is OFF by default: with the root `streaming` block enabled, before_proxy commits exactly ONE provider before any downstream-visible byte and rewrites the routing decision through route_override_* so the ordinary dispatch path relays provider SSE incrementally. Provider fallback for a stream happens only during that pre-commit selection (open circuit, ineligible provider, unusable endpoint); after the commit no second provider is ever spliced into the same logical stream, and a post-commit failure truncates with one gateway-authored terminal SSE `error` event. Streaming eligibility is narrow: only providers whose native streaming wire format already is the OpenAI Chat Completions SSE contract (openai, mistral, xai, deepseek, meta_llama, hugging_face, azure_openai) with a static header credential. anthropic, google_gemini, google_vertex, aws_bedrock, and cohere, and any provider using AWS SigV4 or Google OAuth2, fail closed with a field-specific 501 — use ai_stream_router for Anthropic/Gemini streaming translation. With `streaming.enabled` the plugin declares a backend-boundary header policy plus request header/destination mutation, so it can no longer be composed with request_deduplication or response_caching on the same proxy. A claimed stream consumes one `max_concurrent_requests` permit and one real provider-circuit admission for the whole life of the response, and both are released exactly once on completion, client disconnect, downstream policy cut, backend error, or cancellation; a 2xx stream is scored a circuit success only after a valid terminal `data: [DONE]`. The selected provider's `multimodal_mode` is applied to a streamed request exactly as to a buffered one: a reject-mode provider declines the request during pre-commit selection and the next matching provider is considered, a text_only_with_warning provider has the non-text content parts removed from the provider-visible body, and the finalized body is re-checked before egress so a later transform cannot reintroduce content the committed provider forbids. The provider-visible top-level `model` is rewritten to the value `model_mapping` / `default_model` resolved, and the committed provider's `connect_timeout_seconds` / `read_timeout_seconds` become the streaming route's dispatch budgets instead of the matched proxy's. Provider response headers on a claimed stream are reduced to the same bounded safe allowlist the buffered path publishes plus a gateway-authored `Content-Type: text/event-stream` — provider cookies, redirects, auth challenges, validators/digests, and unknown metadata never reach the client. Streaming is disabled by default and `stream: true` then returns 501 as before. Priority fallback is allowed for configured statuses and proven pre-wire transport failures; a completed 2xx that cannot be normalized is TERMINAL and returns 502 (response_normalization_failed) without calling another provider, because that generation has already been performed. Ambiguous POST outcomes are not replayed by default. Fails closed by default when a JSON POST cannot be inspected, lacks a string `model`, or has no matching provider. Outbound calls use the shared PluginHttpClient and global TLS settings (FERRUM_TLS_CA_BUNDLE_PATH, FERRUM_TLS_NO_VERIFY); per-proxy backend TLS overrides do not apply. On the buffered path a provider non-2xx response body is never relayed: the client receives a fixed OpenAI-shaped envelope (`error.type`/`error.code` `upstream_error`, message naming only the status) plus the bounded safe provider headers, so provider error codes such as context_length_exceeded do not reach the client (a claimed stream relays the provider's own error envelope instead). Translating providers (anthropic, google_gemini, google_vertex, aws_bedrock) map messages, max_tokens/max_completion_tokens, temperature, top_p, stop, tools, and tool_choice; google_gemini/google_vertex additionally map response_format json_object/json_schema (responseMimeType application/json plus responseJsonSchema; a json_schema needs a schema object, and a strict one may only use the Gemini-enforced keyword subset listed in docs/plugins.md), n > 1 (candidateCount), seed, and non-zero presence/frequency penalties, and anthropic maps parallel_tool_calls false. Any other semantic control that a translating provider cannot represent (response_format JSON modes, n > 1, seed, or non-zero penalties on anthropic/aws_bedrock; parallel_tool_calls false on google_*/aws_bedrock; logprobs true, top_logprobs, a non-empty logit_bias, tools[].function.strict true, reasoning_effort, reasoning, verbosity, audio, prediction, web_search_options, legacy functions/function_call, or non-text modalities on all three) is refused before provider I/O; the next matching provider is tried and otherwise the request fails 400 provider_translation_failed. Gemini/Vertex function-call thought signatures are exported on the tool call as `extra_content.google.thought_signature` (Google's OpenAI-compatibility convention, at most 64 KiB) and restored on the native functionCall part when the client sends that assistant message back."
+      description: "Plugin: ai_federation — HTTP-family OpenAI Chat Completions gateway. Dispatches from the finalized-request-egress phase after request-body transforms and the complete final request-policy hook pass, so priority_override cannot move provider I/O ahead of WAF/OpenAPI/body/size policy. Translates final request bodies to provider-native JSON with a 64 MiB serialization cap and normalizes bounded, non-streaming responses back to OpenAI format. Native gRPC is not supported or advertised. Provider and OAuth redirects are never followed. Configuration is strict: unknown root, provider, and circuit fields are rejected. Streaming Chat Completions (`stream: true`) are served by a separate non-buffering path that is OFF by default: with the root `streaming` block enabled, before_proxy commits exactly ONE provider before any downstream-visible byte and rewrites the routing decision through route_override_* so the ordinary dispatch path relays provider SSE incrementally. Provider fallback for a stream happens only during that pre-commit selection (open circuit, ineligible provider, unusable endpoint); after the commit no second provider is ever spliced into the same logical stream, and a post-commit failure truncates, with one gateway-authored terminal SSE `error` event when the plugin's stream guard finds the fault. Streaming eligibility is narrow: only providers whose native streaming wire format already is the OpenAI Chat Completions SSE contract (openai, mistral, xai, deepseek, meta_llama, hugging_face, azure_openai) with a static header credential. anthropic, google_gemini, google_vertex, aws_bedrock, and cohere, and any provider using AWS SigV4 or Google OAuth2, fail closed with a field-specific 501 — use ai_stream_router for Anthropic/Gemini streaming translation. A 400 takes precedence over that 501: invalid_request when no matching provider accepts the request's shapes, and provider_translation_failed when a provider that can stream was tried and refused the request. When no provider was called and one that would accept the request, and for a stream can stream, was skipped for its open circuit, the answer is 503 provider_circuit_open instead of the refusal of another provider, for buffered requests too. With `streaming.enabled` the plugin declares a backend-boundary header policy plus request header/destination mutation, so it can no longer be composed with request_deduplication or response_caching on the same proxy. A claimed stream consumes one `max_concurrent_requests` permit and one real provider-circuit admission for the whole life of the response, and both are released exactly once on completion, client disconnect, downstream policy cut, backend error, or cancellation; a 2xx stream is scored a circuit success only after a valid terminal `data: [DONE]`. The selected provider's `multimodal_mode` is applied to a streamed request exactly as to a buffered one: a reject-mode provider declines the request during pre-commit selection and the next matching provider is considered, a text_only_with_warning provider has the non-text content parts removed from the provider-visible body, and the finalized body is re-checked before egress so a later transform cannot reintroduce content the committed provider forbids. The provider-visible top-level `model` is rewritten to the value `model_mapping` / `default_model` resolved, and the committed provider's `connect_timeout_seconds` / `read_timeout_seconds` become the streaming route's dispatch budgets instead of the matched proxy's. Provider response headers on a claimed stream are reduced to the same bounded safe allowlist the buffered path publishes plus a gateway-authored `Content-Type: text/event-stream` — provider cookies, redirects, auth challenges, validators/digests, and unknown metadata never reach the client. Streaming is disabled by default and `stream: true` then returns 501 as before. Priority fallback is allowed for configured statuses and proven pre-wire transport failures; a completed 2xx that cannot be normalized is TERMINAL and returns 502 (response_normalization_failed) without calling another provider, because that generation has already been performed. Ambiguous POST outcomes are not replayed by default. Fails closed by default when a JSON POST cannot be inspected, lacks a string `model`, or has no matching provider. Outbound calls use the shared PluginHttpClient and global TLS settings (FERRUM_TLS_CA_BUNDLE_PATH, FERRUM_TLS_NO_VERIFY); per-proxy backend TLS overrides do not apply. On the buffered path a provider non-2xx response body is never relayed: the client receives a fixed OpenAI-shaped envelope (`error.type`/`error.code` `upstream_error`, message naming only the status) plus the bounded safe provider headers, so provider error codes such as context_length_exceeded do not reach the client (a claimed stream relays the provider's own error envelope instead). Translating providers (anthropic, google_gemini, google_vertex, aws_bedrock) map messages, max_tokens/max_completion_tokens, temperature, top_p, stop, tools, and tool_choice; google_gemini/google_vertex additionally map response_format json_object/json_schema (responseMimeType application/json plus responseJsonSchema; a json_schema needs a schema object, and a strict one may only use the Gemini-enforced keyword subset listed in docs/plugins.md), n > 1 (candidateCount), seed, and non-zero presence/frequency penalties, and anthropic maps parallel_tool_calls false. The controls that a translating provider cannot represent (response_format JSON modes, n > 1, seed, or non-zero penalties on anthropic/aws_bedrock; parallel_tool_calls false on google_*/aws_bedrock; logprobs true, top_logprobs, a non-empty logit_bias, tools[].function.strict true, reasoning_effort, reasoning, verbosity, audio, web_search_options, legacy functions/function_call, or non-text modalities on all three; not a value that cannot change the answer, such as verbosity medium, an empty functions list, function_call none, or strict true with tool_choice none) are refused before provider I/O; with fallback_enabled the next matching provider is tried, and when no provider was called the request fails 400 provider_translation_failed, or 503 as described above. Gemini/Vertex function-call thought signatures are exported on the tool call as `extra_content.google.thought_signature` (Google's OpenAI-compatibility convention, at most 64 KiB) and restored on the native functionCall part when the client sends that assistant message back."
       required: [providers]
       properties:
         providers:
@@ -42192,7 +42357,7 @@ components:
                 type: integer
                 minimum: 1
                 maximum: 1000
-                description: "Optional weighted-selection share. When any provider in the leading equal-`priority` group of a request's matching providers sets `weight`, the FIRST attempt is chosen at random in proportion to the weights (an unset weight counts as 1; a provider whose circuit cannot currently admit, whose multimodal_mode refuses the request's content parts, or on the streaming path a streaming-ineligible provider, gets no share); the remaining attempts keep the deterministic priority/configuration order. A random value is drawn only when at least two providers of the group can take the first attempt. Applies to buffered and streaming selection alike. When no provider sets `weight`, selection is fully deterministic."
+                description: "Optional weighted-selection share. When any provider in the leading equal-`priority` group of a request's matching providers sets `weight`, the FIRST attempt is chosen at random in proportion to the weights (an unset weight counts as 1; a provider whose circuit cannot currently admit, that cannot take the request's shapes, whose multimodal_mode refuses its content parts, or on the streaming path a streaming-ineligible provider, gets no share; a refusal that only the translation finds, such as a control the provider cannot represent, does not change the shares); the remaining attempts keep the deterministic priority/configuration order. A random value is drawn only when at least two providers of the group can take the first attempt. Applies to buffered and streaming selection alike. When no provider sets `weight`, selection is fully deterministic."
               api_key:
                 type: string
                 minLength: 1
@@ -42483,7 +42648,7 @@ components:
     AiStreamRouterConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_stream_router — streaming counterpart to ai_federation. Claims ONLY OpenAI Chat Completions requests with `stream: true` and preserves true end-to-end SSE streaming. Runs at priority 2984 (before ai_semantic_cache at 4057, before ai_federation at 4060). Instead of an internal terminate-and-respond HTTP call, it rewrites the routing decision via RequestContext.route_override_* so the normal proxy dispatch streams the provider response straight back to the client. Strips every canonical client credential header (Authorization, Proxy-Authorization, Cookie, X-API-Key, API-Key, APIKey, X-Goog-Api-Key, X-Access-Token, X-Auth-Token, X-Amz-Security-Token, X-Forwarded-Authorization — case-insensitive and with `_` treated as `-`), the route's own configured authentication header locations, and provider-protocol headers, then injects the provider's credential; gateway-asserted x-consumer-* identity headers are also suppressed toward the provider. openai/openai_compatible providers pass through unchanged except optional stream_options.include_usage injection; anthropic requests are translated to the Anthropic Messages API streaming request and Anthropic SSE events are normalized to OpenAI chat.completion.chunk SSE. google_gemini requests are translated to the Gemini/streamGenerateContent body shape and provider SSE/JSON streams are normalized to OpenAI chat.completion.chunk SSE (authentication is the x-goog-api-key header only; Vertex AI OAuth2 is not supported). OpenAI request parameters are mapped exactly or refused with an OpenAI-shaped 400, never silently dropped: response_format (Gemini responseMimeType/responseJsonSchema; refused for Anthropic), n (Gemini candidateCount; n > 1 refused for Anthropic), presence_penalty/frequency_penalty/seed (Gemini; non-zero/any refused for Anthropic), parallel_tool_calls false (Anthropic disable_parallel_tool_use; refused for Gemini with callable tools), and logit_bias/logprobs/top_logprobs (refused for both). Anthropic extended thinking (thinking.type enabled or adaptive) with callable tools or a tool-result continuation is refused because signed thinking blocks cannot round-trip through the OpenAI representation. A strict Gemini json_schema must use only keywords Gemini enforces or it is refused. Gemini thought signatures round-trip through tool_calls[].extra_content.google.thought_signature. Base64 data-URL image_url parts (image/jpeg, image/png, image/gif, image/webp) in user messages translate to native image parts; remote image URLs are refused. A claimed normalizing 2xx response whose Content-Type is not a supported stream media type fails closed for both translated providers. When it claims a request it sets ctx.metadata ai_stream_router_claimed=true so ai_federation defers. Fails closed by default when a streaming request lacks a top-level string `model` or matches no provider. Non-streaming requests Continue to ai_federation. Provider fallback is NOT implemented and a `fallback` config block is REJECTED at admission (issue #3328): the plugin commits one provider route, credential set, backend TLS resolution, and translated request body before dispatch and never switches providers, pre- or post-first-byte, so a stored fallback policy could only be silently inert. No ai_stream_router.fallback_attempts metadata is emitted. Configuration is strict: unknown root and provider fields are rejected with path-qualified diagnostics (and spelling suggestions when useful), so typos such as `enabeld` cannot silently leave the router enabled. The same constructor contract admits file validate/startup, Admin/database writes, and CP/DP snapshot or reload publication; invalid enabled configs reject publication and retain the last-known-good instance under the plugin's FailClosed policy. NOTE: this plugin is HTTP-only and routes over the normal dispatch path, but the claim commits its own egress policy rather than inheriting the proxy's: an https provider endpoint is verified against the built-in public trust roots only — never the global FERRUM_TLS_CA_BUNDLE_PATH, never disabled by FERRUM_TLS_NO_VERIFY, and never presenting the global backend client certificate — unless that provider sets inherit_backend_tls: true, and any dns_override inherited from the matched proxy is explicitly revoked so the provider host resolves through provider DNS."
+      description: "Plugin: ai_stream_router — streaming counterpart to ai_federation. Claims ONLY OpenAI Chat Completions requests with `stream: true` and preserves true end-to-end SSE streaming. Runs at priority 2984 (before ai_semantic_cache at 4057, before ai_federation at 4060). Instead of an internal terminate-and-respond HTTP call, it rewrites the routing decision via RequestContext.route_override_* so the normal proxy dispatch streams the provider response straight back to the client. Strips every canonical client credential header (Authorization, Proxy-Authorization, Cookie, X-API-Key, API-Key, APIKey, X-Goog-Api-Key, X-Access-Token, X-Auth-Token, X-Amz-Security-Token, X-Forwarded-Authorization — case-insensitive and with `_` treated as `-`), the route's own configured authentication header locations, and provider-protocol headers, then injects the provider's credential; gateway-asserted x-consumer-* identity headers are also suppressed toward the provider. openai/openai_compatible providers pass through unchanged except optional stream_options.include_usage injection; anthropic requests are translated to the Anthropic Messages API streaming request and Anthropic SSE events are normalized to OpenAI chat.completion.chunk SSE. google_gemini requests are translated to the Gemini/streamGenerateContent body shape and provider SSE/JSON streams are normalized to OpenAI chat.completion.chunk SSE (authentication is the x-goog-api-key header only; Vertex AI OAuth2 is not supported). These OpenAI request parameters are mapped exactly or refused with an OpenAI-shaped 400: response_format (Gemini responseMimeType/responseJsonSchema; refused for Anthropic), n (Gemini candidateCount; n > 1 refused for Anthropic), presence_penalty/frequency_penalty/seed (Gemini; non-zero/any refused for Anthropic), parallel_tool_calls false (Anthropic disable_parallel_tool_use; refused for Gemini with callable tools), reasoning_effort (Anthropic output_config.effort; refused for Gemini), and non-empty logit_bias, logprobs true, top_logprobs, tools[].function.strict true, reasoning, verbosity, audio, web_search_options, non-text modalities, and the top-level legacy functions/function_call (refused for both). Values that cannot change the answer pass: logprobs false, strict true with tool_choice none, verbosity medium, an empty functions list, function_call none, and any prediction. Other parameters, such as user, metadata, store and service_tier, are not forwarded. Anthropic extended thinking (thinking.type enabled or adaptive) with callable tools or a tool-result continuation is refused because signed thinking blocks cannot round-trip through the OpenAI representation. A strict Gemini json_schema must use only keywords Gemini enforces or it is refused. Gemini thought signatures round-trip through tool_calls[].extra_content.google.thought_signature. Base64 data-URL image_url parts (image/jpeg, image/png, image/gif, image/webp) in user messages translate to native image parts; remote image URLs are refused. A claimed normalizing 2xx response whose Content-Type is not a supported stream media type fails closed for both translated providers. When it claims a request it sets ctx.metadata ai_stream_router_claimed=true so ai_federation defers. Fails closed by default when a streaming request lacks a top-level string `model` or matches no provider. Non-streaming requests Continue to ai_federation. Provider fallback is NOT implemented and a `fallback` config block is REJECTED at admission (issue #3328): the plugin commits one provider route, credential set, backend TLS resolution, and translated request body before dispatch and never switches providers, pre- or post-first-byte, so a stored fallback policy could only be silently inert. No ai_stream_router.fallback_attempts metadata is emitted. Configuration is strict: unknown root and provider fields are rejected with path-qualified diagnostics (and spelling suggestions when useful), so typos such as `enabeld` cannot silently leave the router enabled. The same constructor contract admits file validate/startup, Admin/database writes, and CP/DP snapshot or reload publication; invalid enabled configs reject publication and retain the last-known-good instance under the plugin's FailClosed policy. NOTE: this plugin is HTTP-only and routes over the normal dispatch path, but the claim commits its own egress policy rather than inheriting the proxy's: an https provider endpoint is verified against the built-in public trust roots only — never the global FERRUM_TLS_CA_BUNDLE_PATH, never disabled by FERRUM_TLS_NO_VERIFY, and never presenting the global backend client certificate — unless that provider sets inherit_backend_tls: true, and any dns_override inherited from the matched proxy is explicitly revoked so the provider host resolves through provider DNS."
       required: [providers]
       properties:
         enabled:
@@ -43065,6 +43230,14 @@ components:
               type: [string, "null"]
               enum: [lazy, passthrough, null]
               default: lazy
+              description: >-
+                With lazy, the gateway initializes an upstream session on first
+                use. With passthrough, it never sends initialize or
+                notifications/initialized to the upstream, and its list requests
+                and routed calls carry no session header; use passthrough only
+                for stateless MCP servers. With either value the gateway answers
+                the client's own initialize itself. No effect in
+                transparent_proxy, which forwards initialize unchanged.
             session_ttl_seconds:
               type: [integer, "null"]
               format: uint64
@@ -43082,7 +43255,7 @@ components:
               format: uint64
               default: 128
               minimum: 1
-              description: Maximum live downstream MCP sessions owned by one authenticated principal (or by unauthenticated requests as one shared principal). At this cap, the principal's own oldest session is evicted.
+              description: Maximum live downstream MCP sessions owned by one authenticated principal (unauthenticated requests are counted per client address, IPv6 grouped by /64). At this cap, the principal's own oldest session is evicted.
             sse_multiplexing:
               type: [boolean, "null"]
               default: false
@@ -43232,6 +43405,17 @@ components:
             passthrough_unknown_methods:
               type: [boolean, "null"]
               default: false
+              description: >-
+                In aggregate_router mode, routes a message whose method the
+                gateway does not handle itself (for example completion/complete,
+                logging/setLevel, tasks/*, or resources/subscribe) to the
+                primary server, unless the message is part of a batch. The
+                primary server is the enabled server with an upstream_url whose
+                id sorts first in byte order. OpenAPI bridge servers are never
+                primary, and no key selects the primary server, so adding or
+                renaming a server can move this traffic to another upstream.
+                When false, a request for such a method is answered with
+                JSON-RPC -32601. No effect in transparent_proxy.
         servers:
           type: object
           minProperties: 1
@@ -43311,7 +43495,7 @@ components:
               initialize_strategy:
                 type: [string, "null"]
                 enum: [lazy, passthrough, null]
-                description: Overrides sessions.initialize_upstreams for this server.
+                description: Overrides sessions.initialize_upstreams for this server. No effect in transparent_proxy.
               headers:
                 type: [object, "null"]
                 maxProperties: 32
@@ -43462,7 +43646,16 @@ components:
                 object members fail closed. Well-formed tool execution errors
                 (result.isError true with array content) and upstream JSON-RPC
                 errors are preserved; non-boolean or bare isError values,
-                event-stream, and non-JSON tool results fail closed. Invalid or unrepresentable
+                event-stream, and non-JSON tool results fail closed.
+                For a tool with an outputSchema, the response headers are
+                checked before the body is validated: an upstream answer that is
+                encoded (a Content-Encoding other than identity), or whose Content-Length is missing, not a
+                number, or above max_upstream_response_bytes, is refused with
+                HTTP 200 and JSON-RPC -32012, tool errors and JSON-RPC errors
+                included. An upstream that answers with chunked
+                transfer encoding therefore fails every call to a tool with an
+                outputSchema. OpenAPI bridge tools are exempt from the header
+                check. Invalid or unrepresentable
                 outputSchema values are refused at catalog admission with
                 field-specific diagnostics. Default false.
             max_upstream_response_bytes:
@@ -43470,13 +43663,13 @@ components:
               format: int64
               minimum: 1
               default: 4194304
-              description: "Maximum bytes read from a single non-SSE upstream application/json response before the read is aborted (DoS backstop). Must be greater than 0."
+              description: "Maximum bytes read from a single non-SSE upstream application/json response before the read is aborted (DoS backstop). An SSE answer to initialize or a list request has a fixed limit of 1048576 buffered bytes instead (the unfinished event plus the next received chunk). Must be greater than 0."
             max_catalog_items_per_list:
               type: [integer, "null"]
               format: int64
               minimum: 1
               default: 10000
-              description: "Maximum items accumulated across paginated catalog list pages (tools/resources/prompts) before the aggregation is rejected. Must be greater than 0."
+              description: "Maximum items accumulated across paginated catalog list pages (tools/resources/prompts) before the aggregation is rejected. A list is also limited to 100 pages, which is not configurable. Must be greater than 0."
             max_catalog_bytes_per_list:
               type: [integer, "null"]
               format: int64
@@ -43565,9 +43758,9 @@ components:
         gateway or dispatch failure carries its gateway-error class, derived
         from the dispatch outcome, in the status line. The JSON-RPC answer
         always rides HTTP 200 (status-code metrics and the wire X-Gateway-Error
-        header reflect that 200); the backend status and failure class are
-        always recorded as mcp.bridge.upstream_status and
-        mcp.bridge.gateway_error. Generated by `x-ferrum-mcp` on POST
+        header reflect that 200); the backend status is always
+        recorded as mcp.bridge.upstream_status, and a gateway-error class, when
+        there is one, as mcp.bridge.gateway_error. Generated by `x-ferrum-mcp` on POST
         /api-specs, or written by hand.
       properties:
         operations:
@@ -43619,8 +43812,9 @@ components:
         One bridged operation. The generated tool's inputSchema is a closed
         object: one property per parameter (keyed by its name) plus `body` for
         a JSON request body. Serialized tool definitions are bounded at 256 KiB
-        and their schemas by the same depth, node, and local-reference budgets
-        as a discovered outputSchema.
+        and their schemas by the same budgets as a discovered outputSchema:
+        32 levels, 20000 JSON values, and 64 steps through subschemas and local
+        references.
       properties:
         name:
           type: string
@@ -43710,7 +43904,10 @@ components:
       required: [name, in]
       description: >-
         A path, query, or header parameter. Query arrays are sent exploded and
-        form-encoded; header arrays comma-joined. Object-typed parameters, cookie
+        form-encoded; header arrays comma-joined. A call with more than 256
+        items in one array, or with a path value or a joined header value over
+        8192 bytes, is refused with JSON-RPC -32602; the published inputSchema
+        does not state these fixed limits. Object-typed parameters, cookie
         parameters, and array path parameters are rejected. A header parameter
         may never name a hop-by-hop field, Host, Authorization, Cookie, Proxy-*,
         X-Forwarded-*, Forwarded, an MCP transport field (Mcp-*, Last-Event-ID,
@@ -44238,14 +44435,18 @@ components:
         spelled* `FERRUM_PLUGIN_SECRET_<NAME>`; and UTF-8 byte bounds where `maxLength` above
         counts characters instead.
 
-        Activation (serving startup) adds the checks that require local files,
-        the process environment, or the filesystem, and therefore do NOT run
-        under `ferrum-edge validate`: resolving `password_ref` to a set
-        environment variable, reading/parsing the TLS CA and client
-        certificate/key files, and creating the spool tree with private
-        permissions (`ensure_private_dir`). A configuration accepted by
-        `validate` can still abort serving startup on a node missing those
-        files or variables.
+        Activation (serving startup) adds the checks that require local files
+        or the process environment, and therefore do NOT run under
+        `ferrum-edge validate`: resolving `password_ref` to a set environment
+        variable, and reading/parsing the TLS CA and client certificate/key
+        files. A configuration accepted by `validate` can still abort serving
+        startup on a node missing those files or variables.
+
+        The spool tree is created with private permissions only after the
+        configuration is live. An unwritable `spool.dir` does not stop startup:
+        the sink retries in the background and reports `totals.spool.available`
+        and `instances[].spool.available` as false in `GET /charges/sink/status`
+        and `chargeback_sink_spool_available` as 0.
       allOf:
         - not:
             required: [schema, schema_ref]
@@ -44437,7 +44638,7 @@ components:
           description: >-
             Currency label written to each charge event. Runtime also rejects
             whitespace-only values after trim, and bounds the label at 512
-            UTF-8 bytes: it is copied verbatim into every exported row and
+            UTF-8 bytes: it is copied verbatim into exported rows and
             counts against the bounded charge-event budget, so a longer label
             would make every per-event export fail admission. `maxLength`
             counts characters, so the runtime byte bound is the stricter of the
@@ -45585,7 +45786,7 @@ components:
               redis_username: false
               redis_password: false
               on_redis_unavailable: false
-      description: "Plugin: request_deduplication — Idempotency-key based request deduplication. Gateway-authored dispatch errors are not completed responses: proven pre-wire failures release the matching owner token at finalization, while any possible execution retains the in-flight lease until inflight_ttl_seconds. Real backend error responses remain replayable; provenance is independent of HTTP status. Logical keys are scoped by stable plugin-config identity, matched proxy namespace and ID, peer SPIFFE identity when present, authenticated identity when configured, and idempotency header value, then stored as framed SHA-256 digests. Stable plugin identity partitions sibling Redis-backed instances even when they share an explicit/default prefix, and matched proxy namespaces remain isolated even when an explicit Redis prefix is shared, while the same configured instance shares keys across gateways. Per-request completion ownership (logical key, fingerprint, local owner token, and optional Redis lock token) is held in an instance-keyed private structure rather than shared public metadata, so multiple scoped instances with distinct headers mark and token-release independently on the same request. Cached responses replay only when the request fingerprint also matches method, authority/host, exact path, effective outbound query string, deterministic request headers that can affect routing/transforms, and request-body digest. Cached bytes are already-finalized representations and bypass ordinary presentation transforms on replay while remaining subject to response inspection and final-body validation; a current-policy redaction decision runs only its required transform and fails closed with 502 if rewriting cannot complete. Applicable methods with declared bodies are prebuffered so keys added by earlier header transforms can be fingerprinted. Reusing a logical idempotency key for a different fingerprint returns 409. A synthetic short-circuit whose own execution performed the protected external operation — a terminate-mode serverless_function invocation or an ai_federation provider call — declares that provenance and never releases its ownership. What is published once every response decision is final depends on whether that finalized response can be retained. A terminate-mode serverless_function response that fits the entry/total limits and carries an establishable presentation policy is published as an ordinary REPLAYABLE completion through the fenced transition: an identical retry receives the cached status and body with X-Idempotent-Replayed: true for ttl_seconds and the function is invoked exactly once. Every other outcome — a response too large to retain, an unprovable or straddled presentation policy, a streamed fallthrough, an interrupted delivery, and every ai_federation-marked provider call, whose synthetic body was never a backend response and is never stored — publishes a durable non-replayable 409 completion tombstone under the key instead, so an identical idempotency-key retry cannot repeat the billable operation when inflight_ttl_seconds elapses. That tombstone is retained for max(ttl_seconds, inflight_ttl_seconds): it replaces an in-flight marker that blocked duplicates for inflight_ttl_seconds, so a deployment with inflight_ttl_seconds greater than ttl_seconds never becomes re-executable sooner than a bare marker left it, while ordinary replayable completions keep ttl_seconds. Externally executed synthetic plugins that do not declare this provenance must define their own completion contract. Completed response retention is bounded by per-entry and exact local total byte limits; size-skipped responses return normally and are not retained. In local mode, ordinary skipped responses clear in-flight state immediately. Supports centralized Redis-backed mode for cross-instance deduplication. The Redis endpoint must be deployed with maxmemory-policy noeviction (or no maxmemory limit at all): a deduplication record is the control rather than a cache copy, so an evicting endpoint would silently drop a live in-flight or completed record mid-lease and let a retry execute the operation a second time while Redis stayed reachable. Every newly established connection — first dial, dedicated transaction connection, and background recovery probe — is screened with INFO MEMORY and used only when the server proves maxmemory:0 or maxmemory_policy:noeviction; a proven allkeys-*/volatile-* policy is terminal for that client generation and an unproven screen is a recoverable outage, after which on_redis_unavailable governs (fail-closed by default). Redis mode stores ownership and completion in ONE versioned operation record per logical key: acquisition is a token-owned SET NX before backend dispatch, and publication is a compare-and-set fenced on that still-current token, so publication and the ownership transition are atomic. An owner whose inflight_ttl_seconds lease expired can neither overwrite a successor's completed response nor publish while a successor owns the operation; its local completion is discarded instead. Current-version records with a missing or empty in-flight owner token, impossible state-dependent fields, or mismatched inner/outer replay fingerprints fail closed as unknown writer state. When a completed response cannot be represented within max_entry_size_bytes, a small non-replayable completion tombstone is published so peers receive a deterministic 409 for max(ttl_seconds, inflight_ttl_seconds) instead of becoming free to re-execute when the raw lease expires; a record published without a replay payload never expires sooner than the lease it replaced. Redis values include the fingerprint, obey the per-entry size limit for both retained response size and serialized payload size, and v7 logical keys plus the versioned record format are not backward-compatible with earlier versions. The matched route's response-header policy (a mesh_route_dispatch response_transform) is bound into the request fingerprint rather than the logical key: it changes how a result is presented, not which operation an identical retry executes, so a response-header-only route reload returns 409 for a same-key retry instead of addressing a fresh key and executing the operation again. A request whose idempotency header, authority, or framing/coding header is present under case-variant spellings with different values is refused with 400 rather than resolved by map iteration order. When Redis cannot be consulted, on_redis_unavailable decides between a fail-closed 503 (default) and an explicitly opted-in process-local fallback. Unknown top-level keys are rejected, and Redis-only keys are rejected outside sync_mode='redis'. If an owned terminal response fits locally but its serialized Redis value exceeds the cap, Redis admission settles before ordinary local eviction; the matching local gateway preserves one replay while active entries occupy the cap, and later pressure converts an unretainable protected replay to a fixed-size execution barrier that inherits the completion's original insertion time and retention while peers remain blocked. Persistent per-key execution barriers are hard-capped at max_entries; overflow extends one fixed process-global deadline and returns 503 for applicable idempotency-key requests rather than allocating unbounded key state or failing open. If a completion is skipped only by the local total cap and Redis publication fails, local and distributed in-flight locks are left to expire under inflight_ttl_seconds to avoid immediate duplicate execution without a replay value. When sync_mode is redis, redis_url is required. Every retained response, local or Redis, is stamped with the response-side presentation policy it was produced under: a content digest of the published response_transformer RTDS gate map plus a content digest of the effective static presentation rules of the proxy (response_transformer, sse, and a2a_gateway in its configured-public-base mode), folded in configured execution order. A stored response replays only while both digests still match the live policy; a stamp that no longer matches, a record written without provenance, and a record with malformed provenance all return 409 rather than replaying under a superseded policy or re-executing a possibly completed side effect. A response whose request straddled a gate publication, or whose effective presentation policy could not be established, is retained for replay neither in Redis nor locally, while in-flight ownership is kept until its TTL. The non-replayable external-operation completion tombstone is the one exception: its bytes are a fixed 409 refusal that asserts no presentation policy, so it is published even under an unprovable or straddled policy rather than leaving an already-performed operation executable again when inflight_ttl_seconds elapses. Only fixed-size digests are stored, never rule text or header values. The built-in priority 3010 runs after route dispatch and request_transformer header/query rules but before terminate-mode serverless execution. Admission rejects every same-protocol request header/query mutator at or after deduplication (including priority overrides), and rejects any deferred request-body transformer whose final bytes were not already established by pre-before_proxy normalization. request_deduplication cannot be composed with mcp_gateway on the same proxy: admission rejects the pair with 400 (fatal in file mode, rejected update in DP) because an MCP public-URI rewrite is derived from live upstream discovery state that no persisted digest can witness. It also cannot be composed with an a2a_gateway instance that derives its public base from the request - discovery.public_base_url unset while discovery.trust_forwarded_headers is true - because the rewritten Agent Card origin then depends on per-request forwarded headers and the connection's transport security, neither of which the fingerprint binds; that refusal is per instance, so a configured-public-base a2a_gateway composes normally."
+      description: "Plugin: request_deduplication — Idempotency-key based request deduplication. Gateway-authored dispatch errors are not completed responses: proven pre-wire failures release the matching owner token at finalization, while any possible execution retains the in-flight lease until inflight_ttl_seconds. Real backend error responses remain replayable; provenance is independent of HTTP status. Logical keys are scoped by stable plugin-config identity, the effective destination, the caller partition (see caller_partition), authenticated identity when scope_by_consumer is set, and idempotency header value, then stored as framed SHA-256 digests. Stable plugin identity partitions sibling Redis-backed instances even when they share an explicit/default prefix, and matched proxy namespaces remain isolated even when an explicit Redis prefix is shared, while the same configured instance shares keys across gateways. Per-request completion ownership (logical key, fingerprint, local owner token, and optional Redis lock token) is held in an instance-keyed private structure rather than shared public metadata, so multiple scoped instances with distinct headers mark and token-release independently on the same request. Cached responses replay only when the request fingerprint also matches method, authority/host, exact path, effective outbound query string, deterministic request headers that can affect routing/transforms, and request-body digest. Cached bytes are already-finalized representations and bypass ordinary presentation transforms on replay while remaining subject to response inspection and final-body validation; a current-policy redaction decision runs only its required transform and fails closed with 502 if rewriting cannot complete. Applicable methods with declared bodies are prebuffered so keys added by earlier header transforms can be fingerprinted. Reusing a logical idempotency key for a different fingerprint returns 409. A synthetic short-circuit whose own execution performed the protected external operation — a terminate-mode serverless_function invocation or an ai_federation provider call — declares that provenance and never releases its ownership. What is published once every response decision is final depends on whether that finalized response can be retained. A terminate-mode serverless_function response that fits the entry/total limits and carries an establishable presentation policy is published as an ordinary REPLAYABLE completion through the fenced transition: an identical retry receives the cached status and body with X-Idempotent-Replayed: true for ttl_seconds and the function is invoked exactly once. Every other outcome — a response too large to retain, an unprovable or straddled presentation policy, a streamed fallthrough, an interrupted delivery, and every ai_federation-marked provider call, whose synthetic body was never a backend response and is never stored — publishes a durable non-replayable 409 completion tombstone under the key instead, so an identical idempotency-key retry cannot repeat the billable operation when inflight_ttl_seconds elapses. That tombstone is retained for max(ttl_seconds, inflight_ttl_seconds): it replaces an in-flight marker that blocked duplicates for inflight_ttl_seconds, so a deployment with inflight_ttl_seconds greater than ttl_seconds never becomes re-executable sooner than a bare marker left it, while ordinary replayable completions keep ttl_seconds. Externally executed synthetic plugins that do not declare this provenance must define their own completion contract. Completed response retention is bounded by per-entry and exact local total byte limits; size-skipped responses return normally and are not retained. In local mode, ordinary skipped responses clear in-flight state immediately. Supports centralized Redis-backed mode for cross-instance deduplication. The Redis endpoint must be deployed with maxmemory-policy noeviction (or no maxmemory limit at all): a deduplication record is the control rather than a cache copy, so an evicting endpoint would silently drop a live in-flight or completed record mid-lease and let a retry execute the operation a second time while Redis stayed reachable. Every newly established connection — first dial, dedicated transaction connection, and background recovery probe — is screened with INFO MEMORY and used only when the server proves maxmemory:0 or maxmemory_policy:noeviction; a proven allkeys-*/volatile-* policy is terminal for that client generation and an unproven screen is a recoverable outage, after which on_redis_unavailable governs (fail-closed by default). Redis mode stores ownership and completion in ONE versioned operation record per logical key: acquisition is a token-owned SET NX before backend dispatch, and publication is a compare-and-set fenced on that still-current token, so publication and the ownership transition are atomic. An owner whose inflight_ttl_seconds lease expired can neither overwrite a successor's completed response nor publish while a successor owns the operation; its local completion is discarded instead. Current-version records with a missing or empty in-flight owner token, impossible state-dependent fields, or mismatched inner/outer replay fingerprints fail closed as unknown writer state. When a completed response cannot be represented within max_entry_size_bytes, a small non-replayable completion tombstone is published so peers receive a deterministic 409 for max(ttl_seconds, inflight_ttl_seconds) instead of becoming free to re-execute when the raw lease expires; a record published without a replay payload never expires sooner than the lease it replaced. Redis values include the fingerprint, obey the per-entry size limit for both retained response size and serialized payload size, and v7 logical keys plus the versioned record format are not backward-compatible with earlier versions. The matched route's response-header policy (a mesh_route_dispatch response_transform) is bound into the request fingerprint rather than the logical key: it changes how a result is presented, not which operation an identical retry executes, so a response-header-only route reload returns 409 for a same-key retry instead of addressing a fresh key and executing the operation again. A request whose idempotency header, authority, or framing/coding header is present under case-variant spellings with different values is refused with 400 rather than resolved by map iteration order. When Redis cannot be consulted, on_redis_unavailable decides between a fail-closed 503 (default) and an explicitly opted-in process-local fallback. Unknown top-level keys are rejected, and Redis-only keys are rejected outside sync_mode='redis'. If an owned terminal response fits locally but its serialized Redis value exceeds the cap, Redis admission settles before ordinary local eviction; the matching local gateway preserves one replay while active entries occupy the cap, and later pressure converts an unretainable protected replay to a fixed-size execution barrier that inherits the completion's original insertion time and retention while peers remain blocked. Persistent per-key execution barriers are hard-capped at max_entries; overflow extends one fixed deadline for that policy and returns 503 for applicable idempotency-key requests, including retries of completed keys, rather than allocating unbounded key state or failing open. If a completion is skipped only by the local total cap and Redis publication fails, local and distributed in-flight locks are left to expire under inflight_ttl_seconds to avoid immediate duplicate execution without a replay value. When sync_mode is redis, redis_url is required. Every retained response, local or Redis, is stamped with the response-side presentation policy it was produced under: a content digest of the published response_transformer RTDS gate map plus a content digest of the effective static presentation rules of the proxy (response_transformer, sse, and a2a_gateway in its configured-public-base mode), folded in configured execution order. A stored response replays only while both digests still match the live policy; a stamp that no longer matches, a record written without provenance, and a record with malformed provenance all return 409 rather than replaying under a superseded policy or re-executing a possibly completed side effect. A response whose request straddled a gate publication, or whose effective presentation policy could not be established, is retained for replay neither in Redis nor locally, while in-flight ownership is kept until its TTL. The non-replayable external-operation completion tombstone is the one exception: its bytes are a fixed 409 refusal that asserts no presentation policy, so it is published even under an unprovable or straddled policy rather than leaving an already-performed operation executable again when inflight_ttl_seconds elapses. Only fixed-size digests are stored, never rule text or header values. The built-in priority 3010 runs after route dispatch and request_transformer header/query rules but before terminate-mode serverless execution. Admission rejects every same-protocol request header/query mutator at or after deduplication (including priority overrides), and rejects any deferred request-body transformer whose final bytes were not already established by pre-before_proxy normalization. request_deduplication cannot be composed with mcp_gateway on the same proxy: admission rejects the pair with 400 (fatal in file mode, rejected update in DP) because an MCP public-URI rewrite is derived from live upstream discovery state that no persisted digest can witness. It also cannot be composed with an a2a_gateway instance that derives its public base from the request - discovery.public_base_url unset while discovery.trust_forwarded_headers is true - because the rewritten Agent Card origin then depends on per-request forwarded headers and the connection's transport security, neither of which the fingerprint binds; that refusal is per instance, so a configured-public-base a2a_gateway composes normally."
       properties:
         header_name:
           type: string
@@ -45616,7 +45817,7 @@ components:
           minimum: 1
           maximum: 18446744073709551615
           default: 10000
-          description: Maximum number of tracked local deduplication entries and hard maximum number of persistent per-key execution barriers. Active in-flight work is never evicted while live and may temporarily exceed the entry target, up to the separate hard max_inflight_entries ceiling. If completed external operations fill the per-key barrier budget, additional barriers collapse into one fixed process-global deadline and applicable idempotency-key requests receive 503 until it expires.
+          description: Maximum number of tracked local deduplication entries and hard maximum number of persistent per-key execution barriers. Active in-flight work is never evicted while live and may temporarily exceed the entry target, up to the separate hard max_inflight_entries ceiling. If completed external operations fill the per-key barrier budget, additional barriers collapse into one fixed deadline for that policy, and applicable idempotency-key requests, including retries of completed keys, receive 503 until it expires.
         max_inflight_entries:
           type: integer
           minimum: 1
@@ -45650,7 +45851,7 @@ components:
           type: string
           enum: ["caller_address", "caller-address", "shared"]
           default: "caller_address"
-          description: "How anonymous callers (no gateway identity, no credential header, no peer SPIFFE identity) are partitioned. caller_address (default) binds the gateway-resolved canonical peer address, which the origin observes through Ferrum's regenerated X-Forwarded-For; a request whose canonical address cannot be parsed is refused rather than keyed incompletely. shared is an explicit operator attestation that the origin does not vary its result by caller address on this route — only set it when that is known-safe, because it re-opens cross-caller replay for address-sensitive origins. It applies to anonymous callers only: an authenticated caller always binds its canonical peer address, because the backend receives Ferrum's regenerated forwarding identity for that caller too and may vary policy or content by it. Explicit null is rejected (`'anonymous_caller_scope' must be a string`); omit the field to select the default. The runtime parser trims surrounding whitespace and is case-insensitive, and `_`/`-` are interchangeable (`\" SHARED \"`, `\"caller-address\"` are accepted); the enum lists only canonical and alias forms because JSON Schema cannot express case-insensitivity, so strict schema validators may reject mixed-case or padded inputs the gateway itself accepts."
+          description: "How anonymous callers (no gateway identity, no credential header, no peer SPIFFE identity) are partitioned. caller_address (default) binds the gateway-resolved canonical peer address, which the origin observes through Ferrum's regenerated X-Forwarded-For; a request whose canonical address cannot be parsed is not deduplicated (and is refused with 503 when enforce_required is set) rather than keyed incompletely. shared is an explicit operator attestation that the origin does not vary its result by caller address on this route — only set it when that is known-safe, because it re-opens cross-caller replay for address-sensitive origins. It applies to anonymous callers only: under the default caller_partition an authenticated caller also binds its canonical peer address, because the backend receives Ferrum's regenerated forwarding identity for that caller too and may vary policy or content by it. Explicit null is rejected (`'anonymous_caller_scope' must be a string`); omit the field to select the default. The runtime parser trims surrounding whitespace and is case-insensitive, and `_`/`-` are interchangeable (`\" SHARED \"`, `\"caller-address\"` are accepted); the enum lists only canonical and alias forms because JSON Schema cannot express case-insensitivity, so strict schema validators may reject mixed-case or padded inputs the gateway itself accepts."
         caller_partition:
           type: string
           enum: [credential, authenticated_identity]
@@ -47053,10 +47254,10 @@ components:
           description: Format in which the spec was submitted and is stored
         title:
           type: [string, "null"]
-          description: "`info.title` from the spec document, if present"
+          description: "`info.title` from the spec document, if present; truncated to 1024 bytes"
         info_version:
           type: [string, "null"]
-          description: "`info.version` from the spec document, if present"
+          description: "`info.version` from the spec document, if present; truncated to 256 bytes"
         description:
           type: [string, "null"]
           description: |
@@ -47064,25 +47265,26 @@ components:
             UTF-8 character boundary if necessary.
         contact_name:
           type: [string, "null"]
-          description: "`info.contact.name` from the spec, if present"
+          description: "`info.contact.name` from the spec, if present; truncated to 256 bytes"
         contact_email:
           type: [string, "null"]
-          description: "`info.contact.email` from the spec, if present"
+          description: "`info.contact.email` from the spec, if present; truncated to 320 bytes"
         license_name:
           type: [string, "null"]
-          description: "`info.license.name` from the spec, if present"
+          description: "`info.license.name` from the spec, if present; truncated to 256 bytes"
         license_identifier:
           type: [string, "null"]
           description: |
             `info.license.identifier` (OpenAPI 3.1+) or `info.license.url`
-            fallback, if present.
+            fallback, if present; truncated to 128 bytes.
         tags:
           type: array
           items:
             type: string
           description: |
-            Top-level `tags[].name` entries from the spec, de-duplicated and
-            sorted alphabetically. Empty array when no tags are defined.
+            Top-level `tags[].name` entries from the spec, each truncated to
+            128 bytes, de-duplicated and sorted alphabetically. Only the first
+            64 are kept. Empty array when no tags are defined.
         server_urls:
           type: array
           items:
@@ -47090,6 +47292,7 @@ components:
           description: |
             Server URLs: `servers[].url` for OpenAPI 3.x; for Swagger 2.0,
             constructed as `{scheme}://{host}{basePath}` for each scheme.
+            Each is truncated to 2048 bytes, and only the first 32 are kept.
             Empty array when no server information is present.
         operation_count:
           type: integer
@@ -47294,7 +47497,12 @@ components:
             - `InvalidTagName` — a `tags[].name` contains a forbidden character (`"`, `%`, `_`, or `\`) that would break the SQL `has_tag` LIKE filter
             - `UnsupportedExternalRef` — an external / cross-document `$ref` was encountered while process policy and/or `x-ferrum-external-refs` leave resolution disabled (fail-closed default); only local refs are resolved into generated plugin config when external refs stay off
             - `SchemaReference` — a local schema `$id`, `$anchor`, URI fragment, or `$ref` is malformed, duplicated, or unresolved
-            - `SchemaTooDeep` — `x-ferrum-validate` schema refs exceed the resolver depth limit
+            - `SchemaTooDeep` — a schema or `$ref` chain has more than 32 levels, or an inline
+              schema under `paths` has 25 or more nested Schema Objects.
+              Every Schema Object (one that holds only a `$ref` included), map of schemas
+              (`properties`) and list of schemas (`allOf`, `anyOf`, `oneOf`) counts as one level,
+              so plain nesting without any `$ref` can exceed it. Also returned when external
+              `$ref` documents nest deeper than `FERRUM_ADMIN_SPEC_EXTERNAL_REFS_MAX_NESTING`
             - `SchemaReferenceCycle` — a local `$ref` chain re-enters a target that is still being
               expanded (self-cycle, mutual cycle, or a longer ref loop). Rejected immediately on
               re-entry rather than after exhausting the depth limit; `details` carries the chain of

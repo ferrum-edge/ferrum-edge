@@ -19,9 +19,14 @@
 > every upgrade: rolling back across a migration means restoring that backup.
 
 This guide describes how to upgrade Ferrum Edge without losing configuration
-and with a clear rollback path. A backup carries namespace-scoped resources
-only; the namespace registry (descriptions) is recorded and recreated
-separately, and writes must be frozen from the final export through cutover. The approach varies by operating mode, but the core
+and with a clear rollback path. A full `GET /backup` export carries the resources
+of one namespace and, if the namespace is registered, its description. A restore
+into the same namespace writes both back. An export without the
+`namespace_registry` section has no description: every 0.x export, and exports that
+are filtered or served from the cache. Record and recreate the namespace separately
+then, and also when you restore into a namespace of another name
+([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
+Writes must be frozen from the final export through cutover. The approach varies by operating mode, but the core
 principle is the same: **export logical configuration, validate the new binary
 against a fresh datastore (or config copy) on non-production ports, then cut
 over production traffic.** File mode has no database; its config format is
@@ -32,6 +37,159 @@ Per-release sections below are written when a release is cut. Changes already
 on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
+
+## Unreleased changes
+
+These changes are on `main` and move into the section of the next minor release.
+
+### HTTPRoutes with a match that Ferrum cannot apply are refused (#8362)
+
+**Breaking.** An HTTPRoute with one of these values under `matches` is refused as a
+whole, on Gateway and Service parents, and none of its rules is served. The route
+gets `Accepted=False`, and the message names the field.
+
+| Value | Reason in the status | Before, on a Gateway |
+|---|---|---|
+| A header or query parameter match whose `type` is not `Exact` | `UnsupportedValue` | The match was dropped without a message; the other matches were served |
+| A header or query parameter match without `name` or `value` | `Invalid` | The same |
+| A value of the wrong JSON type, for example `headers: null` | `Invalid` | The value was read as absent, so the route could serve more requests than it describes |
+
+A GRPCRoute `type` that is not a string, `null` included, no longer counts as the
+default type. A Gateway drops that match, logs a warning with `dropped fail-closed`,
+and serves the other matches. A Service parent refuses the route with
+`UnsupportedValue`.
+
+**You are affected if** an HTTPRoute has `type: RegularExpression` for a header or a
+query parameter. Path matches with `RegularExpression` still work. The Gateway API
+CRDs do not allow the other values, so only routes that did not pass the Kubernetes
+API server can have them.
+
+**How to find the routes:** this command lists the affected HTTPRoutes of a cluster:
+
+```bash
+kubectl get httproutes -A -o json | jq -r '.items[]
+  | select(any(.spec.rules[]?.matches[]? | .headers[]?, .queryParams[]?; .type != "Exact"))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+For manifests that do not pass the API server, search for `null` under `matches`, and
+run `kubectl apply --dry-run=server`, which rejects the other wrong types.
+
+**Operator action, before the upgrade:** list each value as an `Exact` match of its
+own, or move the match to its own route, so that the other matches stay served.
+Write other values in the type that Gateway API defines, or remove the field if you
+want the default.
+
+### `ai_stream_router` refuses parameters that it cannot translate (#8440)
+
+**Breaking.** For providers of type `anthropic` and `google_gemini`, the plugin
+dropped some request parameters without notice. It now answers `400` with the code
+`unsupported_parameter`, and `error.param` names the parameter:
+
+- `reasoning`, `audio`, `web_search_options`, `functions` and `function_call`;
+- `verbosity` other than `medium`, and `modalities` other than text;
+- `tools[].function.strict: true` (`error.param` is `tools`);
+- `reasoning_effort`, for `google_gemini` only.
+
+`null`, `functions: []`, `function_call: "none"`, and strict tools together with
+`tool_choice: "none"` are accepted.
+
+**You are affected if** clients send streaming requests with these parameters for a
+model that the plugin routes to such a provider. `ferrum-edge validate` cannot find
+them, because they are in the requests. Check what your clients send, for example
+strict tool definitions that an SDK can add.
+
+**Operator action:** remove the parameters from these requests; the providers never
+received them. If a client depends on one, use a provider of another type for it;
+those get the parameters unchanged.
+
+### `ai_federation` refuses a legacy `function_call` in a message (#8431)
+
+**Breaking.** Providers of type `anthropic`, `google_gemini`, `google_vertex`,
+`aws_bedrock` and `cohere` no longer take a request in which a message has a
+`function_call` that is not `null`. With `fallback_enabled` the plugin tries the next
+matching provider. Otherwise, or if none takes the request, the answer is `400` with
+the code `invalid_request` or `provider_translation_failed`. It is `503`
+(`provider_circuit_open`) if no provider was called and one that would take the
+request was skipped for its open circuit. For this refusal the `error.message` of a
+`400` says `uses the legacy function_call; use tool_calls`.
+
+Earlier releases dropped the member for the first four types, so the model did not
+see the call, and sent it unchanged to Cohere. They already refused a message that has
+no `content` and no `tool_calls`. OpenAI-compatible providers still get the member.
+
+**You are affected if** clients that use the old `functions` API send such a message
+for a model that matches one of these providers. `ferrum-edge validate` cannot find
+them, because they are in the requests. Search your clients for `function_call` in the
+messages that they send.
+
+**Operator action:** send the call as `tool_calls` and its result as a message with
+`role: tool`, or route the model to an OpenAI-compatible provider.
+
+### Mesh chart: the stale-config alert needs upgraded data planes
+
+`FerrumMeshControlPlaneConfigStale` of the `ferrum-mesh` chart fires on a new
+gauge, `ferrum_mesh_config_stream_connected`, and no longer on the age of the last
+slice. Images up to 1.5.0 do not export the gauge, and 1.5.0 is still the default
+image of the chart. The alert stays silent for a data plane on such an image, also
+when it loses its control plane.
+
+**Operator action:** upgrade every mesh data plane, injected sidecars included,
+before you rely on the alert. This query lists the instances that export the gauge:
+
+```promql
+group by (instance) (ferrum_mesh_config_stream_connected)
+```
+
+This one lists the scraped data planes that do not. Only data planes with
+`FERRUM_MESH_CONFIG_PROTOCOL=file` may remain, because they have no config stream:
+
+```promql
+ferrum_mesh_config_last_received_timestamp_seconds
+  unless on (instance) ferrum_mesh_config_stream_connected
+```
+
+`observability.alerts.cpStaleConfigSeconds` (default `300`) is now the hold time of
+the alert. If you raised it to silence a quiet mesh, set it back.
+
+### Mesh chart: the SVID expiry warning fires later
+
+`observability.alerts.certExpiringSeconds` of the `ferrum-mesh` chart defaults to
+`1200` (was `604800`), which fits 1-hour SVIDs.
+
+**Operator action:** if your SVIDs live longer and you use the default, set a higher
+value. The [alerting reference](spire_deployment.md#alerting-reference) has examples.
+
+### The sidecar injector passes its cluster domain to sidecars (#8412)
+
+The injector copies its own `FERRUM_MESH_CLUSTER_DOMAIN` into the sidecars that it
+injects. Before, it ignored the variable, and sidecars used `cluster.local` unless
+their image set another value. Sidecars read Service host names with this domain, so
+it must equal `FERRUM_K8S_CLUSTER_DOMAIN` of the control plane.
+
+**You are affected if** the DNS domain of your cluster is not `cluster.local`, or if
+the injector already has the variable. Look for it in the environment of the injector
+(`injector.env` in the `ferrum-mesh` chart) and in its `ferrum.conf`.
+
+**Operator action:** before you upgrade the injector, set the variable there to the
+value of the control plane. If that is `cluster.local`, you can also leave it out.
+Pods get the value when they are injected, so recreate existing pods if their
+sidecars need another one.
+
+### `ai_semantic_firewall`: inspected streams have a larger default window (#8470)
+
+`streaming.max_window_bytes` defaults to `65536` (was `4096`) for the windows
+`sentence`, `paragraph` and `tokens`. With the old default and `enforcement: block`,
+an event of more than about 1300 bytes could not be inspected: it could cut the
+stream (`on_error: reject`) or pass uninspected.
+
+**You are affected if** a plugin config has `streaming_response: inspect` and no
+`streaming.max_window_bytes`, and its `streaming.window` is not `bytes`. Each
+inspected stream can now hold up to 64 KiB, about 64 MiB for 1000 streams, and text
+without a boundary can be held longer before the client gets it.
+
+**Operator action:** none if the gateway has this memory. Otherwise set
+`max_window_bytes`; `4096` restores the old behaviour.
 
 ## Upgrading to 1.5.0
 
@@ -3256,7 +3414,7 @@ and [admin_backup_restore.md](admin_backup_restore.md):
    [Unknown configuration keys](#unknown-configuration-keys-are-rejected-7520-7524)
    and its limitations), restore it into a scratch 1.0.1 database, and fix what
    either step names on 0.9.21. Rehearsal exports are not the cutover data.
-2. **Record the namespace registry.** A backup carries only namespace-scoped
+2. **Record the namespace registry.** A 0.9.x backup carries only namespace-scoped
    resources, never the namespace registry row
    ([admin_backup_restore.md](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
    Record every registered namespace and its `description` with
@@ -3874,8 +4032,8 @@ calls). Backup files contain live secrets — store them like database dumps.
 
 Two things are **not** carried by the export, and the steps below handle them:
 
-- **The namespace registry.** A backup never contains the namespace registry
-  row (its `description` and timestamps), and restore never creates one
+- **The namespace registry.** A backup of a 0.x release never contains the namespace
+  registry row (its `description` and timestamps), so its restore does not create one
   ([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
   Record each registered namespace and description with `GET /namespaces` and
   `GET /namespaces/{name}` before exporting, and recreate them on the fresh
@@ -4230,15 +4388,20 @@ one fail-closed replay-partition contract
   before cutover and reduce the list to `GET` / `HEAD`. At runtime, any request
   that declares a body (`Transfer-Encoding`, or a non-zero/unparsable
   `Content-Length`) bypasses lookup and storage.
-- **Every caller is partitioned by canonical peer address.** The origin
-  observes it through Ferrum's regenerated `X-Forwarded-For`, for authenticated
-  callers as much as anonymous ones. The new `anonymous_caller_scope` option
-  (default `caller_address`) lets you attest that a route's origin does not vary
-  by caller address and restore the previous sharing with
-  `anonymous_caller_scope: "shared"` — but that attestation covers **anonymous**
-  callers only; authenticated callers always bind their address, and there is no
-  opt-out. A caller whose canonical address cannot be derived bypasses the cache
-  (and is not deduplicated).
+- **By default, every caller is partitioned by canonical peer address.** The
+  origin observes it through Ferrum's regenerated `X-Forwarded-For`, for
+  authenticated callers as much as anonymous ones. The new
+  `anonymous_caller_scope` option (default `caller_address`) lets you attest that
+  a route's origin does not vary by caller address and restore the previous
+  sharing with `anonymous_caller_scope: "shared"` — but that attestation covers
+  **anonymous** callers only. In `response_caching` and `ai_semantic_cache`,
+  authenticated callers always bind their address, and there is no opt-out.
+  `request_deduplication` can bind the verified principal alone, without
+  credentials or address, with `caller_partition: authenticated_identity`; see
+  its [parameters](plugins.md#request_deduplication). A caller whose canonical
+  address is needed but cannot be derived bypasses the cache and is not
+  deduplicated; with `enforce_required: true`, `request_deduplication` refuses
+  it with `503`.
 - **`request_deduplication` moved from priority `2750` to `3010`.** It now runs
   after route dispatch and request-transformer header/query rules, so its
   logical key binds the effective destination and its fingerprint binds the
@@ -4278,18 +4441,20 @@ one fail-closed replay-partition contract
   omitted) plus a backend-visible request-context digest covering the original
   client authority, the effective outbound query, and every non-credential
   request header. Deployments that varied only by header or query parameter and
-  were previously sharing one completion will now miss. Only transport/hop-by-hop
-  framing fields Ferrum provably regenerates for the backend hop are excluded;
-  `Host`/authority is bound as its own field.
+  were previously sharing one completion will now miss. Apart from the
+  gateway-generated values described below, only framing and body-coding fields
+  are excluded; `Host`/authority is bound as its own field.
 - **`response_caching` now binds the complete request context too.** The
   backend-effective query and every origin-visible request header are mandatory
   base-key dimensions, even when the origin omits a header from `Vary`.
-  `cache_key_include_query: false` remains accepted only to rotate/partition
-  legacy keyspaces; it no longer allows responses to be shared across
-  origin-visible query values. The only header exemptions are operations this
-  cache actually implements: `If-None-Match` / `If-Modified-Since`, zero-length
-  `Content-Length`, and a pure bare, argument-free `no-cache` / `no-store`
-  refresh while `respect_no_cache` is enabled. `Range`, unsupported
+  The `cache_key_include_query` and `cache_key_include_consumer` keys were
+  removed. A config that still sets either one is refused with
+  `unknown configuration key`, so delete both before the upgrade. Apart from the
+  gateway-generated values described below, the only header exemptions are
+  operations this cache actually implements: `If-None-Match` /
+  `If-Modified-Since`, zero-length `Content-Length`, and a pure bare,
+  argument-free `no-cache` / `no-store` refresh while `respect_no_cache` is
+  enabled. `Range`, unsupported
   preconditions, `Pragma`, mixed/arbitrary/argument-bearing request
   `Cache-Control`, and all request `Cache-Control` when `respect_no_cache` is
   disabled remain bound. The complete `Vary` tuple (backend-nominated
@@ -4309,43 +4474,37 @@ one fail-closed replay-partition contract
   non-empty or cannot be proven empty. This closes H2/H3 GET-with-DATA replay
   even when no `Content-Length` is present. Expect those requests to reach the
   origin instead of receiving or populating a cached response.
-- **Tracing and correlation request headers are now retained-cache key
-  dimensions.** `traceparent`, `tracestate`, `b3`, `X-B3-*`, `X-Request-Id`,
-  `X-Correlation-Id` and similar headers reach the origin, so they are bound
-  like any other backend-visible header (they were previously excluded). A
-  client that varies its trace header per request will now miss per request; `response_caching` now binds the same origin-visible fields directly
-  in its base partition even when the origin does not nominate them in `Vary`.
-  **Plan for this before enabling either retained cache alongside request
-  tracing.** `otel_tracing` injects a `traceparent` carrying a freshly generated
-  span ID into the backend-visible header map on *every* request (in both
-  `trace_context_trust` modes, whenever `generate_trace_id` is `true`), and
-  `correlation_id` injects a generated identifier whenever the client supplied
-  none. Either one makes the response-cache base key and the semantic cache's
-  exact/scope keys unique per request, so neither cache can hit; the semantic
-  cache also pays for an embedding call and a store on every miss.
-  `trace_context_trust: untrusted` does **not**
-  help: it generates a fresh root rather than normalizing to a shared value. To
-  keep either cache effective, run the cached route on a proxy that does not
-  inject a per-request identifier (`otel_tracing` with
-  `generate_trace_id: false` and no
-  trusted inbound parent, or no `correlation_id` instance), or remove the
-  identifier from the backend-visible view with a `request_transformer` header
-  rule at priority `3000` — which also removes it from what the provider
-  receives, so downstream propagation is lost. Response-header replay
-  sanitation still strips trace identifiers from a retained response; that
-  contract is unchanged.
-- **`scope_by_consumer: false` and `cache_key_include_consumer` no longer
-  disable caller isolation.** Every key now binds an authorization-context
-  fingerprint (mechanism, identity, consumer, peer SPIFFE identity, and digests
-  of the credentials presented), so two credentials that render as one display
-  subject with different scopes never share a retained result. The credential
-  registry includes configured custom header locations for `key_auth`,
+- **Client-supplied tracing and correlation request headers are now
+  retained-cache key dimensions.** `traceparent`, `tracestate`, `b3`, `X-B3-*`,
+  `X-Request-Id`, `X-Correlation-Id` and similar headers reach the origin, so
+  they are bound like any other backend-visible header (they were previously
+  excluded). A client that varies such a header per request will now miss per
+  request when the header reaches the backend unchanged; `response_caching` binds
+  it in its base partition even when the origin does not nominate it in `Vary`.
+  Values that the gateway generated for the request are left out of the keys of
+  both caches: the `traceparent` that `otel_tracing` or `workload_metrics`
+  forwards, an identifier that `correlation_id` generated, and the
+  `x-ratelimit-*` values that `rate_limiting` forwards, as long as no later
+  plugin rewrites them. A cached route can therefore keep these plugins. When a
+  client, CDN, or load balancer stamps an identifier on every request, name that
+  header in `ignore_request_headers` of
+  [`response_caching`](plugins.md#response_caching), or remove it with a
+  `request_transformer` header rule in front of `ai_semantic_cache`. Both also
+  remove it from what the backend receives. Response-header replay sanitation
+  still strips trace identifiers from a retained response; that contract is
+  unchanged.
+- **`scope_by_consumer: false` no longer disables caller isolation.** By default,
+  every key now binds an authorization-context fingerprint (mechanism, identity,
+  consumer, peer SPIFFE identity, and digests of the credentials presented), so
+  two credentials that render as one display subject with different scopes never
+  share a retained result. The credential registry includes configured custom
+  header locations for `key_auth`,
   `jwt_auth`, `jwks_auth`, and `oauth2_introspection`; credential-bearing query
   parameters are privately digested before authentication or transformer
-  stripping, even when `response_caching.cache_key_include_query` is `false`.
-  Routes that intentionally shared entries across distinct credentials will see
-  a lower hit rate; there is no opt-out, because that sharing was the
-  vulnerability.
+  stripping. Routes that intentionally shared entries across distinct
+  credentials will see a lower hit rate; `response_caching` and
+  `ai_semantic_cache` have no opt-out, because that sharing was the
+  vulnerability. For `request_deduplication`, see `caller_partition` above.
 
 ### Response Cache Shared-Storage Hardening
 
@@ -4357,8 +4516,8 @@ versions only applied partially. Three behaviors change:
   performs no authentication (the common "forward the bearer token to a backend
   that validates it" topology). Such responses are stored only when the origin
   sends `Cache-Control: public`, `must-revalidate`, or `s-maxage`.
-  `cache_key_include_consumer` no longer overrides this origin policy; it only
-  changes cache-key partitioning. Deployments that relied on caching
+  The removed `cache_key_include_consumer` key has no replacement that overrides
+  this origin policy. Deployments that relied on caching
   backend-authenticated responses under a plain `max-age` will see those routes
   go to the origin every time. Restore caching by adding an appropriate origin
   directive so backend revocation and scope changes remain authoritative.

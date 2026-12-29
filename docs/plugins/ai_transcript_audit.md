@@ -2,9 +2,9 @@
 
 Part of the [Plugin Reference](../plugins.md).
 
-**Priority:** 2740 · **Phases:** `before_proxy`, `on_final_request_body`, `after_proxy`, `on_final_response_body`, `on_response_committed`, `response_stream_inspector`, `on_response_stream_terminated`, `log` · **Protocols:** HTTP, gRPC · **Failure policy:** `KeepLastKnownGood`
+**Priority:** 2740 · **Phases:** `before_proxy`, `on_backend_path_resolved`, `on_final_request_body`, `after_proxy`, `on_final_response_body`, `on_response_committed`, `on_response_stream_selected`, `response_stream_inspector`, `on_response_stream_terminated`, `log` · **Protocols:** HTTP, gRPC · **Failure policy:** `KeepLastKnownGood`
 
-Controlled AI payload capture for compliance review, incident response, customer-support debugging, and offline evaluation datasets. It captures the AI request and response (after redaction), keyed HMAC-SHA256 body hashes, model/provider, token metadata, guardrail decisions, tool names, and cache metadata, then exports them asynchronously to an HTTP collector in batches. It complements the transaction-logging plugins (which summarize metadata/metrics); this plugin is for controlled *payload* capture with redaction, hashing, sampling, size caps, and retention boundaries.
+Controlled AI payload capture for compliance review, incident response, customer-support debugging, and offline evaluation datasets. It captures the AI request and response (after redaction), keyed HMAC-SHA256 body hashes, model/provider, token metadata, guardrail decisions, tool names, and cache metadata, then exports them asynchronously to an HTTP collector in batches (see [Record format](#record-format)). It complements the transaction-logging plugins (which summarize metadata/metrics); this plugin is for controlled *payload* capture with redaction, hashing, sampling, size caps, and retention boundaries.
 
 ## Configuration reference
 
@@ -120,7 +120,7 @@ Set `capture.mcp_tool_calls: false` to restore LLM-only classification. `capture
 
 Malformed optional fields are classified rather than treated uniformly, because both failure directions are attacker-reachable. Aborting reassembly would fall back to per-frame redaction, which cannot see a secret split across adjacent fragments; silently coercing an index would splice unrelated calls together. So: a malformed **ignorable** field (`finish_reason`, `delta`, `delta.content`, `tool_calls`, `id`, `type`, `function`, `function.name`, `function.arguments`) is skipped and reassembly continues — malformed payload-bearing values are dropped rather than coerced to text, since splicing a serialized non-string between two real fragments would break the very cross-fragment match this path exists for. A malformed **identity-bearing** index (`choices[].index`, `tool_calls[].index` — string, float, negative, null, oversized, or non-scalar) is neither coerced to `0` nor dropped, and it is not routed to one shared unattributed bucket either: every malformed occurrence gets its own ordinal (`"unattributed:<n>"` for a choice key, `"index_unattributed":true` plus `"occurrence":<n>` on a tool call), so two unrelated malformed indices can never concatenate. That collision matters: a complete sensitive JSON argument followed by unrelated junk stops parsing as JSON, and the recursive sensitive-key redaction that protects the value only runs when the argument parses. An *absent* index is keyed by position within its own delta (`"position:<n>"` for a choice key) and is never reused as identity across frames. Whenever any choice bucket rests on such a guess — any positional bucket in a stream that carried more than one choice-bearing delta, or any unattributed bucket — the stream's completion text is withheld as the fixed placeholder `[REDACTED:ambiguous_choice]` with `"choice_identity_ambiguous":true` and `"completion_text_withheld":true`, rather than joined on a guess or exported as separate fragments (either of which can expose a sensitive key/value split across two buckets). Every skipped or re-routed field is listed in a sorted `"malformed_fields":["choices[].delta.content", …]` array of compiled-in field paths — never provider values, so the list cannot itself carry the malformed content — and the key is omitted entirely for well-formed streams. A non-object `tool_calls` array element carries no fragment at all, so it neither counts as an unidentified call nor degrades its well-formed siblings. The existing stream byte cap applies before reconstruction, and because a cap-truncated redacted capture omits its excerpt outright, a multi-byte character severed at the cap cannot force the fallback either. Other or non-parseable SSE (including invalid UTF-8 or a non-OpenAI / corrupt frame) stays on the per-frame fallback, where a sensitive value split across frames can still evade JSON-key redaction (a known residual). Non-2xx SSE responses are teed too when `always_capture_on_error` is set, so error transactions carry response evidence.
 
-**Sampling.** `sampling.rate` (0.0–1.0) is the fraction of eligible AI transactions emitted as full records; `always_capture_on_guardrail` / `always_capture_on_error` override the roll so guardrail trips and error responses are always captured. `ai_tool_governor.decision` is a guardrail signal whenever its non-empty value is not `allow` (including `deny`, `dry_run`, `require_approval`, and `redact_args`); ordinary `allow` does not force capture. Exported `guardrails` include the bounded `ai_tool_governor.*` fields published by the governor: `enabled`, `mode`, `decision`, `tool_names`, `risk`, `policy_ids`, `approval_id`, `redacted_tools`, and `uninspectable_reason` (`ambiguous_json` for the dry-run duplicate-key observation, or `unrecognized_tool_call_shape` when a payload carried a tool-call shape the governor could not read). The governor's `ai_tool_governor.arguments_hashes` is deliberately **not** exported: it is an unkeyed SHA-256 of each call's raw arguments, an offline guessing oracle for small argument spaces (a PIN, an account number) that neither `redaction.hash_secret` nor disabling `capture.mcp_arguments` would close. The record's keyed `mcp.calls[].arguments_hash` is the correlation field to use instead. `max_records_per_minute` caps sink volume (0 = unlimited); over the cap, records are dropped and never reject traffic. That holds under a fail-closed policy too: once the window has refused a record, it can no longer be exported, so `on_buffer_full: reject` / `on_sink_error: reject` stand down for it on every admission gate (request, `after_proxy`, buffered commit, and stream commit) rather than selecting a `503` for an audit record that could not have been written — and no queue permit or retained-byte reservation is taken for it, so a suppressed record cannot crowd out a still-exportable one. Export suppression is bounded by the window: traffic keeps flowing, and the first record admitted after the window rolls over flushes normally, which is the same background-send recovery probe that restores `sink_healthy` on every other path. With `capture.streaming_response: "sampled"`, only requests that win the sampling roll — or whose **request-side** guardrail fired (`ai_prompt_shield`, `ai_semantic_firewall`, `ai_request_guard`, `ai_tool_governor`) when `always_capture_on_guardrail` is set — are teed onto the stream-inspection path; the tee decision is evaluated at dispatch time, after those guardrails ran, so an un-sampled request a guardrail flagged still captures response evidence. Error statuses and **response-side** guardrail hits are only known after that decision, so on un-sampled streaming requests those overrides still emit a record via the log fallback, just without a response body/hash. Buffered responses are unaffected: their overrides always capture the body.
+**Sampling.** `sampling.rate` (0.0–1.0) is the fraction of eligible AI transactions emitted as full records; `always_capture_on_guardrail` / `always_capture_on_error` override the roll so guardrail trips and error responses are always captured. `ai_tool_governor.decision` is a guardrail signal whenever its non-empty value is not `allow` (for example `deny`, `approved`, or `dry_run`); ordinary `allow` does not force capture. Exported `guardrails` include the bounded `ai_tool_governor.*` fields published by the governor: `enabled`, `mode`, `decision`, `tool_names`, `risk`, `policy_ids`, `approval_id`, `redacted_tools`, and `uninspectable_reason` (`ambiguous_json` for the dry-run duplicate-key observation, or `unrecognized_tool_call_shape` when a payload carried a tool-call shape the governor could not read). The governor's `ai_tool_governor.arguments_hashes` is deliberately **not** exported: it is an unkeyed SHA-256 of each call's raw arguments, an offline guessing oracle for small argument spaces (a PIN, an account number) that neither `redaction.hash_secret` nor disabling `capture.mcp_arguments` would close. The record's keyed `mcp.calls[].arguments_hash` is the correlation field to use instead. `max_records_per_minute` caps sink volume (0 = unlimited); over the cap, records are dropped and never reject traffic. That holds under a fail-closed policy too: once the window has refused a record, it can no longer be exported, so `on_buffer_full: reject` / `on_sink_error: reject` stand down for it on every admission gate (request, `after_proxy`, buffered commit, and stream commit) rather than selecting a `503` for an audit record that could not have been written — and no queue permit or retained-byte reservation is taken for it, so a suppressed record cannot crowd out a still-exportable one. Export suppression is bounded by the window: traffic keeps flowing, and the first record admitted after the window rolls over flushes normally, which is the same background-send recovery probe that restores `sink_healthy` on every other path. With `capture.streaming_response: "sampled"`, only requests that win the sampling roll — or whose **request-side** guardrail fired (`ai_prompt_shield`, `ai_semantic_firewall`, `ai_request_guard`, `ai_tool_governor`) when `always_capture_on_guardrail` is set — are teed onto the stream-inspection path; the tee decision is evaluated at dispatch time, after those guardrails ran, so an un-sampled request a guardrail flagged still captures response evidence. Error statuses and **response-side** guardrail hits are only known after that decision, so on un-sampled streaming requests those overrides still emit a record via the log fallback, just without a response body/hash. Buffered responses are unaffected: their overrides always capture the body.
 
 **A failed native gRPC call is an error for retention.** Native gRPC reports application failure as HTTP 200 plus a non-zero `grpc-status`, so the transport status alone cannot decide whether a call failed. `always_capture_on_error` therefore also fires on the final client-visible gRPC application status — the terminal `TRAILERS` frame, the Trailers-Only initial header block, and the `UNKNOWN` a gRPC transaction that produced no terminal status carries — at every emission point: buffered commit, stream termination, and the transaction-log fallback. That is the same normalized status the transaction log and the Prometheus status bucket already report, so an ordinary completed RPC failure cannot be dropped by an unlucky sampling roll while an HTTP 500 on the same route is retained. `grpc-status: 0` is a success and stays subject to ordinary sampling.
 
@@ -227,7 +227,7 @@ Both frame budgets carry immutable ceilings, and a config above either one is **
 
 Enrolled methods apply the same capture `mode` / redaction contract as HTTP: `redacted_body` runs the configured PII redactor and replaces values under sensitive field names; `full_body` requires `allow_full_body`; `metadata_only` / `hash_only` export hashes without body excerpts.
 
-Every record for a transaction that ended as a gRPC call also carries a bounded numeric `grpc_status` beside `status_code`, in every capture mode, so a captured HTTP-200 record still states the RPC's outcome. A malformed peer status is exported as `4294967295` rather than being allowed to look like success. The peer's `grpc-message` text and `grpc-status-details-bin` are never exported.
+Every record for a transaction that ended as a gRPC call also carries a bounded numeric `grpc_status` beside `status_code`, in every capture mode, unless the gateway could not read the status (for example in a compressed gRPC-Web trailer), so a captured HTTP-200 record still states the RPC's outcome. A malformed peer status is exported as `4294967295` rather than being allowed to look like success. The peer's `grpc-message` text and `grpc-status-details-bin` are never exported.
 
 The field-name half of that contract is the *same* policy the HTTP JSON path applies, evaluated over protobuf structure rather than over a JSON tree, which matters in four places where the exported dotted label is not the name the policy must see:
 
@@ -284,3 +284,104 @@ config:
 - *Multiple instances share transaction-log keys.* With more than one `ai_transcript_audit` instance on the same proxy, the `ai_transcript_audit.*` transaction-log correlation fields reflect a single instance (the last writer wins); each instance's exported records remain correct and complete. Use one instance per proxy when transaction-log correlation matters.
 - *Transactions that end before any request-side capture hook.* The request body is captured once, at the backend-visible boundary (final request-body hook, or the reject/synthetic response hook for a `before_proxy` short-circuit). A staged candidate whose transaction ends before **any** of those run — for example a client disconnect after `before_proxy` but before dispatch — therefore emits its `log`-fallback record without `request_hash` and without a request excerpt. The envelope, status, sampling roll, guardrail metadata, and `capture_reason` are still recorded. The alternative (hashing and excerpting the pre-transform body on every request, then discarding or re-doing it once the backend-visible body is known) is what the deferral exists to remove.
 - *Records-per-minute is reserved at capture admission for sampling hits.* A sampled transaction that cannot reserve a slot in the current window is dropped at that point rather than re-checked at enqueue, so a record that would have squeezed into the next window boundary is dropped instead. Override-only candidates defer limiter acquisition until their final error/guardrail decision; this preserves audit priority over non-emitting in-flight work at the cost of capture work for those candidates. The per-window ceiling itself is unchanged, the window is anchored to the process-monotonic clock, and an uncommitted reservation released after the window rolls never decrements the live counter.
+
+## Record format
+
+Each request to `sink.endpoint_url` is a `POST` with `Content-Type: application/json`. The body is one JSON array of 1 to `sink.batch_size` records. A record of a buffered call in the default `redacted_body` mode looks like this:
+
+```json
+[
+  {
+    "version": 1,
+    "record_id": "5f0c6a4e-0c3e-4b0a-9a53-1f3f0b7d2c11",
+    "timestamp": "2026-07-01T12:00:00.123456+00:00",
+    "namespace": "ferrum",
+    "proxy_id": "chat-api",
+    "proxy_name": "Chat API",
+    "consumer_username": "alice",
+    "method": "POST",
+    "path": "/v1/chat",
+    "model": "gpt-4o",
+    "provider": "openai",
+    "status_code": 200,
+    "mode": "redacted_body",
+    "sampled": false,
+    "capture_reason": "guardrail",
+    "request_hash": "<64 hex digits>",
+    "response_hash": "<64 hex digits>",
+    "response_hash_scope": "full",
+    "response_hash_bytes": 133,
+    "request_body_truncated": false,
+    "response_body_truncated": false,
+    "request_body": "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Write to [REDACTED:email:<hmac-prefix>]\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}]}",
+    "response_body": "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}",
+    "tokens": {
+      "ai_prompt_tokens": "12",
+      "ai_completion_tokens": "3",
+      "ai_total_tokens": "15"
+    },
+    "guardrails": {
+      "ai_shield_warnings": "email"
+    },
+    "tool_names": ["get_weather"]
+  }
+]
+```
+
+An optional field that has no value is left out; it is never `null`. The column "Present" gives the usual condition. An absent field proves nothing about the call: the gateway may have been unable to read or keep the value, typically because a body was over a limit or a stream was cut.
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `version` | Integer | Always | Record format version, `1` |
+| `record_id` | String | Always | Id of the record, the same value as `ai_transcript_audit.record_id` in the transaction log |
+| `timestamp` | String | Always | RFC 3339 time in UTC at which the gateway built the record, after the response |
+| `namespace` | String | Always | Namespace of the proxy, else of the gateway |
+| `proxy_id`, `proxy_name` | String | When a proxy matched; the name only when the proxy has one | The matched proxy |
+| `consumer_username` | String | When the caller was identified and `privacy.include_consumer_username` is `true` | Consumer username, or the authenticated identity when no consumer matched |
+| `client_ip` | String | When `privacy.include_client_ip` is `true` | Client address |
+| `method` | String | Always | HTTP method |
+| `path` | String | Depends on `privacy.path_mode` | The path in the form that **Path privacy** describes |
+| `model` | String | When known; not in `hash_only` | The request's `model`, else the `ai_model` another plugin recorded. At most 256 bytes |
+| `model_truncated`, `model_hash` | Boolean, String | Only when `model` was shortened | `true`, and the keyed hash of the full name |
+| `provider` | String | When another plugin recorded it; not in `hash_only` | `ai_provider`, else the `ai_federation_provider` name |
+| `status_code` | Integer | Always | HTTP status of the response |
+| `grpc_status` | Integer | When the call ended as a gRPC call and the gateway could read the status | Final gRPC status |
+| `mode` | String | Always | The configured `mode` |
+| `sampled` | Boolean | Always | Whether the request won the `sampling.rate` roll. It can be `false`, because the overrides export records too |
+| `capture_reason` | String | Always | Why the record was exported; see the next table |
+| `request_hash` | String | When the request body was captured | Keyed hash of the backend-visible request body |
+| `response_hash`, `response_hash_scope`, `response_hash_bytes` | String, String, Integer | When the response body was captured | Keyed hash, what it covers (`full`, `partial`, `coded`, or `coded_partial`), and the number of bytes it covers |
+| `request_body_truncated`, `response_body_truncated` | Boolean | Always | `true` when the excerpt was shortened or withheld. `response_body_truncated` is also `true` when a captured stream did not end normally |
+| `request_body`, `response_body` | String | In `redacted_body` and `full_body`, when the body was captured and not withheld | The excerpt, as text. A JSON body is a string that holds JSON, not an object, and a shortened one may not parse |
+| `request_body_omitted_reason`, `response_body_omitted_reason` | String | Typically when an excerpt was withheld; a stream that was cut can have only the truncation flag | The reason; see **Transaction-log metadata** and **Native gRPC capture** for the values |
+| `tokens` | Object | When token metadata exists; not in `hash_only` | `ai_total_tokens`, `ai_prompt_tokens`, `ai_completion_tokens`, `ai_estimated_cost`, and `ai_streaming`, each when recorded |
+| `cache` | Object | When cache metadata exists; not in `hash_only` | The keys that **Cache telemetry** lists |
+| `guardrails` | Object | When guardrail metadata exists; not in `hash_only` | Transaction-log keys of the AI guard plugins, `ai_rate_limiter`, and `ai_federation` |
+| `tool_names` | Array of strings | With `capture.tool_calls: true`, when the gateway could read tool definitions from the request; not in `hash_only` | Names of the tools the request defines: at most 64 names, 128 bytes each |
+| `tool_names_truncated`, `tool_names_omitted`, `tool_names_hash` | Boolean, Integer, String | Only when a name was shortened or left out; `tool_names_omitted` only when one was left out | `true`, the number of names left out, and the keyed hash of all names |
+| `headers` | Object | See `capture.headers` | Response headers |
+| `mcp` | Object | With `capture.mcp_tool_calls: true`, for a request that is or may be an MCP `tools/call` | The calls and their outcome; see **MCP tool calls** |
+
+Every value in `tokens`, `cache`, and `guardrails` is a string, numbers included. A value whose key the [log redaction rules](../log_schema.md#fail-closed-metadata-allowlist) cover is written as `[REDACTED]`.
+
+| `capture_reason` | Meaning |
+|---|---|
+| `guardrail` | An AI guard plugin recorded a finding, for example a detected pattern, a body it could not inspect, or a tool decision other than `allow`, or another plugin cut the streamed response; and `sampling.always_capture_on_guardrail` is `true`. Not every refusal is such a finding; one that is not is captured as `error` or `sampled`, if at all |
+| `error` | The call failed, and `sampling.always_capture_on_error` is `true`. A status of 400 or higher, a non-zero gRPC status, a response body that did not complete, and a failed MCP call count as failures |
+| `sampled` | The request won the `sampling.rate` roll, and neither of the other reasons applies |
+
+`guardrail` wins over `error`, and both win over `sampled`.
+
+In an `mcp` section, `batch` and `calls` are always present; `calls_omitted` and `gateway` are present only when they have a value. `calls` can be empty when the request could not be read. A call has these fields:
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `tool` | String | When the client sent a name and it fits the limits; not in `hash_only` | The tool name the client called |
+| `tool_truncated` | Boolean | Only when `tool` was shortened, or left out because of the limits | `true` |
+| `arguments_hash` | String | When the arguments could be read | Keyed hash of `params.arguments` |
+| `arguments` | String | With `capture.mcp_arguments: true`, when the excerpt was not withheld | The arguments excerpt, as text |
+| `arguments_truncated` | Boolean | Only when the excerpt was shortened or withheld | `true` |
+| `arguments_omitted_reason` | String | Typically when the excerpt was withheld | The reason |
+| `result` | String | Typically when the gateway could relate the response to the call | `result`, `error`, `no_response` (a response was read, but it has no answer to this call), or `undecodable`. Without the field the outcome is unknown |
+| `is_error` | Boolean | With `result: "result"` | The `isError` value of the tool result |
+| `error_code` | Integer | With `result: "error"`, when the error has a code | The JSON-RPC error code |

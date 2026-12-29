@@ -9,7 +9,7 @@ Reusable, plugin-agnostic notification infrastructure in `src/notifications/`. T
 | `Notification` | `src/notifications/notification.rs` | Generic payload: title, body, severity, k/v fields, lifecycle action. No alert-specific fields. |
 | `NotificationChannel` | `src/notifications/channels/mod.rs` | Enum over Slack / Teams / Discord / Webhook / Email / PagerDuty / Opsgenie. Uniform `dispatch` surface. |
 | `parse_channels(egress_policy, json)` | `src/notifications/channels/mod.rs` | JSON → typed channel map with validation. |
-| `dispatch(...)` | `src/notifications/dispatch.rs` | Bounded-concurrency fan-out helper. |
+| `dispatch_one(...)` | `src/notifications/dispatch.rs` | Bounded-concurrency delivery of one notification to one channel, with classified retries. |
 | `templating::render_template` | `src/notifications/templating.rs` | `${var}` substitution + dry-run validation. |
 
 ## Channel JSON schema
@@ -163,7 +163,7 @@ Bounds (all enforced, all fail closed or truncate visibly):
 | Rendered subject / body | 512 B / 32 KiB, enforced during template substitution; truncated with `...` / `[truncated]` |
 | `${fields}` block | 8 KiB hard ceiling (names, values, separators, truncation marker); 512 B per value |
 | SMTP reply | 1 KiB per line, 64 lines, 16 KiB total |
-| Concurrent SMTP sessions per channel | 4 (further dispatches fail immediately rather than queue) |
+| Concurrent SMTP sessions per channel | 4 (a further attempt does not queue; it fails immediately as a transient failure) |
 | Timeouts | `connect_timeout_ms` applies independently to DNS resolution, TCP connect, and the TLS handshake (so a stalled connect can take up to 3× the configured value before it fails); `command_timeout_ms` is a per-phase budget, not a total wall-clock bound for the exchange — it applies independently to each write+flush and then to each reply read (a single command/reply exchange can therefore take up to 2× the value), and the `DATA` body write, terminator write, and final reply read each carry their own independent budget |
 
 Security notes:
@@ -190,7 +190,7 @@ These are always available to the operator-templated channels (generic `webhook`
 
 The `email` channel adds one more: `${fields}` — the notification's key/value rows rendered as `Name: value` lines.
 
-Callers can supply additional variables via `dispatch_with_vars`. The [`proxy_alerts` plugin](proxy_alerts.md#webhook-template-variables) adds `${rule_name}`, `${proxy_id}`, `${incident_key}`, `${observed}`, `${threshold}`, etc. Extra variables are consumed only by the `webhook` and `email` channels because Slack, Teams, Discord, PagerDuty, and Opsgenie use fixed native payload shapes. Generic notification variables win on key collisions, so a caller cannot shadow `${title}` or `${severity}`.
+Callers can supply additional variables via the `extras` argument of `dispatch_one`. The [`proxy_alerts` plugin](proxy_alerts.md#webhook-template-variables) adds `${rule_name}`, `${proxy_id}`, `${incident_key}`, `${observed}`, `${threshold}`, etc. Extra variables are consumed only by the `webhook` and `email` channels because Slack, Teams, Discord, PagerDuty, and Opsgenie use fixed native payload shapes. Generic notification variables win on key collisions, so a caller cannot shadow `${title}` or `${severity}`.
 
 Special characters:
 - `${name}` — variable substitution.
@@ -201,24 +201,33 @@ Special characters:
 ## Dispatch helper
 
 ```rust
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
-use ferrum_edge::notifications::{dispatch, Notification, NotificationChannel};
-use ferrum_edge::plugins::utils::http_client::PluginHttpClient;
+use ferrum_edge::notifications::{DeliveryRetryPolicy, DispatchGeneration, dispatch_one};
 
+// Create these once per caller and reuse them for every notification.
 let sem = Arc::new(Semaphore::new(8));
-dispatch(
+let generation = DispatchGeneration::new();
+
+let admitted = dispatch_one(
     Arc::new(my_notification),
-    &[Arc::clone(&channel)],
-    &sem,
-    &http_client,
+    Arc::new(HashMap::new()), // extra template variables
+    Arc::clone(&channel),
+    Arc::clone(&sem),
+    http_client.clone(),
+    Arc::clone(&generation),
+    DeliveryRetryPolicy::DEFAULT,
     "my_subsystem",
+    None, // optional settle callback
 );
 ```
 
-`dispatch` is fire-and-forget: each channel send runs on a detached task admitted through the process observability delivery registry under the supplied semaphore. When permits are exhausted alerts are dropped with a `warn!` (and `ferrum_notification_delivery_backpressure_dropped_total`) rather than queued — alert storms during a partial channel outage should be visible, not buffered. Each caller owns its own `Semaphore` so dispatch budgets do not interact across subsystems.
+`dispatch_one` sends to one channel; to fan out, call it once per channel. It returns `false` when the send was not admitted. The settle callback runs exactly once with the final `DispatchSettle`, including for a send that was not admitted. Call `generation.cancel()` when the caller is torn down to stop admission and cancel its in-flight sends.
 
-Transient transport/HTTP failures (408/429/5xx, connect/timeout) retry inside the same task with a bounded, jittered backoff while holding the permit. Permanent failures (other 4xx, egress denials) fail immediately. Process shutdown drains in-flight sends under the shared observability budget; sends still outstanding when that deadline expires are hard-aborted and increment `ferrum_notification_delivery_abandoned_at_deadline_total{channel_type=…}`.
+`dispatch_one` is fire-and-forget: each channel send runs on a detached task admitted through the process observability delivery registry under the supplied semaphore. When permits are exhausted alerts are dropped with a `warn!` (and `ferrum_notification_delivery_backpressure_dropped_total`) rather than queued — alert storms during a partial channel outage should be visible, not buffered. Each caller owns its own `Semaphore` so dispatch budgets do not interact across subsystems.
+
+Transient transport/HTTP failures (408/429/5xx, connect/timeout) retry inside the same task with a bounded, jittered backoff while holding the permit. Permanent failures (other 4xx, egress denials) fail immediately. The `email` channel does the same with SMTP outcomes: it retries temporary failures, for example a `4yz` reply, a timeout, a failed TLS handshake, or a full session cap, but not permanent ones, for example a `5yz` reply or an egress denial. Process shutdown drains in-flight sends under the shared observability budget; sends still outstanding when that deadline expires are hard-aborted and increment `ferrum_notification_delivery_abandoned_at_deadline_total{channel_type=…}`.
 
 Retiring a generation (reload / `Drop`) cancels its sends promptly: both the in-flight transport call and the backoff between attempts yield to the cancel signal, so an endpoint that accepts a connection and then stalls cannot pin a retired generation until the 60s HTTP client timeout. Cancellation is a **commit boundary, not an undo** — bytes already written may still reach and be acted on by the endpoint. It does guarantee that a retired send never commits `Succeeded`, `FailedTransient`, or `FailedPermanent`, never retries, and settles exactly once as `Abandoned`, invoking the producer callback once so reserved/pending producer state is rolled back.
 
@@ -280,11 +289,12 @@ Operator expectations for webhook and email consumers:
 ## Reusing the layer from a non-plugin caller
 
 ```rust
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 use ferrum_edge::notifications::{
-    dispatch, EventAction, Notification, NotificationField, Severity,
-    channels::parse_channels,
+    DeliveryRetryPolicy, DispatchGeneration, EventAction, Notification, Severity,
+    channels::parse_channels, dispatch_one,
 };
 use ferrum_edge::time_compat::UtcTimestamp;
 
@@ -296,6 +306,7 @@ let channels = parse_channels(http_client.backend_allow_ips(), &serde_json::json
 }))?;
 
 let sem = Arc::new(Semaphore::new(4));
+let generation = DispatchGeneration::new();
 let n = Notification::builder("Gateway entered draining state")
     .body("FD usage at 96% — overload manager has shed new connections")
     .severity(Severity::High)
@@ -305,13 +316,21 @@ let n = Notification::builder("Gateway entered draining state")
     .field("FD %", "96")
     .build();
 
-dispatch(
-    Arc::new(n),
-    &channels.values().cloned().collect::<Vec<_>>(),
-    &sem,
-    &http_client,
-    "overload_manager",
-);
+let n = Arc::new(n);
+let extras = Arc::new(HashMap::new());
+for channel in channels.values() {
+    dispatch_one(
+        Arc::clone(&n),
+        Arc::clone(&extras),
+        Arc::clone(channel),
+        Arc::clone(&sem),
+        http_client.clone(),
+        Arc::clone(&generation),
+        DeliveryRetryPolicy::DEFAULT,
+        "overload_manager",
+        None,
+    );
+}
 ```
 
 ## When to extend this module

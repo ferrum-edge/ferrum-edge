@@ -20,12 +20,8 @@
 {{- end -}}
 {{- $nodeWaypointRegistryEnabled := eq $ambientTopology "node_waypoint" -}}
 {{- /* NodeWaypoint UDP/DTLS Service-path steering shells out to
-       iptables/ip6tables/ip (`HostNamespaceSteerBackend`). Only `true`/`1`
-       enable it — matches `node_waypoint_udp_listeners_enabled_from_env`. */ -}}
-{{- $nodeWaypointUdpListeners := false -}}
-{{- if and $nodeWaypointRegistryEnabled (hasKey $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED") -}}
-{{- $nodeWaypointUdpListeners = has (lower (trim (toString (index $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED")))) (list "true" "1") -}}
-{{- end -}}
+       iptables/ip6tables/ip (`HostNamespaceSteerBackend`). */ -}}
+{{- $nodeWaypointUdpListeners := and $nodeWaypointRegistryEnabled (include "ferrum-mesh.nodeWaypointUdpListeners" $ambientEnv) -}}
 {{- $nodeWaypointRegistryMountPath := toString .Values.nodeAgent.podRegistryDir -}}
 {{- if hasKey $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR" -}}
 {{- $nodeWaypointRegistryMountPath = toString (index $ambientEnv "FERRUM_MESH_NODE_WAYPOINT_POD_REGISTRY_DIR") -}}
@@ -103,7 +99,7 @@
        grant): it publishes the registry from the API server and host cgroup
        tree and never enters a pod netns. The tools-capable image is selected separately
        below (`-ebpf-tools` for the Ambient UDP lifecycle and NodeWaypoint UDP
-       listeners, distroless `-ebpf` otherwise); do not conflate the two — they
+       listeners; `-ebpf` is enough otherwise); do not conflate the two — they
        have different security contracts. */ -}}
 {{- $ambientInNetnsCapture := or $nodeWaypointRegistryEnabled $ambientUdpLifecycle -}}
 {{- /* SYS_ADMIN + SYS_PTRACE are needed ONLY by the placements that enter
@@ -311,10 +307,13 @@
        NodeWaypoint that has UDP listeners enabled materializes the listener
        (direct node-address probes work) but never installs steering, so
        ClusterIP traffic is DNAT-ed by kube-proxy and dropped by the pod-veth
-       guard. TCP-only NodeWaypoint stays distroless. The node-agent never
-       receives this image. An operator tag that already names a variant is
-       left alone, and an explicit "-ebpf" tag is PROMOTED (not double-suffixed)
-       when tools are required. */ -}}
+       guard. TCP-only NodeWaypoint needs only "-ebpf", and so does the
+       node-agent with fallbackMode=fail. (The deprecated fallbackMode=iptables
+       runs `sh -c` to remove stale host rules and needs "-ebpf-tools".) They
+       receive "-ebpf-tools" only when the tag they use names it. When tools are
+       required, an unpinned "-ebpf" tag is PROMOTED (not double-suffixed). A tag
+       that pins a digest is never changed: it must already name a sufficient
+       variant, or the render fails. */ -}}
 {{- if or $ambientUdpLifecycle $nodeWaypointUdpListeners -}}
 {{- $ambientImageTag = include "ferrum-mesh.toolsImageTag" $ambientImageTag -}}
 {{- else if or (eq (lower (toString .Values.ambient.captureMode)) "ebpf") (eq $ambientTopology "node_waypoint") -}}

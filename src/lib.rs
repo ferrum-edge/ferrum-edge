@@ -4663,7 +4663,7 @@ pub mod _test_support {
         crate::plugins::transaction_log_schema::validate_config_graph(
             config,
             &crate::plugins::PluginHttpClient::default(),
-            true,
+            |_| true,
         )
     }
 
@@ -4697,8 +4697,9 @@ pub mod _test_support {
         crate::config::validation_pipeline::collect_rejecting_runtime_config_errors(config)
     }
 
-    /// Drop every enabled plugin config the shared construction gate refuses,
-    /// returning the operator-facing rejection messages (issue #4526).
+    /// Quarantine every enabled OptionalFailOpen plugin config the shared
+    /// construction gate refuses, returning the operator-facing rejection
+    /// messages (issue #4526).
     pub fn quarantine_unconstructible_plugin_configs_for_test(
         config: &mut crate::config::types::GatewayConfig,
     ) -> Vec<String> {
@@ -4845,6 +4846,19 @@ pub mod _test_support {
             .await
             .map(TestNamespaceConfigAdmissionGuard)
             .map_err(|_error| "namespace config admission unavailable".to_string())
+    }
+
+    /// Replace how long an admin write waits for the config admission lease of
+    /// `namespace` while another writer holds it, so external tests can reach
+    /// the contention refusal without holding a lease for its full duration.
+    #[cfg(feature = "test-support")]
+    pub fn set_namespace_config_admission_max_wait_for_test(
+        namespace: &str,
+        max_wait: std::time::Duration,
+    ) {
+        crate::admin::crud::set_config_admission_lease_acquire_max_wait_for_test(
+            namespace, max_wait,
+        );
     }
 
     /// Opaque handle around the production admission guard for external tests.
@@ -8563,6 +8577,30 @@ pub mod _test_support {
         registry: std::sync::Arc<crate::plugins::prometheus_metrics::MetricsRegistry>,
     ) -> Result<crate::plugins::grpc_method_router::GrpcMethodRouter, String> {
         crate::plugins::grpc_method_router::GrpcMethodRouter::new(
+            config,
+            crate::plugins::PluginHttpClient::default(),
+        )
+        .map(|plugin| plugin.with_metrics_registry_for_test(registry))
+    }
+
+    /// Construct an AI rate limiter with an isolated metrics registry.
+    pub fn ai_rate_limiter_with_metrics_registry_for_test(
+        config: &serde_json::Value,
+        registry: std::sync::Arc<crate::plugins::prometheus_metrics::MetricsRegistry>,
+    ) -> Result<crate::plugins::ai_rate_limiter::AiRateLimiter, String> {
+        crate::plugins::ai_rate_limiter::AiRateLimiter::new(
+            config,
+            crate::plugins::PluginHttpClient::default(),
+        )
+        .map(|plugin| plugin.with_metrics_registry_for_test(registry))
+    }
+
+    /// Construct a GraphQL plugin with an isolated metrics registry.
+    pub fn graphql_with_metrics_registry_for_test(
+        config: &serde_json::Value,
+        registry: std::sync::Arc<crate::plugins::prometheus_metrics::MetricsRegistry>,
+    ) -> Result<crate::plugins::graphql::GraphqlPlugin, String> {
+        crate::plugins::graphql::GraphqlPlugin::new(
             config,
             crate::plugins::PluginHttpClient::default(),
         )

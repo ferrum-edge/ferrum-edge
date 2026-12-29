@@ -237,10 +237,11 @@ use super::utils::ai_model_glob::{
     matches_model_glob,
 };
 use super::utils::ai_translation::{
-    MAX_TOOL_ARGUMENTS_BYTES, MAX_TOOL_CALL_ID_BYTES, ParsedToolCall, ToolArgumentsField,
-    ToolCallIdError, openai_max_output_tokens, openai_sampling_number, parse_openai_tool_calls,
-    parse_tool_arguments_object, present_tool_calls, read_tool_call_id,
-    screen_gemini_strict_schema_document, tool_result_text, valid_tool_name,
+    ControlRefusal, MAX_TOOL_ARGUMENTS_BYTES, MAX_TOOL_CALL_ID_BYTES, ParsedToolCall,
+    ToolArgumentsField, ToolCallIdError, openai_max_output_tokens, openai_sampling_number,
+    parse_openai_tool_calls, parse_tool_arguments_object, present_tool_calls, read_tool_call_id,
+    refuse_untranslatable_controls, screen_gemini_strict_schema_document, tool_result_text,
+    valid_tool_name,
 };
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::content_encoding::{
@@ -630,6 +631,8 @@ pub(crate) struct AiStreamRouterClaim {
     /// normalizer's fail-closed tool-use guard. Always `false` for providers
     /// whose responses this instance does not translate.
     tool_choice_none: bool,
+    /// Type of the selected provider; `None` for an external owner's claim.
+    provider_type: Option<ProviderType>,
     /// Set by this instance's own `transform_request_body` hook once the
     /// Anthropic or Gemini representation was produced. Read by
     /// `on_final_request_body_with_context`, which runs on the SAME context
@@ -757,6 +760,21 @@ impl AiStreamRouterClaim {
         &self.authority
     }
 
+    /// Whether `content_type`, the provider's own label, names the Anthropic or
+    /// Gemini stream this claim asked for, normalized or not.
+    #[inline]
+    pub(crate) fn is_provider_stream(
+        &self,
+        response_status: u16,
+        content_type: Option<&str>,
+    ) -> bool {
+        (200..300).contains(&response_status)
+            && self.provider_type.is_some_and(|provider_type| {
+                classify_provider_stream_media(provider_type, content_type)
+                    == ProviderStreamMediaDecision::Normalize
+            })
+    }
+
     /// Whether the request context still targets exactly what this claim
     /// committed (`GHSA-xhp5-hqj8-3mwg`). Shared with every non-`ai_stream_router`
     /// owner so the destination witness cannot drift between claim owners.
@@ -812,10 +830,10 @@ pub(crate) struct ExternalProviderClaimParts {
 /// compares `claim.owner` against its own instance id and stands down on a
 /// mismatch, which is exactly the behavior an externally owned claim needs.
 ///
-/// `tool_choice_none` and `request_translated` are deliberately fixed to
-/// `false`: they gate `ai_stream_router`'s own Anthropic/Gemini translation
-/// witnesses, and an external owner that performs no translation must not be
-/// able to set either.
+/// `tool_choice_none`, `provider_type` and `request_translated` are
+/// deliberately fixed: they gate `ai_stream_router`'s own Anthropic/Gemini
+/// translation witnesses, and an external owner that performs no translation
+/// must not be able to set any of them.
 pub(crate) fn mint_external_provider_claim(
     parts: ExternalProviderClaimParts,
 ) -> AiStreamRouterClaim {
@@ -824,6 +842,7 @@ pub(crate) fn mint_external_provider_claim(
         provider_index: parts.provider_index,
         model: parts.model,
         tool_choice_none: false,
+        provider_type: None,
         request_translated: false,
         scheme: parts.scheme,
         host: parts.host,
@@ -2268,8 +2287,8 @@ fn present<'a>(openai_body: &'a Value, field: &str) -> Option<&'a Value> {
 
 /// Shared closed-shape checks for OpenAI parameters neither translated provider
 /// can represent in a streamed generation (`logit_bias`, `logprobs`,
-/// `top_logprobs`) plus the output bound, sampling-number, `stop`, and
-/// `parallel_tool_calls` typing.
+/// `top_logprobs`, and the controls `ai_federation` refuses too) plus the
+/// output bound, sampling-number, `stop`, and `parallel_tool_calls` typing.
 fn validate_common_request_params(
     openai_body: &Value,
     provider_label: &str,
@@ -2323,7 +2342,17 @@ fn validate_common_request_params(
             "parallel_tool_calls must be a boolean",
         ));
     }
-    Ok(())
+    refuse_untranslatable_controls(openai_body).map_err(|refusal| match refusal {
+        ControlRefusal::Unrepresentable {
+            param,
+            field,
+            detail,
+        } => ParamRejection::unsupported(
+            param,
+            format!("{field} is not supported for {provider_label} translation ({detail})"),
+        ),
+        ControlRefusal::Malformed { param, message } => ParamRejection::invalid(param, message),
+    })
 }
 
 /// `n`, as a positive integer, when present.
@@ -2442,6 +2471,14 @@ fn validate_anthropic_request_params(openai_body: &Value) -> Result<(), ParamRej
 /// refuse.
 fn validate_gemini_request_params(openai_body: &Value) -> Result<(), ParamRejection> {
     validate_common_request_params(openai_body, "Gemini")?;
+    // Gemini has thinking budgets and levels that differ between model
+    // families, so no value means what the client asked for.
+    if present(openai_body, "reasoning_effort").is_some() {
+        return Err(ParamRejection::unsupported(
+            "reasoning_effort",
+            "reasoning_effort has no Gemini equivalent",
+        ));
+    }
     openai_choice_count(openai_body)?;
     for penalty in ["presence_penalty", "frequency_penalty"] {
         if present(openai_body, penalty).is_some_and(|value| !value.is_number()) {
@@ -3979,6 +4016,7 @@ impl Plugin for AiStreamRouter {
             provider_index,
             model: model.clone(),
             tool_choice_none,
+            provider_type: Some(provider.provider_type),
             // The transform hook has not run yet; it sets this on the same
             // context the final body hook reads.
             request_translated: false,

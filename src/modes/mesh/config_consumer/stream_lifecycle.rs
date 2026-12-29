@@ -637,6 +637,13 @@ pub struct MeshConfigStreamStatus {
     pub liveness_bound_seconds: u64,
 }
 
+impl MeshConfigStreamStatus {
+    /// Whether [`Self::state`] is [`MeshConfigStreamState::Connected`].
+    pub fn is_connected(&self) -> bool {
+        self.state == MeshConfigStreamState::Connected.as_label()
+    }
+}
+
 /// Whether a tracked stream is currently attached to its control plane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeshStreamAttachment {

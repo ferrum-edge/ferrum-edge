@@ -759,8 +759,9 @@ pub enum MessageField {
     Text,
     /// The name of a tool the client is asked to run.
     ToolName,
-    /// The arguments of that tool: a serialized JSON string (OpenAI, Cohere v2)
-    /// or an already decoded document (Ollama).
+    /// The arguments of that tool: a serialized JSON string (OpenAI, Cohere v2),
+    /// an already decoded document (Ollama), or the free text of an OpenAI
+    /// custom call.
     ToolArguments,
     /// A decoded JSON document returned beside the completion: the tool outputs
     /// and documents a Cohere v2 citation cites (`citations[].sources`).
@@ -851,10 +852,35 @@ pub fn visit_message_side_texts<'a>(
     }
 }
 
+/// The object that a chat-completion tool call of each type holds, and the
+/// member of it with the input: a `function` call has JSON arguments, a `custom`
+/// call free text. Both hold the tool's `name`.
+pub const TOOL_CALL_WRAPPERS: [(&str, &str); 2] = [("function", "arguments"), ("custom", "input")];
+
+/// The values of one chat-completion tool call that play the role of
+/// `function.{field}`, each with its wrapper and member name. A call without a
+/// `function` object is read as one.
+pub fn tool_call_values<'a>(
+    call: &'a Value,
+    field: &'a str,
+) -> impl Iterator<Item = (&'static str, &'a str, &'a Value)> {
+    TOOL_CALL_WRAPPERS
+        .into_iter()
+        .filter_map(move |(wrapper, input)| {
+            let holder = match call.get(wrapper) {
+                Some(holder) => holder,
+                None if wrapper == "function" => call,
+                None => return None,
+            };
+            let member = if field == "arguments" { input } else { field };
+            Some((wrapper, member, holder.get(member)?))
+        })
+}
+
 /// Visit every model-authored field of one assistant message: `content`, the
 /// [`MESSAGE_TEXT_MEMBERS`], `reasoning_details[]`, the OpenAI audio reply's
 /// `audio.transcript`, the Cohere v2 `citations[].sources`, the legacy
-/// `function_call`, and `tool_calls[].function`.
+/// `function_call`, and the [`TOOL_CALL_WRAPPERS`] of `tool_calls[]`.
 ///
 /// `content` is visited whole, so the parts [`visit_message_side_texts`] reads
 /// out of it are the caller's to find.
@@ -893,21 +919,23 @@ pub fn visit_message_fields<'a>(
             visit(MessageField::Document, sources);
         }
     }
-    let mut visit_function = |function: Option<&'a Value>| {
-        let Some(function) = function else {
+    let mut visit_call = |call: Option<&'a Value>, input: &str| {
+        let Some(call) = call else {
             return;
         };
-        if let Some(name) = function.get("name") {
+        if let Some(name) = call.get("name") {
             visit(MessageField::ToolName, name);
         }
-        if let Some(arguments) = function.get("arguments") {
-            visit(MessageField::ToolArguments, arguments);
+        if let Some(input) = call.get(input) {
+            visit(MessageField::ToolArguments, input);
         }
     };
-    visit_function(message.get("function_call"));
+    visit_call(message.get("function_call"), "arguments");
     if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
         for tool_call in tool_calls {
-            visit_function(tool_call.get("function"));
+            for (wrapper, input) in TOOL_CALL_WRAPPERS {
+                visit_call(tool_call.get(wrapper), input);
+            }
         }
     }
 }
@@ -950,21 +978,23 @@ pub fn visit_message_fields_mut(
             visit(MessageField::Document, sources);
         }
     }
-    let mut visit_function = |function: Option<&mut Value>| {
-        let Some(function) = function else {
+    let mut visit_call = |call: Option<&mut Value>, input: &str| {
+        let Some(call) = call else {
             return;
         };
-        if let Some(name) = function.get_mut("name") {
+        if let Some(name) = call.get_mut("name") {
             visit(MessageField::ToolName, name);
         }
-        if let Some(arguments) = function.get_mut("arguments") {
-            visit(MessageField::ToolArguments, arguments);
+        if let Some(input) = call.get_mut(input) {
+            visit(MessageField::ToolArguments, input);
         }
     };
-    visit_function(message.get_mut("function_call"));
+    visit_call(message.get_mut("function_call"), "arguments");
     if let Some(tool_calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
         for tool_call in tool_calls {
-            visit_function(tool_call.get_mut("function"));
+            for (wrapper, input) in TOOL_CALL_WRAPPERS {
+                visit_call(tool_call.get_mut(wrapper), input);
+            }
         }
     }
 }

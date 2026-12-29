@@ -1001,11 +1001,124 @@ fn serving_mode_quarantine_drops_only_unconstructible_optional_plugins() {
 }
 
 #[test]
+fn serving_mode_quarantine_keeps_rows_that_a_proxy_association_references() {
+    // Every association must resolve, so removing the row a proxy lists would
+    // make the rejecting contract refuse the snapshot the quarantine is meant
+    // to save. The plugin cache omits the retained rows instead.
+    let proxy = |id: &str, plugin_config_id: &str| -> ferrum_edge::config::types::Proxy {
+        serde_json::from_value(json!({
+            "id": id,
+            "listen_path": format!("/{id}"),
+            "backend_scheme": "http",
+            "backend_host": "127.0.0.1",
+            "backend_port": 8080,
+            "plugins": [{"plugin_config_id": plugin_config_id}],
+        }))
+        .expect("proxy fixture")
+    };
+    let malformed = |id: &str, scope: PluginScope, proxy_id: Option<&str>| {
+        let mut row = plugin_config_for_gate(id, "transaction_debugger", json!({"filtr": {}}));
+        row.scope = scope;
+        row.proxy_id = proxy_id.map(str::to_string);
+        row
+    };
+    let mut config = GatewayConfig {
+        proxies: vec![proxy("one", "scoped-typo"), proxy("two", "group-typo")],
+        plugin_configs: vec![
+            malformed("global-typo", PluginScope::Global, None),
+            malformed("scoped-typo", PluginScope::Proxy, Some("one")),
+            malformed("group-typo", PluginScope::ProxyGroup, None),
+            malformed("unattached-group-typo", PluginScope::ProxyGroup, None),
+        ],
+        ..GatewayConfig::default()
+    };
+    config.normalize_fields();
+
+    let quarantined =
+        ferrum_edge::_test_support::quarantine_unconstructible_plugin_configs_for_test(&mut config);
+
+    let expected = [
+        "global-typo",
+        "scoped-typo",
+        "group-typo",
+        "unattached-group-typo",
+    ];
+    assert_eq!(quarantined.len(), expected.len(), "{quarantined:?}");
+    for (message, id) in quarantined.iter().zip(expected) {
+        assert!(
+            message.contains(&format!("{id:?}")),
+            "every refused row is reported, in snapshot order: {quarantined:?}"
+        );
+    }
+    let surviving: Vec<&str> = config
+        .plugin_configs
+        .iter()
+        .map(|pc| pc.id.as_str())
+        .collect();
+    assert_eq!(surviving, vec!["scoped-typo", "group-typo"]);
+    let errors =
+        ferrum_edge::_test_support::collect_rejecting_runtime_config_errors_for_test(&config);
+    assert!(
+        errors.is_empty(),
+        "a quarantined row must not reject the snapshot: {errors:?}"
+    );
+}
+
+#[test]
+fn serving_mode_quarantine_covers_schema_ref_plugins() {
+    // A plugin with a `schema_ref` is constructed in the staged schema graph,
+    // so a refusal there must reach the quarantine too. A reference that does
+    // not resolve is a graph error and still rejects the snapshot.
+    let mut config = GatewayConfig {
+        plugin_configs: vec![
+            plugin_config_for_gate(
+                "schemas",
+                "transaction_log_schema",
+                json!({"schemas": {"audit": {}}}),
+            ),
+            plugin_config_for_gate(
+                "referrer-typo",
+                "transaction_debugger",
+                json!({"schema_ref": "audit", "filtr": {}}),
+            ),
+            plugin_config_for_gate(
+                "dangling",
+                "transaction_debugger",
+                json!({"schema_ref": "missing"}),
+            ),
+        ],
+        ..GatewayConfig::default()
+    };
+    config.normalize_fields();
+
+    let quarantined =
+        ferrum_edge::_test_support::quarantine_unconstructible_plugin_configs_for_test(&mut config);
+
+    assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+    assert!(
+        quarantined[0].contains("referrer-typo"),
+        "the message names the refused row: {quarantined:?}"
+    );
+    let surviving: Vec<&str> = config
+        .plugin_configs
+        .iter()
+        .map(|pc| pc.id.as_str())
+        .collect();
+    assert_eq!(surviving, vec!["schemas", "dangling"]);
+    let errors =
+        ferrum_edge::_test_support::collect_rejecting_runtime_config_errors_for_test(&config);
+    assert!(
+        errors.len() == 1 && errors[0].contains("dangling"),
+        "only the dangling reference rejects the snapshot: {errors:?}"
+    );
+}
+
+#[test]
 fn database_mode_quarantines_instead_of_exiting_before_the_admin_listener() {
     // The defect was an ordering one: `ProxyState::new` ran before the admin
     // listener bound, so a row no serving mode could construct exited the
     // process with no in-band repair path. Serving-mode full loads now
-    // quarantine; CP loads still reject so the row is never broadcast.
+    // quarantine; CP loads never do.
     let db_loader = include_str!("../../../src/config/db_loader.rs");
     let mongo = include_str!("../../../src/config/mongo_store.rs");
     for (label, source) in [("sqlx", db_loader), ("mongo", mongo)] {
@@ -1022,7 +1135,7 @@ fn database_mode_quarantines_instead_of_exiting_before_the_admin_listener() {
         );
         assert!(
             source.contains("matches!(purpose, FullConfigLoadPurpose::Runtime)"),
-            "{label}: only serving-mode loads may quarantine — CP admission must reject"
+            "{label}: only serving-mode loads may quarantine"
         );
     }
 

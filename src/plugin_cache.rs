@@ -466,7 +466,7 @@ impl Plugin for MeshRouteDispatchFinalizer {
     /// Cache-internal request-phase sentinel: never replaces a response body.
     /// Declare `Never` explicitly — the internal name is absent from the public
     /// built-in inventory, so the trait default would resolve to `Undeclared`
-    /// and the shared producer gate would refuse every buffered response
+    /// and the shared producer gate would refuse ordinary buffered responses
     /// (GHSA-pwcm-6rh8-f2gh).
     fn response_body_production(&self) -> crate::plugins::ResponseBodyProduction {
         crate::plugins::ResponseBodyProduction::Never
@@ -1181,10 +1181,11 @@ pub(crate) fn validate_plugin_security_composition(
                 ));
             }
             // No separate `enforces_final_backend_header_policy` rule here
-            // (`GHSA-xhp5-hqj8-3mwg`): today's declarers — `ai_stream_router` and
-            // a streaming-enabled `ai_federation` — are already refused by the
-            // deferred request-body transformer rule above (both rewrite the
-            // provider-visible body), and response caching admits only GET/HEAD
+            // (`GHSA-xhp5-hqj8-3mwg`): today's declarers — `ai_stream_router`,
+            // a streaming-enabled `ai_federation`, and an aggregate-mode
+            // `mcp_gateway` — are already refused by the deferred request-body
+            // transformer rule above (all three rewrite the backend-visible
+            // body), and response caching admits only GET/HEAD
             // with a transport-proven empty upload — a population no POST JSON
             // claim can reach. Add one if a body-less plugin ever declares the
             // capability.
@@ -3067,8 +3068,9 @@ pub(crate) fn validate_tcp_connection_throttle_attachments(
 /// `api_chargeback`, which needs the parsed relay only when it prices
 /// bandwidth and answers from its parsed pricing without being constructed. An
 /// out-of-tree plugin is constructed and asked through
-/// [`Plugin::requires_websocket_framing`]; a plugin that cannot be constructed
-/// is reported as an error so the caller fails closed.
+/// [`Plugin::requires_websocket_framing`]. One that cannot be constructed needs
+/// no relay when the cache omits it, and is reported as an error otherwise so
+/// the caller fails closed.
 fn plugin_config_may_require_websocket_framing(
     pc: &PluginConfig,
     http_client: &PluginHttpClient,
@@ -3090,6 +3092,7 @@ fn plugin_config_may_require_websocket_framing(
     match crate::plugins::create_plugin_with_http_client(name, &pc.config, http_client.clone()) {
         Ok(Some(plugin)) => Ok(plugin.requires_websocket_framing()),
         Ok(None) => Err(format!("unknown plugin {name:?}")),
+        Err(_) if unconstructible_plugin_is_omitted(name) => Ok(false),
         Err(error) => Err(error),
     }
 }
@@ -3482,6 +3485,13 @@ pub(crate) fn udp_datagram_policy_digest(plugins: &[Arc<dyn Plugin>]) -> UdpData
     hasher.finalize()
 }
 
+/// Whether the cache leaves out an instance of `plugin_name` that cannot be
+/// constructed, instead of refusing the whole generation.
+fn unconstructible_plugin_is_omitted(plugin_name: &str) -> bool {
+    crate::plugins::plugin_failure_policy(plugin_name)
+        == Some(PluginFailurePolicy::OptionalFailOpen)
+}
+
 /// Apply the shared post-construction contract to a plugin instance built for
 /// `pc`: compile and admit an execution trigger, wrap a priority override, and
 /// turn a construction failure into the configured failure-policy outcome.
@@ -3577,8 +3587,6 @@ fn finalize_created_plugin(
             }
         }
         Err(e) => {
-            let failure_policy = crate::plugins::plugin_failure_policy(&pc.plugin_name)
-                .unwrap_or(PluginFailurePolicy::FailClosed);
             let msg = format!(
                 "Plugin {:?} (plugin_config_id={:?}, scope={:?}, proxy_id={:?}) config validation failed: {}",
                 pc.plugin_name,
@@ -3587,7 +3595,7 @@ fn finalize_created_plugin(
                 pc.proxy_id.as_deref().unwrap_or("<none>"),
                 e
             );
-            if failure_policy == PluginFailurePolicy::OptionalFailOpen {
+            if unconstructible_plugin_is_omitted(&pc.plugin_name) {
                 warn!(
                     "Optional plugin omitted after validation failure: {}",
                     crate::startup::sanitize_startup_cause(&msg, &[])
@@ -10192,7 +10200,8 @@ impl PluginCache {
         (inner.adaptive_concurrency_instances.len(), totals)
     }
 
-    /// Total number of tracked rate-limiter keys across all plugin instances.
+    /// Total number of keys tracked across all plugin instances that report a
+    /// count: rate limiters and other stateful plugins such as caches.
     pub fn total_rate_limiter_keys(&self) -> usize {
         let mut total = 0usize;
         let mut seen = std::collections::HashSet::new();

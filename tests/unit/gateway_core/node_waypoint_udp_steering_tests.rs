@@ -2428,12 +2428,11 @@ fn production_steer_backend_executes_generated_scripts_through_sh() {
 fn node_waypoint_udp_listeners_select_the_tools_capable_runtime() {
     let chart = repo_file("charts/ferrum-mesh/templates/ambient-daemonset.yaml");
     assert!(
-        chart.contains("$nodeWaypointUdpListeners"),
-        "the chart must parse FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED"
-    );
-    assert!(
-        chart.contains("FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED"),
-        "the chart must read the UDP listener enablement env from ambient.env"
+        chart.contains(
+            "{{- $nodeWaypointUdpListeners := and $nodeWaypointRegistryEnabled \
+             (include \"ferrum-mesh.nodeWaypointUdpListeners\" $ambientEnv) -}}"
+        ),
+        "the DaemonSet must take the UDP listener switch from the shared helper and ambient.env"
     );
     assert!(
         chart.contains("{{- if or $ambientUdpLifecycle $nodeWaypointUdpListeners -}}"),
@@ -2444,8 +2443,27 @@ fn node_waypoint_udp_listeners_select_the_tools_capable_runtime() {
         "Ambient and injector shell consumers must share tools-tag promotion"
     );
     let helpers = repo_file("charts/ferrum-mesh/templates/_helpers.tpl");
+    let switch = helpers
+        .split_once("{{- define \"ferrum-mesh.nodeWaypointUdpListeners\" -}}")
+        .and_then(|(_, rest)| rest.split_once("\n{{- end -}}"))
+        .map(|(body, _)| body)
+        .expect("the chart must define ferrum-mesh.nodeWaypointUdpListeners");
+    assert!(
+        switch.contains("$flag := \"FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED\""),
+        "the helper must read the variable that the binary reads"
+    );
+    assert!(
+        switch.contains("(has (lower (trim (toString (index . $flag)))) (list \"true\" \"1\"))"),
+        "of the plain values only `true` and `1` may turn the listeners on, as in the binary"
+    );
+    assert!(
+        switch.contains(
+            "(include \"ferrum-mesh.envHasExternalSource\" (dict \"env\" . \"name\" $flag))"
+        ),
+        "a flag from an external source must count as on, because the chart cannot read it"
+    );
     assert!(helpers.contains("trimSuffix \"-ebpf\" ."));
-    assert!(helpers.contains("hasSuffix \"-ebpf-tools\" ."));
+    assert!(helpers.contains("hasSuffix \"-ebpf-tools\" (first (splitList \"@\" .))"));
 
     let node_agent = repo_file("charts/ferrum-mesh/templates/node-agent-daemonset.yaml");
     assert!(

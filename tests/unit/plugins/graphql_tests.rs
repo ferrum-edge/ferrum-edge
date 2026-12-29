@@ -597,6 +597,137 @@ async fn test_named_operation_rate_limiting() {
     assert_reject(result, Some(429));
 }
 
+// ── Rate-limit metric accounting ──
+
+/// Quota refusals of both rate maps are rate-limit rejections and must be
+/// counted in `ferrum_rate_limit_exceeded_total`; policy refusals are not.
+#[tokio::test]
+async fn quota_refusals_increment_rate_limit_exceeded_metric() {
+    use ferrum_edge::_test_support::graphql_with_metrics_registry_for_test;
+    use ferrum_edge::plugins::Plugin;
+    use ferrum_edge::plugins::prometheus_metrics::MetricsRegistry;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let query = "query GetUser { user { name } }";
+    for mut config in [
+        json!({"type_rate_limits": {
+            "query": { "max_requests": 1, "window_seconds": 60 }
+        }}),
+        json!({"operation_rate_limits": {
+            "GetUser": { "max_requests": 1, "window_seconds": 60 }
+        }}),
+    ] {
+        config["introspection_allowed"] = json!(false);
+        // Only this plugin owns the registry, so no concurrent test can satisfy
+        // the assertions.
+        let registry = Arc::new(MetricsRegistry::new());
+        let plugin =
+            graphql_with_metrics_registry_for_test(&config, Arc::clone(&registry)).unwrap();
+
+        let mut ctx = create_graphql_context("{ __schema { types { name } } }", None);
+        assert_reject(
+            plugin
+                .before_proxy(&mut ctx, &mut make_graphql_headers())
+                .await,
+            Some(403),
+        );
+        let mut ctx = create_graphql_context(query, Some("GetUser"));
+        assert_continue(
+            plugin
+                .before_proxy(&mut ctx, &mut make_graphql_headers())
+                .await,
+        );
+        assert_eq!(
+            registry.rate_limit_exceeded.load(Ordering::Relaxed),
+            0,
+            "admission and policy refusals must not count as quota refusals: {config}"
+        );
+
+        for expected in 1..=2 {
+            let mut ctx = create_graphql_context(query, Some("GetUser"));
+            match plugin
+                .before_proxy(&mut ctx, &mut make_graphql_headers())
+                .await
+            {
+                PluginResult::Reject {
+                    status_code,
+                    headers,
+                    ..
+                } => {
+                    assert_eq!(status_code, 429);
+                    assert_eq!(
+                        headers.get("x-graphql-ratelimit-limit").map(String::as_str),
+                        Some("1")
+                    );
+                    assert_eq!(
+                        headers
+                            .get("x-graphql-ratelimit-remaining")
+                            .map(String::as_str),
+                        Some("0")
+                    );
+                }
+                other => panic!("expected a quota refusal, got {other:?}"),
+            }
+            assert_eq!(
+                registry.rate_limit_exceeded.load(Ordering::Relaxed),
+                expected,
+                "each quota refusal must count once: {config}"
+            );
+        }
+        assert_eq!(
+            registry
+                .rate_limit_unavailable_denials
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+}
+
+/// A `503` for an unreachable centralized store is not a quota refusal: it
+/// counts in `ferrum_rate_limit_enforcement_unavailable_total` instead.
+#[tokio::test]
+async fn unavailable_enforcement_increments_its_own_metric() {
+    use ferrum_edge::_test_support::graphql_with_metrics_registry_for_test;
+    use ferrum_edge::plugins::Plugin;
+    use ferrum_edge::plugins::prometheus_metrics::MetricsRegistry;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    for mut config in [
+        json!({"type_rate_limits": {
+            "query": { "max_requests": 5, "window_seconds": 60 }
+        }}),
+        json!({"operation_rate_limits": {
+            "GetUser": { "max_requests": 5, "window_seconds": 60 }
+        }}),
+    ] {
+        config["sync_mode"] = json!("redis");
+        config["redis_url"] = json!("redis://127.0.0.1:1/0");
+        config["redis_connect_timeout_seconds"] = json!(1);
+        config["redis_health_check_interval_seconds"] = json!(3600);
+        let registry = Arc::new(MetricsRegistry::new());
+        let plugin =
+            graphql_with_metrics_registry_for_test(&config, Arc::clone(&registry)).unwrap();
+
+        let mut ctx = create_graphql_context("query GetUser { user { name } }", Some("GetUser"));
+        assert_reject(
+            plugin
+                .before_proxy(&mut ctx, &mut make_graphql_headers())
+                .await,
+            Some(503),
+        );
+        assert_eq!(
+            registry
+                .rate_limit_unavailable_denials
+                .load(Ordering::Relaxed),
+            1,
+            "{config}"
+        );
+        assert_eq!(registry.rate_limit_exceeded.load(Ordering::Relaxed), 0);
+    }
+}
+
 #[tokio::test]
 async fn test_consumer_rate_limiting_uses_authenticated_identity_fallback() {
     let config = json!({

@@ -2602,8 +2602,8 @@ impl McpGateway {
 
     /// Why the final backend-visible REST request of a bridged call no longer
     /// matches what the bridge built, or `None` when it still does. The body
-    /// is compared byte for byte against the body built from the validated
-    /// arguments (or rebuilt from a transformed envelope and validated again),
+    /// is compared byte for byte against the body built from the admitted
+    /// arguments (or rebuilt from a transformed envelope),
     /// so any later change is a change to the admitted operation.
     fn final_bridge_violation(
         ctx: &RequestContext,
@@ -2629,14 +2629,15 @@ impl McpGateway {
     /// The REST body of a bridged call once earlier request-body transforms
     /// ran over its JSON-RPC envelope.
     ///
-    /// An unchanged envelope keeps the admitted body. A changed one (a
-    /// prompt-guard redaction, say) is parsed again, must still be the
+    /// An unchanged envelope keeps the admitted body. A changed one (a custom
+    /// plugin's transform, say) is parsed again, must still be the
     /// admitted `tools/call` of the admitted tool and id, has its arguments
-    /// validated again against the pinned `inputSchema`, and is rebuilt into
-    /// a REST call that may differ from the admitted one only in its JSON
-    /// body. Anything else latches a refusal the final request-body hook
-    /// answers with `-32014`, so a redaction is never silently discarded and
-    /// never changes the request line or headers after routing.
+    /// validated again if an `inputSchema` validator is pinned
+    /// (`validate_tool_arguments`), and is rebuilt into a REST call that may
+    /// differ from the admitted one only in its JSON body. Anything else
+    /// latches a refusal the final request-body hook answers with `-32014`, so
+    /// a change to the called tool or its arguments is never silently discarded
+    /// and never changes the request line or headers after routing.
     fn bridge_transformed_body(
         &self,
         ctx: &RequestContext,
@@ -3719,7 +3720,7 @@ impl McpGateway {
         }
     }
 
-    /// Record how this request's JSON-RPC response was finally delivered:
+    /// Record the delivery mode selected for this request's JSON-RPC response:
     /// `post_stream` on the POST's own event stream, `inline` as
     /// `application/json` on the POST, or `suppressed` because the client
     /// cancelled it. Fixed tokens only.

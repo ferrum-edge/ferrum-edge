@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use ferrum_edge::plugins::utils::metadata_redaction::BUILTIN_SAFE_METADATA_KEYS;
 use ferrum_edge::plugins::{
     BUILTIN_PLUGIN_PARITY_META, BUILTIN_PLUGIN_REGISTRATIONS, BuiltinPluginClassification,
     ProxyProtocol, builtin_plugin_parity_meta, create_plugin,
@@ -20,6 +21,51 @@ use ferrum_edge::plugins::{
 use super::minimal_plugin_config;
 
 const EXECUTION_ORDER_DOC: &str = include_str!("../../../docs/plugin_execution_order.md");
+const PLUGIN_REFERENCE_DOC: &str = include_str!("../../../docs/plugins.md");
+
+/// Detail pages that repeat the phase line of the plugin reference.
+const PLUGIN_GUIDES: &[(&str, &str)] = &[
+    (
+        "a2a_gateway",
+        include_str!("../../../docs/plugins/a2a_gateway.md"),
+    ),
+    (
+        "ai_federation",
+        include_str!("../../../docs/plugins/ai_federation.md"),
+    ),
+    (
+        "ai_rate_limiter",
+        include_str!("../../../docs/plugins/ai_rate_limiter.md"),
+    ),
+    (
+        "ai_semantic_cache",
+        include_str!("../../../docs/plugins/ai_semantic_cache.md"),
+    ),
+    (
+        "ai_semantic_firewall",
+        include_str!("../../../docs/plugins/ai_semantic_firewall.md"),
+    ),
+    (
+        "ai_stream_router",
+        include_str!("../../../docs/plugins/ai_stream_router.md"),
+    ),
+    (
+        "ai_transcript_audit",
+        include_str!("../../../docs/plugins/ai_transcript_audit.md"),
+    ),
+    (
+        "mcp_gateway",
+        include_str!("../../../docs/plugins/mcp_gateway.md"),
+    ),
+    (
+        "mesh_route_dispatch",
+        include_str!("../../../docs/plugins/mesh_route_dispatch.md"),
+    ),
+    (
+        "serverless_function",
+        include_str!("../../../docs/plugins/serverless_function.md"),
+    ),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OrderRow {
@@ -305,6 +351,146 @@ async fn complete_order_table_matches_parity_meta_and_runtime_priority() {
         priorities, sorted,
         "complete-order table must be sorted by ascending priority"
     );
+}
+
+/// The phase cell of a `**Priority:** … · **Phases:** … · **Protocols:** …`
+/// line, without its backticks.
+fn reference_phase_cell(line: &str) -> Option<String> {
+    let (_, rest) = line.split_once("**Phases:** ")?;
+    let cell = rest.split(" · **").next().unwrap_or(rest);
+    Some(cell.replace('`', ""))
+}
+
+fn assert_reference_phases(source: &str, plugin: &str, phases: &str) {
+    let meta = builtin_plugin_parity_meta(plugin)
+        .unwrap_or_else(|| panic!("{source} documents phases for unknown plugin {plugin}"));
+    // A row without lifecycle hooks carries prose instead of a phase list.
+    if meta.active_phases.starts_with('(') {
+        assert!(
+            phases.contains("no lifecycle hooks"),
+            "{source} lists phases for {plugin}, which has no lifecycle hooks"
+        );
+        return;
+    }
+    assert_eq!(
+        phases, meta.active_phases,
+        "{plugin} phase line in {source} drifted from parity meta"
+    );
+}
+
+#[test]
+fn plugin_reference_phase_lines_match_parity_meta() {
+    let mut current = None;
+    let mut documented = Vec::new();
+    for line in PLUGIN_REFERENCE_DOC.lines() {
+        if let Some((name, _)) = line
+            .strip_prefix("### `")
+            .and_then(|rest| rest.split_once('`'))
+        {
+            current = Some(name);
+        }
+        if let Some(phases) = reference_phase_cell(line) {
+            let plugin =
+                current.unwrap_or_else(|| panic!("phase line outside a plugin section: {line}"));
+            assert_reference_phases("docs/plugins.md", plugin, &phases);
+            documented.push(plugin.to_string());
+        }
+    }
+    assert_unique_names("plugin reference phase lines", documented.iter().cloned());
+    let documented: BTreeSet<_> = documented.iter().map(String::as_str).collect();
+    let expected: BTreeSet<_> = BUILTIN_PLUGIN_PARITY_META.iter().map(|m| m.name).collect();
+    assert_eq!(
+        documented, expected,
+        "every built-in needs one phase line in docs/plugins.md"
+    );
+
+    for (plugin, guide) in PLUGIN_GUIDES {
+        let phases = guide
+            .lines()
+            .find_map(reference_phase_cell)
+            .unwrap_or_else(|| panic!("docs/plugins/{plugin}.md has no phase line"));
+        assert_reference_phases(&format!("docs/plugins/{plugin}.md"), plugin, &phases);
+    }
+}
+
+const MCP_GATEWAY_SOURCE: &str = include_str!("../../../src/plugins/mcp_gateway.rs");
+
+fn mcp_gateway_guide() -> &'static str {
+    PLUGIN_GUIDES
+        .iter()
+        .find_map(|(plugin, guide)| (*plugin == "mcp_gateway").then_some(*guide))
+        .expect("mcp_gateway guide")
+}
+
+/// The lines under `heading`, up to the next `## ` heading.
+fn guide_section<'a>(guide: &'a str, heading: &str) -> Vec<&'a str> {
+    let mut lines = guide.lines().skip_while(|line| *line != heading);
+    assert!(
+        lines.next().is_some(),
+        "mcp_gateway guide has no section {heading}"
+    );
+    lines.take_while(|line| !line.starts_with("## ")).collect()
+}
+
+#[test]
+fn mcp_gateway_guide_lists_every_json_rpc_code() {
+    let mut codes = BTreeSet::new();
+    for line in MCP_GATEWAY_SOURCE.lines() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        for (start, _) in line.match_indices("-32") {
+            let code: String = line[start + 1..]
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if code.len() == 5 {
+                codes.insert(format!("-{code}"));
+            }
+        }
+    }
+    assert!(
+        codes.contains("-32600") && codes.contains("-32014"),
+        "the source scan found no JSON-RPC codes: {codes:?}"
+    );
+
+    let section = guide_section(mcp_gateway_guide(), "## JSON-RPC errors");
+    for code in codes {
+        assert!(
+            section
+                .iter()
+                .any(|line| line.starts_with(&format!("| `{code}` |"))),
+            "docs/plugins/mcp_gateway.md does not list JSON-RPC code {code}"
+        );
+    }
+}
+
+#[test]
+fn mcp_gateway_guide_lists_every_transaction_metadata_key() {
+    // Routing state of the gateway itself. The guide names these by prefix.
+    let internal = |key: &str| {
+        key.starts_with("mcp.rewrite.")
+            || key.starts_with("mcp.response_rewrite.")
+            || key.starts_with("mcp.needs_")
+    };
+    let keys: BTreeSet<&str> = BUILTIN_SAFE_METADATA_KEYS
+        .iter()
+        .copied()
+        .filter(|key| key.starts_with("mcp.") && !internal(key))
+        // Allow-listed, but no code writes it.
+        .filter(|key| *key != "mcp.tool_name")
+        .collect();
+    assert!(!keys.is_empty(), "the allowlist has no mcp.* keys");
+
+    let section = guide_section(mcp_gateway_guide(), "## Transaction metadata");
+    for key in keys {
+        assert!(
+            section
+                .iter()
+                .any(|line| line.starts_with("| ") && line.contains(&format!("`{key}`"))),
+            "docs/plugins/mcp_gateway.md does not list transaction metadata key {key}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -749,6 +935,8 @@ const LIFECYCLE_HOOKS: &[&str] = &[
     "transform_response_body_with_context",
     "on_response_body_transformed",
     "on_final_response_body",
+    "on_response_committed",
+    "on_response_stream_selected",
     "response_stream_inspector",
     "on_response_stream_terminated",
     "log",
@@ -866,6 +1054,50 @@ const OPERATIONAL_PHASE_DECLARATIONS: &[OperationalPhaseDeclaration] = &[
             ("prepare_ws_frame_delivery", "prepare_ws_frame_delivery"),
             ("emit_ws_frame_delivery", "emit_ws_frame_delivery"),
             ("on_ws_disconnect", "on_ws_disconnect"),
+        ],
+    },
+    OperationalPhaseDeclaration {
+        plugin: "rate_limiting",
+        source: include_str!("../../../src/plugins/rate_limiting.rs"),
+        hooks: &[
+            ("on_request_received", "on_request_received (IP mode)"),
+            ("authorize", "authorize (consumer mode)"),
+            ("before_proxy", "before_proxy"),
+            // `mcp_tool_calls` over a coded body whose label is not JSON.
+            (
+                "on_final_request_body_with_context",
+                "on_final_request_body",
+            ),
+            ("after_proxy", "after_proxy"),
+            (
+                "apply_websocket_handshake_response_headers",
+                "apply_websocket_handshake_response_headers",
+            ),
+            ("on_stream_connect", "on_stream_connect"),
+        ],
+    },
+    OperationalPhaseDeclaration {
+        plugin: "ai_transcript_audit",
+        source: include_str!("../../../src/plugins/ai_transcript_audit.rs"),
+        hooks: &[
+            ("before_proxy", "before_proxy"),
+            // Enrollment of native gRPC calls with a `grpc` block.
+            ("on_backend_path_resolved", "on_backend_path_resolved"),
+            (
+                "on_final_request_body_with_context",
+                "on_final_request_body",
+            ),
+            ("after_proxy", "after_proxy"),
+            ("on_final_response_body", "on_final_response_body"),
+            ("on_response_committed", "on_response_committed"),
+            // Runs even where no chunk inspector can be attached.
+            ("on_response_stream_selected", "on_response_stream_selected"),
+            ("response_stream_inspector", "response_stream_inspector"),
+            (
+                "on_response_stream_terminated",
+                "on_response_stream_terminated",
+            ),
+            ("log", "log"),
         ],
     },
 ];

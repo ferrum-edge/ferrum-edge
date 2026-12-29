@@ -7,6 +7,253 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The `ferrum-mesh` chart accepts `eastWest.extraVolumes` and `eastWest.extraVolumeMounts`, so
+  the east-west gateway can mount the SPIRE Agent socket or file-based SVIDs (#8358).
+- `ferrum_mesh_config_stream_connected` is `1` while the config stream of a mesh data plane is
+  connected and `0` otherwise. It is absent when the mesh is configured from a file (#8355).
+
+### Changed
+
+- **BREAKING: an HTTPRoute with a header or query parameter match that Ferrum cannot apply is
+  refused (issue #8362).** This is a match whose `type` is not `Exact`, or that has no `name` or
+  `value`. The route is refused as a whole on Gateway and Service parents: no rule
+  of the route is served. The status is `Accepted=False` with reason `UnsupportedValue` (another
+  `type`) or `Invalid` (missing `name` or `value`), and the message names the match. Earlier
+  releases dropped such a match on a Gateway without a message and served the other matches of the
+  route; they already refused a Service parent. Affected are routes with `type: RegularExpression`
+  under `matches[].headers[]` or `matches[].queryParams[]`. To find them, search the HTTPRoute
+  manifests for that type. List each value as an `Exact` match of its own, or move the match to
+  its own route so that the others stay served. Path matches with `RegularExpression` are not
+  affected. A later match for the same header or query parameter name is ignored, as Gateway API
+  requires, and refuses nothing. A GRPCRoute on a Gateway still drops a match that Ferrum does not
+  support, with a warning.
+- **BREAKING: an HTTPRoute with a value of the wrong JSON type under `matches` is refused
+  (issue #8362).** It is refused as a
+  whole on Gateway and Service parents, with `Accepted=False` / `Invalid` and a message that names
+  the field. This covers `matches`, `headers` or `queryParams` that is not an array, a match or
+  `path` that is not an object, and a `method`, `type` or `path.value` that is not a string.
+  `path: null` still means no path match. Earlier releases read such a value as absent, so the
+  route could serve more requests than it describes: a match without its header, query parameter or
+  method condition, or every request for the hosts of the route when `matches` was not an array.
+  A GRPCRoute `type` that is not a string, `null` included, is no longer read as the default type.
+  This applies to `matches[].method`, `matches[].headers[]` and the Ferrum extension
+  `matches[].path`. A Gateway drops the match, logs a warning with `dropped fail-closed`, and
+  serves the other matches. A Service parent is refused with `Accepted=False` / `UnsupportedValue`
+  and serves none of the route.
+  The Gateway API CRDs do not allow these values, so only routes that did not pass the Kubernetes
+  API server can have them. To find such routes, search the manifests for `null` under `matches`,
+  and check them with `kubectl apply --dry-run=server`, which rejects the other wrong types. Write
+  the value in the type that Gateway API defines, or remove the field if the default is what you
+  want.
+- The sidecar injector copies its own `FERRUM_MESH_CLUSTER_DOMAIN` into injected sidecars. In a
+  cluster whose DNS domain is not `cluster.local`, set it on the injector to the control plane's
+  `FERRUM_K8S_CLUSTER_DOMAIN`. **Before you upgrade:** an injector that already has the variable in
+  its environment or in `ferrum.conf` now passes it to newly injected pods, where it overrides a
+  value set in the sidecar image. Check that it equals the control plane's domain (#8412).
+- `ferrum-mesh` chart: `observability.alerts.certExpiringSeconds` defaults to `1200` (was `604800`)
+  and the alert waits 5 minutes (was 15). The old default fired all the time with 1-hour SVIDs. If
+  your SVIDs live longer, set a higher value: the new default warns only about 15 minutes before
+  expiry. The certificate dashboard shows the default limits and does not follow the setting: if you
+  change it, edit the dashboard too (#8353).
+- `ferrum-mesh` chart: `FerrumMeshControlPlaneConfigStale` fires when a data plane has had no
+  connected config stream for `observability.alerts.cpStaleConfigSeconds`. Before, it fired on the
+  age of the last slice, also on a healthy mesh whose configuration did not change. The default
+  stays `300`, but the value is now the hold time of the alert: lower it if you had raised it to
+  silence a quiet mesh. Images up to 1.5.0 do not export the gauge, so the alert is silent for data
+  planes on them: upgrade the data planes before you rely on it (#8355).
+- The `ferrum-mesh` install notes warn when `nodeAgent.proxyMode=node_waypoint` is set without a
+  trusted node source address (`nodeAgent.trustedKubeletProbeSourceIps`). The node-agent refuses to
+  start in that case (#8418).
+- With `nodeAgent.proxyMode=node_waypoint` the `ferrum-mesh` install notes warn about a plain
+  `nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR` if its port differs from the port of the proxy and
+  neither port is `0`, or if the chart cannot check the address. Captured outbound connections fail
+  when the ports differ (#8407).
+- The egress dashboard of the `ferrum-mesh` chart shows admits by match type. The panels that
+  presented the two metric buckets as destinations are gone (#8359).
+- **CockroachDB and YugabyteDB are no longer listed as a multi-region database option.** The
+  gateway polls its config change log by sequence, and both databases can hand a later change a
+  lower sequence, so a gateway could miss a stored change until its next full reload. Use
+  PostgreSQL with one writer; see `docs/multi_region_ha.md`. No runtime behaviour changed (#8361).
+- **The MySQL multi-region guidance recommends single-primary mode only.** MySQL does not support
+  Ferrum's nested `ON DELETE CASCADE` foreign keys in a multi-primary group. No runtime behaviour
+  changed (#8364).
+- `ai_semantic_firewall`: the default of `streaming.max_window_bytes` is 65536 instead of 4096 for
+  the windows `sentence`, `paragraph` and `tokens`. With `enforcement: block` one stream event can
+  use at most a third of it, less the retained overlap (about 21 KiB), so the old default cut
+  ordinary OpenAI Responses API streams. Each inspected stream can hold up to 64 KiB of counted
+  bytes, and text without a boundary is held longer. Set `max_window_bytes: 4096` to keep the old
+  behaviour. The default for `window: bytes` stays 4096 (#8470).
+- **BREAKING: `ai_stream_router` refuses request parameters that it cannot translate for Anthropic
+  and Gemini (issue #8440).** A request with `tools[].function.strict: true`,
+  `reasoning`, `verbosity`, `audio`, `web_search_options`, non-text `modalities`, or top-level
+  `functions` / `function_call` is refused with `400` that names the parameter, and so is
+  `reasoning_effort` for Gemini. These were dropped without notice. `ai_federation` already
+  refuses them.
+- **BREAKING: `ai_federation` refuses a message with a legacy `function_call` for Anthropic, Gemini,
+  Vertex AI, Bedrock and Cohere (issue #8431).** With `fallback_enabled` the next matching provider
+  is tried; otherwise, or if none takes the request, the answer is `400`, or `503` if one that would
+  take it was skipped for its open circuit. Earlier releases dropped the member for the first four
+  and sent it on to Cohere. To find such requests, search your clients for `function_call` in
+  `messages`. Send `tool_calls` instead, or use an OpenAI-compatible provider, which still gets the
+  member.
+- `ai_federation`, `ai_stream_router`: values that cannot change the answer are accepted for
+  translated providers: `verbosity: "medium"`, `functions: []`, `function_call: "none"`, strict
+  tools with `tool_choice: "none"`, and any `prediction`. `ai_federation` refused them (#8440).
+- The payload benchmark, `tests/performance/payload_size/run_payload_test.sh`, prints one JSON
+  document, `{"results":[...]}`, on stdout with `--json` and sends tables and progress to stderr.
+  It ignored the flag before. A run that fails because a measurement is missing prints the document
+  too. With and without the flag, a report that is not a JSON object, or that holds a non-finite
+  number, is replaced by one with `"valid": false` (#8350).
+- The Markdown check that CI requires also refuses a table row with text in more cells than its
+  header, because GitHub hides that text. Write a literal `|` inside a cell as `\|` (#8314).
+
+### Fixed
+
+- HTTP/3 listeners follow `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER`. They always used the client's
+  order. With the default `true`, HTTP/3 now picks the first TLS 1.3 suite of
+  `FERRUM_TLS_CIPHER_SUITES` that the client offers. If the setting names no TLS 1.3 suite, the
+  built-in TLS 1.3 suites apply in their order (#8331).
+- An HTTP proxy with a `listen_path` and a `listen_port` gets the documented default
+  `backend_scheme: https`. It was refused as a stream proxy without a scheme. A proxy with a
+  `listen_port` must still set `backend_scheme` when it has no `listen_path` or sets a field that
+  only stream proxies use, such as `frontend_tls: true`. The error now names `http` and `https`
+  too, and the `Proxy` schema in `openapi.yaml` requires the field in the same cases (#8323).
+- `port_exhaustion_events` in `/overload` and `ferrum_overload_port_exhaustion_events_total` also
+  count port exhaustion on WebSocket backend connections (HTTP/1.1, HTTP/2 and HTTP/3), on gRPC
+  backend connections of HTTP/3 clients, and in gRPC attempts that a retry replaced (#8316).
+- A GRPCRoute match with several entries for one header name uses the first and ignores the
+  others, as Gateway API requires. A later entry that Ferrum does not support dropped the whole
+  match before (#8362).
+- When another writer holds a namespace's config admission lease for the whole wait, create,
+  update and delete of proxies, consumers, upstreams, plugin configs and gateway trust bundles,
+  `POST /batch` and `POST /restore` now answer the documented `503` with `Retry-After: 1` and
+  `{"error":"Namespace mutation is temporarily unavailable; retry later"}`. They used to answer as
+  if the database was unavailable, without `Retry-After`, and restore added
+  `failure_class: "connectivity"`. The answers to a real database failure are unchanged (#8339).
+- `database` mode starts again when a refused row of an optional instrumentation plugin (failure
+  policy `OptionalFailOpen`) is listed by a proxy. The full load removed the row but kept the
+  proxy's association, so the whole configuration was refused. The plugin instance is now left out,
+  `config_rejected` is raised, and the row can be repaired or deleted through the Admin API. This
+  also covers a refused optional plugin with a `schema_ref`, which was left out without raising
+  `config_rejected`, and a refused optional custom plugin on a proxy with
+  `websocket_permessage_deflate: passthrough`. Several refused rows with a `schema_ref` can be
+  repaired or deleted one at a time; each one used to block the Admin API writes that repair another
+  (#8461).
+- Proxy writes, API-spec replacement, and API-spec deletion no longer delete `proxy_group` plugin
+  configs that no proxy lists yet. Only a config that loses its last association in that write is
+  deleted. This applies to SQL and MongoDB config stores (#8460).
+- `jwks_auth`: a rejected token sent as `Authorization: Bearer` is answered with
+  `DPoP error="invalid_token"` when every provider that could accept it sets `require_dpop`. An
+  expired or malformed token got a `Bearer` challenge, which told the client to retry in a way that
+  cannot work (#8458).
+- `openapi.yaml` allows subset names of up to 255 characters in `Proxy.upstream_subset` and
+  `SubsetDefinition.name`, the limit that the gateway enforces (in UTF-8 bytes). It said 128
+  (#8325).
+- `status.ferrum.translation.deferred_fields` lists more accepted Istio fields that Ferrum does
+  not enforce:
+  - VirtualService `retries.backoff` and `retries.retryIgnorePreviousHosts`, and
+    RequestAuthentication `jwtRules[].timeout` (#8411);
+  - DestinationRule `proxyProtocol`, `retryBudget`, `tunnel`,
+    `connectionPool.tcp.maxConnectionDuration`, `connectionPool.http.useClientProtocol`,
+    `loadBalancer.warmup` and `loadBalancer.warmupDurationSecs` (#8467).
+- When CNI ADD refuses a pod because it has more than 64 redirected TCP container ports or more
+  than 64 probe ports, the error and the node-agent log name the count and the limit. The node
+  agent also logs a warning when it refuses an ADD because the pod UID is missing or does not
+  match, or because the attachment's ownership was not recorded (#8466).
+- The Ambient UDP identity mismatch warning names the setting to check, `FERRUM_K8S_TRUST_DOMAIN`
+  (#8425).
+- `ferrum-mesh` chart: an image tag that pins a digest (`<tag>@sha256:<digest>`) is used
+  unchanged. Before, the chart appended the variant suffix to the digest. The render fails when
+  the pinned tag does not name the variant that a workload needs (#8311).
+- In NodeWaypoint mode the `ferrum-mesh` chart passes a plain
+  `ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR` to the node-agent too, unless `nodeAgent.env` sets
+  the variable. Before, only the proxy moved to the new port, and the node-agent kept redirecting
+  to `15001`. Port `0` is not passed while `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED` is on or
+  comes from an external source, because the UDP and DTLS listeners need outbound capture in the
+  node-agent. Captured outbound TCP connections still fail in this combination, and the install notes
+  warn about it (#8407).
+- The startup error of an Ambient node-agent on a node without eBPF support no longer says that
+  the node-agent would fall back to host iptables, or that disabling the Ambient topology helps.
+  Neither is true. It now names the effect with UDP capture on and with UDP capture off (#8416).
+- The metric inventory lists the four `chargeback_sink_per_event_*` families, and says that the
+  sink's process totals are exported without a configured sink too (#8371).
+- `ws_logging` emits a transformed `request_path` in WebSocket disconnect records. A log schema
+  that hashed or truncated `request_path` left the field out of those records (#8405).
+- A `graphql` quota refusal (`429`) now counts in `ferrum_rate_limit_exceeded_total`. Only its
+  state-capacity `429` counted before (#8374).
+- A refusal that a client receives from `graphql`, `grpc_method_router`, or `ai_rate_limiter`
+  because centralized rate-limit enforcement is unavailable now counts in
+  `ferrum_rate_limit_enforcement_unavailable_total`. No counter recorded it before. HTTP clients
+  see it as `503`, gRPC and gRPC-Web clients as `UNAVAILABLE` under HTTP `200` (#8374).
+- `chargeback_sink_export_failures_total` now records a failed TLS handshake with ClickHouse as
+  `reason="tls"`. It counted as `network` before, and a transport failure other than a timeout
+  counted as `tls` when the ClickHouse URL contained text such as `tls` (#8370).
+- `ai_rate_limiter`: the transaction log shows the value of
+  `ai_ratelimit_locally_accounted#<instance>`. It was written as `[REDACTED]` (#8439).
+- `ai_transcript_audit`: with `privacy.path_mode: template`, a record that is exported from the
+  `log` hook (for example a call that ended without a response-body hook) has the `listen_path` of
+  the proxy in `path` when the proxy has one, by the same rule as every other record. It had the
+  proxy name, and no `path` when the proxy has no name. A collector that groups by `path` sees the
+  new value for these records (#8428).
+- `ai_federation`: a valid provider answer no longer ends in `502`
+  (`response_normalization_failed`) when it has `"tool_calls": null` or `[]`, when a forced tool
+  call ends with `finish_reason: stop`, when the output limit cut an answer with tool calls, when
+  a Cohere answer has tool calls and no `content` or has `thinking` blocks, or when an
+  OpenAI-compatible provider returns `custom` calls or a legacy `function_call`. In a buffered
+  answer a forced call is reported with `finish_reason: tool_calls` (`function_call` for a legacy
+  call), and a null or empty `tool_calls` is left out (#8469).
+- `ai_federation`: OpenAI-compatible providers receive content parts such as `file` and `refusal`,
+  `custom` tools and calls, `tool_choice` types such as `allowed_tools`, and legacy function
+  messages. They were refused with `400`. A provider that cannot translate such a request gets no
+  weighted share of it, and with `fallback_enabled` the next matching provider is tried (#8431).
+- `ai_federation`: when no provider was called, one refused the request, and one that would accept
+  it (and, for a stream, can stream) was skipped for its open circuit, the client gets `503`
+  (`provider_circuit_open`). It got the refusal, a `400` or, for a stream, a `501` (#8431).
+- `ai_federation`: a `text_only_with_warning` provider drops the same non-text parts from a
+  streamed request as from a buffered one. A streamed request with a `file` part was refused
+  (#8432).
+- `ai_token_metrics`: a JSON answer to a request that asked for a stream (`Accept:
+  text/event-stream`, or `stream: true` found by another AI plugin) is metered. It had no usage
+  and no `ai_unmetered_reason`. When only a header rule that runs later labels the answer as JSON,
+  it is streamed and gets the reason `stream_not_inspected`. Event streams, and Gemini streams
+  that `ai_stream_router` claimed, are still delivered live unless `buffer_streaming_responses` is
+  set (#8473).
+- HTTP/3 clients of a native HTTP/3 backend: a streamed response is also inspected when the
+  gateway reads the whole request body first, or waits for the response headers before it decides
+  to stream. `ai_token_metrics` and `ai_rate_limiter` did not read the usage of such a stream, and
+  `sse` did not add its `retry:` field (#8473).
+- `ai_rate_limiter`: base64 images and files in tool results (Anthropic, Bedrock Converse, OpenAI
+  Responses), in Bedrock Converse blocks, and in Ollama `images` lists are no longer counted as
+  prompt text. Each one reserves `media_token_estimate`, and so does a stored file that an OpenAI
+  Responses part names by `file_id`. A bare base64 payload shorter than 48 characters still counts
+  as text. A document or part whose payload is text no longer reserves `media_token_estimate` on
+  top of its text. Media under `parts` in a chat message, or under `content` in a Gemini message,
+  counts as text (#8472).
+- `ai_response_guard`, `ai_semantic_firewall`: the name and input of OpenAI `custom` tool calls in
+  Chat Completions answers are inspected, buffered and streamed, and `ai_response_guard` redacts
+  them. The firewall also reads them in the message history (#8431, #8469).
+- `ai_semantic_cache`: with semantic similarity on, a changed `tool` or `function` message
+  prevents a semantic hit. The text of these messages is no longer sent to the embedding provider
+  (#8471).
+- **Documentation.** About 90 statements in the guides, `openapi.yaml`, `ferrum.conf` and the
+  chart documentation now match the gateway. The ones most likely to change what an operator does:
+  - AI plugins: the record format of `ai_transcript_audit`, the error codes and metadata values of
+    the AI plugins, and which streams `ai_tool_governor` does not inspect. A Bedrock binary event
+    stream passes uninspected unless `inspect.streaming_response_tool_calls` is on; with it on,
+    `enforce` refuses the stream with `502`.
+  - `mcp_gateway`: its error codes, metadata keys and limits, and what
+    `validation.validate_tool_results` needs from an upstream MCP server.
+  - Mesh: which retries a `retryOn` value gives (#8468, #8474), and that
+    `FERRUM_K8S_WATCH_MESH_CONFIG=false` alone does not always stop the use of the providers in the
+    `istio` ConfigMap (#8424).
+  - Limits: `docs/size_limits.md` lists the limits on backend response headers for each transport
+    (#8336), and `docs/graceful_shutdown.md` says that a shutdown does not wait for Admin API
+    requests such as a restore.
+  - Charts: when a certificate needs a rollout (#8315), and that `networkPolicy.enabled=true`
+    blocks a stream port without `service: true` (#8365).
+
 ## [1.5.0] - 2026-12-28
 
 1.5.0 is a minor release of Ferrum Edge on the 1.x line. It is the first 1.x

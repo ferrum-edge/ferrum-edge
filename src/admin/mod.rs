@@ -5234,6 +5234,14 @@ async fn handle_admin_request_inner(
             state.proxy_state.as_ref(),
             &registry.namespace_label_fragment(),
         ));
+        crate::plugins::mesh::prometheus_helpers::render_mesh_config_stream_connected(
+            &mut metrics_output,
+            state
+                .mesh_runtime_state
+                .as_ref()
+                .and_then(|rt| rt.config_stream_status()),
+            &registry.gateway_namespace_label_fragment(),
+        );
         // Append the active `__mesh_bpf_metrics` surface exactly once from the
         // current plugin-cache generation. Absent when the plugin is not in
         // the published configuration; zero-valued when active without an
@@ -9340,6 +9348,7 @@ async fn restore_snapshot_after_intervening_clear(
     };
     match crud::validate_transaction_log_schema_graph_on_blocking_pool(
         candidate,
+        &missing.plugin_configs,
         validation_http_client,
     )
     .await
@@ -11376,8 +11385,11 @@ async fn handle_batch_create(
     let namespace_config_admission_guard =
         match crud::lock_namespace_config_admission(db.clone(), namespace).await {
             Ok(guard) => guard,
-            Err(_error) => {
+            Err(error) => {
                 warn_persistence_failure_redacted("batch_namespace_admission_acquire");
+                if is_mtls_dns_admission_unavailable(&error) {
+                    return Ok(mtls_dns_admission_unavailable_response());
+                }
                 return Ok(json_response(
                     StatusCode::SERVICE_UNAVAILABLE,
                     &json!({"error": CONFIG_ADMISSION_UNAVAILABLE_MESSAGE}),
@@ -13245,8 +13257,13 @@ async fn handle_restore(
         .namespace_registry
         .as_ref()
         .is_some_and(|section| section.name == namespace);
-    let admission_unavailable = || {
+    let admission_unavailable = |error: Option<&anyhow::Error>| {
         warn_persistence_failure_redacted("restore_namespace_admission_acquire");
+        // A lease that could not be acquired in time is retryable, not the
+        // database outage `failure_class: connectivity` reports.
+        if error.is_some_and(is_mtls_dns_admission_unavailable) {
+            return mtls_dns_admission_unavailable_response();
+        }
         json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &json!({
@@ -13259,16 +13276,16 @@ async fn handle_restore(
         if registry_section_applies {
             match crud::lock_namespace_registry_admission(db.clone(), &[namespace])
                 .await
-                .ok()
-                .and_then(crud::NamespaceRegistryAdmission::into_global_and_namespace)
+                .map(crud::NamespaceRegistryAdmission::into_global_and_namespace)
             {
-                Some((registry_lease, guard)) => (Some(registry_lease), guard),
-                None => return Ok(admission_unavailable()),
+                Ok(Some((registry_lease, guard))) => (Some(registry_lease), guard),
+                Ok(None) => return Ok(admission_unavailable(None)),
+                Err(error) => return Ok(admission_unavailable(Some(&error))),
             }
         } else {
             match crud::lock_namespace_config_admission(db.clone(), namespace).await {
                 Ok(guard) => (None, guard),
-                Err(_error) => return Ok(admission_unavailable()),
+                Err(error) => return Ok(admission_unavailable(Some(&error))),
             }
         };
     info!(
