@@ -4850,7 +4850,10 @@ Mesh mode automatically injects these global plugins with reserved IDs:
 | `__mesh_workload_metrics` | `workload_metrics` | (default) | Istio/GAMMA RED metric labels from SPIFFE/HBONE identity |
 | `__mesh_prometheus_metrics` | `prometheus_metrics` | (default) | Records the mesh RED/lifecycle families. Opt-in only: injected when `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` |
 | `__mesh_request_auth` | `jwks_auth` | (default) | JWT validation from MeshRequestAuthentication rules |
+| `__mesh_request_auth_refused` | `request_termination` | (default) | Answers HTTP requests to a workload with `503`. Injected only while a RequestAuthentication that applies to the workload is refused. A refusal that covers many routes adds `__mesh_request_auth_refused_<n>` instances. See [RequestAuthentication](#requestauthentication) |
+| `__mesh_outbound_registry` | `mesh_outbound_registry` | (default) | Rejects HTTP-family requests to unknown destinations. Injected only when the effective outbound policy is `REGISTRY_ONLY` and the workload has an outbound listener. See [Sidecar Outbound Traffic Policy](#sidecar-outbound-traffic-policy) |
 | `__mesh_access_log` | `stdout_logging` | (default) | Access logging with optional Telemetry API filters |
+| `__mesh_bpf_metrics` | `__mesh_bpf_metrics` | (default) | TCP-layer counters from the BPF programs. Injected only on the `NodeWaypoint` topology. See [BPF SOCK_OPS observability](#bpf-sock_ops-observability-gap-sc3) |
 
 Reserved mesh-managed plugin IDs are updated in place on each slice apply. If a prepared `GatewayConfig` already contains an operator-managed global plugin of the same plugin type but a different ID, that operator plugin takes precedence and the corresponding mesh injection is suppressed. Native/xDS `MeshSlice` feeds do not transport operator `plugin_configs`; this override hook applies only to prepared configs that enter mesh preparation with plugin configs already present. See [plugin_execution_order.md](plugin_execution_order.md) for the full lifecycle phase matrix.
 
