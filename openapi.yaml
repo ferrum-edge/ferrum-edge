@@ -35083,10 +35083,12 @@ components:
                   cookies are cookie names and apply to cookies rules. An
                   exclusion that does not fit the rule's target, or one that
                   names no field (an empty object, or only null or empty
-                  lists), is rejected. Query pairs are split on & only and
-                  cookies on ; only, so a backend that also splits on ; (query)
-                  or , (cookie) can read an excluded pair's value as a further
-                  field the excluding rule does not inspect.
+                  lists), is rejected. A query pair is also split at each
+                  unencoded ; and every part is inspected under its own name, so
+                  send a literal ; inside an excluded value as %3B. Cookies are
+                  split on ; only, so a backend that also splits them on , can
+                  read an excluded cookie's value as a further cookie the
+                  excluding rule does not inspect.
                 properties:
                   query_params:
                     type: [array, "null"]

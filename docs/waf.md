@@ -888,14 +888,19 @@ Exclusions do not enable enforcement.
   crumb's percent-decoded views: the name always comes from the raw crumb, so
   an encoded `prefs%3D=…` is not the `prefs` cookie.
 
-The exclusion boundary is the WAF's own split: query pairs on `&` only (as
-CRS and current query parsers split them) and cookie crumbs on `;` only.
-With `html` excluded, `html=x;evil=…` is one `html` pair to the WAF, so the
-excluding rule skips all of it, while a backend that also splits a query on
-`;` (Go before 1.17, older Python `parse_qs`) reads a second parameter,
-`evil`. The same applies to a legacy cookie parser that also splits on `,`.
-Every other rule still inspects that value; if such a backend sits behind the
-WAF, keep exclusions narrow or rely on `fp_filters` instead.
+A query exclusion covers only the parts that carry the excluded name. Some
+backends split a query on `;` as well as on `&` (Go before 1.17, older Python
+`parse_qs`), so the WAF also splits a pair at each unencoded `;` and inspects
+every part under its own name. With `html` excluded, `html=x;evil=…` is still
+inspected as a parameter `evil`, and a hit there is reported even when the
+application reads one `html` value. An encoded `%3B` is part of the value and
+does not split it, so an application that needs a literal `;` inside an
+excluded value should send it as `%3B`.
+
+Cookie crumbs are split on `;` only. A legacy cookie parser that also splits on
+`,` can read a further cookie inside an excluded one, which the excluding rule
+skips. Every other rule still inspects that value; if such a backend sits behind
+the WAF, keep cookie exclusions narrow or rely on `fp_filters` instead.
 
 Every other rule still inspects an excluded field, and the excluding rule
 still inspects every other field. Exclusions must fit the rule: naming
