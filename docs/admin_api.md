@@ -1716,7 +1716,7 @@ default would otherwise silently change security state are handled explicitly:
 - **An omitted `Proxy.plugins` preserves the stored associations.** Its default
   is the empty list, so an omitted key would detach every plugin association —
   including an authentication plugin — with a `200`. `PUT /proxies/{id}` is
-  therefore presence-aware for this one field, the same way `PUT
+  therefore presence-aware for this field, the same way `PUT
   /namespaces/{name}` is for its fields. Send `"plugins": []` explicitly to
   clear the associations; any present array replaces them wholesale.
 - **`Upstream.targets` is required by the schema**, so a `PUT
@@ -1727,10 +1727,13 @@ default would otherwise silently change security state are handled explicitly:
 Every other field on these three resources replaces normally: a `GET`-modify-`PUT`
 round trip is safe because the response serializes them, but a hand-authored or
 templated partial body will reset anything it leaves out to the schema default.
-There are two exceptions. An omitted `labels` key keeps the stored labels; send
-`"labels": {}` to clear them (see
-[Resource labels](#resource-labels-and-application-attribution)). The other is a
-field the caller's own read masks, covered next.
+The one exception is `labels`: an omitted key keeps the stored labels, and
+`"labels": {}` clears them (see
+[Resource labels](#resource-labels-and-application-attribution)).
+
+A secret that the caller's own read masks is **not** an exception: a `PUT` that
+omits the field clears the stored secret. Only sending the placeholder back is
+refused, as described next.
 
 ### Masked secrets on write (redaction placeholders)
 

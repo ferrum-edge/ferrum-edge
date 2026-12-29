@@ -12372,7 +12372,7 @@ components:
             $ref: "#/components/schemas/PluginAssociation"
           description: >-
             Plugin configurations applied to this proxy. `PUT /proxies/{id}` is
-            presence-aware for this one field: an omitted `plugins` key
+            presence-aware for this field: an omitted `plugins` key
             preserves the stored associations rather than detaching them (the
             `default: []` would otherwise silently remove an authentication
             plugin on a partial replace body). Send `"plugins": []` explicitly
