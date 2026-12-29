@@ -448,8 +448,8 @@ tests share one cache layer plus an immutable artifact handoff:
   contract hash must live in `shared-key` (no ignored `key:` /
   `add-job-id-key` wiring). Automatic toolchain, environment, manifest, and
   lockfile hashing stays enabled. This layer is **not** SHA-scoped, so
-  AWS-LC/compiler work stays warm across commits. `fips-compile` may save it
-  (`save-if` false for fork PRs); the three ordinal `fips-claimed-checks`
+  AWS-LC/compiler work stays warm across commits. `fips-compile` saves it only
+  on a push to `main`; the three ordinal `fips-claimed-checks`
   shards, `fips-clippy`, and `fips-test-build` restore it with `save-if: false`
   and never publish. The test job does not restore build caches.
 - **Immutable producer handoff (same-run channel and inter-run warm
@@ -546,9 +546,8 @@ from the successful `fips-test-build` prerequisite that GitHub skipped in the
 new attempt. Fresh-checkout source mtimes cannot make Cargo repeat test-only
 compile/link work.
 Non-cold consumers fail closed if no producer handoff for their source
-SHA/run_id exists. Fork pull requests restore the rust-cache fallback only
-and cannot save it; GitHub confines
-`pull_request` writes to `refs/pull/.../merge`, not the default branch.
+SHA/run_id exists. Only a push to `main` saves the rust-cache fallback; every
+pull request (fork or not), merge group, and manual run only restores it.
 
 `force_cold_cache` skips every cache restore/save and the producer-handoff
 download, packaging, and upload while still executing the
@@ -1911,8 +1910,8 @@ PR-merge-ref-scoped entries would otherwise evict the default-branch entries
 under the shared 10 GB quota. The known cost: re-runs of a pull request's
 failed jobs do not restore a same-PR warm cache and compile from the `main`
 baseline instead. The FIPS workflow's own
-rust-cache producer/consumer sites keep their existing fork-only `save-if`
-contract — that workflow's caching architecture is generation-pinned
+rust-cache producer saves only on a push to `main`, and its consumers never
+save — that workflow's caching architecture is generation-pinned
 separately (PR #3889).
 
 **Rust-cache quota diet (#4643).** The shared `setup-rust-ci` action archives
