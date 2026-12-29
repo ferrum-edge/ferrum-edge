@@ -874,6 +874,13 @@ impl Plugin for AiTokenMetrics {
         true
     }
 
+    fn forces_reqwest_dispatch(&self, ctx: &RequestContext) -> bool {
+        // The native HTTP/3 relay of a response whose delivery waits for its
+        // headers drives no inspectors, so a requested stream would lose its
+        // usage there.
+        !self.buffer_streaming_responses && self.request_prefers_streaming(ctx)
+    }
+
     /// Attach a pass-through usage observer to a streamed 2xx SSE, AWS
     /// event-stream, or JSON record response.
     ///
