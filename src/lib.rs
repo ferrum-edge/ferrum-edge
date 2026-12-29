@@ -4663,7 +4663,7 @@ pub mod _test_support {
         crate::plugins::transaction_log_schema::validate_config_graph(
             config,
             &crate::plugins::PluginHttpClient::default(),
-            true,
+            |_| true,
         )
     }
 

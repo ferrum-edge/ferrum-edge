@@ -1219,7 +1219,7 @@ pub(crate) async fn validate_api_spec_recovered_plugin_graph(
         crate::plugins::transaction_log_schema::validate_config_graph(
             &candidate,
             &http_client,
-            true,
+            |_| true,
         )
         .map_err(|errors| {
             anyhow::anyhow!(

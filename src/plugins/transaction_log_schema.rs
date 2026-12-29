@@ -189,14 +189,22 @@ impl ConfigGraphError {
 /// Validate enabled named schemas and all of their enabled referrers against
 /// the supplied prospective configuration, without publishing anything to the
 /// live registry.
+///
+/// A row that may be omitted (see [`ConfigGraphError::omissible_row`]) is an
+/// error only when `must_construct` returns true for it. Every other refusal is
+/// always an error.
 pub(crate) fn validate_config_graph(
     config: &crate::config::types::GatewayConfig,
     http_client: &crate::plugins::PluginHttpClient,
-    optional_failures_are_errors: bool,
+    must_construct: impl Fn(&crate::config::types::PluginConfig) -> bool,
 ) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
     for error in collect_config_graph_errors(config, http_client) {
-        if error.omissible_row.is_some() && !optional_failures_are_errors {
+        let omissible = error
+            .omissible_row
+            .and_then(|index| config.plugin_configs.get(index))
+            .is_some_and(|row| !must_construct(row));
+        if omissible {
             warn!(
                 "Optional plugin config validation warning: {}",
                 crate::startup::sanitize_startup_cause(error.message, &[])

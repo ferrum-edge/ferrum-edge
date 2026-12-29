@@ -423,7 +423,9 @@ pub(crate) fn collect_rejecting_runtime_config_errors_with_cluster_domain(
     }
     let http_client = validation_http_client(compression_policy);
     if let Err(found) =
-        crate::plugins::transaction_log_schema::validate_config_graph(config, &http_client, false)
+        crate::plugins::transaction_log_schema::validate_config_graph(config, &http_client, |_| {
+            false
+        })
     {
         errors.extend(found);
     }
@@ -836,7 +838,7 @@ impl<'a> ValidationPipeline<'a> {
                         crate::plugins::transaction_log_schema::validate_config_graph(
                             config,
                             &graph_http_client,
-                            matches!(&action, ValidationAction::Collect),
+                            |_| matches!(&action, ValidationAction::Collect),
                         )
                     {
                         errors.extend(graph_errors);
