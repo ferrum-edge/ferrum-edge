@@ -34,7 +34,9 @@
 //! once with `X-Loadtesting-Fanout: 1` and the run's `X-Loadtesting-Run-Id`.
 //! Peer nodes that accept a fan-out trigger start a local cohort only — they
 //! never re-fanout — and terminate the control request with `204` plus
-//! `X-Loadtesting-Ack: <run id>` before backend dispatch. A receiver that
+//! `X-Loadtesting-Ack: <run id>` before backend dispatch. A peer whose own
+//! test is still running answers the same way but starts nothing, so only its
+//! log tells the two apart. A receiver that
 //! refuses the trigger because a process-wide resource budget is exhausted
 //! answers `503` instead, and one whose trigger key fails answers `403`; both
 //! terminate before backend dispatch. Fan-out stays fire-and-forget for the
@@ -140,8 +142,9 @@ pub(crate) const HEADER_FANOUT: &str = "x-loadtesting-fanout";
 /// start/finish logs join the controller's, and echoes it in
 /// [`HEADER_FANOUT_ACK`].
 pub(crate) const HEADER_RUN_ID: &str = "x-loadtesting-run-id";
-/// Response header on a peer's admission acknowledgment, carrying the run id
-/// of the fan-out request it admitted. A `204` without the matching value
+/// Response header on a peer's acknowledgment, carrying the run id of the
+/// fan-out request it admitted or ignored because its own test was still
+/// running. A `204` without the matching value
 /// (for example one returned by an application backend) is not an ack.
 pub(crate) const HEADER_FANOUT_ACK: &str = "x-loadtesting-ack";
 /// Reserved request control headers, stripped from the effective request on
@@ -160,8 +163,9 @@ const FANOUT_MARKER: &str = "1";
 /// Run ids are 32 lowercase hex characters (a v4 UUID in simple form).
 const RUN_ID_LEN: usize = 32;
 /// The only status a peer returns when it admits a fan-out trigger, always
-/// together with [`HEADER_FANOUT_ACK`]. Every other parsed HTTP outcome means
-/// no remote cohort started.
+/// together with [`HEADER_FANOUT_ACK`]. A peer whose own test is still running
+/// returns it too, without starting a cohort. Every other parsed HTTP outcome
+/// means no remote cohort started.
 const FANOUT_ACK_STATUS: u16 = 204;
 /// The terminal response a peer returns when it refuses a fan-out trigger
 /// because the process-wide active-client or retained-body budget is
@@ -1382,7 +1386,8 @@ impl Plugin for LoadTesting {
                     };
                     // A parsed HTTP response is not an accepted trigger. Only
                     // `fanout_ack_result()`'s 204 carrying this run's id in
-                    // `X-Loadtesting-Ack` means the peer admitted a cohort; a
+                    // `X-Loadtesting-Ack` means the peer took the trigger (it
+                    // may have ignored it while its own test runs); a
                     // 4xx/5xx refusal (including a peer's 503 resource-budget
                     // or 403 key refusal), an unfollowed redirect, a bare 204
                     // from an application backend, or any other status is a
