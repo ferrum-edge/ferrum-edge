@@ -427,7 +427,7 @@ pub(crate) struct ApiSpecBackupItem {
     #[serde(default)]
     pub(crate) resource_hash: String,
     /// Optional Base64 of gzip-compressed external-`$ref` admission snapshot
-    /// (section version `"2"`+). Absent on version `"1"` backups.
+    /// (section version `"2"`). Restore rejects any other section version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_ref_snapshot_base64: Option<String>,
     /// Aggregate digest of the external-`$ref` admission snapshot.
@@ -546,7 +546,8 @@ impl ApiSpecBackupItem {
 /// schemas as the individual POST endpoints. Unknown top-level keys are
 /// rejected so unimplemented verbs (`updates`, `deletes`, `dry_run`) cannot
 /// look like a successful no-op. Backup metadata keys are accepted and
-/// ignored so `GET /backup` output remains a valid additive import.
+/// ignored so `GET /backup` output remains a valid additive import, except that
+/// an `openapi_validator` plugin config is refused together with its proxy.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchCreateRequest {

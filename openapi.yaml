@@ -5395,9 +5395,13 @@ paths:
       operationId: listAuditEvents
       summary: List admin audit events
       description: |
-        Returns successful admin API mutation events for the selected namespace,
+        Returns admin API mutation events for the selected namespace,
         plus unconditional security-sensitive backup export and authenticated
-        backup-attempt records. Requires an admin-role JWT. Each event
+        backup-attempt records. A mutation that was refused or failed without an
+        event of its own normally appears with `resource_type: admin_mutation`
+        and `outcome: failure`; see "Requests that did not complete" in
+        docs/admin_api.md for exceptions.
+        Requires an admin-role JWT. Each event
         includes actor, action, resource identity, timestamp, and a JSON diff.
         The list is filtered by the request `X-Ferrum-Namespace` (the
         authorization-scoping field). Namespace-scoped mutations are labeled
@@ -5540,9 +5544,14 @@ paths:
 
         The envelope is closed: unknown top-level keys return `400`. There is
         no `updates`, `deletes`, or `dry_run`. `GET /backup` metadata
-        (`version`, `ferrum_version`, `exported_at`, `source`, `counts`) and
-        the backup-only `api_specs` / `gateway_trust_bundles` sections are
+        (`version`, `ferrum_version`, `exported_at`, `source`, `counts`,
+        `conditional`) and the backup-only `api_specs` /
+        `gateway_trust_bundles` / `namespace_registry` sections are
         accepted and ignored so a backup file remains a valid additive import.
+        A backup that holds an `openapi_validator` plugin config together with
+        its proxy is refused, because a proxy that batch creates never has an
+        attached API spec. See "Additive import and `openapi_validator`" in
+        docs/admin_backup_restore.md.
 
         ### Backend support
 
@@ -5756,6 +5765,8 @@ paths:
         included **unredacted** since this is a backup endpoint. Backup
         resources always include `id`s; `POST /restore` requires those ids,
         while `POST /batch` will auto-generate them if a caller strips them.
+        `POST /batch` refuses a backup that holds an `openapi_validator` plugin
+        config together with its proxy; restore accepts it.
 
         The payload carries the namespace-**scoped configuration resources**
         and, on a full (unfiltered) database-backed export of a namespace that
@@ -6053,9 +6064,10 @@ paths:
         Conditional restores (with `If-Match`) commit the complete namespace
         replacement in one atomic transaction without chunked fallback.
 
-        For configurations exceeding the body limit, restore resource types
-        separately using `POST /batch` with partial backup files
-        (generated via `GET /backup?resources=proxies`, etc.).
+        For configurations exceeding the body limit, raise
+        `FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB`. `POST /batch` accepts at most
+        1 MiB per request and is not a substitute; see "Additive import and
+        `openapi_validator`" in docs/admin_backup_restore.md.
       tags: [Backup & Restore]
       parameters:
         - $ref: "#/components/parameters/NamespaceIfMatch"
@@ -6543,10 +6555,11 @@ paths:
         Replaces the proxy with the given body. The `id` field in the body is
         ignored — the path parameter is authoritative. `updated_at` is set
         automatically. This is a full replace: any field the body omits is
-        reset to its schema default. The one exception is `plugins` — an
-        omitted `plugins` key preserves the existing plugin associations
+        reset to its schema default. There are two exceptions. An omitted
+        `plugins` key preserves the existing plugin associations
         instead of detaching them; send `"plugins": []` to clear them
-        explicitly.
+        explicitly. An omitted `labels` key preserves the stored labels; send
+        `"labels": {}` to clear them.
 
         **Masked secrets.** Stored backend TLS private-key material (an inline
         PEM key in `backend_tls_client_key_path`, or a private-key block in the
@@ -7725,6 +7738,8 @@ paths:
         Replaces the plugin configuration with the given body. The `id` field in
         the body is ignored — the path parameter is authoritative. This is a
         full replace: any field the body omits is reset to its schema default.
+        The one exception is `labels`: an omitted key preserves the stored
+        labels, and `"labels": {}` clears them.
 
         `enabled` must be sent explicitly. Because its default is `true`, a body
         that omits it would silently re-enable a deliberately disabled
@@ -8003,9 +8018,11 @@ paths:
       description: |
         Replaces the upstream with the given body. The `id` field in the body is
         ignored — the path parameter is authoritative. This is a full replace:
-        any field the body omits is reset to its schema default. `targets` is
-        required by the schema, so a body that omits it is rejected with `400`
-        rather than silently emptying the target list.
+        any field the body omits is reset to its schema default. The one
+        exception is `labels`: an omitted key preserves the stored labels if the
+        stored resource can be decoded, and `"labels": {}` clears them.
+        `targets` is required by the schema, so a body that omits it is rejected
+        with `400` rather than silently emptying the target list.
 
         **Masked secrets.** An `operator` read returns
         `service_discovery.consul.token` as `[REDACTED]`. A `PUT` (or
@@ -8758,7 +8775,7 @@ paths:
 
         Supports the following optional filters: `proxy_id`, `spec_version`
         (prefix match), `title_contains` (case-insensitive substring),
-        `updated_since` (ISO-8601 timestamp), and `has_tag` (exact tag name).
+        `updated_since` (ISO-8601 timestamp), and `has_tag` (tag name).
 
         This read-only metadata endpoint requires at least the `viewer` role.
 
@@ -8827,8 +8844,9 @@ paths:
           schema:
             type: string
           description: |
-            Exact tag membership filter. Returns only specs whose `tags` array
-            contains this tag name.
+            Filter by tag name in the `tags` array, which holds at most 64 names
+            per spec. SQL backends match it as text, and MySQL and SQLite can
+            ignore letter case.
         - name: sort_by
           in: query
           required: false
@@ -11849,13 +11867,20 @@ components:
           type: string
           description: >-
             Mutation or security-sensitive action, such as `create`, `update`,
-            `delete`, `restore`, or `backup`
+            `delete`, `restore`, or `backup`. An `admin_mutation` event carries
+            `<METHOD> <path>` instead, such as `PUT /proxies/orders`, with
+            `invalid` for a path that cannot be recorded
         resource_type:
           type: string
-          description: Mutated resource category
+          description: >-
+            Mutated resource category, or `admin_mutation` for an admitted
+            request whose handler recorded no event of its own, usually because
+            the request was refused or failed
         resource_id:
           type: string
-          description: Mutated resource ID
+          description: >-
+            Mutated resource ID. On an `admin_mutation` event, the request path,
+            or `invalid` for a path that cannot be recorded
         namespace:
           type: string
           description: >-
@@ -11904,8 +11929,11 @@ components:
           type: object
           additionalProperties: true
           description: >-
-            Redacted JSON diff for the successful mutation, or a fixed-shape
-            backup audit payload. Backup success diffs carry only
+            Redacted JSON diff for the mutation, or a fixed-shape
+            backup audit payload. An `admin_mutation` event carries only
+            `outcome_evidence`, a fixed label for how its outcome was
+            determined, and the response `status` when one is known.
+            Backup success diffs carry only
             `data_source`, `resources`, `counts`, and `bytes` — never backup
             body bytes or secrets. Backup failure diffs carry only
             `failure_category` and `resources`. `resources` is either the
@@ -12343,7 +12371,7 @@ components:
             $ref: "#/components/schemas/PluginAssociation"
           description: >-
             Plugin configurations applied to this proxy. `PUT /proxies/{id}` is
-            presence-aware for this one field: an omitted `plugins` key
+            presence-aware for this field: an omitted `plugins` key
             preserves the stored associations rather than detaching them (the
             `default: []` would otherwise silently remove an authentication
             plugin on a partial replace body). Send `"plugins": []` explicitly
@@ -12448,9 +12476,10 @@ components:
             by a proxy is blocked.
         upstream_subset:
           type: [string, "null"]
-          maxLength: 128
+          maxLength: 255
           description: |
-            Named subset within `upstream_id` to route to. The subset must be
+            Named subset within `upstream_id` to route to, at most 255 UTF-8
+            bytes (`maxLength` counts characters). The subset must be
             defined in the referenced upstream's `subsets` list; invalid subset
             references are rejected during config/admin validation. Matching is
             exact: a target belongs to a subset when its `tags` contain every
@@ -16646,8 +16675,10 @@ components:
       properties:
         name:
           type: string
-          maxLength: 128
-          description: Name selected by `Proxy.upstream_subset`.
+          maxLength: 255
+          description: >-
+            Name selected by `Proxy.upstream_subset`, at most 255 UTF-8 bytes
+            (`maxLength` counts characters).
         labels:
           type: object
           additionalProperties:
@@ -17548,7 +17579,9 @@ components:
               description: Mesh service name from the CP-delivered mesh model
             namespace:
               type: [string, "null"]
-              description: Mesh namespace override. Defaults to the upstream namespace when omitted.
+              description: >-
+                Mesh service namespace. Must equal the upstream's namespace when set; any other
+                value fails validation. Defaults to the upstream namespace when omitted.
             port:
               type: [integer, "null"]
               format: uint16
@@ -18216,12 +18249,18 @@ components:
             `true` when the admin API will accept **config-database** mutations
             (proxies/upstreams/consumers/plugins/credentials/API specs/batch/
             restore). `false` when the admin API is in read-only mode, when the
-            database is currently unavailable, or when the active config-store
+            database is currently unavailable, when the active config-store
             pool is on a `FERRUM_DB_FAILOVER_URLS` topology without
-            `FERRUM_DB_FAILOVER_ALLOW_WRITES=true`. This signal does **not** gate
+            `FERRUM_DB_FAILOVER_ALLOW_WRITES=true`, or when admin audit is
+            enabled with `FERRUM_ADMIN_AUDIT_UNAVAILABLE_POLICY=fail_closed` and
+            the audit pipeline last failed to record an event durably
+            (`audit_pipeline.last_unavailable_reason` says why). A mutation sent
+            in that last case still tries its audit record again, and a success
+            sets this field back to `true`; `spool_saturated` also clears once
+            the spool has capacity again. This signal does **not** gate
             managed TLS / ACME store mutations, which use independent stores and
-            only the read-only / database-unavailable gates. When `false` and
-            read-only mode is not configured, `status` is forced to
+            only the read-only, database-unavailable and audit gates. When
+            `false` and read-only mode is not configured, `status` is forced to
             `degraded`.
         timestamp:
           type: string
@@ -21954,9 +21993,11 @@ components:
         resource types you want to create. Unknown top-level keys are rejected
         (`400`); there is no `updates`, `deletes`, or `dry_run`. Backup
         metadata and backup-only sections are accepted and ignored so
-        `GET /backup` output remains a valid additive import. Batch does not
-        persist `api_specs` or `gateway_trust_bundles` — use `POST /restore`
-        or the dedicated endpoints.
+        `GET /backup` output remains a valid additive import, except that an
+        `openapi_validator` plugin config is refused together with its proxy.
+        Batch does not
+        persist `api_specs`, `gateway_trust_bundles` or `namespace_registry` —
+        use `POST /restore` or the dedicated endpoints.
       properties:
         conditional:
           type: object
@@ -22267,7 +22308,9 @@ components:
         same complete primary snapshot as the exported rows. Tokens are keyed
         HMACs, never unkeyed credential digests. Read timestamps and audit events
         do not advance the namespace revision. Real resource mutations, including
-        delete/recreate, do. Namespace registry metadata is covered but not exported.
+        delete/recreate, do. The namespace token also covers the namespace
+        registry row, whose `name` and `description` the export carries in
+        `namespace_registry`; its timestamps are covered but not exported.
       properties:
         namespace_etag:
           type: string
@@ -22533,9 +22576,8 @@ components:
           type: string
           description: |
             Optional standard Base64 of the gzip-compressed external-`$ref`
-            admission snapshot (section version `"2"`+). Omitted on version
-            `"1"` backups and when external refs were not enabled for the
-            import. Do not log this field.
+            admission snapshot. Omitted when external refs were not enabled for
+            the import. Do not log this field.
         external_ref_digest:
           type: string
           description: |
@@ -37524,8 +37566,13 @@ components:
         forwarded under the ordinary request-body limits and no load test
         starts. Known limitation: an undeclared-length (chunked, or H2/H3
         without Content-Length) trigger body above 10 MiB is refused with 413,
-        since the ceiling also bounds collection. Fan-out peers acknowledge an admitted trigger with 204
-        plus X-Loadtesting-Ack echoing the controller's X-Loadtesting-Run-Id;
+        since the ceiling also bounds collection. A client trigger that arrives
+        while a test is running starts nothing and is forwarded normally.
+        Fan-out peers answer a trigger with 204
+        plus X-Loadtesting-Ack echoing the controller's X-Loadtesting-Run-Id,
+        also when a running test makes them ignore it (only a warning in the
+        peer's log tells the two apart), or with 503 when a client or request
+        body limit refuses it;
         a request carrying X-Loadtesting-Fanout whose key fails is refused
         with 403 before backend dispatch.
       required:
@@ -47085,10 +47132,10 @@ components:
           description: Format in which the spec was submitted and is stored
         title:
           type: [string, "null"]
-          description: "`info.title` from the spec document, if present"
+          description: "`info.title` from the spec document, if present; truncated to 1024 bytes"
         info_version:
           type: [string, "null"]
-          description: "`info.version` from the spec document, if present"
+          description: "`info.version` from the spec document, if present; truncated to 256 bytes"
         description:
           type: [string, "null"]
           description: |
@@ -47096,25 +47143,26 @@ components:
             UTF-8 character boundary if necessary.
         contact_name:
           type: [string, "null"]
-          description: "`info.contact.name` from the spec, if present"
+          description: "`info.contact.name` from the spec, if present; truncated to 256 bytes"
         contact_email:
           type: [string, "null"]
-          description: "`info.contact.email` from the spec, if present"
+          description: "`info.contact.email` from the spec, if present; truncated to 320 bytes"
         license_name:
           type: [string, "null"]
-          description: "`info.license.name` from the spec, if present"
+          description: "`info.license.name` from the spec, if present; truncated to 256 bytes"
         license_identifier:
           type: [string, "null"]
           description: |
             `info.license.identifier` (OpenAPI 3.1+) or `info.license.url`
-            fallback, if present.
+            fallback, if present; truncated to 128 bytes.
         tags:
           type: array
           items:
             type: string
           description: |
-            Top-level `tags[].name` entries from the spec, de-duplicated and
-            sorted alphabetically. Empty array when no tags are defined.
+            Top-level `tags[].name` entries from the spec, each truncated to
+            128 bytes, de-duplicated and sorted alphabetically. Only the first
+            64 are kept. Empty array when no tags are defined.
         server_urls:
           type: array
           items:
@@ -47122,6 +47170,7 @@ components:
           description: |
             Server URLs: `servers[].url` for OpenAPI 3.x; for Swagger 2.0,
             constructed as `{scheme}://{host}{basePath}` for each scheme.
+            Each is truncated to 2048 bytes, and only the first 32 are kept.
             Empty array when no server information is present.
         operation_count:
           type: integer
@@ -47326,7 +47375,12 @@ components:
             - `InvalidTagName` — a `tags[].name` contains a forbidden character (`"`, `%`, `_`, or `\`) that would break the SQL `has_tag` LIKE filter
             - `UnsupportedExternalRef` — an external / cross-document `$ref` was encountered while process policy and/or `x-ferrum-external-refs` leave resolution disabled (fail-closed default); only local refs are resolved into generated plugin config when external refs stay off
             - `SchemaReference` — a local schema `$id`, `$anchor`, URI fragment, or `$ref` is malformed, duplicated, or unresolved
-            - `SchemaTooDeep` — `x-ferrum-validate` schema refs exceed the resolver depth limit
+            - `SchemaTooDeep` — a schema or `$ref` chain has more than 32 levels, or an inline
+              schema under `paths` has 25 or more nested Schema Objects.
+              Every Schema Object (one that holds only a `$ref` included), map of schemas
+              (`properties`) and list of schemas (`allOf`, `anyOf`, `oneOf`) counts as one level,
+              so plain nesting without any `$ref` can exceed it. Also returned when external
+              `$ref` documents nest deeper than `FERRUM_ADMIN_SPEC_EXTERNAL_REFS_MAX_NESTING`
             - `SchemaReferenceCycle` — a local `$ref` chain re-enters a target that is still being
               expanded (self-cycle, mutual cycle, or a longer ref loop). Rejected immediately on
               re-entry rather than after exhausting the depth limit; `details` carries the chain of

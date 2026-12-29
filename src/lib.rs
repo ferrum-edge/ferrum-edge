@@ -4847,6 +4847,19 @@ pub mod _test_support {
             .map_err(|_error| "namespace config admission unavailable".to_string())
     }
 
+    /// Replace how long an admin write waits for the config admission lease of
+    /// `namespace` while another writer holds it, so external tests can reach
+    /// the contention refusal without holding a lease for its full duration.
+    #[cfg(feature = "test-support")]
+    pub fn set_namespace_config_admission_max_wait_for_test(
+        namespace: &str,
+        max_wait: std::time::Duration,
+    ) {
+        crate::admin::crud::set_config_admission_lease_acquire_max_wait_for_test(
+            namespace, max_wait,
+        );
+    }
+
     /// Opaque handle around the production admission guard for external tests.
     pub struct TestNamespaceConfigAdmissionGuard(crate::admin::crud::NamespaceConfigAdmissionGuard);
 

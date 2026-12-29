@@ -218,6 +218,41 @@ const CONFIG_ADMISSION_LEASE_RELEASE_TIMEOUT: Duration = CONFIG_ADMISSION_LEASE_
 /// retryable admission-unavailable failure (503) instead.
 const CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT: Duration = CONFIG_ADMISSION_LEASE_DURATION;
 
+/// Per-namespace replacements for [`CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT`],
+/// so a test can reach the contention refusal without holding a lease for a
+/// full lease duration.
+#[cfg(feature = "test-support")]
+static CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT_OVERRIDES: std::sync::Mutex<
+    std::collections::BTreeMap<String, Duration>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Test-only: replace the lease wait of one admission key.
+#[cfg(feature = "test-support")]
+pub(crate) fn set_config_admission_lease_acquire_max_wait_for_test(
+    namespace: &str,
+    max_wait: Duration,
+) {
+    CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT_OVERRIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(namespace.to_string(), max_wait);
+}
+
+#[cfg(feature = "test-support")]
+fn config_admission_lease_acquire_max_wait(namespace: &str) -> Duration {
+    CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT_OVERRIDES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(namespace)
+        .copied()
+        .unwrap_or(CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT)
+}
+
+#[cfg(not(feature = "test-support"))]
+fn config_admission_lease_acquire_max_wait(_namespace: &str) -> Duration {
+    CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT
+}
+
 /// Timing envelope for one admission lease renewer.
 ///
 /// Production uses [`Self::PRODUCTION`]. Tests scale the same ratios down so
@@ -948,7 +983,8 @@ async fn lock_namespace_config_admission_with_local(
     let owner = Uuid::new_v4().to_string();
     // Bound the wait rather than spin forever: see
     // `CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT`.
-    let acquisition_deadline = Instant::now() + CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT;
+    let max_wait = config_admission_lease_acquire_max_wait(namespace);
+    let acquisition_deadline = Instant::now() + max_wait;
     let (lease_started_at, generation) = loop {
         let acquire_db = db.clone();
         let acquire_namespace = namespace.to_string();
@@ -998,7 +1034,7 @@ async fn lock_namespace_config_admission_with_local(
         if Instant::now() >= acquisition_deadline {
             tracing::warn!(
                 %namespace,
-                waited_seconds = CONFIG_ADMISSION_LEASE_ACQUIRE_MAX_WAIT.as_secs(),
+                waited_seconds = max_wait.as_secs(),
                 "Namespace config admission lease stayed held for a full lease duration; \
                  refusing the mutation as retryable congestion instead of waiting longer"
             );
@@ -3022,6 +3058,9 @@ pub(crate) trait AdminResource:
     }
 
     fn map_precheck_db_error(error: &anyhow::Error) -> Response<Full<Bytes>> {
+        if is_mtls_dns_admission_unavailable(error) {
+            return super::mtls_dns_admission_unavailable_response();
+        }
         super::json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &super::db_error_response(error),
@@ -6035,6 +6074,9 @@ impl AdminResource for Proxy {
                 StatusCode::BAD_REQUEST,
                 &json!({"error": validation.to_string()}),
             );
+        }
+        if is_mtls_dns_admission_unavailable(error) {
+            return super::mtls_dns_admission_unavailable_response();
         }
         super::json_response(
             StatusCode::SERVICE_UNAVAILABLE,

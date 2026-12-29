@@ -4103,6 +4103,149 @@ async fn backup_admission_lease_loss_is_observed_fail_closed() {
     );
 }
 
+/// Every kind of admin write that takes the namespace config admission lease:
+/// two CRUD resources (proxies have their own error mapping), batch, and
+/// restore with and without this namespace's registry row.
+fn namespace_admission_writes(
+    namespace: &str,
+) -> Vec<(reqwest::Method, &'static str, Option<Value>)> {
+    use reqwest::Method;
+
+    let proxy = json!({
+        "id": "lease-proxy",
+        "listen_path": "/lease",
+        "backend_scheme": "http",
+        "backend_host": "localhost",
+        "backend_port": 8080
+    });
+    let upstream = json!({
+        "id": "lease-upstream",
+        "targets": [{"host": "localhost", "port": 8080, "weight": 1}]
+    });
+    let batch = json!({"proxies": [proxy.clone()]});
+    let mut registry_restore = batch.clone();
+    registry_restore["namespace_registry"] = json!({
+        "section_version": "1",
+        "name": namespace,
+        "description": "restored"
+    });
+    vec![
+        (Method::POST, "/proxies", Some(proxy.clone())),
+        (Method::PUT, "/proxies/lease-proxy", Some(proxy)),
+        (Method::DELETE, "/proxies/lease-proxy", None),
+        (Method::POST, "/upstreams", Some(upstream.clone())),
+        (Method::PUT, "/upstreams/lease-upstream", Some(upstream)),
+        (Method::DELETE, "/upstreams/lease-upstream", None),
+        (Method::POST, "/batch", Some(batch.clone())),
+        (Method::POST, "/restore?confirm=true", Some(batch)),
+        (
+            Method::POST,
+            "/restore?confirm=true",
+            Some(registry_restore),
+        ),
+    ]
+}
+
+/// Send one admin write scoped to `namespace`; returns the status, the body,
+/// and the `Retry-After` header.
+async fn admin_write_in_namespace(
+    base_url: &str,
+    token: &str,
+    namespace: &str,
+    (method, path, body): (reqwest::Method, &str, Option<Value>),
+) -> (u16, Value, Option<String>) {
+    let mut request = reqwest::Client::new()
+        .request(method, format!("{base_url}{path}"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("X-Ferrum-Namespace", namespace);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get("Retry-After")
+        .map(|value| value.to_str().unwrap().to_string());
+    let body: Value = response.json().await.unwrap();
+    (status, body, retry_after)
+}
+
+#[tokio::test]
+async fn namespace_lease_contention_returns_the_retryable_admission_refusal() {
+    // The shortened wait applies to this namespace in the whole test process,
+    // so no other test may use the name.
+    let namespace = "lease-contention-refusal";
+    ferrum_edge::_test_support::set_namespace_config_admission_max_wait_for_test(
+        namespace,
+        std::time::Duration::ZERO,
+    );
+    let tc = TestConfig::default();
+    let (state, _dir) = create_db_admin_state(&tc).await;
+    let db = state.db.as_ref().unwrap().clone();
+    let (base_url, _shutdown) = start_test_admin(state).await;
+    let token = generate_test_token(&tc);
+
+    // Another process holds the durable lease.
+    db.try_acquire_namespace_config_admission_lease(namespace, "other-writer")
+        .await
+        .expect("lease acquisition succeeds")
+        .expect("lease is free");
+
+    for write in namespace_admission_writes(namespace) {
+        let label = format!("{} {}", write.0, write.1);
+        let (status, body, retry_after) =
+            admin_write_in_namespace(&base_url, &token, namespace, write).await;
+        assert_eq!(status, 503, "{label}: {body}");
+        assert_eq!(
+            body,
+            json!({"error": "Namespace mutation is temporarily unavailable; retry later"}),
+            "{label} must report contention, not a database outage"
+        );
+        assert_eq!(retry_after.as_deref(), Some("1"), "{label}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn namespace_lease_storage_failure_is_not_reported_as_contention() {
+    let namespace = "lease-storage-failure";
+    let tc = TestConfig::default();
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let db_path = temp_dir.path().join("lease_storage_failure.db");
+    let db_url = format!("sqlite:{}?mode=rwc", db_path.to_string_lossy());
+    let db = DatabaseStore::connect_with_pool_config("sqlite", &db_url, DbPoolConfig::default())
+        .await
+        .expect("connect sqlite");
+    let pool = db.pool();
+    let state = db_admin_state(&tc, db, None);
+    let (base_url, _shutdown) = start_test_admin(state).await;
+    let token = generate_test_token(&tc);
+
+    // Without its table the lease query itself fails, which is a datastore
+    // failure and not another writer holding the lease.
+    sqlx::query("DROP TABLE config_admission_locks")
+        .execute(&pool)
+        .await
+        .expect("drop admission lease table");
+
+    for write in namespace_admission_writes(namespace) {
+        let label = format!("{} {}", write.0, write.1);
+        let expected = match write.1 {
+            "/batch" => json!({"error": "Config admission unavailable"}),
+            "/restore?confirm=true" => json!({
+                "error": "Restore aborted: config admission unavailable. Existing config was NOT deleted.",
+                "failure_class": "connectivity"
+            }),
+            _ => json!({"error": "Database unavailable — operation failed"}),
+        };
+        let (status, body, retry_after) =
+            admin_write_in_namespace(&base_url, &token, namespace, write).await;
+        assert_eq!(status, 503, "{label}: {body}");
+        assert_eq!(body, expected, "{label}");
+        assert_eq!(retry_after, None, "{label}: {body}");
+    }
+}
+
 #[tokio::test]
 async fn test_restore_requires_confirm() {
     let tc = TestConfig::default();

@@ -421,7 +421,6 @@ an omitted override inherits the process default.
 | Proxy H2 stream/connection window sizes | 65535–134217728 bytes |
 | Proxy H2 max frame size | 16384–1048576 bytes |
 | Proxy H2 max concurrent streams | 1–2147483647 |
-| Proxy max requests per connection | 0–2147483647 (reserved, no runtime effect) |
 | Proxy H3 connections per backend | 1–256 |
 | Target `weight`, discovery `default_weight` | 1–65535 |
 | Circuit-breaker failure/success thresholds and half-open requests | 1–10000 |
@@ -487,7 +486,8 @@ curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/health
 # FERRUM_DB_FAILOVER_ALLOW_WRITES=true (opt-in for sync multi-primary only).
 # `admin_writes_enabled` is the config-database mutation signal (CRUD/specs/
 # batch/restore); managed TLS/ACME stores are independent and are not gated by
-# sticky DB failover topology.
+# sticky DB failover topology. It is also false while a `fail_closed` audit
+# pipeline is unavailable; `audit_pipeline.last_unavailable_reason` says why.
 # While a MongoDB mTLS DNS admission fence is retained after an uncertain
 # protected mutation, authenticated `database.mtls_dns_admission_fence`
 # ({"fenced":true,"retained_fences":N,"namespaces":[...],
@@ -567,6 +567,8 @@ diagnosable.
 In database **and control-plane** mode, if a **full** config load is rejected by the runtime-config validation contract (a reachable backend served a semantically-invalid snapshot — e.g. a partial/direct-DB write) **or by typed SQL row decoding** (a reachable backend served an undecodable row — e.g. malformed JSON in a column) the gateway keeps serving the last known-good config **and keeps the admin API writable**: `db_available` stays true because admin writes are the in-band repair path for the offending resource. Re-enabling writes is gated on any deferred schema migration applying first, so a reachable backend whose schema is still pending keeps writes blocked while `config_rejected` stays set. The rejection also skips failover (the same invalid snapshot lives on every replica). The authenticated `/health` detail then carries `config_rejected: true` and `status: "degraded"` (the boolean detail is authenticated-only; the coarse `degraded` status is also visible unauthenticated). The flag is sticky and clears only after an accepted authoritative **full** reload (an accepted incremental poll does not clear it). While the backend is later unreachable (`admin_writes_enabled` false) the `config_rejected` detail is suppressed so it never advertises the writable repair path during an outage, even though the underlying flag remains set. A genuine connectivity failure is unaffected and still flips `admin_writes_enabled` to false. Startup still fails loudly for undecodable rows (backup bootstrap is not eligible), matching the non-transient decode policy.
 
 While `admin_writes_enabled` is false because a database poll failed, every config-database mutation (CRUD, API specs, `POST /batch`, `POST /restore`) is refused before its handler runs with `503 {"error": "Database is currently unavailable — admin API is temporarily read-only", "failure_class": "connectivity"}`. Nothing was written; retry once a poll succeeds. `failure_class` is the same retryable class restore uses for its own connectivity aborts ([admin_backup_restore.md](admin_backup_restore.md)).
+
+With `FERRUM_ADMIN_AUDIT_ENABLED=true` and `FERRUM_ADMIN_AUDIT_UNAVAILABLE_POLICY=fail_closed`, `admin_writes_enabled` is also false, and `status` is `degraded`, after the audit pipeline failed to record an event durably. Authenticated `audit_pipeline.last_unavailable_reason` gives the reason. The field reports the last attempt, and mutations are not refused because of it: each one tries its audit record again, is refused with `503` and `audit_unavailable_reason` only if that fails, and sets the field back to true when it succeeds. After repairing the spool, send a mutation instead of waiting for the field to change. Only `spool_saturated` also clears by itself, once the spool has capacity again.
 
 In **database** mode a stored `plugin_configs` row that the shared plugin **construction** gate refuses (unknown key, bad regex, out-of-range value) is **quarantined** rather than fatal **only when the plugin's failure policy is `OptionalFailOpen`** (metrics, tracing, alerting and other instrumentation; log sinks are `KeepLastKnownGood` and are never quarantined): the serving-mode full load drops that row, logs one `error!` naming the plugin, its config id, and the constructor error, omits it from the plugin cache, and raises `config_rejected`. The process therefore reaches its admin listener with the offending row still visible through `GET /plugins/config/{id}` and deletable through `DELETE /plugins/config/{id}`, which is the in-band repair path. `config_rejected` is *not* cleared by a later accepted reload that still had to quarantine a row. A refused `FailClosed` or `KeepLastKnownGood` row, and any unknown or retired plugin name, is **never** quarantined: the serving-mode load rejects the whole snapshot and the process refuses to start, because silently omitting an authentication, authorization or traffic-policy plugin would serve requests without the control the operator configured. Repair those rows out of band (directly in the database) before restarting. Control-plane mode **rejects** every unconstructible snapshot outright, so such a row is never broadcast to the data-plane fleet.
 
@@ -886,8 +888,10 @@ rotating the same record cannot silently overwrite each other:
 - `PUT .../{id}` and `DELETE .../{id}` with `If-Match` are refused with
   `412 Precondition Failed` and `{"error": "managed TLS record '<id>' has changed since the supplied If-Match entity-tag was issued; re-read it and reapply your changes"}`
   (`ACME certificate '<id>' ...` for ACME records) unless the stored record
-  still has that tag. Nothing is written, no watcher reload is requested, and
-  no audit event is recorded. The body names only the id, never material.
+  still has that tag. Nothing is written and no watcher reload is requested.
+  No audit event is recorded except the
+  [`admin_mutation` event](#requests-that-did-not-complete) that a refused
+  request can leave. The body names only the id, never material.
 - A collection `POST` with `allow_overwrite: true` evaluates `If-Match` for
   the replacement case: the precondition never holds when the id is free
   (`412`, RFC 9110 §13.1.1), so a conditional overwrite can never turn into a
@@ -1713,7 +1717,7 @@ default would otherwise silently change security state are handled explicitly:
 - **An omitted `Proxy.plugins` preserves the stored associations.** Its default
   is the empty list, so an omitted key would detach every plugin association —
   including an authentication plugin — with a `200`. `PUT /proxies/{id}` is
-  therefore presence-aware for this one field, the same way `PUT
+  therefore presence-aware for this field, the same way `PUT
   /namespaces/{name}` is for its fields. Send `"plugins": []` explicitly to
   clear the associations; any present array replaces them wholesale.
 - **`Upstream.targets` is required by the schema**, so a `PUT
@@ -1724,7 +1728,16 @@ default would otherwise silently change security state are handled explicitly:
 Every other field on these three resources replaces normally: a `GET`-modify-`PUT`
 round trip is safe because the response serializes them, but a hand-authored or
 templated partial body will reset anything it leaves out to the schema default.
-The one exception is a field the caller's own read masks, covered next.
+The one exception is `labels`: an omitted key keeps the stored labels, and
+`"labels": {}` clears them (see
+[Resource labels](#resource-labels-and-application-attribution)).
+
+A `PUT` that repairs a stored upstream or consumer which can no longer be decoded
+does not keep omitted `labels`. Send them explicitly in that case.
+
+A secret that the caller's own read masks is **not** an exception: a `PUT` that
+omits the field clears the stored secret. Only sending the placeholder back is
+refused, as described next.
 
 ### Masked secrets on write (redaction placeholders)
 
@@ -2329,7 +2342,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   "http://localhost:9000/restore?confirm=true"
 ```
 
-The backup output can be passed unchanged to `POST /batch` (additive) or `POST /restore` (full replacement). Backup resources always include `id`s; restore requires them, while batch generates them if a caller strips them. [admin_backup_restore.md](admin_backup_restore.md) is the full reference; in summary:
+The backup output can be passed unchanged to `POST /batch` (additive) or `POST /restore` (full replacement); batch takes at most 1 MiB and refuses a backup that holds an `openapi_validator` plugin config together with its proxy (see [Additive import](admin_backup_restore.md#additive-import-and-openapi_validator)). Backup resources always include `id`s; restore requires them, while batch generates them if a caller strips them. [admin_backup_restore.md](admin_backup_restore.md) is the full reference; in summary:
 
 - **Backup is audited unconditionally**, independent of `FERRUM_ADMIN_AUDIT_ENABLED`; if no audit sink accepts the success record, the export returns `503` with no attachment. See [Audit Log](#audit-log).
 - **Strict `resources` filter.** A malformed `resources` parameter (key-only, repeated, or not strictly percent-decodable) and unknown filter tokens fail closed with `400`. Inside the one `resources=` value, empty segments and a token listed twice are ignored, so `resources=proxies,proxies` and `resources=proxies,` select the same classes as `resources=proxies`; neither can widen the export.
@@ -2450,7 +2463,7 @@ curl -H "Authorization: Bearer $VIEWER_TOKEN" \
 
 ## Audit Log
 
-When `FERRUM_ADMIN_AUDIT_ENABLED=true`, an audited admin mutation is made durable **before it runs**, not after it commits. `POST /batch` is all-or-nothing, so it emits exactly one audit event when its graph commits and none at all when it does not. Restore attempts that reach the delete/import phase emit an event; failed attempts record whether rollback completed or was incomplete. Each event includes an ID, timestamp, actor (`sub` claim, or `viewer-key:<sub>` for a token verified by `FERRUM_ADMIN_JWT_VIEWER_SECRET`), action, resource type, resource ID, namespace, outcome, and a JSON `diff` object with redacted consumer credentials and sensitive plugin configuration. The `namespace` field is the authorization-scoping key `GET /audit` filters on. Namespace-scoped mutations (after the `ns`-claim gate, when that flag is on) use the validated request namespace. Fleet-global mutations, invalid-header backup attempts, and namespace-claim denials use the canonical default namespace (`ferrum`) rather than an unvalidated `X-Ferrum-Namespace`. Basic credential mutations remain visible by type and action, but every Basic value, entry field, shape, and count is replaced by one stable `[REDACTED]` marker before persistence. Loki plugin diffs preserve only the endpoint scheme/host/port and redact its path, query, authorization, and all custom-header values. Redis-backed plugin diffs replace `redis_integrity_key` (and any other `*_integrity_key` signing secret) with `[REDACTED]` and replace `redis_url` userinfo/query/fragment with markers while keeping its scheme/host/port/database. Every redaction above is applied before the durable spool write, so a spooled or retained record carries exactly the same redacted representation as the `audit_events` row.
+When `FERRUM_ADMIN_AUDIT_ENABLED=true`, an audited admin mutation is made durable **before it runs**, not after it commits. `POST /batch` is all-or-nothing, so it emits exactly one `batch_create` event when its graph commits and none when it does not. Restore attempts that reach the delete/import phase normally emit a `restore` event; failed attempts record whether rollback completed or was incomplete. A request that ends without an event of its own normally leaves an `admin_mutation` event instead (see [Requests that did not complete](#requests-that-did-not-complete), which also lists exceptions). Each event includes an ID, timestamp, actor (`sub` claim, or `viewer-key:<sub>` for a token verified by `FERRUM_ADMIN_JWT_VIEWER_SECRET`), action, resource type, resource ID, namespace, outcome, and a JSON `diff` object with redacted consumer credentials and sensitive plugin configuration. The `namespace` field is the authorization-scoping key `GET /audit` filters on. Namespace-scoped mutations (after the `ns`-claim gate, when that flag is on) use the validated request namespace. Fleet-global mutations, invalid-header backup attempts, and namespace-claim denials use the canonical default namespace (`ferrum`) rather than an unvalidated `X-Ferrum-Namespace`. Basic credential mutations remain visible by type and action, but every Basic value, entry field, shape, and count is replaced by one stable `[REDACTED]` marker before persistence. Loki plugin diffs preserve only the endpoint scheme/host/port and redact its path, query, authorization, and all custom-header values. Redis-backed plugin diffs replace `redis_integrity_key` (and any other `*_integrity_key` signing secret) with `[REDACTED]` and replace `redis_url` userinfo/query/fragment with markers while keeping its scheme/host/port/database. Every redaction above is applied before the durable spool write, so a spooled or retained record carries exactly the same redacted representation as the `audit_events` row.
 
 This pipeline covers every Admin action that emits an ordinary mutation audit
 event: configuration-database mutations (CRUD, credentials, API specs, batch,
@@ -2513,6 +2526,60 @@ target is the **bounded local audit retention file**
 
 There is therefore no window in which a configuration mutation is committed with
 no durable audit evidence.
+
+#### Requests that did not complete
+
+Most handlers prepare the intent before they parse the body, look up the
+resource, compare `If-Match` or validate. When a handler then refuses the
+request, or the database step fails, without an event of its own, the intent
+itself is finalized as the event. A `PUT /proxies/orders` refused with `412`
+gives this one (id, time, actor and request fields left out):
+
+```json
+{
+  "action": "PUT /proxies/orders",
+  "resource_type": "admin_mutation",
+  "resource_id": "/proxies/orders",
+  "outcome": "failure",
+  "diff": { "outcome_evidence": "mutation_did_not_complete", "status": 412 }
+}
+```
+
+`GET /audit?resource_type=admin_mutation` lists these events. A filter on the
+resource's own type, such as `resource_type=proxy`, does not return them.
+A path that cannot be stored safely, or is longer than 256 bytes, is recorded as
+`invalid`. `diff.outcome_evidence` is one of:
+
+| Value | `outcome` | Meaning |
+|---|---|---|
+| `mutation_did_not_complete` | `failure` | The response in `diff.status` was not a success |
+| `mutation_completed_without_handler_audit_event` | `success` | The response in `diff.status` was a success, but the handler emitted no event |
+| `spawned_mutation_persistence_did_not_emit_success_event` | `failure` | The write step ended without an event: the database or store failed, or refused the write (for example `404`, `409`, or `412` for managed TLS and ACME records). There is no `diff.status` |
+| `request_task_cancelled_before_outcome_was_observed` | `unknown_outcome` | The request was cancelled before its result was known |
+| `request_task_cancelled_while_audit_intent_prepare_was_in_flight` | `unknown_outcome` | The request was cancelled while the intent was being prepared |
+| `prior_process_generation_did_not_finalize` | `unknown_outcome` | The process ended before its result was known |
+
+The order of the checks differs between routes, and there are exceptions, such
+as:
+
+- A request refused before its intent is prepared, for example by
+  authentication, role, read-only mode or an unavailable database, leaves no
+  such event.
+- Without a prepared intent there is no such event either: when
+  `FERRUM_ADMIN_AUDIT_SPOOL_DIR` is empty, and when `fail_open` let the request
+  through after a spool failure.
+- `/namespaces` checks the `ns` claim against the namespace name after it
+  prepared the intent, so that `403` does leave an event.
+- A conditional restore that fails in its transaction, and a restore that loses
+  its config admission lease or cannot release its restore guard, can leave only
+  an `admin_mutation` event. In the second case the configuration may have
+  changed.
+- An `admin_mutation` event records a namespace longer than 128 bytes as
+  `invalid`, so `GET /audit` for that namespace does not list it.
+- MySQL cannot store an `action` longer than 64 characters. Such an event does
+  not reach `GET /audit`; its record ends in `<spool>/failed/`.
+
+#### Records in the spool
 
 - **Unknowable outcomes are recorded as such.** A crash between commit and
   finalize leaves the prepared record on disk. A later process generation
@@ -3090,7 +3157,7 @@ Response shape: `{ "items": [...], "limit": N, "offset": N, "next_offset": N|nul
 
 `limit` defaults to 50 with a maximum of 200 here — stricter than the 100/1000 used by the other list endpoints — and `offset` is a 32-bit value. As elsewhere, malformed or negative `limit`/`offset` values are rejected with 400 rather than coerced to a default.
 
-Supports filter and sort query parameters: `proxy_id` (exact), `spec_version` (prefix), `title_contains` (case-insensitive substring), `updated_since` (ISO-8601), `has_tag` (exact tag membership), `sort_by` (`updated_at`, `title`, `operation_count`, `created_at`; default `updated_at`), and `order` (`asc`/`desc`; default `desc`). Unknown `sort_by` or `order` values return 400.
+Supports filter and sort query parameters: `proxy_id` (exact), `spec_version` (prefix), `title_contains` (case-insensitive substring), `updated_since` (ISO-8601), `has_tag` (tag name), `sort_by` (`updated_at`, `title`, `operation_count`, `created_at`; default `updated_at`), and `order` (`asc`/`desc`; default `desc`). Unknown `sort_by` or `order` values return 400.
 
 ```bash
 curl "https://gateway/api-specs?limit=20&offset=0" \
@@ -3647,7 +3714,7 @@ Field semantics:
 
 ## Mesh Config Drift (mesh mode)
 
-`GET /mesh/config-drift` is JWT-authenticated and mesh-only. It returns a structured "where is this DP relative to the CP's last push?" view: accepted-slice fingerprint, per-kind resource counts, `source_protocol`/`source_cp_url`, optional xDS `convergence`, RTDS `runtime_overlay` (when `?include_overlay=true`), and the authoritative `revision` block. It sees only what this DP has accepted into the proxy runtime — cross-DP comparison is done by operator tooling that walks `/mesh/config-drift` on every member of a deployment and diffs the fingerprints.
+`GET /mesh/config-drift` is JWT-authenticated and mesh-only. It returns a structured "where is this DP relative to the CP's last push?" view: accepted-slice fingerprint, per-kind resource counts, `source_protocol`/`source_cp_url`, optional xDS `convergence`, RTDS `runtime_overlay` (included by default; omit it with `?include_overlay=false`), and the authoritative `revision` block. It sees only what this DP has accepted into the proxy runtime — cross-DP comparison is done by operator tooling that walks `/mesh/config-drift` on every member of a deployment and diffs the fingerprints.
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/mesh/config-drift
@@ -3914,9 +3981,9 @@ map of strings, for example:
 Labels appear on GET/list, backup/restore, file configuration, and CP/DP
 configuration, and survive namespace renames. Empty maps are omitted from
 responses. A resource PUT without
-`labels` preserves the current map; a supplied map replaces it, and `{}` clears
-it. At most 64 labels are allowed, with nonblank keys up to 128 UTF-8 bytes and
-values up to 512 bytes; neither may contain control characters.
+`labels` preserves the current map if the stored resource can be decoded; a
+supplied map replaces it, and `{}` clears it. At most 64 labels are allowed,
+with nonblank keys up to 128 UTF-8 bytes and values up to 512 bytes; neither may contain control characters.
 
 Provisioning clients can send `X-Ferrum-Provisioned-By: ferrum-foundry`.
 CRUD creates, batch creates, and non-spec-owned restore rows fill an absent
