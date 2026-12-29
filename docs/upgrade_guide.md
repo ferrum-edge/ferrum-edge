@@ -4230,9 +4230,9 @@ one fail-closed replay-partition contract
   before cutover and reduce the list to `GET` / `HEAD`. At runtime, any request
   that declares a body (`Transfer-Encoding`, or a non-zero/unparsable
   `Content-Length`) bypasses lookup and storage.
-- **Every caller is partitioned by canonical peer address.** The origin
-  observes it through Ferrum's regenerated `X-Forwarded-For`, for authenticated
-  callers as much as anonymous ones. The new `anonymous_caller_scope` option
+- **By default, every caller is partitioned by canonical peer address.** The
+  origin observes it through Ferrum's regenerated `X-Forwarded-For`, for
+  authenticated callers as much as anonymous ones. The new `anonymous_caller_scope` option
   (default `caller_address`) lets you attest that a route's origin does not vary
   by caller address and restore the previous sharing with
   `anonymous_caller_scope: "shared"` — but that attestation covers **anonymous**
@@ -4241,7 +4241,9 @@ one fail-closed replay-partition contract
   `request_deduplication` can bind the verified principal alone, without
   credentials or address, with `caller_partition: authenticated_identity`; see
   its [parameters](plugins.md#request_deduplication). A caller whose canonical
-  address cannot be derived bypasses the cache (and is not deduplicated).
+  address is needed but cannot be derived bypasses the cache and is not
+  deduplicated; with `enforce_required: true`, `request_deduplication` refuses
+  it with `503`.
 - **`request_deduplication` moved from priority `2750` to `3010`.** It now runs
   after route dispatch and request-transformer header/query rules, so its
   logical key binds the effective destination and its fingerprint binds the
@@ -4331,9 +4333,9 @@ one fail-closed replay-partition contract
   `ai_semantic_cache`. Both also remove it from what the backend receives.
   Response-header replay sanitation still strips trace identifiers from a
   retained response; that contract is unchanged.
-- **`scope_by_consumer: false` no longer disables caller isolation.** Every key
-  now binds an authorization-context fingerprint (mechanism, identity, consumer,
-  peer SPIFFE identity, and digests of the credentials presented), so two
+- **`scope_by_consumer: false` no longer disables caller isolation.** By default,
+  every key now binds an authorization-context fingerprint (mechanism, identity,
+  consumer, peer SPIFFE identity, and digests of the credentials presented), so two
   credentials that render as one display subject with different scopes never
   share a retained result. The credential registry includes configured custom
   header locations for `key_auth`,

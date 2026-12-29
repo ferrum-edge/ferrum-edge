@@ -182,8 +182,8 @@ pub enum AnonymousCallerScope {
     /// retained result. This deliberately re-opens cross-caller replay for
     /// address-sensitive origins and must only be set when that is known-safe.
     ///
-    /// It applies to anonymous callers only. An authenticated caller always
-    /// binds its canonical address, because the origin receives Ferrum's
+    /// It applies to anonymous callers only. It never relaxes the address
+    /// binding of an authenticated caller, because the origin receives Ferrum's
     /// regenerated forwarding identity for that caller too and may vary policy
     /// or content by it independently of the credential.
     Shared,
