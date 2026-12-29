@@ -6204,7 +6204,9 @@ rules:
     verbs: ["get", "list", "watch"]
 ```
 
-If the gateway runs in a different trust boundary from `istio-system` and cannot easily grant cross-namespace ConfigMap access, set `FERRUM_K8S_WATCH_MESH_CONFIG=false`. Telemetry provider references then resolve as unknown (with an operator-visible warning), so a Kubernetes `Telemetry` cannot select a tracing provider. Declare tracing providers in native or file config instead.
+If the gateway runs in a different trust boundary from `istio-system` and cannot easily grant cross-namespace ConfigMap access, set `FERRUM_K8S_WATCH_MESH_CONFIG=false`. This turns off the watch above and ignores the ConfigMap's `outboundTrafficPolicy`. It does not turn off the Gateway API watch (`FERRUM_K8S_WATCH_GATEWAY_API_CRDS`, default `true`), which reads every ConfigMap in the watched namespaces. If these include the istio root namespace, Ferrum still uses the tracing providers, the default tracing providers and the `action: CUSTOM` authorization providers from the `istio` ConfigMap. To stop that, also set `FERRUM_K8S_WATCH_GATEWAY_API_CRDS=false`, or keep the istio root namespace out of the watched namespaces: list them in `FERRUM_K8S_WATCH_NAMESPACES`, or in `FERRUM_CP_NAMESPACES` when that is unset.
+
+When neither watch reads the ConfigMap, Telemetry provider references resolve as unknown (with an operator-visible warning), so a Kubernetes `Telemetry` cannot select a tracing provider. Declare tracing providers in native or file config instead. Every `action: CUSTOM` AuthorizationPolicy is then rejected, and its deny-all marker applies.
 
 ### Locality-Aware Load Balancing
 
