@@ -1,8 +1,12 @@
 # ServiceWaypoint `VirtualService` `http[]` Routing and Cross-Namespace Destinations Design
 
-Status: Proposed design specification (tracker: [#7423](https://github.com/ferrum-edge/ferrum-edge/issues/7423)).
+Status: Accepted and implemented (tracker: [#7423](https://github.com/ferrum-edge/ferrum-edge/issues/7423)).
 
-## Context
+This is the design record. "Today", "currently" and the gaps and follow-ups it
+lists describe the state before that work. For current behavior see
+[ServiceWaypoint L7 termination](../mesh.md#servicewaypoint-l7-termination).
+
+## Context (before this work)
 
 Issue [#7390](https://github.com/ferrum-edge/ferrum-edge/issues/7390) and
 [#7416](https://github.com/ferrum-edge/ferrum-edge/issues/7416) surfaced that
@@ -16,12 +20,12 @@ over pinned SVID-mTLS), and closed an inbound confused-deputy vector by
 excluding carried `istio-vs-*` routes from every inbound mesh listener via
 `mesh_route_admitted_for_direction`.
 
-Three architectural gaps remain on tracker
+Three architectural gaps remained on tracker
 [#7423](https://github.com/ferrum-edge/ferrum-edge/issues/7423):
 
-1. **`ServiceWaypoint` projection and L7 termination.** Today a
-   `ServiceWaypoint` binds a single inbound HBONE listener (`0.0.0.0:15008`,
-   `MeshTrafficDirection::Inbound`), materializes no HTTP routes, and relays
+1. **`ServiceWaypoint` projection and L7 termination.** Before this work a
+   `ServiceWaypoint` bound a single inbound HBONE listener (`0.0.0.0:15008`,
+   `MeshTrafficDirection::Inbound`), materialized no HTTP routes, and relayed
    authenticated HTTP/2 `CONNECT` tunnels transparently at L4 through
    `build_inbound_hbone_relay_proxy` (`src/proxy/mod.rs`) and
    `handle_hbone_request` (`src/proxy/hbone_proxy.rs`). Applying
@@ -580,7 +584,7 @@ PR that introduces them.
 
 - **Existing metrics reused:**
   - Standard mesh L7 RED metrics (`ferrum_mesh_requests_total`,
-    `ferrum_mesh_request_duration_seconds`, request/response byte counters) via
+    `ferrum_mesh_request_duration_ms`, request/response byte counters) via
     `workload_metrics` + `prometheus_metrics` on every inner HTTP request,
     preserving trusted outer source principal attribution.
   - `ferrum_mesh_hbone_tunnel_revocations_total{proxy_id,reason,namespace}` for
@@ -646,8 +650,9 @@ Inspecting `tests/k8s/mesh_e2e_sidecar/manifests.yaml` and
    on `ferrum-cp`, its namespaced `Role` grants `get/list/watch` only on core
    `pods`, `services`, and `discovery.k8s.io/endpointslices`, and the kind
    cluster installs no Istio or Gateway API CRDs.
-3. **No `ServiceWaypoint` live kind suite.** There is currently no
-   `tests/k8s/mesh_e2e_service_waypoint/` harness or workflow.
+3. **No `ServiceWaypoint` live kind suite.** There was no
+   `tests/k8s/mesh_e2e_service_waypoint/` harness or workflow; this work added
+   both.
 
 ### 6.2 Checked-In CRD Fixtures (Offline, Deterministic)
 
