@@ -32,7 +32,7 @@ on:
       - .github/workflows/benchmark-harness-tests.yml
       # test_dispatch_skip_inputs.py executes this workflow's step scripts.
       - .github/workflows/gateways-protocol-benchmark.yml
-      # test_payload_runner_json.py executes this workflow's collection step.
+      # test_payload_runner_json.py executes this workflow's result steps.
       - .github/workflows/payload-size-benchmark.yml
   push:
     branches: [main]
@@ -44,7 +44,7 @@ on:
       - .github/workflows/benchmark-harness-tests.yml
       # test_dispatch_skip_inputs.py executes this workflow's step scripts.
       - .github/workflows/gateways-protocol-benchmark.yml
-      # test_payload_runner_json.py executes this workflow's collection step.
+      # test_payload_runner_json.py executes this workflow's result steps.
       - .github/workflows/payload-size-benchmark.yml
   workflow_dispatch:
 

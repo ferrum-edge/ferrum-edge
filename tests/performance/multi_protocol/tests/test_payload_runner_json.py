@@ -4,7 +4,7 @@ A caller that captures stdout must be able to parse all of it, so tables,
 progress and cleanup messages belong on stderr in that mode. These tests run
 the whole runner from a copied tree in which the binaries, `lsof`, `curl` and
 `envoy` are stubs, so no gateway, backend or network is needed. Some tests feed
-the output to the collection step of `payload-size-benchmark.yml`.
+the output to the collection and summary steps of `payload-size-benchmark.yml`.
 
 Lives in this directory because the Benchmark Harness Tests lane discovers
 Python tests here (the payload package has no Python lane of its own).
@@ -162,6 +162,19 @@ class JsonDocumentTests(unittest.TestCase):
         self.assertEqual(
             self.legs(proc),
             [("tcp", "TCP", size, "gateway") for size in ("10kb", "50kb", "100kb", "1mb")],
+        )
+        self.collect()
+        summary = self.root / "summary.md"
+        self.run_step(
+            "Post benchmark summary",
+            GITHUB_STEP_SUMMARY=str(summary),
+            BUILD_PROFILE="release",
+            DURATION="5",
+            CONCURRENCY="100",
+            CONTENT_TYPES="tcp",
+        )
+        self.assertIn(
+            "**Sizes Run:** 10kb, 50kb, 100kb, 1mb |", summary.read_text(encoding="utf-8")
         )
 
     def test_a_missing_measurement_still_prints_the_document(self):
