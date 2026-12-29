@@ -43738,7 +43738,10 @@ components:
       required: [name, in]
       description: >-
         A path, query, or header parameter. Query arrays are sent exploded and
-        form-encoded; header arrays comma-joined. Object-typed parameters, cookie
+        form-encoded; header arrays comma-joined. A call with more than 256
+        items in one array, or with a path value or a joined header value over
+        8192 bytes, is refused with JSON-RPC -32602; the published inputSchema
+        does not state these fixed limits. Object-typed parameters, cookie
         parameters, and array path parameters are rejected. A header parameter
         may never name a hop-by-hop field, Host, Authorization, Cookie, Proxy-*,
         X-Forwarded-*, Forwarded, an MCP transport field (Mcp-*, Last-Event-ID,
