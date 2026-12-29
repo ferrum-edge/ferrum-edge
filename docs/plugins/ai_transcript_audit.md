@@ -4,7 +4,7 @@ Part of the [Plugin Reference](../plugins.md).
 
 **Priority:** 2740 · **Phases:** `before_proxy`, `on_final_request_body`, `after_proxy`, `on_final_response_body`, `on_response_committed`, `response_stream_inspector`, `on_response_stream_terminated`, `log` · **Protocols:** HTTP, gRPC · **Failure policy:** `KeepLastKnownGood`
 
-Controlled AI payload capture for compliance review, incident response, customer-support debugging, and offline evaluation datasets. It captures the AI request and response (after redaction), keyed HMAC-SHA256 body hashes, model/provider, token metadata, guardrail decisions, tool names, and cache metadata, then exports them asynchronously to an HTTP collector in batches. It complements the transaction-logging plugins (which summarize metadata/metrics); this plugin is for controlled *payload* capture with redaction, hashing, sampling, size caps, and retention boundaries.
+Controlled AI payload capture for compliance review, incident response, customer-support debugging, and offline evaluation datasets. It captures the AI request and response (after redaction), keyed HMAC-SHA256 body hashes, model/provider, token metadata, guardrail decisions, tool names, and cache metadata, then exports them asynchronously to an HTTP collector in batches (see [Record format](#record-format)). It complements the transaction-logging plugins (which summarize metadata/metrics); this plugin is for controlled *payload* capture with redaction, hashing, sampling, size caps, and retention boundaries.
 
 ## Configuration reference
 
@@ -284,3 +284,104 @@ config:
 - *Multiple instances share transaction-log keys.* With more than one `ai_transcript_audit` instance on the same proxy, the `ai_transcript_audit.*` transaction-log correlation fields reflect a single instance (the last writer wins); each instance's exported records remain correct and complete. Use one instance per proxy when transaction-log correlation matters.
 - *Transactions that end before any request-side capture hook.* The request body is captured once, at the backend-visible boundary (final request-body hook, or the reject/synthetic response hook for a `before_proxy` short-circuit). A staged candidate whose transaction ends before **any** of those run — for example a client disconnect after `before_proxy` but before dispatch — therefore emits its `log`-fallback record without `request_hash` and without a request excerpt. The envelope, status, sampling roll, guardrail metadata, and `capture_reason` are still recorded. The alternative (hashing and excerpting the pre-transform body on every request, then discarding or re-doing it once the backend-visible body is known) is what the deferral exists to remove.
 - *Records-per-minute is reserved at capture admission for sampling hits.* A sampled transaction that cannot reserve a slot in the current window is dropped at that point rather than re-checked at enqueue, so a record that would have squeezed into the next window boundary is dropped instead. Override-only candidates defer limiter acquisition until their final error/guardrail decision; this preserves audit priority over non-emitting in-flight work at the cost of capture work for those candidates. The per-window ceiling itself is unchanged, the window is anchored to the process-monotonic clock, and an uncommitted reservation released after the window rolls never decrements the live counter.
+
+## Record format
+
+Each request to `sink.endpoint_url` is a `POST` with `Content-Type: application/json`. The body is one JSON array of 1 to `sink.batch_size` records. A record of a buffered call in the default `redacted_body` mode looks like this:
+
+```json
+[
+  {
+    "version": 1,
+    "record_id": "5f0c6a4e-0c3e-4b0a-9a53-1f3f0b7d2c11",
+    "timestamp": "2026-07-01T12:00:00.123456+00:00",
+    "namespace": "ferrum",
+    "proxy_id": "chat-api",
+    "proxy_name": "Chat API",
+    "consumer_username": "alice",
+    "method": "POST",
+    "path": "/v1/chat",
+    "model": "gpt-4o",
+    "provider": "openai",
+    "status_code": 200,
+    "mode": "redacted_body",
+    "sampled": false,
+    "capture_reason": "guardrail",
+    "request_hash": "<64 hex digits>",
+    "response_hash": "<64 hex digits>",
+    "response_hash_scope": "full",
+    "response_hash_bytes": 133,
+    "request_body_truncated": false,
+    "response_body_truncated": false,
+    "request_body": "{\"model\":\"gpt-4o\",\"messages\":[{\"role\":\"user\",\"content\":\"Write to [REDACTED:email:<hmac-prefix>]\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}]}",
+    "response_body": "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"Done.\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3,\"total_tokens\":15}}",
+    "tokens": {
+      "ai_prompt_tokens": "12",
+      "ai_completion_tokens": "3",
+      "ai_total_tokens": "15"
+    },
+    "guardrails": {
+      "ai_shield_warnings": "email"
+    },
+    "tool_names": ["get_weather"]
+  }
+]
+```
+
+An optional field that has no value is left out; it is never `null`.
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `version` | Integer | Always | Record format version, `1` |
+| `record_id` | String | Always | Id of the record, the same value as `ai_transcript_audit.record_id` in the transaction log |
+| `timestamp` | String | Always | RFC 3339 time in UTC at which the gateway built the record, after the response |
+| `namespace` | String | Always | Namespace of the proxy, else of the gateway |
+| `proxy_id`, `proxy_name` | String | When a proxy matched; the name only when the proxy has one | The matched proxy |
+| `consumer_username` | String | When the caller was identified and `privacy.include_consumer_username` is `true` | Consumer username, or the authenticated identity when no consumer matched |
+| `client_ip` | String | When `privacy.include_client_ip` is `true` | Client address |
+| `method` | String | Always | HTTP method |
+| `path` | String | Depends on `privacy.path_mode` | The path in the form that **Path privacy** describes |
+| `model` | String | When known; not in `hash_only` | The request's `model`, else the `ai_model` another plugin recorded. At most 256 bytes |
+| `model_truncated`, `model_hash` | Boolean, String | Only when `model` was shortened | `true`, and the keyed hash of the full name |
+| `provider` | String | When another plugin recorded it; not in `hash_only` | `ai_provider`, else the `ai_federation_provider` name |
+| `status_code` | Integer | Always | HTTP status of the response |
+| `grpc_status` | Integer | When the call ended as a gRPC call | Final gRPC status |
+| `mode` | String | Always | The configured `mode` |
+| `sampled` | Boolean | Always | Whether the request won the `sampling.rate` roll. It can be `false`, because the overrides export records too |
+| `capture_reason` | String | Always | Why the record was exported; see the next table |
+| `request_hash` | String | When the request body was captured | Keyed hash of the backend-visible request body |
+| `response_hash`, `response_hash_scope`, `response_hash_bytes` | String, String, Integer | When the response body was captured | Keyed hash, what it covers (`full`, `partial`, `coded`, or `coded_partial`), and the number of bytes it covers |
+| `request_body_truncated`, `response_body_truncated` | Boolean | Always | `true` when the excerpt was shortened or withheld. `response_body_truncated` is also `true` when a captured stream did not end normally |
+| `request_body`, `response_body` | String | In `redacted_body` and `full_body`, when the body was captured | The excerpt, as text. A JSON body is a string that holds JSON, not an object, and a shortened one may not parse |
+| `request_body_omitted_reason`, `response_body_omitted_reason` | String | When an excerpt was withheld | The reason; see **Transaction-log metadata** and **Native gRPC capture** for the values |
+| `tokens` | Object | When token metadata exists; not in `hash_only` | `ai_total_tokens`, `ai_prompt_tokens`, `ai_completion_tokens`, `ai_estimated_cost`, and `ai_streaming`, each when recorded |
+| `cache` | Object | When cache metadata exists; not in `hash_only` | The keys that **Cache telemetry** lists |
+| `guardrails` | Object | When guardrail metadata exists; not in `hash_only` | Transaction-log keys of the AI guard plugins, `ai_rate_limiter`, and `ai_federation` |
+| `tool_names` | Array of strings | With `capture.tool_calls: true`, when the request defines tools; not in `hash_only` | Names of the tools the request defines: at most 64 names, 128 bytes each |
+| `tool_names_truncated`, `tool_names_omitted`, `tool_names_hash` | Boolean, Integer, String | Only when a name was shortened or left out; `tool_names_omitted` only when one was left out | `true`, the number of names left out, and the keyed hash of all names |
+| `headers` | Object | See `capture.headers` | Response headers |
+| `mcp` | Object | For an MCP `tools/call` request | The calls and their outcome; see **MCP tool calls** |
+
+Every value in `tokens`, `cache`, and `guardrails` is a string, numbers included. A value whose key the [log redaction rules](../log_schema.md#fail-closed-metadata-allowlist) cover is written as `[REDACTED]`.
+
+| `capture_reason` | Meaning |
+|---|---|
+| `guardrail` | `ai_prompt_shield`, `ai_semantic_firewall`, `ai_request_guard`, `ai_response_guard`, or `ai_tool_governor` recorded a finding for the call, or another plugin cut the streamed response; and `sampling.always_capture_on_guardrail` is `true` |
+| `error` | The call failed, and `sampling.always_capture_on_error` is `true`. A status of 400 or higher, a non-zero gRPC status, a response body that did not complete, and a failed MCP call count as failures |
+| `sampled` | The request won the `sampling.rate` roll, and neither of the other reasons applies |
+
+`guardrail` wins over `error`, and both win over `sampled`.
+
+In an `mcp` section, `batch` and `calls` are always present; `calls_omitted` and `gateway` are present only when they have a value. A call has these fields:
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `tool` | String | Not in `hash_only` | The tool name the client called |
+| `tool_truncated` | Boolean | Only when `tool` was shortened | `true` |
+| `arguments_hash` | String | When the arguments could be read | Keyed hash of `params.arguments` |
+| `arguments` | String | With `capture.mcp_arguments: true` | The arguments excerpt, as text |
+| `arguments_truncated` | Boolean | Only when the excerpt was shortened or withheld | `true` |
+| `arguments_omitted_reason` | String | When the excerpt was withheld | The reason |
+| `result` | String | When the response was read | `result`, `error`, `no_response`, or `undecodable` |
+| `is_error` | Boolean | With `result: "result"` | The `isError` value of the tool result |
+| `error_code` | Integer | With `result: "error"`, when the error has a code | The JSON-RPC error code |
