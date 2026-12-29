@@ -168,6 +168,312 @@ without a boundary can be held longer before the client gets it.
 **Operator action:** none if the gateway has this memory. Otherwise set
 `max_window_bytes`; `4096` restores the old behaviour.
 
+### Mesh policies and JWT rules that Ferrum cannot honour are refused
+
+**Breaking.** An `AuthorizationPolicy` or `RequestAuthentication` with a value that Ferrum
+does not support is refused, and the message names the field. The release notes list the
+values. In place of a refused ALLOW policy nothing is granted. In place of a refused
+DENY or CUSTOM policy the selected workloads deny every request. A refused AUDIT policy
+is only left out. For a refused `RequestAuthentication` the selected workloads answer
+HTTP requests with `503`.
+
+**How to find them, before the upgrade:**
+
+- In Kubernetes, search the `AuthorizationPolicy` resources for `principals`,
+  `serviceAccounts`, `namespaces`, `trustDomains`, `methods`, `paths`, `hosts` and their
+  negations (`notPrincipals` and so on), and for `when` conditions on
+  `destination.port`. Search the `RequestAuthentication` resources for
+  `spaceDelimitedClaims` and `presence`.
+- For a mesh file or a gateway config file, run the new release's `ferrum-edge validate`.
+
+After the upgrade, a refused resource has `FerrumAccepted=False` with the reason; the
+other resources stay in effect.
+
+**Operator action:** correct the values. Run the same build on the control plane and its
+data planes: a data plane that receives such a value in a native mesh slice refuses the
+whole slice. A running data plane keeps its last applied configuration, and a new one
+waits for a valid slice. Check that the data planes applied the current slice.
+
+### Mesh policies: more values match
+
+These values now match: a wildcard in `methods`, a leading zero in a `destination.port`
+value, and one value of a `scope` or `permission` claim.
+
+**Operator action:** review the policies that use them. Two groups can admit more requests
+than before:
+
+- ALLOW policies with such a value in `methods` or `values`.
+- DENY and CUSTOM policies with such a value in `notMethods` or `notValues`, which exempt
+  the matching requests.
+
+The opposite cases can refuse more requests than before. A `scope` or `permission` claim
+that holds only spaces counts as absent: a DENY with `values: ["*"]` does not refuse it,
+and an ALLOW with `notValues: ["*"]` can grant.
+
+### Relays between NodeWaypoints are judged as Layer-4 sessions
+
+**You are affected if** a NodeWaypoint trusts a peer only through an `asserts` entry that
+you wrote, and policies for the destination read HTTP-only fields. For that peer's relays:
+
+- A DENY or CUSTOM rule ignores its HTTP-only fields. It refuses the relay when its other
+  conditions, such as source identity, IP address and port, match.
+- An ALLOW rule that reads an HTTP-only field does not match. If ALLOW policies apply and
+  no other rule of theirs matches, the relay is refused.
+
+See [Layer-4 sessions and CONNECT relays](mesh.md#layer-4-sessions-and-connect-relays).
+
+**Operator action:** do not just move such a rule to another port: the relayed port is then
+without it, and where no ALLOW policy applies every request is admitted. A Sidecar's
+outbound capture does not replace the rule, because it applies no `AuthorizationPolicy`.
+Narrow or remove the rule only when a source NodeWaypoint that serves the Service as an
+HTTP route, or another enforcement point that inspects HTTP, applies it on every route to
+the workload. Otherwise keep a Layer-4 rule (source identity and port) for the relayed
+port.
+
+### VirtualServices with `directResponse` or `delegate` are refused
+
+**Breaking.** Ferrum does not support `http[].directResponse` and `http[].delegate`. A VirtualService with one of them in any
+`http[]` entry is now refused as a whole. Until you change it, a route on `/` answers every request to its hosts with `500`
+(gRPC `INTERNAL`), and its `tcp[]` and `tls[]` routes are not served. Some hosts get no such route: see the
+[limits](mesh.md#unsupported-actions-and-missing-hosts). A VirtualService without `spec.hosts`, the usual target of a
+`delegate`, is refused too and gets no route.
+
+**Who is affected.** Every deployment that reads Istio VirtualServices from Kubernetes and has such an object. Other
+VirtualServices, HTTPRoutes and GRPCRoutes of the same namespace are affected if they serve the same host: a route on `/` is
+refused or withdrawn, and `regex` paths and paths with `ignoreUriCase` get the `500` as well. Exact paths and longer literal
+prefixes keep serving.
+
+**How to check before upgrading.** This lists the VirtualServices that will be refused, and marks those with more than 100
+hosts, which get no route for any of them:
+
+```bash
+kubectl get virtualservices.networking.istio.io -A -o json | jq -r '
+  .items[]
+  | select((.spec.hosts // []) == []
+      or any(.spec.http[]?; .directResponse != null or .delegate != null))
+  | "\(.metadata.namespace)/\(.metadata.name)"
+    + (if ([.spec.hosts[]? | ascii_downcase] | unique | length) > 100
+        then "\tmore than 100 hosts" else "" end)'
+```
+
+After the upgrade they report `FerrumAccepted=False`, and the message names the entry and the field.
+
+**What to do.** Copy the routes of a delegate into the VirtualService that names it, in the place of the `delegate` entry and
+with its `match` conditions, and delete the target. Route the requests of a `directResponse` to a backend that gives the answer. See
+[Unsupported actions and missing hosts](mesh.md#unsupported-actions-and-missing-hosts).
+
+### DestinationRules with `workloadSelector`, `caCrl` or `credentialName` are refused
+
+**Breaking.** Ferrum enforces none of these fields: it applies a rule to every client that can see it, checks no per-rule
+revocation list, and loads no TLS material from `credentialName`. A DestinationRule with `workloadSelector`, or with
+`tls.caCrl` or `tls.credentialName` in a `tls` block whose `mode` is not `DISABLE`, is now refused. If any of its `tls` blocks
+originates TLS, the whole destination is closed, every port and subset, wherever the rule would have applied: requests get
+`503` (gRPC `UNAVAILABLE`), and stream connections are refused. Otherwise the rule is left out.
+
+**Who is affected.** Every deployment that reads Istio DestinationRules from Kubernetes and has such a rule.
+
+**How to check before upgrading.** This lists the rules that will be refused, the fields, and whether the rule closes its
+destination or is left out:
+
+```bash
+kubectl get destinationrules.networking.istio.io -A -o json | jq -r '
+  .items[]
+  | [.spec | .. | objects | .tls? | objects | select(.mode != "DISABLE")] as $tls
+  | [(select(.spec.workloadSelector != null) | "workloadSelector"),
+     ($tls[] | to_entries[]
+      | select((.key == "caCrl" or .key == "credentialName")
+          and (.value // "") != "")
+      | .key)] as $fields
+  | select($fields != [])
+  | "\(.metadata.namespace)/\(.metadata.name)\t\($fields | unique | join(","))\t"
+    + (if $tls == [] then "left out" else "closed" end)'
+```
+
+After the upgrade they report `FerrumAccepted=False`, and the message names the field.
+
+**What to do.** Remove `workloadSelector` if the rule may apply to every client that can see it. Replace `caCrl` with
+`FERRUM_TLS_CRL_FILE_PATH`, which sets one revocation list for the whole process. Replace `credentialName` as the `mode` of its
+`tls` block needs:
+
+| `mode` | Replacement |
+|---|---|
+| `SIMPLE`, or not set | `caCertificates` |
+| `MUTUAL` | `clientCertificate` and `privateKey`, and `caCertificates` for the CA |
+| `ISTIO_MUTUAL` | None, only remove it: the workload's own identity is used, and the three fields are refused |
+
+The fields take a source such as `k8s://<namespace>/<secret>#<key>`, which the data plane reads with its own service account. A
+rule may name only Secrets of its own namespace, except a rule in the mesh root namespace, which may name any.
+
+Upgrade the data planes together with the control plane, as for every release: do not rely on a closed destination before they
+run the same build. See [Where a refused resource applies](mesh.md#where-a-refused-resource-applies).
+
+### ServiceEntries with `subjectAltNames` are refused
+
+**Breaking.** Ferrum does not check server certificates against this list, so a
+ServiceEntry with a non-empty one is refused and left out. A host that no other
+ServiceEntry or Service covers is then unknown: `REGISTRY_ONLY` refuses it, `ALLOW_ANY`
+does not.
+
+**How to find them, before the upgrade:**
+
+```bash
+kubectl get serviceentries.networking.istio.io -A -o json | jq -r '
+  .items[] | select((.spec.subjectAltNames // []) != [])
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+**Operator action:** remove the field from the ServiceEntry, and set
+`trafficPolicy.tls.subjectAltNames` in a DestinationRule that applies to the host, with a
+TLS `mode` other than `DISABLE` and without `insecureSkipVerify`.
+
+### HBONE tunnels to an upstream without a target are refused
+
+**Breaking.** A mesh data plane answers an HBONE CONNECT with `503` when the tunnel's route, or the `mesh_route_dispatch` rule
+that it matches, names an upstream with [no target to select](load_balancing.md#quick-start). The log phase is
+`no_upstream_target`. HTTP, gRPC and WebSocket requests already get this refusal.
+
+**Who is affected.** Mesh data planes with such a route, if its tunnels are meant to reach the proxy's own `backend_host` and
+`backend_port`, or the address that the CONNECT names. A tunnel whose route names no upstream is not affected.
+
+**How to check before upgrading.** Look for each `upstream_id` of a proxy or of a `mesh_route_dispatch` destination, and check
+that its upstream has `targets` or that its service discovery finds some. After the upgrade, search the logs for
+`no_upstream_target`.
+
+**What to do.** Give the upstream a target that serves the tunnel. If the proxy should dial its own address, remove its
+`upstream_id`.
+
+### FIPS enforcement refuses `allow_plaintext: true` in eight more plugins
+
+**Breaking.** With `FERRUM_FIPS_MODE=enforce`, a configuration is refused when an enabled
+instance of one of these plugins has the option set to `true`, also when the endpoint
+uses `https://`:
+
+| Plugin | Option |
+|---|---|
+| `serverless_function`, `request_mirror`, `otel_tracing`, `opa`, `load_testing` | `allow_plaintext` |
+| `ai_tool_governor` | `approval.allow_plaintext` |
+| `ai_semantic_firewall` | `provider.allow_plaintext` |
+| `ai_semantic_cache`, while `semantic_similarity_enabled` is on | `semantic_embedding_allow_plaintext` |
+
+An `ai_tool_governor` or `ai_semantic_firewall` instance with `enabled: false` in its
+`config` is not refused.
+
+**Operator action, before the upgrade:** search the enabled plugin instances for
+`allow_plaintext`, use an `https://` endpoint, and remove the option. The new release finds
+them too: run its `ferrum-edge validate` with the production settings and
+`FERRUM_FIPS_MODE=enforce` in the environment. For a database or control plane, run
+[`validate --backup`](cli.md#backup-export-check) on a `GET /backup` export of every
+namespace.
+
+The Admin API now applies the FIPS plugin rules before it stores an enabled plugin
+instance: a single write, `POST /batch` and `POST /restore` answer `400`. It does not check
+an instance with a `schema_ref`, an instance from an API spec, or other resources. The next
+load still refuses those. See [What FIPS mode enforces](fips.md#what-fips-mode-enforces).
+
+### `udp_logging` over DTLS trusts only the gateway CA bundle
+
+**Breaking.** Without `dtls_ca_cert_path`, a sink with `dtls: true` verifies its collector
+with the bundle from `FERRUM_TLS_CA_BUNDLE_PATH` or `FERRUM_TLS_CA_BUNDLE_SOURCE`. The
+public roots are used only when no bundle is set.
+
+**You are affected if** the gateway has a bundle that does not verify the collector's
+certificate, for example one from a public CA. The handshake fails and the records are
+lost. `FERRUM_TLS_NO_VERIFY=true` does not change this: the sink reads only its own
+`dtls_no_verify`.
+
+**Operator action:** set `dtls_ca_cert_path` to the CA of the collector, or add that CA to
+the bundle.
+
+### gRPC-Web requests with an `x-forwarded-*` trailer are refused
+
+**Breaking.** On a route with the `grpc_web` plugin, a request is refused before it reaches
+the backend when the trailer frame in its body has a name that starts with `x-forwarded-`,
+such as `x-forwarded-port`. Case does not matter, and `_` counts as `-`. Until now this held
+for `x-forwarded-for`, `x-forwarded-proto` and `x-forwarded-host`. Native gRPC and HTTP
+requests are not refused: they lose such trailers. Request headers are not affected.
+
+**You are affected if** a gRPC-Web client sends request trailers with such a name.
+`ferrum-edge validate` cannot see this, so search the code of your clients. With
+`FERRUM_LOG_LEVEL=debug`, the new release logs `Rejecting gRPC-Web request trailer frame`
+for each such request, with the `reason` `gRPC-Web request trailer name is not allowed at
+end of stream`.
+
+**Operator action:** send the value under a trailer name that does not start with
+`x-forwarded-`, and read that name in the backend.
+
+### `ai_tool_governor` governs the tools that Anthropic runs
+
+**Breaking.** A `server_tool_use` or `mcp_tool_use` block in an Anthropic answer follows the
+tool policy like a `tool_use` block.
+
+**You are affected if** an instance with `mode: enforce` (the default) inspects the answers
+of an Anthropic route, and its policy does not allow the server tools, such as `web_search`,
+or the tools of the MCP connector that your clients use. With `default_action: deny` (the
+default), that is every such tool without a key.
+
+| Setting under `inspect` | Default | What happens to such an answer |
+|---|---|---|
+| `response_tool_calls` | `true` | It is refused. With the setting below off, so is a stream, which the plugin then buffers |
+| `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call; any other answer is refused |
+
+An instance with both set to `false` is not affected.
+
+**Operator action:** add a key for each tool that your clients may use, under the `name` in
+the block. For an MCP tool, that is the name without its server. To see the names first, run
+the instance with `mode: dry_run` and one of the two settings on: the transaction log then
+has them in `ai_tool_governor.tool_names`. The instance refuses nothing in this mode, so do
+this in a test environment.
+
+### `ai_tool_governor` keys for A2A methods
+
+**Breaking.** Three rules change for instances with `inspect.a2a_methods: true` (the default
+is `false`):
+
+- A glob key matches a method by each of its names. `Send*` now governs `message/send`,
+  whose other name is `SendMessage`.
+- An exact key such as `SendMessage` governs the method, but no longer an MCP or AI tool that
+  is called `message/send`.
+- `SetTaskPushNotificationConfig` is a name of `tasks/pushNotificationConfig/set`. An instance
+  with exact keys for two names of this method is refused at load, as for the other methods.
+
+**Operator action, before the upgrade:**
+
+- Check each glob key against every name of each method. The names are in the method table of
+  [a2a_gateway](plugins/a2a_gateway.md).
+- Run the new release's `ferrum-edge validate`, for a database or control plane with
+  `--backup`. It refuses two exact keys for one method. Keep one of them: it governs the
+  method under every name.
+- If your clients use a tool that is called like a method, and one policy is enough for both,
+  use the name of the tool as the only key. For different policies, use two instances of the
+  same scope: one that inspects only `a2a_methods` (set `response_tool_calls: false`), and one
+  for the tools without `a2a_methods`.
+
+### AI plugins read more of a request and an answer
+
+In a buffered answer, `ai_response_guard` and `ai_semantic_firewall` read the results of
+tools that a provider runs itself. `ai_prompt_shield` with `scan_fields: content` (the
+default) reads plain strings in content arrays. A match there has the same effect as one in
+other text. An answer with long tool results sends more text to the embedding provider of
+`ai_semantic_firewall`.
+
+**Operator action:** none if your rules should apply to this text. To see first what they
+match, use `mode: dry_run` in `ai_semantic_firewall` and `action: warn` in
+`ai_response_guard` and `ai_prompt_shield`. The instance then refuses and redacts no match,
+also in other text, so do this in a test environment.
+
+**Breaking** for Gemini streams: `ai_response_guard` and `ai_semantic_firewall` cannot
+inspect a stream in which one part holds `text` and other known content, such as
+`inlineData`. The guard refuses it with `action: reject` or `redact`. The firewall with
+`mode: enforce` and `on_error: reject` (the defaults) refuses or cuts it if
+`streaming_response` is `buffer`, or `inspect` with `streaming.enforcement: block`.
+`ferrum-edge validate` cannot see this. For such answers, let the client send the request
+without streaming.
+
+**Breaking** for malformed Anthropic streams: `ai_tool_governor` with `mode: enforce`
+refuses an answer in which two tool blocks have the same content-block index. In a
+well-formed answer each block has its own. `ferrum-edge validate` cannot see this. Correct
+the backend that sends such an answer.
+
 ## Upgrading to 1.5.0
 
 1.5.0 is a minor release on the 1.x line and the first 1.x release with a
@@ -180,8 +486,8 @@ downstream contract pins when each consumer adopts 1.5.0.
 
 **There are no new settings, and no default changes.** 1.5.0 refuses no
 configuration or backup that 1.4.0 accepted. As with every minor release, control
-planes, data planes and mesh peers of the two versions refuse each other, so upgrade them
-together.
+planes, data planes and native mesh peers (`MeshSubscribe`) of the two versions refuse each
+other, so upgrade them together.
 
 - **Before you upgrade a database or control-plane deployment:** Back up the
   database itself, with the tools of your database, and test that you can restore
@@ -2732,9 +3038,10 @@ The eBPF node-agent now pins each enrolled pod's cgroup capture hooks and
 host-veth direct-pod guard under `/sys/fs/bpf/ferrum/pods/` on the host bpffs,
 and a shutdown no longer detaches them. Earlier releases removed them on every
 node-agent restart, SIGKILL, or crash. Now enrolled pods stay captured and
-guarded while no node-agent runs: direct inbound connections are dropped, and on
-a graceful restart a pod's outbound TCP connects are refused until the new
-node-agent re-enrolls it, where they previously left the pod uncaptured.
+guarded while no node-agent runs: in `node_waypoint` mode, new direct inbound
+connections other than kubelet probes are dropped, and on a graceful restart a
+pod's outbound TCP connects are refused until the new node-agent re-enrolls it,
+where they previously left the pod uncaptured.
 
 **Who is affected.** Clusters running the node-agent with `captureMode: ebpf`.
 The guard part needs kernel 6.6 or newer (TCX links); on older kernels a
@@ -2748,7 +3055,8 @@ or leaving eBPF capture), un-mesh the pods while the node-agent still runs
 from the pod template or the running pods; a namespace label does not
 un-enroll running pods), or delete `/sys/fs/bpf/ferrum/pods` on the node
 afterwards: a stopped agent no longer releases them, so they would keep
-refusing outbound connects and dropping direct inbound ones. Restarting the
+refusing outbound connects and, in `node_waypoint` mode, dropping new direct
+inbound ones other than kubelet probes. Restarting the
 workloads also restores their connectivity, but leaves the old pods' pins (and
 their inert links) in bpffs until that directory is deleted, the node reboots,
 or a later node-agent releases them. Alert on node-agent readiness: while it is not ready, new

@@ -103,6 +103,7 @@ use serde_json::Value;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 
+use super::ai_tool_governor::METADATA_VALUE_TRUNCATION_MARKER;
 use super::charged_decode::{ChargedDecodeError, decode_charged_content_coding_chain};
 use super::request_representation;
 use super::utils::ai_message_shapes::{
@@ -4517,7 +4518,13 @@ impl AiTranscriptAudit {
                             harvest.cache.insert(key.clone(), safe(value));
                         }
                     } else if is_guardrail_key(key) {
-                        harvest.guardrails.insert(key.clone(), safe(value));
+                        let mut exported = safe(value);
+                        if self.mode != AuditMode::FullBody
+                            && TOOL_NAME_LEDGER_KEYS.contains(&key.as_str())
+                        {
+                            exported = redact_tool_name_ledger(&self.redactor, &exported);
+                        }
+                        harvest.guardrails.insert(key.clone(), exported);
                     }
                 }
             }
@@ -6563,7 +6570,8 @@ impl AuditStreamInspector {
         };
         StreamCaptured {
             response_excerpt: shaped.excerpt,
-            response_truncated: work.truncated || (undecoded.is_some() && shaped.truncated),
+            // A reassembled excerpt can be longer than the stream it came from.
+            response_truncated: work.truncated || shaped.truncated,
             response_body_omitted_reason: shaped.omitted_reason,
             response_hash,
             response_hash_scope: match (undecoded.is_some(), work.hash_capped) {
@@ -7538,10 +7546,59 @@ fn choice_identity_ambiguous(slot: ReassemblySlot, multi_delta_stream: bool) -> 
     }
 }
 
+/// Members of a streamed `delta` the excerpt does not hold, with the path it
+/// lists them under.
+const UNREAD_DELTA_MEMBERS: &[(&str, &str)] = &[
+    ("refusal", "choices[].delta.refusal"),
+    ("reasoning_content", "choices[].delta.reasoning_content"),
+    ("reasoning", "choices[].delta.reasoning"),
+    ("reasoning_details", "choices[].delta.reasoning_details"),
+    ("thinking", "choices[].delta.thinking"),
+    ("tool_plan", "choices[].delta.tool_plan"),
+    ("audio", "choices[].delta.audio"),
+    ("function_call", "choices[].delta.function_call"),
+];
+
+/// Members of a streamed tool call the excerpt does not hold.
+const UNREAD_TOOL_CALL_MEMBERS: &[(&str, &str)] =
+    &[("custom", "choices[].delta.tool_calls[].custom")];
+
+/// Note the members of `object` that carry a value and are not in `read`.
+///
+/// Only compiled-in paths are noted: a member missing from `known` is noted as
+/// `other`, because the provider chose its name. The values themselves stay out
+/// of the excerpt. Fragments of several texts can share one member, and only a
+/// text joined the way its client joins it can be redacted by key.
+fn note_unread_members(
+    object: &serde_json::Map<String, Value>,
+    read: &[&str],
+    known: &[(&str, &'static str)],
+    other: &'static str,
+    unread: &mut BTreeSet<&'static str>,
+) {
+    for (name, value) in object {
+        let is_empty = match value {
+            Value::Null => true,
+            Value::String(text) => text.is_empty(),
+            Value::Array(items) => items.is_empty(),
+            Value::Object(members) => members.is_empty(),
+            Value::Bool(_) | Value::Number(_) => false,
+        };
+        if is_empty || read.contains(&name.as_str()) {
+            continue;
+        }
+        let path = known.iter().find(|(member, _)| member == name);
+        unread.insert(path.map_or(other, |&(_, path)| path));
+    }
+}
+
 /// Reassemble captured OpenAI `chat.completion.chunk` SSE frames by choice.
 /// Text and tool-call fragments are concatenated in frame order, including
 /// fragmented arguments, before the caller applies sensitive-field and pattern
 /// redaction. Uniformly parseable tool-call-only streams use this path too.
+///
+/// Delta members with a value the excerpt does not hold are listed in
+/// `unread_fields`, so that the record shows what it leaves out.
 ///
 /// Optional provider-controlled fields are classified by whether a malformed
 /// value can be safely ignored:
@@ -7583,6 +7640,8 @@ fn reassemble_openai_sse_deltas(raw: &[u8]) -> Option<Value> {
     // distinct choices by construction while separate frames are not.
     let mut choice_deltas: usize = 0;
     let mut malformed_fields: BTreeSet<&'static str> = BTreeSet::new();
+    // Members of `choices[].delta` whose value the excerpt does not hold.
+    let mut unread_fields: BTreeSet<&'static str> = BTreeSet::new();
     // Same BOM policy and CR/LF/CRLF line splitting as the shared SSE parser, so
     // a frame the client decodes is never hidden inside one unsplit line.
     for line in sse_lines(strip_sse_boms(text)) {
@@ -7661,6 +7720,14 @@ fn reassemble_openai_sse_deltas(raw: &[u8]) -> Option<Value> {
                     malformed_fields.insert("choices[].delta.content");
                 }
             }
+            // `role` is always the assistant here.
+            note_unread_members(
+                delta,
+                &["role", "content", "tool_calls"],
+                UNREAD_DELTA_MEMBERS,
+                "choices[].delta.*",
+                &mut unread_fields,
+            );
             if let Some(tool_calls) = delta.get("tool_calls") {
                 let Some(tool_calls) = tool_calls.as_array() else {
                     if !tool_calls.is_null() {
@@ -7683,6 +7750,13 @@ fn reassemble_openai_sse_deltas(raw: &[u8]) -> Option<Value> {
                         }
                         continue;
                     };
+                    note_unread_members(
+                        tool_call,
+                        &["index", "id", "type", "function"],
+                        UNREAD_TOOL_CALL_MEMBERS,
+                        "choices[].delta.tool_calls[].*",
+                        &mut unread_fields,
+                    );
                     // Identity-bearing, same reasoning as the choice index: an
                     // absent index is positional (intra-delta identity only) and
                     // a malformed one takes its own occurrence ordinal, so it
@@ -7731,6 +7805,13 @@ fn reassemble_openai_sse_deltas(raw: &[u8]) -> Option<Value> {
                             malformed_fields.insert("choices[].delta.tool_calls[].function");
                             continue;
                         };
+                        note_unread_members(
+                            function,
+                            &["name", "arguments"],
+                            &[],
+                            "choices[].delta.tool_calls[].function.*",
+                            &mut unread_fields,
+                        );
                         if let Some(name) = function.get("name")
                             && !name.is_null()
                         {
@@ -7889,6 +7970,13 @@ fn reassemble_openai_sse_deltas(raw: &[u8]) -> Option<Value> {
             .map(|field| Value::String(field.to_string()))
             .collect();
         annotated.insert("malformed_fields".to_string(), Value::Array(reported));
+    }
+    if !unread_fields.is_empty() {
+        let reported: Vec<Value> = unread_fields
+            .into_iter()
+            .map(|field| Value::String(field.to_string()))
+            .collect();
+        annotated.insert("unread_fields".to_string(), Value::Array(reported));
     }
     Some(Value::Object(annotated))
 }
@@ -8380,7 +8468,12 @@ fn guardrail_fired<MS: std::hash::BuildHasher>(metadata: &HashMap<String, String
     {
         return true;
     }
-    false
+    // A call the governor redacted and forwarded keeps the decision `allow`;
+    // the tool names are the only sign that the policy acted. They are names,
+    // so a tool called `false` counts too.
+    metadata
+        .get("ai_tool_governor.redacted_tools")
+        .is_some_and(|tools| !tools.is_empty())
 }
 
 fn fired_metadata_value(value: &str) -> bool {
@@ -8529,6 +8622,32 @@ const ARGUMENT_DIGEST_METADATA_KEYS: &[&str] = &["ai_tool_governor.arguments_has
 
 fn is_argument_digest_key(key: &str) -> bool {
     ARGUMENT_DIGEST_METADATA_KEYS.contains(&key)
+}
+
+/// Governor ledgers of tool names. The model chooses those names, unlike the
+/// other guardrail values: `ai_tool_governor.policy_ids` only repeats keys of the
+/// governor's configured `tools`.
+const TOOL_NAME_LEDGER_KEYS: &[&str] = &[
+    "ai_tool_governor.tool_names",
+    "ai_tool_governor.redacted_tools",
+];
+
+/// Redact a comma-delimited tool-name ledger like the record's own tool names:
+/// each name by itself, because a pattern can be anchored. A name the governor
+/// shortened is withheld, because the cut can leave a prefix that no pattern
+/// recognizes.
+fn redact_tool_name_ledger(redactor: &PiiRedactor, ledger: &str) -> String {
+    let names: Vec<String> = ledger
+        .split(',')
+        .map(|name| {
+            if name.ends_with(METADATA_VALUE_TRUNCATION_MARKER) {
+                REDACTED_PLACEHOLDER.to_string()
+            } else {
+                redactor.redact(name)
+            }
+        })
+        .collect();
+    names.join(",")
 }
 
 fn is_guardrail_key(key: &str) -> bool {

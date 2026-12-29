@@ -942,6 +942,10 @@ fn provider_shapes() -> Vec<ProviderShape> {
             prompt_shield: Coverage::Extracts,
             request_guard: Coverage::Extracts,
         },
+        read_by_all(
+            "messages[].content[] plain strings",
+            json!({"messages": [{"role": "user", "content": [MARKER]}]}),
+        ),
         ProviderShape {
             name: "bedrock converse messages[].content[] blocks",
             body: json!({

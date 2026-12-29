@@ -695,21 +695,25 @@ fn unicode_escape(bytes: &[u8], at: usize) -> Option<u16> {
 
 /// Every node `path` reaches. A key segment follows every member with that
 /// name, so duplicated members (at the leaf or on an enclosing object) all
-/// contribute. Matched nodes at one depth are disjoint subtrees, so the result
-/// never exceeds the document's node count.
+/// contribute. A numeric segment follows the element at that index of an array
+/// and the members of that name of an object. Matched nodes at one depth are
+/// disjoint subtrees, so the result never exceeds the document's node count.
 pub(super) fn select<'a>(root: &'a JsonNode, path: &[JsonPathSegment]) -> Vec<&'a JsonNode> {
     let mut current = vec![root];
     for segment in path {
         let mut next = Vec::new();
         for node in current {
             match (segment, node) {
-                (JsonPathSegment::Key(key), JsonNode::Object(members)) => next.extend(
+                (
+                    JsonPathSegment::Key(key) | JsonPathSegment::Index(_, key),
+                    JsonNode::Object(members),
+                ) => next.extend(
                     members
                         .iter()
                         .filter(|(name, _)| name == key)
                         .map(|(_, value)| value),
                 ),
-                (JsonPathSegment::Index(index), JsonNode::Array(items)) => {
+                (JsonPathSegment::Index(index, _), JsonNode::Array(items)) => {
                     next.extend(items.get(*index));
                 }
                 _ => {}
@@ -985,7 +989,14 @@ mod tests {
     fn index_segments_and_mismatched_shapes() {
         let body = br#"{"m":[{"c":"zero"},{"c":"one"}],"s":"text"}"#;
         assert_eq!(
-            texts(body, &[key("m"), JsonPathSegment::Index(1), key("c")]),
+            texts(
+                body,
+                &[
+                    key("m"),
+                    JsonPathSegment::Index(1, "1".to_string()),
+                    key("c")
+                ]
+            ),
             [["one"]]
         );
         assert!(texts(body, &[key("s"), key("x")]).is_empty());

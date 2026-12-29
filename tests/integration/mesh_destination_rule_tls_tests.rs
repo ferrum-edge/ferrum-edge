@@ -16,8 +16,10 @@ use ferrum_edge::config::types::{
 };
 use ferrum_edge::config_sources::k8s::{
     K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
+    translate_k8s_objects_collecting_skips,
 };
 use ferrum_edge::identity::spiffe::TrustDomain;
+use ferrum_edge::load_balancer::LoadBalancerCache;
 use ferrum_edge::modes::mesh::config::{
     MeshTrafficPolicy, MeshTrafficPolicyTls, MtlsMode, OutboundTrafficPolicy,
 };
@@ -1092,6 +1094,339 @@ fn dr_tls_translation_refuses_material_outside_the_rule_namespace() {
         .expect("root-namespace DestinationRule keeps operator-chosen material");
     let mesh = translated.config.mesh.as_ref().expect("mesh present");
     assert_eq!(mesh.destination_rules.len(), 1);
+}
+
+/// `caCrl` and `credentialName` decide how the server is verified or which
+/// certificate the client presents, and nothing enforces them, so a rule that
+/// sets one is refused wherever the block sits.
+#[test]
+fn dr_tls_translation_refuses_fields_it_does_not_enforce() {
+    type SpecWithTls = (&'static str, fn(serde_json::Value) -> serde_json::Value);
+    let host = "partner.example.com";
+    let scopes: [SpecWithTls; 4] = [
+        (
+            "top level",
+            |tls| serde_json::json!({"host": "partner.example.com", "trafficPolicy": {"tls": tls}}),
+        ),
+        ("port", |tls| {
+            serde_json::json!({
+                "host": "partner.example.com",
+                "trafficPolicy": {
+                    "portLevelSettings": [{"port": {"number": 443}, "tls": tls}]
+                }
+            })
+        }),
+        ("subset", |tls| {
+            serde_json::json!({
+                "host": "partner.example.com",
+                "subsets": [{
+                    "name": "v1",
+                    "labels": {"version": "v1"},
+                    "trafficPolicy": {"tls": tls}
+                }]
+            })
+        }),
+        ("subset port", |tls| {
+            serde_json::json!({
+                "host": "partner.example.com",
+                "subsets": [{
+                    "name": "v1",
+                    "labels": {"version": "v1"},
+                    "trafficPolicy": {
+                        "portLevelSettings": [{"port": {"number": 443}, "tls": tls}]
+                    }
+                }]
+            })
+        }),
+    ];
+    let translate = |spec: serde_json::Value| {
+        translate_k8s_objects(
+            &[istio_object("DestinationRule", "partner", spec)],
+            k8s_options(),
+        )
+    };
+    let refused = [
+        (
+            serde_json::json!({"mode": "SIMPLE", "caCrl": "/etc/certs/partner.crl"}),
+            "trafficPolicy.tls.caCrl",
+        ),
+        (
+            // An omitted mode is SIMPLE.
+            serde_json::json!({"credentialName": "partner-ca"}),
+            "trafficPolicy.tls.credentialName",
+        ),
+        (
+            serde_json::json!({"mode": "MUTUAL", "credentialName": "partner-client"}),
+            "trafficPolicy.tls.credentialName",
+        ),
+        (
+            serde_json::json!({
+                "mode": "MUTUAL",
+                "clientCertificate": "k8s://default/client-tls#tls.crt",
+                "privateKey": "k8s://default/client-tls#tls.key",
+                "credentialName": "partner-client"
+            }),
+            "trafficPolicy.tls.credentialName",
+        ),
+    ];
+    for (scope, spec) in scopes {
+        for (tls, field) in &refused {
+            let rendered = translate(spec(tls.clone()))
+                .expect_err("a field that is not enforced must be refused")
+                .to_string();
+            assert!(
+                rendered.contains(field) && rendered.contains("is not supported"),
+                "{scope}: {field} must be named, got: {rendered}"
+            );
+            assert!(
+                !rendered.contains("partner-c") && !rendered.contains("partner.crl"),
+                "{scope}: the refusal must not echo the value, got: {rendered}"
+            );
+        }
+        // An empty value is an unset field, and DISABLE uses no TLS material.
+        for tls in [
+            serde_json::json!({"mode": "SIMPLE", "caCrl": "", "credentialName": ""}),
+            serde_json::json!({"mode": "DISABLE", "credentialName": "partner-ca"}),
+        ] {
+            let translated = translate(spec(tls)).expect("nothing in this block is dropped");
+            let mesh = translated.config.mesh.expect("mesh present");
+            assert_eq!(mesh.destination_rules[0].host, host, "{scope}");
+        }
+    }
+}
+
+/// A rule that is refused for a field nothing enforces and that originates TLS
+/// anywhere closes its whole destination. Another rule for the host cannot open
+/// any part of it again, whichever of the two applies last.
+#[test]
+fn dr_refused_for_an_unenforced_field_closes_the_whole_destination() {
+    let host = "reviews.default.svc.cluster.local";
+    let refused_specs = [
+        serde_json::json!({
+            "host": host,
+            "trafficPolicy": {
+                "loadBalancer": {"simple": "LEAST_REQUEST"},
+                "tls": {"mode": "SIMPLE", "caCrl": "/etc/certs/reviews.crl"}
+            }
+        }),
+        serde_json::json!({
+            "host": host,
+            "trafficPolicy": {
+                "tls": {"mode": "SIMPLE", "sni": "reviews.example.com"},
+                "portLevelSettings": [
+                    {"port": {"number": 8443}, "tls": {"mode": "SIMPLE", "caCrl": "a.crl"}}
+                ]
+            }
+        }),
+        serde_json::json!({
+            "host": host,
+            "trafficPolicy": {"tls": {"mode": "SIMPLE", "insecureSkipVerify": true}},
+            "subsets": [{
+                "name": "v1",
+                "labels": {"version": "v1"},
+                "trafficPolicy": {"tls": {"mode": "SIMPLE", "credentialName": "reviews-ca"}}
+            }]
+        }),
+        serde_json::json!({
+            "host": host,
+            "workloadSelector": {"matchLabels": {"app": "productpage"}},
+            "subsets": [{
+                "name": "v1",
+                "labels": {"version": "v1"},
+                "trafficPolicy": {
+                    "portLevelSettings": [{"port": {"number": 8443}, "tls": {"mode": "SIMPLE"}}]
+                }
+            }]
+        }),
+    ];
+    let other_rule = |name: &str, host: &str| {
+        istio_object(
+            "DestinationRule",
+            name,
+            serde_json::json!({
+                "host": host,
+                "trafficPolicy": {
+                    "portLevelSettings": [
+                        {"port": {"number": 8443}, "tls": {"mode": "DISABLE"}}
+                    ]
+                },
+                "subsets": [{
+                    "name": "v1",
+                    "labels": {"version": "v1"},
+                    "trafficPolicy": {"tls": {"mode": "DISABLE"}}
+                }]
+            }),
+        )
+    };
+    for (case, spec) in refused_specs.into_iter().enumerate() {
+        // Rules of one namespace apply in name order.
+        for refused_name in ["applies-first", "zz-applies-last"] {
+            let context = format!("case {case}, {refused_name}");
+            let (translation, skipped) = translate_k8s_objects_collecting_skips(
+                &[
+                    istio_object("DestinationRule", refused_name, spec.clone()),
+                    other_rule("other", host),
+                    other_rule("ratings", "ratings.default.svc.cluster.local"),
+                ],
+                k8s_options(),
+            )
+            .expect("translation completes with the refused rule skipped");
+            assert_eq!(skipped.len(), 1, "{context}: only one rule is refused");
+            let mut config = translation.config;
+            assert!(
+                config.validate_mesh_fields().is_empty(),
+                "{context}: the published rule must pass data-plane validation"
+            );
+            let rules = &config
+                .mesh
+                .as_ref()
+                .expect("mesh present")
+                .destination_rules;
+            let published = rules
+                .iter()
+                .find(|rule| rule.name == refused_name)
+                .expect("the refused rule keeps its place");
+            assert_eq!(published.host, host, "{context}");
+            assert_eq!(published.export_to, vec!["*".to_string()], "{context}");
+            assert!(published.port_level_settings.is_empty(), "{context}");
+            assert!(published.subsets.is_empty(), "{context}");
+            assert_eq!(
+                published.traffic_policy,
+                Some(MeshTrafficPolicy {
+                    tls: Some(MeshTrafficPolicyTls {
+                        subject_alt_names: vec!["ferrum-refused-client-tls.invalid".to_string()],
+                        ..MeshTrafficPolicyTls::default()
+                    }),
+                    ..MeshTrafficPolicy::default()
+                }),
+                "{context}: nothing else of the rule is published"
+            );
+
+            for name in ["reviews", "ratings"] {
+                let id = format!("{name}-u");
+                let mut upstream =
+                    build_matching_upstream(&id, &format!("{name}.default.svc.cluster.local"));
+                let mut second_port = upstream.targets[0].clone();
+                second_port.port = 8443;
+                upstream.targets.push(second_port);
+                config.upstreams.push(upstream);
+                config.proxies.push(build_proxy(&format!("{name}-p"), &id));
+            }
+            let mut in_mesh = build_matching_upstream("reviews-mesh-u", host);
+            in_mesh.targets[0]
+                .tags
+                .insert("mesh.mtls".to_string(), "true".to_string());
+            config.upstreams.push(in_mesh);
+
+            let prepared =
+                prepare_gateway_config_via_mesh_slice_with_fixtures(config, &test_runtime())
+                    .expect("a refused rule must not refuse the slice");
+            let closed = prepared
+                .upstreams
+                .iter()
+                .find(|upstream| upstream.id == "reviews-u")
+                .expect("upstream survives preparation");
+            assert!(closed.backend_tls_refused, "{context}");
+            assert!(
+                closed
+                    .port_overrides
+                    .values()
+                    .filter_map(|port| port.tls.as_ref())
+                    .chain(
+                        closed
+                            .resolved_subset_tls
+                            .values()
+                            .filter_map(|subset| subset.tls.as_ref())
+                    )
+                    .all(|tls| tls.tls_refused),
+                "{context}: no port and no subset keeps its own TLS settings"
+            );
+            assert!(
+                prepared
+                    .proxies
+                    .iter()
+                    .find(|proxy| proxy.id == "reviews-p")
+                    .expect("proxy survives preparation")
+                    .resolved_tls
+                    .tls_refused,
+                "{context}"
+            );
+
+            // Plaintext connections read no TLS settings, so the balancer
+            // must not hand out a target.
+            let balancers = LoadBalancerCache::new(&prepared);
+            let snapshot = balancers.load();
+            let selects = |upstream: &str| {
+                LoadBalancerCache::select_target_from(&snapshot, "default", upstream, "key", None)
+                    .is_some()
+            };
+            assert!(!selects("reviews-u"), "{context}");
+            for port in [8080, 8443] {
+                assert!(
+                    LoadBalancerCache::select_target_for_port_from(
+                        &snapshot,
+                        "default",
+                        "reviews-u",
+                        "key",
+                        port,
+                        None,
+                    )
+                    .is_none(),
+                    "{context}: port {port}"
+                );
+            }
+            assert!(selects("ratings-u"), "{context}: other hosts stay open");
+            assert!(
+                selects("reviews-mesh-u"),
+                "{context}: mesh mTLS uses the mesh identity, not the rule's TLS"
+            );
+        }
+    }
+}
+
+/// Service discovery that runs while a destination is closed does not open it,
+/// and what it found is served once the rule is fixed.
+#[test]
+fn discovery_does_not_open_a_closed_destination() {
+    let mut open = build_matching_upstream("reviews-u", "reviews.default.svc.cluster.local");
+    let mut closed = open.clone();
+    closed.backend_tls_refused = true;
+    closed.backend_tls_san_allow_list = vec!["ferrum-refused-client-tls.invalid".to_string()];
+    let config = GatewayConfig {
+        upstreams: vec![closed],
+        ..GatewayConfig::default()
+    };
+    let balancers = LoadBalancerCache::new(&config);
+    let served_port = || {
+        LoadBalancerCache::select_target_from(
+            &balancers.load(),
+            "default",
+            "reviews-u",
+            "key",
+            None,
+        )
+        .map(|selection| selection.target.port)
+    };
+    let mut discovered = open.targets.clone();
+    discovered[0].port = 9090;
+    balancers.update_targets("default", "reviews-u", discovered, Default::default(), None);
+    assert_eq!(served_port(), None);
+
+    // A reload that changes another upstream keeps the discovered targets.
+    let other = build_matching_upstream("ratings-u", "ratings.default.svc.cluster.local");
+    let mut reloaded = config;
+    reloaded.upstreams.push(other.clone());
+    balancers.apply_delta(&reloaded, &[other], &[], &[]);
+    assert_eq!(served_port(), None);
+
+    open.targets = balancers
+        .get_upstream("default", "reviews-u")
+        .expect("a closed upstream stays in the index")
+        .targets
+        .clone();
+    reloaded.upstreams[0] = open.clone();
+    balancers.apply_delta(&reloaded, &[], &[], &[open]);
+    assert_eq!(served_port(), Some(9090));
 }
 
 /// A subset configured for `ISTIO_MUTUAL` without SVID material must fail

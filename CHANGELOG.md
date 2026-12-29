@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the east-west gateway can mount the SPIRE Agent socket or file-based SVIDs (#8358).
 - `ferrum_mesh_config_stream_connected` is `1` while the config stream of a mesh data plane is
   connected and `0` otherwise. It is absent when the mesh is configured from a file (#8355).
+- `ai_transcript_audit`: the `redacted_body` excerpt of a reassembled Chat Completions
+  stream has a new key, `unread_fields`. It lists, by fixed path and never by value, the
+  `delta` members that carried a value the excerpt does not hold, such as
+  `choices[].delta.reasoning_content` or `choices[].delta.refusal`.
 
 ### Changed
 
@@ -101,6 +105,92 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   number, is replaced by one with `"valid": false` (#8350).
 - The Markdown check that CI requires also refuses a table row with text in more cells than its
   header, because GitHub hides that text. Write a literal `|` inside a cell as `\|` (#8314).
+- **Documentation:** The node-agent guide, its security page and the threat model say that the enrolled-pod guard checks
+  only the first packet of a TCP connection. A connection opened before the pod was enrolled can stay direct until it
+  closes; restart the pod to end it. The guides limit the guarantee for direct inbound connections while no node-agent runs
+  to `node_waypoint` mode. No runtime behaviour changed.
+- **Documentation:** `docs/load_balancing.md` explains both circuit breaker keys. Only a direct-backend stream proxy creates
+  a breaker without `target`, and that entry can remain after the proxy gets an upstream.
+- **Documentation:** `docs/configuration.md` says that NodeWaypoint needs an address in `FERRUM_NODE_AGENT_NODE_IP` or
+  `FERRUM_NODE_AGENT_NODE_IPS`, not in both.
+- **FIPS enforcement refuses the cleartext opt-in of eight more plugins (Breaking).** Under FIPS enforce mode, a
+  configuration is refused when an enabled plugin instance has `allow_plaintext: true` in `serverless_function`,
+  `request_mirror`, `otel_tracing`, `opa` or `load_testing`, `approval.allow_plaintext: true` in `ai_tool_governor`,
+  `provider.allow_plaintext: true` in `ai_semantic_firewall`, or `semantic_embedding_allow_plaintext: true` in
+  `ai_semantic_cache` (while `semantic_similarity_enabled` is on). The option is refused also when the endpoint uses
+  `https://`. An `ai_tool_governor`, `ai_semantic_firewall` or `ai_stream_router` instance with `config.enabled: false`
+  is not refused for it. Affected: only gateways in FIPS enforce mode. How to find it: before the upgrade, search the
+  enabled plugin instances for `allow_plaintext`, or run the new release's `ferrum-edge validate` in that mode, for a
+  database or control plane with `--backup` on a `GET /backup` export. What to use instead: an `https://` endpoint, and
+  remove the option. `workload_metrics` is not included, because mesh injection writes the option itself.
+  `kafka_logging` was and is refused as a whole.
+- **The Admin API applies the FIPS plugin rules before it stores a plugin instance.** Under FIPS enforce mode, a single
+  write, `POST /batch` and `POST /restore` answer `400` for an enabled plugin instance that the next load would refuse,
+  and leave the stored configuration as it was. Not checked: an instance with a `schema_ref`, an instance from an API
+  spec, and resources other than plugin instances. The next load still refuses one that breaks a rule. In this mode
+  `ferrum-edge validate --backup` refuses an export that `POST /restore` would refuse for these rules.
+- **`udp_logging` DTLS verifies the collector with the gateway CA bundle (Breaking).** Without `dtls_ca_cert_path`, the
+  bundle from `FERRUM_TLS_CA_BUNDLE_PATH` or `FERRUM_TLS_CA_BUNDLE_SOURCE` is now the only trust anchor. The public roots
+  are used only when no bundle is set. Affected: a gateway with a bundle whose DTLS collector has a certificate that the
+  bundle does not verify, for example one from a public CA. The handshake then fails and the records are lost.
+  `FERRUM_TLS_NO_VERIFY=true` does not change this: the sink reads only its own `dtls_no_verify`. How to find it:
+  enabled `udp_logging` instances with `dtls: true`, without `dtls_ca_cert_path` and without `dtls_no_verify: true`. What
+  to use instead: set `dtls_ca_cert_path` to the CA of the collector, or add that CA to the bundle. `dtls_ca_cert_path`
+  does not repair an unreadable gateway bundle; as before, that stops the gateway at startup.
+- **Request trailers: the whole `x-forwarded-*` namespace is removed.** HTTP and gRPC request trailers lose every name
+  in it, as they already lost `x-forwarded-for`, `x-forwarded-proto` and `x-forwarded-host`. The initial header block is
+  not affected.
+- **A translated gRPC-Web request with an `x-forwarded-*` request trailer is refused (Breaking).** On a route with the
+  `grpc_web` plugin, every such name in the trailer frame of the request body, for example `x-forwarded-port`, now has
+  the effect that `x-forwarded-for`, `x-forwarded-proto` and `x-forwarded-host` already had: the request does not reach
+  the backend. Affected: gRPC-Web clients that send request trailers with such a name. How to find them: search the
+  client code, because `ferrum-edge validate` cannot see requests. With `FERRUM_LOG_LEVEL=debug`, the gateway logs
+  `Rejecting gRPC-Web request trailer frame` for each. What to use instead: a trailer name that does not start with
+  `x-forwarded-`.
+- **`ai_tool_governor` governs the tools that Anthropic runs (Breaking).** A `server_tool_use` or `mcp_tool_use` block
+  in an Anthropic answer now follows the tool policy like a `tool_use` block. The key is the `name` in the block.
+  Affected: an instance with `mode: enforce` (the default) that inspects answers and whose policy does not allow the
+  server tools or tools of the MCP connector that its clients use. With `default_action: deny` (the default), that is
+  every such tool without a key, such as `web_search`, `web_fetch`, `code_execution`, `bash_code_execution`,
+  `text_editor_code_execution` or the name of the MCP tool without the name of its server. With
+  `inspect.response_tool_calls` (on by default), the answer is refused, also one that the client asked to stream. With
+  `inspect.streaming_response_tool_calls` (off by default), a live stream is cut at the first held call instead. An
+  instance with neither is not affected. To allow a tool, add an entry such as `web_search: {action: allow}`. See
+  [Tools that Anthropic runs](docs/plugins/ai_tool_governor.md#tools-that-anthropic-runs).
+- **`ai_tool_governor` keys match an A2A method by every name, and a tool only by its own (Breaking).** This applies
+  with `inspect.a2a_methods`. A glob now matches as an exact key already did: `Send*` matches `message/send`, whose
+  other name is `SendMessage`. The most specific glob over all names of the method decides, so a glob that matched no
+  method before can now allow or deny one. An exact key such as `SendMessage` no longer governs an MCP or AI tool that is
+  called by the canonical name, `message/send`. Where one policy is enough for the method and the tool, use the name of
+  the tool as the only key for both. Otherwise use a separate plugin instance for the tools, because one instance
+  refuses two exact keys for one method. See the upgrade guide.
+- **`SetTaskPushNotificationConfig` is a name of `tasks/pushNotificationConfig/set` everywhere (Breaking).**
+  `a2a_gateway` already read it so in gRPC. It now does in JSON-RPC and in `policy.methods`, and so does
+  `ai_tool_governor` with `inspect.a2a_methods`. Affected: an `ai_tool_governor` instance with this surface whose
+  `tools` have this key and another exact key for the method (`tasks/pushNotificationConfig/set`,
+  `CreateTaskPushNotificationConfig` or `CreateTaskPushNotification`). It is refused at load, as for the other methods.
+  How to find it: `ferrum-edge validate` names the method. What to use instead: keep one of the keys, which governs the
+  method under every name.
+- **`ai_response_guard` and `ai_semantic_firewall` read what a provider-run tool returned in more answers.** In a
+  buffered answer, both now read every Anthropic content block whose `type` ends in `tool_result` (for example
+  `mcp_tool_result`, `web_search_tool_result`, `code_execution_tool_result`) and the `executableCode` and
+  `codeExecutionResult` parts of Gemini. The guard now also reads Bedrock Converse `toolResult` blocks, redacts a match
+  in any of these results in place, and does not count them toward `max_completion_length`. The firewall pack
+  `response_leakage` now applies to tool results and to documents in them.
+- **A Gemini stream part with `text` and other known content is uninspectable (Breaking).** If one part of a stream
+  holds `text` and one of `inlineData`, `fileData`, `executableCode`, `codeExecutionResult`, `functionResponse`,
+  `toolCall` or `toolResponse`, `ai_semantic_firewall` and `ai_response_guard` treat the stream as they already treat
+  one with such content in a part of its own. Affected: clients that stream such answers through an instance that
+  refuses an uninspectable stream. That is the firewall with `mode: enforce`, `on_error: reject` (the defaults) and
+  `streaming_response: buffer`, or `inspect` with `streaming.enforcement: block`, and the guard with `action: reject` or
+  `redact`. How to find them: look for such parts in recorded answers, because `ferrum-edge validate` cannot see them.
+  What to use instead: a request without streaming for these answers.
+- **A buffered Gemini answer may give `parts` as one object.** `ai_response_guard` now reads and redacts text, function
+  calls and tool output in this form, and `ai_semantic_firewall` now also reads function calls in it.
+- **Two tool blocks at one content-block index of a streamed Anthropic answer are refused (Breaking).**
+  `ai_tool_governor` treats them as an unreadable batch: enforce refuses it, `dry_run` forwards it. Affected: only
+  backends that send malformed streams, because each content block of an answer has an index of its own.
+  `ferrum-edge validate` cannot see them. What to do: correct the backend, or request these answers without streaming.
 
 ### Fixed
 
@@ -248,6 +338,152 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     requests such as a restore.
   - Charts: when a certificate needs a rollout (#8315), and that `networkPolicy.enabled=true`
     blocks a stream port without `service: true` (#8365).
+- A mesh data plane keeps a VirtualService `redirect` route with an unsupported match predicate, which answers `404`, when a
+  wildcard DestinationRule applies.
+- **Mesh HBONE CONNECT with an empty upstream is refused (Breaking).** A CONNECT whose proxy, or whose
+  `mesh_route_dispatch` destination, names an upstream with no target to select gets `503`
+  (`{"error":"Service unavailable (no upstream target available)"}`, log phase `no_upstream_target`), for byte-stream
+  and datagram tunnels. The refusal comes before the circuit breaker and creates no breaker entry. Ordinary HTTP,
+  gRPC and WebSocket requests already get it (gRPC with `grpc-status: 14`). Affected: mesh data planes where such a
+  tunnel is meant to reach the proxy's own `backend_host`/`backend_port` or the address that the CONNECT names. How to
+  find it: check the targets of every upstream that a proxy or a `mesh_route_dispatch` destination names. What to do:
+  give the upstream a target, or remove the `upstream_id` of a proxy that should dial its own address. See the
+  [upgrade guide](docs/upgrade_guide.md#hbone-tunnels-to-an-upstream-without-a-target-are-refused).
+- **CNI ownership limits apply per pod.** A pod whose cleanup snapshot is over a limit of the node agent's durable CNI
+  ownership store (64 inbound redirect ports, 64 probe ports, 256 cgroup keys per map) does not affect CNI ADD for
+  other pods on the node. Only that pod's ADD is refused. The error and the log name the pod, the count and the limit,
+  and an existing claim keeps its last committed snapshot. After a node-agent restart, such a pod does not withhold the
+  readiness of the node: ADD, CHECK and STATUS keep working. CNI GC also leaves such a pod alone when the ownership store
+  could be read only after the pod was enrolled. Every ADD that is refused because its ownership claim cannot
+  be recorded now logs a `warn!` that names the pod.
+- **WAF: deeply stacked encodings in a query parameter.** `FE-ENCODING-001` now also checks what is left of a query
+  parameter name or value after the last decode round, as it already did for a request body. It detects a remaining percent
+  or HTML entity layer, a `\u` escape of an ASCII or control character, and a `\x` escape of ASCII punctuation, a space or
+  an ASCII control character. The rule only monitors unless it is set to `enforce`; with anomaly scoring the hit counts.
+- **WAF: numeric `body_json_path` segments.** A numeric segment (`items.0.name`) now also selects the object member with
+  that name, not only the array element. A rule with such a path can match more bodies than before.
+- **Documentation:** `docs/plugins.md` has a section that lists which plugins refuse a cleartext destination and which
+  accept it. `docs/plugins/a2a_gateway.md` lists the canonical method, the PascalCase names and the REST route of every
+  A2A operation, and says that the three Agent Card methods are separate policy entries.
+- With `inspect.streaming_response_tool_calls`, `ai_tool_governor` no longer cuts every streamed Anthropic answer that
+  uses a server tool or an MCP tool. The answer is released when the policy allows the tool.
+- `ai_tool_governor` reads the tool calls of an Anthropic stream also when an event has its type only in the `event:`
+  line, and when `message_start` already carries the tool blocks. An allowed `tool_use` call in such a stream was cut.
+- `ai_tool_governor` checks a streamed Anthropic call that has an empty `input` and no argument fragments as `{}`, as it
+  does in a buffered answer. A `json_schema` that admits an empty object no longer refuses the call.
+- `ai_transcript_audit`: a tool call whose arguments `ai_tool_governor` redacted and
+  forwarded is now a guardrail signal, so `sampling.always_capture_on_guardrail`
+  captures the transcript also when the sampling roll loses. Under the governor's global
+  `mode: dry_run` a match in a buffered response has the same effect, although the
+  arguments are forwarded unchanged. This needs the governor's `observability.emit_metadata` (on by default).
+  More records can reach the sink on routes with `redact_args` rules.
+- `ai_transcript_audit`: except in `full_body` mode, the exported
+  `ai_tool_governor.tool_names` and `ai_tool_governor.redacted_tools` go through the PII
+  patterns name by name, and a name the governor shortened is exported as `[REDACTED]`.
+- `ai_transcript_audit`: `response_body_truncated` is now also `true` when a streamed
+  response fits the capture limit but its excerpt does not, or when its excerpt is
+  withheld.
+- `ai_tool_governor`: `ai_tool_governor.redacted_tools` also names a tool whose arguments
+  another response transform changed before the governor redacted them, unless an earlier
+  stronger decision owns the list.
+- `ai_tool_governor`: `ai_tool_governor.policy_ids` names the key of an A2A method as it is
+  configured, for example `SendMessage`, not the canonical `message/send`.
+- `ai_tool_governor`: a tool name or policy key that contains a comma is recorded as
+  `[WITHHELD:comma]` in the comma-separated metadata fields, such as
+  `ai_tool_governor.tool_names` and `ai_tool_governor.policy_ids`.
+- `ai_semantic_firewall`: with `streaming_response: inspect`, a forwarded event that
+  cannot be read (`uninspectable_window`) or that this build does not map
+  (`unmapped_provider_stream`) is logged, in `detect` mode when it arrives. This includes
+  a Responses API event with a `delta` or finished output this build does not read, which
+  never cuts the stream. `detect` also logs windows past `streaming.max_inspections`. In `enforce` mode a
+  cut under `on_error: reject` is logged with its reason; an expired hold keeps its own
+  line. In `dry_run` the first window that `enforce` would cut has one line instead of
+  two. The `warn` line is sampled per source site; the `debug` copy is always written.
+- `ai_semantic_firewall`: a stream whose text was fully inspected by exactly
+  `streaming.max_inspections` windows is no longer cut or logged as past the cap because
+  of the overlap kept from its last window.
+- `ai_semantic_firewall`: with `streaming_response: inspect`, an event that waited for an
+  earlier window is handled with its own chunk instead of the next one.
+- `ai_federation`: the provider `circuit_breaker` no longer counts outcomes that depend on
+  the request: a JSON answer object the plugin cannot normalize, a provider body over
+  `max_response_body_bytes` unless its status counts as a failure, and a stream event over
+  `streaming.max_event_bytes` before the terminal marker. They hand a half-open probe back
+  unscored. A `2xx` body that is not a valid JSON object, or is an error envelope, still
+  counts. A `2xx` answer that exceeds the limit only after normalization still counts as a
+  success.
+
+### Security
+
+The [upgrade guide](docs/upgrade_guide.md#unreleased-changes) shows how to find the configurations that the
+breaking changes below affect, and what to do.
+
+- **Breaking. Mesh authorization policies refuse matchers that Ferrum does not support.** Affected are `AuthorizationPolicy`
+  resources, mesh files, and `mesh_authz` plugin configs that contain one of these values. The error names the field.
+  - `?`, `[` or `]` in a principal, service account, namespace or trust domain, positive or negated. `*` is the only wildcard:
+    use it where it is allowed, or list the exact names.
+  - In `methods` / `notMethods`, an empty value, text that is not an HTTP method token (`GET POST`), more than one `*`
+    (`**`, `*GET*`), or a `*` in the middle (`P*T`). List each method on its own.
+  - An Istio path template (`{*}` or `{**}`) in `paths` / `notPaths`. List the exact paths. `*` is not a
+    replacement: it also matches `/`, so it covers more paths. In a Kubernetes policy every `{` and `}` is refused, as in
+    Istio; in a native policy any other brace is literal.
+  - A signed `destination.port` condition value such as `+443`. Write `443`.
+  - In a Kubernetes policy, an invalid `methods`, `paths` or `hosts` value (or its negation) in a `to` entry beside an entry
+    without constraints. Correct or remove it.
+- **Breaking. `RequestAuthentication` refuses JWT rule fields that Ferrum cannot honour.** Affected are resources with a claim
+  other than `scope` or `permission` in `spaceDelimitedClaims`, or with `presence: REQUIRED`. HTTP requests to the selected
+  workloads get `503` until the resource is corrected. For another claim, remove the entry; if a policy matches its values one
+  by one, issue the claim as a JSON array. To require a token, remove `presence` and add a DENY `AuthorizationPolicy` with
+  `notRequestPrincipals: ["*"]`, limited to the HTTP ports. `presence: PERMISSIVE` is accepted and listed in
+  `deferred_fields`: an invalid token is still refused.
+- **`methods` and `notMethods` take Istio's wildcard forms.** `*`, `<prefix>*` and `*<suffix>` now match. A prefix or suffix is
+  compared with case; an exact method still is not. In `methods`, an ALLOW now grants and a DENY now refuses these methods. In
+  `notMethods`, an ALLOW does not grant them and a DENY does not refuse them.
+- **`scope` and `permission` claims are matched value by value.** A mesh `when: request.auth.claims[scope]` or
+  `[permission]` condition matches each space-delimited value of the top-level string claim, as in Istio. For a token with
+  several values, an ALLOW with `values: ["admin"]` can now grant, and a DENY with `notValues: ["admin"]` no longer refuses a
+  token that carries `admin`. A condition value with a space still matches the whole claim string or an element of an array
+  claim. A claim that holds only spaces counts as absent, also for `*`.
+- **`destination.port` condition values are read as numbers.** Leading zeros are dropped at load, so `0443` is port 443, in
+  `values` and in `notValues`.
+- **Relays from operator-trusted assertors are judged as Layer-4 sessions.** On a NodeWaypoint, HTTP-only policy fields are
+  left to the relaying peer only when the `node_waypoint_assertors` inventory of the mesh slice also lists that peer as
+  fronting the asserted identity. An `asserts` entry in `trusted_hbone_assertors` still trusts the asserted identity. For its
+  relays a DENY or CUSTOM rule ignores HTTP-only fields and matches on its other conditions, and an ALLOW rule that reads one
+  does not match. See [Layer-4 sessions and CONNECT relays](docs/mesh.md#layer-4-sessions-and-connect-relays).
+- **A DestinationRule with `workloadSelector`, `trafficPolicy.tls.caCrl` or `trafficPolicy.tls.credentialName` is refused
+  (Breaking).** Ferrum enforces none of these fields. The rule gets `FerrumAccepted=False` with a message that names the field.
+  The two `tls` fields count in every `tls` block (top level, ports, subsets and their ports) except one with
+  `mode: DISABLE`. If any `tls` block of the refused rule originates TLS, the whole destination is closed wherever the rule
+  would have applied: requests get `503` (gRPC `UNAVAILABLE`), stream connections are refused, and status shows
+  `enforcement: fail_closed`. Otherwise the rule is left out. Before you upgrade, remove `workloadSelector` if the rule may
+  apply to every client that can see it. Replace `credentialName` with `caCertificates` for `SIMPLE`, and also with
+  `clientCertificate` and `privateKey` for `MUTUAL`; for `ISTIO_MUTUAL` only remove it. A `k8s://` source may read only Secrets
+  of the rule's own namespace, unless the rule is in the mesh root namespace. `FERRUM_TLS_CRL_FILE_PATH` sets one revocation
+  list for the whole process.
+- **A ServiceEntry with a non-empty `subjectAltNames` is refused (Breaking).** Ferrum does not check server certificates
+  against that list. The entry is left out. A host that no other ServiceEntry (also a wildcard one) or Service covers is then
+  unknown: `REGISTRY_ONLY` refuses it, `ALLOW_ANY` does not. Before you upgrade, remove the field from the ServiceEntry, and
+  set `trafficPolicy.tls.subjectAltNames` in a DestinationRule that applies to the host, with a TLS `mode` other than
+  `DISABLE` and without `insecureSkipVerify`.
+- **A VirtualService with `directResponse` or `delegate` in any `http[]` entry is refused as a whole (Breaking).** Until it is
+  fixed, a catch-all route answers HTTP requests to its hosts with `500` (gRPC `INTERNAL`), and its `tcp[]` and `tls[]` routes
+  are not served. [Some hosts](docs/mesh.md#unsupported-actions-and-missing-hosts) get no catch-all route. A route of another
+  VirtualService, HTTPRoute or GRPCRoute that conflicts with the catch-all route in that namespace is refused or withdrawn. On
+  the same host, exact paths and longer literal prefixes keep serving; `regex` paths and paths with `ignoreUriCase` do not.
+  Status names the entry and the field, and once the catch-all routes are published it shows `enforcement: fail_closed` and
+  counts the hosts in `closed_hosts`. Before you upgrade, put the routes of a delegate into the VirtualService, and route the
+  requests of a `directResponse` to a backend that gives the answer.
+- **The status of a rejected VirtualService counts no routes.** `status.ferrum.translation.http_routes_translated` is `0` for
+  every VirtualService that Ferrum cannot translate, whatever the reason, and not the number of its `http[]` entries.
+- **A VirtualService without `spec.hosts` is refused (Breaking).** In Istio it is only the target of a `delegate`. It gets no
+  route. Before you upgrade, set `spec.hosts`, or put its routes into the VirtualService that delegates to it.
+- **Rely on these refusals only when the data planes run the same build as the control plane.** Over native `MeshSubscribe`, a
+  data plane of another minor version is refused and keeps its last configuration until it is upgraded. Ferrum xDS
+  (`FERRUM_MESH_CONFIG_PROTOCOL=xds`) does not compare versions. An older data plane on it, or one of an older patch version,
+  can take a refused DestinationRule as an ordinary one that requires the server name `ferrum-refused-client-tls.invalid`, and
+  does not close the destination.
+- `ai_prompt_shield` with `scan_fields: content` scans and redacts plain strings in a `messages[].content` array, as it
+  does text parts. Strings that follow each other in one array are also scanned as one text.
 
 ## [1.5.0] - 2026-12-28
 

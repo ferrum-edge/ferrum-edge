@@ -102,9 +102,10 @@ use tracing::warn;
 use crate::config_sources::k8s::{
     K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
     RefusedTargetRefsReach, SidecarOutboundPolicy, VirtualServiceGatewayRefusals,
-    VirtualServiceMeshL4Scope, classify_sidecar_outbound_traffic_policy, refused_sidecar,
-    route_local_fault_delay_for_rule, service_entry_endpoint_is_network_gateway_only,
-    service_entry_spec_has_udp_exact_host, service_entry_spec_has_udp_wildcard_host,
+    VirtualServiceMeshL4Scope, classify_sidecar_outbound_traffic_policy, refused_destination_rule,
+    refused_sidecar, route_local_fault_delay_for_rule,
+    service_entry_endpoint_is_network_gateway_only, service_entry_spec_has_udp_exact_host,
+    service_entry_spec_has_udp_wildcard_host,
     service_entry_spec_has_unresolvable_static_http_wildcard_host,
     service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count,
     sidecar_selector_from_istio, translate_k8s_objects_collecting_skips,
@@ -623,12 +624,13 @@ pub fn plan_istio_status_updates_budgeted(
             "PeerAuthentication" => {
                 peer_authentication_status(object, result, &options.istio_root_namespace)
             }
-            "DestinationRule" => destination_rule_status(object, result),
+            "DestinationRule" => destination_rule_status(object, result, &options),
             "VirtualService" => virtual_service_status(
                 object,
                 result,
                 &options.cluster_domain,
                 virtual_service_withheld(object, reuse),
+                closed_virtual_service_hosts(object, reuse),
             ),
             "ServiceEntry" => {
                 let conflicts = service_entry_conflicts
@@ -1194,6 +1196,7 @@ fn peer_authentication_status(
 fn destination_rule_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
+    options: &K8sTranslationOptions,
 ) -> (Value, Option<Value>) {
     let host = object
         .spec
@@ -1260,13 +1263,20 @@ fn destination_rule_status(
             (true, "Accepted", message, Some(detail))
         }
         Err(error) => {
-            let message = format!("Ferrum rejected this DestinationRule: {error}");
-            let detail = json!({
+            let mut message = format!("Ferrum rejected this DestinationRule: {error}");
+            let mut detail = json!({
                 "translation": {
                     "host": host,
                     "error": format!("{error}"),
                 }
             });
+            if refused_destination_rule(options, object).is_some() {
+                message.push_str(
+                    "; until it is fixed, the whole destination is closed wherever the rule's TLS \
+                     settings would have applied",
+                );
+                detail["translation"]["enforcement"] = Value::from("fail_closed");
+            }
             (false, "Invalid", message, Some(detail))
         }
     };
@@ -1658,6 +1668,19 @@ fn virtual_service_withheld(
         })
 }
 
+/// How many hosts of a refused VirtualService the translation keeps closed, if
+/// any, and why published configuration does not have those routes.
+fn closed_virtual_service_hosts(
+    object: &K8sObject,
+    reuse: &StatusTranslationReuse,
+) -> Option<(usize, Option<String>)> {
+    let closed = &reuse.translation.closed_virtual_service_hosts;
+    let hosts = *closed.get(&K8sResourceKey::from_object(object))?;
+    let namespace = object.metadata.namespace.as_str();
+    let held = reuse.held_namespaces.contains(namespace);
+    Some((hosts, held.then(|| namespace_held_detail(namespace))))
+}
+
 /// Status for `VirtualService`. The translator consumes `spec.http` routes
 /// (incl. `mirror` / `rewrite` / `redirect` / `corsPolicy`) and `spec.tcp` /
 /// `spec.tls` L4 route blocks (translated to stream proxies: port / SNI
@@ -1679,6 +1702,7 @@ fn virtual_service_status(
     result: Result<&K8sTranslation, &K8sTranslateError>,
     cluster_domain: &str,
     withheld: Option<(&'static str, String)>,
+    closed_hosts: Option<(usize, Option<String>)>,
 ) -> (Value, Option<Value>) {
     let host_count = object
         .spec
@@ -1833,7 +1857,7 @@ fn virtual_service_status(
             accepted_status(object, serves_a_route, reason, &message, Some(detail))
         }
         Err(error) => {
-            let message = format!("Ferrum rejected this VirtualService: {error}");
+            let mut message = format!("Ferrum rejected this VirtualService: {error}");
             // Issue #7499: a destination in another namespace that ReferenceGrant,
             // Service or EndpointSlice admission refused is a reference
             // resolution failure, reported with the Gateway API vocabulary.
@@ -1847,13 +1871,39 @@ fn virtual_service_status(
                 }
                 _ => "Invalid",
             };
-            let detail = json!({
+            let mut detail = json!({
                 "translation": {
                     "hosts": host_count,
-                    "http_routes_translated": http_route_count,
+                    "http_routes_translated": 0,
                     "error": format!("{error}"),
                 }
             });
+            match closed_hosts {
+                None => {}
+                Some((_, Some(held))) => {
+                    message.push_str(&format!("; its hosts are served as before: {held}"));
+                }
+                Some((closed_hosts, None)) => {
+                    let named = object.spec.get("hosts").and_then(Value::as_array);
+                    let named: std::collections::HashSet<String> = named
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_lowercase)
+                        .collect();
+                    let hosts = if closed_hosts < named.len() {
+                        format!("{closed_hosts} of its {} hosts", named.len())
+                    } else {
+                        "its hosts".to_string()
+                    };
+                    message.push_str(&format!(
+                        "; until it is fixed, a catch-all route answers HTTP requests to {hosts} \
+                         with 500"
+                    ));
+                    detail["translation"]["enforcement"] = Value::from("fail_closed");
+                    detail["translation"]["closed_hosts"] = Value::from(closed_hosts);
+                }
+            }
             accepted_status(object, false, reason, &message, Some(detail))
         }
     }
@@ -2510,6 +2560,16 @@ fn request_authentication_deferred_fields(spec: &Value) -> Vec<&'static str> {
         deferred.push(
             "jwtRules[].timeout (not applied: the JWKS fetch uses the gateway's own HTTP client \
              timeout)",
+        );
+    }
+    if rules.is_some_and(|rules| {
+        rules
+            .iter()
+            .any(|rule| rule.get("presence").and_then(Value::as_str) == Some("PERMISSIVE"))
+    }) {
+        deferred.push(
+            "jwtRules[].presence PERMISSIVE (not applied: a request with an invalid token is \
+             still refused)",
         );
     }
     deferred

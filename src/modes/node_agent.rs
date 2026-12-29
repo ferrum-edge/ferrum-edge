@@ -35,7 +35,7 @@ use crate::capture::{
     include_outbound_ports_from_annotations,
 };
 use crate::cni::ownership::{
-    DurableCniCleanupSnapshot, DurableCniOwnershipRecord, ExceededCniBound,
+    CniCleanupLimitExceeded, DurableCniCleanupSnapshot, DurableCniOwnershipRecord,
     cni_ownership_store_state, configure_cni_ownership_store, is_safe_cni_pod_uid,
     load_configured_cni_ownership, ownership_store_path_for_socket,
     persist_configured_cni_ownership,
@@ -156,6 +156,14 @@ static PENDING_CAPTURE_FAILURES: LazyLock<
 /// concurrent test harnesses / foreign generations are never swept.
 static CNI_OWNED_ATTACHMENTS: LazyLock<DashMap<String, CniOwnedAttachment>> =
     LazyLock::new(DashMap::new);
+/// Pods (keyed by `pod_state_key`) whose live cleanup snapshot is over a durable
+/// ownership record limit, so their last committed snapshot stays in the store.
+/// A live pod whose restored claim could not be refreshed is tracked the same way.
+///
+/// Capture of such a pod is complete. It is therefore neither a failed
+/// enrollment nor a pending capture failure: it fences GC of that pod and is
+/// checked again on the retry tick, and must not withhold node-wide readiness.
+static CNI_OWNERSHIP_OVER_LIMIT: LazyLock<DashMap<String, ()>> = LazyLock::new(DashMap::new);
 
 /// Attachment identity recorded for Ferrum CNI ADD ownership / GC matching,
 /// plus the cleanup projection required to tear down Ferrum-owned eBPF state
@@ -3152,6 +3160,7 @@ where
                     config,
                     metrics.as_ref(),
                 );
+                retry_cni_ownership_over_limit(&pod_states);
                 if readiness.pod_sync.is_synced()
                     && readiness.udp_proof != UdpRegistryProof::Published
                     && let Some(generation) = udp_migration_generation.as_deref()
@@ -4212,10 +4221,10 @@ fn apply_cni_add_from_pod(
         // claimed. Fail closed so kubelet retries ADD rather than reporting
         // a false durable-ownership success.
         match &refusal {
-            CniClaimRefusal::ExceededBound(exceeded) => warn!(
+            CniClaimRefusal::OverLimit { exceeded, .. } => warn!(
                 namespace = %crate::startup::sanitize_k8s_identifier(namespace),
                 pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
-                bound = exceeded.bound,
+                entries = exceeded.entries,
                 count = exceeded.count,
                 limit = exceeded.limit,
                 "CNI ADD refused: the pod exceeds a limit of the CNI ownership store; failing closed (every retry fails until the pod changes)"
@@ -5238,6 +5247,29 @@ fn durable_cleanup_snapshot_from_state(state: &PodAttachmentState) -> DurableCni
     }
 }
 
+/// The record limit that keeps a cleanup snapshot out of the durable store.
+///
+/// In-memory ownership is not bounded, so this is `None` while durability is
+/// disabled.
+fn exceeded_durable_cleanup_limit(
+    cleanup: &DurableCniCleanupSnapshot,
+) -> Option<CniCleanupLimitExceeded> {
+    cni_ownership_store_state().path()?;
+    cleanup.exceeded_limit()
+}
+
+fn warn_cni_ownership_over_limit(state: &PodAttachmentState, exceeded: &CniCleanupLimitExceeded) {
+    warn!(
+        pod_uid = %crate::startup::sanitize_k8s_identifier(&state.pod_uid),
+        pod_name = %crate::startup::sanitize_k8s_identifier(&state.pod_name),
+        namespace = %crate::startup::sanitize_k8s_identifier(&state.namespace),
+        entries = exceeded.entries,
+        count = exceeded.count,
+        limit = exceeded.limit,
+        "Pod does not fit one durable CNI ownership record; its ownership is not updated"
+    );
+}
+
 fn pod_attachment_state_from_cleanup(
     pod_uid: &str,
     cleanup: &DurableCniCleanupSnapshot,
@@ -5294,8 +5326,12 @@ fn cni_owned_claims_for_pod(
 /// Why [`remember_cni_owned_attachment`] refused a claim.
 #[derive(Debug)]
 enum CniClaimRefusal {
-    /// The pod itself exceeds a bound of the durable store.
-    ExceededBound(ExceededCniBound),
+    /// The pod itself exceeds a limit of one durable record.
+    OverLimit {
+        /// Sanitized `<namespace>/<name>` of the pod.
+        pod: String,
+        exceeded: CniCleanupLimitExceeded,
+    },
     Other(String),
 }
 
@@ -5308,7 +5344,9 @@ impl From<String> for CniClaimRefusal {
 impl std::fmt::Display for CniClaimRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ExceededBound(bound) => write!(f, "refusing CNI ownership claim: {bound}"),
+            Self::OverLimit { pod, exceeded } => {
+                write!(f, "refusing CNI ownership claim for {pod}: {exceeded}")
+            }
             Self::Other(reason) => f.write_str(reason),
         }
     }
@@ -5350,8 +5388,15 @@ fn remember_cni_owned_attachment(
         );
     };
     let cleanup = durable_cleanup_snapshot_from_state(state_entry.value());
+    if let Some(exceeded) = exceeded_durable_cleanup_limit(&cleanup) {
+        let namespace = crate::startup::sanitize_k8s_identifier(&state_entry.namespace);
+        let pod_name = crate::startup::sanitize_k8s_identifier(&state_entry.pod_name);
+        return Err(CniClaimRefusal::OverLimit {
+            pod: format!("{namespace}/{pod_name}"),
+            exceeded,
+        });
+    }
     drop(state_entry);
-    let exceeded_bound = cleanup.exceeded_bound();
 
     let claim_key = cni_owned_attachment_key(pod_states, network_name, container_id, ifname);
     if let Some(existing) = CNI_OWNED_ATTACHMENTS.get(&claim_key)
@@ -5379,14 +5424,11 @@ fn remember_cni_owned_attachment(
         } else {
             CNI_OWNED_ATTACHMENTS.remove(&claim_key);
         }
-        // Retrying cannot shrink the pod, so name the bound it exceeds instead
-        // of the store's generic refusal.
-        return Err(match exceeded_bound {
-            Some(bound) => CniClaimRefusal::ExceededBound(bound),
-            None => err.into(),
-        });
+        return Err(err.into());
     }
-    forget_failed_pod_enrollment(&pod_state_key(pod_states, pod_uid));
+    let state_key = pod_state_key(pod_states, pod_uid);
+    forget_failed_pod_enrollment(&state_key);
+    CNI_OWNERSHIP_OVER_LIMIT.remove(&state_key);
     Ok(())
 }
 
@@ -5396,27 +5438,73 @@ fn remember_cni_owned_attachment(
 /// prior snapshot remains authoritative and the caller records a retryable
 /// enrollment failure that fences GC until a later pod event persists the
 /// current cleanup projection.
+///
+/// A snapshot over a record limit is not a failure: the prior snapshot stays
+/// authoritative, the pod joins [`CNI_OWNERSHIP_OVER_LIMIT`] and this returns
+/// `Ok`. The pod leaves that set once a later refresh succeeds.
 fn refresh_cni_owned_cleanup_snapshot(
     pod_states: &DashMap<String, PodAttachmentState>,
     pod_uid: &str,
 ) -> Result<(), String> {
+    let state_key = pod_state_key(pod_states, pod_uid);
+    let claims = cni_owned_claims_for_pod(pod_states, pod_uid);
     let Some(state_entry) = pod_states.get(pod_uid) else {
+        CNI_OWNERSHIP_OVER_LIMIT.remove(&state_key);
         return Ok(());
     };
     let cleanup = durable_cleanup_snapshot_from_state(state_entry.value());
-    drop(state_entry);
-    let claims = cni_owned_claims_for_pod(pod_states, pod_uid);
     if claims.is_empty() || claims.iter().all(|(_, owned)| owned.cleanup == cleanup) {
+        CNI_OWNERSHIP_OVER_LIMIT.remove(&state_key);
         return Ok(());
     }
+    if let Some(exceeded) = exceeded_durable_cleanup_limit(&cleanup) {
+        // Log only the transition: every pod event and retry tick lands here.
+        if CNI_OWNERSHIP_OVER_LIMIT.insert(state_key, ()).is_none() {
+            warn_cni_ownership_over_limit(state_entry.value(), &exceeded);
+        }
+        return Ok(());
+    }
+    drop(state_entry);
     persist_cni_owned_attachments_for(pod_states)?;
+    CNI_OWNERSHIP_OVER_LIMIT.remove(&state_key);
     Ok(())
+}
+
+/// Refresh the ownership of every pod in [`CNI_OWNERSHIP_OVER_LIMIT`] again.
+///
+/// Only the ownership store is written, never the pod registry, so a published
+/// Ambient UDP registry proof stays valid.
+fn retry_cni_ownership_over_limit(pod_states: &DashMap<String, PodAttachmentState>) {
+    let key_prefix = pod_state_key_prefix(pod_states);
+    // Collect first: the refresh mutates the set.
+    let pod_uids: Vec<String> = CNI_OWNERSHIP_OVER_LIMIT
+        .iter()
+        .filter_map(|entry| entry.key().strip_prefix(&key_prefix).map(str::to_string))
+        .collect();
+    for pod_uid in pod_uids {
+        refresh_or_fence_cni_ownership(pod_states, &pod_uid);
+    }
+}
+
+/// Refresh the ownership of one pod. On a failed write the pod joins (or stays
+/// in) [`CNI_OWNERSHIP_OVER_LIMIT`], so GC leaves it alone until a retry
+/// succeeds.
+fn refresh_or_fence_cni_ownership(pod_states: &DashMap<String, PodAttachmentState>, pod_uid: &str) {
+    if let Err(error) = refresh_cni_owned_cleanup_snapshot(pod_states, pod_uid) {
+        warn!(
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            error = %crate::startup::sanitize_startup_scalar(&error),
+            "Failed to persist refreshed CNI cleanup ownership; will retry"
+        );
+        CNI_OWNERSHIP_OVER_LIMIT.insert(pod_state_key(pod_states, pod_uid), ());
+    }
 }
 
 fn durable_cni_ownership_records_for(
     pod_states: &DashMap<String, PodAttachmentState>,
 ) -> Vec<DurableCniOwnershipRecord> {
     let prefix = pod_state_key_prefix(pod_states);
+    let durable = cni_ownership_store_state().path().is_some();
     let mut records = Vec::new();
     for entry in CNI_OWNED_ATTACHMENTS.iter() {
         if !entry.key().starts_with(&prefix) {
@@ -5424,10 +5512,12 @@ fn durable_cni_ownership_records_for(
         }
         let owned = entry.value();
         // Prefer live pod_states when present so mid-life IP/cgroup/port updates
-        // are what crash recovery will tear down.
+        // are what crash recovery will tear down. A pod whose live snapshot is
+        // over a record limit keeps its last committed snapshot.
         let cleanup = pod_states
             .get(&owned.pod_uid)
             .map(|state| durable_cleanup_snapshot_from_state(state.value()))
+            .filter(|live| !durable || live.exceeded_limit().is_none())
             .unwrap_or_else(|| owned.cleanup.clone());
         records.push(DurableCniOwnershipRecord {
             network_name: owned.network_name.clone(),
@@ -5476,6 +5566,9 @@ fn persist_cni_owned_attachments_for(
 /// configured durable store. Foreign-generation in-memory keys are left alone.
 /// Malformed durable state fails closed: no records are installed and GC must
 /// refuse to act.
+///
+/// A pod enrolled while the store could not be read had no claim to refresh, so
+/// every restored pod that is live is refreshed here, before GC can use a claim.
 fn rehydrate_cni_owned_attachments(
     pod_states: &DashMap<String, PodAttachmentState>,
 ) -> Result<(), String> {
@@ -5499,6 +5592,7 @@ fn rehydrate_cni_owned_attachments(
     for key in stale_keys {
         CNI_OWNED_ATTACHMENTS.remove(&key);
     }
+    let mut live_pod_uids = HashSet::new();
     for record in records {
         let claim_key = cni_owned_attachment_key(
             pod_states,
@@ -5506,6 +5600,9 @@ fn rehydrate_cni_owned_attachments(
             &record.container_id,
             &record.ifname,
         );
+        if pod_states.contains_key(&record.pod_uid) {
+            live_pod_uids.insert(record.pod_uid.clone());
+        }
         CNI_OWNED_ATTACHMENTS.insert(
             claim_key,
             CniOwnedAttachment {
@@ -5516,6 +5613,10 @@ fn rehydrate_cni_owned_attachments(
                 cleanup: record.cleanup,
             },
         );
+    }
+    // Only after every claim is installed: one refresh writes the whole store.
+    for pod_uid in &live_pod_uids {
+        refresh_or_fence_cni_ownership(pod_states, pod_uid);
     }
     Ok(())
 }
@@ -5630,7 +5731,10 @@ fn apply_cni_gc(
     let mut incomplete = 0usize;
     let mut teardown_uids = Vec::new();
     for (pod_uid, stale_claim_keys) in &stale_claims_by_uid {
-        if has_failed_pod_enrollment_attempt(&pod_state_key(pod_states, pod_uid)) {
+        let state_key = pod_state_key(pod_states, pod_uid);
+        if has_failed_pod_enrollment_attempt(&state_key)
+            || CNI_OWNERSHIP_OVER_LIMIT.contains_key(&state_key)
+        {
             // This UID's refresh/replacement evidence is unresolved, so its
             // persisted cleanup snapshot cannot yet authorize teardown. Fence
             // only the affected UID and continue removing independent stale
@@ -9840,6 +9944,8 @@ fn handle_pod_removed_inner(
     let abandoned_v4 = pending_pod_ip_update_targets(&state_key);
     let abandoned_v6 = pending_pod_ip6_update_targets(&state_key);
     forget_live_pod_capture_failures(&state_key);
+    // Teardown below uses the live state, not the snapshot that did not fit.
+    CNI_OWNERSHIP_OVER_LIMIT.remove(&state_key);
     // Drop this pod's per-pod registry entry (if publishing is enabled) so the
     // mesh proxy's in-netns capture listeners stop discovering a torn-down pod.
     // Best-effort and independent of whether the pod was actually attached: a
@@ -10449,7 +10555,7 @@ fn initialize_backend_after_load(
             // (so a forgeable socket mark alone cannot bypass HBONE/mTLS). The
             // inbound HBONE relay dials backend pods from a node-local source
             // address, so with an empty node-source set the guard would drop the
-            // relay's own traffic — and all direct inbound to enrolled pods —
+            // relay's own dials — and every other new connection to enrolled pods —
             // silently. Fail closed instead of black-holing the data path: the
             // relay source IP is CNI-specific (e.g. the node's pod-CIDR gateway
             // or its kubelet probe source) and cannot be auto-detected, so the
@@ -10460,10 +10566,10 @@ fn initialize_backend_after_load(
                 "NodeWaypoint inbound direct-pod guard requires at least one trusted node \
                  source IP, but neither FERRUM_NODE_AGENT_NODE_IP nor FERRUM_NODE_AGENT_NODE_IPS \
                  is set. The inbound HBONE relay dials backend pods from a node-local source \
-                 address, so the source-bound guard would drop the relay's own SYNs (and all \
-                 direct inbound to enrolled pods). Set the host source address(es) used to reach \
-                 local pods — CNI-specific, e.g. the node's pod-CIDR gateway or kubelet probe \
-                 source — via nodeAgent.trustedKubeletProbeSourceIps (FERRUM_NODE_AGENT_NODE_IP / \
+                 address, so the source-bound guard would drop the relay's own SYNs (and every \
+                 other new connection to enrolled pods). Set the host source address(es) used to \
+                 reach local pods — CNI-specific, e.g. the node's pod-CIDR gateway or kubelet \
+                 probe source — via nodeAgent.trustedKubeletProbeSourceIps (FERRUM_NODE_AGENT_NODE_IP / \
                  FERRUM_NODE_AGENT_NODE_IPS).",
             ));
         }
@@ -10925,11 +11031,12 @@ impl Drop for InitializedBackendOwner<'_> {
 /// here used to turn each of them into a plain pod — reachable in plaintext by
 /// any caller, past `PeerAuthentication STRICT` and every `AuthorizationPolicy`
 /// — until the next generation re-enrolled it. Pinned links stay attached
-/// instead: the direct-pod guard keeps dropping non-relay inbound connections,
-/// and the capture hooks keep steering outbound TCP at an in-netns listener
-/// that is closed while the registry entry is gone, so connects are refused
-/// rather than leaving uncaptured. The next generation adopts the pins and
-/// releases each once it has re-enrolled that pod or proven it removed.
+/// instead: in NodeWaypoint mode the direct-pod guard keeps dropping non-relay
+/// inbound connections, and the capture hooks keep steering outbound TCP at an
+/// in-netns listener that is closed while the registry entry is gone, so
+/// connects are refused rather than leaving uncaptured. The next generation
+/// adopts the pins and releases each once it has re-enrolled that pod or proven
+/// it removed.
 fn detach_enrolled_pods(
     backend: &mut dyn EbpfBackend,
     pod_states: &DashMap<String, PodAttachmentState>,
@@ -11269,6 +11376,10 @@ mod host_network_skip_tests;
 #[path = "../../tests/unit/gateway_core/node_agent_ipv6_capture_range_tests.rs"]
 mod ipv6_capture_range_tests;
 
+#[cfg(all(test, unix))]
+#[path = "../../tests/unit/gateway_core/node_agent_cni_ownership_limit_tests.rs"]
+mod cni_ownership_limit_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11375,7 +11486,7 @@ mod tests {
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     static CNI_OWNERSHIP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn lock_cni_ownership_tests() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn lock_cni_ownership_tests() -> std::sync::MutexGuard<'static, ()> {
         CNI_OWNERSHIP_TEST_LOCK
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -12878,7 +12989,8 @@ mod tests {
 
         // No trusted node source IP configured: NodeWaypoint must fail closed
         // (the source-bound guard would otherwise drop the relay's own dial and
-        // all inbound to enrolled pods) instead of warning and continuing.
+        // every other new connection to enrolled pods) instead of warning and
+        // continuing.
         let err = with_env_vars(
             &[
                 ("FERRUM_NODE_AGENT_NODE_IP", ""),
@@ -17582,7 +17694,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the loop resets the process-global ownership store
     async fn udp_migration_publication_failure_does_not_terminate_watcher_loop() {
+        let _cni_guard = lock_cni_ownership_tests();
         let registry = tempfile::tempdir().unwrap();
         std::fs::create_dir(registry.path().join("hostile-entry")).unwrap();
         let mut capture_config = CaptureConfig::explicit(15006, 15001);
@@ -17638,7 +17752,9 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[allow(clippy::await_holding_lock)] // the loop resets the process-global ownership store
     async fn udp_migration_startup_retraction_failure_recovers_before_watcher_mutation() {
+        let _cni_guard = lock_cni_ownership_tests();
         let registry = tempfile::tempdir().unwrap();
         std::fs::create_dir(registry.path().join(".udp-registry-synced")).unwrap();
         let mut capture_config = CaptureConfig::explicit(15006, 15001);
@@ -17706,7 +17822,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the loop resets the process-global ownership store
     async fn udp_migration_shutdown_retraction_failure_preserves_backend_state() {
+        let _cni_guard = lock_cni_ownership_tests();
         let registry = tempfile::tempdir().unwrap();
         // A directory at the marker path makes remove_file fail deterministically
         // at startup and shutdown, modeling an unretractable published proof.
@@ -18633,8 +18751,8 @@ mod tests {
         assert_eq!(
             response,
             crate::cni::rpc::CniRpcResponse::Error {
-                reason: "refusing CNI ownership claim: pod has 65 distinct probe ports, above \
-                         the limit of 64"
+                reason: "refusing CNI ownership claim for default/alpha: pod has 65 distinct \
+                         probe ports, above the limit of 64"
                     .to_string(),
             }
         );
@@ -18645,7 +18763,7 @@ mod tests {
         for field in [
             "namespace=default",
             "pod_name=alpha",
-            "bound=\"distinct probe ports\"",
+            "entries=\"distinct probe ports\"",
             "count=65",
             "limit=64",
         ] {
@@ -19763,8 +19881,8 @@ mod tests {
             result
                 .expect_err("65 redirect ports exceed the limit")
                 .to_string(),
-            "refusing CNI ownership claim: pod has 65 distinct TCP container ports to redirect, \
-             above the limit of 64"
+            "refusing CNI ownership claim for default/alpha: pod has 65 distinct TCP container \
+             ports to redirect, above the limit of 64"
         );
         assert_eq!(claims, 0, "a refused claim must not stay in memory");
 
@@ -19773,7 +19891,8 @@ mod tests {
             result
                 .expect_err("65 probe ports exceed the limit")
                 .to_string(),
-            "refusing CNI ownership claim: pod has 65 distinct probe ports, above the limit of 64"
+            "refusing CNI ownership claim for default/alpha: pod has 65 distinct probe ports, \
+             above the limit of 64"
         );
         assert_eq!(claims, 0, "a refused claim must not stay in memory");
 

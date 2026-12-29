@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use ferrum_edge::cni::ownership::{
     CNI_OWNERSHIP_STORE_FILENAME_PREFIX, CNI_OWNERSHIP_STORE_FILENAME_SUFFIX,
     CniOwnershipStoreError, CniOwnershipStoreState, DurableCniCleanupSnapshot,
-    DurableCniOwnershipRecord, MAX_CNI_OWNERSHIP_STORE_BYTES, configure_cni_ownership_store,
+    DurableCniOwnershipRecord, MAX_CNI_OWNERSHIP_CGROUP_IDS, MAX_CNI_OWNERSHIP_INBOUND_PORTS,
+    MAX_CNI_OWNERSHIP_PROBE_PORTS, MAX_CNI_OWNERSHIP_STORE_BYTES, configure_cni_ownership_store,
     load_durable_cni_ownership, ownership_store_id_for_socket, ownership_store_path_for_socket,
     parse_durable_cni_ownership_bytes, reset_cni_ownership_store_for_tests,
     store_durable_cni_ownership,
@@ -145,47 +146,70 @@ fn inconsistent_detached_cleanup_snapshot_is_rejected_on_decode_and_encode() {
     assert!(!path.exists(), "rejected snapshot must not become durable");
 }
 
+/// The per-pod check and the encoder agree on the limit of every bounded list.
 #[test]
-fn cleanup_snapshot_names_the_bound_it_exceeds() {
-    let mut cleanup = sample_cleanup();
-    cleanup.inbound_redirect_ports = (1..=64).collect();
-    cleanup.node_probe_ports = (1..=64).collect();
-    cleanup.include_ports_cgroup_ids = (1..=256).collect();
-    cleanup.workload_identity_cgroup_ids = (1..=256).collect();
-    assert_eq!(cleanup.exceeded_bound(), None, "every bound is inclusive");
+fn cleanup_snapshot_names_the_list_over_a_record_limit() {
+    type Resize = fn(&mut DurableCniCleanupSnapshot, usize);
+    let lists: [(&str, usize, Resize); 4] = [
+        (
+            "distinct TCP container ports to redirect",
+            MAX_CNI_OWNERSHIP_INBOUND_PORTS,
+            |cleanup, count| cleanup.inbound_redirect_ports = (1..=count as u16).collect(),
+        ),
+        (
+            "distinct probe ports",
+            MAX_CNI_OWNERSHIP_PROBE_PORTS,
+            |cleanup, count| cleanup.node_probe_ports = (1..=count as u16).collect(),
+        ),
+        (
+            "include-ports cgroup IDs",
+            MAX_CNI_OWNERSHIP_CGROUP_IDS,
+            |cleanup, count| cleanup.include_ports_cgroup_ids = (1..=count as u64).collect(),
+        ),
+        (
+            "workload-identity cgroup IDs",
+            MAX_CNI_OWNERSHIP_CGROUP_IDS,
+            |cleanup, count| cleanup.workload_identity_cgroup_ids = (1..=count as u64).collect(),
+        ),
+    ];
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("limits.v2");
 
-    let mut over = cleanup.clone();
-    over.inbound_redirect_ports.push(65);
-    assert_eq!(
-        over.exceeded_bound()
-            .map(|bound| bound.to_string())
-            .as_deref(),
-        Some("pod has 65 distinct TCP container ports to redirect, above the limit of 64")
-    );
-    let mut over = cleanup.clone();
-    over.node_probe_ports.push(65);
-    assert_eq!(
-        over.exceeded_bound()
-            .map(|bound| bound.to_string())
-            .as_deref(),
-        Some("pod has 65 distinct probe ports, above the limit of 64")
-    );
-    let mut over = cleanup.clone();
-    over.include_ports_cgroup_ids.push(257);
-    assert_eq!(
-        over.exceeded_bound()
-            .map(|bound| bound.to_string())
-            .as_deref(),
-        Some("pod has 257 include-ports cgroup IDs, above the limit of 256")
-    );
-    let mut over = cleanup;
-    over.workload_identity_cgroup_ids.push(257);
-    assert_eq!(
-        over.exceeded_bound()
-            .map(|bound| bound.to_string())
-            .as_deref(),
-        Some("pod has 257 workload-identity cgroup IDs, above the limit of 256")
-    );
+    for (entries, limit, resize) in lists {
+        let mut record = DurableCniOwnershipRecord {
+            network_name: "ferrum-mesh".into(),
+            container_id: "ctr-a".into(),
+            ifname: "eth0".into(),
+            pod_uid: "pod-uid-1".into(),
+            cleanup: sample_cleanup(),
+        };
+        resize(&mut record.cleanup, limit);
+        assert_eq!(record.cleanup.exceeded_limit(), None, "{entries} at limit");
+        store_durable_cni_ownership(&path, std::slice::from_ref(&record))
+            .expect("a snapshot at the limit is storable");
+
+        resize(&mut record.cleanup, limit + 1);
+        let exceeded = record
+            .cleanup
+            .exceeded_limit()
+            .expect("one entry over the limit");
+        assert_eq!(
+            (exceeded.entries, exceeded.count, exceeded.limit),
+            (entries, limit + 1, limit)
+        );
+        assert_eq!(
+            exceeded.to_string(),
+            format!(
+                "pod has {} {entries}, above the limit of {limit}",
+                limit + 1
+            )
+        );
+        assert_eq!(
+            store_durable_cni_ownership(&path, &[record]),
+            Err(CniOwnershipStoreError::InvalidRecord),
+            "{entries} over limit"
+        );
+    }
 }
 
 #[test]

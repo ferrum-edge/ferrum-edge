@@ -22,7 +22,7 @@ use url::{Host, Url};
 use super::utils::ai_message_shapes::{
     ContextKind, ContextValue, PromptSideText, for_each_gemini_content, has_prompt_side_text,
     is_request_batch, one_or_many, request_batches, visit_cohere_tools, visit_context_block,
-    visit_prompt_side_texts, visit_rag_document,
+    visit_prompt_side_texts, visit_rag_document, visit_tool_output,
 };
 use super::utils::ai_request_schemas::{
     StructuredKind, ToolPart, ToolShape, request_conflict, structured_members,
@@ -3735,10 +3735,14 @@ fn build_builtin_rules(
                 severity: Severity::Critical,
                 action: default_action,
                 threshold: 0.80,
+                // The client also receives what a provider-run tool returned,
+                // and the documents in it.
                 applies_to: vec![
                     SegmentKind::AssistantMessage,
                     SegmentKind::ToolCall,
                     SegmentKind::ToolArguments,
+                    SegmentKind::ToolResult,
+                    SegmentKind::Document,
                     SegmentKind::GenericText,
                 ],
                 examples,
@@ -4683,14 +4687,28 @@ enum StreamTokenizer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StreamEnforcement {
     /// Hold each window's raw bytes until that window is inspected-clean, then
-    /// release them; cut the stream on a violation. No un-inspected bytes ever
-    /// reach the client (block-mode contract). Adds windowing latency.
+    /// release them; cut the stream on a violation. Adds windowing latency.
+    ///
+    /// Forwarded without a verdict, and logged: a window that got none under
+    /// `on_error: warn`/`allow` or in `dry_run`, an expired hold that forwards, an
+    /// event with unread content ([`HeldEvent::unread_content`]), and an unmapped
+    /// event beside readable text. Text outside the configured extraction paths is
+    /// not inspected at all.
     Block,
     /// Forward bytes immediately (no holding, no added latency) and inspect
     /// windows only to **detect** — a violation is logged, never cut, because
     /// the bytes are already on the wire. Observability without enforcement;
     /// the detection goes to the structured log, not to the client or metrics.
     Detect,
+}
+
+impl StreamEnforcement {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Detect => "detect",
+        }
+    }
 }
 
 /// Tunables for streamed `inspect` mode (the `streaming:` config block).
@@ -4924,6 +4942,14 @@ struct HeldEvent {
     raw_len: usize,
     content_len_after: usize,
     inspectable: bool,
+    /// Whether a frame of this event is a governed provider event the
+    /// reassembler does not model ([`frame_is_unmapped_governed`]). Kept beside
+    /// `frames`, because a delta-only `detect` config retains none.
+    unmapped_governed: bool,
+    /// Whether a frame of this event is a Responses-API event with content the
+    /// reassembler does not read. It is only logged: the API itself streams such
+    /// events, for example `response.shell_call_command.delta`.
+    unread_content: bool,
     /// Parsed JSON `data:` frames, retained so the inspector can extract
     /// per-frame NON-delta response paths (e.g. `choices[].message.content`,
     /// `output_text`) before this event is released — matching the buffered
@@ -5040,8 +5066,9 @@ struct IngestStep {
 /// [`discard_pending`](Self::discard_pending) and frees held raw bytes + carry).
 ///
 /// Block-mode contract: raw bytes are held until the text they produced has been
-/// inspected and cleared, so no un-inspected bytes reach the client. Async
-/// inspection lives in the caller; this type is sync and unit-testable.
+/// inspected and cleared, or the caller forwards them without a verdict (see
+/// [`StreamEnforcement::Block`]). Async inspection lives in the caller; this type
+/// is sync and unit-testable.
 struct StreamWindowEngine {
     config: StreamingInspectConfig,
     /// Whether complete events' raw bytes are retained for release (`block`) or
@@ -5074,6 +5101,10 @@ struct StreamWindowEngine {
     /// reassembler's CURRENT coordinates (which shrink as cleared prose is
     /// drained, so this is rebased on every release).
     cleared_len: usize,
+    /// Bytes of reassembled text the last release kept: its overlap, and text
+    /// after its boundary. The released window was read with all of it, and the
+    /// text only grows between releases, so more than that is new.
+    overlap_len: usize,
     /// Content offset the emitted-but-unverified window will clear to.
     pending_clears_to: Option<usize>,
     /// After a fail-open hold timeout forwarded an un-terminated partial event,
@@ -5110,6 +5141,7 @@ impl StreamWindowEngine {
             carry_continues_forced: false,
             held: HeldEvents::default(),
             cleared_len: 0,
+            overlap_len: 0,
             pending_clears_to: None,
             passthrough_to_event_end: false,
             passthrough_tail: Vec::new(),
@@ -5227,6 +5259,8 @@ impl StreamWindowEngine {
         let within_budget =
             parse != EventParse::Forced && projected <= self.config.max_window_bytes;
 
+        let mut unmapped_governed = false;
+        let mut unread_content = false;
         let (inspectable, frames, actual_frame_bytes) = if within_budget {
             let parsed = parse_sse_data_frames_checked(&raw[parse_from..]);
             for (event, frame) in parsed.reassembly_frames() {
@@ -5237,6 +5271,11 @@ impl StreamWindowEngine {
             } else {
                 0
             };
+            unmapped_governed = parsed.frames.iter().any(frame_is_unmapped_governed);
+            unread_content = parsed
+                .frames
+                .iter()
+                .any(|frame| self.reassembler.leaves_content_unread(frame));
             // A frame the Anthropic path could not fold into the reassembled
             // document leaves this window uninspectable, so block mode keeps
             // holding rather than releasing bytes no verdict ever covered.
@@ -5278,6 +5317,8 @@ impl StreamWindowEngine {
             raw_len,
             content_len_after,
             inspectable,
+            unmapped_governed,
+            unread_content,
             frames,
             frame_bytes: actual_frame_bytes,
         });
@@ -5680,7 +5721,18 @@ impl StreamWindowEngine {
             .any(|e| !e.inspectable && e.content_len_after <= clears_to)
     }
 
-    /// Whether any retained frame is a governed provider event that neither the
+    /// How many of the oldest held events the pending window releases.
+    fn pending_release_count(&self) -> usize {
+        let Some(clears_to) = self.pending_clears_to else {
+            return 0;
+        };
+        self.held
+            .iter()
+            .take_while(|e| e.content_len_after <= clears_to)
+            .count()
+    }
+
+    /// Whether any held event is a governed provider event that neither the
     /// reassembler nor the per-frame non-delta pass could map to a segment.
     ///
     /// A window with no segments is normally benign — role-only chat deltas,
@@ -5695,25 +5747,21 @@ impl StreamWindowEngine {
     /// them could not fold is reported through
     /// [`SseReassembler::provider_stream_uninspectable`] instead.
     fn pending_unmapped_governed(&self) -> bool {
-        self.retained_frames().any(frame_is_unmapped_governed)
+        self.held.iter().any(|event| event.unmapped_governed)
     }
 
     /// Commit the pending window: advance the cleared offset, take the raw bytes
     /// of the now-cleared events (empty in `detect` mode), and drain inspected
     /// prose down to the overlap so retained memory stays bounded.
     fn release(&mut self) -> Vec<u8> {
+        // `held` is ordered by arrival (content_len_after is monotonic), so the
+        // releasable events are a prefix — drain it once (O(n)) instead of
+        // repeated remove(0) (O(n^2) when a window releases many small events).
+        let release_count = self.pending_release_count();
         let Some(clears_to) = self.pending_clears_to.take() else {
             return Vec::new();
         };
         self.cleared_len = clears_to;
-        // `held` is ordered by arrival (content_len_after is monotonic), so the
-        // releasable events are a prefix — drain it once (O(n)) instead of
-        // repeated remove(0) (O(n^2) when a window releases many small events).
-        let release_count = self
-            .held
-            .iter()
-            .take_while(|e| e.content_len_after <= clears_to)
-            .count();
         let mut out = Vec::new();
         for ev in self.held.drain_oldest(release_count) {
             if !ev.raw.is_empty() {
@@ -5815,7 +5863,13 @@ impl StreamWindowEngine {
             .overlap_bytes
             .saturating_sub(self.reassembler.assistant_content_len());
         self.reassembler.truncate_streamed_tool_state(tool_overlap);
+        self.overlap_len = self.reassembler.retained_text_len();
         out
+    }
+
+    /// Whether text arrived since the last release.
+    fn has_new_text(&self) -> bool {
+        self.reassembler.retained_text_len() > self.overlap_len
     }
 
     /// How many leading bytes of `prose` (the answer, or the text beside it) the
@@ -5949,7 +6003,8 @@ impl StreamWindowEngine {
 /// does not understand, yet plainly belongs to a governed AI stream.
 ///
 /// The reassembler maps four families: chat-completions frames (a `choices`
-/// array), Responses-API events (a `type` starting `response.`), and the three
+/// array), Responses-API events (a `type` starting `response.`; content it leaves
+/// unread is [`HeldEvent::unread_content`]), and the three
 /// provider-native protocols — Anthropic Messages events, Gemini
 /// `streamGenerateContent` frames, and Hugging Face TGI `/generate_stream`
 /// frames. Anything else that carries an event `type` — a future provider's
@@ -6427,6 +6482,12 @@ fn parse_streaming_inspect_config(config: &Value) -> Result<StreamingInspectConf
 /// on a fast stream.
 const DETECT_MAX_CONCURRENT_INSPECTIONS: usize = 4;
 
+/// Log reason for a window that holds an event no inspection can read.
+const UNINSPECTABLE_WINDOW: &str = "uninspectable_window";
+
+/// Log reason for a governed provider event whose content no path here maps.
+const UNMAPPED_PROVIDER_STREAM: &str = "unmapped_provider_stream";
+
 /// Per-response windowed inspector for `streaming_response: inspect`. Owns its
 /// window state plus a shared [`FirewallEngine`], so it runs the same rules /
 /// embedding index as the buffered paths. Created by
@@ -6447,11 +6508,12 @@ struct StreamInspector {
     non_delta_extraction: Option<ExtractionConfig>,
     inspections_used: u32,
     terminated: bool,
-    /// Whether the one-time "forwarded uninspected" audit log has fired for this
-    /// response (so it is not repeated per window).
-    degraded_logged: bool,
+    /// Reasons whose one-time "forwarded uninspected" audit log has fired for
+    /// this response (so it is not repeated per window). Kept per reason, so an
+    /// unreadable event never hides that the inspection cap was reached later.
+    uninspected_logged: Vec<&'static str>,
     /// Whether the one-time `dry_run` would-cut audit log has fired for this
-    /// response. Separate from `degraded_logged`: an observational rollout needs
+    /// response. Separate from `uninspected_logged`: an observational rollout needs
     /// to see WHAT `enforce` would have cut, not only that a window was
     /// forwarded uninspected.
     dry_run_would_cut_logged: bool,
@@ -6506,12 +6568,10 @@ impl StreamInspector {
             response_json_paths: non_delta_paths,
         });
         // Only retain parsed frames when they will actually be consumed. Two
-        // consumers: per-frame non-delta extraction, and `act_on_window`'s
-        // unmapped-governed check, which is what tells a benign empty window
-        // (role-only / lifecycle frames) from an Anthropic or Gemini stream
-        // whose incremental path is deliberately not inspected per frame. Only
-        // block mode can act on the second, so a delta-only DETECT config still
-        // stores no per-event `Value`s.
+        // consumers: per-frame non-delta extraction, and the texts a release
+        // remembers as read. A delta-only DETECT config needs neither, so it
+        // stores no per-event `Value`s; which events are unmapped is a flag
+        // each held event keeps without its frames.
         let mut window = StreamWindowEngine::new(config);
         window.store_frames =
             non_delta_extraction.is_some() || config.enforcement == StreamEnforcement::Block;
@@ -6541,7 +6601,7 @@ impl StreamInspector {
             non_delta_extraction,
             inspections_used: 0,
             terminated: false,
-            degraded_logged: false,
+            uninspected_logged: Vec::new(),
             dry_run_would_cut_logged: false,
             detect_concurrency: (config.enforcement == StreamEnforcement::Detect).then(|| {
                 Arc::new(tokio::sync::Semaphore::new(
@@ -6595,15 +6655,11 @@ impl StreamInspector {
         if self.hold_timeout_logged.swap(true, Ordering::Relaxed) {
             return;
         }
-        let enforcement = match self.config.enforcement {
-            StreamEnforcement::Block => "block",
-            StreamEnforcement::Detect => "detect",
-        };
         warn_sampled!(
             target: "ai_semantic_firewall",
             direction = "response",
             mode = self.engine.mode.as_str(),
-            enforcement,
+            enforcement = self.config.enforcement.as_str(),
             phase,
             action = action.as_str(),
             would_cut,
@@ -6651,6 +6707,7 @@ impl StreamInspector {
                     self.log_dry_run_would_cut_once("hold_timeout");
                 }
                 self.log_forward_uninspected_once("hold_timeout");
+                self.log_unread_events(0..self.window.held.len());
                 let released = self.window.force_release_held();
                 self.sync_hold();
                 ResponseStreamAction::Forward(Bytes::from(released))
@@ -6661,7 +6718,11 @@ impl StreamInspector {
     /// Release the pending window's held bytes downstream and synchronize the
     /// clock. If older bytes remain in `held`/`carry`, they keep the original
     /// deadline; only a fully drained hold lets the next bytes start a new one.
+    ///
+    /// The verdict covers only what could be read, so a held event that could
+    /// not be is logged as it leaves.
     fn release_clean(&mut self) -> ResponseStreamAction {
+        self.log_unread_events(0..self.window.pending_release_count());
         let released = self.window.release();
         self.sync_hold();
         ResponseStreamAction::Forward(Bytes::from(released))
@@ -6683,16 +6744,94 @@ impl StreamInspector {
             .is_some_and(|hold| matches!(hold.budget(), HoldBudget::Expired))
     }
 
-    /// Emit a one-time warning that block mode forwarded a window WITHOUT
-    /// inspecting it — the only place the "no un-inspected bytes reach the client"
-    /// contract degrades to pass-through (the per-response `max_inspections` cap is
-    /// hit, or a provider error under `on_error: warn`/`allow`). Logged once per
+    /// Whether no path here reads the content of a governed provider event.
+    /// A frame that carries a whole document names no stream event either, but
+    /// the per-frame extraction may read it.
+    fn event_is_unmapped(&self, event: &HeldEvent) -> bool {
+        if event.unread_content {
+            return true;
+        }
+        let Some(extraction) = &self.non_delta_extraction else {
+            return event.unmapped_governed;
+        };
+        event.unmapped_governed
+            && event
+                .frames
+                .iter()
+                .filter(|frame| frame_is_unmapped_governed(frame))
+                .any(|frame| {
+                    let mut segments = Vec::new();
+                    extract_sse_frame_segments(
+                        std::iter::once(frame),
+                        &KnownTexts::default(),
+                        extraction,
+                        &mut segments,
+                    );
+                    segments.is_empty()
+                })
+    }
+
+    /// Log the held `events` that no inspection could read, as they reach the
+    /// client: in block mode when their window is released, in detect mode when
+    /// they arrive.
+    fn log_unread_events(&mut self, events: std::ops::Range<usize>) {
+        let mut unreadable = false;
+        let mut unmapped = false;
+        let unmapped_logged = self.uninspected_logged.contains(&UNMAPPED_PROVIDER_STREAM);
+        for event in &self.window.held[events] {
+            if !event.inspectable {
+                unreadable = true;
+            } else if !unmapped && !unmapped_logged {
+                unmapped = self.event_is_unmapped(event);
+            }
+        }
+        if unreadable {
+            self.log_unread_event_once(UNINSPECTABLE_WINDOW);
+        }
+        if unmapped {
+            self.log_unread_event_once(UNMAPPED_PROVIDER_STREAM);
+        }
+    }
+
+    /// Whether `reason` is reported for the first time in this response.
+    fn first_uninspected(&mut self, reason: &'static str) -> bool {
+        let first = !self.uninspected_logged.contains(&reason);
+        if first {
+            self.uninspected_logged.push(reason);
+        }
+        first
+    }
+
+    fn log_unread_event_once(&mut self, reason: &'static str) {
+        if self.first_uninspected(reason) {
+            warn_sampled!(
+                target: "ai_semantic_firewall",
+                direction = "response",
+                enforcement = self.config.enforcement.as_str(),
+                reason,
+                "streaming inspect forwarded a response event that could not be inspected"
+            );
+        }
+    }
+
+    /// Emit a one-time warning that a window reached the client WITHOUT being
+    /// inspected. In block mode this and [`Self::log_unread_events`] mark the
+    /// cases listed at [`StreamEnforcement::Block`]. Logged once per reason and
     /// response so operators have an audit signal for the degraded window(s).
-    fn log_forward_uninspected_once(&mut self, reason: &str) {
-        if self.degraded_logged {
+    fn log_forward_uninspected_once(&mut self, reason: &'static str) {
+        if !self.first_uninspected(reason) {
             return;
         }
-        self.degraded_logged = true;
+        if self.config.enforcement == StreamEnforcement::Detect {
+            warn_sampled!(
+                target: "ai_semantic_firewall",
+                direction = "response",
+                enforcement = "detect",
+                reason,
+                "streaming detect: forwarded a response window without inspecting it"
+            );
+            return;
+        }
         warn_sampled!(
             target: "ai_semantic_firewall",
             direction = "response",
@@ -6704,12 +6843,14 @@ impl StreamInspector {
 
     /// Emit a one-time warning that `dry_run` observed a condition `enforce`
     /// would have cut the stream on. Fixed fields only — no rule id, no matched
-    /// text, no window content, no provider detail.
-    fn log_dry_run_would_cut_once(&mut self, reason: &str) {
+    /// text, no window content, no provider detail. The line also says that the
+    /// window was forwarded, so the "forwarded uninspected" one does not repeat it.
+    fn log_dry_run_would_cut_once(&mut self, reason: &'static str) {
         if self.dry_run_would_cut_logged {
             return;
         }
         self.dry_run_would_cut_logged = true;
+        self.first_uninspected(reason);
         warn_sampled!(
             target: "ai_semantic_firewall",
             direction = "response",
@@ -6732,6 +6873,16 @@ impl StreamInspector {
             self.log_dry_run_would_cut_once(reason);
             return self.release_uninspected(reason);
         }
+        // The client sees the same end as for a violation, so only this line
+        // tells the two apart.
+        warn_sampled!(
+            target: "ai_semantic_firewall",
+            direction = "response",
+            enforcement = "block",
+            reason,
+            cut = true,
+            "streaming inspect cut the response without a verdict"
+        );
         self.terminate()
     }
 
@@ -6762,16 +6913,35 @@ impl StreamInspector {
         segments
     }
 
+    /// Whether the pending window has no text but what an earlier one left over,
+    /// which was evaluated, or reported, with that window.
+    fn window_is_overlap(&self) -> bool {
+        if self.window.has_new_text() {
+            return false;
+        }
+        let Some(non_delta_extraction) = &self.non_delta_extraction else {
+            return true;
+        };
+        let mut segments = Vec::new();
+        extract_sse_frame_segments(
+            self.window.retained_frames(),
+            self.window.reassembler.known_texts(),
+            non_delta_extraction,
+            &mut segments,
+        );
+        segments.is_empty()
+    }
+
     /// `block` mode: inspect the ready window and decide whether to release its
-    /// held raw bytes (clean) or cut the stream (violation). No un-inspected bytes
-    /// reach the client.
+    /// held raw bytes (clean) or cut the stream (violation). What still reaches
+    /// the client uninspected is listed at [`StreamEnforcement::Block`].
     async fn act_on_window(&mut self) -> ResponseStreamAction {
         // Fail closed: a held event about to be released carries a `data:` payload
         // we could not parse (non-UTF-8 / non-JSON), which may hide content. Honor
         // on_error — reject cuts; warn/allow forward best-effort — mirroring the
         // buffered uninspectable path.
         if self.window.pending_uninspectable() && self.engine.on_error == OnErrorAction::Reject {
-            return self.terminate_unless_dry_run("uninspectable_window");
+            return self.terminate_unless_dry_run(UNINSPECTABLE_WINDOW);
         }
 
         let segments = self.window_segments();
@@ -6783,9 +6953,9 @@ impl StreamInspector {
             // over a completion nothing read, so honor on_error instead.
             if self.window.pending_unmapped_governed() {
                 return if self.engine.on_error == OnErrorAction::Reject {
-                    self.terminate_unless_dry_run("unmapped_provider_stream")
+                    self.terminate_unless_dry_run(UNMAPPED_PROVIDER_STREAM)
                 } else {
-                    self.release_uninspected("unmapped_provider_stream")
+                    self.release_uninspected(UNMAPPED_PROVIDER_STREAM)
                 };
             }
             return self.release_clean();
@@ -6795,6 +6965,9 @@ impl StreamInspector {
         // fails closed (cut), warn/allow forward best-effort. (Otherwise a
         // violation placed after the cap would bypass the block-mode contract.)
         if self.inspections_used >= self.config.max_inspections {
+            if self.window_is_overlap() && !self.window.pending_unmapped_governed() {
+                return self.release_clean();
+            }
             return if self.engine.on_error == OnErrorAction::Reject {
                 self.terminate_unless_dry_run("max_inspections_reached")
             } else {
@@ -6882,10 +7055,15 @@ impl StreamInspector {
     /// release-then-detect and must add no client-visible latency.
     fn detect_window(&mut self) {
         let segments = self.window_segments();
+        let at_cap = self.inspections_used >= self.config.max_inspections;
+        let skips_content = at_cap && !segments.is_empty() && !self.window_is_overlap();
         // Advance + drain; in detect mode `release()` returns no raw bytes (the
         // chunk was already forwarded in `on_chunk`).
         let _ = self.window.release();
-        if segments.is_empty() || self.inspections_used >= self.config.max_inspections {
+        if skips_content {
+            self.log_forward_uninspected_once("max_inspections_reached");
+        }
+        if segments.is_empty() || at_cap {
             return;
         }
         self.inspections_used += 1;
@@ -7123,10 +7301,9 @@ impl StreamInspector {
                             }
                         }
                     }
-                    if consumed >= chunk.len() && !step.progressed {
-                        break;
-                    }
-                    if step.consumed == 0 && !step.progressed && !step.window_ready {
+                    // A drained window can leave a complete event in the carry,
+                    // also when the chunk is used up.
+                    if !step.progressed && !step.window_ready {
                         break;
                     }
                 }
@@ -7148,15 +7325,18 @@ impl StreamInspector {
                 let out = chunk.clone();
                 let mut consumed = 0usize;
                 loop {
+                    let seen = self.window.held.len();
                     let step = self.window.ingest_step(&chunk[consumed..]);
                     consumed = consumed.saturating_add(step.consumed);
+                    // The event is on its way to the client, and the stream can
+                    // end before its window closes.
+                    self.log_unread_events(seen..self.window.held.len());
                     if step.window_ready {
                         self.detect_window();
                     }
-                    if consumed >= chunk.len() && !step.progressed {
-                        break;
-                    }
-                    if step.consumed == 0 && !step.progressed && !step.window_ready {
+                    // A drained window can leave a complete event in the carry,
+                    // also when the chunk is used up.
+                    if !step.progressed && !step.window_ready {
                         break;
                     }
                 }
@@ -7216,7 +7396,9 @@ impl StreamInspector {
             }
             StreamEnforcement::Detect => {
                 loop {
+                    let seen = self.window.held.len();
                     let step = self.window.finish_step();
+                    self.log_unread_events(seen..self.window.held.len());
                     if step.window_ready {
                         self.detect_window();
                     }
@@ -8250,7 +8432,8 @@ fn extract_gemini_system_instruction(
     }
 }
 
-/// Google Gemini / Vertex response candidates: `candidates[].content.parts[].text`.
+/// Google Gemini / Vertex response candidates: `candidates[].content.parts[].text`,
+/// and in the same parts the code that Gemini ran and what it returned.
 fn extract_gemini_candidates(
     json: &Value,
     direction: Direction,
@@ -8264,23 +8447,30 @@ fn extract_gemini_candidates(
         let Some(content) = candidate.get("content") else {
             continue;
         };
+        let parts = content.get("parts");
+        let role = Some("assistant");
+        let base_path = prefixed_json_path(
+            prefix,
+            format!("$.candidates[{candidate_index}].content.parts"),
+        );
         extract_parts_text(
-            content.get("parts"),
+            parts,
             direction,
             SegmentKind::AssistantMessage,
-            Some("assistant"),
-            &prefixed_json_path(
-                prefix,
-                format!("$.candidates[{candidate_index}].content.parts"),
-            ),
+            role,
+            &base_path,
             segments,
         );
+        for (part_index, part) in one_or_many(parts).iter().enumerate() {
+            let part_path = || format!("{base_path}[{part_index}]");
+            extract_tool_output(part, direction, role, &part_path, segments);
+        }
     }
 }
 
 /// Google Gemini / Vertex `candidates[].content.parts[].functionCall.<field>`.
 ///
-/// Bounded exactly like [`extract_gemini_candidates`]: one level, this part's
+/// Bounded exactly like [`extract_parts_text`]: one level, this part's
 /// own `functionCall` object, no recursion. `args` is a JSON object, which
 /// [`extract_text_value`] serializes compactly — the same form the streaming
 /// reassembler accumulates, so a buffered and a streamed call are inspected as
@@ -8297,13 +8487,11 @@ fn extract_gemini_function_calls(
         return;
     };
     for (candidate_index, candidate) in candidates.iter().enumerate() {
-        let Some(parts) = candidate
-            .get("content")
-            .and_then(|content| content.get("parts"))
-            .and_then(Value::as_array)
-        else {
-            continue;
-        };
+        let parts = one_or_many(
+            candidate
+                .get("content")
+                .and_then(|content| content.get("parts")),
+        );
         for (part_index, part) in parts.iter().enumerate() {
             let Some(call) = part.get("functionCall") else {
                 continue;
@@ -8397,12 +8585,12 @@ fn extract_parts_text(
 /// Push the text of each block in a provider content-block array — Anthropic
 /// Messages `content[]` and Bedrock Converse `output.message.content[]`.
 ///
-/// A block contributes its own `text`; a Converse `toolResult` block and an
-/// Anthropic `type: "tool_result"` block contribute their `content[]` text as
-/// [`SegmentKind::ToolResult`], and a Converse `guardContent` block its guarded
-/// text. Bounded the same way as [`extract_parts_text`]: one level, no
-/// recursion. Blocks with none of those (`tool_use`, `image`, `reasoning`) are
-/// skipped.
+/// A block contributes its own `text`, and a Converse `guardContent` block its
+/// guarded text. A Converse `toolResult` block and an Anthropic block whose
+/// `type` ends in `tool_result`, which includes the results of the tools that
+/// Anthropic runs, contribute what the tool returned (see
+/// [`extract_tool_output`]). Blocks with none of those (`tool_use`, `image`,
+/// `reasoning`) are skipped.
 fn extract_content_block_text(
     blocks: Option<&Value>,
     direction: Direction,
@@ -8428,16 +8616,6 @@ fn extract_content_block_text(
                 text,
                 segments,
             );
-        } else if block.get("toolResult").is_some()
-            || block.get("type").and_then(Value::as_str) == Some("tool_result")
-        {
-            extract_context_block(
-                block,
-                direction,
-                role,
-                Some(block_path().as_str()),
-                segments,
-            );
         } else if let Some(guard_content) = block.get("guardContent") {
             extract_guard_content_text(
                 guard_content,
@@ -8448,6 +8626,8 @@ fn extract_content_block_text(
                 segments,
             );
         }
+        // Read beside the members above: another member must not hide a result.
+        extract_tool_output(block, direction, role, &block_path, segments);
     }
 }
 
@@ -9318,6 +9498,28 @@ fn extract_context_block(
             segments,
         );
     })
+}
+
+/// Push what a tool that the provider ran returned in one block or part of a
+/// response (see [`visit_tool_output`]). `base_path` is called only for a block
+/// that holds such text.
+fn extract_tool_output(
+    block: &Value,
+    direction: Direction,
+    role: Option<&str>,
+    base_path: &dyn Fn() -> String,
+    segments: &mut Vec<TextSegment>,
+) {
+    visit_tool_output(block, &mut |kind, path, value| {
+        push_segment(
+            direction,
+            context_segment_kind(kind),
+            role.map(str::to_string),
+            Some(format!("{}{path}", base_path())),
+            &value.text(),
+            segments,
+        );
+    });
 }
 
 fn context_segment_kind(kind: ContextKind) -> SegmentKind {

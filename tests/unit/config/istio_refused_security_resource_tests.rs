@@ -20,8 +20,8 @@ use ferrum_edge::config_sources::k8s::{
 };
 use ferrum_edge::identity::spiffe::TrustDomain;
 use ferrum_edge::modes::mesh::config::{
-    MeshConfig, MeshPolicy, MtlsMode, OutboundTrafficPolicy, PolicyAction, PolicyScope,
-    PolicyTargetAttachment,
+    MeshConfig, MeshDestinationRule, MeshPolicy, MtlsMode, OutboundTrafficPolicy, PolicyAction,
+    PolicyScope, PolicyTargetAttachment,
 };
 use ferrum_edge::modes::mesh::policy::{
     MeshAuthzDecision, MeshAuthzProtocol, MeshAuthzRequest, evaluate_mesh_authorization_policies,
@@ -604,6 +604,118 @@ fn refused_sidecar_ingress_declares_no_inbound_listeners_and_keeps_valid_egress(
         .map(|entry| entry.name.as_str())
         .collect();
     assert_eq!(admitted, vec!["allowed"]);
+}
+
+// ── DestinationRule and ServiceEntry ───────────────────────────────────────
+
+fn destination_rule(name: &str, spec: Value) -> K8sObject {
+    object(
+        "networking.istio.io/v1",
+        "DestinationRule",
+        "default",
+        name,
+        spec,
+    )
+}
+
+/// The rules published for `objects`, with the names of the refused resources.
+fn published_rules(objects: &[K8sObject]) -> (Vec<MeshDestinationRule>, Vec<String>) {
+    let (translation, refused_names) = translate(objects);
+    let rules = translation
+        .config
+        .mesh
+        .map(|mesh| mesh.destination_rules)
+        .unwrap_or_default();
+    (rules, refused_names)
+}
+
+/// A refused rule that originates no TLS closes nothing, so it is left out like
+/// a rule that is refused for another reason. A valid rule stays.
+#[test]
+fn refused_destination_rule_without_client_tls_is_left_out() {
+    let host = "api.default.svc.cluster.local";
+    let refused = [
+        (
+            "empty-selector",
+            json!({"host": host, "workloadSelector": {}}),
+        ),
+        (
+            "other-reason",
+            json!({"host": host, "trafficPolicy": {"tls": {"mode": "MUTUAL"}}}),
+        ),
+        (
+            "plaintext-selector",
+            json!({
+                "host": host,
+                "workloadSelector": {"matchLabels": {"app": "canary-client"}},
+                "trafficPolicy": {
+                    "connectionPool": {"tcp": {"connectTimeout": "1s"}},
+                    "tls": {"mode": "DISABLE", "credentialName": "api-ca"}
+                }
+            }),
+        ),
+    ];
+    let mut objects = vec![destination_rule(
+        "for-everyone",
+        json!({
+            "host": host,
+            "trafficPolicy": {"connectionPool": {"tcp": {"connectTimeout": "5s"}}}
+        }),
+    )];
+    for (name, spec) in &refused {
+        objects.push(destination_rule(name, spec.clone()));
+    }
+    let (rules, refused_names) = published_rules(&objects);
+    assert_eq!(refused_names, refused.map(|(name, _)| name.to_string()));
+    let names: Vec<&str> = rules.iter().map(|rule| rule.name.as_str()).collect();
+    assert_eq!(names, vec!["for-everyone"]);
+}
+
+/// The published stand-in keeps the rule's own visibility.
+#[test]
+fn refused_destination_rule_keeps_its_export_to() {
+    let (rules, _) = published_rules(&[destination_rule(
+        "local-only",
+        json!({
+            "host": "partner.example.com",
+            "exportTo": ["."],
+            "trafficPolicy": {"tls": {"mode": "SIMPLE", "credentialName": "partner-ca"}}
+        }),
+    )]);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].host, "partner.example.com");
+    assert_eq!(rules[0].export_to, vec![".".to_string()]);
+}
+
+/// `subjectAltNames` limits which certificates the servers may present, and
+/// nothing enforces it on a ServiceEntry, so the entry is refused. An empty
+/// list limits nothing.
+#[test]
+fn service_entry_with_subject_alt_names_is_refused() {
+    let with_names = |name: &str, names: Value| {
+        let mut entry = service_entry(name, &format!("{name}.example.com"));
+        entry.spec["subjectAltNames"] = names;
+        entry
+    };
+    let objects = [
+        with_names("pinned", json!(["spiffe://partner.example.com/ns/a/sa/b"])),
+        with_names("unpinned", json!([])),
+    ];
+    let (translation, skipped) = translate_k8s_objects_collecting_skips(&objects, options())
+        .expect("translation completes with the refused entry skipped");
+    let errors: Vec<String> = skipped.values().map(ToString::to_string).collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("spec.subjectAltNames is not supported")
+            && !errors[0].contains("spiffe://"),
+        "{errors:?}"
+    );
+    let names: Vec<&str> = mesh(&translation)
+        .service_entries
+        .iter()
+        .map(|entry| entry.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["unpinned"]);
 }
 
 // ── Scope: markers reach only the workloads they select ────────────────────

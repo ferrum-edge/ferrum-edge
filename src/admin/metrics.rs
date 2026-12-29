@@ -76,8 +76,9 @@ pub struct AdminMetricsPoolConnections {
     pub total_connections: usize,
 }
 
-/// Circuit breaker entry. Direct-backend proxies omit `target`; upstream
-/// per-target breakers include `target` as `host:port`.
+/// Circuit breaker entry. `target` (`host:port`) is the upstream target, or the
+/// dispatched backend of a direct-backend HTTP-family proxy. A breaker created
+/// for a direct-backend stream proxy omits it.
 ///
 /// Runtime cache keys are namespace-qualified (`namespace|proxy_id` or
 /// `namespace|proxy_id::host:port`). Authenticated admin output keeps the
@@ -87,7 +88,7 @@ pub struct AdminMetricsPoolConnections {
 pub struct AdminMetricsCircuitBreaker {
     pub namespace: String,
     pub proxy_id: String,
-    /// Upstream target `host:port`. Absent for direct-backend (per-proxy) breakers.
+    /// `host:port` this breaker is scoped to. Absent for a per-proxy breaker.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub state: String,
@@ -224,7 +225,8 @@ impl AdminMetricsTcpConnectionThrottle {
 }
 
 impl AdminMetricsCircuitBreaker {
-    /// Direct-backend breaker keyed only by `(namespace, proxy_id)` (no upstream target).
+    /// Per-proxy breaker of a direct-backend stream proxy, keyed only by
+    /// `(namespace, proxy_id)`.
     pub fn direct_backend(
         namespace: impl Into<String>,
         proxy_id: impl Into<String>,
@@ -242,7 +244,8 @@ impl AdminMetricsCircuitBreaker {
         }
     }
 
-    /// Per-target breaker for an upstream member (`namespace|proxy_id::host:port` at runtime).
+    /// Breaker of an upstream target or of a direct HTTP-family backend
+    /// (`namespace|proxy_id::host:port` at runtime).
     pub fn upstream_target(
         namespace: impl Into<String>,
         proxy_id: impl Into<String>,

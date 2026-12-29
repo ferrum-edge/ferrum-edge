@@ -781,6 +781,63 @@ async fn hbone_backend_connect_failure_ejects_the_target_by_passive_health() {
     conn_task.abort();
 }
 
+/// A CONNECT on a proxy bound to an upstream dials only that upstream's
+/// targets. With none to select it is refused like an ordinary HTTP request:
+/// `503`, no dial to the proxy's own `backend_host`, no breaker entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn hbone_connect_with_an_empty_upstream_is_refused_without_dialing() {
+    let certs = generate_hbone_mtls_certs("spiffe://cluster.local/ns/default/sa/client");
+    // A live listener at the proxy's own address, so a dial would succeed.
+    let (backend_addr, mut hit_rx, backend) =
+        start_counting_tcp_backend(IpAddr::V4(Ipv4Addr::LOCALHOST)).await;
+    let mut proxy = create_mesh_proxy(backend_addr.port());
+    proxy.upstream_id = Some("mesh-hbone-empty".to_string());
+    proxy.circuit_breaker = Some(CircuitBreakerConfig::default());
+    let spiffe_plugin = spiffe_identity_plugin_config(&proxy.id);
+    proxy.plugins.push(PluginAssociation {
+        plugin_config_id: spiffe_plugin.id.clone(),
+    });
+    let state = create_mesh_proxy_state_with_upstreams(
+        proxy,
+        vec![],
+        vec![spiffe_plugin],
+        mesh_env_config(),
+        vec![upstream_without_targets("mesh-hbone-empty")],
+    );
+    let breakers = Arc::clone(&state.circuit_breaker_cache);
+    let (gateway_addr, shutdown_tx) = start_gateway_mtls(state, hbone_server_config(&certs)).await;
+    let (mut sender, conn_task) =
+        connect_hbone_h2_mtls(gateway_addr, hbone_client_config(&certs)).await;
+
+    let request = Request::builder()
+        .method(Method::CONNECT)
+        .uri("orders.default.svc.cluster.local:8080")
+        .body(())
+        .expect("connect request");
+    let (status, text) = connect_status_and_body(&mut sender, request).await;
+    let hits = observe_backend_hits(&mut hit_rx, std::time::Duration::from_millis(500)).await;
+
+    shutdown_tx.send(true).expect("shutdown gateway");
+    backend.abort();
+    conn_task.abort();
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={text}");
+    assert!(
+        text.contains("no upstream target available"),
+        "the 503 must be the no-target refusal, not an open breaker. body={text}"
+    );
+    assert_eq!(
+        hits,
+        Some(0),
+        "the proxy's own backend_host must never be dialed while upstream_id is set"
+    );
+    assert!(
+        breakers.is_empty(),
+        "the refusal comes before the breaker, so it must create no entry: {:?}",
+        breakers.snapshot()
+    );
+}
+
 /// Security regression (mesh audit finding #2): a bare HTTP/2 CONNECT with no
 /// authenticated mesh peer must NOT be relayed as a transparent HBONE tunnel.
 /// Here the gateway listens in plaintext (no mTLS), so `ctx.peer_spiffe_id` is
@@ -5555,6 +5612,19 @@ fn global_mesh_route_dispatch_to(host: &str, port: u16) -> PluginConfig {
     }
 }
 
+/// [`global_mesh_route_dispatch_to`] with an upstream as the destination.
+fn global_mesh_route_dispatch_to_upstream(upstream_id: &str) -> PluginConfig {
+    let mut plugin = global_mesh_route_dispatch_to("unused.invalid", 1);
+    plugin.config["rules"][0]["destination"] = json!({ "upstream_id": upstream_id });
+    plugin
+}
+
+/// An upstream with nothing to select, the state a service-discovery upstream
+/// is in while its registry returns no endpoint.
+fn upstream_without_targets(id: &str) -> Upstream {
+    serde_json::from_value(json!({ "id": id, "targets": [] })).expect("upstream")
+}
+
 /// Sidecar-shaped: CONNECT names loopback B, which #4315 admits only when this
 /// terminator shares the destination pod netns. C is a non-loopback third
 /// workload this terminator does not own, so the handler re-check refuses it
@@ -5769,6 +5839,7 @@ fn inbound_relay_service_waypoint_unknown_waypoint_for_from_gateway_config_termi
 fn create_post_plugin_third_workload_state(
     mesh: MeshConfig,
     route_override: PluginConfig,
+    upstreams: Vec<Upstream>,
 ) -> ProxyState {
     let spiffe_plugin = spiffe_identity_global_plugin_config();
     let config = GatewayConfig {
@@ -5781,7 +5852,7 @@ fn create_post_plugin_third_workload_state(
         proxies: vec![create_mesh_proxy(1)],
         consumers: vec![],
         plugin_configs: vec![spiffe_plugin, route_override],
-        upstreams: vec![],
+        upstreams,
         loaded_at: UtcTimestamp::now(),
         known_namespaces: Vec::new(),
         frontend_tls_cert_path: None,
@@ -5953,6 +6024,7 @@ async fn drive_post_plugin_third_workload_refusal(flavor: PostPluginConnectFlavo
     let state = create_post_plugin_third_workload_state(
         mesh,
         global_mesh_route_dispatch_to(&c_ip.to_string(), c_port),
+        vec![],
     );
     let (gateway_addr, shutdown_tx) =
         start_egress_udp_gateway(state, hbone_server_config(&certs)).await;
@@ -6039,4 +6111,77 @@ async fn inbound_hbone_relay_refuses_post_plugin_third_workload_byte_stream() {
 #[tokio::test(flavor = "multi_thread")]
 async fn inbound_hbone_relay_refuses_post_plugin_third_workload_datagram() {
     drive_post_plugin_third_workload_refusal(PostPluginConnectFlavor::Datagram).await;
+}
+
+/// A route override can bind the synthesized relay to an upstream. When that
+/// upstream has no target, neither relay may fall back to the address the
+/// CONNECT named, although the guard admits it.
+async fn drive_empty_upstream_override_refusal(flavor: PostPluginConnectFlavor) {
+    let certs = generate_hbone_mtls_certs("spiffe://cluster.local/ns/default/sa/client");
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let (b_addr, mut hit_rx, backend) = match flavor {
+        PostPluginConnectFlavor::ByteStream => start_counting_tcp_backend(loopback).await,
+        PostPluginConnectFlavor::Datagram => start_counting_udp_backend(loopback).await,
+    };
+    let mesh = post_plugin_refusal_mesh(b_addr.port(), ip("192.0.2.10"), 9);
+    assert_eq!(
+        mesh.inbound_relay_destination_decision("127.0.0.1", b_addr.port(), Some(loopback)),
+        Ok(()),
+        "the guard must admit B's own authority, or a refusal proves nothing about the upstream"
+    );
+    let state = create_post_plugin_third_workload_state(
+        mesh,
+        global_mesh_route_dispatch_to_upstream("relay-empty"),
+        vec![upstream_without_targets("relay-empty")],
+    );
+    let (gateway_addr, shutdown_tx) =
+        start_egress_udp_gateway(state, hbone_server_config(&certs)).await;
+    let (mut sender, conn_task) =
+        connect_hbone_h2_mtls(gateway_addr, hbone_client_config(&certs)).await;
+
+    let authority = format!("127.0.0.1:{}", b_addr.port());
+    let request = match flavor {
+        PostPluginConnectFlavor::ByteStream => Request::builder()
+            .method(Method::CONNECT)
+            .uri(&authority)
+            .body(())
+            .expect("byte-stream CONNECT"),
+        PostPluginConnectFlavor::Datagram => udp_connect_request(&authority),
+    };
+    let (response_fut, mut request_body) =
+        sender.send_request(request, false).expect("send CONNECT");
+    // A relay that was established would deliver this to B.
+    let payload = match flavor {
+        PostPluginConnectFlavor::ByteStream => Bytes::from_static(b"must-not-be-relayed"),
+        PostPluginConnectFlavor::Datagram => frame_datagram(b"must-not-be-relayed"),
+    };
+    let _ = request_body.send_data(payload, false);
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), response_fut)
+        .await
+        .expect("CONNECT response")
+        .expect("CONNECT response");
+    let status = resp.status();
+    let text = refusal_body_text(resp.into_body()).await;
+    let hits = observe_backend_hits(&mut hit_rx, std::time::Duration::from_secs(1)).await;
+
+    shutdown_tx.send(true).expect("shutdown gateway");
+    backend.abort();
+    conn_task.abort();
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "body={text}");
+    assert!(
+        text.contains("no upstream target available"),
+        "the 503 must be the no-target refusal. body={text}"
+    );
+    assert_eq!(hits, Some(0), "B must see no accept and no datagram");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_hbone_relay_refuses_an_empty_upstream_override_byte_stream() {
+    drive_empty_upstream_override_refusal(PostPluginConnectFlavor::ByteStream).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inbound_hbone_relay_refuses_an_empty_upstream_override_datagram() {
+    drive_empty_upstream_override_refusal(PostPluginConnectFlavor::Datagram).await;
 }

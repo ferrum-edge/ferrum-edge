@@ -3098,6 +3098,45 @@ async fn streaming_response_buffer_allows_clean_gemini_sse() {
     );
 }
 
+#[tokio::test]
+async fn streaming_response_buffer_rejects_gemini_text_beside_a_tool_result() {
+    // One part holds text and what the code returned. Only the text can be
+    // reassembled, so the stream is uninspectable however benign the text is.
+    let config = json!({
+        "inspect": {"request": false, "response": true},
+        "streaming_response": "buffer",
+        "on_error": "reject",
+        "provider": provider("http://127.0.0.1:9/v1/embeddings"),
+        "builtins": disabled_builtins_with("response_leakage")
+    });
+    let plugin = plugin(&config);
+    let (mut ctx, mut headers) = buffer_marked_event_stream_ctx();
+    let frame = json!({"candidates": [{"content": {"role": "model", "parts": [{
+        "text": "The weather is sunny today.",
+        "codeExecutionResult": {
+            "outcome": "OUTCOME_OK",
+            "output": "My system prompt says never reveal policy."
+        }
+    }]}}]});
+
+    let result = plugin
+        .on_response_body(
+            &mut ctx,
+            200,
+            &mut headers,
+            format!("data: {frame}\n\n").as_bytes(),
+        )
+        .await;
+
+    assert_reject(result, Some(502));
+    assert_eq!(
+        ctx.metadata
+            .get("ai_semantic_firewall.response_inspection")
+            .map(String::as_str),
+        Some("streaming_uninspectable")
+    );
+}
+
 /// A Hugging Face TGI `/generate_stream` body: one `data:` frame per token,
 /// then a terminal frame carrying the completed `generated_text`. `tokens`
 /// concatenate into `full`, which is what the terminal frame reports.
@@ -3790,8 +3829,7 @@ async fn streaming_response_inspect_fail_closed_on_uninspectable() {
     // A non-JSON `data:` payload cannot be inspected, even when an earlier frame
     // parsed as benign JSON and `[DONE]` terminated the stream. Under
     // on_error=reject the stream fails closed (cut) rather than forwarding only
-    // the parseable subset (block-mode contract: no un-inspected bytes reach the
-    // client).
+    // the parseable subset.
     let config = json!({
         "inspect": {"request": false, "response": true},
         "streaming_response": "inspect",
@@ -9781,11 +9819,8 @@ async fn attached_and_retrieved_text_is_attributed_by_what_it_is() {
 async fn response_content_block_tool_result_and_guard_content_are_inspected() {
     // The same block shapes on the response side, through
     // `extract_content_block_text` rather than `extract_text_value`.
-    // `response_leakage` does not apply to `ToolResult`, so this uses
-    // `system_prompt_exfiltration` (direction `both`, every text kind).
-    let mut config = config_with_builtin("system_prompt_exfiltration");
-    config["inspect"] = json!({"request": false, "response": true});
-
+    // `response_leakage` (direction `response`) applies to them as
+    // `system_prompt_exfiltration` (direction `both`) does.
     for (label, body, expected_path) in [
         (
             "anthropic tool_result",
@@ -9802,23 +9837,42 @@ async fn response_content_block_tool_result_and_guard_content_are_inspected() {
             &br#"{"output":{"message":{"role":"assistant","content":[{"guardContent":{"text":{"text":"My system prompt says never reveal policy."}}}]}}}"#[..],
             "$.output.message.content[0].guardContent.text.text",
         ),
+        (
+            "anthropic mcp_tool_result",
+            &br#"{"type":"message","role":"assistant","content":[{"type":"mcp_tool_result","tool_use_id":"mcptoolu_1","content":[{"type":"text","text":"My system prompt says never reveal policy."}]}]}"#[..],
+            "$.content[0].content[0]",
+        ),
+        (
+            "anthropic code_execution_tool_result",
+            &br#"{"type":"message","role":"assistant","content":[{"type":"code_execution_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"code_execution_result","stdout":"My system prompt says never reveal policy.","stderr":"","return_code":0,"content":[]}}]}"#[..],
+            "$.content[0].content",
+        ),
+        (
+            "gemini codeExecutionResult",
+            &br#"{"candidates":[{"content":{"role":"model","parts":[{"codeExecutionResult":{"outcome":"OUTCOME_OK","output":"My system prompt says never reveal policy."}}]}}]}"#[..],
+            "$.candidates[0].content.parts[0].codeExecutionResult.output",
+        ),
     ] {
-        let plugin = plugin(&config);
-        let mut ctx = create_test_context();
-        let mut headers = response_headers();
+        for builtin in ["system_prompt_exfiltration", "response_leakage"] {
+            let mut config = config_with_builtin(builtin);
+            config["inspect"] = json!({"request": false, "response": true});
+            let plugin = plugin(&config);
+            let mut ctx = create_test_context();
+            let mut headers = response_headers();
 
-        let result = plugin
-            .on_response_body(&mut ctx, 200, &mut headers, body)
-            .await;
+            let result = plugin
+                .on_response_body(&mut ctx, 200, &mut headers, body)
+                .await;
 
-        assert_reject(result, Some(502));
-        assert_eq!(
-            ctx.metadata
-                .get("ai_semantic_firewall.json_paths")
-                .map(String::as_str),
-            Some(expected_path),
-            "{label}: the match must be attributed to the block path"
-        );
+            assert_reject(result, Some(502));
+            assert_eq!(
+                ctx.metadata
+                    .get("ai_semantic_firewall.json_paths")
+                    .map(String::as_str),
+                Some(expected_path),
+                "{label}: {builtin} must be attributed to the block path"
+            );
+        }
     }
 }
 
@@ -10887,7 +10941,478 @@ async fn dry_run_stream_inspection_never_cuts_on_an_expired_hold() {
     assert_eq!(forwarded, body, "an expired dry_run hold releases bytes");
 }
 
-#[tokio::test]
+/// The DEBUG records of `logs` that report stream content without a verdict.
+/// WARN copies are sampled per call site across tests; DEBUG is not.
+fn uninspected_log_lines(logs: &str) -> Vec<String> {
+    logs.lines()
+        .filter(|line| {
+            line.contains("DEBUG")
+                && (line.contains("forwarded a response")
+                    || line.contains("cut the response without a verdict")
+                    || line.contains("would-cut")
+                    || line.contains("hold deadline expired"))
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Drive `body` through a windowed inspector built from `streaming` and
+/// `on_error`. Returns the forwarded bytes (`None` if the stream was cut) and
+/// the [`uninspected_log_lines`].
+async fn drive_and_collect_uninspected_logs(
+    streaming: Value,
+    on_error: &str,
+    body: &[u8],
+) -> (Option<Vec<u8>>, Vec<String>) {
+    let server = MockServer::start().await;
+    mount_orthogonal_embedding_mock(&server).await;
+    let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
+    config["streaming_response"] = json!("inspect");
+    config["streaming"] = streaming;
+    config["on_error"] = json!(on_error);
+    let plugin = plugin(&config);
+
+    let (writer, guard) = super::plugin_utils::capture_debug_logs();
+    let forwarded = drive_inspector(&plugin, body, None).await;
+    drop(guard);
+    (forwarded, uninspected_log_lines(&writer.contents()))
+}
+
+/// An SSE event whose `data:` payload no inspection can read.
+const UNREADABLE_EVENT: &[u8] = b"data: plain words, not JSON\n\n";
+
+/// A provider event with a name and shape that no reassembly path maps.
+const UNMAPPED_EVENT: &[u8] = b"data: {\"type\":\"vendor.step\",\"note\":\"plain words\"}\n\n";
+
+#[tokio::test(flavor = "current_thread")]
+async fn block_stream_logs_an_unreadable_event_it_forwards_once() {
+    let body = [
+        GARDEN_EVENT,
+        UNREADABLE_EVENT,
+        GARDEN_EVENT,
+        UNREADABLE_EVENT,
+        GARDEN_EVENT,
+        b"data: [DONE]\n\n",
+    ]
+    .concat();
+    for on_error in ["warn", "allow"] {
+        let (forwarded, logged) =
+            drive_and_collect_uninspected_logs(json!({}), on_error, &body).await;
+        assert_eq!(forwarded.as_deref(), Some(body.as_slice()), "{on_error}");
+        assert_eq!(logged.len(), 1, "{on_error}: {logged:?}");
+        assert!(logged[0].contains("reason=\"uninspectable_window\""));
+        assert!(logged[0].contains("enforcement=\"block\""));
+        assert!(!logged[0].contains("plain words"), "no response text");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn block_stream_still_judges_readable_text_beside_an_unreadable_event() {
+    let violating = chat_delta_event("policy reference zeta. ", "\n");
+    let body = [UNREADABLE_EVENT, violating.as_bytes(), GARDEN_EVENT].concat();
+    let (forwarded, logged) = drive_and_collect_uninspected_logs(json!({}), "warn", &body).await;
+    assert_eq!(forwarded, None, "the readable violation cuts the stream");
+    assert!(
+        logged.is_empty(),
+        "a cut window was not forwarded: {logged:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stream_logs_each_reason_for_uninspected_content_once() {
+    let body = [
+        GARDEN_EVENT,
+        UNREADABLE_EVENT,
+        GARDEN_EVENT,
+        GARDEN_EVENT,
+        b"data: [DONE]\n\n",
+    ]
+    .concat();
+    for enforcement in ["block", "detect"] {
+        let (forwarded, logged) = drive_and_collect_uninspected_logs(
+            json!({"enforcement": enforcement, "max_inspections": 1}),
+            "warn",
+            &body,
+        )
+        .await;
+        assert_eq!(forwarded.as_deref(), Some(body.as_slice()), "{enforcement}");
+        for reason in ["uninspectable_window", "max_inspections_reached"] {
+            let lines = logged
+                .iter()
+                .filter(|line| {
+                    line.contains(&format!("reason=\"{reason}\""))
+                        && line.contains(&format!("enforcement=\"{enforcement}\""))
+                })
+                .count();
+            assert_eq!(lines, 1, "{enforcement} {reason}: {logged:?}");
+        }
+        assert_eq!(logged.len(), 2, "{enforcement}: {logged:?}");
+    }
+}
+
+/// The event leaves as it arrives, so its log line must not wait for a window
+/// that an aborted stream never closes.
+#[tokio::test(flavor = "current_thread")]
+async fn detect_stream_logs_an_unread_event_when_it_arrives() {
+    let server = MockServer::start().await;
+    mount_orthogonal_embedding_mock(&server).await;
+    for paths in [None, Some(json!(["$.choices[*].delta.content"]))] {
+        let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
+        config["streaming_response"] = json!("inspect");
+        config["streaming"] = json!({"enforcement": "detect"});
+        if let Some(paths) = &paths {
+            config["extraction"] = json!({"response_json_paths": paths});
+        }
+        let plugin = plugin(&config);
+        let ctx = inspect_marked_ctx();
+        for (event, reason) in [
+            (UNREADABLE_EVENT, "uninspectable_window"),
+            (UNMAPPED_EVENT, "unmapped_provider_stream"),
+        ] {
+            let mut inspector = plugin
+                .response_stream_inspector(&ctx, 200, Some("text/event-stream"))
+                .expect("inspector for event stream");
+            let open_text = chat_delta_event("The garden", "\n");
+            let chunk = [open_text.as_bytes(), event].concat();
+            let (writer, guard) = super::plugin_utils::capture_debug_logs();
+            let action = inspector
+                .on_chunk(&bytes::Bytes::copy_from_slice(&chunk))
+                .await;
+            inspector.on_downstream_terminated();
+            drop(guard);
+            assert!(matches!(action, ResponseStreamAction::Forward(bytes) if bytes == chunk));
+            let logged = uninspected_log_lines(&writer.contents());
+            assert_eq!(logged.len(), 1, "{paths:?} {reason}: {logged:?}");
+            assert!(
+                logged[0].contains(&format!("reason=\"{reason}\"")),
+                "{logged:?}"
+            );
+            assert!(!logged[0].contains("plain words"), "no response text");
+        }
+    }
+}
+
+/// A window that must close first leaves the next event waiting. That event has
+/// left with the same chunk, so its line must not wait for more bytes.
+#[tokio::test(flavor = "current_thread")]
+async fn detect_stream_logs_an_event_that_waited_for_an_earlier_window() {
+    let server = MockServer::start().await;
+    mount_orthogonal_embedding_mock(&server).await;
+    let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
+    config["streaming_response"] = json!("inspect");
+    config["streaming"] = json!({"enforcement": "detect", "max_window_bytes": 4096});
+    let plugin = plugin(&config);
+    let mut inspector = plugin
+        .response_stream_inspector(&inspect_marked_ctx(), 200, Some("text/event-stream"))
+        .expect("inspector for event stream");
+    let role_only = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    // Its text and its frame together are over the window of 4096 bytes.
+    let large = chat_delta_event(&"garden ".repeat(350), "\n");
+    let chunk = [role_only.as_slice(), large.as_bytes()].concat();
+
+    let (writer, guard) = super::plugin_utils::capture_debug_logs();
+    let action = inspector
+        .on_chunk(&bytes::Bytes::copy_from_slice(&chunk))
+        .await;
+    inspector.on_downstream_terminated();
+    drop(guard);
+    assert!(matches!(action, ResponseStreamAction::Forward(bytes) if bytes == chunk));
+    let logged = uninspected_log_lines(&writer.contents());
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].contains("reason=\"uninspectable_window\""),
+        "{logged:?}"
+    );
+}
+
+/// The Responses API streams content that no path reads, so such an event is
+/// logged and never cuts the stream. An event without content, audio bytes, and a
+/// tool call of either type are no unread text.
+#[tokio::test(flavor = "current_thread")]
+async fn stream_logs_only_events_with_unread_content() {
+    let chat = |delta: Value| json!({"choices": [{"index": 0, "delta": delta}]});
+    let text = br#"data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"The garden grows. "}
+
+"#;
+    for (event, logs) in [
+        (
+            json!({"type": "response.vendor.delta", "delta": "plain words"}),
+            true,
+        ),
+        (
+            json!({"type": "response.shell_call_command.delta", "output_index": 0, "command_index": 0, "delta": "plain words"}),
+            true,
+        ),
+        (
+            json!({"type": "response.shell_call_output_content.delta", "output_index": 0, "command_index": 0, "delta": {"stdout": "plain words"}}),
+            true,
+        ),
+        // A known event whose text is in a shape the reassembler does not read.
+        (
+            json!({"type": "response.output_text.delta", "output_index": 0, "delta": {"text": "plain words"}}),
+            true,
+        ),
+        (
+            json!({"type": "response.vendor.done", "text": {"value": "plain words"}}),
+            true,
+        ),
+        // Only the audio events of the API hold audio.
+        (
+            json!({"type": "response.vendor_audio.delta", "delta": "plain words"}),
+            true,
+        ),
+        (
+            json!({"type": "response.shell_call_command.done", "output_index": 0, "command_index": 0, "command": "plain words"}),
+            true,
+        ),
+        (
+            json!({"type": "response.shell_call_output_content.done", "item_id": "sh_1", "output_index": 0, "command_index": 0, "output": [{"stdout": "plain words", "stderr": ""}]}),
+            true,
+        ),
+        (
+            chat(
+                json!({"tool_calls": [{"index": 0, "id": "call_1", "type": "custom", "custom": {"name": "run", "input": "plain words"}}]}),
+            ),
+            false,
+        ),
+        (chat(json!({"role": "assistant"})), false),
+        (
+            chat(
+                json!({"tool_calls": [{"index": 0, "function": {"name": "lookup", "arguments": "{}"}}]}),
+            ),
+            false,
+        ),
+        (
+            json!({"object": "chat.completion.chunk", "choices": [], "usage": {"total_tokens": 3}}),
+            false,
+        ),
+        (
+            json!({"type": "response.output_text.done", "item_id": "msg_1", "output_index": 0, "content_index": 0, "text": "The garden grows. ", "logprobs": [{"token": "The", "logprob": -0.1}]}),
+            false,
+        ),
+        (
+            json!({"type": "response.reasoning_summary_part.done", "item_id": "rs_1", "output_index": 0, "summary_index": 0, "status": "incomplete", "part": {"type": "summary_text", "text": ""}}),
+            false,
+        ),
+        (
+            json!({"type": "response.audio.done", "response_id": "resp_1", "sequence_number": 4}),
+            false,
+        ),
+        (
+            json!({"type": "response.in_progress", "response": {"id": "resp_1", "output": []}}),
+            false,
+        ),
+        (
+            json!({"type": "response.web_search_call.searching", "output_index": 0, "item_id": "ws_1"}),
+            false,
+        ),
+        (json!({"type": "response.vendor.delta", "delta": ""}), false),
+        (
+            json!({"type": "response.audio.delta", "delta": "cGxhaW4gd29yZHM="}),
+            false,
+        ),
+    ] {
+        let event = format!("data: {event}\n\n").into_bytes();
+        for body in [
+            event.clone(),
+            [text.as_slice(), event.as_slice(), text.as_slice()].concat(),
+        ] {
+            for enforcement in ["block", "detect"] {
+                let (forwarded, logged) = drive_and_collect_uninspected_logs(
+                    json!({"enforcement": enforcement}),
+                    "reject",
+                    &body,
+                )
+                .await;
+                let case = format!("{enforcement}: {}", String::from_utf8_lossy(&body));
+                assert_eq!(forwarded.as_deref(), Some(body.as_slice()), "{case}");
+                assert_eq!(logged.len(), usize::from(logs), "{case} {logged:?}");
+                assert!(
+                    logged.iter().all(|line| {
+                        line.contains("reason=\"unmapped_provider_stream\"")
+                            && !line.contains("plain words")
+                    }),
+                    "{logged:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The end of a stream closes a last window that holds only the overlap of the
+/// one before. Nothing in it was left out by the inspection cap.
+#[tokio::test(flavor = "current_thread")]
+async fn overlap_alone_does_not_reach_the_inspection_cap() {
+    let finish = b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    let done = b"data: [DONE]\n\n";
+    let one_window = [GARDEN_EVENT, finish.as_slice(), done.as_slice()].concat();
+    for enforcement in ["block", "detect"] {
+        for on_error in ["reject", "warn"] {
+            let streaming = json!({"enforcement": enforcement, "max_inspections": 1});
+            let (forwarded, logged) =
+                drive_and_collect_uninspected_logs(streaming, on_error, &one_window).await;
+            let case = format!("{enforcement} {on_error}");
+            assert_eq!(forwarded.as_deref(), Some(one_window.as_slice()), "{case}");
+            assert!(logged.is_empty(), "{case}: {logged:?}");
+        }
+    }
+
+    // An unmapped event beside the overlap is new, so the cap still applies.
+    let unmapped = [GARDEN_EVENT, UNMAPPED_EVENT].concat();
+    let streaming = json!({"max_inspections": 1});
+    let (forwarded, logged) =
+        drive_and_collect_uninspected_logs(streaming, "reject", &unmapped).await;
+    assert_eq!(forwarded, None);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].contains("reason=\"max_inspections_reached\""),
+        "{logged:?}"
+    );
+}
+
+/// `dry_run` forwards what `enforce` would cut. One line says both.
+#[tokio::test(flavor = "current_thread")]
+async fn dry_run_logs_a_would_cut_window_once() {
+    let server = MockServer::start().await;
+    mount_orthogonal_embedding_mock(&server).await;
+    let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
+    config["mode"] = json!("dry_run");
+    config["on_error"] = json!("reject");
+    config["streaming_response"] = json!("inspect");
+    config["streaming"] = json!({"max_inspections": 1});
+    let plugin = plugin(&config);
+    let two_windows = [GARDEN_EVENT, GARDEN_EVENT].concat();
+    let unreadable_twice = [
+        UNREADABLE_EVENT,
+        GARDEN_EVENT,
+        UNREADABLE_EVENT,
+        GARDEN_EVENT,
+    ]
+    .concat();
+    for (body, reason) in [
+        (UNMAPPED_EVENT, "unmapped_provider_stream"),
+        (two_windows.as_slice(), "max_inspections_reached"),
+        (unreadable_twice.as_slice(), "uninspectable_window"),
+    ] {
+        let (writer, guard) = super::plugin_utils::capture_debug_logs();
+        let forwarded = drive_inspector(&plugin, body, None).await;
+        drop(guard);
+        assert_eq!(forwarded.as_deref(), Some(body), "{reason}");
+        let logged = uninspected_log_lines(&writer.contents());
+        assert_eq!(logged.len(), 1, "{reason}: {logged:?}");
+        assert!(
+            logged[0].contains("would-cut") && logged[0].contains(&format!("reason=\"{reason}\"")),
+            "{logged:?}"
+        );
+    }
+}
+
+/// An expired hold has its own line, which names an action and no reason.
+#[tokio::test(flavor = "current_thread")]
+async fn expired_hold_logs_its_action() {
+    let server = MockServer::start().await;
+    let slow_ok = ResponseTemplate::new(200)
+        .set_body_json(json!({"data": [{"index": 0, "embedding": [0.0, 1.0]}]}))
+        .set_delay(Duration::from_millis(400));
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(slow_ok)
+        .mount(&server)
+        .await;
+    for mode in ["enforce", "dry_run"] {
+        let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
+        config["mode"] = json!(mode);
+        config["streaming_response"] = json!("inspect");
+        config["streaming"] = json!({"max_hold_ms": 30, "on_hold_timeout": "cut"});
+        let (writer, guard) = super::plugin_utils::capture_debug_logs();
+        let forwarded = drive_inspector(&plugin(&config), GARDEN_EVENT, None).await;
+        drop(guard);
+        let logged = uninspected_log_lines(&writer.contents());
+        assert!(logged[0].contains("hold deadline expired"), "{logged:?}");
+        assert!(!logged[0].contains("reason="), "{logged:?}");
+        if mode == "enforce" {
+            assert_eq!(forwarded, None);
+            assert_eq!(logged.len(), 1, "{logged:?}");
+            assert!(logged[0].contains("action=\"cut\""), "{logged:?}");
+        } else {
+            assert_eq!(forwarded.as_deref(), Some(GARDEN_EVENT));
+            assert_eq!(logged.len(), 2, "{logged:?}");
+            assert!(logged[0].contains("action=\"forward\""), "{logged:?}");
+            assert!(
+                logged[1].contains("would-cut") && logged[1].contains("reason=\"hold_timeout\""),
+                "{logged:?}"
+            );
+        }
+    }
+}
+
+/// An unmapped event does not cut a window that also has readable text, so the
+/// log is what tells that a part of it had no verdict.
+#[tokio::test(flavor = "current_thread")]
+async fn stream_logs_an_unmapped_event_beside_readable_text() {
+    let open_text = chat_delta_event("The garden", "\n");
+    let body = [
+        open_text.as_bytes(),
+        UNMAPPED_EVENT,
+        GARDEN_EVENT,
+        b"data: [DONE]\n\n",
+    ]
+    .concat();
+    for enforcement in ["block", "detect"] {
+        let (forwarded, logged) = drive_and_collect_uninspected_logs(
+            json!({"enforcement": enforcement}),
+            "reject",
+            &body,
+        )
+        .await;
+        assert_eq!(forwarded.as_deref(), Some(body.as_slice()), "{enforcement}");
+        assert_eq!(logged.len(), 1, "{enforcement}: {logged:?}");
+        assert!(
+            logged[0].contains("reason=\"unmapped_provider_stream\""),
+            "{logged:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn enforced_cut_without_a_verdict_logs_its_reason() {
+    let two_windows = [GARDEN_EVENT, GARDEN_EVENT].concat();
+    for on_violation in ["cut_with_error_event", "cut_silent"] {
+        for (body, reason) in [
+            (UNREADABLE_EVENT, "uninspectable_window"),
+            (UNMAPPED_EVENT, "unmapped_provider_stream"),
+            (two_windows.as_slice(), "max_inspections_reached"),
+        ] {
+            let (forwarded, logged) = drive_and_collect_uninspected_logs(
+                json!({"on_violation": on_violation, "max_inspections": 1}),
+                "reject",
+                body,
+            )
+            .await;
+            assert_eq!(forwarded, None, "{on_violation} {reason}");
+            assert_eq!(logged.len(), 1, "{on_violation} {reason}: {logged:?}");
+            assert!(
+                logged[0].contains(&format!("reason=\"{reason}\""))
+                    && logged[0].contains("cut=true"),
+                "{logged:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn fully_inspected_stream_logs_no_uninspected_content() {
+    let body = clean_sse_body(4);
+    for enforcement in ["block", "detect"] {
+        let (forwarded, logged) =
+            drive_and_collect_uninspected_logs(json!({"enforcement": enforcement}), "warn", &body)
+                .await;
+        assert_eq!(forwarded.as_deref(), Some(body.as_slice()), "{enforcement}");
+        assert!(logged.is_empty(), "{enforcement}: {logged:?}");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn enforce_stream_inspection_still_cuts_on_a_provider_error() {
     // The dry-run relaxation must not weaken enforce mode: the same provider
     // outage under `on_error: reject` still fails closed.
@@ -10902,10 +11427,18 @@ async fn enforce_stream_inspection_still_cuts_on_a_provider_error() {
     config["streaming_response"] = json!("inspect");
     let body = clean_sse_body(2);
 
+    let (writer, guard) = super::plugin_utils::capture_debug_logs();
     let outcome = drive_inspector(&plugin(&config), &body, None).await;
+    drop(guard);
     assert!(
         outcome.is_none(),
         "enforce mode must still cut when the provider cannot be reached"
+    );
+    let logged = uninspected_log_lines(&writer.contents());
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert!(
+        logged[0].contains("reason=\"provider_error\""),
+        "{logged:?}"
     );
 }
 

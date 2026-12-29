@@ -263,6 +263,19 @@ section is canonical for the detail.
   translate-time warning; only top-level `trafficPolicy.portLevelSettings` is
   honored. Express per-port policy at top level or via subset `connectionPool`
   fields.
+- **`AuthorizationPolicy` path templates (`{*}`, `{**}`)** — **Rejected**
+  (`FerrumAccepted=False` / `Invalid`). `*` is wider: it also matches `/`. See
+  [Istio Compatibility Gaps](mesh.md#istio-compatibility-gaps).
+- **DR `workloadSelector`, `tls.caCrl`, `tls.credentialName`** — **Rejected**
+  (the two `tls` fields unless their block has `mode: DISABLE`). If any `tls`
+  block of the rule originates TLS, the whole destination answers `503` (gRPC
+  `UNAVAILABLE`)
+  [wherever the rule would have applied](mesh.md#where-a-refused-resource-applies);
+  otherwise the rule is left out. See
+  [DestinationRule](mesh.md#meshdestinationrule).
+- **`ServiceEntry` `subjectAltNames`** — **Rejected**. Use
+  `trafficPolicy.tls.subjectAltNames` in a DestinationRule that applies to the
+  host, with a TLS `mode` other than `DISABLE` and without `insecureSkipVerify`.
 - **`RequestAuthentication` / `Telemetry` `targetRef` / `targetRefs`** —
   **Rejected** (`FerrumAccepted=False` / `Invalid`, issue #4305): admitting
   either would read as "no selector" and widen the resource to namespace scope,
@@ -274,6 +287,15 @@ section is canonical for the detail.
   `outputClaimToHeaders` IS applied: every declared header is stripped from the
   inbound request and re-asserted only from a validated claim. See
   [RequestAuthentication](mesh.md#requestauthentication).
+- **`RequestAuthentication` `jwtRules[].spaceDelimitedClaims` / `presence`** —
+  **Rejected** when `spaceDelimitedClaims` names a claim other than `scope` or
+  `permission`, or `presence` is `REQUIRED`; `presence: PERMISSIVE` is
+  **Deferred**. See [RequestAuthentication](mesh.md#requestauthentication).
+- **VS `http[].directResponse` / `http[].delegate`** — **Rejected** with the
+  whole VirtualService. Until it is fixed, a catch-all route answers requests to
+  its hosts with `500` (gRPC `INTERNAL`). A VirtualService without `spec.hosts`
+  is **Rejected** too, and gets no route. For the hosts that get none, see
+  [Unsupported actions and missing hosts](mesh.md#unsupported-actions-and-missing-hosts).
 - **VS `http[].route[].headers` on a weighted multi-destination route** —
   **Deferred** (issue #4304): a weighted split has no per-destination rule to
   bind the transform to. Single-destination routes apply it before the

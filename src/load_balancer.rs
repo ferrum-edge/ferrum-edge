@@ -1859,6 +1859,7 @@ impl LoadBalancerCacheInner {
     pub fn selectable_targets(&self) -> impl Iterator<Item = &UpstreamTarget> {
         self.balancers
             .values()
+            .filter(|balancer| !balancer.closed)
             .flat_map(|balancer| balancer.targets.iter().map(Arc::as_ref))
     }
 
@@ -1874,6 +1875,7 @@ impl LoadBalancerCacheInner {
     }
 
     /// Zero-allocation balancer lookup by namespace-qualified runtime key.
+    /// `None` also for an upstream that refuses every connection.
     ///
     /// The returned reference borrows from `self`, not from the thread-local
     /// scratch buffer, so the buffer borrow is released before the caller uses
@@ -1891,7 +1893,9 @@ impl LoadBalancerCacheInner {
                 namespace,
                 upstream_id,
             );
-            self.balancers.get(key.as_str())
+            self.balancers
+                .get(key.as_str())
+                .filter(|balancer| !balancer.closed)
         })
     }
 
@@ -2042,6 +2046,7 @@ impl LoadBalancerCache {
             previous,
         );
         balancer.pool_revision = pool_revision;
+        balancer.closed = upstream.refuses_every_connection();
         balancer.departures = Departures::after(previous, &balancer);
         Arc::new(balancer)
     }
@@ -4103,6 +4108,9 @@ pub struct LoadBalancer {
     /// the revision stays the same, only discovery added or removed targets.
     pub(crate) pool_revision: u64,
     departures: Departures,
+    /// [`Upstream::refuses_every_connection`]. The balancer still holds the
+    /// targets service discovery found, for when the upstream opens again.
+    closed: bool,
 }
 
 /// Per-target state derived from `UpstreamLocalityLbSetting` so the hot
@@ -4614,6 +4622,7 @@ impl LoadBalancer {
             // The cache assigns it in `build_balancer_with_targets`.
             pool_revision: 0,
             departures: Departures::default(),
+            closed: false,
         }
     }
 

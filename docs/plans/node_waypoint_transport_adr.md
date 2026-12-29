@@ -15,7 +15,9 @@ untrusted assertor fails closed under destination policy. Authenticated
 node-to-node transport and destination-side NodeWaypoint policy enforcement are
 wired through the SPIFFE-mTLS HBONE relay path. The destination-side pod-veth tc guard now drops
 unmarked direct traffic to enrolled pod IPs and admits only backend dials made
-by the destination NodeWaypoint relay with the authorized socket mark.
+by the destination NodeWaypoint relay with the authorized socket mark, apart
+from its documented
+[direct-delivery exceptions](../node_agent_security.md#direct-delivery-exceptions-in-the-enrolled-pod-guard).
 
 This ADR defines the target transport so implementation can proceed without
 adding a plaintext shortcut or routing to a non-existent per-pod HBONE listener.
@@ -221,10 +223,12 @@ pods unless the flow originates from the authorized destination NodeWaypoint pat
 The current implementation enforces that with the pod-veth tc classifier
 attached on host-side veth ingress:
 `FERRUM_POD_IPS` / `FERRUM_POD_IPS6` mark enrolled destination addresses, and
-packets to those addresses are dropped unless `skb->mark` equals the
+new TCP connections to those addresses are dropped unless `skb->mark` equals the
 NodeWaypoint inbound-auth mark set by the destination HBONE relay before it
 dials the local backend pod. That classifier is intentionally a guard, not a
-redirect; unauthenticated direct pod-IP traffic never reaches the app outside
+redirect; apart from its documented
+[direct-delivery exceptions](../node_agent_security.md#direct-delivery-exceptions-in-the-enrolled-pod-guard),
+unauthenticated direct pod-IP traffic never reaches the app outside
 destination policy.
 
 A second, opt-in tc **ingress** classifier (`ferrum_tc_ingress_redirect`, issue

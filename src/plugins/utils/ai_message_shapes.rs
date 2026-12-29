@@ -475,6 +475,37 @@ pub fn visit_context_block<'a>(
     block_shape(object).is_some()
 }
 
+/// Visit what a tool that the provider ran returned in one block or part of a
+/// model's answer, and the code that a Gemini model ran.
+///
+/// An answer can share its route with other JSON, so this reads less than
+/// [`visit_context_block`]: a document or a search result outside a tool result
+/// is not visited. Each shape is read for itself, so that no other member of the
+/// block can hide it.
+pub fn visit_tool_output<'a>(
+    block: &'a Value,
+    visit: &mut dyn FnMut(ContextKind, &TextPath<'_>, ContextValue<'a>),
+) {
+    let Some(object) = block.as_object() else {
+        return;
+    };
+    let path = TextPath::ROOT;
+    if is_typed_tool_result(object) {
+        visit_shape(object, BlockShape::ToolResult, &path, visit);
+    }
+    visit_shape(object, BlockShape::WrappedToolResult, &path, visit);
+    visit_gemini_code(object, &path, visit);
+}
+
+/// Whether the `type` of a block is Anthropic's `tool_result`, or that of the
+/// result of a server-side tool.
+fn is_typed_tool_result(object: &Map<String, Value>) -> bool {
+    object
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|block_type| block_type.ends_with("tool_result"))
+}
+
 /// [`visit_context_block`] for an object inside a tool result or a document map.
 fn visit_block<'a>(block: &'a Value, path: &TextPath<'_>, visit: Visit<'_, 'a>) -> bool {
     let Some(object) = block.as_object() else {
@@ -726,6 +757,11 @@ fn visit_gemini_part<'a>(part: &'a Map<String, Value>, path: &TextPath<'_>, visi
             );
         }
     }
+    visit_gemini_code(part, path, visit);
+}
+
+/// The code that a Gemini model ran, and its output.
+fn visit_gemini_code<'a>(part: &'a Map<String, Value>, path: &TextPath<'_>, visit: Visit<'_, 'a>) {
     for (keys, name, kind) in [
         (GEMINI_CODE_RESULT_KEYS, "output", ContextKind::ToolResult),
         (GEMINI_CODE_KEYS, "code", ContextKind::ToolArguments),
@@ -750,6 +786,18 @@ pub fn rewrite_context_block(block: &mut Value, rewrite: &mut dyn FnMut(&mut Str
     let is_context_block = block_shape(object).is_some();
     rewrite_shape(object, shape, rewrite);
     is_context_block
+}
+
+/// Rewriting twin of [`visit_tool_output`].
+pub fn rewrite_tool_output(block: &mut Value, rewrite: &mut dyn FnMut(&mut String)) {
+    let Some(object) = block.as_object_mut() else {
+        return;
+    };
+    if is_typed_tool_result(object) {
+        rewrite_shape(object, BlockShape::ToolResult, rewrite);
+    }
+    rewrite_shape(object, BlockShape::WrappedToolResult, rewrite);
+    rewrite_gemini_code(object, rewrite);
 }
 
 /// Rewriting twin of [`visit_block`].
@@ -912,6 +960,10 @@ fn rewrite_gemini_part(part: &mut Map<String, Value>, rewrite: Rewrite<'_>) {
             rewrite_json_strings(response, rewrite);
         }
     }
+    rewrite_gemini_code(part, rewrite);
+}
+
+fn rewrite_gemini_code(part: &mut Map<String, Value>, rewrite: Rewrite<'_>) {
     for (keys, name) in [
         (GEMINI_CODE_RESULT_KEYS, "output"),
         (GEMINI_CODE_KEYS, "code"),

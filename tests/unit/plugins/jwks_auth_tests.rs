@@ -3508,6 +3508,120 @@ async fn test_jwks_auth_emits_mesh_audiences_and_claims_outside_metadata() {
     );
 }
 
+/// Mesh policy matches each space-delimited value of the top-level `scope` and
+/// `permission` claims on its own, as Istio does. No other claim is split.
+#[tokio::test]
+async fn mesh_scope_and_permission_claims_are_matched_value_by_value() {
+    let private_key_pem = include_bytes!("../../../tests/fixtures/test_rsa_private.pem");
+    let public_key_pem = include_bytes!("../../../tests/fixtures/test_rsa_public.pem");
+
+    let (_server, jwks_uri) = start_jwks_server(public_key_pem).await;
+    let mut config = single_provider_config(&jwks_uri);
+    config["emit_mesh_request_principal_metadata"] = json!(true);
+    let plugin = JwksAuth::new(&config, default_client()).unwrap();
+    plugin.warmup_jwks().await;
+
+    let authenticated = async |claims: serde_json::Value| {
+        let mut token_claims = json!({"sub": "user-42", "iss": "https://auth.example.com"});
+        for (name, value) in claims.as_object().expect("claims object") {
+            token_claims[name.as_str()] = value.clone();
+        }
+        let token = create_rs256_token(&token_claims, private_key_pem);
+        let mut ctx = make_ctx();
+        ctx.headers
+            .insert("authorization".to_string(), format!("Bearer {token}"));
+        let result = plugin
+            .authenticate(&mut ctx, &ConsumerIndex::new(&[]))
+            .await;
+        assert_continue(result);
+        ctx
+    };
+    let list = |values: &[&str]| {
+        JwtAuthAttributeValue::StringList(values.iter().map(|value| value.to_string()).collect())
+    };
+    let scalar = |value: &str| JwtAuthAttributeValue::Scalar(value.to_string());
+
+    let ctx = authenticated(json!({
+        "scope": "read  admin",
+        "permission": "orders:write",
+        "roles": "dev ops",
+        "realm": {"scope": "read admin"}
+    }))
+    .await;
+    let claim = |name: &str| ctx.mesh_request_auth_claims.get(name).cloned();
+    assert_eq!(
+        claim("scope"),
+        Some(list(&["read", "admin", "read  admin"]))
+    );
+    assert_eq!(claim("permission"), Some(list(&["orders:write"])));
+    assert_eq!(claim("roles"), Some(scalar("dev ops")));
+    assert_eq!(claim("realm][scope"), Some(scalar("read admin")));
+
+    // Only spaces hold no value. An array is already a list.
+    let ctx = authenticated(json!({"scope": "  ", "permission": ["a b", "c"]})).await;
+    let claim = |name: &str| ctx.mesh_request_auth_claims.get(name).cloned();
+    assert_eq!(claim("scope"), Some(list(&[])));
+    assert_eq!(claim("permission"), Some(list(&["a b", "c"])));
+
+    let refuses = async |rules: serde_json::Value, scope: &serde_json::Value| {
+        let authz = ferrum_edge::plugins::mesh::authz::MeshAuthz::new(&json!({
+            "mesh_policies": [{
+                "name": "scope",
+                "namespace": "default",
+                "scope": {"kind": "mesh_wide"},
+                "rules": rules
+            }]
+        }))
+        .expect("mesh_authz builds");
+        let mut ctx = authenticated(json!({"scope": scope})).await;
+        matches!(authz.authorize(&mut ctx).await, PluginResult::Reject { .. })
+    };
+    let rule = |action: &str, field: &str, value: &str| {
+        let mut when = json!({"key": "request.auth.claims[scope]"});
+        when[field] = json!([value]);
+        json!({"action": action, "when": [when]})
+    };
+
+    for (scope, value, matches_value) in [
+        (json!("a b"), "a", true),
+        (json!("a b"), "b", true),
+        (json!("a b"), "a b", true),
+        (json!("a b"), "b a", false),
+        (json!("a b"), "a*", true),
+        (json!("a b"), "*b", true),
+        (json!("a b"), "a *", true),
+        (json!("a b"), "c", false),
+        (json!(["a b", "c"]), "a b", true),
+        (json!(["a b", "c"]), "a", false),
+        // A claim without a value is not present.
+        (json!(""), "*", false),
+        (json!("  "), "*", false),
+    ] {
+        for (field, rule_matches) in [("values", matches_value), ("not_values", !matches_value)] {
+            for (action, refused) in [("deny", rule_matches), ("allow", !rule_matches)] {
+                assert_eq!(
+                    refuses(json!([rule(action, field, value)]), &scope).await,
+                    refused,
+                    "{action} {field} {value:?} for scope {scope}"
+                );
+            }
+        }
+    }
+
+    // Two rules read the same claim, each value by value.
+    for (scope, refused) in [("read admin", false), ("read", true), ("admin", true)] {
+        let rules = json!([
+            rule("allow", "values", "read"),
+            rule("deny", "not_values", "admin")
+        ]);
+        assert_eq!(
+            refuses(rules, &json!(scope)).await,
+            refused,
+            "both rules for scope {scope:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_jwks_auth_request_principal_not_set_without_iss() {
     let private_key_pem = include_bytes!("../../../tests/fixtures/test_rsa_private.pem");

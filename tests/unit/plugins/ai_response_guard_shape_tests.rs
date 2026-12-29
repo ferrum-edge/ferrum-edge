@@ -95,6 +95,15 @@ fn gemini_frame(text: &str) -> Value {
     json!({"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": text}]}}]})
 }
 
+/// Two Gemini candidates: an ordinary answer, and one whose `parts` is one bare
+/// object in place of a list.
+fn gemini_with_a_single_part(answer: &str, part: Value) -> Value {
+    json!({"candidates": [
+        {"index": 0, "content": {"role": "model", "parts": [{"text": answer}]}},
+        {"index": 1, "content": {"role": "model", "parts": part}}
+    ]})
+}
+
 fn ollama_chat(text: &str) -> Value {
     json!({"model": "llama3", "message": {"role": "assistant", "content": text}, "done": false})
 }
@@ -179,6 +188,17 @@ fn documents() -> Vec<(&'static str, Value)> {
         (
             "generated_text at the root (huggingface tgi)",
             json!({"generated_text": secret}),
+        ),
+        (
+            "candidates[].content.parts object, text (gemini)",
+            gemini_with_a_single_part("ok", json!({"text": secret})),
+        ),
+        (
+            "candidates[].content.parts object, functionCall.args (gemini)",
+            gemini_with_a_single_part(
+                "ok",
+                json!({"functionCall": {"name": "lookup", "args": {"note": secret}}}),
+            ),
         ),
         (
             "array of candidates[] frames (gemini)",
@@ -753,6 +773,174 @@ async fn identifiers_and_encoded_media_in_a_tool_result_are_left_alone() {
             Ok(body.clone()),
             "{action}"
         );
+    }
+}
+
+/// Responses of the providers that answer in blocks or parts: `answer`, and
+/// `secret` in what a tool that the provider ran returned.
+fn answers_with_a_tool_result(answer: &str, secret: &str) -> Vec<(&'static str, Value)> {
+    let document = json!({"note": secret}).to_string();
+    let anthropic = |block: Value| {
+        json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": answer}, block]
+        })
+    };
+    let converse = |block: Value| {
+        json!({
+            "output": {"message": {"role": "assistant", "content": [{"text": answer}, block]}},
+            "stopReason": "end_turn"
+        })
+    };
+    let gemini = |part: Value| {
+        json!({"candidates": [{
+            "index": 0,
+            "content": {"role": "model", "parts": [{"text": answer}, part]}
+        }]})
+    };
+    vec![
+        (
+            "mcp_tool_result, plain text",
+            anthropic(
+                json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": [{"type": "text", "text": secret}]}),
+            ),
+        ),
+        (
+            "mcp_tool_result, a JSON document in a string",
+            anthropic(
+                json!({"type": "mcp_tool_result", "tool_use_id": "m", "is_error": false, "content": [{"type": "text", "text": document}]}),
+            ),
+        ),
+        (
+            "code_execution_tool_result",
+            anthropic(
+                json!({"type": "code_execution_tool_result", "tool_use_id": "s", "content": {
+                    "type": "code_execution_result", "stdout": secret, "stderr": secret, "return_code": 0, "content": []
+                }}),
+            ),
+        ),
+        (
+            "web_search_tool_result",
+            anthropic(
+                json!({"type": "web_search_tool_result", "tool_use_id": "s", "content": [{
+                    "type": "web_search_result", "url": "https://example.com", "title": secret, "encrypted_content": "c2VjcmV0"
+                }]}),
+            ),
+        ),
+        (
+            "web_fetch_tool_result",
+            anthropic(
+                json!({"type": "web_fetch_tool_result", "tool_use_id": "s", "content": {
+                    "type": "web_fetch_result", "url": "https://example.com", "content": {
+                        "type": "document", "title": secret, "source": {"type": "text", "media_type": "text/plain", "data": secret}
+                    }
+                }}),
+            ),
+        ),
+        (
+            "toolResult, text",
+            converse(json!({"toolResult": {"toolUseId": "t", "content": [{"text": secret}]}})),
+        ),
+        (
+            "toolResult, json",
+            converse(
+                json!({"toolResult": {"toolUseId": "t", "content": [{"json": {"rows": [secret]}}]}}),
+            ),
+        ),
+        (
+            "codeExecutionResult",
+            gemini(json!({"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": secret}})),
+        ),
+        (
+            "executableCode",
+            gemini(json!({"executableCode": {"language": "PYTHON", "code": secret}})),
+        ),
+        (
+            "codeExecutionResult, one part without a list",
+            gemini_with_a_single_part(
+                answer,
+                json!({"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": secret}}),
+            ),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn tool_results_in_content_blocks_are_redacted() {
+    for (label, body) in answers_with_a_tool_result("ok", &format!("ssn {SSN}")) {
+        assert_every_occurrence_is_governed(label, JSON, &body.to_string()).await;
+    }
+}
+
+/// The stream reassembler reads no tool result, so a stream that holds one is
+/// refused, also when a part has it beside its text.
+#[tokio::test]
+async fn a_tool_result_in_a_streamed_part_is_refused() {
+    let result = json!({"outcome": "OUTCOME_OK", "output": format!("ssn {SSN}")});
+    for part in [
+        json!({"codeExecutionResult": result}),
+        json!({"text": "ok", "codeExecutionResult": result}),
+    ] {
+        let body = sse(&[json!({"candidates": [{
+            "index": 0, "content": {"role": "model", "parts": [part]}
+        }]})]);
+        for action in ["reject", "redact"] {
+            assert_eq!(
+                deliver(guard(action), SSE, &body).await,
+                Err("uninspectable_sse".to_string()),
+                "{action}: {body}"
+            );
+        }
+    }
+}
+
+/// Identifiers, ciphertext and encoded media carry no text, and a client must
+/// send some of them back unchanged.
+#[tokio::test]
+async fn identifiers_and_encoded_data_in_a_content_block_are_left_alone() {
+    let body = json!({"type": "message", "role": "assistant", "content": [
+        {"type": "text", "text": "ok"},
+        {"type": "mcp_tool_result", "tool_use_id": SSN, "is_error": false, "content": [
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": SSN}}
+        ]},
+        {"type": "web_search_tool_result", "tool_use_id": SSN, "content": [
+            {"type": "web_search_result", "url": "https://example.com", "title": "a page", "encrypted_content": SSN}
+        ]},
+        {"type": "web_fetch_tool_result", "tool_use_id": SSN, "content": {
+            "type": "web_fetch_result", "url": "https://example.com", "content": {
+                "type": "document",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": SSN}
+            }
+        }},
+        {"type": "code_execution_tool_result", "tool_use_id": SSN, "content": {
+            "type": "code_execution_result", "stdout": "", "stderr": "", "return_code": 0,
+            "content": [{"type": "code_execution_output", "file_id": SSN}]
+        }}
+    ]})
+    .to_string();
+    for action in ["reject", "redact"] {
+        assert_eq!(
+            deliver(guard(action), JSON, &body).await,
+            Ok(body.clone()),
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn completion_length_leaves_tool_results_in_content_blocks_out() {
+    let config = json!({"max_completion_length": 6, "action": "reject"});
+    for (answer, within) in [("short", true), ("too long", false)] {
+        for (label, body) in answers_with_a_tool_result(answer, "a long tool result") {
+            assert_eq!(
+                deliver(config.clone(), JSON, &body.to_string())
+                    .await
+                    .is_ok(),
+                within,
+                "{label}: {answer}"
+            );
+        }
     }
 }
 

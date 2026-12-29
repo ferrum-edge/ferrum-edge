@@ -86,6 +86,37 @@ required and reject `null`.
 | `policy.methods.<name>.allowed_groups` | string array | none | Requires `action: allow`. Grants the method only to a request whose gateway-mapped Consumer holds at least one of these `acl_groups`. Non-empty, at most 512 entries, each non-blank, at most 255 bytes, no control characters other than tab/LF/CR; matched byte-for-byte. |
 | `policy.methods.<name>.denied_groups` | string array | none | Requires `action: allow`. A Consumer holding any of these groups is refused the method, even when it also holds an allowed group. Same entry rules; must not share a group with `allowed_groups`. |
 
+**Every spelling of an operation maps to one canonical method.** A
+`policy.methods` key, a JSON-RPC `method`, a gRPC RPC, and a REST route select
+the same policy entry when they stand on the same row. `a2a.method` records the
+canonical name. A JSON-RPC `method` may use the canonical name or the PascalCase
+name. REST routes are relative to `endpoint.path`, with the optional `v1/` and
+tenant prefixes. The discovery path is tested first: a `GET` on any path that ends
+in `endpoint.agent_card_path` is `agent/getCard`, also when it matches another row.
+
+| Canonical method | PascalCase name (policy key, JSON-RPC method, gRPC RPC) | REST route |
+| --- | --- | --- |
+| `message/send` | `SendMessage` | `POST /message:send` |
+| `message/stream` | `SendStreamingMessage` | `POST /message:stream` |
+| `tasks/get` | `GetTask` | `GET /tasks/{id}` |
+| `tasks/list` | `ListTasks` | `GET /tasks` |
+| `tasks/cancel` | `CancelTask` | `POST /tasks/{id}:cancel` |
+| `tasks/resubscribe` | `SubscribeToTask`, `TaskSubscription` | `GET` or `POST /tasks/{id}:subscribe` |
+| `tasks/pushNotificationConfig/set` | `SetTaskPushNotificationConfig`, `CreateTaskPushNotificationConfig`, `CreateTaskPushNotification` | `POST /tasks/{id}/pushNotificationConfigs` |
+| `tasks/pushNotificationConfig/get` | `GetTaskPushNotificationConfig`, `GetTaskPushNotification` | `GET /tasks/{id}/pushNotificationConfigs/{config}` |
+| `tasks/pushNotificationConfig/list` | `ListTaskPushNotificationConfigs`, `ListTaskPushNotificationConfig`, `ListTaskPushNotification` | `GET /tasks/{id}/pushNotificationConfigs` |
+| `tasks/pushNotificationConfig/delete` | `DeleteTaskPushNotificationConfig`, `DeleteTaskPushNotification` | `DELETE /tasks/{id}/pushNotificationConfigs/{config}` |
+| `agent/getCard` | none | `GET` on a path that ends in `endpoint.agent_card_path` |
+| `agent/getExtendedAgentCard` | `GetExtendedAgentCard` | `GET /extendedAgentCard` |
+| `agent/getAuthenticatedExtendedCard` | `GetAgentCard`, `GetAuthenticatedExtendedCard` | `GET /card` |
+
+**The three card methods are separate policy entries.** `GetAgentCard` and
+`GET /card` are the authenticated extended card, as in the A2A 0.3 method
+mapping, and not `agent/getCard`. A rule for `agent/getCard` therefore covers
+the discovery document and the JSON-RPC method of that name only. To apply one
+rule to every card, configure it for `agent/getCard`,
+`agent/getExtendedAgentCard`, and `agent/getAuthenticatedExtendedCard`.
+
 **Method policy is decided on the backend-visible body.** For the JSON-RPC
 binding the operation lives in the request body, and request-body transformers
 run after the arrival-time classification, so the policy is re-decided in the
@@ -194,7 +225,7 @@ payloads under its own `observability` settings, nor rewrites the Agent Card to
 its own public base. Request-phase method policy still runs independently in
 every instance whose scope matched.
 
-JSON-RPC detection parses `POST endpoint.path` requests with JSON content and recognizes current PascalCase A2A methods such as `SendMessage`, `SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, push-notification config methods, and Agent Card methods. Legacy slash-style method names such as `message/send` are also accepted and normalized to canonical `a2a.method` values for policy and metadata. When a JSON-RPC request exceeds `detection.max_request_body_size`, the plugin fails closed if `policy.default_action: deny`, any per-method deny or group-conditioned rule, or `discovery.rewrite_agent_card_urls` is configured; otherwise it skips detection. A JSON-RPC body (singleton or batch) with duplicate object member names, compared after escape decoding and at any nesting depth, is treated the same way: `serde_json` keeps the last `method` while many A2A servers act on the first, so `{"jsonrpc":"2.0","id":1,"method":"tasks/cancel","method":"message/send"}` cannot be classified. Under a policy that can deny, or with Agent Card rewriting enabled, it is refused with JSON-RPC `-32001` (`a2a.error=request_body_uninspectable`), a batch with one error response per request member; otherwise it is left unclassified. REST detection matches standard A2A paths under `endpoint.path`, such as `/a2a/message:send`, `/a2a/message:stream`, `/a2a/tasks/{id}`, `/a2a/tasks/{id}:cancel`, `/a2a/tasks/{id}:subscribe`, `/a2a/tasks`, `/a2a/extendedAgentCard`, optional tenant-prefixed forms such as `/a2a/{tenant}/message:send`, the legacy `/a2a/v1/...` form, plus the configured Agent Card discovery suffix. gRPC detection matches configured services — `a2a.v1.A2AService` and `lf.a2a.v1.A2AService` by default — and maps RPC names (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`, `TaskSubscription`/`SubscribeToTask`, push-notification config RPCs, `GetExtendedAgentCard`) to canonical A2A method names.
+JSON-RPC detection parses `POST endpoint.path` requests with JSON content and recognizes current PascalCase A2A methods such as `SendMessage`, `SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask`, push-notification config methods, and Agent Card methods. Legacy slash-style method names such as `message/send` are also accepted and normalized to canonical `a2a.method` values for policy and metadata. When a JSON-RPC request exceeds `detection.max_request_body_size`, the plugin fails closed if `policy.default_action: deny`, any per-method deny or group-conditioned rule, or `discovery.rewrite_agent_card_urls` is configured; otherwise it skips detection. A JSON-RPC body (singleton or batch) with duplicate object member names, compared after escape decoding and at any nesting depth, is treated the same way: `serde_json` keeps the last `method` while many A2A servers act on the first, so `{"jsonrpc":"2.0","id":1,"method":"tasks/cancel","method":"message/send"}` cannot be classified. Under a policy that can deny, or with Agent Card rewriting enabled, it is refused with JSON-RPC `-32001` (`a2a.error=request_body_uninspectable`), a batch with one error response per request member; otherwise it is left unclassified. REST detection matches standard A2A paths under `endpoint.path`, such as `/a2a/message:send`, `/a2a/message:stream`, `/a2a/tasks/{id}`, `/a2a/tasks/{id}:cancel`, `/a2a/tasks/{id}:subscribe`, `/a2a/tasks`, `/a2a/extendedAgentCard`, optional tenant-prefixed forms such as `/a2a/{tenant}/message:send`, the legacy `/a2a/v1/...` form, plus the configured Agent Card discovery suffix. gRPC detection matches configured services — `a2a.v1.A2AService` and `lf.a2a.v1.A2AService` by default — and maps RPC names (`SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`, `TaskSubscription`/`SubscribeToTask`, push-notification config RPCs, `GetAgentCard`, `GetExtendedAgentCard`) to canonical A2A method names.
 
 When policy has `default_action: deny`, any per-method deny rule, or any group-conditioned `allow` rule, every request within `endpoint.path` (at a path-segment boundary), the configured discovery suffix, or a configured gRPC service must be classified before forwarding. Unrecognized payloads, methods, paths, and disabled bindings in that scope are refused; an `unknown: allow` rule does not waive failed inspection. Known JSON-RPC methods, including every member of a batch, still receive their own method policy. An observability-only configuration with no deny rules and Agent Card rewriting disabled continues forwarding unrecognized requests. Unrelated sibling paths and services remain outside this policy scope.
 

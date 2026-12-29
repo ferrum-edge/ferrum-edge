@@ -1412,6 +1412,32 @@ fn request_authentication_reports_unenforced_jwt_rule_fields_as_deferred() {
     );
 }
 
+/// `presence: PERMISSIVE` would admit an invalid token, which Ferrum still
+/// refuses. The default and a `spaceDelimitedClaims` list Ferrum honours are
+/// not deferred.
+#[test]
+fn request_authentication_reports_only_permissive_presence_as_deferred() {
+    let deferred_for = |presence: &str| {
+        deferred_fields_for(object(
+            "security.istio.io/v1",
+            "RequestAuthentication",
+            "ra-presence",
+            json!({
+                "jwtRules": [{
+                    "issuer": "https://issuer.example.com",
+                    "jwksUri": "https://issuer.example.com/jwks",
+                    "presence": presence,
+                    "spaceDelimitedClaims": ["scope"],
+                }]
+            }),
+        ))
+    };
+    let deferred = deferred_for("PERMISSIVE");
+    assert_eq!(deferred.len(), 1, "{deferred:?}");
+    assert!(deferred[0].contains("jwtRules[].presence"), "{deferred:?}");
+    assert_eq!(deferred_for("OPTIONAL"), Vec::<String>::new());
+}
+
 /// An enforced `outputClaimToHeaders` is NOT deferred — the header is stripped
 /// and re-asserted by the injected `jwks_auth` plugin.
 #[test]
@@ -3116,6 +3142,118 @@ fn refused_translation(update: &IstioStatusUpdate) -> (&Value, &str) {
         &update.ferrum_detail.as_ref().unwrap()["translation"],
         condition["message"].as_str().unwrap(),
     )
+}
+
+/// A rejected DestinationRule names the field, and reports `fail_closed` when
+/// it closes its destination.
+#[test]
+fn rejected_destination_rule_names_the_field_and_its_enforcement() {
+    let selector = json!({"matchLabels": {"app": "productpage"}});
+    let cases = [
+        (
+            "selected-clients",
+            json!({
+                "host": "reviews.default.svc.cluster.local",
+                "workloadSelector": selector,
+                "trafficPolicy": {"tls": {"mode": "SIMPLE"}}
+            }),
+            "spec.workloadSelector",
+            Some("fail_closed"),
+        ),
+        (
+            "secret-ca",
+            json!({
+                "host": "partner.example.com",
+                "trafficPolicy": {"tls": {"mode": "SIMPLE", "credentialName": "partner-ca"}}
+            }),
+            "trafficPolicy.tls.credentialName",
+            Some("fail_closed"),
+        ),
+        (
+            "plaintext-clients",
+            json!({"host": "ratings.default.svc.cluster.local", "workloadSelector": selector}),
+            "spec.workloadSelector",
+            None,
+        ),
+    ];
+    let objects: Vec<K8sObject> = cases
+        .iter()
+        .map(|(name, spec, _, _)| {
+            object(
+                "networking.istio.io/v1beta1",
+                "DestinationRule",
+                name,
+                spec.clone(),
+            )
+        })
+        .collect();
+    let updates = plan_istio_status_updates(&objects, options());
+    for (name, spec, field, enforcement) in &cases {
+        let (translation, message) =
+            refused_translation(update_for(&updates, "DestinationRule", name));
+        assert!(message.contains(field), "{name}: {message}");
+        assert_eq!(
+            message.contains(
+                "the whole destination is closed wherever the rule's TLS settings would have \
+                 applied"
+            ),
+            enforcement.is_some(),
+            "{name}: {message}"
+        );
+        assert_eq!(translation["enforcement"].as_str(), *enforcement, "{name}");
+        assert_eq!(translation["host"], spec["host"], "{name}");
+    }
+}
+
+/// A VirtualService rejected for an unsupported `http[]` action names the entry
+/// and field, and reports how many of its hosts a route keeps closed. One
+/// without hosts, like the target of a `delegate`, closes nothing and says why
+/// it has no routes. No route of either is translated.
+#[test]
+fn rejected_virtual_service_names_the_entry_and_its_enforcement() {
+    let route = json!([{"destination": {"host": "reviews", "port": {"number": 9080}}}]);
+    let updates = plan_istio_status_updates(
+        &[
+            object(
+                "networking.istio.io/v1",
+                "VirtualService",
+                "delegating",
+                json!({
+                    "hosts": ["reviews.example.com", "Reviews.example.com", "*"],
+                    "http": [
+                        {"match": [{"uri": {"prefix": "/a"}}], "route": route},
+                        {"delegate": {"name": "team-a"}}
+                    ]
+                }),
+            ),
+            object(
+                "networking.istio.io/v1",
+                "VirtualService",
+                "team-a",
+                json!({"http": [{"route": route}]}),
+            ),
+        ],
+        options(),
+    );
+
+    let (translation, message) =
+        refused_translation(update_for(&updates, "VirtualService", "delegating"));
+    assert!(
+        message.contains("http[1].delegate is not supported")
+            && message.contains("to 1 of its 2 hosts with 500"),
+        "{message}"
+    );
+    assert_eq!(translation["http_routes_translated"].as_u64(), Some(0));
+    assert_eq!(translation["enforcement"].as_str(), Some("fail_closed"));
+    assert_eq!(translation["closed_hosts"].as_u64(), Some(1));
+
+    let (translation, message) =
+        refused_translation(update_for(&updates, "VirtualService", "team-a"));
+    assert!(
+        message.contains("spec.hosts is required") && message.contains("http[].delegate"),
+        "{message}"
+    );
+    assert!(translation["enforcement"].is_null(), "{translation}");
 }
 
 /// Issue #7863: a refused `targetRefs` AuthorizationPolicy whose only target

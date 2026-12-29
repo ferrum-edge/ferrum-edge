@@ -24,7 +24,8 @@
 //!   can name is ungovernable.
 //! - **buffered response tool calls**: OpenAI `choices[].message.tool_calls[]`
 //!   and the legacy `choices[].message.function_call`, OpenAI Responses
-//!   `output[]` `function_call` items, Anthropic `content[]` `tool_use` blocks,
+//!   `output[]` `function_call` items, Anthropic `content[]` `tool_use` blocks
+//!   and the `server_tool_use` / `mcp_tool_use` blocks of a tool Anthropic runs,
 //!   Google `candidates[].content.parts[].functionCall`, Cohere v2
 //!   `message.tool_calls[]`, and Bedrock Converse
 //!   `output.message.content[].toolUse` on non-streaming responses.
@@ -410,7 +411,10 @@ const MAX_METADATA_VALUE_BYTES: usize = 256;
 /// Appended to a value shortened at [`MAX_METADATA_VALUE_BYTES`] so a consumer
 /// can tell a truncated observation from a genuinely short one. Never a comma:
 /// the ledger delimiter must stay unambiguous.
-const METADATA_VALUE_TRUNCATION_MARKER: &str = "…";
+pub(crate) const METADATA_VALUE_TRUNCATION_MARKER: &str = "…";
+/// Stands in a ledger for a value that contains the comma delimiter. A reader
+/// would take the parts of such a value for several values.
+const METADATA_VALUE_WITH_COMMA: &str = "[WITHHELD:comma]";
 /// Count of distinct observation values dropped after a ledger reached
 /// [`MAX_METADATA_LEDGER_ENTRIES`] or [`MAX_METADATA_LEDGER_BYTES`]. Written
 /// only when something was actually dropped, so ordinary traffic carries no
@@ -760,6 +764,9 @@ struct GovernorEngine {
     unknown_shape_action: UnknownShapeAction,
     /// Exact-name policies. An exact key always wins over every glob key.
     tools: HashMap<String, ToolPolicy>,
+    /// The exact keys that are another name of an A2A method, by the canonical
+    /// name. Only a call that arrived as an A2A method reads them.
+    a2a_keys: HashMap<&'static str, String>,
     /// Glob policies, pre-sorted most specific first (see
     /// [`tool_glob_specificity_order`]); the first match wins.
     tool_globs: Vec<ToolGlob>,
@@ -809,6 +816,10 @@ struct ToolCall {
     /// exactly like a missing name or a non-string argument delta: fail closed
     /// in enforce mode, forward in dry-run.
     args_ambiguous: bool,
+    /// The call is an A2A method, which has other names besides `name`. A tool
+    /// of another surface that happens to be called like a method has only its
+    /// own.
+    a2a_method: bool,
 }
 
 /// Deterministic per-call outcome, before any approval resolution.
@@ -1066,6 +1077,9 @@ fn set_decision_metadata<MS: std::hash::BuildHasher>(
 /// limit. Truncation is a fixed point: re-folding an already-stored value
 /// reproduces it byte for byte, so the terminal slot merge is idempotent.
 ///
+/// A value that contains a comma is withheld ([`METADATA_VALUE_WITH_COMMA`]).
+/// `existing` holds none, because this function built it.
+///
 /// Bounding is observational only. Every tool call is still governed, the
 /// sticky highest-severity `decision` and the maximum `risk` are unaffected,
 /// and the omitted count keeps a capped ledger from reading as complete. Two
@@ -1077,7 +1091,17 @@ fn bounded_csv_merge<'a>(existing: &'a str, values: &[&'a str]) -> (String, u64)
     let mut entries = 0usize;
     let mut omitted = 0u64;
     let retained = existing.split(',').filter(|value| !value.is_empty());
-    let incoming = values.iter().copied().filter(|value| !value.is_empty());
+    let incoming = values
+        .iter()
+        .copied()
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            if value.contains(',') {
+                METADATA_VALUE_WITH_COMMA
+            } else {
+                value
+            }
+        });
     for value in retained.chain(incoming) {
         let kept = truncate_str(value, MAX_METADATA_VALUE_BYTES);
         if !seen.insert(kept) {
@@ -1199,19 +1223,44 @@ impl GovernorEngine {
     /// The policy governing `name`: the exact key when one exists, otherwise
     /// the most specific matching glob key. Returns the policy key with it.
     fn policy_for(&self, name: &str) -> Option<(&str, &ToolPolicy)> {
+        self.policy_for_spellings(name, &[])
+    }
+
+    /// The policy governing one concrete call.
+    fn policy_for_call(&self, call: &ToolCall) -> Option<(&str, &ToolPolicy)> {
+        if !call.a2a_method {
+            return self.policy_for(&call.name);
+        }
+        // A2A request extraction names a method canonically (`message/send`)
+        // whichever name the client sent. A key written for the other name
+        // (`SendMessage`, `Send*`) governs the same method, so it must match too.
+        if let Some(key) = self.a2a_keys.get(call.name.as_str()) {
+            return self.policy_for(key);
+        }
+        let aliases = super::a2a_gateway::a2a_method_aliases(&call.name);
+        self.policy_for_spellings(&call.name, aliases)
+    }
+
+    fn policy_for_spellings(
+        &self,
+        name: &str,
+        other_spellings: &[&str],
+    ) -> Option<(&str, &ToolPolicy)> {
         if let Some((key, policy)) = self.tools.get_key_value(name) {
             return Some((key.as_str(), policy));
         }
-        self.glob_policy_for(&[name])
+        self.glob_policy_for(name, other_spellings)
             .map(|glob| (glob.pattern.as_str(), &glob.policy))
     }
 
-    /// The most specific glob key that matches one of the spellings of a name.
-    fn glob_policy_for(&self, spellings: &[&str]) -> Option<&ToolGlob> {
+    /// The most specific glob key that matches a name or one of its other
+    /// spellings.
+    fn glob_policy_for(&self, name: &str, other_spellings: &[&str]) -> Option<&ToolGlob> {
         self.tool_globs.iter().find(|glob| {
-            spellings
-                .iter()
-                .any(|name| tool_glob_matches(&glob.pattern, name))
+            tool_glob_matches(&glob.pattern, name)
+                || other_spellings
+                    .iter()
+                    .any(|spelling| tool_glob_matches(&glob.pattern, spelling))
         })
     }
 
@@ -1219,12 +1268,13 @@ impl GovernorEngine {
     /// of the policy that matched (if any), and the call's risk.
     fn evaluate(
         &self,
-        name: &str,
-        raw_args: &str,
-        parsed: Option<&Value>,
+        call: &ToolCall,
         caller: Option<&Consumer>,
     ) -> (PolicyOutcome, Option<&str>, RiskLevel) {
-        let Some((policy_id, policy)) = self.policy_for(name) else {
+        let name = call.name.as_str();
+        let raw_args = call.raw_args.as_str();
+        let parsed = call.parsed_args.as_ref();
+        let Some((policy_id, policy)) = self.policy_for_call(call) else {
             let outcome = match self.default_action {
                 DefaultAction::Allow => PolicyOutcome::Allow,
                 DefaultAction::Deny => {
@@ -1462,9 +1512,10 @@ impl GovernorEngine {
                 match spellings.map(|name| self.tools.get(name)) {
                     [Some(one), Some(other)] => outcome(Some(one)).stricter(outcome(Some(other))),
                     [Some(policy), None] | [None, Some(policy)] => outcome(Some(policy)),
-                    [None, None] => {
-                        outcome(self.glob_policy_for(&spellings).map(|glob| &glob.policy))
-                    }
+                    [None, None] => outcome(
+                        self.glob_policy_for(defined.name, &[snake_case])
+                            .map(|glob| &glob.policy),
+                    ),
                 }
             }
         }
@@ -1566,14 +1617,7 @@ impl GovernorEngine {
         // pre-scan and the main loop instead of doing that work twice.
         let evaluations: Vec<_> = calls
             .iter()
-            .map(|call| {
-                self.evaluate(
-                    &call.name,
-                    &call.raw_args,
-                    call.parsed_args.as_ref(),
-                    caller,
-                )
-            })
+            .map(|call| self.evaluate(call, caller))
             .collect();
         // Preflight every deterministic redaction once before resolving any
         // approval. Keep successful rewrites (aggregate-capped) so the
@@ -1590,7 +1634,7 @@ impl GovernorEngine {
             if redaction_unavailable || patterns.is_empty() {
                 continue;
             }
-            let Some((_, policy)) = self.policy_for(&call.name) else {
+            let Some((_, policy)) = self.policy_for_call(call) else {
                 continue;
             };
             let Ok((redacted, changed)) = redact_arguments(
@@ -2196,6 +2240,7 @@ impl AiToolGovernor {
                 default_action: DefaultAction::Allow,
                 unknown_shape_action: UnknownShapeAction::Deny,
                 tools: HashMap::new(),
+                a2a_keys: HashMap::new(),
                 tool_globs: Vec::new(),
                 approval: None,
                 response: ResponseConfig {
@@ -2270,6 +2315,7 @@ impl AiToolGovernor {
 
         // Parse tool policies.
         let mut tools: HashMap<String, ToolPolicy> = HashMap::new();
+        let mut a2a_keys: HashMap<&'static str, String> = HashMap::new();
         let mut tool_globs: Vec<ToolGlob> = Vec::new();
         let mut any_require_approval = default_action == DefaultAction::RequireApproval;
         let mut needs_response_transform = false;
@@ -2280,7 +2326,8 @@ impl AiToolGovernor {
                 }
                 // A key containing `*` is a glob policy. Exact keys always win
                 // over globs; among globs the most specific match wins (see
-                // `tool_glob_specificity_order`). Globs are never A2A aliases.
+                // `tool_glob_specificity_order`). A glob needs no note of its
+                // A2A method: `GovernorEngine::policy_for_call` tries every name.
                 if name.contains('*') {
                     if name.len() > MAX_TOOL_GLOB_KEY_BYTES {
                         return Err(format!(
@@ -2306,9 +2353,11 @@ impl AiToolGovernor {
                     continue;
                 }
                 // A2A request extraction uses the gateway's canonical method
-                // names. Retain the raw key for ordinary AI/MCP tool calls, but
-                // mirror a configured PascalCase A2A alias under its canonical
-                // key so an explicit alias policy cannot become unreachable.
+                // names. Retain the raw key, and note a configured PascalCase
+                // A2A alias under its canonical name so an explicit alias policy
+                // cannot become unreachable. The note is kept apart from the
+                // policies: a tool of another surface that is called like the
+                // method is governed by its own name.
                 // Reject ambiguous duplicate spellings rather than choosing a
                 // policy based on JSON map iteration order.
                 let canonical_a2a_alias = if inspect.a2a_methods {
@@ -2318,7 +2367,7 @@ impl AiToolGovernor {
                 }
                 .filter(|canonical| *canonical != name);
                 if let Some(canonical) = canonical_a2a_alias
-                    && (map.contains_key(canonical) || tools.contains_key(canonical))
+                    && (map.contains_key(canonical) || a2a_keys.contains_key(canonical))
                 {
                     return Err(format!(
                         "ai_tool_governor: A2A tool policy alias {name:?} conflicts with canonical method {canonical:?}"
@@ -2333,7 +2382,7 @@ impl AiToolGovernor {
                 }
                 tools.insert(name.clone(), policy);
                 if let Some(canonical) = canonical_a2a_alias {
-                    tools.insert(canonical.to_string(), parse_tool_policy(name, spec)?);
+                    a2a_keys.insert(canonical, name.clone());
                 }
             }
         }
@@ -2384,6 +2433,7 @@ impl AiToolGovernor {
             default_action,
             unknown_shape_action,
             tools,
+            a2a_keys,
             tool_globs,
             approval,
             response,
@@ -2516,7 +2566,7 @@ impl AiToolGovernor {
     fn governed_call_identity_hash(&self, corr: &CorrelationMeta, call: &ToolCall) -> String {
         if self
             .engine
-            .policy_for(&call.name)
+            .policy_for_call(call)
             .is_some_and(|(_, policy)| policy.action == ToolAction::RedactArgs)
         {
             deterministic_call_identity_hash(call)
@@ -2560,6 +2610,29 @@ impl AiToolGovernor {
     /// Write aggregate decision metadata onto the request context.
     fn write_metadata(&self, ctx: &mut RequestContext, batch: &BatchDecision) {
         Self::write_metadata_into(&self.engine, &mut ctx.metadata, batch);
+    }
+
+    /// Report tools whose arguments the response transform redacted although
+    /// `on_response_body` saw other arguments. The final re-check reads the
+    /// redacted form, so no later batch can report them.
+    fn write_transform_redactions(&self, ctx: &mut RequestContext, tools: &[&str]) {
+        if tools.is_empty() || !self.engine.observability.emit_metadata {
+            return;
+        }
+        let m = &mut ctx.metadata;
+        let previous_rank = m
+            .get("ai_tool_governor.decision")
+            .map_or(0, |label| label_rank(label));
+        // The re-check of an otherwise clean response then adds to the ledger
+        // instead of starting a new one.
+        set_decision_metadata(m, "allow");
+        set_ranked_csv_metadata(
+            m,
+            "ai_tool_governor.redacted_tools",
+            previous_rank,
+            label_rank("allow"),
+            tools,
+        );
     }
 
     /// Shared buffered/streaming metadata formatter. Streaming inspectors write
@@ -3247,7 +3320,7 @@ impl AiToolGovernor {
                 .is_some_and(|blocks| {
                     blocks
                         .iter()
-                        .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"))
+                        .any(|block| is_typed_tool_use(block, "tool_use"))
                 });
         if (anthropic_envelope || anthropic_holds_tool_use)
             && let Some(content) = json.get_mut("content").and_then(Value::as_array_mut)
@@ -4801,6 +4874,8 @@ impl Plugin for AiToolGovernor {
                 let post_redaction_calls = extract_response_tool_calls(&json).calls;
                 let mut remaining = governed_call_counts(ctx, self.instance_id);
                 let mut authorized: Vec<String> = Vec::new();
+                // Tools redacted here that governance has not reported yet.
+                let mut newly_redacted: Vec<&str> = Vec::new();
                 let mut all_authorized = pre_redaction_calls.len() == post_redaction_calls.len();
                 if all_authorized {
                     for (before, after) in pre_redaction_calls.iter().zip(&post_redaction_calls) {
@@ -4810,10 +4885,16 @@ impl Plugin for AiToolGovernor {
                                 *count -= 1;
                                 authorized.push(self.governed_call_identity_hash(&corr, after));
                             }
-                            _ => all_authorized = false,
+                            _ => {
+                                all_authorized = false;
+                                if before.raw_args != after.raw_args {
+                                    newly_redacted.push(after.name.as_str());
+                                }
+                            }
                         }
                     }
                 }
+                self.write_transform_redactions(ctx, &newly_redacted);
                 if let Some(state) = ctx.plugin_state_opt_mut() {
                     state.ai_tool_governor_call_hashes.remove(&self.instance_id);
                 }
@@ -5440,6 +5521,15 @@ struct StreamingCall {
     /// duplicate index in a single frame — fail closed rather than merging
     /// distinct calls into one synthetic policy identity.
     ambiguous_identity: bool,
+    /// The opening block carried the whole argument document. A fragment before
+    /// or after it is no part of that document, so it makes the call unreadable.
+    whole_arguments: bool,
+    /// The opening block carried an empty argument document. It is the document
+    /// of the call when no fragment follows.
+    empty_arguments: bool,
+    /// An Anthropic block has opened this slot. A second one at the same index
+    /// is another call, whose name must not be joined to the first.
+    opened: bool,
 }
 
 impl StreamingToolCallAccumulator {
@@ -5667,10 +5757,11 @@ impl StreamingToolCallAccumulator {
     }
 
     /// Anthropic Messages streaming: a `content_block_start` whose
-    /// `content_block.type == "tool_use"` opens the call (name + stable id) at
+    /// `content_block` [`is_typed_tool_use`] opens the call (name + stable id) at
     /// the frame's content-block `index`, and each `content_block_delta` whose
     /// `delta.type == "input_json_delta"` appends `delta.partial_json` bytes to
-    /// that same block.
+    /// that same block. A `message_start` whose `message.content` is already
+    /// filled opens each such block at its position in the array.
     ///
     /// Text blocks (`text_delta`) are untouched, so ordinary prose still
     /// streams live. An `input_json_delta` at an index that never opened a
@@ -5681,43 +5772,25 @@ impl StreamingToolCallAccumulator {
             return;
         };
         match kind {
+            "message_start" => {
+                for (index, block) in anthropic_message_start_blocks(frame).iter().enumerate() {
+                    if is_typed_tool_use(block, "tool_use") {
+                        self.open_anthropic_block(index, block);
+                    }
+                }
+            }
             "content_block_start" => {
                 let Some(block) = frame.get("content_block") else {
                     return;
                 };
-                if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                if !is_typed_tool_use(block, "tool_use") {
                     return;
                 }
                 let Some(index) = block_index(frame) else {
                     self.malformed = true;
                     return;
                 };
-                // Anthropic opens a tool_use block with an EMPTY `input` object
-                // and streams the argument bytes as `input_json_delta`
-                // fragments. A NON-empty seed object cannot be concatenated
-                // with those string fragments, so it is ungovernable rather
-                // than merged into a synthetic argument document.
-                if block
-                    .get("input")
-                    .is_some_and(|input| !input.as_object().is_some_and(|o| o.is_empty()))
-                {
-                    self.malformed = true;
-                }
-                let call_id = match block.get("id") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
-                    Some(_) => {
-                        self.malformed = true;
-                        None
-                    }
-                };
-                self.push_delta(
-                    0,
-                    ToolSlot::AnthropicBlock(index),
-                    call_id,
-                    block.get("name"),
-                    None,
-                );
+                self.open_anthropic_block(index, block);
             }
             "content_block_delta" => {
                 let Some(delta) = frame.get("delta") else {
@@ -5740,6 +5813,57 @@ impl StreamingToolCallAccumulator {
             }
             _ => {}
         }
+    }
+
+    /// Open the call of one Anthropic tool block at its content-block `index`.
+    fn open_anthropic_block(&mut self, index: usize, block: &Value) {
+        // Anthropic opens a tool_use block with an EMPTY `input` object
+        // and streams the argument bytes as `input_json_delta`
+        // fragments. A NON-empty seed object cannot be concatenated
+        // with those string fragments, so it is ungovernable rather
+        // than merged into a synthetic argument document.
+        let seed = block
+            .get("input")
+            .filter(|input| !input.as_object().is_some_and(|o| o.is_empty()));
+        // Anthropic documents that sequence only for a call the model
+        // makes directly, not for one made by the code the model runs.
+        // A block of a provider-run tool that opens with the whole
+        // `input` is therefore checked as it is.
+        let whole_arguments = seed
+            .filter(|input| {
+                input.is_object() && block.get("type").and_then(Value::as_str) != Some("tool_use")
+            })
+            .map(|input| Value::String(input.to_string()));
+        if seed.is_some() && whole_arguments.is_none() {
+            self.malformed = true;
+        }
+        let empty_arguments = seed.is_none() && block.get("input").is_some();
+        let call_id = match block.get("id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(id)) if !id.is_empty() => Some(id.as_str()),
+            Some(_) => {
+                self.malformed = true;
+                None
+            }
+        };
+        let slot = ToolSlot::AnthropicBlock(index);
+        if whole_arguments.is_some() && self.positions.contains_key(&(0, slot)) {
+            self.malformed = true;
+        }
+        self.push_delta(
+            0,
+            slot,
+            call_id,
+            block.get("name"),
+            whole_arguments.as_ref(),
+        );
+        let entry = self.entry(0, slot);
+        if entry.opened {
+            entry.ambiguous_identity = true;
+        }
+        entry.opened = true;
+        entry.whole_arguments |= whole_arguments.is_some();
+        entry.empty_arguments |= empty_arguments;
     }
 
     /// Cohere v2 streaming: `tool-call-start` carries
@@ -5849,6 +5973,9 @@ impl StreamingToolCallAccumulator {
         let args_str = args.and_then(Value::as_str);
         let non_string_args = args.is_some() && args_str.is_none();
         let entry = self.entry(choice, slot);
+        if entry.whole_arguments {
+            entry.ambiguous_identity = true;
+        }
         if let Some(id) = call_id.filter(|id| !id.is_empty()) {
             match &entry.call_id {
                 None => {
@@ -5916,16 +6043,22 @@ impl StreamingToolCallAccumulator {
             if c.name.is_empty() || c.non_string_args || c.ambiguous_identity {
                 return Err(CheckedFinalizeError::Ungovernable);
             }
+            let arguments = if c.arguments.is_empty() && c.empty_arguments {
+                "{}"
+            } else {
+                c.arguments.as_str()
+            };
             // One ambiguity scan per call: an ambiguous arguments document
             // makes the whole batch ungovernable (same class as a missing name).
-            if json_dup_keys::str_ambiguity(&c.arguments).is_some() {
+            if json_dup_keys::str_ambiguity(arguments).is_some() {
                 return Err(CheckedFinalizeError::AmbiguousArguments);
             }
             out.push(ToolCall {
                 name: c.name.clone(),
-                parsed_args: serde_json::from_str(&c.arguments).ok(),
+                parsed_args: serde_json::from_str(arguments).ok(),
                 args_ambiguous: false,
-                raw_args: c.arguments.clone(),
+                raw_args: arguments.to_string(),
+                a2a_method: false,
             });
         }
         Ok(out)
@@ -7099,12 +7232,15 @@ fn classify_event(event: &[u8]) -> SseEvent {
         return SseEvent::Uninspectable;
     };
     let mut data_lines: Vec<&str> = Vec::new();
+    let mut event_name = "";
     for line in sse_lines(text) {
         if let Some(rest) = line
             .strip_prefix("data: ")
             .or_else(|| line.strip_prefix("data:"))
         {
             data_lines.push(rest);
+        } else if let Some(name) = line.strip_prefix("event:") {
+            event_name = name.trim();
         }
     }
     if data_lines.is_empty() {
@@ -7125,10 +7261,38 @@ fn classify_event(event: &[u8]) -> SseEvent {
         return SseEvent::Ambiguous;
     }
     match serde_json::from_str::<Value>(trimmed) {
-        Ok(value) => SseEvent::Frame(value),
+        Ok(mut value) => {
+            restore_anthropic_event_type(&mut value, event_name);
+            SseEvent::Frame(value)
+        }
         // Well-formed JSON past the parser's limits was never inspected.
         Err(_) if is_well_formed_json(trimmed.as_bytes()) => SseEvent::Uninspectable,
         Err(_) => SseEvent::OtherData,
+    }
+}
+
+/// Give `frame` the Anthropic event type that only its `event:` line names.
+///
+/// The protocol names the type in both places, and intermediaries differ over
+/// which they preserve. Every reader of a frame goes by its `type`. A `type` the
+/// frame has is kept. The client still receives the bytes of the provider.
+fn restore_anthropic_event_type(frame: &mut Value, event_name: &str) {
+    if !matches!(
+        event_name,
+        "message_start"
+            | "content_block_start"
+            | "content_block_delta"
+            | "message_delta"
+            | "message_stop"
+    ) {
+        return;
+    }
+    let Some(members) = frame.as_object_mut() else {
+        return;
+    };
+    let kind = members.entry("type").or_insert(Value::Null);
+    if kind.is_null() {
+        *kind = Value::from(event_name);
     }
 }
 
@@ -7372,18 +7536,27 @@ fn openai_frame_has_tool_calls(frame: &Value) -> bool {
         })
 }
 
-/// Anthropic frame: a `content_block_start` opening a `tool_use` block, or a
-/// `content_block_delta` carrying an `input_json_delta`. Text blocks and
-/// `text_delta` frames are NOT held, so prose still streams live.
+/// The content blocks that an Anthropic `message_start` frame already carries.
+/// The array is normally empty, and each block arrives as an event of its own.
+fn anthropic_message_start_blocks(frame: &Value) -> &[Value] {
+    frame
+        .get("message")
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Anthropic frame: a `content_block_start` or `message_start` opening a tool
+/// call, or a `content_block_delta` carrying an `input_json_delta`. Text blocks
+/// and `text_delta` frames are NOT held, so prose still streams live.
 fn anthropic_frame_has_tool_calls(frame: &Value) -> bool {
     match frame.get("type").and_then(Value::as_str) {
-        Some("content_block_start") => {
-            frame
-                .get("content_block")
-                .and_then(|block| block.get("type"))
-                .and_then(Value::as_str)
-                == Some("tool_use")
-        }
+        Some("message_start") => anthropic_message_start_blocks(frame)
+            .iter()
+            .any(|block| is_typed_tool_use(block, "tool_use")),
+        Some("content_block_start") => frame
+            .get("content_block")
+            .is_some_and(|block| is_typed_tool_use(block, "tool_use")),
         Some("content_block_delta") => {
             frame
                 .get("delta")
@@ -7675,6 +7848,7 @@ fn tool_call_from(name: &str, args: Option<&Value>) -> ToolCall {
         raw_args,
         parsed_args,
         args_ambiguous,
+        a2a_method: false,
     }
 }
 
@@ -7748,7 +7922,31 @@ const TOOL_CALL_MARKER_KEYS: &[&str] = &[
 /// `"type"` discriminator values that tag a block as a tool/function call.
 /// Matched exactly, so OpenAI's `function_call_output` input item (and other
 /// prefixed relatives) are not claimed.
-const TOOL_CALL_MARKER_TYPES: &[&str] = &["tool_use", "toolUse", "function_call", "tool-call"];
+///
+/// `server_tool_use` belongs only here and not among the keys above: every
+/// Anthropic answer that used a server tool counts the uses in a
+/// `usage.server_tool_use` object, which is no call.
+const TOOL_CALL_MARKER_TYPES: &[&str] = &[
+    "tool_use",
+    "toolUse",
+    "server_tool_use",
+    "mcp_tool_use",
+    "function_call",
+    "tool-call",
+];
+
+/// Whether `block` is itself a tool call tagged with the `marker` type.
+///
+/// Anthropic tags the call of a tool it runs itself, one of its server tools or
+/// a tool of a connected MCP server, with a type of its own. Such a block has
+/// the `name` and `input` of a `tool_use` block, so the `tool_use` marker covers
+/// all three.
+fn is_typed_tool_use(block: &Value, marker: &str) -> bool {
+    match block.get("type").and_then(Value::as_str) {
+        Some("server_tool_use" | "mcp_tool_use") => marker == "tool_use",
+        kind => kind == Some(marker),
+    }
+}
 
 /// Node budget for [`body_carries_tool_call_marker`]. Every JSON value occupies
 /// at least one byte of its source document, and every governed document is
@@ -7890,7 +8088,7 @@ fn claimed_response_tool_call_nodes(json: &Value) -> HashSet<usize> {
     if let Some(blocks) = json.get("content").and_then(Value::as_array) {
         let holds_tool_use = blocks
             .iter()
-            .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"));
+            .any(|block| is_typed_tool_use(block, "tool_use"));
         if anthropic_envelope || holds_tool_use {
             claim_tool_use_blocks(blocks, "tool_use", &mut claimed);
         }
@@ -7924,7 +8122,7 @@ fn claimed_response_tool_call_nodes(json: &Value) -> HashSet<usize> {
 /// `extract_tool_use_blocks` walker reads.
 fn claim_tool_use_blocks(blocks: &[Value], marker: &str, claimed: &mut HashSet<usize>) {
     for block in blocks {
-        if block.get("type").and_then(Value::as_str) == Some(marker) {
+        if is_typed_tool_use(block, marker) {
             claimed.insert(node_addr(block));
         } else if let Some(nested) = block.get(marker) {
             claimed.insert(node_addr(nested));
@@ -7963,6 +8161,13 @@ fn claimed_stream_frame_nodes(frame: &Value) -> HashSet<usize> {
     }
     match frame.get("type").and_then(Value::as_str) {
         // Anthropic Messages.
+        Some("message_start") => {
+            for block in anthropic_message_start_blocks(frame) {
+                if is_typed_tool_use(block, "tool_use") {
+                    claimed.insert(node_addr(block));
+                }
+            }
+        }
         Some("content_block_start") => {
             if let Some(block) = frame.get("content_block") {
                 claimed.insert(node_addr(block));
@@ -8033,7 +8238,8 @@ fn tool_call_marker_is_live(value: &Value) -> bool {
 /// - **OpenAI Chat Completions** — `choices[].message.tool_calls[]` and the
 ///   legacy `choices[].message.function_call`.
 /// - **OpenAI Responses** — `output[]` items of `type: "function_call"`.
-/// - **Anthropic Messages** — `content[]` blocks of `type: "tool_use"`.
+/// - **Anthropic Messages** — `content[]` blocks of `type: "tool_use"`,
+///   `"server_tool_use"` or `"mcp_tool_use"`.
 /// - **Amazon Bedrock Converse** — `output.message.content[].toolUse`.
 /// - **Google Gemini** — `candidates[].content.parts[].functionCall`.
 /// - **Cohere v2 chat** and **Ollama `/api/chat`** —
@@ -8131,7 +8337,8 @@ fn extract_openai_responses_tool_calls(json: &Value, extract: &mut ResponseToolC
 }
 
 /// Anthropic Messages: `content[]` blocks of `type: "tool_use"` carrying `name`
-/// plus an `input` OBJECT (not a JSON string).
+/// plus an `input` OBJECT (not a JSON string). The blocks of a tool the
+/// provider runs count as `tool_use` blocks here ([`is_typed_tool_use`]).
 ///
 /// Claimed when the body carries the `type: "message"` / `role: "assistant"`
 /// envelope discriminators Anthropic always sends, OR when the `content` array
@@ -8147,7 +8354,7 @@ fn extract_anthropic_tool_calls(json: &Value, extract: &mut ResponseToolCallExtr
         Some(Value::Array(blocks)) => {
             let holds_tool_use = blocks
                 .iter()
-                .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_use"));
+                .any(|block| is_typed_tool_use(block, "tool_use"));
             if envelope || holds_tool_use {
                 extract_tool_use_blocks(blocks, "tool_use", "input", extract);
             }
@@ -8194,7 +8401,7 @@ fn extract_tool_use_blocks(
     extract: &mut ResponseToolCallExtract,
 ) {
     for block in blocks {
-        let call = if block.get("type").and_then(Value::as_str) == Some(marker) {
+        let call = if is_typed_tool_use(block, marker) {
             block
         } else if let Some(nested) = block.get(marker) {
             nested
@@ -8212,7 +8419,7 @@ fn extract_tool_use_blocks(
 /// is a single unique borrow: either the block itself (`{"type": marker, …}`)
 /// or the nested object (`{marker: {…}}`). Both providers accept both spellings.
 fn tool_use_block_call_mut<'a>(block: &'a mut Value, marker: &str) -> Option<&'a mut Value> {
-    let typed = block.get("type").and_then(Value::as_str) == Some(marker);
+    let typed = is_typed_tool_use(block, marker);
     let nested = !typed && block.get(marker).is_some();
     if typed {
         Some(block)
@@ -8511,6 +8718,7 @@ fn extract_mcp_tool_call(json: &Value) -> McpToolCallExtraction {
             raw_args: "{}".to_string(),
             parsed_args: Some(json!({})),
             args_ambiguous: false,
+            a2a_method: false,
         }),
         Some(arguments) => McpToolCallExtraction::Call(tool_call_from(name, Some(arguments))),
     }
@@ -8545,7 +8753,10 @@ fn extract_a2a_method(json: &Value) -> Option<ToolCall> {
         return None;
     }
     let canonical_method = super::a2a_gateway::canonical_a2a_method(method).unwrap_or(method);
-    Some(tool_call_from(canonical_method, json.get("params")))
+    Some(ToolCall {
+        a2a_method: true,
+        ..tool_call_from(canonical_method, json.get("params"))
+    })
 }
 
 fn request_model(json: &Value) -> Option<String> {

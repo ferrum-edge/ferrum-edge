@@ -44277,7 +44277,8 @@ async fn handle_proxy_request_inner(
         return Ok(build_response_from_normalized_reject(reject));
     }
 
-    // Circuit breaker check — per-target when upstream is configured, per-proxy otherwise
+    // Circuit breaker check — per `host:port`: the selected upstream target, or
+    // the proxy's own backend when no upstream is configured.
     // `cb_admission_open_epoch` is re-captured on retry-target rotation (the gRPC
     // and direct-H2 retry loops below) so a deferred streaming outcome is
     // stale-checked against the FINAL admitted target's generation, not the initial

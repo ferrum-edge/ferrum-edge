@@ -346,6 +346,11 @@ fn parse_udp_logging_config(
 ///
 /// Shared by runtime construction and the mode-aware plugin file-dependency
 /// phase so both node-local surfaces enforce the same usable-material contract.
+///
+/// Without `ca_path` the verifier trusts only the gateway's
+/// `FERRUM_TLS_CA_BUNDLE_PATH`, or the bundled public roots when no gateway
+/// bundle is set. The gateway settings come from `live_source`, so the
+/// file-dependency phase, which has none, checks only the plugin's own sources.
 pub(crate) fn materialize_dtls_material(
     host: &str,
     cert_path: Option<&str>,
@@ -385,13 +390,8 @@ pub(crate) fn materialize_dtls_material(
     let (server_name, server_cert_verifier) = if no_verify {
         (None, None)
     } else {
-        let root_store = if let Some(root_store) = configured_root_store {
-            root_store
-        } else {
-            let mut roots = rustls::RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            roots
-        };
+        let gateway_ca_path = live_source.and_then(PluginHttpClient::tls_ca_bundle_path);
+        let root_store = select_dtls_root_store(configured_root_store, gateway_ca_path)?;
         let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
             .map_err(|_| format!("udp_logging: invalid DTLS server name for `host`: {host:?}"))?;
         // With a live source the verifier follows CRL generations after a
@@ -411,6 +411,29 @@ pub(crate) fn materialize_dtls_material(
         server_name,
         server_cert_verifier,
     })
+}
+
+/// The trust anchors for a verified collector: the plugin's own CA, else the
+/// gateway bundle, else the bundled public roots. Each is exclusive.
+pub(crate) fn select_dtls_root_store(
+    configured: Option<rustls::RootCertStore>,
+    gateway_ca_path: Option<&str>,
+) -> Result<rustls::RootCertStore, String> {
+    if let Some(root_store) = configured {
+        return Ok(root_store);
+    }
+    if let Some(gateway_ca_path) = gateway_ca_path {
+        // A load failure is an error rather than a fallback to the public roots.
+        return crate::dtls::load_root_store_from_pem(gateway_ca_path).map_err(|error| {
+            format!(
+                "udp_logging: DTLS CA materialization failed for `FERRUM_TLS_CA_BUNDLE_PATH`: {}",
+                crate::startup::render_startup_error(error, &[])
+            )
+        });
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Ok(roots)
 }
 
 /// Cache key for identical enabled DTLS validation inputs.
@@ -1272,6 +1295,14 @@ impl UdpLogging {
     pub fn set_dtls_connect_timeout_ms_for_test(&self, timeout_ms: u64) {
         self.dtls_connect_timeout_ms
             .store(timeout_ms.max(1), Ordering::Relaxed);
+    }
+
+    /// Open the sender the flush worker would open and report why it failed.
+    #[cfg(feature = "test-support")]
+    pub async fn try_connect_for_test(&self) -> Result<(), String> {
+        create_sender(&self.flush_config, self.flush_config.dns_cache.as_ref())
+            .await
+            .map(|_| ())
     }
 
     /// Snapshot of the flush worker's currently pinned destination, if any.

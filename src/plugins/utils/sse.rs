@@ -27,7 +27,10 @@
 //! check still streams the body via the existing escape hatch. This helper
 //! covers the request-side case.
 use super::super::RequestContext;
-use super::ai_response_shapes::{MessageSideText, TOOL_CALL_WRAPPERS, visit_message_side_texts};
+use super::ai_response_shapes::{
+    MessageSideText, ResponsesEventField, TOOL_CALL_WRAPPERS, is_responses_event,
+    is_responses_event_field, visit_message_side_texts, visit_responses_event_fields,
+};
 use super::responses_finished::KnownTexts;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -807,6 +810,27 @@ pub const MAX_ANTHROPIC_CONTENT_BLOCKS: usize = 64;
 /// responses cap `candidateCount` in the single digits.
 pub const MAX_GEMINI_CANDIDATES: usize = 64;
 
+/// Members of a Gemini part that carry content [`SseReassembler`] does not fold,
+/// in both ProtoJSON spellings. One of these beside `text` makes the stream
+/// uninspectable, as it does in a part of its own.
+const GEMINI_UNFOLDED_PART_MEMBERS: &[&str] = &[
+    "inlineData",
+    "inline_data",
+    "fileData",
+    "file_data",
+    "function_call",
+    "functionResponse",
+    "function_response",
+    "executableCode",
+    "executable_code",
+    "codeExecutionResult",
+    "code_execution_result",
+    "toolCall",
+    "tool_call",
+    "toolResponse",
+    "tool_response",
+];
+
 /// Ceiling on the distinct live accumulators in EACH OpenAI-style family the
 /// reassembler keys by provider-supplied indexes: legacy Completions text and
 /// chat `delta.content` per choice, chat tool calls per `(choice, tool)`,
@@ -1122,6 +1146,44 @@ pub fn is_responses_tool_input_delta(event_type: &str) -> bool {
 /// `delta` string: output text, refusal, reasoning, or transcript.
 pub fn is_responses_text_delta(event_type: &str) -> bool {
     event_type.ends_with("output_text.delta") || responses_side_text_delta(event_type).is_some()
+}
+
+/// Responses-API events whose `delta` string is encoded audio.
+const RESPONSES_AUDIO_DELTAS: &[&str] = &["response.audio.delta", "response.output_audio.delta"];
+
+/// Members of a finished Responses-API event that are no output of their own:
+/// they name or qualify the event, or are read by another path.
+const RESPONSES_FINISHED_ENVELOPE: &[&str] = &[
+    "type",
+    "event_id",
+    "response_id",
+    "item_id",
+    "call_id",
+    "status",
+    "obfuscation",
+    "logprobs",
+    "delta",
+    "response",
+];
+
+/// Whether a member of a stream event holds a non-empty text at any depth.
+fn holds_content(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => items.iter().any(holds_content),
+        Value::Object(members) => members.values().any(holds_content),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// What the `delta` string of a Responses-API event holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResponsesDelta {
+    OutputText,
+    ToolInput,
+    SideText(SseTextKind, &'static str),
+    /// Encoded audio. It holds no text: what it says arrives as a transcript.
+    Audio,
 }
 
 fn responses_side_text_delta(event_type: &str) -> Option<(SseTextKind, &'static str)> {
@@ -2443,33 +2505,81 @@ impl SseReassembler {
         // Responses-API streaming carries the increment in a top-level `delta`
         // string discriminated by `type`; ignore the chat-completions shape, which
         // is handled separately and uses a nested object delta.
-        let Some(delta) = frame.get("delta").and_then(Value::as_str) else {
+        let Some((content, delta)) = self.responses_delta(frame) else {
             return;
         };
-        let Some(event_type) = frame.get("type").and_then(Value::as_str) else {
-            return;
-        };
-        if event_type.ends_with("output_text.delta") {
-            let output = index_field(frame, "output_index").unwrap_or(0);
-            let content = index_field(frame, "content_index").unwrap_or(0);
-            self.responses_text_mut(output, content).push_str(delta);
-            self.note_responses_fragment(SseTextKind::ResponsesText, output, content, delta);
+        let output = index_field(frame, "output_index").unwrap_or(0);
+        match content {
+            ResponsesDelta::OutputText => {
+                let content = index_field(frame, "content_index").unwrap_or(0);
+                self.responses_text_mut(output, content).push_str(delta);
+                self.note_responses_fragment(SseTextKind::ResponsesText, output, content, delta);
+            }
+            ResponsesDelta::ToolInput => {
+                self.responses_call_mut(output).arguments.push_str(delta);
+                self.note_responses_fragment(SseTextKind::ResponsesArguments, output, 0, delta);
+            }
+            ResponsesDelta::SideText(kind, location) => {
+                let part = index_field(frame, "content_index")
+                    .or_else(|| index_field(frame, "summary_index"))
+                    .unwrap_or(0);
+                self.push_side_text(kind, location, (output, part), delta);
+                self.note_responses_fragment(kind, output, part, delta);
+            }
+            ResponsesDelta::Audio => {}
+        }
+    }
+
+    /// The `delta` string of a Responses-API event and what it holds. `None` for
+    /// a frame without one, and for one this reassembler does not read.
+    fn responses_delta<'a>(&self, frame: &'a Value) -> Option<(ResponsesDelta, &'a str)> {
+        let delta = frame.get("delta").and_then(Value::as_str)?;
+        let event_type = frame.get("type").and_then(Value::as_str)?;
+        let content = if event_type.ends_with("output_text.delta") {
+            ResponsesDelta::OutputText
         } else if event_type.ends_with("function_call_arguments.delta")
             || (self.extended_provider_shapes && is_responses_tool_input_delta(event_type))
         {
-            let output = index_field(frame, "output_index").unwrap_or(0);
-            self.responses_call_mut(output).arguments.push_str(delta);
-            self.note_responses_fragment(SseTextKind::ResponsesArguments, output, 0, delta);
-        } else if self.extended_provider_shapes
-            && let Some((kind, location)) = responses_side_text_delta(event_type)
-        {
-            let output = index_field(frame, "output_index").unwrap_or(0);
-            let part = index_field(frame, "content_index")
-                .or_else(|| index_field(frame, "summary_index"))
-                .unwrap_or(0);
-            self.push_side_text(kind, location, (output, part), delta);
-            self.note_responses_fragment(kind, output, part, delta);
+            ResponsesDelta::ToolInput
+        } else if !self.extended_provider_shapes {
+            return None;
+        } else if let Some((kind, location)) = responses_side_text_delta(event_type) {
+            ResponsesDelta::SideText(kind, location)
+        } else if RESPONSES_AUDIO_DELTAS.contains(&event_type) {
+            ResponsesDelta::Audio
+        } else {
+            return None;
+        };
+        Some((content, delta))
+    }
+
+    /// Whether a Responses-API event carries content that neither this
+    /// reassembler nor
+    /// [`visit_finished_texts`](super::responses_finished::visit_finished_texts)
+    /// reads: an unknown `delta` or finished output. An event without content,
+    /// such as a lifecycle event, has none.
+    pub fn leaves_content_unread(&self, frame: &Value) -> bool {
+        if !is_responses_event(frame) {
+            return false;
         }
+        if frame.get("delta").is_some_and(holds_content) && self.responses_delta(frame).is_none() {
+            return true;
+        }
+        let mut unread = false;
+        visit_responses_event_fields(frame, &mut |field, _, value| {
+            unread |=
+                field == ResponsesEventField::Text && holds_content(value) && !value.is_string();
+        });
+        let event_type = frame.get("type").and_then(Value::as_str);
+        if unread || !event_type.is_some_and(|event_type| event_type.ends_with(".done")) {
+            return unread;
+        }
+        let mut members = frame.as_object().into_iter().flatten();
+        members.any(|(name, value)| {
+            holds_content(value)
+                && !is_responses_event_field(name)
+                && !RESPONSES_FINISHED_ENVELOPE.contains(&name.as_str())
+        })
     }
 
     /// Remember one fragment of a Responses-API text, which the stream repeats
@@ -2877,8 +2987,10 @@ impl SseReassembler {
     /// `inlineData`, `fileData`, `executableCode`, `codeExecutionResult`,
     /// `functionResponse`, a `thought` summary, or a part kind added after this
     /// code was written — so the caller marks the stream uninspectable, exactly
-    /// as an Anthropic `thinking` block does. A thought part's prose is still
-    /// absorbed where it exists, so nothing is dropped from what is scanned.
+    /// as an Anthropic `thinking` block does. A part that holds one of
+    /// [`GEMINI_UNFOLDED_PART_MEMBERS`] beside its text is no different. A
+    /// thought part's prose is still absorbed where it exists, so nothing is
+    /// dropped from what is scanned.
     fn absorb_gemini_part(&mut self, index: usize, part: &Value) -> bool {
         let Some(object) = part.as_object() else {
             return false;
@@ -2892,17 +3004,24 @@ impl SseReassembler {
             }
             return false;
         }
+        let mut folded = false;
         if let Some(text) = object.get("text") {
             let Some(text) = text.as_str() else {
                 return false;
             };
             self.gemini_candidate_mut(index).text.push_str(text);
-            return true;
+            folded = true;
         }
-        if let Some(call) = object.get("functionCall") {
-            return self.absorb_gemini_function_call(index, call);
+        if let Some(call) = object.get("functionCall").filter(|call| !call.is_null()) {
+            if !self.absorb_gemini_function_call(index, call) {
+                return false;
+            }
+            folded = true;
         }
-        false
+        folded
+            && !GEMINI_UNFOLDED_PART_MEMBERS
+                .iter()
+                .any(|name| object.get(*name).is_some_and(|member| !member.is_null()))
     }
 
     /// Fold a `functionCall` part's invoked name and `args` document into that

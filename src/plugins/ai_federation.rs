@@ -5352,13 +5352,50 @@ fn truncate_model_for_error(model: &str) -> String {
     format!("{truncated}… (truncated)")
 }
 
+/// Why a provider success body was refused.
+struct NormalizationFailure {
+    message: String,
+    /// The body is no answer of the provider API: not JSON, not an object, or an
+    /// error envelope. `false` for an answer object in a shape this gateway
+    /// cannot represent: the request shapes the answer, so it says nothing about
+    /// the provider's health.
+    circuit_failure: bool,
+}
+
+impl NormalizationFailure {
+    fn provider_fault(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            circuit_failure: true,
+        }
+    }
+}
+
+/// Whether `body`, which the `Value` parser refused, is a JSON object without an
+/// error envelope by the grammar alone.
+///
+/// That parser also refuses valid JSON: nesting past its depth limit, or a
+/// character escape cut in half. Both can come from what the caller asked for, so
+/// they are no provider fault. Skipping a value checks neither. It does not check
+/// UTF-8 either, so that comes first.
+fn is_answer_object_grammar(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        error: Option<serde::de::IgnoredAny>,
+    }
+    std::str::from_utf8(body).is_ok_and(|body| {
+        body.trim_ascii_start().starts_with('{')
+            && serde_json::from_str::<Envelope>(body).is_ok_and(|envelope| envelope.error.is_none())
+    })
+}
+
 /// Normalize a provider response to OpenAI Chat Completions format.
 fn normalize_response(
     provider_type: ProviderType,
     status: u16,
     body: &[u8],
     resolved_model: &str,
-) -> Result<(Value, TokenCounts), String> {
+) -> Result<(Value, TokenCounts), NormalizationFailure> {
     // Only 2xx responses may enter a provider success normalizer. Redirects
     // are never followed by PluginHttpClient and remain redirects; treating a
     // JSON 3xx body as a completion would rewrite it into a false 200.
@@ -5374,22 +5411,26 @@ fn normalize_response(
         ));
     }
 
-    let resp: Value = serde_json::from_slice(body)
-        .map_err(|e| format!("ai_federation: failed to parse provider response: {e}"))?;
+    let resp: Value = serde_json::from_slice(body).map_err(|e| NormalizationFailure {
+        message: format!("ai_federation: failed to parse provider response: {e}"),
+        circuit_failure: !is_answer_object_grammar(body),
+    })?;
 
-    let response_object = resp
-        .as_object()
-        .ok_or("ai_federation: provider success response must be a JSON object")?;
+    let response_object = resp.as_object().ok_or_else(|| {
+        NormalizationFailure::provider_fault(
+            "ai_federation: provider success response must be a JSON object",
+        )
+    })?;
     if response_object
         .get("error")
         .is_some_and(|error| !error.is_null())
     {
-        return Err(
-            "ai_federation: provider returned an error envelope with a success status".to_string(),
-        );
+        return Err(NormalizationFailure::provider_fault(
+            "ai_federation: provider returned an error envelope with a success status",
+        ));
     }
 
-    match provider_type {
+    let normalized = match provider_type {
         ProviderType::OpenAi
         | ProviderType::AzureOpenAi
         | ProviderType::Mistral
@@ -5403,7 +5444,11 @@ fn normalize_response(
         }
         ProviderType::AwsBedrock => normalize_from_bedrock(&resp, resolved_model),
         ProviderType::Cohere => normalize_from_cohere(&resp, resolved_model),
-    }
+    };
+    normalized.map_err(|message| NormalizationFailure {
+        message,
+        circuit_failure: false,
+    })
 }
 
 fn normalize_from_openai_compatible(resp: &Value) -> Result<(Value, TokenCounts), String> {
@@ -6530,6 +6575,12 @@ fn generate_short_id() -> String {
 // ---------------------------------------------------------------------------
 
 impl AiFederation {
+    /// Whether the circuit counts a provider status as a failure: a configured
+    /// fallback status or a redirect.
+    fn status_is_provider_failure(&self, status: u16) -> bool {
+        self.fallback_status_codes.contains(&status) || (300..400).contains(&status)
+    }
+
     /// Call a provider with bounded response collection and replay-safety
     /// classification for this non-idempotent POST.
     async fn call_provider(
@@ -6638,7 +6689,9 @@ impl AiFederation {
                 kind: ProviderCallFailureKind::ResponseTooLarge,
                 error_class: crate::retry::ErrorClass::ResponseBodyTooLarge,
                 headers: headers.clone(),
-                circuit_failure: true,
+                // The request can shape how long an answer is, so the size says
+                // nothing about the provider's health. Its status still does.
+                circuit_failure: self.status_is_provider_failure(status),
             },
             BoundedReadError::Stream(error) => ProviderCallFailure {
                 kind: ProviderCallFailureKind::Ambiguous,
@@ -6809,7 +6862,8 @@ enum StreamOutcome {
     /// terminal marker.
     Failed,
     /// No provider verdict exists. Client disconnect before headers, a
-    /// downstream policy cut of an unresolved 2xx body, a pre-dispatch
+    /// downstream policy cut of an unresolved 2xx body, one event over
+    /// `streaming.max_event_bytes` before the terminal marker, a pre-dispatch
     /// fail-closed rejection, and plain cancellation all land here: capacity
     /// and the half-open probe slot are returned WITHOUT scoring the circuit,
     /// because scoring an outcome the provider never produced would either
@@ -7715,8 +7769,15 @@ impl FederationSseGuard {
     /// still delivered, with the error frame appended.
     fn fail_closed(&mut self, reason: &'static str, released: Vec<u8>) -> ResponseStreamAction {
         // A provider that violated the SSE contract IS a provider fault, so the
-        // circuit is scored against it.
-        self.finish(StreamOutcome::Failed);
+        // circuit is scored against it. The length of one event is not: the
+        // request can shape it. After the terminal event any further byte is.
+        let outcome = if reason == STREAM_REASON_OVERSIZED_EVENT && self.retained_terminal.is_none()
+        {
+            StreamOutcome::Released
+        } else {
+            StreamOutcome::Failed
+        };
+        self.finish(outcome);
         let frame = stream_error_frame(reason);
         if released.is_empty() {
             return ResponseStreamAction::Terminate(Some(frame));
@@ -9113,9 +9174,7 @@ impl Plugin for AiFederation {
             // a slow non-2xx error body streams. Body termination /
             // `on_response_stream_terminated` / Drop apply the staged verdict
             // exactly once (including a client disconnect after these headers).
-            let outcome = if self.fallback_status_codes.contains(&response_status)
-                || (300..400).contains(&response_status)
-            {
+            let outcome = if self.status_is_provider_failure(response_status) {
                 StreamOutcome::Failed
             } else {
                 StreamOutcome::Succeeded
@@ -9909,16 +9968,20 @@ impl Plugin for AiFederation {
                         headers: resp_headers,
                     };
                 }
-                Err(e) => {
+                Err(failure) => {
                     if let Some(circuit) = &provider.circuit {
-                        circuit.record_failure(&provider.name, admission);
-                        if let Some(guard) = half_open_probe_guard.as_mut() {
-                            guard.resolve();
+                        if failure.circuit_failure {
+                            circuit.record_failure(&provider.name, admission);
+                            if let Some(guard) = half_open_probe_guard.as_mut() {
+                                guard.resolve();
+                            }
+                        } else if let Some(guard) = half_open_probe_guard.as_mut() {
+                            guard.release();
                         }
                     }
                     warn_sampled!(
                         provider = %provider.name,
-                        error = %e,
+                        error = %failure.message,
                         "ai_federation: response normalization failed"
                     );
                     // Only a completed 2xx can fail success normalization.
@@ -10751,7 +10814,8 @@ pub mod test_helpers {
         model: &str,
     ) -> Result<(Value, u64, u64, u64), String> {
         let pt = ProviderType::from_str(provider_type)?;
-        let (normalized, tokens) = normalize_response(pt, status, body, model)?;
+        let (normalized, tokens) =
+            normalize_response(pt, status, body, model).map_err(|failure| failure.message)?;
         Ok((
             normalized,
             tokens.prompt_tokens.unwrap_or(0),

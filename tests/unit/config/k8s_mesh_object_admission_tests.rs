@@ -189,6 +189,45 @@ fn refused_objects() -> Vec<(K8sObject, &'static str)> {
         (
             object(
                 SECURITY,
+                "AuthorizationPolicy",
+                "apps",
+                "broken-exclusion",
+                json!({
+                    "action": "ALLOW",
+                    "rules": [{"from": [{"source": {"notNamespaces": ["team-?"]}}]}]
+                }),
+            ),
+            "source_negation.not_namespace_patterns[0]",
+        ),
+        (
+            object(
+                SECURITY,
+                "AuthorizationPolicy",
+                "apps",
+                "broken-method",
+                json!({
+                    "action": "DENY",
+                    "rules": [{"to": [{"operation": {"methods": ["P*T"]}}]}]
+                }),
+            ),
+            "is not a valid method pattern",
+        ),
+        (
+            object(
+                SECURITY,
+                "AuthorizationPolicy",
+                "apps",
+                "path-template",
+                json!({
+                    "action": "ALLOW",
+                    "rules": [{"to": [{"operation": {"notPaths": ["/tenants/{*}/admin"]}}]}]
+                }),
+            ),
+            "is not a valid path pattern",
+        ),
+        (
+            object(
+                SECURITY,
                 "RequestAuthentication",
                 "apps",
                 "unusable-keys",
@@ -299,6 +338,56 @@ fn an_object_data_planes_would_refuse_is_refused_alone() {
             for topology in [MeshTopology::Sidecar, MeshTopology::EgressGateway] {
                 prepare(&translation.config, &runtime(topology, namespace));
             }
+        }
+    }
+}
+
+/// The patterns of every `to[]` entry are checked, also beside an entry without
+/// constraints and in either order.
+#[test]
+fn an_unconstrained_operation_does_not_hide_an_invalid_sibling() {
+    for (field, value, reason) in [
+        ("methods", "P*T", "is not a valid method pattern"),
+        ("notMethods", "GET POST", "is not a valid method pattern"),
+        ("paths", "/tenants/{*}/admin", "is not a valid path pattern"),
+        ("notPaths", "/a{b", "is not a valid path pattern"),
+        (
+            "hosts",
+            "api.example.com:http",
+            "is not a valid host pattern",
+        ),
+        (
+            "notHosts",
+            "api.example.com:http",
+            "is not a valid host pattern",
+        ),
+    ] {
+        let mut operation = json!({});
+        operation[field] = json!([value]);
+        let invalid = json!({"operation": operation});
+        let unconstrained = json!({"operation": {}});
+        for (index, to) in [
+            (0, json!([invalid, unconstrained])),
+            (1, json!([unconstrained, invalid])),
+        ] {
+            let policy = object(
+                SECURITY,
+                "AuthorizationPolicy",
+                "apps",
+                "siblings",
+                json!({"action": "DENY", "rules": [{"to": to}]}),
+            );
+            let (_, skipped) = translate(&[policy]);
+            let message = skipped
+                .values()
+                .next()
+                .unwrap_or_else(|| panic!("{field} at {index} must be refused"))
+                .to_string();
+            assert!(
+                message.contains(&format!("rules[].to[{index}].operation.{field}[0] "))
+                    && message.contains(reason),
+                "{field} at {index}: got {message}"
+            );
         }
     }
 }

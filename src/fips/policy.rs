@@ -9,6 +9,7 @@
 //! | file-mode SIGHUP reload | [`check_gateway_config`] |
 //! | database poll apply | [`check_gateway_config`] |
 //! | CP publication / DP apply | [`check_gateway_config`] |
+//! | Admin API plugin configuration write | [`check_plugin_config`] |
 //! | CP/DP namespace trust-bundle load | [`is_approved_jwt_algorithm`] |
 //! | rustls policy construction | [`check_tls_policy`] |
 //! | external secret resolution | [`check_external_secret_sources`] |
@@ -208,12 +209,35 @@ struct UnauthenticatedPeerKey {
     path: &'static str,
     /// The boolean value that *disables* verification.
     disabling_value: bool,
-    /// When `Some`, the key only takes effect if this sibling path is `true`,
-    /// and its absence then means "disabled" (an insecure default).
-    gated_by: Option<&'static str>,
+    /// When `Some`, the switch in the same document that turns the key on or off.
+    gated_by: Option<KeyGate>,
     /// Whether an *absent* key is itself a bypass, because the plugin defaults
     /// it insecurely once `gated_by` is engaged.
     absent_is_bypass: bool,
+}
+
+/// The switch an [`UnauthenticatedPeerKey`] depends on, named by its dotted path.
+#[derive(Clone, Copy)]
+enum KeyGate {
+    /// The plugin defaults the switch to `false`: only `true` engages the key.
+    OnlyWhenTrue(&'static str),
+    /// The plugin defaults the switch to `true`: only `false` disengages the key.
+    UnlessFalse(&'static str),
+}
+
+impl KeyGate {
+    fn engages(self, config: &serde_json::Value) -> bool {
+        match self {
+            Self::OnlyWhenTrue(path) => matches!(
+                lookup_dotted(config, path),
+                Some(serde_json::Value::Bool(true))
+            ),
+            Self::UnlessFalse(path) => !matches!(
+                lookup_dotted(config, path),
+                Some(serde_json::Value::Bool(false))
+            ),
+        }
+    }
 }
 
 /// Every plugin-owned, independently configurable verification opt-out.
@@ -228,6 +252,11 @@ struct UnauthenticatedPeerKey {
 /// would be unreachable. `tests/unit/tls/fips_policy_tests.rs` pins that
 /// relationship so removing the plugin-level rejection cannot silently orphan
 /// the key.
+///
+/// `workload_metrics`' `allow_plaintext` is deliberately absent too: mesh
+/// injection writes it beside every `http://` Telemetry or MeshConfig trace
+/// provider, and the injected document passes this same gate. A rule here would
+/// refuse the whole mesh configuration, not one operator-written opt-in.
 const UNAUTHENTICATED_PEER_PLUGIN_KEYS: &[UnauthenticatedPeerKey] = &[
     // Builds its own reqwest client and, when set, *also* drops the gateway CA
     // bundle rather than merely skipping verification.
@@ -245,7 +274,7 @@ const UNAUTHENTICATED_PEER_PLUGIN_KEYS: &[UnauthenticatedPeerKey] = &[
         plugin: "load_testing",
         path: "gateway_tls_no_verify",
         disabling_value: true,
-        gated_by: Some("gateway_tls"),
+        gated_by: Some(KeyGate::OnlyWhenTrue("gateway_tls")),
         absent_is_bypass: true,
     },
     // DTLS server-certificate verifier is skipped entirely.
@@ -310,7 +339,68 @@ const UNAUTHENTICATED_PEER_PLUGIN_KEYS: &[UnauthenticatedPeerKey] = &[
         plugin: "ai_stream_router",
         path: "providers[].allow_plaintext",
         disabling_value: true,
+        gated_by: Some(KeyGate::UnlessFalse("enabled")),
+        absent_is_bypass: false,
+    },
+    UnauthenticatedPeerKey {
+        plugin: "serverless_function",
+        path: "allow_plaintext",
+        disabling_value: true,
         gated_by: None,
+        absent_is_bypass: false,
+    },
+    UnauthenticatedPeerKey {
+        plugin: "request_mirror",
+        path: "allow_plaintext",
+        disabling_value: true,
+        gated_by: None,
+        absent_is_bypass: false,
+    },
+    UnauthenticatedPeerKey {
+        plugin: "otel_tracing",
+        path: "allow_plaintext",
+        disabling_value: true,
+        gated_by: None,
+        absent_is_bypass: false,
+    },
+    // The OPA reply and the approval verdict below are authorization decisions,
+    // so their sender must be authenticated.
+    UnauthenticatedPeerKey {
+        plugin: "opa",
+        path: "allow_plaintext",
+        disabling_value: true,
+        gated_by: None,
+        absent_is_bypass: false,
+    },
+    UnauthenticatedPeerKey {
+        plugin: "ai_tool_governor",
+        path: "approval.allow_plaintext",
+        disabling_value: true,
+        gated_by: Some(KeyGate::UnlessFalse("enabled")),
+        absent_is_bypass: false,
+    },
+    // Only the remote `gateway_addresses` fan-out reads this key. The local
+    // client's TLS switch is the separate `gateway_tls_no_verify` entry above.
+    UnauthenticatedPeerKey {
+        plugin: "load_testing",
+        path: "allow_plaintext",
+        disabling_value: true,
+        gated_by: None,
+        absent_is_bypass: false,
+    },
+    UnauthenticatedPeerKey {
+        plugin: "ai_semantic_firewall",
+        path: "provider.allow_plaintext",
+        disabling_value: true,
+        gated_by: Some(KeyGate::UnlessFalse("enabled")),
+        absent_is_bypass: false,
+    },
+    // The embedding endpoint is dialed only while semantic similarity is on.
+    UnauthenticatedPeerKey {
+        plugin: "ai_semantic_cache",
+        path: "semantic_embedding_allow_plaintext",
+        disabling_value: true,
+        gated_by: Some(KeyGate::OnlyWhenTrue("semantic_similarity_enabled")),
         absent_is_bypass: false,
     },
 ];
@@ -772,18 +862,42 @@ pub fn check_gateway_config(config: &GatewayConfig) -> Result<(), String> {
     check_gateway_config_enforced(config)
 }
 
-/// The enforced half of [`check_gateway_config`]. See
-/// [`check_env_config_enforced`] for why the gate is split out.
-pub fn check_gateway_config_enforced(config: &GatewayConfig) -> Result<(), String> {
-    let mut non_approved_plugins: Vec<String> = Vec::new();
-    let mut jwt_violations: Vec<String> = Vec::new();
-    let mut algorithm_violations: Vec<String> = Vec::new();
-    let mut peer_verification_violations: Vec<String> = Vec::new();
-    let mut dtls_violations: Vec<String> = Vec::new();
+/// Validate one plugin configuration against the per-plugin part of
+/// [`check_gateway_config`].
+///
+/// The Admin API calls this before it stores a plugin configuration, so that a
+/// write does not succeed that the next load would refuse.
+pub fn check_plugin_config(plugin: &PluginConfig) -> Result<(), String> {
+    if !super::is_enforcing() {
+        return Ok(());
+    }
+    check_plugin_config_enforced(plugin)
+}
 
-    for (index, plugin) in config.plugin_configs.iter().enumerate() {
+/// The enforced half of [`check_plugin_config`].
+pub fn check_plugin_config_enforced(plugin: &PluginConfig) -> Result<(), String> {
+    let mut violations = Violations::default();
+    violations.collect_plugin(plugin, "");
+    violations.refuse_transport()?;
+    violations.refuse_cryptography()
+}
+
+/// Violations collected from a configuration document, one list per diagnostic.
+#[derive(Default)]
+struct Violations {
+    peer_verification: Vec<String>,
+    dtls: Vec<String>,
+    non_approved_plugins: Vec<String>,
+    jwt_algorithms: Vec<String>,
+    algorithm_selections: Vec<String>,
+}
+
+impl Violations {
+    /// Collect every violation of one plugin configuration. A disabled one has
+    /// none. `position` prefixes an entry that needs its place in the document.
+    fn collect_plugin(&mut self, plugin: &PluginConfig, position: &str) {
         if !plugin.enabled {
-            continue;
+            return;
         }
         // `udp_logging` opens its own DTLS client session. The plugin itself is
         // approved in plaintext UDP form, so only the DTLS selection is
@@ -796,18 +910,93 @@ pub fn check_gateway_config_enforced(config: &GatewayConfig) -> Result<(), Strin
                 Some(serde_json::Value::Bool(true))
             )
         {
-            dtls_violations.push(format!("plugin_configs[#{}].udp_logging.dtls", index + 1));
+            self.dtls.push(format!("{position}udp_logging.dtls"));
         }
         if NON_APPROVED_PLUGINS.contains(&plugin.plugin_name.as_str()) {
             // The plugin name is a fixed Ferrum vocabulary entry, not operator
             // free text, so echoing it discloses nothing the operator did not
             // already write and is what makes the diagnostic actionable.
-            non_approved_plugins.push(plugin.plugin_name.clone());
+            self.non_approved_plugins.push(plugin.plugin_name.clone());
         }
-        collect_jwt_algorithm_violations(plugin, &mut jwt_violations);
-        collect_non_approved_algorithm_selections(plugin, &mut algorithm_violations);
-        collect_unauthenticated_peer_keys(plugin, &mut peer_verification_violations);
-        collect_redis_url_verification_fragments(plugin, &mut peer_verification_violations);
+        collect_jwt_algorithm_violations(plugin, &mut self.jwt_algorithms);
+        collect_non_approved_algorithm_selections(plugin, &mut self.algorithm_selections);
+        collect_unauthenticated_peer_keys(plugin, &mut self.peer_verification);
+        collect_redis_url_verification_fragments(plugin, &mut self.peer_verification);
+    }
+
+    fn refuse_transport(&mut self) -> Result<(), String> {
+        if !self.peer_verification.is_empty() {
+            self.peer_verification.sort();
+            self.peer_verification.dedup();
+            return Err(format!(
+                "configuration entr(ies) [{}] disable TLS/DTLS peer certificate verification, or \
+                 admit an unauthenticated transport, and are refused while FIPS mode is enforced. An \
+                 unverified peer defeats the point of an approved key exchange. See docs/fips.md.",
+                bounded_list(&self.peer_verification)
+            ));
+        }
+
+        // Reported after peer verification, deliberately: a DTLS surface that
+        // *also* disables peer verification gets the more specific opt-out
+        // diagnostic first, exactly as it did before DTLS itself became a refusal.
+        if !self.dtls.is_empty() {
+            self.dtls.sort();
+            self.dtls.dedup();
+            return Err(format!(
+                "configuration entr(ies) [{}] terminate or dial DTLS. {DTLS_REFUSAL_DETAIL}",
+                bounded_list(&self.dtls)
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn refuse_cryptography(&mut self) -> Result<(), String> {
+        if !self.non_approved_plugins.is_empty() {
+            self.non_approved_plugins.sort();
+            self.non_approved_plugins.dedup();
+            return Err(format!(
+                "plugin(s) [{}] perform cryptography outside the selected AWS-LC FIPS module \
+                 implementation and are refused while FIPS mode is enforced. See docs/fips.md for \
+                 module-routed \
+                 alternatives.",
+                bounded_list(&self.non_approved_plugins)
+            ));
+        }
+
+        if !self.jwt_algorithms.is_empty() {
+            self.jwt_algorithms.sort();
+            self.jwt_algorithms.dedup();
+            return Err(format!(
+                "JWT/JWS algorithm(s) [{}] are not in the approved set while FIPS mode is enforced. \
+                 Approved: {}.",
+                bounded_list(&self.jwt_algorithms),
+                APPROVED_JWT_ALGORITHMS.join(", ")
+            ));
+        }
+
+        if !self.algorithm_selections.is_empty() {
+            self.algorithm_selections.sort();
+            self.algorithm_selections.dedup();
+            return Err(format!(
+                "plugin algorithm selection(s) [{}] name a primitive that is not approved for \
+                 signature generation or verification and are refused while FIPS mode is enforced. \
+                 See docs/fips.md.",
+                bounded_list(&self.algorithm_selections)
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+/// The enforced half of [`check_gateway_config`]. See
+/// [`check_env_config_enforced`] for why the gate is split out.
+pub fn check_gateway_config_enforced(config: &GatewayConfig) -> Result<(), String> {
+    let mut violations = Violations::default();
+
+    for (index, plugin) in config.plugin_configs.iter().enumerate() {
+        violations.collect_plugin(plugin, &format!("plugin_configs[#{}].", index + 1));
     }
 
     // ── Per-upstream and per-proxy backend peer verification ────────────
@@ -838,7 +1027,7 @@ pub fn check_gateway_config_enforced(config: &GatewayConfig) -> Result<(), Strin
     // sufficient to find the entry and discloses nothing.
     for (index, upstream) in config.upstreams.iter().enumerate() {
         if !upstream.backend_tls_verify_server_cert {
-            peer_verification_violations.push(format!(
+            violations.peer_verification.push(format!(
                 "upstreams[#{}].backend_tls_verify_server_cert=false",
                 index + 1
             ));
@@ -856,7 +1045,7 @@ pub fn check_gateway_config_enforced(config: &GatewayConfig) -> Result<(), Strin
         // upstream inherits that upstream's value, which the loop above already
         // covers.
         if !proxy.backend_tls_verify_server_cert {
-            peer_verification_violations.push(format!(
+            violations.peer_verification.push(format!(
                 "proxies[#{}].backend_tls_verify_server_cert=false",
                 index + 1
             ));
@@ -865,32 +1054,13 @@ pub fn check_gateway_config_enforced(config: &GatewayConfig) -> Result<(), Strin
         // DTLS dial selector for a stream proxy, so one rule covers both ends.
         // See [`DTLS_REFUSAL_DETAIL`].
         if proxy.backend_scheme == Some(BackendScheme::Dtls) {
-            dtls_violations.push(format!("proxies[#{}].backend_scheme=dtls", index + 1));
+            violations
+                .dtls
+                .push(format!("proxies[#{}].backend_scheme=dtls", index + 1));
         }
     }
 
-    if !peer_verification_violations.is_empty() {
-        peer_verification_violations.sort();
-        peer_verification_violations.dedup();
-        return Err(format!(
-            "configuration entr(ies) [{}] disable TLS/DTLS peer certificate verification, or \
-             admit an unauthenticated transport, and are refused while FIPS mode is enforced. An \
-             unverified peer defeats the point of an approved key exchange. See docs/fips.md.",
-            bounded_list(&peer_verification_violations)
-        ));
-    }
-
-    // Reported after peer verification, deliberately: a DTLS surface that
-    // *also* disables peer verification gets the more specific opt-out
-    // diagnostic first, exactly as it did before DTLS itself became a refusal.
-    if !dtls_violations.is_empty() {
-        dtls_violations.sort();
-        dtls_violations.dedup();
-        return Err(format!(
-            "configuration entr(ies) [{}] terminate or dial DTLS. {DTLS_REFUSAL_DETAIL}",
-            bounded_list(&dtls_violations)
-        ));
-    }
+    violations.refuse_transport()?;
 
     // ── Stored password representation ──────────────────────────────────
     // Ordinary validation already pins the `hmac_sha256:` form, so this is a
@@ -918,41 +1088,7 @@ pub fn check_gateway_config_enforced(config: &GatewayConfig) -> Result<(), Strin
         ));
     }
 
-    if !non_approved_plugins.is_empty() {
-        non_approved_plugins.sort();
-        non_approved_plugins.dedup();
-        return Err(format!(
-            "plugin(s) [{}] perform cryptography outside the selected AWS-LC FIPS module \
-             implementation and are refused while FIPS mode is enforced. See docs/fips.md for \
-             module-routed \
-             alternatives.",
-            bounded_list(&non_approved_plugins)
-        ));
-    }
-
-    if !jwt_violations.is_empty() {
-        jwt_violations.sort();
-        jwt_violations.dedup();
-        return Err(format!(
-            "JWT/JWS algorithm(s) [{}] are not in the approved set while FIPS mode is enforced. \
-             Approved: {}.",
-            bounded_list(&jwt_violations),
-            APPROVED_JWT_ALGORITHMS.join(", ")
-        ));
-    }
-
-    if !algorithm_violations.is_empty() {
-        algorithm_violations.sort();
-        algorithm_violations.dedup();
-        return Err(format!(
-            "plugin algorithm selection(s) [{}] name a primitive that is not approved for \
-             signature generation or verification and are refused while FIPS mode is enforced. \
-             See docs/fips.md.",
-            bounded_list(&algorithm_violations)
-        ));
-    }
-
-    Ok(())
+    violations.refuse_cryptography()
 }
 
 /// Stored password hashes carried by one credential value.
@@ -1085,11 +1221,9 @@ fn collect_unauthenticated_peer_keys(plugin: &PluginConfig, out: &mut Vec<String
         // not reported. This is the one place an "inert" setting is tolerated,
         // because here the gate is a value in the *same document* being
         // admitted rather than an inference about a different one.
-        if let Some(gate) = key.gated_by
-            && !matches!(
-                lookup_dotted(&plugin.config, gate),
-                Some(serde_json::Value::Bool(true))
-            )
+        if key
+            .gated_by
+            .is_some_and(|gate| !gate.engages(&plugin.config))
         {
             continue;
         }

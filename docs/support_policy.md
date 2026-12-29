@@ -291,11 +291,11 @@ stays not-ready until it applies a snapshot from a CP on the same build. See
 [cp_dp_mode.md](cp_dp_mode.md#bounded-last-known-good-configuration-age).
 
 **Mesh data planes** subscribe with `MeshSubscribe` (or Ferrum xDS). The CP
-checks major/minor version compatibility, but the mesh slice root and its policy
-members are closed schemas, so a patch release that adds a member is refused by
-an older data plane, which keeps serving its last accepted slice. Run mesh
-control planes and data planes on the same build and upgrade them in the same
-order.
+checks major/minor version compatibility on `MeshSubscribe` only. The mesh slice
+root and its policy members are closed schemas, so a release that adds a member
+is refused by an older data plane, which keeps serving its last accepted slice.
+Run mesh control planes and data planes on the same build and upgrade them in the
+same order.
 
 **Breaking changes:** any change to the ConfigSync messages, frame semantics, or
 snapshot/delta JSON contract bumps the revision, and can happen in any release.

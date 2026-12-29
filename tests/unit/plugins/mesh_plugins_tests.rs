@@ -8656,6 +8656,92 @@ async fn mesh_authz_node_waypoint_inbound_relay_enforces_capture_destination_den
     assert_eq!(deny_policy(&ctx), Some("payments-deny"));
 }
 
+/// A relayed request's HTTP-only fields are left to the source only when the
+/// slice's NodeWaypoint inventory lists the relaying peer as fronting the
+/// asserted identity. An operator `asserts` entry alone trusts the
+/// identity, and the relay is still judged as a Layer-4 session.
+#[tokio::test]
+async fn mesh_authz_relay_http_fields_need_a_node_waypoint_inventory_entry() {
+    let method_rule = |name: &str, action: PolicyAction, method: &str| {
+        let mut policy = namespace_deny("payments", name);
+        policy.rules[0].action = action;
+        policy.rules[0].to = vec![RequestMatch {
+            methods: vec![method.to_string()],
+            ..RequestMatch::default()
+        }];
+        policy
+    };
+    let deny_delete = method_rule("deny-delete", PolicyAction::Deny, "DELETE");
+    let allow_get = method_rule("allow-get", PolicyAction::Allow, "GET");
+    let inventory = |peer: &str, fronted: &str| json!([{"spiffe_id": peer, "asserts": [fronted]}]);
+
+    for (why, node_waypoint_assertors, enforced_upstream) in [
+        ("no inventory", json!([]), false),
+        (
+            "an inventory entry for another peer",
+            inventory(CAPTURE_OTHER, CAPTURE_FRONTEND),
+            false,
+        ),
+        (
+            "an inventory entry that fronts another identity",
+            inventory(CAPTURE_RELAY_PEER, CAPTURE_OTHER),
+            false,
+        ),
+        (
+            "an inventory entry that fronts the asserted identity",
+            inventory(CAPTURE_RELAY_PEER, CAPTURE_FRONTEND),
+            true,
+        ),
+    ] {
+        for policies in [
+            vec![payments_frontend_only_allow(), deny_delete.clone()],
+            vec![allow_get.clone()],
+        ] {
+            let policy_name = policies[policies.len() - 1].name.clone();
+            let mut slice = serde_json::to_value(MeshSlice {
+                namespace: "ferrum".to_string(),
+                node_waypoint_capture_destinations: vec![capture_destination(
+                    "payments",
+                    "ledger",
+                    "10.244.1.7",
+                    &[8080],
+                )],
+                node_waypoint_capture_mesh_policies: policies,
+                node_waypoint_capture_mesh_policies_resolved: true,
+                ..MeshSlice::default()
+            })
+            .expect("slice serializes");
+            slice["node_waypoint_assertors"] = node_waypoint_assertors.clone();
+            let plugin = MeshAuthz::new(&json!({
+                "mesh_slice": slice,
+                "per_pod_policy_scoping": true,
+                "trusted_hbone_assertors": [{
+                    "assertor": CAPTURE_RELAY_PEER,
+                    "asserts": [CAPTURE_FRONTEND],
+                }],
+            }))
+            .expect("plugin config");
+            let mut ctx =
+                capture_relay_request(CAPTURE_RELAY_PEER, CAPTURE_FRONTEND, "10.244.1.7", 8080);
+            let result = plugin.authorize(&mut ctx).await;
+            assert_eq!(
+                matches!(result, PluginResult::Continue),
+                enforced_upstream,
+                "{why}, {policy_name}: got {result:?}"
+            );
+            assert_eq!(
+                ctx.metadata.contains_key("mesh_authz.upstream_enforced_l7"),
+                enforced_upstream,
+                "{why}, {policy_name}"
+            );
+            assert!(
+                !ctx.metadata.contains_key("mesh_authz.ignored_baggage"),
+                "{why}, {policy_name}: the asserted identity stays trusted"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn mesh_authz_node_waypoint_inbound_relay_capture_scope_fails_closed() {
     let refuse = |result: PluginResult, ctx: &RequestContext, why: &str| {

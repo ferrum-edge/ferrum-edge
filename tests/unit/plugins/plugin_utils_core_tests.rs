@@ -2794,6 +2794,77 @@ fn gemini_sse_unknown_part_kind_is_uninspectable() {
 }
 
 #[test]
+fn gemini_sse_part_with_text_and_other_content_is_uninspectable() {
+    // The same members beside `text` in ONE part: the text is folded, and the
+    // stream still must not report that everything was read.
+    let reassemble = |part: serde_json::Value| {
+        let frame = serde_json::json!({"candidates": [{"content": {"parts": [part]}}]});
+        reassemble_gemini(format!("data: {frame}\n\n").as_bytes())
+    };
+    for member in [
+        "inlineData",
+        "inline_data",
+        "fileData",
+        "file_data",
+        "function_call",
+        "functionResponse",
+        "function_response",
+        "executableCode",
+        "executable_code",
+        "codeExecutionResult",
+        "code_execution_result",
+        "toolCall",
+        "tool_call",
+        "toolResponse",
+        "tool_response",
+    ] {
+        for (value, readable) in [
+            (serde_json::json!({"output": "hidden"}), false),
+            (serde_json::Value::Null, true),
+        ] {
+            let mut part = serde_json::json!({"text": "benign"});
+            part[member] = value;
+            let (texts, inspectable) = reassemble(part);
+            assert_eq!(inspectable, readable, "{member}");
+            assert_eq!(
+                fragment(&texts, "$.candidates[0].content.parts[*].text").text,
+                "benign",
+                "{member}"
+            );
+        }
+    }
+    // Metadata of a text part is no content.
+    for member in ["thoughtSignature", "partMetadata", "videoMetadata"] {
+        let mut part = serde_json::json!({"text": "benign"});
+        part[member] = serde_json::json!("c2lnbmF0dXJl");
+        assert!(reassemble(part).1, "{member}");
+    }
+}
+
+#[test]
+fn gemini_sse_part_with_text_and_a_function_call_folds_both() {
+    let body = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"benign\",",
+        "\"functionCall\":{\"name\":\"lookup\",\"args\":{\"q\":\"x\"}}}]}}]}\n\n",
+    );
+    let (texts, inspectable) = reassemble_gemini(body.as_bytes());
+    assert!(inspectable);
+    for (path, text) in [
+        ("$.candidates[0].content.parts[*].text", "benign"),
+        (
+            "$.candidates[0].content.parts[*].functionCall.name",
+            "lookup",
+        ),
+        (
+            "$.candidates[0].content.parts[*].functionCall.args",
+            "{\"q\":\"x\"}",
+        ),
+    ] {
+        assert_eq!(fragment(&texts, path).text, text, "{path}");
+    }
+}
+
+#[test]
 fn gemini_sse_thought_part_is_scanned_and_fails_closed() {
     // A thought summary is the model's internal reasoning rather than the
     // client-visible answer — Gemini's analogue of Anthropic `thinking`. Its

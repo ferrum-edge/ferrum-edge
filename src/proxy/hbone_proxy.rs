@@ -1545,6 +1545,20 @@ pub(super) async fn handle_hbone_request(
         true,
     );
 
+    // A proxy bound to an upstream dials only that upstream's targets, on this
+    // path as on every other one: with nothing to select there is nothing to
+    // dial, and nothing to charge the breaker or passive health with.
+    if proxy.upstream_id.is_some() && upstream_target.is_none() {
+        return reject_connect_without_upstream_target(
+            state,
+            plugins,
+            ctx,
+            start_time,
+            plugin_execution_ns,
+        )
+        .await;
+    }
+
     // HBONE records the circuit-breaker outcome at header time (its `StreamingH2`
     // responses are excluded from the deferred-dispatch path, #1649); the
     // admission's probe ticket binds every settlement to its cycle (#6177, CB-1).
@@ -2221,6 +2235,19 @@ pub(super) async fn handle_hbone_udp_request(
             plugin_execution_ns,
             "hbone_udp_peer_auth_transport_mismatch",
             None,
+        )
+        .await;
+    }
+
+    // Same refusal as the byte-stream relay: a route override can bind this
+    // CONNECT to an upstream, and one with nothing to select has no destination.
+    if proxy.upstream_id.is_some() && upstream_target.is_none() {
+        return reject_connect_without_upstream_target(
+            state,
+            plugins,
+            ctx,
+            start_time,
+            plugin_execution_ns,
         )
         .await;
     }
@@ -3442,6 +3469,38 @@ where
         let _ = hop.shutdown().await;
     }
     (to_hop.payload_bytes(), to_tunnel.payload_bytes(), end)
+}
+
+/// Answer a CONNECT whose proxy is bound to an upstream that has no target to
+/// select, with the body and log phase that an ordinary HTTP request gets.
+async fn reject_connect_without_upstream_target(
+    state: &ProxyState,
+    plugins: &[Arc<dyn Plugin>],
+    ctx: &mut RequestContext,
+    start_time: Instant,
+    plugin_execution_ns: u64,
+) -> Response<ProxyBody> {
+    let reject = finalize_reject_response_with_after_proxy_hooks(
+        plugins,
+        ctx,
+        StatusCode::SERVICE_UNAVAILABLE,
+        Bytes::from_static(super::NO_UPSTREAM_TARGET_REJECT_BODY),
+        HashMap::new(),
+        false,
+    )
+    .await;
+    log_rejected_request(
+        plugins,
+        ctx,
+        reject.http_status.as_u16(),
+        start_time,
+        super::NO_UPSTREAM_TARGET_PHASE,
+        plugin_execution_ns,
+    )
+    .await;
+    ctx.terminal_record.mark_counted();
+    record_request(state, reject.http_status.as_u16());
+    build_response_from_normalized_reject(reject)
 }
 
 /// Shared INTERNAL_SERVER_ERROR reject for the HBONE UDP upgrade-handle

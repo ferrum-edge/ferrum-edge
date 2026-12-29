@@ -196,6 +196,7 @@ topology. Node-agent deployments have their own posture document:
 | Enforce, do not just monitor, the WAF | WAF plugin mode | enforcement mode; the default rule pack ships monitor-only | [Default rules ship monitor-only](waf.md#default-rules-ship-monitor-only--and-how-to-enforce-them) |
 | Bound request bodies | `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES` | a real ceiling; `0` is unlimited | [Size limits](size_limits.md) |
 | Keep plugin egress inside the backend policy | `FERRUM_BACKEND_ALLOW_IPS` and the CIDR lists | see §4 — plugin endpoints are screened by the same policy | [Backend Egress / SSRF Protection](configuration.md#backend-egress--ssrf-protection) |
+| Encrypt plugin egress | the TLS option or `https://` / `rediss://` URL of each log sink, alert channel, and Redis store | many plugins accept a cleartext destination without an opt-in | [Cleartext plugin egress](plugins.md#cleartext-plugin-egress) |
 | Review credential storage before choosing an auth plugin | consumer credentials | see [plugins.md](plugins.md) | [Plugin reference](plugins.md) |
 
 Plugin ordering is security-relevant: an authentication plugin that runs after a
@@ -243,7 +244,7 @@ warnings.
 
 | Setting | Why not |
 |---|---|
-| `FERRUM_TLS_NO_VERIFY=true` | Disables outbound TLS verification for **all** connections and bypasses backend SAN allow-list enforcement. Any on-path attacker becomes a valid backend. Refused in `mesh` mode when `FERRUM_MESH_PRODUCTION_MODE=true`; other modes do not consult that flag for this switch (FIPS enforce refuses it in every mode). |
+| `FERRUM_TLS_NO_VERIFY=true` | Disables outbound TLS verification for every client that inherits it and bypasses backend SAN allow-list enforcement. `load_testing` reads only its own `gateway_tls_no_verify`, and the `email` notification channel always verifies. Any on-path attacker becomes a valid backend. Refused in `mesh` mode when `FERRUM_MESH_PRODUCTION_MODE=true`; other modes do not consult that flag for this switch (FIPS enforce refuses it in every mode). |
 | `FERRUM_DP_GRPC_TLS_NO_VERIFY=true` | Not supported: **rejected at startup**. To reach a CP presenting a self-signed certificate, pin its CA with `FERRUM_DP_GRPC_TLS_CA_CERT_PATH`. |
 | `FERRUM_ADMIN_TLS_NO_VERIFY=true` | The admin HTTPS listener neither requires nor verifies client certificates, so any TLS client reaches the admin API. Refused in `mesh` mode when `FERRUM_MESH_PRODUCTION_MODE=true` (other modes do not consult that flag for this switch; FIPS enforce refuses it in every mode), and refused together with `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH` because a configured client CA demands verification. |
 | `FERRUM_ALLOW_INSECURE_ADMIN_HTTP=true` with a non-loopback plaintext admin bind | Downgrades the `database`/`cp` startup refusal to a warning and serves the management plane — and every operator bearer token that reaches it — in cleartext on a network-reachable interface. |

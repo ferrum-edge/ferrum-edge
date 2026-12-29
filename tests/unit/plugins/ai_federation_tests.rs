@@ -1867,6 +1867,48 @@ async fn streaming_truncation_scores_a_circuit_failure_after_a_2xx_header() {
     );
 }
 
+/// One event over the ceiling is the size of an answer, not a provider fault.
+/// The same event after the terminal marker breaks the stream contract.
+#[tokio::test]
+async fn streaming_oversized_event_is_neutral_before_the_terminal_marker() {
+    let (_, min_bytes, _, _) = test_helpers::streaming_bounds_for_test();
+    let oversized = format!("data: {}\n\n", "A".repeat(min_bytes + 1024));
+    let after_terminal = format!("data: [DONE]\n\n{oversized}");
+    for (body, outcome) in [(oversized, "released"), (after_terminal, "failed")] {
+        let plugin = streaming_plugin_with(json!({
+            "streaming": {"enabled": true, "max_event_bytes": min_bytes},
+            "providers": [openai_provider(json!({
+                "circuit_breaker": {"failure_threshold": 1, "cooldown_seconds": 30}
+            }))]
+        }));
+        assert!(test_helpers::open_and_cool_down_circuit_for_test(
+            &plugin, 0
+        ));
+        let (mut ctx, _headers, result) = claim_stream(&plugin, &streaming_body("gpt-4o")).await;
+        assert!(matches!(result, PluginResult::Continue), "{result:?}");
+        let mut response_headers = event_stream_response_headers();
+        let after = plugin
+            .after_proxy(&mut ctx, 200, &mut response_headers)
+            .await;
+        assert!(matches!(after, PluginResult::Continue), "{after:?}");
+
+        let mut inspector = plugin
+            .response_stream_inspector(&ctx, 200, Some("text/event-stream"))
+            .expect("guard");
+        let (out, terminated) = drive_guard(&mut inspector, &[&body]).await;
+        assert!(terminated, "an oversized event ends the stream");
+        assert!(!String::from_utf8_lossy(&out).contains("[DONE]"));
+        assert_eq!(
+            test_helpers::stream_outcome_for_test(&plugin, &ctx),
+            Some(outcome)
+        );
+        assert_eq!(
+            test_helpers::half_open_probe_in_flight_for_test(&plugin, 0),
+            Some(false)
+        );
+    }
+}
+
 /// `model_mapping` / `default_model` reach the provider (root finding 3): the
 /// claim owner rewrites the final provider-visible `model` and the final
 /// revalidation then accepts, where the un-rewritten body is refused.
@@ -6713,6 +6755,199 @@ async fn open_primary_circuit_fails_fast_when_fallback_is_disabled() {
     }
     assert_eq!(primary.received_requests().await.unwrap().len(), 1);
     assert!(secondary.received_requests().await.unwrap().is_empty());
+}
+
+/// Provider answers that end in a gateway `502`, with whether the circuit counts
+/// them: `(status, body, error code, counts as a failure)`. The body limit is
+/// [`SCORED_ANSWER_BODY_LIMIT`].
+fn scored_provider_answers() -> Vec<(u16, Vec<u8>, &'static str, bool)> {
+    const REFUSED: &str = "response_normalization_failed";
+    const TOO_LARGE: &str = "provider_response_too_large";
+    let answer = |object: &str, content: Value| {
+        json!({
+            "id": "chatcmpl-1",
+            "object": object,
+            "model": "gpt-4o",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string()
+    };
+    let nested = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let long = answer(
+        "chat.completion",
+        json!("long ".repeat(SCORED_ANSWER_BODY_LIMIT)),
+    );
+    let long_error = json!({"error": {"message": "x".repeat(SCORED_ANSWER_BODY_LIMIT)}});
+    let mut not_utf8 = answer("chat.completion", json!("Hi.")).into_bytes();
+    let text = not_utf8.iter().position(|byte| *byte == b'H').unwrap();
+    not_utf8[text] = 0xFF;
+    let texts = vec![
+        // An answer object in a shape the plugin cannot represent.
+        (
+            200,
+            answer("chat.completion.changed", json!("Hi.")),
+            REFUSED,
+            false,
+        ),
+        (200, answer("chat.completion", json!(7)), REFUSED, false),
+        // Valid JSON that the parser refuses: deep nesting, half a character.
+        (200, format!("{{\"a\":{nested}}}"), REFUSED, false),
+        (200, r#"{"a":"\ud83d"}"#.to_string(), REFUSED, false),
+        (
+            200,
+            format!("{{\"error\":null,\"a\":{nested}}}"),
+            REFUSED,
+            false,
+        ),
+        // No answer of the provider API.
+        (200, "<html>Bad gateway</html>".to_string(), REFUSED, true),
+        (200, String::new(), REFUSED, true),
+        (200, "{\"id\": \"chatcmpl-cut".to_string(), REFUSED, true),
+        (200, "[]".to_string(), REFUSED, true),
+        (
+            200,
+            json!({"error": {"message": "down"}}).to_string(),
+            REFUSED,
+            true,
+        ),
+        // An error envelope, also when the parser refuses the body.
+        (
+            200,
+            format!("{{\"a\":{nested},\"error\":{{\"message\":\"down\"}}}}"),
+            REFUSED,
+            true,
+        ),
+        (
+            200,
+            format!("{{\"error\":{{\"details\":{nested}}}}}"),
+            REFUSED,
+            true,
+        ),
+        // Over the limit: only the status can speak against the provider.
+        (200, long, TOO_LARGE, false),
+        (400, long_error.to_string(), TOO_LARGE, false),
+        (503, long_error.to_string(), TOO_LARGE, true),
+    ];
+    let mut answers: Vec<_> = texts
+        .into_iter()
+        .map(|(status, body, code, counts)| (status, body.into_bytes(), code, counts))
+        .collect();
+    answers.push((200, not_utf8, REFUSED, true));
+    answers
+}
+
+const SCORED_ANSWER_BODY_LIMIT: usize = 1024;
+
+fn scored_answer_config(server: &MockServer, failure_threshold: u32) -> Value {
+    json!({"providers": [{
+        "name": "primary",
+        "provider_type": "openai",
+        "api_key": "sk-test",
+        "model_patterns": ["gpt-*"],
+        "base_url": server.uri(),
+        "allow_plaintext": true,
+        "max_response_body_bytes": SCORED_ANSWER_BODY_LIMIT,
+        "circuit_breaker": {
+            "failure_threshold": failure_threshold,
+            "cooldown_seconds": 60,
+            "success_threshold": 1
+        }
+    }]})
+}
+
+async fn assert_refused_answer(plugin: &ai_federation::AiFederation, code: &str, case: &str) {
+    let mut ctx = post_json_ctx(&json!({
+        "model": "gpt-4o",
+        "messages": [{"role": "user", "content": "hello"}]
+    }));
+    match run_federation_final_body(plugin, &mut ctx, &json_headers()).await {
+        PluginResult::RejectBinary {
+            status_code, body, ..
+        } => {
+            assert_eq!(status_code, 502, "{case}");
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["code"], code, "{case}");
+        }
+        other => panic!("{case}: expected a gateway error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn refused_answers_count_for_the_circuit_only_when_the_provider_caused_them() {
+    for (status, body, code, counts) in scored_provider_answers() {
+        for failure_threshold in [1u32, 2] {
+            let head: String = String::from_utf8_lossy(&body).chars().take(40).collect();
+            let case = format!("{status} {head:?} threshold {failure_threshold}");
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status).set_body_bytes(body.clone()))
+                .mount(&server)
+                .await;
+            let config = scored_answer_config(&server, failure_threshold);
+            let plugin =
+                ai_federation::AiFederation::new(&config, create_test_http_client()).unwrap();
+            for request in 1..=failure_threshold {
+                assert_refused_answer(&plugin, code, &case).await;
+                assert_eq!(
+                    test_helpers::circuit_is_closed_for_test(&plugin, 0),
+                    Some(!counts || request < failure_threshold),
+                    "{case}: after request {request}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn refused_answers_free_the_half_open_probe() {
+    for (status, body, code, counts) in scored_provider_answers() {
+        let head: String = String::from_utf8_lossy(&body).chars().take(40).collect();
+        let case = format!("{status} {head:?}");
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status).set_body_bytes(body))
+            .mount(&server)
+            .await;
+        let config = scored_answer_config(&server, 1);
+        let plugin = ai_federation::AiFederation::new(&config, create_test_http_client()).unwrap();
+        assert!(test_helpers::open_and_cool_down_circuit_for_test(
+            &plugin, 0
+        ));
+
+        assert_refused_answer(&plugin, code, &case).await;
+        assert_eq!(
+            test_helpers::half_open_probe_in_flight_for_test(&plugin, 0),
+            Some(false),
+            "{case}"
+        );
+        assert_eq!(
+            test_helpers::circuit_is_closed_for_test(&plugin, 0),
+            Some(false),
+            "{case}: a refused answer never closes the circuit"
+        );
+        // A counted failure starts a new cooldown, so the next request does not
+        // reach the provider. An unscored probe is offered again at once.
+        let next_code = if counts {
+            "provider_circuit_open"
+        } else {
+            code
+        };
+        let mut ctx = post_json_ctx(&json!({
+            "model": "gpt-4o",
+            "messages": [{"role": "user", "content": "hello"}]
+        }));
+        match run_federation_final_body(&plugin, &mut ctx, &json_headers()).await {
+            PluginResult::RejectBinary { body, .. } => {
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["error"]["code"], next_code, "{case}");
+            }
+            other => panic!("{case}: expected a gateway error, got {other:?}"),
+        }
+    }
 }
 
 #[test]

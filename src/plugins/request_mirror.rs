@@ -2156,9 +2156,8 @@ impl RequestMirror {
         // The mirror request replays the backend-visible request — its body
         // by default and any allowlisted credential headers or query names —
         // to a second origin. Cleartext is admitted without an explicit opt-in
-        // only to a loopback IP literal (a co-located shadow service), the
-        // same rule every other plugin egress follows. The judgement uses the
-        // canonical host the mirror URL is built from.
+        // only to a loopback IP literal (a co-located shadow service). The
+        // judgement uses the canonical host the mirror URL is built from.
         let allow_plaintext = optional_bool(config, "allow_plaintext")?.unwrap_or(false);
         if mirror_protocol == "http"
             && !allow_plaintext

@@ -100,7 +100,7 @@ pub enum StreamSetupKind {
     ClientDisconnectedDuringAdmission, // client reset while fault injection delayed admission (client-side)
     DnsLookup,              // backend hostname did not resolve (backend-side, pre-wire)
     NoHealthyTargets,       // LB pool empty, empty subset, or no family-matching backends (backend-side)
-    CircuitBreakerOpen,     // per-proxy passive-health circuit breaker is open (backend-side)
+    CircuitBreakerOpen,     // passive-health circuit breaker is open (backend-side)
     BackendMaxConnectionsExceeded, // DestinationRule connectionPool.tcp.maxConnections cap hit at backend dial (backend-side)
     UnsupportedStreamPolicy, // configured stream policy this path cannot apply yet (backend-side)
     TargetTransportRequired, // selected target needs HBONE, mesh mTLS, cross-cluster or Unix-socket dispatch (gateway-local)
@@ -213,7 +213,7 @@ probing the session map afterwards:
 `NoHealthyTargets` and `CircuitBreakerOpen` are intentionally split: the former
 fires from LB target selection when **no candidate exists** (empty pool, empty
 subset, or no backend shares the session destination's address family). The
-latter fires from the per-proxy circuit-breaker check (passive health,
+latter fires from the circuit-breaker check (passive health,
 failure-rate threshold). An upstream whose targets are all failing **active**
 health checks still selects a target via the shared all-unhealthy fallback
 documented in [load_balancing.md](load_balancing.md) ("Fallback When All

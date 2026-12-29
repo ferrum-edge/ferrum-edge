@@ -1,14 +1,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ferrum_edge::config::types::{GatewayConfig, LoadBalancerAlgorithm, PluginConfig, Proxy};
+use ferrum_edge::RouterCache;
+use ferrum_edge::config::types::{
+    GatewayConfig, LoadBalancerAlgorithm, MAX_HOSTS_PER_PROXY, PluginConfig, Proxy,
+};
 use ferrum_edge::config_sources::k8s::{
     ISTIO_GATEWAY_KIND, K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
+    translate_k8s_objects_collecting_skips,
 };
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::load_balancer::LoadBalancerCache;
 use ferrum_edge::plugins::mesh_route_dispatch::MeshRouteDispatch;
-use ferrum_edge::plugins::{Plugin, PluginResult, RequestContext};
+use ferrum_edge::plugins::{Plugin, PluginResult, RequestContext, create_plugin};
 use serde_json::Value;
 
 fn options() -> K8sTranslationOptions {
@@ -3339,5 +3343,303 @@ fn mesh_l7_routing_istio_malformed_redirect_and_rewrite_operands_are_refused() {
         )
         .expect_err("a malformed operand must fail the resource closed");
         assert!(err.to_string().contains(needle), "{needle}: {err}");
+    }
+}
+
+fn named_virtual_service(name: &str, spec: Value) -> K8sObject {
+    let mut virtual_service = object("VirtualService", spec);
+    virtual_service.metadata.name = name.to_string();
+    virtual_service
+}
+
+/// One `http[]` entry that forwards every path under `prefix` to `backend`.
+fn forwarding_entry(prefix: &str, backend: &str) -> Value {
+    serde_json::json!({
+        "match": [{"uri": {"prefix": prefix}}],
+        "route": [{"destination": {
+            "host": format!("{backend}.default.svc.cluster.local"),
+            "port": {"number": 8080}
+        }}]
+    })
+}
+
+/// Translate `objects` with the refused ones left out, as the controller does,
+/// and return the configuration and each refused name with its reason.
+fn translate_with_refusals(objects: &[K8sObject]) -> (GatewayConfig, HashMap<String, String>) {
+    let (translation, skipped) = translate_k8s_objects_collecting_skips(objects, options())
+        .expect("the snapshot translates without the refused objects");
+    let mut config = translation.config;
+    config.normalize_fields();
+    let refused = skipped
+        .into_iter()
+        .map(|(key, error)| (key.name, error.to_string()))
+        .collect();
+    (config, refused)
+}
+
+/// How `config` serves a request: the backend host of its route, or the status
+/// the route's `request_termination` answers with.
+async fn served(config: &GatewayConfig, host: &str, path: &str) -> Result<String, u16> {
+    let route = RouterCache::new(config, 16)
+        .find_proxy(Some(host), path)
+        .unwrap_or_else(|| panic!("a route serves {host}{path}"));
+    let termination = config.plugin_configs.iter().find(|plugin| {
+        plugin.plugin_name == "request_termination"
+            && route
+                .proxy
+                .plugins
+                .iter()
+                .any(|association| association.plugin_config_id == plugin.id)
+    });
+    let Some(termination) = termination else {
+        return Ok(route.proxy.backend_host.clone());
+    };
+    let plugin = create_plugin("request_termination", &termination.config)
+        .expect("termination config constructs")
+        .expect("built-in plugin");
+    let mut ctx = RequestContext::new("127.0.0.1".to_string(), "GET".to_string(), path.to_string());
+    match plugin.on_request_received(&mut ctx).await {
+        PluginResult::Reject { status_code, .. }
+        | PluginResult::RejectBinary { status_code, .. } => Err(status_code),
+        PluginResult::Continue => panic!("{host}{path}: the route must answer itself"),
+    }
+}
+
+/// A VirtualService with `directResponse` or `delegate` in any `http[]` entry
+/// is refused as a whole. Each of its hosts keeps one route, which answers
+/// every path with 500, and none of its HTTP or L4 routes forwards.
+#[tokio::test]
+async fn mesh_l7_routing_unsupported_http_action_closes_every_host() {
+    for (field, action) in [
+        ("directResponse", serde_json::json!({"status": 403})),
+        ("delegate", serde_json::json!({"name": "team-a"})),
+    ] {
+        for index in [0, 1] {
+            let mut unsupported = serde_json::json!({"match": [{"uri": {"prefix": "/blocked"}}]});
+            unsupported[field] = action.clone();
+            let mut entries = vec![forwarding_entry("/", "api")];
+            entries.insert(index, unsupported);
+            let (config, refused) = translate_with_refusals(&[named_virtual_service(
+                "closed",
+                serde_json::json!({
+                    "hosts": ["API.example.com", "*.apps.example.com"],
+                    "http": entries,
+                    "tcp": [{
+                        "match": [{"port": 9000}],
+                        "route": forwarding_entry("/", "api")["route"].clone()
+                    }]
+                }),
+            )]);
+
+            let reason = &refused["closed"];
+            assert!(
+                reason.contains(&format!("http[{index}].{field} is not supported")),
+                "{reason}"
+            );
+            assert_eq!(config.proxies.len(), 2, "one route per host");
+            assert!(config.upstreams.is_empty());
+            for host in ["api.example.com", "one.apps.example.com"] {
+                for path in ["/", "/blocked", "/blocked/below", "/other"] {
+                    assert_eq!(
+                        served(&config, host, path).await,
+                        Err(500),
+                        "{field} at {index}: {host}{path}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The route that closes a host wins over a route of another VirtualService on
+/// the same host and path. More specific paths and other hosts keep theirs, and
+/// refused VirtualServices with overlapping hosts share the closing routes.
+#[tokio::test]
+async fn mesh_l7_routing_closed_hosts_keep_the_other_routes_valid() {
+    let refused_with_hosts = |name: &str, hosts: Value| {
+        named_virtual_service(
+            name,
+            serde_json::json!({"hosts": hosts, "http": [{"directResponse": {"status": 403}}]}),
+        )
+    };
+    let routed = |name: &str, host: &str, prefix: &str| {
+        named_virtual_service(
+            name,
+            serde_json::json!({"hosts": [host], "http": [forwarding_entry(prefix, name)]}),
+        )
+    };
+    let (config, refused) = translate_with_refusals(&[
+        refused_with_hosts(
+            "closed",
+            serde_json::json!(["shared.example.com", "*.a.example.com"]),
+        ),
+        refused_with_hosts(
+            "closed-too",
+            serde_json::json!(["shared.example.com", "*.b.a.example.com", "*"]),
+        ),
+        routed("same-path", "shared.example.com", "/"),
+        routed("other-path", "shared.example.com", "/api"),
+        routed("other-host", "other.example.com", "/"),
+    ]);
+
+    let mut names: Vec<&str> = refused.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["closed", "closed-too", "same-path"], "{refused:?}");
+    config
+        .validate_unique_listen_paths()
+        .expect("a data plane accepts the route table");
+    config
+        .validate_unique_resource_ids()
+        .expect("every route is published once");
+
+    for (host, path, expected) in [
+        ("shared.example.com", "/", Err(500)),
+        ("shared.example.com", "/api", Ok("other-path")),
+        ("other.example.com", "/", Ok("other-host")),
+        ("one.a.example.com", "/", Err(500)),
+        ("one.b.a.example.com", "/", Err(500)),
+    ] {
+        let expected = expected.map(|name| format!("{name}.default.svc.cluster.local"));
+        assert_eq!(served(&config, host, path).await, expected, "{host}{path}");
+    }
+
+    let bindings = &config.mesh.as_ref().unwrap().virtual_service_http_routes;
+    for name in ["closed", "closed-too"] {
+        let binding = bindings
+            .iter()
+            .find(|binding| binding.name == name)
+            .unwrap_or_else(|| panic!("{name} binds its closed hosts to the mesh"));
+        assert_eq!(binding.proxy_ids.len(), 2, "{name}");
+        for id in &binding.proxy_ids {
+            assert!(config.proxies.iter().any(|proxy| &proxy.id == id), "{id}");
+        }
+    }
+}
+
+/// One closing route covers the wildcards of several refused VirtualServices
+/// only if they have the same gateways and mesh visibility. Otherwise the older
+/// VirtualService keeps its route, as between two accepted ones.
+#[test]
+fn mesh_l7_routing_closed_wildcards_keep_their_scope() {
+    let closed_wildcard = |name: &str, host: &str, scope: &Value, created: &str| {
+        let mut spec =
+            serde_json::json!({"hosts": [host], "http": [{"directResponse": {"status": 403}}]});
+        for (field, value) in scope.as_object().expect("scope fields") {
+            spec[field] = value.clone();
+        }
+        let mut virtual_service = named_virtual_service(name, spec);
+        virtual_service.metadata.creation_timestamp = Some(created.to_string());
+        virtual_service
+    };
+    let mesh = serde_json::json!({});
+    let gateway = serde_json::json!({"gateways": ["istio-system/public"]});
+    let private = serde_json::json!({"exportTo": ["."]});
+    const OLDER: &str = "2026-01-01T00:00:00Z";
+    const NEWER: &str = "2026-02-01T00:00:00Z";
+    const BROAD: &str = "*.example.com";
+    const NARROW: &str = "*.dev.example.com";
+
+    for (broad, narrow, broad_created, narrow_created, host, bound) in [
+        (&mesh, &mesh, OLDER, NEWER, BROAD, vec!["broad", "narrow"]),
+        (&mesh, &mesh, NEWER, OLDER, BROAD, vec!["broad", "narrow"]),
+        (&gateway, &mesh, OLDER, NEWER, BROAD, vec![]),
+        (&gateway, &mesh, NEWER, OLDER, NARROW, vec!["narrow"]),
+        (&mesh, &private, OLDER, NEWER, BROAD, vec!["broad"]),
+        (&mesh, &private, NEWER, OLDER, NARROW, vec!["narrow"]),
+    ] {
+        let case = format!("{broad} {broad_created}, {narrow} {narrow_created}");
+        let (config, refused) = translate_with_refusals(&[
+            closed_wildcard("broad", BROAD, broad, broad_created),
+            closed_wildcard("narrow", NARROW, narrow, narrow_created),
+        ]);
+        assert_eq!(refused.len(), 2, "{case}: {refused:?}");
+        let hosts: Vec<&String> = config
+            .proxies
+            .iter()
+            .flat_map(|proxy| &proxy.hosts)
+            .collect();
+        assert_eq!(hosts, [host], "{case}");
+        let mut names: Vec<&str> = config
+            .mesh
+            .iter()
+            .flat_map(|mesh| &mesh.virtual_service_http_routes)
+            .map(|binding| binding.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, bound, "{case}");
+    }
+}
+
+/// A refused VirtualService closes at most as many hosts as one route can have.
+/// With more it closes none, and the refusal names the limit.
+#[test]
+fn mesh_l7_routing_closed_hosts_are_bounded() {
+    for (count, closed) in [
+        (MAX_HOSTS_PER_PROXY, MAX_HOSTS_PER_PROXY),
+        (MAX_HOSTS_PER_PROXY + 1, 0),
+    ] {
+        let hosts: Vec<String> = (0..count)
+            .map(|index| format!("host-{index}.example.com"))
+            .collect();
+        let (config, refused) = translate_with_refusals(&[named_virtual_service(
+            "closed",
+            serde_json::json!({"hosts": hosts, "http": [{"directResponse": {"status": 403}}]}),
+        )]);
+        assert_eq!(config.proxies.len(), closed, "{count} hosts");
+        let reason = &refused["closed"];
+        assert_eq!(
+            reason.contains(&format!("more than {MAX_HOSTS_PER_PROXY} entries")),
+            closed == 0,
+            "{count} hosts: {reason}"
+        );
+    }
+}
+
+/// The closed hosts are bound to the mesh as the VirtualService would be. An
+/// `exportTo` that cannot be read closes them for its own namespace.
+#[test]
+fn mesh_l7_routing_closed_hosts_keep_the_mesh_visibility() {
+    for (field, value, export_to) in [
+        ("gateways", serde_json::json!(["mesh"]), Some("*")),
+        ("gateways", serde_json::json!(["istio-system/public"]), None),
+        ("exportTo", serde_json::json!(["."]), Some(".")),
+        ("exportTo", serde_json::json!("team-a"), Some(".")),
+    ] {
+        let mut spec = serde_json::json!({
+            "hosts": ["api.example.com"],
+            "http": [{"directResponse": {"status": 403}}]
+        });
+        spec[field] = value.clone();
+        let (config, _) = translate_with_refusals(&[named_virtual_service("closed", spec)]);
+        assert_eq!(config.proxies.len(), 1, "{field} {value}");
+        let bound: Vec<&str> = config
+            .mesh
+            .iter()
+            .flat_map(|mesh| &mesh.virtual_service_http_routes)
+            .flat_map(|binding| &binding.export_to)
+            .map(String::as_str)
+            .collect();
+        assert_eq!(bound, Vec::from_iter(export_to), "{field} {value}");
+    }
+}
+
+/// A route needs a host, so a VirtualService without hosts (the target of a
+/// `delegate`) is refused and publishes no route at all.
+#[test]
+fn mesh_l7_routing_virtual_service_without_hosts_is_refused() {
+    let entry = forwarding_entry("/", "api");
+    for spec in [
+        serde_json::json!({"http": [entry]}),
+        serde_json::json!({"hosts": [], "http": [{"directResponse": {"status": 200}}]}),
+        serde_json::json!({"tcp": [{"match": [{"port": 9000}], "route": entry["route"]}]}),
+    ] {
+        let (config, refused) =
+            translate_with_refusals(&[named_virtual_service("target", spec.clone())]);
+        let reason = &refused["target"];
+        assert!(
+            reason.contains("spec.hosts is required") && reason.contains("http[].delegate"),
+            "{spec}: {reason}"
+        );
+        assert!(config.proxies.is_empty(), "{spec}");
     }
 }

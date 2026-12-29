@@ -37,12 +37,13 @@ use ferrum_edge::_test_support::{
 use ferrum_edge::capture::{CaptureConfig, CaptureMode};
 use ferrum_edge::cni::client::send_rpc;
 use ferrum_edge::cni::ownership::{
-    configure_cni_ownership_store, load_configured_cni_ownership,
+    configure_cni_ownership_store, load_configured_cni_ownership, load_durable_cni_ownership,
     reset_cni_ownership_store_for_tests, store_durable_cni_ownership,
 };
 use ferrum_edge::cni::rpc::{CniRpcRequest, CniRpcResponse, RpcVerb};
 use ferrum_edge::ebpf::{
-    CaptureContract, FallbackMode, MockEbpfBackend, NodeAgentMetrics, PodAttachmentState,
+    CaptureContract, FallbackMode, MockEbpfBackend, NODE_WAYPOINT_INGRESS_REDIRECT_MARK,
+    NodeAgentMetrics, NodeAgentProxyMode, PodAttachmentState,
 };
 use ferrum_edge::modes::node_agent::NodeAgentConfig;
 use ferrum_edge::modes::node_agent_cni_server::{cni_work_channel, spawn_cni_listener};
@@ -1502,6 +1503,16 @@ fn assert_sanitized_status_error(response: &CniRpcResponse) {
 static CNI_OWNERSHIP_STORE_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
+/// Restores the default (disabled) store even when an assertion fails, so
+/// later STATUS tests in this binary are not left refused.
+struct ResetOwnershipStore;
+
+impl Drop for ResetOwnershipStore {
+    fn drop(&mut self) {
+        reset_cni_ownership_store_for_tests();
+    }
+}
+
 async fn run_status_with_client(
     kube_client: &Client,
 ) -> (CniRpcResponse, DashMap<String, PodAttachmentState>) {
@@ -1668,15 +1679,6 @@ fn assert_status_ownership_refusal(response: &CniRpcResponse, refusal: &str) {
 #[cfg(unix)]
 #[tokio::test]
 async fn cni_status_fails_closed_while_durable_ownership_refuses_claims() {
-    /// Restores the default (disabled) store even when an assertion fails, so
-    /// later STATUS tests in this binary are not left refused.
-    struct ResetOwnershipStore;
-    impl Drop for ResetOwnershipStore {
-        fn drop(&mut self) {
-            reset_cni_ownership_store_for_tests();
-        }
-    }
-
     let _ownership_store = CNI_OWNERSHIP_STORE_LOCK.lock().await;
     let _reset = ResetOwnershipStore;
     let client = mock_status_probe_client(Arc::new(Mutex::new(MockStatusProbeState::default())));
@@ -3343,6 +3345,186 @@ async fn cni_add_retries_one_transient_metadata_failure() {
     assert_eq!(state.lock().expect("lock").hits, 2);
     assert!(enrolled.is_none());
     assert!(pod_states.is_empty());
+}
+
+/// Serves opted-in pods of namespace `demo` by name, each with the given number
+/// of declared TCP `containerPorts`.
+fn mock_opted_in_pods_client(pods: &'static [(&'static str, u16)]) -> Client {
+    let service = service_fn(move |request: Request<Body>| async move {
+        let name = request
+            .uri()
+            .path()
+            .strip_prefix("/api/v1/namespaces/demo/pods/")
+            .expect("ADD reads one pod of the demo namespace");
+        let port_count = pods
+            .iter()
+            .find(|(pod, _)| *pod == name)
+            .map(|(_, count)| *count)
+            .expect("ADD reads a pod this test serves");
+        let ports: Vec<serde_json::Value> = (0..port_count)
+            .map(|offset| json!({ "containerPort": 9000 + offset }))
+            .collect();
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "metadata": {
+                        "name": name,
+                        "namespace": "demo",
+                        "uid": format!("uid-{name}"),
+                        "resourceVersion": "1",
+                        "labels": { "ferrum.io/mesh": "enabled" }
+                    },
+                    "spec": { "containers": [{ "name": "app", "ports": ports }] },
+                    "status": {}
+                }))
+                .expect("serialize Pod"),
+            ))
+            .expect("build Pod response");
+        Ok::<_, Infallible>(response)
+    });
+    Client::new(service, "default")
+}
+
+/// The ownership store is one document for the whole node. A pod whose live
+/// port scope no longer fits its record keeps the last committed record and has
+/// its own ADD refused; other pods still record and release their ownership.
+#[tokio::test]
+async fn cni_ownership_limit_of_one_pod_does_not_refuse_other_pods() {
+    let _ownership_store = CNI_OWNERSHIP_STORE_LOCK.lock().await;
+    let _reset = ResetOwnershipStore;
+    let dir = tempdir().expect("tempdir");
+    let store = dir.path().join("cni-owned-attachments.test.v2");
+    configure_cni_ownership_store(Some(store.clone()));
+    load_configured_cni_ownership().expect("a missing store loads as empty");
+
+    let client = mock_opted_in_pods_client(&[("wide", 70), ("other", 1)]);
+    let mut backend = MockEbpfBackend::default();
+    let metrics = NodeAgentMetrics::default();
+    let redirect_off = status_probe_config();
+    let mut redirect_on = status_probe_config();
+    let contract = &mut redirect_on.capture_contract;
+    contract.proxy_mode = NodeAgentProxyMode::NodeWaypoint;
+    contract.ingress_redirect_ifaces = vec!["eth0".to_string()];
+    contract.node_waypoint_ingress_redirect_mark = NODE_WAYPOINT_INGRESS_REDIRECT_MARK;
+    contract.ingress_capture_port = 15006;
+    assert!(contract.ingress_redirect_enabled());
+
+    // Both pods are already tracked, so ADD reconciles them without needing a
+    // host route or a cgroup on the test machine.
+    let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+    for name in ["wide", "other"] {
+        pod_states.insert(
+            format!("uid-{name}"),
+            PodAttachmentState {
+                pod_uid: format!("uid-{name}"),
+                pod_name: name.to_string(),
+                namespace: "demo".to_string(),
+                pod_ip: None,
+                pod_ip6: None,
+                cgroup_path: None,
+                veth_iface: None,
+                attached: true,
+                include_ports_cgroup_ids: Vec::new(),
+                include_ports_policy: None,
+                workload_identity_cgroup_ids: Vec::new(),
+                node_probe_ports: Vec::new(),
+                inbound_redirect_ports: Vec::new(),
+            },
+        );
+    }
+    let request = |verb: RpcVerb, name: &str| CniRpcRequest {
+        pod_name: name.to_string(),
+        pod_uid: Some(format!("uid-{name}")),
+        container_id: format!("ctr-{name}"),
+        ..build_request(verb)
+    };
+    let recorded_ports = || -> Vec<(String, Vec<u16>)> {
+        load_durable_cni_ownership(&store)
+            .expect("the store stays readable")
+            .into_iter()
+            .map(|record| (record.pod_uid, record.cleanup.inbound_redirect_ports))
+            .collect()
+    };
+
+    let (response, _) = apply_cni_request_with_kube_metadata_for_test(
+        &mut backend,
+        &pod_states,
+        &redirect_off,
+        &metrics,
+        &client,
+        &request(RpcVerb::Add, "wide"),
+    )
+    .await;
+    assert_eq!(response, CniRpcResponse::Ok);
+    assert_eq!(
+        recorded_ports(),
+        [("uid-wide".to_string(), Vec::<u16>::new())]
+    );
+
+    // With the redirect on, the declared ports become part of the snapshot.
+    let (response, _) = apply_cni_request_with_kube_metadata_for_test(
+        &mut backend,
+        &pod_states,
+        &redirect_on,
+        &metrics,
+        &client,
+        &request(RpcVerb::Add, "wide"),
+    )
+    .await;
+    let CniRpcResponse::Error { reason } = &response else {
+        panic!("a pod over the record limit must be refused, got {response:?}");
+    };
+    assert!(
+        reason.contains("demo/wide")
+            && reason.contains("70 distinct TCP container ports to redirect")
+            && reason.contains("limit of 64"),
+        "the refusal must name the pod, the count and the limit: {reason}"
+    );
+    assert_eq!(
+        pod_states
+            .get("uid-wide")
+            .expect("the pod stays enrolled")
+            .inbound_redirect_ports
+            .len(),
+        70
+    );
+
+    let (response, _) = apply_cni_request_with_kube_metadata_for_test(
+        &mut backend,
+        &pod_states,
+        &redirect_on,
+        &metrics,
+        &client,
+        &request(RpcVerb::Add, "other"),
+    )
+    .await;
+    assert_eq!(response, CniRpcResponse::Ok);
+    assert_eq!(
+        recorded_ports(),
+        [
+            ("uid-other".to_string(), vec![9000]),
+            ("uid-wide".to_string(), Vec::<u16>::new()),
+        ]
+    );
+
+    for (name, left) in [("other", vec!["uid-wide"]), ("wide", Vec::new())] {
+        let (response, _) = apply_cni_request_with_kube_metadata_for_test(
+            &mut backend,
+            &pod_states,
+            &redirect_on,
+            &metrics,
+            &client,
+            &request(RpcVerb::Del, name),
+        )
+        .await;
+        assert_eq!(response, CniRpcResponse::Ok, "DEL {name}");
+        let recorded: Vec<String> = recorded_ports().into_iter().map(|(uid, _)| uid).collect();
+        assert_eq!(recorded, left, "records after DEL {name}");
+    }
 }
 
 /// `ferrum-cni` forwards the primary CNI's pod addresses from `prevResult` on

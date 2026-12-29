@@ -478,7 +478,10 @@ pub(super) struct BytesRuleSet {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum JsonPathSegment {
     Key(String),
-    Index(usize),
+    /// A segment that reads as an array index, with its text. It selects that
+    /// element of an array and the member of that name of an object, because
+    /// the rule cannot say which of the two shapes the client will send.
+    Index(usize, String),
 }
 
 #[derive(Debug)]
@@ -1206,7 +1209,7 @@ fn compile_json_path(path: &str, rule_id: &str) -> Result<Vec<JsonPathSegment>, 
             ));
         }
         if let Ok(index) = segment.parse::<usize>() {
-            segments.push(JsonPathSegment::Index(index));
+            segments.push(JsonPathSegment::Index(index, segment.to_string()));
         } else {
             segments.push(JsonPathSegment::Key(segment.to_string()));
         }
