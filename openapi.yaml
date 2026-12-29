@@ -14312,9 +14312,10 @@ components:
             The referenced proxy must exist. When a proxy is deleted, its
             proxy-scoped plugin configs are automatically deleted (cascade).
             Proxy-group-scoped plugins survive proxy deletion while another
-            proxy still lists them. A proxy or API-spec write that removes the
-            last association also deletes the config. A config that no proxy
-            lists yet is kept.
+            proxy still lists them. An ordinary proxy or API-spec write that
+            removes the last association also deletes the config; a conditional
+            deployment mutation keeps it. A config that no proxy lists yet is
+            kept.
         enabled:
           type: boolean
           default: true
