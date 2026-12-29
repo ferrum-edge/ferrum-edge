@@ -16442,7 +16442,7 @@ extensionProviders:
         assert_eq!(retry.retryable_status_codes, vec![409, 425, 503]);
         assert!(
             !retry.retry_on_connect_failure,
-            "explicit status codes need a response to match"
+            "explicit status codes do not cover a failed connection"
         );
     }
 
@@ -16476,7 +16476,7 @@ extensionProviders:
         assert!(retry.retryable_status_codes.contains(&599));
         assert!(
             !retry.retry_on_connect_failure,
-            "5xx alone must not force request buffering"
+            "5xx alone must not take bidirectional gRPC off the streaming path"
         );
     }
 
@@ -16639,7 +16639,7 @@ extensionProviders:
         assert_eq!(retry.retryable_status_codes, vec![418, 503]);
         assert!(
             !retry.retry_on_connect_failure,
-            "a bare status code needs a response to match"
+            "a bare status code does not cover a failed connection"
         );
         assert_eq!(
             virtual_service_retry_deferred_fields(&serde_json::json!({
