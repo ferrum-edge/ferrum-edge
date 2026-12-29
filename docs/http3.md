@@ -1254,7 +1254,7 @@ This means every WebSocket plugin works on H3 sessions unchanged:
 - All authentication, authorization, and `before_proxy` plugins (run BEFORE the bridge accepts the upgrade)
 - Method policy sees `GET`, the method of the backend WebSocket handshake: route `allowed_methods`, `mesh_authz` `:method`, and `opa` `input.method` evaluate an H3 Extended CONNECT exactly like an H1 `GET` Upgrade or an H2 Extended CONNECT. The `FERRUM_TLS_EARLY_DATA_METHODS` 0-RTT gate still matches the wire method (`CONNECT`): on HTTP/3 it runs before the rewrite, and the HTTP/2 Extended CONNECT gate, which runs after it, reads the request's own wire method; plain CONNECT and CONNECT-UDP keep `CONNECT`
 - Sticky-session cookies on the 200 response (same as H1/H2)
-- All logging plugins. WebSocket session records — the `TransactionSummary` emitted at upgrade time, the `websocket_backend_error` record for a failed backend handshake, and the session-end disconnect context — carry the wire method `http_method = "CONNECT"`, with status `200` for the upgrade and session-end records and `502` for `websocket_backend_error` (`504` for a connect or handshake timeout, `503` when the connection pool of a mesh destination refuses the dial at the `maxConnections` ceiling), matching the H2 Extended CONNECT path (an H1 Upgrade logs `GET`/`101`). A backend's own `3xx`-`5xx` answer to the upgrade is logged with `CONNECT` and that status, without `websocket_backend_error`. A request refused by routing, `allowed_methods`, a plugin rejection, or the `maxConnections` check before the dial is logged with the policy method `GET`; a gateway egress-policy denial is logged as `websocket_backend_error` with `CONNECT`/`502`
+- All logging plugins. WebSocket session records — the `TransactionSummary` emitted at upgrade time, the `websocket_backend_error` record for a failed backend handshake, and the session-end disconnect context — carry the wire method `http_method = "CONNECT"`, with status `200` for the upgrade and session-end records and `502` for `websocket_backend_error` (`504` for a connect or handshake timeout), matching the H2 Extended CONNECT path (an H1 Upgrade logs `GET`/`101`). A backend's own `3xx`-`5xx` answer to the upgrade is logged with `CONNECT` and that status, without `websocket_backend_error`. A request refused by routing, `allowed_methods`, a plugin rejection, or the DestinationRule `maxConnections` ceiling is logged with the policy method `GET`; a gateway egress-policy denial is logged as `websocket_backend_error` with `CONNECT`/`502`
 
 ### Frame masking — RFC 6455 §5.1 applies unchanged on HTTP/3
 
@@ -1318,7 +1318,7 @@ session-accounting infrastructure the H1/H2 path uses:
   its own `3xx`-`5xx` settles the ticket by that status, as on the HTTP path:
   `Failure` when `failure_status_codes` lists it, `Success` otherwise. A failure
   that says nothing about the backend's health (the `maxConnections` ceiling,
-  egress policy, or a backend that does not serve HTTP/1.1) settles it as
+  egress policy, or the error class `backend_protocol_mismatch`) settles it as
   `Neutral`. Successful 200 upgrades settle the ticket as
   `Success` so a half-open probe that
   bootstraps a WebSocket counts as a recovery sample.
