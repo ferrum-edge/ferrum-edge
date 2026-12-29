@@ -5234,6 +5234,14 @@ async fn handle_admin_request_inner(
             state.proxy_state.as_ref(),
             &registry.namespace_label_fragment(),
         ));
+        crate::plugins::mesh::prometheus_helpers::render_mesh_config_stream_connected(
+            &mut metrics_output,
+            state
+                .mesh_runtime_state
+                .as_ref()
+                .and_then(|rt| rt.config_stream_status()),
+            &registry.gateway_namespace_label_fragment(),
+        );
         // Append the active `__mesh_bpf_metrics` surface exactly once from the
         // current plugin-cache generation. Absent when the plugin is not in
         // the published configuration; zero-valued when active without an

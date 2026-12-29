@@ -10,6 +10,9 @@ use std::sync::Arc;
 
 use ferrum_edge::k8s_controller::metrics::ControllerMetrics;
 use ferrum_edge::modes::database::DatabaseDeltaPollMetrics;
+use ferrum_edge::modes::mesh::config_consumer::stream_lifecycle::{
+    MeshConfigStreamCredential, MeshStreamTimings, MeshStreamTracker,
+};
 use ferrum_edge::plugins::api_chargeback::{
     ChargebackRegistry, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_RETAINED_BYTES, InstanceScope,
 };
@@ -803,6 +806,16 @@ fn representative_exposition() -> String {
     .publish();
 
     let mut output = registry.render_uncached();
+    let config_stream = MeshStreamTracker::new(
+        "native",
+        MeshConfigStreamCredential::NotConfigured,
+        MeshStreamTimings::default(),
+    );
+    prometheus_helpers::render_mesh_config_stream_connected(
+        &mut output,
+        Some(config_stream.status(true)),
+        &registry.gateway_namespace_label_fragment(),
+    );
     output.push_str(&ferrum_edge::plugins::utils::jwks_cache::render_prometheus());
     output.push_str(&ferrum_edge::observability_delivery::render_prometheus());
     output.push_str(&ferrum_edge::plugins::utils::sink_loss::render_prometheus());
@@ -1176,6 +1189,7 @@ fn representative_metrics_exposition_matches_contract() {
         "ferrum_mesh_remote_discovery_last_success_timestamp_seconds",
         "ferrum_mesh_remote_discovery_endpoint_age_seconds",
         "ferrum_mesh_stream_listeners_unopened",
+        "ferrum_mesh_config_stream_connected",
         "ferrum_mesh_bpf_tcp_events_total",
         "ferrum_api_chargeable_calls_total",
         "ferrum_api_charges_total",

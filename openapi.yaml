@@ -2458,7 +2458,8 @@ paths:
         and recoveries. These labels never include raw resource IDs.
         Mesh mode adds identity and control-plane telemetry families for
         certificate expiry, rotation failures, CA health, trust-bundle
-        versions, config freshness, and mTLS handshake failures.
+        versions, config freshness, config stream state, and mTLS handshake
+        failures.
         The admin/management-plane connection limiter is always exposed:
         `ferrum_admin_active_connections` (gauge of admin connections in
         flight), `ferrum_admin_max_connections` and
@@ -4576,8 +4577,7 @@ paths:
                           installed in the future (clock skew) clamps to
                           zero rather than wrapping around. The control
                           plane does not resend an unchanged slice, so a
-                          large value is normal up to the config stream
-                          lifetime.
+                          large value is normal on a quiet mesh.
                       version:
                         type: string
                         description: |

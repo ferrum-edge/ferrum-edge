@@ -655,9 +655,9 @@ def validate_observability(results_dir: Path) -> None:
             )
     require_text(
         rule,
-        "ferrum_mesh_config_last_received_timestamp_seconds",
+        "expr: ferrum_mesh_config_stream_connected == 0",
         "Stale-config alert metric missing",
-        "FerrumMeshControlPlaneConfigStale must still reference the freshness timestamp",
+        "FerrumMeshControlPlaneConfigStale must fire on a lost config stream",
     )
     validate_metrics_bearer_https(results_dir)
     print("mesh observability scrape path ok")

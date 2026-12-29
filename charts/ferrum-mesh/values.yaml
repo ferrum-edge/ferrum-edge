@@ -763,12 +763,10 @@ observability:
     # Critical alert when an SVID has had less than this long until expiry for 2
     # minutes, so the default 600s (10m) fires with about 8 minutes left.
     svidExpiringCriticalSeconds: 600
-    # Warning alert when a data plane has installed no mesh slice for this long,
-    # for 10 minutes. The control plane does not resend an unchanged slice, so on
-    # a quiet mesh the age grows until the config stream is renewed. Keep this
-    # above FERRUM_CP_GRPC_MAX_STREAM_LIFETIME_SECONDS (default 3600), or the
-    # alert fires on a healthy mesh whose configuration does not change.
-    cpStaleConfigSeconds: 5400
+    # Warning alert when a data plane has had no connected config stream to a
+    # control plane for this many seconds. This is the hold time of the alert, so
+    # leave a data plane enough time to reconnect.
+    cpStaleConfigSeconds: 300
     policyDenyRatePerSecond: 1
     mtlsHandshakeFailureRatePerSecond: 0
     injectorFailureRatePerSecond: 0

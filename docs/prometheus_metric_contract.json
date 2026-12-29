@@ -3088,7 +3088,7 @@
     ],
     "subsystem": "mesh",
     "export_surface": "/metrics",
-    "bundled": "alert_and_dashboard",
+    "bundled": "dashboard",
     "emission": "conditional"
   },
   {
@@ -3128,6 +3128,18 @@
     "subsystem": "mesh",
     "export_surface": "/metrics",
     "bundled": "documented_only",
+    "emission": "conditional"
+  },
+  {
+    "name": "ferrum_mesh_config_stream_connected",
+    "type": "gauge",
+    "help": "1 while config_stream.state on the authenticated /health is connected, 0 otherwise. Absent when the mesh is configured from a file.",
+    "labels": [
+      "gateway_namespace"
+    ],
+    "subsystem": "mesh",
+    "export_surface": "/metrics",
+    "bundled": "alert",
     "emission": "conditional"
   },
   {

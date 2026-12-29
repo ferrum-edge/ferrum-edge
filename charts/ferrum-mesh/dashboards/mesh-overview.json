@@ -293,7 +293,7 @@
     {
       "id": 8,
       "title": "Mesh config freshness (seconds since last slice)",
-      "description": "An unchanged slice is not resent, so on a quiet mesh this grows to the config stream lifetime (3600 s by default) and then starts again. Red is the default FerrumMeshControlPlaneConfigStale threshold.",
+      "description": "Seconds since each data plane last received a slice. An old slice is normal on a quiet mesh, because the control plane does not resend an unchanged one. The FerrumMeshControlPlaneConfigStale alert reports a lost config stream.",
       "type": "stat",
       "datasource": {
         "type": "prometheus",
@@ -302,8 +302,8 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 24},
       "targets": [
         {
-          "expr": "time() - max by (namespace) (ferrum_mesh_config_last_received_timestamp_seconds)",
-          "legendFormat": "{{namespace}}",
+          "expr": "time() - max by (namespace, instance) (ferrum_mesh_config_last_received_timestamp_seconds)",
+          "legendFormat": "{{namespace}} {{instance}}",
           "refId": "A"
         }
       ],
@@ -314,14 +314,13 @@
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              {"color": "green", "value": null},
-              {"color": "red", "value": 5400}
+              {"color": "green", "value": null}
             ]
           }
         }
       },
       "options": {
-        "colorMode": "background",
+        "colorMode": "none",
         "reduceOptions": {"calcs": ["lastNotNull"]}
       }
     },

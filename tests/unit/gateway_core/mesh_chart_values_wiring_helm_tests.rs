@@ -813,15 +813,24 @@ fn svid_expiry_alert_defaults_fit_one_hour_svids() {
     }
 }
 
-/// The control plane does not resend an unchanged slice, so on a quiet mesh the
-/// freshness gauge moves only when the config stream is renewed.
+/// The control plane does not resend an unchanged slice, so the age of the slice
+/// says nothing about the stream: the alert reads the stream state instead.
 #[test]
-fn stale_config_alert_default_outlasts_the_config_stream() {
-    let stale = default_alert_seconds("cpStaleConfigSeconds");
-    let lifetime = ferrum_edge::grpc::auth::DEFAULT_GRPC_MAX_STREAM_LIFETIME_SECONDS;
+fn stale_config_alert_fires_on_a_lost_stream_not_on_an_old_slice() {
+    let rules = read_chart("templates/alerts-prometheusrule.yaml");
+    let rule = rules
+        .split("- alert: ")
+        .find(|rule| rule.starts_with("FerrumMeshControlPlaneConfigStale\n"))
+        .expect("the chart must ship FerrumMeshControlPlaneConfigStale");
     assert!(
-        stale > lifetime,
-        "cpStaleConfigSeconds={stale} fires on a healthy quiet mesh: a config stream lives {lifetime}s"
+        rule.contains("expr: ferrum_mesh_config_stream_connected == 0\n"),
+        "{rule}"
+    );
+    // The hold time must outlast an ordinary reconnect with some retries.
+    let hold = default_alert_seconds("cpStaleConfigSeconds");
+    assert!(
+        hold >= 5 * ferrum_edge::util::backoff::BACKOFF_MAX_SECS,
+        "cpStaleConfigSeconds={hold} fires while a data plane is still reconnecting"
     );
 
     let panels = dashboard_panels("mesh-overview.json");
@@ -833,6 +842,43 @@ fn stale_config_alert_default_outlasts_the_config_stream() {
             })
         })
         .expect("mesh-overview must chart config freshness");
-    assert_eq!(threshold(freshness, "red"), Some(stale), "{freshness}");
-    assert_eq!(threshold(freshness, "yellow"), None, "{freshness}");
+    assert!(
+        freshness["targets"][0]["expr"]
+            .as_str()
+            .is_some_and(|expr| expr.contains("by (namespace, instance)")),
+        "one fresh data plane must not hide the others: {freshness}"
+    );
+    for color in ["yellow", "orange", "red"] {
+        assert_eq!(threshold(freshness, color), None, "{freshness}");
+    }
+}
+
+#[test]
+fn helm_renders_the_stale_config_hold_time() {
+    // A float would render 1000000 as 1e+06, which is not a duration.
+    for (seconds, hold) in [(None, "300s"), (Some(1_000_000), "1000000s")] {
+        let mut values = serde_json::json!({
+            "observability": {
+                "enabled": true,
+                "metrics": {
+                    "allowedCidrs": "10.0.0.0/8",
+                    "serviceMonitor": {"enabled": false},
+                    "podMonitor": {"enabled": false}
+                }
+            }
+        });
+        if let Some(seconds) = seconds {
+            values["observability"]["alerts"]["cpStaleConfigSeconds"] = seconds.into();
+        }
+        let Some(rendered) = helm_template(&values) else {
+            return;
+        };
+        let manifest = rendered.expect("the bundled alerts must render");
+        assert!(
+            manifest.contains(&format!(
+                "expr: ferrum_mesh_config_stream_connected == 0\n          for: {hold}\n"
+            )),
+            "cpStaleConfigSeconds={seconds:?} must render as {hold}"
+        );
+    }
 }
