@@ -1002,7 +1002,7 @@ async fn post_with_invalid_proxy_field_returns_422() {
     let client = AdminClient::new(base);
 
     let proxy_id = uid("proxy");
-    // listen_port on an HTTP proxy is invalid
+    // A listen_port with a stream-only field needs an explicit backend_scheme.
     let spec = json!({
         "openapi": "3.1.0",
         "info": {"title": "T", "version": "1"},
@@ -1011,7 +1011,8 @@ async fn post_with_invalid_proxy_field_returns_422() {
             "backend_host": "b.internal",
             "backend_port": 443,
             "listen_path": format!("/{proxy_id}"),
-            "listen_port": 9090
+            "listen_port": 9090,
+            "frontend_tls": true
         }
     });
 
@@ -3593,7 +3594,7 @@ async fn post_with_multiple_validation_errors_returns_all_failures() {
     let client = AdminClient::new(base);
 
     let proxy_id = uid("proxy");
-    // Invalid proxy: `listen_port` on an HTTP proxy is rejected.
+    // Invalid proxy: `listen_port` with `frontend_tls` needs a `backend_scheme`.
     // Invalid plugin: `rate_limiting` with empty config.
     let spec = json!({
         "openapi": "3.1.0",
@@ -3603,7 +3604,8 @@ async fn post_with_multiple_validation_errors_returns_all_failures() {
             "backend_host": "backend.internal",
             "backend_port": 443,
             "listen_path": format!("/{proxy_id}"),
-            "listen_port": 9090
+            "listen_port": 9090,
+            "frontend_tls": true
         },
         "x-ferrum-plugins": [{
             "id": "bad-rl",
