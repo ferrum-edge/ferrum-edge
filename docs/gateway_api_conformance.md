@@ -961,7 +961,9 @@ not bounded by `request` on any frontend. Gateway-local
 plugin hooks on a non-gRPC request are not cancelled mid-hook; their time counts
 against the budget, which is enforced when each backend attempt starts, while it
 is awaited, in retry backoff, and while the body streams (the plugins the
-translator generates make no outbound calls). A client that stops reading a
+translator generates make no outbound calls). A response-stream inspector that
+is still waiting at that deadline is cancelled with the body, on every frontend.
+A client that stops reading a
 streamed response is cut when the transport next polls the body on HTTP/1.1
 and HTTP/2, and at the deadline itself on HTTP/3.
 
