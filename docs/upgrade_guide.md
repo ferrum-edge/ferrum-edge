@@ -109,8 +109,10 @@ those get the parameters unchanged.
 `aws_bedrock` and `cohere` no longer take a request in which a message has a
 `function_call` that is not `null`. With `fallback_enabled` the plugin tries the next
 matching provider. Otherwise, or if none takes the request, the answer is `400` with
-the code `invalid_request` or `provider_translation_failed`. For this refusal
-`error.message` says `uses the legacy function_call; use tool_calls`.
+the code `invalid_request` or `provider_translation_failed`. It is `503`
+(`provider_circuit_open`) if no provider was called and one that would take the
+request was skipped for its open circuit. For this refusal the `error.message` of a
+`400` says `uses the legacy function_call; use tool_calls`.
 
 Earlier releases dropped the member for the first four types, so the model did not
 see the call, and sent it unchanged to Cohere. They already refused a message that has
