@@ -6949,14 +6949,14 @@ See the dedicated
 complete schema, fail-closed behavior, examples, observability contract, and
 documented lifecycle limitations.
 
-**Provider coverage.** The buffered and streaming paths cover **different**
-provider sets, so read them separately.
-
-| Path | Provider shapes read |
-| --- | --- |
-| Buffered request tool definitions | OpenAI `tools[].function.name` and legacy `functions[].name`, Anthropic `tools[].name`, Google `tools[].functionDeclarations[].name`, Bedrock `toolConfig.tools[].toolSpec.name` |
-| Buffered response tool calls | OpenAI Chat Completions `choices[].message.tool_calls[]` and legacy `function_call`, OpenAI Responses `output[]` `type: "function_call"` items, Anthropic `content[]` `tool_use` blocks, Google `candidates[].content.parts[].functionCall`, Cohere v2 `message.tool_calls[]`, Bedrock Converse `output.message.content[].toolUse` |
-| Streaming SSE tool-call deltas | OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `delta.function_call`, OpenAI Responses `response.output_item.added` / `response.function_call_arguments.delta` (every `.done` / `response.completed` restatement must match the accumulated call exactly), Anthropic `content_block_start` / `input_json_delta`, Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall` — **these five only** |
+**Provider coverage.** The guide's
+[inspection surfaces](plugins/ai_tool_governor.md#inspection-surfaces) table
+lists every provider shape that is read. The buffered and streaming paths cover
+**different** provider sets, so read their rows separately: SSE tool-call deltas
+are reassembled for fewer providers than buffered tool calls are read for.
+[Streams that are not SSE](plugins/ai_tool_governor.md#streams-that-are-not-sse),
+such as the newline-delimited JSON that Ollama sends by default, are governed by
+either response surface.
 
 **Amazon Bedrock streaming is not accumulated.** There is no
 `application/vnd.amazon.eventstream` parser in this plugin: Bedrock's binary
