@@ -36,7 +36,7 @@ use crate::scaffolding::backends::{
     ScriptedTlsBackend, TcpStep, TlsConfig,
 };
 use crate::scaffolding::certs::TestCa;
-use crate::scaffolding::clients::{GetOptions, Http2Client, Http3Client};
+use crate::scaffolding::clients::{GetOptions, Http2Client, Http3Client, Http3Response};
 use crate::scaffolding::harness::GatewayHarness;
 use crate::scaffolding::ports::{
     BIND_DROP_SPAWN_ATTEMPTS, reserve_colocated_tcp_udp, reserve_port, reserve_refused_tcp_port,
@@ -46,6 +46,10 @@ use crate::scaffolding::to_file_mode_yaml;
 use bytes::Bytes;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
+
+use super::functional_ai_semantic_firewall_streaming_test::{
+    chat_event, unbounded_inspection_plugin,
+};
 
 /// The backend never FINs the first response: only STOP_SENDING releases its
 /// script to serve the follow-up on the SAME upstream QUIC connection. This
@@ -230,6 +234,16 @@ async fn spawn_h3_route_timeout_harness(
     timeouts: Value,
     retry: Option<Value>,
 ) -> (GatewayHarness, u16) {
+    spawn_h3_route_timeout_harness_with_plugin(backend_port, timeouts, retry, None).await
+}
+
+/// [`spawn_h3_route_timeout_harness`] with one more proxy-scoped plugin.
+async fn spawn_h3_route_timeout_harness_with_plugin(
+    backend_port: u16,
+    timeouts: Value,
+    retry: Option<Value>,
+    plugin: Option<Value>,
+) -> (GatewayHarness, u16) {
     let mut config: Value =
         serde_yaml::from_str(&file_mode_yaml_for_h3(backend_port)).expect("fixture config");
     // A read bound far past every route deadline below, so only the rule's
@@ -258,6 +272,16 @@ async fn spawn_h3_route_timeout_harness(
         "enabled": true,
         "config": {"rules": [rule]}
     }]);
+    if let Some(plugin) = plugin {
+        let push = |list: &mut Value, entry: Value| {
+            list.as_array_mut().expect("fixture list").push(entry);
+        };
+        push(
+            &mut config["proxies"][0]["plugins"],
+            json!({"plugin_config_id": plugin["id"]}),
+        );
+        push(&mut config["plugin_configs"], plugin);
+    }
     // `to_file_mode_yaml` tags struct-variant enums (a retry `backoff`) the
     // way the file loader requires.
     let (harness, _, https_port) = spawn_h3_harness_with_explicit_https_port_config_and_env(
@@ -447,6 +471,159 @@ async fn h3_native_pool_route_request_timeout_resets_a_committed_body() {
         elapsed < Duration::from_secs(10),
         "the body must be cut at the route deadline: {elapsed:?}"
     );
+}
+
+/// POST a chat completion that does not ask for a stream. The backend streams
+/// its answer anyway, so the gateway learns of the stream only from the response
+/// headers and answers through `stream_h3_open_response_to_client`.
+async fn post_undeclared_chat(https_port: u16) -> (Http3Response, Duration) {
+    let started = Instant::now();
+    let response = Http3Client::insecure()
+        .expect("h3 client")
+        .get_with_options(
+            &format!("https://127.0.0.1:{https_port}/api/v1/chat/completions"),
+            GetOptions::default()
+                .method(http::Method::POST)
+                .header("content-type", "application/json")
+                .body(Bytes::from_static(
+                    br#"{"messages":[{"role":"user","content":"hello"}]}"#,
+                )),
+        )
+        .await
+        .expect("h3 request");
+    (response, started.elapsed())
+}
+
+/// The rule's total deadline also cuts a committed native HTTP/3 body while a
+/// stream inspector waits for its provider: for a window in the middle of the
+/// body, and for the last one after the backend has finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_native_pool_route_request_timeout_cuts_a_waiting_inspection() {
+    for (content, backend_ends) in [("It is sunny.", false), ("It is sunny", true)] {
+        let ca = TestCa::new("h3-route-deadline-inspection").expect("ca");
+        let (cert, key) = ca.valid().expect("leaf");
+        let (tcp, udp) = reserve_colocated_tcp_udp().await.expect("backend ports");
+        let backend_port = tcp.port;
+        let _h2 = spawn_h2_bridge_backend(tcp.into_listener(), &cert, &key, b"fallback");
+        let mut backend =
+            ScriptedH3Backend::builder(udp.into_socket(), H3TlsConfig::new(cert, key))
+                .step(H3Step::AcceptStream)
+                .step(H3Step::RespondHeaders(vec![
+                    (":status", "200".into()),
+                    ("content-type", "text/event-stream".into()),
+                ]))
+                .step(H3Step::RespondData(chat_event(content).into()));
+        if backend_ends {
+            backend = backend.step(H3Step::RespondTrailers(vec![]));
+        }
+        let _backend = backend
+            .step(H3Step::StallFor(Duration::from_secs(60)))
+            .spawn()
+            .expect("h3 backend");
+        // The kernel completes the connection and nobody answers the request.
+        let provider = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+            .await
+            .expect("provider listener");
+        let provider_port = provider.local_addr().expect("provider address").port();
+        let (_harness, https_port) = spawn_h3_route_timeout_harness_with_plugin(
+            backend_port,
+            json!({"request_timeout_ms": 2_000}),
+            None,
+            Some(unbounded_inspection_plugin(
+                "scripted-h3",
+                provider_port,
+                "reject",
+            )),
+        )
+        .await;
+
+        let (resp, elapsed) = post_undeclared_chat(https_port).await;
+        assert_eq!(
+            resp.status.as_u16(),
+            200,
+            "{content:?}: the head was committed before the deadline: {resp:?}"
+        );
+        let body_error = resp.body_error.as_deref().unwrap_or_default();
+        assert!(
+            body_error.contains("H3_REQUEST_CANCELLED"),
+            "{content:?}: the body must end in an H3_REQUEST_CANCELLED reset, got {body_error:?}"
+        );
+        assert!(
+            resp.body_bytes.is_empty(),
+            "{content:?}: no uninspected byte may leave: {:?}",
+            resp.body_text()
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "{content:?}: the body must be cut at the route deadline: {elapsed:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), provider.accept())
+            .await
+            .expect("the inspection must have asked its provider")
+            .expect("provider connection");
+    }
+}
+
+/// An inspection that ends inside the rule's total deadline is relayed as if
+/// there were no deadline. The provider fails late, and `on_error: warn` then
+/// releases the window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_native_pool_route_request_timeout_leaves_a_late_verdict_alone() {
+    let ca = TestCa::new("h3-route-deadline-verdict").expect("ca");
+    let (cert, key) = ca.valid().expect("leaf");
+    let (tcp, udp) = reserve_colocated_tcp_udp().await.expect("backend ports");
+    let backend_port = tcp.port;
+    let _h2 = spawn_h2_bridge_backend(tcp.into_listener(), &cert, &key, b"fallback");
+    let event = chat_event("It is sunny.");
+    let _backend = ScriptedH3Backend::builder(udp.into_socket(), H3TlsConfig::new(cert, key))
+        .step(H3Step::AcceptStream)
+        .step(H3Step::RespondHeaders(vec![
+            (":status", "200".into()),
+            ("content-type", "text/event-stream".into()),
+        ]))
+        .step(H3Step::RespondData(event.clone().into()))
+        .step(H3Step::RespondTrailers(vec![]))
+        .step(H3Step::StallFor(Duration::from_secs(60)))
+        .spawn()
+        .expect("h3 backend");
+    let provider = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("provider listener");
+    let provider_port = provider.local_addr().expect("provider address").port();
+    let provider = ScriptedTcpBackend::builder(provider)
+        .repeat_each_connection()
+        .step(TcpStep::ReadUntil(b"\r\n\r\n".to_vec()))
+        .step(TcpStep::Sleep(Duration::from_millis(300)))
+        .step(TcpStep::Write(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+        ))
+        .step(TcpStep::Drop)
+        .spawn()
+        .expect("provider");
+    let (_harness, https_port) = spawn_h3_route_timeout_harness_with_plugin(
+        backend_port,
+        json!({"request_timeout_ms": 12_000}),
+        None,
+        Some(unbounded_inspection_plugin(
+            "scripted-h3",
+            provider_port,
+            "warn",
+        )),
+    )
+    .await;
+
+    let (resp, elapsed) = post_undeclared_chat(https_port).await;
+    assert_eq!(resp.status.as_u16(), 200, "{resp:?}");
+    assert_eq!(resp.body_error, None);
+    assert_eq!(resp.body_text(), event);
+    assert!(
+        elapsed >= Duration::from_millis(300),
+        "the window must wait for its verdict: {elapsed:?}"
+    );
+    assert!(provider.accepted_connections() >= 1);
 }
 
 /// The per-attempt budget (`attempt_timeout_ms`, Gateway API

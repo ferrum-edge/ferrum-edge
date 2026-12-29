@@ -31,6 +31,9 @@
 //!   a non-reading client plus an oversized HEADERS block that exceeds the
 //!   4 KiB stream window parks `send_response` itself, so no protected head
 //!   can commit after the credential expires.
+//! * The native-H3 relay that learns of a stream only from the response headers
+//!   (`http3::server::stream_h3_open_response_to_client`) while a stream
+//!   inspector waits for its provider, in the middle of the body and at its end.
 //! * The request direction under CONTINUOUS activity as well as under a stall,
 //!   proving relayed request DATA cannot buy extra authorized lifetime.
 //!
@@ -61,8 +64,13 @@ use crate::scaffolding::backends::{
 use crate::scaffolding::certs::TestCa;
 use crate::scaffolding::clients::{GetOptions, Http3Client};
 use crate::scaffolding::harness::GatewayHarness;
+use crate::scaffolding::port_registry::TestSocket;
 use crate::scaffolding::ports::{reserve_colocated_tcp_udp, reserve_port};
 use ferrum_edge::time_compat::UtcTimestamp;
+
+use super::functional_ai_semantic_firewall_streaming_test::{
+    chat_event, unbounded_inspection_plugin,
+};
 
 /// Consumer identity and shared HMAC secret used by every test in this file.
 const CONSUMER: &str = "h3-lifetime-alice";
@@ -495,6 +503,135 @@ async fn h3_auth_lifetime_native_h3_streaming_response_ends_at_credential_expiry
     );
 
     assert_credential_expired_exactly(&harness, "http", 1).await;
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// 1b. The same frontend and backend while a stream inspector waits for its
+//     provider. The relay polls no timer until the inspector answers, so the
+//     inspection itself has to end at the credential deadline.
+//     Production path: `http3::server::stream_h3_open_response_to_client`.
+// ────────────────────────────────────────────────────────────────────────────
+async fn assert_waiting_inspection_ends_at_credential_expiry(content: &str, backend_ends: bool) {
+    let ca = TestCa::new("h3-auth-lifetime-inspection").expect("ca");
+    let (cert, key) = ca.valid().expect("leaf");
+    let (tcp_res, udp_res) = reserve_colocated_tcp_udp()
+        .await
+        .expect("colocated tcp/udp");
+    let backend_port = tcp_res.port;
+    let _tcp_backend = ScriptedTlsBackend::builder(
+        tcp_res.into_listener(),
+        TlsConfig::new(cert.clone(), key.clone())
+            .with_alpn(vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
+    )
+    .step(TcpStep::ReadUntil(b"\r\n\r\n".to_vec()))
+    .step(TcpStep::Write(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+    ))
+    .step(TcpStep::Drop)
+    .spawn()
+    .expect("spawn tls probe backend");
+    let mut steps = vec![
+        H3Step::AcceptStream,
+        H3Step::RespondHeaders(vec![
+            (":status", "200".to_string()),
+            ("content-type", "text/event-stream".to_string()),
+        ]),
+        H3Step::RespondData(chat_event(content).into()),
+    ];
+    if backend_ends {
+        steps.push(H3Step::RespondTrailers(vec![]));
+    }
+    steps.push(H3Step::StallFor(Duration::from_secs(45)));
+    let _h3_backend =
+        ScriptedH3Backend::builder(udp_res.into_socket(), H3TlsConfig::new(cert, key))
+            .steps(steps)
+            .spawn()
+            .expect("spawn h3 backend");
+    // The kernel completes the connection and nobody answers the request.
+    let provider = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("provider listener");
+    let provider_port = provider.local_addr().expect("provider address").port();
+
+    let mut config: Value =
+        serde_yaml::from_str(&protected_proxy_yaml(backend_port)).expect("base config");
+    let plugin = unbounded_inspection_plugin("h3-auth-lifetime", provider_port, "reject");
+    config["proxies"][0]["plugins"]
+        .as_array_mut()
+        .expect("proxy plugins")
+        .push(json!({"plugin_config_id": plugin["id"]}));
+    config["plugin_configs"]
+        .as_array_mut()
+        .expect("plugin configs")
+        .push(plugin);
+    let (harness, https_port) = spawn_h3_gateway(
+        serde_yaml::to_string(&config).expect("yaml serialize"),
+        false,
+    )
+    .await;
+    assert!(
+        wait_for_h3_supported(&harness, Duration::from_secs(20))
+            .await
+            .is_some(),
+        "capability registry must classify the backend h3=supported; logs:\n{}",
+        harness.captured_combined().unwrap_or_default()
+    );
+
+    // The request does not ask for a stream: a declared one would leave the
+    // native HTTP/3 pool for the bridge.
+    let token = mint_short_lived_token();
+    let started = std::time::Instant::now();
+    let response = Http3Client::insecure()
+        .expect("H3 client")
+        .get_with_options(
+            &proxy_url(https_port, "/api/v1/chat/completions"),
+            GetOptions::default()
+                .method(http::Method::POST)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Bytes::from_static(
+                    br#"{"messages":[{"role":"user","content":"hello"}]}"#,
+                )),
+        )
+        .await
+        .expect("native-H3 streaming response");
+    let elapsed = started.elapsed();
+
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "{content:?}: the head was committed while the credential was valid: {response:?}"
+    );
+    let body_error = response.body_error.as_deref().unwrap_or_default();
+    assert!(
+        body_error.contains("H3_INTERNAL_ERROR"),
+        "{content:?}: post-commitment expiry must reset the stream, got {body_error:?}"
+    );
+    assert!(
+        response.body_bytes.is_empty(),
+        "{content:?}: no uninspected byte may leave: {:?}",
+        response.body_text()
+    );
+    assert!(
+        elapsed < TERMINATION_GRACE,
+        "{content:?}: termination must land inside the bounded grace; took {elapsed:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(1), provider.accept())
+        .await
+        .expect("the inspection must have asked its provider")
+        .expect("provider connection");
+    assert_credential_expired_exactly(&harness, "http", 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn h3_auth_lifetime_waiting_inspection_cannot_outlive_the_credential() {
+    // A whole sentence is inspected at once; text without an end is inspected
+    // when the backend's body ends.
+    tokio::join!(
+        assert_waiting_inspection_ends_at_credential_expiry("It is sunny.", false),
+        assert_waiting_inspection_ends_at_credential_expiry("It is sunny", true),
+    );
 }
 
 // ────────────────────────────────────────────────────────────────────────────
