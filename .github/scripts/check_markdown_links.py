@@ -9,9 +9,9 @@ using GitHub's heading-slug algorithm (GFM / html-pipeline TableOfContentsFilter
 3. spaces → hyphens
 4. duplicate headings get `-1`, `-2`, …
 
-A table row must not have more cells than its header. GitHub ends a cell at every
-unescaped `|`, also inside a code span, and drops the cells beyond the header, so
-the rest of such a row is missing from the rendered page.
+A table row must not have text in more cells than its header. GitHub ends a cell
+at every unescaped `|`, also inside a code span, and drops the cells beyond the
+header, so the rest of such a row is missing from the rendered page.
 
 External URLs (`http(s):`, `mailto:`, …) are ignored. Vendored and other
 generated trees are excluded explicitly rather than skipped silently.
@@ -58,8 +58,16 @@ ITALIC_STAR_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
 CUSTOM_HEADING_ID_RE = re.compile(r"\s*\{#([A-Za-z0-9_-]+)\}\s*$")
 GITHUB_LINE_FRAGMENT_RE = re.compile(r"^L\d+(?:-L\d+)?$")
 FENCE_RE = re.compile(r"^(```|~~~)")
-TABLE_DELIMITER_RE = re.compile(r"^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$")
-ESCAPED_CHARACTER_RE = re.compile(r"\\.")
+TABLE_DELIMITER_RE = re.compile(r"^\|\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?$")
+# The marker that opens a fenced code block, without its info string.
+CODE_FENCE_RE = re.compile(r"`{3,}(?=[^`]*$)|~{3,}")
+# HTML that GitHub passes through up to its end marker, blank lines included.
+RAW_HTML_RE = re.compile(r"<(!--|(?:pre|script|style|textarea)\b)", re.IGNORECASE)
+# A line that starts another block, and so ends a table: a block quote, heading,
+# HTML, footnote, list item, or thematic break.
+BLOCK_START_RE = re.compile(
+    r"[>#<]|\[\^|(?:[-+*]|\d{1,9}[.)])(?:\s|$)|([-_*])(?:\s*\1){2,}$"
+)
 
 _WHITESPACE_RUN_RE = re.compile(r"\s+")
 
@@ -213,33 +221,58 @@ def iter_inline_links(content: str, source: Path) -> Iterable[LinkRef]:
             yield LinkRef(source=source, line=lineno, target=match.group(2).strip())
 
 
-def table_cell_count(row: str) -> int:
-    text = ESCAPED_CHARACTER_RE.sub("", row.strip())
-    return len(text.removeprefix("|").removesuffix("|").split("|"))
+def table_cells(row: str) -> list[str]:
+    return row.replace("\\|", "").removeprefix("|").removesuffix("|").split("|")
 
 
 def iter_table_row_errors(content: str, source: Path) -> Iterable[TableRowError]:
-    in_fence = False
-    previous = ""
-    # Column count of the table being read, or 0 outside a table.
-    columns = 0
-    for lineno, line in enumerate(content.splitlines(), 1):
-        row = line.strip()
-        if FENCE_RE.match(row):
-            in_fence = not in_fence
-            columns = 0
+    """Yield table rows with text in a cell that the header has no column for.
+
+    Only the plain layout is read: a blank line, then a header and a delimiter row
+    that start with `|` at the same indentation, below that of a code block. A
+    table in any other layout is skipped, because a missed row is better than an
+    error for a row that GitHub renders in full.
+    """
+    fence = ""
+    html_end = ""
+    above = previous = ""
+    # Column count and indentation of the table being read; 0 columns outside one.
+    columns = table_indent = 0
+    for lineno, raw_line in enumerate(content.splitlines(), 1):
+        line = raw_line.expandtabs(4).rstrip()
+        row = line.lstrip()
+        indent = len(line) - len(row)
+        if fence:
+            if indent < 4 and row.startswith(fence) and not row.strip(fence[0]):
+                fence = ""
             continue
-        if in_fence:
+        if html_end:
+            if html_end in row.lower():
+                html_end = ""
             continue
-        if "|" not in row:
+        if indent < 4:
+            if opening := CODE_FENCE_RE.match(row):
+                fence = opening.group()
+            elif opening := RAW_HTML_RE.match(row):
+                tag = opening.group(1).lower()
+                end = "-->" if tag == "!--" else f"</{tag}>"
+                html_end = "" if end in row.lower() else end
+        if not row or indent != table_indent or fence or BLOCK_START_RE.match(row):
             columns = 0
-        elif columns:
-            cells = table_cell_count(row)
-            if cells > columns:
-                yield TableRowError(source=source, line=lineno, cells=cells, columns=columns)
-        elif TABLE_DELIMITER_RE.match(row) and table_cell_count(previous) == table_cell_count(row):
-            columns = table_cell_count(row)
-        previous = row
+        if columns:
+            cells = table_cells(row)
+            if any(cell.strip() for cell in cells[columns:]):
+                yield TableRowError(source=source, line=lineno, cells=len(cells), columns=columns)
+        elif (
+            indent < 4
+            and TABLE_DELIMITER_RE.match(row)
+            and previous.startswith(" " * indent + "|")
+            and not above
+            and len(table_cells(previous.lstrip())) == len(table_cells(row))
+        ):
+            columns = len(table_cells(row))
+            table_indent = indent
+        above, previous = previous, line
 
 
 def normalize_link_destination(raw: str) -> str | None:
@@ -405,27 +438,25 @@ def run_self_test(root: Path = REPO_ROOT) -> None:
     ), synth_errors
     assert all(":" in err.format() and err.target in err.format() for err in synth_errors)
 
-    # Only a row with more cells than its header loses text. An escaped pipe, a
-    # short row, a line outside a table, and a fenced example are all fine.
-    tables = (
-        "| Key | Meaning |\n"
-        "|---|---|\n"
-        "| `a\\|b` | escaped |\n"
-        "| `a|b` | split |\n"
-        "| short |\n"
-        "\n"
-        "a | b | c\n"
-        "\n"
-        "```text\n"
-        "| Key |\n"
-        "|---|\n"
-        "| a | b |\n"
-        "```\n"
+    # Each case follows a two-column header, so its first line is line 3.
+    header = "| Key | Meaning |\n|---|---|\n"
+    split = "| `a|b` | split |\n"
+    row_cases: tuple[tuple[str, str, list[int]], ...] = (
+        ("split row", split, [3]),
+        ("escaped pipe", "| `a\\|b` | escaped |\n", []),
+        ("empty extra cell", "| a | b | |\n", []),
+        ("row after a one-cell row", "short\n" + split, [4]),
+        ("block quote after the table", "> a | b | c\n" + split, []),
+        ("list item after the table", "- a | b | c\n", []),
+        ("text after the table", "\na | b | c\n", []),
+        ("deeper code block after the table", "    a | b | c\n", []),
+        ("fenced example", f"````text\n```\n\n{header}{split}````\n", []),
+        ("commented-out table", f"<!--\n\n{header}{split}-->\n", []),
+        ("table after a comment", f"<!-- note -->\n\n{header}{split}", [7]),
     )
-    row_errors = list(iter_table_row_errors(tables, Path("tables.md")))
-    assert row_errors == [
-        TableRowError(source=Path("tables.md"), line=4, cells=3, columns=2)
-    ], row_errors
+    for name, body, expected_lines in row_cases:
+        found = [err.line for err in iter_table_row_errors(header + body, fixture)]
+        assert found == expected_lines, (name, found)
 
     # Discovery stays inside the checkout even when it contains a symlink to
     # an external Markdown tree. Directory symlinks must not be traversed.
@@ -523,7 +554,7 @@ def main(argv: list[str] | None = None) -> int:
         print(
             f"Checked {checked} first-party Markdown files; "
             "all first-party relative links and GitHub heading slugs resolved, "
-            "and no table row has more cells than its header."
+            "and no checked table row has text beyond its header."
         )
         return 0
 

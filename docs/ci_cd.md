@@ -1221,8 +1221,8 @@ find. The required `Tests` aggregate runs the first-party
 Markdown link checker through its CI contract verifier
 (`.github/scripts/check_markdown_links.py`), including in light mode, so
 docs-only PRs still validate relative file targets and GitHub heading slugs. The
-checker also refuses a table row with more cells than its header, because GitHub
-hides the extra cells; write a literal `|` inside a cell as `\|`.
+checker also refuses a table row with text in more cells than its header, because
+GitHub hides that text; write a literal `|` inside a cell as `\|`.
 
 Both live-datapath suites validate their emitted `live-assertions.json`, but by
 different mechanisms, because the trusted ARM64 Cross build policy freezes each
