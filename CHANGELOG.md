@@ -97,10 +97,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuses them.
 - **BREAKING: `ai_federation` refuses a message with a legacy `function_call` for Anthropic, Gemini,
   Vertex AI, Bedrock and Cohere (issue #8431).** With `fallback_enabled` the next matching provider
-  is tried; otherwise, or if none takes the request, the answer is `400`. Earlier releases dropped
-  the member for the first four and sent it on to Cohere. To find such requests, search your
-  clients for `function_call` in `messages`. Send `tool_calls` instead, or use an OpenAI-compatible
-  provider, which still gets the member.
+  is tried; otherwise, or if none takes the request, the answer is `400`, or `503` if one that would
+  take it was skipped for its open circuit. Earlier releases dropped the member for the first four
+  and sent it on to Cohere. To find such requests, search your clients for `function_call` in
+  `messages`. Send `tool_calls` instead, or use an OpenAI-compatible provider, which still gets the
+  member.
 - `ai_federation`, `ai_stream_router`: values that cannot change the answer are accepted for
   translated providers: `verbosity: "medium"`, `functions: []`, `function_call: "none"`, strict
   tools with `tool_choice: "none"`, and any `prediction`. `ai_federation` refused them (#8440).

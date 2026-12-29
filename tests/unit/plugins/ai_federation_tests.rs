@@ -13082,9 +13082,9 @@ async fn open_circuit_of_the_accepting_provider_outranks_a_refusal() {
     custom_tool["tools"] = json!([{"type": "custom", "custom": {"name": "run_sql"}}]);
     let mut json_schema = text.clone();
     json_schema["response_format"] = json_schema_response_format();
-    // A valid model name that has no place in the URL path of Gemini.
+    // `gpt-*` matches this model, but the URL path of Gemini cannot hold it.
     let mut path_model = json_schema.clone();
-    path_model["model"] = json!("gpt-4o/latest");
+    path_model["model"] = json!("gpt-4o+latest");
     let image = multimodal_image_request("gpt-4o");
 
     let unavailable = (503, "provider_circuit_open");
