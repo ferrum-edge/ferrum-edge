@@ -6325,9 +6325,14 @@ async fn jwks_dpop_principal_reauthenticates_under_the_dpop_scheme() {
 /// realm's key set must not authenticate that realm's token as a plain bearer
 /// when the realm's own provider rejects it on an `aud` difference. Before the
 /// fix the token fell through to the issuer-less sibling and the DPoP proof
-/// was never demanded — in either provider order.
+/// was never demanded — in either provider order. The challenge follows the
+/// same rule: only the realm's own provider could accept the token, so the
+/// answer names `DPoP`.
 #[tokio::test]
 async fn issuer_less_sibling_cannot_strip_dpop_on_audience_divergence() {
+    use super::plugin_utils::assert_unauthorized_with_challenge;
+    use ferrum_edge::plugins::utils::auth_flow::DPOP_INVALID_TOKEN_CHALLENGE;
+
     let (fixture, jwks) = build_dpop_fixture("dpop-open-sibling-aud");
     let mut constrained = dpop_provider(&jwks);
     constrained["audiences"] = json!(["api"]);
@@ -6346,7 +6351,7 @@ async fn issuer_less_sibling_cannot_strip_dpop_on_audience_divergence() {
         );
         // No DPoP proof: the caller holds a stolen token, not the key.
         let result = plugin.authenticate(&mut ctx, &consumer_index).await;
-        assert_reject(result, Some(401));
+        assert_unauthorized_with_challenge(result, DPOP_INVALID_TOKEN_CHALLENGE);
         assert!(ctx.authenticated_identity.is_none(), "{providers}");
 
         // The issuer-less provider still serves its other tenants.
@@ -6365,15 +6370,35 @@ async fn issuer_less_sibling_cannot_strip_dpop_on_audience_divergence() {
 }
 
 /// jwks_auth-MUSE-1, `exp` divergence: the constrained realm requires `exp`
-/// while the issuer-less sibling does not.
+/// while the issuer-less sibling does not. A rejected token of that realm is
+/// challenged under `DPoP`, and one the sibling could accept under `Bearer`.
 #[tokio::test]
 async fn issuer_less_sibling_cannot_strip_dpop_on_exp_divergence() {
+    use super::plugin_utils::assert_unauthorized_with_challenge;
+    use ferrum_edge::plugins::utils::auth_flow::{
+        BEARER_INVALID_TOKEN_CHALLENGE, DPOP_INVALID_TOKEN_CHALLENGE,
+    };
+
+    let private_key_pem = include_bytes!("../../../tests/fixtures/test_rsa_private.pem");
     let (_, jwks) = build_dpop_fixture("dpop-open-sibling-exp");
     let open = json!({ "jwks": jwks, "require_exp": false });
-    let token_without_exp = create_rs256_token_exact(
-        &json!({"sub": "idp-user", "iss": DPOP_TEST_ISSUER, "cnf": {"jkt": "bound-key"}}),
-        include_bytes!("../../../tests/fixtures/test_rsa_private.pem"),
-    );
+    let bound = json!({"sub": "idp-user", "iss": DPOP_TEST_ISSUER, "cnf": {"jkt": "bound-key"}});
+    let mut expired = bound.clone();
+    expired["exp"] = json!(1);
+    let other_tenant = json!({
+        "sub": "tenant-b-user", "iss": "https://tenant-b.example.com", "exp": 1
+    });
+    let cases = [
+        (bound, DPOP_INVALID_TOKEN_CHALLENGE),
+        (expired, DPOP_INVALID_TOKEN_CHALLENGE),
+        (other_tenant, BEARER_INVALID_TOKEN_CHALLENGE),
+    ]
+    .map(|(claims, challenge)| {
+        (
+            create_rs256_token_exact(&claims, private_key_pem),
+            challenge,
+        )
+    });
     let consumer_index = ConsumerIndex::new(&[]);
 
     for providers in [
@@ -6381,16 +6406,16 @@ async fn issuer_less_sibling_cannot_strip_dpop_on_exp_divergence() {
         json!([open.clone(), dpop_provider(&jwks)]),
     ] {
         let plugin = dpop_plugin_with_providers(providers.clone(), "dpop-open-sibling-exp");
-        let mut ctx = make_ctx();
-        ctx.headers.insert(
-            "authorization".to_string(),
-            format!("Bearer {token_without_exp}"),
-        );
-        assert_reject(
-            plugin.authenticate(&mut ctx, &consumer_index).await,
-            Some(401),
-        );
-        assert!(ctx.authenticated_identity.is_none(), "{providers}");
+        for (token, challenge) in &cases {
+            let mut ctx = make_ctx();
+            ctx.headers
+                .insert("authorization".to_string(), format!("Bearer {token}"));
+            assert_unauthorized_with_challenge(
+                plugin.authenticate(&mut ctx, &consumer_index).await,
+                challenge,
+            );
+            assert!(ctx.authenticated_identity.is_none(), "{providers}");
+        }
     }
 }
 

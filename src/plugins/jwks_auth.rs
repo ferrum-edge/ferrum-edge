@@ -1438,7 +1438,9 @@ impl JwksAuth {
     /// fails closed in `verify_jwt_with_compiled_validation`), so trying it for any other
     /// token only spends an asymmetric verification. Candidates are therefore
     /// the pinned providers whose issuer equals the token's unverified `iss`,
-    /// then the providers that pin no issuer, both in configuration order.
+    /// then the providers that pin no issuer, both in configuration order. The
+    /// latter are left out when that `iss` is sender-constrained (see
+    /// [`Self::provider_may_accept_issuer`]).
     /// Admission ([`jwks_provider_bound_error`]) bounds this list at
     /// [`MAX_JWKS_CANDIDATE_PROVIDERS`] for every possible `iss`; the
     /// fixed-capacity result also stops there defensively. Provider indices are
@@ -1454,7 +1456,7 @@ impl JwksAuth {
                 .get(idx)
                 .is_some_and(|prov| prov.issuer.is_some())
         });
-        let unverified_issuer = if any_pinned {
+        let unverified_issuer = if any_pinned || !self.sender_constrained_issuers.is_empty() {
             peek_unverified_issuer(token)
         } else {
             None
@@ -1472,11 +1474,9 @@ impl JwksAuth {
                 let Some(prov) = self.providers.get(idx) else {
                     continue;
                 };
-                let take = match prov.issuer.as_deref() {
-                    Some(issuer) => pinned_pass && unverified_issuer.as_deref() == Some(issuer),
-                    None => !pinned_pass,
-                };
-                if take {
+                if prov.issuer.is_some() == pinned_pass
+                    && self.provider_may_accept_issuer(prov, unverified_issuer.as_deref())
+                {
                     seen |= bit;
                     if !candidates.push(idx) {
                         return candidates;
@@ -1529,14 +1529,10 @@ impl JwksAuth {
                 None => None,
             };
             if let Some(claims) = try_validate_with_provider(prov, token, digest).await {
-                // An issuer-less provider must not vouch for a token from a
-                // sender-constrained realm: that realm's own provider is tried
-                // first (pinned candidates precede issuer-less ones), so
-                // reaching here means the token failed it, and accepting it
-                // now would drop the DPoP proof / certificate binding the
-                // realm requires. Later candidates are issuer-less too, so
-                // this ends in the generic 401.
-                if prov.issuer.is_none() && self.token_issuer_requires_sender_constraint(&claims) {
+                // The candidates were chosen by the unverified `iss`, so the
+                // verified one decides.
+                let issuer = claims.get("iss").and_then(Value::as_str);
+                if !self.provider_may_accept_issuer(prov, issuer) {
                     continue;
                 }
                 return Ok((claims, idx));
@@ -1566,19 +1562,21 @@ impl JwksAuth {
             })
     }
 
-    /// Whether a verified token's `iss` is the exact issuer of a provider in
-    /// this instance that requires a sender constraint. See
-    /// [`JwksAuth::sender_constrained_issuers`].
-    fn token_issuer_requires_sender_constraint(&self, claims: &Value) -> bool {
-        if self.sender_constrained_issuers.is_empty() {
-            return false;
+    /// Whether `provider` may accept a token whose `iss` is `issuer`.
+    ///
+    /// A pinned provider accepts only its own issuer. An issuer-less provider
+    /// must not vouch for a token from a sender-constrained realm (see
+    /// [`JwksAuth::sender_constrained_issuers`]): that would drop the DPoP
+    /// proof / certificate binding the realm requires. Verification and the
+    /// choice of the `401` challenge both use this rule.
+    fn provider_may_accept_issuer(&self, provider: &JwksProvider, issuer: Option<&str>) -> bool {
+        match provider.issuer.as_deref() {
+            Some(pinned) => issuer == Some(pinned),
+            None => !self
+                .sender_constrained_issuers
+                .iter()
+                .any(|constrained| issuer == Some(constrained.as_str())),
         }
-        let Some(issuer) = claims.get("iss").and_then(Value::as_str) else {
-            return false;
-        };
-        self.sender_constrained_issuers
-            .iter()
-            .any(|constrained| constrained == issuer)
     }
 
     /// Check required_scopes and required_roles for a matched provider.
