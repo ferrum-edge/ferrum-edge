@@ -599,9 +599,7 @@ Start at the [documentation index](docs/README.md) — every document under
 
 ## Contracts
 
-Ferrum Edge owns five shared vocabularies — gateway errors, gateway headers,
-`provisioned-by`, the plugin catalog, and the gateway diagnostic reference — and
-publishes them in
+Ferrum Edge owns the shared contracts in the table below and publishes them in
 [ferrum-edge/ferrum-contracts](https://github.com/ferrum-edge/ferrum-contracts).
 Consumers (Nexus, Foundry, Anvil, Alloy, GitForgeOps) pin the
 `contracts-edge-<edge-version>` tags from that repository rather than reading
@@ -627,7 +625,7 @@ review before upgrading, and the
 `0.x`.
 
 Changing any of the Edge source files below changes an Edge-owned contract and
-requires a matching ferrum-contracts PR that refreshes the vocabulary from the
+requires a matching ferrum-contracts PR that refreshes the contract from the
 new release tag:
 
 | Contract | Edge sources |
@@ -637,6 +635,16 @@ new release tag:
 | `provisioned-by` | `src/admin/provisioning.rs`, `docs/admin_api.md` |
 | `plugin-catalog` | `src/plugins/mod.rs` (`BUILTIN_PLUGIN_REGISTRATIONS`, `REMOVED_PLUGIN_REGISTRATIONS`), `src/plugins/builtin_parity.rs`, and the `PluginConfigBase` `if`/`then` blocks in `openapi.yaml` |
 | `diagnostic-ref` | `src/diagnostic_ref.rs`, `openapi.yaml` (`DiagnosticRefLookup` family of component schemas) |
+| `plugin-config-sensitivity` | `src/admin/plugin_config_projection.rs` (`PLUGIN_SENSITIVITY_SCHEMAS`, `KAFKA_SAFE_PRODUCER_PROPERTIES`), `src/plugins/utils/metadata_redaction.rs` (placeholders) |
+| `reserved-header-names` | `src/plugins/correlation_id.rs` (`RESERVED_HEADER_NAMES`) |
+| `mcp-openapi-bridge` | `src/admin/api_specs/extractor.rs` (`X_FERRUM_MCP_*`), `src/plugins/mcp_openapi_bridge.rs` (bounds, `ANNOTATION_KEYS`, `RESERVED_BRIDGE_HEADER_*`) |
+| `admin-conditional-snapshot` | `src/admin/conditional_snapshots.rs`, `src/admin/preconditions.rs`, `src/admin/backup.rs`, `openapi.yaml` (`ConditionalBackupMetadata`, `ResourceETagMap`) |
+| `backend-egress-policy` | `src/admin/backend_egress_policy.rs`, `src/grpc/backend_egress_attestation.rs`, `src/config/env_config.rs`, `openapi.yaml` (`BackendEgressPolicyResponse`, `DataPlaneEgressAttestation`) |
+| `admin-deployment-snapshot` | `src/admin/deployment_mutations.rs`, `src/config/deployment_mutation.rs`, `src/config/{db_backend,db_loader,mongo_store}.rs`, `openapi.yaml` (`DeploymentSnapshot`, `StoredContentDigest`) |
+| `admin-deployment-mutation-acknowledgement` | `src/admin/deployment_mutations.rs`, `src/config/deployment_mutation.rs`, `openapi.yaml` (`DeploymentMutationAcknowledgement`, `NamespaceSnapshotTooLarge`) |
+
+The [ownership table](https://github.com/ferrum-edge/ferrum-contracts/blob/main/docs/ownership.md)
+in ferrum-contracts is the full list of contracts, owners, and sources.
 
 ## CI/CD
 
