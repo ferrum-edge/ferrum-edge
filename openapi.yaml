@@ -25455,7 +25455,7 @@ components:
           minimum: 100
           maximum: 120000
           default: 10000
-          description: Bounds each SMTP command/reply exchange, including DATA.
+          description: Applied independently to each SMTP command write and each reply read, so one command/reply exchange can take up to two times this value. After the `DATA` reply, the message write, the terminator write, and the final reply read each get their own budget, so completing a message can take up to three times this value.
 
     ProxyAlertsPagerDutyChannel:
       type: object
