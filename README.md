@@ -320,7 +320,7 @@ Ferrum Edge is configured through environment variables, with an optional `ferru
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `FERRUM_MODE` | **Yes** | — | `database`, `file`, `cp`, `dp`, `mesh`, `injector`, `node_agent`, `migrate` |
-| `FERRUM_LOG_LEVEL` | No | `warn` | `error`, `warn`, `info`, `debug`, `trace` |
+| `FERRUM_LOG_LEVEL` | No | `warn` | `error`, `warn`, `info`, `debug`, `trace`; replaced by a valid `RUST_LOG` |
 | `FERRUM_LOG_BUFFER_CAPACITY` | No | `4096` | Per-sink hard record limit; aggregate bytes are separately bounded by `FERRUM_LOG_BUFFER_BYTES` |
 | `FERRUM_PROXY_HTTP_PORT` | No | `8000` | HTTP proxy port (`0` = disabled) |
 | `FERRUM_PROXY_HTTPS_PORT` | No | `8443` | HTTPS proxy port |
