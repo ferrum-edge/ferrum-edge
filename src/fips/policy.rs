@@ -1348,15 +1348,18 @@ fn push_if_not_approved(alg: &str, out: &mut Vec<String>) {
 ///
 /// Matches the registered families (`HS`/`RS`/`PS`/`ES`/`Ed`) and the
 /// unauthenticated `none` sentinel, which must always be rejected.
+///
+/// The plugin's own validation may not have run yet, so the value can be any
+/// text. It is compared as bytes, because a fixed position in it need not be a
+/// character boundary.
 fn looks_like_jws_algorithm(candidate: &str) -> bool {
-    if candidate.eq_ignore_ascii_case("none") {
-        return true;
+    match candidate.to_ascii_uppercase().as_bytes() {
+        b"NONE" | b"EDDSA" => true,
+        [b'H' | b'R' | b'P' | b'E', b'S', digits @ ..] => {
+            digits.len() == 3 && digits.iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
     }
-    let upper = candidate.to_ascii_uppercase();
-    matches!(upper.as_str(), "EDDSA")
-        || (upper.len() == 5
-            && matches!(&upper[..2], "HS" | "RS" | "PS" | "ES")
-            && upper[2..].chars().all(|c| c.is_ascii_digit()))
 }
 
 /// Validate a constructed rustls policy against FIPS policy.

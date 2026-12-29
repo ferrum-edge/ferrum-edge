@@ -211,6 +211,30 @@ async fn refused_writes_leave_the_store_unchanged() {
         assert_eq!(status, 404, "{method} {path} stored the refused row");
     }
 
+    // A value that is no algorithm name gets the plugin's own field error.
+    let unknown_algorithm = json!({
+        "id": "added",
+        "plugin_name": "jwt_auth",
+        "scope": "global",
+        "config": { "algorithm": "\u{20ac}ab" },
+    });
+    let (status, refusal) = send(
+        Method::POST,
+        &base,
+        "/plugins/config",
+        Some(&unknown_algorithm),
+    )
+    .await;
+    assert_eq!(status, 400, "{refusal}");
+    let refusal = refusal.to_string();
+    assert!(
+        refusal.contains("jwt_auth: `algorithm` must be one of"),
+        "{refusal}"
+    );
+    assert!(!refusal.contains("FIPS policy"), "{refusal}");
+    let (status, _) = send(Method::GET, &base, "/plugins/config/added", None).await;
+    assert_eq!(status, 404, "the refused row was stored");
+
     let disabled = tracing_row("stored", false, true);
     let (status, body) = send(Method::PUT, &base, REPLACE_STORED, Some(&disabled)).await;
     assert_eq!(status, 200, "a disabled row is accepted: {body}");
