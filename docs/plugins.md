@@ -5038,7 +5038,7 @@ keeps its last-known-good runtime config.
 | Stored response under a superseded or unestablished presentation policy, or a Redis record with missing, malformed, oversized, or invalid contents | `409 Conflict` |
 | Completed external operation with no replayable representation (completion tombstone) | `409 Conflict` for `max(ttl_seconds, inflight_ttl_seconds)` |
 | Idempotency header missing with `enforce_required: true` | `400` |
-| Declared body unavailable for fingerprinting, malformed or over-limit Brotli body, or case-variant duplicates of a header the key or fingerprint reads | `400` |
+| Declared body unavailable for fingerprinting, malformed Brotli body or one that decodes to more than 1 MiB, or case-variant duplicates of a header the key or fingerprint reads | `400` |
 | New key while `max_inflight_entries` is saturated, or while the process-global execution-barrier deadline is active | `503` |
 | Shared decode budget exhausted, anonymous caller address unparseable with `enforce_required: true`, or Redis unavailable with `on_redis_unavailable: fail_closed` | `503` |
 | Replayed bytes that `ai_response_guard` or `ai_tool_governor` must redact under current policy and cannot | `502` |
@@ -5052,9 +5052,15 @@ keeps its last-known-good runtime config.
 
 **Behavior:**
 - `br` request bodies are fingerprinted only after the shared charged strict
-  decoder accepts them. Malformed or over-limit Brotli is rejected with `400`;
+  decoder accepts them. Malformed Brotli, or Brotli that decodes to more than
+  1 MiB, is rejected with `400`;
   if the shared decode budget is exhausted, the gateway returns `503`. Malformed
   gzip retains the existing behavior of fingerprinting its original bytes.
+- The 1 MiB decoded limit is fixed and applies to `gzip` and `br`. It is not
+  `max_entry_size_bytes`, which bounds stored responses. A `gzip` body over the
+  limit is accepted, but it is fingerprinted from its compressed bytes. A retry
+  must then send the same compressed bytes: the same content compressed
+  differently, or sent uncompressed, is a different fingerprint and returns `409`.
 - Logical idempotency keys are scoped by the stable plugin-config identity, the effective destination partition (matched proxy namespace and ID, listen path, upstream id or direct host/port/scheme, route authority, rewritten path, route-override backend TLS and DNS policy), a mandatory caller-authorization partition (or, with `caller_partition: authenticated_identity`, the verified principal), the authenticated display identity when `scope_by_consumer: true`, and the idempotency header value. The matched route's response-header policy (a `mesh_route_dispatch` `response_transform`) is deliberately **not** in the logical key: it changes how a result is presented, not which operation an identical retry would execute. It is bound into the request fingerprint instead, so after a response-header-only route reload a same-key retry receives `409 Conflict` rather than addressing a fresh key and executing the operation a second time, and an unchanged policy still replays. Namespace is part of the logical digest even under a custom Redis prefix, so equal resource IDs in separate namespaces never share ownership or replay state. The stored key is a canonically length-framed SHA-256 digest, not a delimiter-joined raw string
 - **Caller authorization, not a display subject.** The key binds the authentication mechanism, resolved identity and consumer, peer SPIFFE identity, and SHA-256 digests of every credential header presented, so two tokens resolving to one `sub` with different scopes or tenancy claims cannot claim or replay one another's operation. Both credential views are bound under separate provenance labels — the pristine inbound wire headers and the live backend-visible headers — so an earlier plugin that rewrites credentials cannot erase the original caller distinction. **Every** caller also binds its canonical peer address, which the origin observes through Ferrum's regenerated `X-Forwarded-For`; only an anonymous caller's address binding can be relaxed, via `anonymous_caller_scope: shared`. `caller_partition: authenticated_identity` replaces this whole dimension with the verified principal when one exists (see the parameter table)
 - The idempotency header, and the authority/`Host`/`Content-Encoding`/`Content-Length`/`Transfer-Encoding` fields the fingerprint reads by name, must resolve to one value. If an earlier plugin left case-variant spellings with different values in the header map (for example `idempotency-key: A` and `Idempotency-Key: B`), the request is refused with `400` rather than keyed by whichever entry the map yields first
