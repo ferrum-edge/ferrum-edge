@@ -43498,13 +43498,13 @@ components:
               format: int64
               minimum: 1
               default: 4194304
-              description: "Maximum bytes read from a single non-SSE upstream application/json response before the read is aborted (DoS backstop). Must be greater than 0."
+              description: "Maximum bytes read from a single non-SSE upstream application/json response before the read is aborted (DoS backstop). An SSE answer to initialize or a list request is limited to 1048576 bytes per event instead, which is not configurable. Must be greater than 0."
             max_catalog_items_per_list:
               type: [integer, "null"]
               format: int64
               minimum: 1
               default: 10000
-              description: "Maximum items accumulated across paginated catalog list pages (tools/resources/prompts) before the aggregation is rejected. Must be greater than 0."
+              description: "Maximum items accumulated across paginated catalog list pages (tools/resources/prompts) before the aggregation is rejected. A list is also limited to 100 pages, which is not configurable. Must be greater than 0."
             max_catalog_bytes_per_list:
               type: [integer, "null"]
               format: int64
@@ -43647,8 +43647,8 @@ components:
         One bridged operation. The generated tool's inputSchema is a closed
         object: one property per parameter (keyed by its name) plus `body` for
         a JSON request body. Serialized tool definitions are bounded at 256 KiB
-        and their schemas by the same depth, node, and local-reference budgets
-        as a discovered outputSchema.
+        and their schemas by the same depth (32 levels), node (20000), and
+        local-reference (64 steps) budgets as a discovered outputSchema.
       properties:
         name:
           type: string
