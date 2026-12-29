@@ -14,7 +14,7 @@ This guide covers deploying Ferrum Edge with MongoDB as the configuration databa
 
 ## Supported Server Versions
 
-Ferrum Edge uses the Rust `mongodb` driver 3.9.1, which accepts servers that
+Ferrum Edge uses the Rust `mongodb` driver, which accepts servers that
 report wire versions 9 through 29: **MongoDB 4.4 through 9.0**. The driver
 rejects older servers during server selection with an incompatible wire version
 error, so the gateway cannot start against them. Ferrum also sends the `hello`
@@ -127,7 +127,7 @@ MongoDB connection pooling and topology behavior mostly lives in the MongoDB URI
 | Max pool size | `maxPoolSize` URI option | MongoDB equivalent of pool capacity. Example: `?maxPoolSize=100` |
 | Minimum idle pool size | `minPoolSize` URI option | Keeps warm driver connections open. Example: `?minPoolSize=5` |
 | Idle connection age | `maxIdleTimeMS` URI option | Driver-side idle eviction. Example: `?maxIdleTimeMS=600000` |
-| Pool checkout wait | Not supported | The `mongodb` 3.9.1 driver parses `waitQueueTimeoutMS` from the URI but does not implement it as a connection-checkout deadline; pooling waits on a connection request without a checkout timeout. Do not rely on it when tuning under pool pressure. |
+| Pool checkout wait | Not supported | The `mongodb` driver parses `waitQueueTimeoutMS` from the URI but does not implement it as a connection-checkout deadline; pooling waits on a connection request without a checkout timeout. Do not rely on it when tuning under pool pressure. |
 | Server selection timeout | `FERRUM_MONGO_SERVER_SELECTION_TIMEOUT_SECONDS` or `serverSelectionTimeoutMS` URI option | Env override applies only when explicitly set; unset leaves the URI value (or driver default) intact. |
 | TCP connect timeout | `FERRUM_MONGO_CONNECT_TIMEOUT_SECONDS` or `connectTimeoutMS` URI option | Env override applies only when explicitly set; unset leaves the URI value (or driver default) intact. |
 | Read preference | Ignored by Ferrum's config store | Runtime config reads are forced to primary for authoritative polling consistency. |
@@ -681,7 +681,7 @@ pages list three gaps:
   kinds, so `migrate up` fails.
 - Multi-document transactions cannot span collections, and Ferrum's
   replica-set batch and config-load paths use them.
-- Server versions 4.2 and older report a wire version below the `mongodb` 3.9
+- Server versions 4.2 and older report a wire version below the `mongodb`
   driver's floor of 9.
 
 The vCore offering (now Azure DocumentDB) is wire-compatible but untested. If

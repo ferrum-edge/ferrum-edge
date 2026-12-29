@@ -804,7 +804,7 @@ def validate_repository_contract(failures: list[str]) -> None:
         )
         require(
             "ci_overhead_bench.py" in runbook,
-            "runbook must document the daily HTTP/1 overhead check",
+            "runbook must document the scheduled HTTP/1 overhead check",
             failures,
         )
         require(

@@ -452,7 +452,7 @@ here instead of rewriting that protected README.
   `.github/scripts/mesh_baseline_step_summary.py` (the workflow itself keeps a
   literal command surface; see `verify_mesh_performance_baselines_workflow.py`)
 - Manual exploratory matrix: `.github/workflows/perf-benchmark.yml`
-- Daily overhead check: `tests/performance/ci_overhead_bench.py` via
+- Twice-weekly overhead check: `tests/performance/ci_overhead_bench.py` via
   `performance-regression.yml`
 - Connection saturation headlines: `docs/connection_saturation_benchmark.md`
 - Request-upload hand-off contracts (the section above):

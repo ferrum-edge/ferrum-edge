@@ -2534,7 +2534,7 @@ jobs:
         # Four mongod instances on purpose:
         # - standalone 27017: documented `POST /batch` 501 refusal + plaintext matrix,
         #   plus the signal-first gateway-trust-bundle ordering proof (issue #3727).
-        #   Runs the oldest supported server (MongoDB 4.4, the `mongodb` 3.9
+        #   Runs the oldest supported server (MongoDB 4.4, the `mongodb`
         #   driver's wire-version floor) so the floor stays tested at no extra
         #   job cost; 4.4 images ship the legacy `mongo` shell, not `mongosh`.
         # - replica set 27020: transactional `POST /batch` (issue #2401) and the

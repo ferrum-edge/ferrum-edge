@@ -359,32 +359,35 @@ vaultrs = { version = "0.8", optional = true }
 # Already in the graph through `vaultrs`; named directly only so a Vault
 # transport failure can be classified by its typed variant (issue #7711).
 rustify = { version = "0.7", default-features = false, optional = true }
-# aws-config >= 1.12 and aws-sdk-secretsmanager >= 1.120 are the first lines whose
-# whole SDK graph (sts/sso/ssooidc included) requires aws-smithy-json ^0.63, so
+# aws-config >= 1.13 and aws-sdk-secretsmanager >= 1.121 are the first lines whose
+# whole SDK graph (sts/sso/ssooidc included) requires aws-smithy-json ^0.65, so
 # the direct `aws-smithy-json` floor below unifies with the SDK (issue #6755).
-aws-config = { version = "1.12", features = ["behavior-version-latest"], optional = true }
+aws-config = { version = "1.13", features = ["behavior-version-latest"], optional = true }
 # `default-features = false` drops the SDK's legacy `rustls` feature, which pulls
 # the hyper 0.14 / rustls 0.21 / h2 0.3 connector stack (RUSTSEC-2026-0098,
 # -0099, -0104, -0258). The client is built from `aws_config::load_defaults`,
 # whose `default-https-client` (hyper 1.x + rustls 0.23) is what it uses.
-aws-sdk-secretsmanager = { version = "1.120", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
+aws-sdk-secretsmanager = { version = "1.121", default-features = false, features = ["default-https-client", "rt-tokio"], optional = true }
 google-cloud-secretmanager-v1 = { version = "=2.0.0", optional = true }
 # Provides anonymous credentials so the GCP Secret Manager client can target a
 # local fake/emulator endpoint (`FERRUM_GCP_SECRET_MANAGER_ENDPOINT`) without
 # attempting Application Default Credentials discovery. Already in the tree
 # transitively via google-cloud-secretmanager-v1 → gaxi; pinned here so the
 # direct `with_credentials(..)` call site has a declared dependency.
-# 1.16.0+ replaced chrono with jiff (issue #7419); 1.17.0 pairs with gaxi 0.7.19
-# on the vendored reqwest 0.13.4 and opentelemetry_sdk 0.32.x lines.
+# 1.16.0+ replaced chrono with jiff (issue #7419); 1.19.0 pairs with gaxi 0.7.22
+# on the vendored reqwest 0.13.4 line.
 google-cloud-auth = { version = "=1.19.0", optional = true }
-# Security and dependency-chain constraints (#5912, #7419). GAX 0.7.19 stays on
-# the vendored reqwest 0.13.4 and OpenTelemetry 0.32.x lines (0.7.20+ moves to
-# opentelemetry_sdk 0.33) while pairing with google-cloud-auth 1.17.0 (chrono-free).
-# These pins add no provider features beyond the existing GCP client graph.
+# Security and dependency-chain constraints (#5912, #7419). GAX 0.7.22 stays on
+# the vendored reqwest 0.13.4 line while pairing with google-cloud-auth 1.19.0
+# (chrono-free). These pins add no provider features beyond the existing GCP
+# client graph.
 google-cloud-gax-internal = { version = "=0.7.22", default-features = false, optional = true }
 google-cloud-gax = { version = "=1.15.0", default-features = false, optional = true }
 google-cloud-wkt = { version = "=1.11.0", default-features = false, optional = true }
-opentelemetry_sdk = { version = "0.32.1", default-features = false, optional = true }
+# GHSA-w9wp-h8wv-79jx (fixed in 0.32.1). Keep this on the line GAX requires:
+# another 0.x line resolves a second copy and does not constrain the one the GCP
+# client uses.
+opentelemetry_sdk = { version = "0.33", default-features = false, optional = true }
 # GHSA-8ffr-xgwf-xj56: constrain the AWS runtime to the fixed JSON parser. Keep
 # this direct pin aligned with the resolved SDK graph: another 0.x minor can
 # resolve a second copy and constrain nothing (issue #6755). Move it together
@@ -834,18 +837,21 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # See
 # `docs/upstream-hyper-util-patches/002-forward-h2-response-write-timeout/README.md`.
 #
-# We also carry a vendored copy of hyper 1.13.1 that adds
+# We also carry a vendored copy of hyper 1.13.1. Its patch 001 adds
 # `Upgraded::reset_with_connect_error()`, which resets an upgraded HTTP/2
 # CONNECT stream with `RST_STREAM(CONNECT_ERROR)` (issue #5781). Stock hyper's
 # upgraded HTTP/2 stream is private, and dropping or shutting it down always
 # sends a clean `END_STREAM`, so an HBONE relay that ended on a socket error
 # looked exactly like a normal close to the peer. RFC 9113 section 8.5 names
-# `CONNECT_ERROR` as the signal for a tunnel whose connection failed.
+# `CONNECT_ERROR` as the signal for a tunnel whose connection failed. The patch
+# also makes `poll_flush` on such a stream wait until h2 moves the queued bytes
+# past flow control, and adds `Upgraded::send_progress()`, which reports that
+# byte progress. ServiceWaypoint L7 termination needs both.
 #
-# Retirement plan: when a hyper release can reset an upgraded HTTP/2 stream
-# with a chosen error code, move the HBONE relays to the upstream API and drop
-# only patch 001's hunks. The vendored copy also carries hyper patches
-# 002-009 and 014
+# Retirement plan: when a hyper release provides all three (the reset with a
+# chosen error code, the flush barrier and the byte progress), move the HBONE
+# relays and ServiceWaypoint L7 termination to the upstream APIs and drop only
+# patch 001's hunks. The vendored copy also carries hyper patches 002-009 and 014
 # (`docs/upstream-hyper-patches/series`), so remove the `hyper` line below (and
 # its fuzz and mesh mirrors), update the three lockfiles, and drop
 # `vendor/hyper-1.13.1-ferrum-patched/` only once every one of them has an
@@ -864,8 +870,9 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 #
 # Retirement plan: retire all three h2 patches before dropping the vendored
 # crate. An adopted h2 release must batch DATA frames into one write
-# (hyperium/h2#903 or an equivalent), expose a stream's assigned send window
-# (h2 patch 003, or retire it with Hyper patch 005) AND report whether a reset
+# (hyperium/h2#903 or an equivalent), expose a stream's assigned send window,
+# its queued-DATA state and stall-checked resets (h2 patch 003, or retire it with
+# both Hyper patches 005 and 008) AND report whether a reset
 # was local or the peer's (h2 patch 004). Alternatively, Ferrum must
 # stop using h2. (h2 0.4.20 retired the runtime-budget and client close-wakeup
 # patches: hyperium/h2#965 and #956.)

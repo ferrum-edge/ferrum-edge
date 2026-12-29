@@ -29,7 +29,8 @@ keylessly signed with Cosign and attested with SLSA provenance and SPDX SBOMs.
 `release.yml` itself enforces on an authorized rerun: the manifest jobs assign
 the version / `-ebpf` / `-ebpf-tools` tags to the freshly built digests after
 their builds, with no prior-version-digest comparison or already-signed-version
-reuse guard, and the build stages still consume floating nightly/package inputs.
+reuse guard, and the builds still consume floating inputs: distribution packages
+and, for the default image's binaries, the current stable Rust toolchain.
 The "No" reflects the release contract that a version tag is published once for
 a semver release and is never re-pointed at a different image; a rerun can only
 keep it stable by rebuilding the identical digest (or being refused reassignment

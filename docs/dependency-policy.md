@@ -86,8 +86,8 @@ sits on the same 0.x line the SDK crates (`aws-config`,
 `aws-sdk-ssooidc`) require. A requirement on a newer line, such as the
 Dependabot-only bump in #6750, resolves a second copy and constrains nothing
 (issue #6755). Move the requirement together with the SDK crates and their
-`Cargo.toml` floors (`aws-config` 1.12, `aws-sdk-secretsmanager` 1.120 for
-the 0.63 line).
+`Cargo.toml` floors (`aws-config` 1.13, `aws-sdk-secretsmanager` 1.121 for
+the 0.65 line).
 
 Some optional GCP crates also have exact `=` constraints in `Cargo.toml`. Those constraints selected a published,
 compatible dependency generation for the fixes above; they are not a promise to
@@ -104,17 +104,17 @@ stay on those releases. To lift them:
 2. Replace each security-only `=version` constraint with the fixed minimum
    version (or remove the direct constraint if Ferrum no longer needs that
    crate directly). Keep the `opentelemetry_sdk`, `aws-smithy-json`, and
-   `xxhash-rust` requirements at or above their applicable fixed floors.
+   `xxhash-rust` requirements at or above their applicable fixed floors. Keep
+   `opentelemetry_sdk` on the 0.x line that `google-cloud-gax-internal`
+   requires, or it resolves a second copy and constrains nothing.
 3. Refresh the root and affected standalone lockfiles from their real manifest
    roots. Inspect Cargo metadata for the root, mesh, and fuzz graphs where they
    consume Ferrum's production dependency path; do not hand-edit lockfile
    package entries or checksums. The AWS SDK and Smithy runtime crates are
    not held back: since issue #6755 the root lockfile carries the Rust 1.94.1
-   compiler generation (`aws-config` 1.12, `aws-sdk-secretsmanager` 1.120,
-   `aws-smithy-json` 0.63, `aws-smithy-runtime` 1.16.0). `aws-smithy-runtime`
-   is held at 1.16.0 with `cargo update --precise` only because 1.16.1 moves to
-   `aws-smithy-schema` 1.0 while the SDK crates still require 0.2, which would
-   resolve two schema copies; let it move once the SDK crates do. No CI job
+   compiler generation. Update them together, and check that the lockfile still
+   resolves one `aws-smithy-schema` copy: a Smithy runtime crate that moves to a
+   new schema line before the SDK crates do would add a second one. No CI job
    enforces an MSRV; CI builds on stable.
 4. If a newer advisory fixes one of these packages, update the corresponding
    floor in the checker and this table together. The required dependency audit
@@ -165,7 +165,7 @@ advisories against 0.4.20 manually.
 | `dimpl-002-optional-use-srtp-offer` | `dimpl` | 0.6.1 | New `ConfigBuilder::offer_srtp(bool)` (default `true`): when false the DTLS 1.2, hybrid and DTLS 1.3 ClientHellos omit `use_srtp` and a server that selects an SRTP profile anyway fails the handshake; Ferrum's DTLS clients set it to false | issue [algesten/dimpl#229](https://github.com/algesten/dimpl/issues/229), PR [algesten/dimpl#232](https://github.com/algesten/dimpl/pull/232) (ours, **merged** 2026-12-22, in 0.10.0; bounded `merged_release_hold`, because patch 001 keeps the vendored copy) | `@jeremyjpj0916` | dimpl always offers RFC 5764 `use_srtp`; pion/dtls servers without SRTP profiles abort on it and wolfSSL 5.7.2 with defaults does not complete the handshake, so `backend_scheme: dtls` could not reach them (#7646) | Ferrum adopts a dimpl release with PR #232 (0.10.0 or later) that meets the trigger of patch 001; there an empty `srtp_profiles(&[])` omits `use_srtp` | [docs/upstream-dimpl-patches/002-…](upstream-dimpl-patches/002-optional-use-srtp-offer/README.md) |
 | `dimpl-003-record-handling` | `dimpl` | 0.6.1 | Records that are too short, out of phase, repeated or too large for the output buffer are dropped and the session goes on; after the peer's keys are active only decrypted records are used; over-full, malformed and repeated extension lists are parse errors. Includes upstream's 0.6.2 parser changes ([algesten/dimpl#111](https://github.com/algesten/dimpl/pull/111), [#114](https://github.com/algesten/dimpl/pull/114), [#119](https://github.com/algesten/dimpl/pull/119)) and later handshake fixes ([#144](https://github.com/algesten/dimpl/pull/144), [#147](https://github.com/algesten/dimpl/pull/147), [#160](https://github.com/algesten/dimpl/pull/160), [#162](https://github.com/algesten/dimpl/pull/162), [#169](https://github.com/algesten/dimpl/pull/169), [#173](https://github.com/algesten/dimpl/pull/173), [#174](https://github.com/algesten/dimpl/pull/174), [#180](https://github.com/algesten/dimpl/pull/180), [#182](https://github.com/algesten/dimpl/pull/182), [#207](https://github.com/algesten/dimpl/pull/207), [#221](https://github.com/algesten/dimpl/pull/221), [#228](https://github.com/algesten/dimpl/pull/228), [#230](https://github.com/algesten/dimpl/pull/230), [#233](https://github.com/algesten/dimpl/pull/233), [#234](https://github.com/algesten/dimpl/pull/234)) | **Deliberate fork** — no PR; our issue [algesten/dimpl#236](https://github.com/algesten/dimpl/issues/236) (handshake random, filed 2026-12-23); flight size fixed by [algesten/dimpl#224](https://github.com/algesten/dimpl/pull/224) (tag 0.10.0); re-affirmed 2026-12-23 ([policy](#deliberate-fork-policy-and-sla)) | `@jeremyjpj0916` | Published 0.6.1 does not discard every record that RFC 6347 §4.1.2.7 and RFC 9147 §4.5.2 ask an endpoint to discard, and patches 001 and 002 keep Ferrum on 0.6.1 | Ferrum adopts a dimpl release that meets patch 001's trigger, and the Ferrum record-handling tests pass against it | [docs/upstream-dimpl-patches/003-…](upstream-dimpl-patches/003-record-handling/README.md) |
 | `hyper-util-002-forward-h2-response-write-timeout` | `hyper-util` | 0.1.21 | New `server::conn::auto::Http2Builder::response_write_timeout`, behind the `ferrum-h2-response-write-timeout` feature (not in `full`), forwarding to hyper patch 008's builder setting | **Deliberate fork** — issue [hyperium/hyper#4228](https://github.com/hyperium/hyper/issues/4228) (open, not ours) covers patch 008's bound; re-affirmed 2026-12-23 ([policy](#deliberate-fork-policy-and-sla)) | Ferrum Edge maintainers | Both HTTP frontends serve through hyper-util's auto builder, which owns its hyper HTTP/2 builder privately and forwards settings one by one, so it could not reach patch 008's bound; the feature keeps the standalone crate building against stock hyper | Retire with hyper patch 008, or earlier when hyper-util forwards an equivalent setting | [docs/upstream-hyper-util-patches/002-…](upstream-hyper-util-patches/002-forward-h2-response-write-timeout/README.md) |
-| `hyper-001-upgraded-h2-connect-error-reset` | `hyper` | 1.13.1 | `Upgraded::reset_with_connect_error()` resets an upgraded HTTP/2 `CONNECT` stream with `RST_STREAM(CONNECT_ERROR)` | issue [hyperium/hyper#4209](https://github.com/hyperium/hyper/issues/4209), PR [hyperium/hyper#4210](https://github.com/hyperium/hyper/pull/4210) (filed 2026-09-28) | Ferrum Edge maintainers | An HBONE relay that ended on a socket error otherwise closed with a clean `END_STREAM`; RFC 9113 §8.5 names `CONNECT_ERROR` for a failed tunnel (#5781) | A hyper release containing PR #4210 (or an equivalent API that resets an upgraded HTTP/2 stream with a chosen error code) is adopted | [docs/upstream-hyper-patches/001-…](upstream-hyper-patches/001-upgraded-h2-connect-error-reset/README.md) |
+| `hyper-001-upgraded-h2-connect-error-reset` | `hyper` | 1.13.1 | `Upgraded::reset_with_connect_error()` resets an upgraded HTTP/2 `CONNECT` stream with `RST_STREAM(CONNECT_ERROR)`; `poll_flush` on such a stream waits until h2 moves the queued bytes past flow control; `Upgraded::send_progress()` reports that byte progress | issue [hyperium/hyper#4209](https://github.com/hyperium/hyper/issues/4209), PR [hyperium/hyper#4210](https://github.com/hyperium/hyper/pull/4210) (filed 2026-09-28) | Ferrum Edge maintainers | An HBONE relay that ended on a socket error otherwise closed with a clean `END_STREAM`; RFC 9113 §8.5 names `CONNECT_ERROR` for a failed tunnel (#5781). ServiceWaypoint L7 termination needs the flush barrier and the progress for its client write-stall bound | A hyper release is adopted that provides all three: PR #4210 (or an equivalent API that resets an upgraded HTTP/2 stream with a chosen error code), a flow-control-aware `poll_flush` barrier, and outbound byte progress; #4210 provides only the reset | [docs/upstream-hyper-patches/001-…](upstream-hyper-patches/001-upgraded-h2-connect-error-reset/README.md) |
 | `hyper-002-min-data-frame-capacity` | `hyper` | 1.13.1 | A pending HTTP/2 body chunk makes progress with every positive amount of assigned capacity; no fixed minimum is imposed | **Deliberate fork** — nothing to file; our issue [hyperium/hyper#4211](https://github.com/hyperium/hyper/issues/4211) is closed and our PR [hyperium/hyper#4212](https://github.com/hyperium/hyper/pull/4212) was **closed unmerged 2026-10-04**; re-affirmed 2026-12-23 ([policy](#deliberate-fork-policy-and-sla)) | Ferrum Edge maintainers | The former 1 KiB minimum could deadlock a legal 512-byte peer window (reproduced through 0.9.10); patch 004's pending-body path must keep progress at every legal window | Co-retire with patch 004 after adopting an equivalent upstream write-stall bound preserving positive-capacity progress, or moving the HTTP/2 client off Hyper; hosted replacement regressions must pass | [docs/upstream-hyper-patches/002-…](upstream-hyper-patches/002-min-data-frame-capacity/README.md) |
 | `hyper-003-greedy-h1-read` | `hyper` | 1.13.1 | HTTP/1 reads past one TLS record while the transport has more ready; an upgrade carries a read-ahead error into the tunnel after the buffered bytes | **Deliberate fork** — superseded one layer down by [rustls/tokio-rustls#198](https://github.com/rustls/tokio-rustls/pull/198) (not ours, in tokio-rustls 0.26.5; an error met during such a read is kept since 0.26.6); re-affirmed 2026-12-23 ([policy](#deliberate-fork-policy-and-sla)) | Ferrum Edge maintainers | One decrypted record per read cost bulk HTTPS/1.1 responses 14–20% more CPU per request than Envoy (#5588); a read-ahead reset must reach a WebSocket/TCP tunnel, not a clean EOF (#5911) | Hosted functional and benchmark runs pass without it on tokio-rustls 0.26.6 or later, or the vendored hyper is retired | [docs/upstream-hyper-patches/003-…](upstream-hyper-patches/003-greedy-h1-read/README.md) |
 | `hyper-004-h2-body-write-timeout` | `hyper` | 1.13.1 | Request extension `hyper::ext::Http2BodyWriteTimeout`: a timer armed only while a chunk cannot be written resets the stream with `CANCEL` | **Deliberate fork** — issue [hyperium/hyper#3121](https://github.com/hyperium/hyper/issues/3121), proposal [hyperium/hyper#4265](https://github.com/hyperium/hyper/pull/4265) (both open, not ours); re-affirmed 2026-12-23 ([policy](#deliberate-fork-policy-and-sla)) | Ferrum Edge maintainers | hyper's pipe parks on flow control without polling the body, so `backend_write_timeout_ms` needed a gateway upload pump (~3.5% CPU on 10 KiB gRPC) and direct-H2 had no write bound (#5588) | Co-retire with patch 002 after adopting an equivalent upstream write-stall bound preserving positive-capacity progress, or moving the HTTP/2 client off Hyper; hosted replacement regressions must pass | [docs/upstream-hyper-patches/004-…](upstream-hyper-patches/004-h2-body-write-timeout/README.md) |
@@ -197,8 +197,8 @@ advisories against 0.4.20 manually.
 As of 2026-12-24, eight patches are `filed` in the lifecycle JSON. `filed` means
 that an upstream PR carries the fix, not that the PR is ours. Six ride an
 **open upstream PR** (reqwest #3017, tungstenite #556 /
-tokio-tungstenite #380, hyper #4210, h2 #903, and h3 #373, whose merge alone does
-not retire h3 007). Two have a **merged** upstream PR and are held under a bounded
+tokio-tungstenite #380, h2 #903, and hyper #4210 and h3 #373, whose merges alone do
+not retire hyper 001 and h3 007). Two have a **merged** upstream PR and are held under a bounded
 `merged_release_hold` until a release with it can be adopted: sqlx-core 001
 ([transact-rs/sqlx#4553](https://github.com/transact-rs/sqlx/pull/4553)), which
 no SQLx release has yet, and dimpl 002
@@ -372,7 +372,7 @@ finished, and RUSTSEC-2026-0440 on 2026-12-28.
 | RUSTSEC-2024-0436 | `paste` 1.0.15 (unmaintained) | **Re-affirmed** 2026-11-27, until 2027-03-31 | Proc-macro only; no runtime surface. RustSec still lists `patched = []`. `tikv-jemalloc-ctl` still depends on `paste ^1` in its latest release, 0.7.0; upstream removed it on its main branch (tikv/jemallocator#189, merged 2026-09-25) but had not released that as of 2026-11-27. The test matrix macro (`tests/scaffolding/matrix.rs`) also uses it as a dev-dependency. Present in the root, `fuzz/` and `tests/performance/mesh/` lockfiles. Retire when a `tikv-jemalloc-ctl` release drops it and the test matrix moves to a maintained alternative. |
 | RUSTSEC-2024-0449 | `unsafe-libyaml` 0.2.11 (unmaintained) | **Added** 2026-10-12, **re-affirmed** 2026-11-27, until 2027-03-31 | Informational, not a known vulnerability: the repository was archived on 2024-03-25, RustSec lists `patched = []`, and 0.2.11 is the last release. Reached via `serde_yaml` 0.9.34+deprecated (file-mode and mesh file config loaders, config migration, API-spec YAML export) and via the direct pin that drives the libyaml event parser in `src/admin/api_specs/bounded_yaml.rs` and `src/config/yaml_alias_budget.rs` to bound alias expansion (#3307, PR #3843). Present in the root, `fuzz/` and `tests/performance/mesh/` lockfiles, not in `ebpf/`. On 2026-11-27 `unsafe-libyaml` 0.2.11 and `serde_yaml` 0.9.34+deprecated were still the latest releases and RustSec still listed `patched = []`. Inputs are operator-controlled (config files, the Kubernetes MeshConfig ConfigMap) or authenticated Admin API spec bodies parsed under size, node, depth, alias, and work budgets. The one network path is off by default: opt-in external `$ref` resolution (`src/admin/api_specs/external_refs.rs`) passes documents fetched from other origins to the same bounded parser. It requires both `FERRUM_ADMIN_SPEC_EXTERNAL_REFS_ENABLED` and the per-spec `x-ferrum-external-refs` extension, fetches only `FERRUM_ADMIN_SPEC_EXTERNAL_REFS_ALLOWED_ORIGINS` HTTPS origins (cleartext HTTP only for origins listed in `FERRUM_ADMIN_SPEC_EXTERNAL_REFS_ALLOW_HTTP_ORIGINS`), screens resolved addresses for SSRF, and caps document count, per-document and aggregate bytes, refs, redirects, nesting, and timeouts. Forks such as `serde_yaml_ng` still depend on `unsafe-libyaml`, so retire by migrating `serde_yaml` and both event parsers to a safe-Rust YAML parser (`saphyr` / `serde-saphyr`). |
 | RUSTSEC-2026-0440 | `astral-tokio-tar` 0.6.2 (unmaintained) | **Retired** (2026-12-28) | Its only parent was `testcontainers`, a dev-dependency of the `secrets_functional` and `service_integration` test targets. `testcontainers` 0.29 replaced it with `tar` (testcontainers/testcontainers-rs#1006), and `Cargo.toml` now requires `0.29.2`, so the crate is in no lockfile. It was never in the shipped binary or images. |
-| RUSTSEC-2026-0118, RUSTSEC-2026-0119 | `hickory-proto` 0.25.2 | **Retired** | Only `mongodb` < 3.7 pulled hickory 0.25. `mongodb` 3.7.0 moved to hickory 0.26. `Cargo.toml` now requires `3.9.1` (the lockfile resolves 3.9.1, also the fix for CVE-2026-88024), so the hickory 0.25 line cannot return. |
+| RUSTSEC-2026-0118, RUSTSEC-2026-0119 | `hickory-proto` 0.25.2 | **Retired** | Only `mongodb` < 3.7 pulled hickory 0.25. `mongodb` 3.7.0 moved to hickory 0.26. `Cargo.toml` now requires `3.9.1` or later (3.9.1 is also the fix for CVE-2026-88024), so the hickory 0.25 line cannot return. |
 | RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104 | `rustls-webpki` 0.101.7 | **Retired** | Came only from rustls 0.21 in the AWS SDK's legacy `rustls` connector (`aws-smithy-runtime/tls-rustls`). `aws-sdk-secretsmanager` is now built with `default-features = false` and `default-https-client` + `rt-tokio`, the hyper 1.x / rustls 0.23 client that `aws_config::load_defaults` already selected. |
 | RUSTSEC-2026-0258 | `h2` 0.3.27 | **Retired** | Same legacy AWS connector (hyper 0.14). The gateway's own h2 0.4.x stays on the patched release. |
 | RUSTSEC-2025-0134 | `rustls-pemfile` 2.2.0 (unmaintained) | **Retired** | PEM parsing uses the `rustls-pki-types` `PemObject` API (`CertificateDer::pem_slice_iter`, `PrivateKeyDer::from_pem_slice`, `CertificateRevocationListDer::pem_slice_iter`), the code `rustls-pemfile` 2.2 already wrapped. `crate::tls::first_pem_private_key` keeps the old `Result<Option<_>>` contract where callers distinguish "no key" from "malformed". The standalone `tests/performance/**` harnesses were migrated the same way and their lockfiles refreshed. |
@@ -790,8 +790,8 @@ version would make Cargo pick the crates.io release and drop the Ferrum patch
 without failing the build. Cargo only warns that the patch was unused. These
 crates move only through "Refreshing a vendored patch", "Retiring a vendored
 patch", or the emergency procedure above. Nothing else is ignored: the
-`mongodb` driver follows the latest release, and its server floor (MongoDB 4.4
-for driver 3.9) is documented in `docs/mongodb.md`.
+`mongodb` driver follows the latest release, and its server floor (MongoDB 4.4)
+is documented in `docs/mongodb.md`.
 
 The Azure SDK crates (`azure_core`, `azure_identity`,
 `azure_security_keyvault_secrets`, and their `typespec*` support crates) have
@@ -975,9 +975,18 @@ for an unrecorded, unreproducible base and both gates will reject it anyway.
 
 `rust-toolchain.toml` deliberately tracks `channel = "stable"` rather than an
 exact version, and records why in the file itself: lint parity with the
-`dtolnay/rust-toolchain@stable` CI installs. That is not an unpinned build input.
-The compiler identity of a *release* build is fixed by the digest-pinned
-`rust:<tag>@sha256:…` builder image, which fixes the rustc inside it.
+`dtolnay/rust-toolchain@stable` CI installs. Which compiler builds a published
+artifact depends on where it is built:
+
+- Images built from the root `Dockerfile` (`latest`, `main-<sha>`, and the
+  `-ebpf` / `-ebpf-tools` release variants) use the rustc inside the
+  digest-pinned `rust:<tag>@sha256:…` builder image. It changes only with a
+  reviewed digest bump.
+- The native release binaries, and the default release image that copies the
+  Linux ones, use the `stable` toolchain current when `release.yml` runs. The
+  install action is pinned by commit, but the compiler is not: a rerun of the
+  same tag after a new stable Rust release uses another rustc, with no diff to
+  review.
 
 The one nightly that reaches a published image, the eBPF ELF build in
 `Dockerfile`, is pinned by date through the `EBPF_NIGHTLY_TOOLCHAIN` build
