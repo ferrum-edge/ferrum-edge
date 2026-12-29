@@ -53,6 +53,25 @@ Input: dict "env" <ambient.env> "name" <env var> "default" <default address>.
 {{- end -}}
 {{- end -}}
 
+{{/*
+Renders "true" when a component env map names an external source for one
+variable (the binary resolves <NAME>_FILE, _VAULT, _AWS, _AZURE and _GCP at
+startup, src/secrets/registry.rs), else nothing. The chart cannot see such a
+value, and a plain value next to it makes the binary refuse to start.
+Input: dict "env" <component env> "name" <env var>.
+*/}}
+{{- define "ferrum-mesh.envHasExternalSource" -}}
+{{- $env := .env -}}
+{{- $name := .name -}}
+{{- $found := false -}}
+{{- range $suffix := list "_FILE" "_VAULT" "_AWS" "_AZURE" "_GCP" -}}
+{{- if hasKey $env (printf "%s%s" $name $suffix) -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $found -}}true{{- end -}}
+{{- end -}}
+
 {{/* The injector's capture mode comes from its own env, not Ambient's mode. */}}
 {{- define "ferrum-mesh.injectorSidecarImage" -}}
 {{- $env := .Values.injector.env | default dict -}}

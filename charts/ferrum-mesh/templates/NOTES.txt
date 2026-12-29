@@ -39,12 +39,44 @@ Injector webhook is enabled (failurePolicy={{ .Values.injector.failurePolicy }})
 {{- end }}
 
 {{- $nodeAgentProxyMode := replace "-" "_" (lower (toString .Values.nodeAgent.proxyMode)) }}
-{{- if and .Values.nodeAgent.enabled (eq $nodeAgentProxyMode "node_waypoint") (not .Values.nodeAgent.trustedKubeletProbeSourceIps) }}
+{{- if and .Values.nodeAgent.enabled (eq $nodeAgentProxyMode "node_waypoint") }}
+{{- $nodeAgentEnv := .Values.nodeAgent.env | default dict }}
+{{- $ambientEnv := .Values.ambient.env | default dict }}
+{{- $nodeIpsSet := regexMatch "[^,[:space:]]" (toString (.Values.nodeAgent.trustedKubeletProbeSourceIps | default "")) }}
+{{- range $name := list "FERRUM_NODE_AGENT_NODE_IP" "FERRUM_NODE_AGENT_NODE_IPS" }}
+{{- if include "ferrum-mesh.envHasExternalSource" (dict "env" $nodeAgentEnv "name" $name) }}
+{{- $nodeIpsSet = true }}
+{{- end }}
+{{- end }}
+{{- if not $nodeIpsSet }}
 
-WARNING: nodeAgent.trustedKubeletProbeSourceIps is empty. With
+WARNING: nodeAgent.trustedKubeletProbeSourceIps names no address. With
 nodeAgent.proxyMode=node_waypoint the node-agent refuses to start until it names
 the node address used to reach local pods (CNI-specific, for example the CNI
 bridge gateway). See docs/node_agent.md.
+{{- end }}
+{{- $outboundVar := "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" }}
+{{- $outboundExternal := or (include "ferrum-mesh.envHasExternalSource" (dict "env" $nodeAgentEnv "name" $outboundVar)) (include "ferrum-mesh.envHasExternalSource" (dict "env" $ambientEnv "name" $outboundVar)) }}
+{{- if and (hasKey $nodeAgentEnv $outboundVar) (not $outboundExternal) }}
+{{- /* Like src/modes/node_agent.rs: a value that is not an address:port keeps
+       the default port. */}}
+{{- $nodeAgentAddr := index $nodeAgentEnv $outboundVar | toString | trim }}
+{{- $nodeAgentPort := 15001 }}
+{{- $parsedPort := regexFind "[0-9]+$" $nodeAgentAddr | int }}
+{{- if and (le $parsedPort 65535) (regexMatch "^([0-9]{1,3}([.][0-9]{1,3}){3}|\\[[0-9A-Fa-f:.]+\\]):[0-9]+$" $nodeAgentAddr) }}
+{{- $nodeAgentPort = $parsedPort }}
+{{- end }}
+{{- $ambientPort := include "ferrum-mesh.ambientListenPort" (dict "env" $ambientEnv "name" $outboundVar "default" "127.0.0.1:15001") | int }}
+{{- if and (ne $nodeAgentPort 0) (ne $ambientPort 0) (ne $nodeAgentPort $ambientPort) }}
+
+WARNING: nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR={{ $nodeAgentAddr | quote }}
+makes the node-agent redirect captured connections to port {{ $nodeAgentPort }}, but the
+NodeWaypoint proxy listens on port {{ $ambientPort }}, so captured outbound connections
+fail. (The node-agent uses port 15001 for a value that is not an address:port.)
+Remove the nodeAgent.env entry: the chart then passes the ambient.env value to
+the node-agent.
+{{- end }}
+{{- end }}
 {{- end }}
 
 {{- $obs := .Values.observability | default dict }}

@@ -217,6 +217,7 @@
   "FERRUM_NODE_AGENT_CNI_SOCKET_PATH"
 -}}
 {{- $nodeAgentEnv := default dict .Values.nodeAgent.env -}}
+{{- $nodeAgentSetsOutboundAddr := or (hasKey $nodeAgentEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR") (include "ferrum-mesh.envHasExternalSource" (dict "env" $nodeAgentEnv "name" "FERRUM_MESH_OUTBOUND_LISTEN_ADDR")) -}}
 {{- range $name, $_ := .Values.nodeAgent.env }}
 {{- if has $name $nodeAgentManagedEnv -}}
 {{- fail (printf "nodeAgent.env.%s is chart-managed; set the corresponding nodeAgent value instead of overriding the rendered environment" $name) -}}
@@ -231,17 +232,6 @@
 {{- end -}}
 {{- if ne $ambientTopology "node_waypoint" -}}
 {{- fail "nodeAgent.proxyMode=node_waypoint requires ambient.env.FERRUM_MESH_TOPOLOGY=node_waypoint" -}}
-{{- end -}}
-{{- /* The proxy opens its in-pod listeners on the port of ambient.env, so hooks
-       that redirect to another port would send every captured connection to a
-       port nothing serves. An equal nodeAgent.env copy stays accepted. */ -}}
-{{- if hasKey $nodeAgentEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" -}}
-{{- $nodeAgentOutboundAddr := index $nodeAgentEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" | default "127.0.0.1:15001" | toString | trim -}}
-{{- $nodeAgentOutboundPort := regexFind "[0-9]+$" $nodeAgentOutboundAddr | int -}}
-{{- $ambientOutboundPort := include "ferrum-mesh.ambientListenPort" (dict "env" $ambientEnv "name" "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" "default" "127.0.0.1:15001") | int -}}
-{{- if ne $nodeAgentOutboundPort $ambientOutboundPort -}}
-{{- fail (printf "nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR uses port %d but the NodeWaypoint proxy uses port %d; set only ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR, which the chart passes to the node-agent" $nodeAgentOutboundPort $ambientOutboundPort) -}}
-{{- end -}}
 {{- end -}}
 {{- end -}}
 apiVersion: apps/v1
@@ -498,10 +488,12 @@ spec:
             {{- /* The connect hooks redirect captured connections to the port of
                    this address, and the NodeWaypoint proxy opens its in-pod
                    listeners on the same port, so both containers get the
-                   ambient.env value. In local_pod mode the listener belongs to
+                   ambient.env value. A nodeAgent.env entry wins, whether plain
+                   or from an external source; NOTES.txt warns when two plain
+                   values disagree. In local_pod mode the listener belongs to
                    the proxy in the pod, not to the ambient DaemonSet, so the
                    value is not copied there. */}}
-            {{- if and $nodeWaypointRegistryEnabled (hasKey $ambientEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR") (not (hasKey $nodeAgentEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR")) }}
+            {{- if and $nodeWaypointRegistryEnabled (hasKey $ambientEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR") (not $nodeAgentSetsOutboundAddr) }}
             - name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR
               value: {{ index $ambientEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" | quote }}
             {{- end }}

@@ -199,8 +199,8 @@ fn ambient_container_ports_follow_the_listen_addresses() {
 
 /// In NodeWaypoint mode the connect hooks redirect to the port of
 /// `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` in the node-agent, and the proxy listens
-/// on the port of the same variable in its own container. The chart must give
-/// both the `ambient.env` value and refuse a node-agent value with another port.
+/// on the port of the same variable in its own container. The chart gives both
+/// the `ambient.env` value unless `nodeAgent.env` sets the variable itself.
 #[test]
 fn node_waypoint_node_agent_gets_the_ambient_outbound_listen_address() {
     let template = read_chart("templates/node-agent-daemonset.yaml");
@@ -208,33 +208,24 @@ fn node_waypoint_node_agent_gets_the_ambient_outbound_listen_address() {
         template.contains(
             "{{- if and $nodeWaypointRegistryEnabled \
              (hasKey $ambientEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\") \
-             (not (hasKey $nodeAgentEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\")) }}\n            \
+             (not $nodeAgentSetsOutboundAddr) }}\n            \
              - name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR\n              \
              value: {{ index $ambientEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\" | quote }}\n"
         ),
         "the node-agent must get ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR, once, \
          in NodeWaypoint mode"
     );
-
-    let guard = &template[template
-        .find("{{- if $nodeWaypointRegistryEnabled -}}")
-        .expect("the template must validate NodeWaypoint mode")..];
-    let guard = &guard[..guard
-        .find("apiVersion: apps/v1")
-        .expect("the guards must precede the DaemonSet")];
-    for needle in [
-        "{{- if hasKey $nodeAgentEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\" -}}",
-        "include \"ferrum-mesh.ambientListenPort\" (dict \"env\" $ambientEnv \
-         \"name\" \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\" \"default\" \"127.0.0.1:15001\")",
-        "{{- if ne $nodeAgentOutboundPort $ambientOutboundPort -}}",
-        "nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR uses port %d but the NodeWaypoint \
-         proxy uses port %d",
-    ] {
-        assert!(
-            guard.contains(needle),
-            "NodeWaypoint mode must refuse different outbound capture ports: missing {needle}"
-        );
-    }
+    // A plain value next to an external source for the same variable makes the
+    // binary refuse to start, so both forms must stop the copy.
+    assert!(
+        template.contains(
+            "{{- $nodeAgentSetsOutboundAddr := or \
+             (hasKey $nodeAgentEnv \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\") \
+             (include \"ferrum-mesh.envHasExternalSource\" (dict \"env\" $nodeAgentEnv \
+             \"name\" \"FERRUM_MESH_OUTBOUND_LISTEN_ADDR\")) -}}"
+        ),
+        "a nodeAgent.env entry must win, plain or from an external source"
+    );
 
     let node_agent = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/modes/node_agent.rs"),
@@ -246,28 +237,60 @@ fn node_waypoint_node_agent_gets_the_ambient_outbound_listen_address() {
     );
 }
 
+/// The chart decides on the suffixes that the binary resolves, so its list must
+/// name each of them.
+#[test]
+fn chart_external_source_suffixes_match_the_binary() {
+    let helpers = read_chart("templates/_helpers.tpl");
+    let helper = helpers
+        .split_once("{{- define \"ferrum-mesh.envHasExternalSource\" -}}")
+        .map(|(_, rest)| rest)
+        .expect("the chart must define ferrum-mesh.envHasExternalSource");
+    let list = helper
+        .split_once("range $suffix := list ")
+        .and_then(|(_, rest)| rest.split_once(" -}}"))
+        .map(|(list, _)| list)
+        .expect("the helper must range over a suffix list");
+    let mut chart: Vec<&str> = list.split(' ').map(|s| s.trim_matches('"')).collect();
+    chart.sort_unstable();
+    let mut binary = ferrum_edge::secrets::EXTERNAL_SECRET_SUFFIXES.to_vec();
+    binary.sort_unstable();
+    assert_eq!(chart, binary);
+}
+
+/// Text of one `NOTES.txt` warning, from its opening condition to its `end`.
+fn notes_block<'a>(notes: &'a str, condition: &str) -> &'a str {
+    let start = notes
+        .find(condition)
+        .unwrap_or_else(|| panic!("NOTES.txt must contain the condition {condition}"));
+    let block = &notes[start..];
+    &block[..block
+        .find("{{- end }}")
+        .expect("the NOTES.txt condition must be closed")]
+}
+
 /// The node-agent refuses to start in NodeWaypoint mode without a trusted node
 /// source address, and the chart cannot derive one, so the install notes must
 /// say that the value is missing.
 #[test]
 fn notes_warn_when_node_waypoint_has_no_trusted_node_source_address() {
     let notes = read_chart("templates/NOTES.txt");
-    let start = notes
-        .find(
-            "{{- if and .Values.nodeAgent.enabled (eq $nodeAgentProxyMode \"node_waypoint\") \
-             (not .Values.nodeAgent.trustedKubeletProbeSourceIps) }}",
-        )
-        .expect("NOTES.txt must check for the missing NodeWaypoint node source address");
-    let warning = &notes[start..];
-    let warning = &warning[..warning
-        .find("{{- end }}")
-        .expect("the NOTES.txt check must be closed")];
+    let warning = notes_block(&notes, "{{- if not $nodeIpsSet }}");
     assert!(
         warning.contains("WARNING:")
             && warning.contains("nodeAgent.trustedKubeletProbeSourceIps")
             && warning.contains("refuses to start"),
         "the warning must name the value and the effect of leaving it empty"
     );
+    for needle in [
+        // Blank and comma-only values name no address.
+        "$nodeIpsSet := regexMatch \"[^,[:space:]]\" \
+         (toString (.Values.nodeAgent.trustedKubeletProbeSourceIps | default \"\"))",
+        // The node-agent reads both variables, also from an external source.
+        "range $name := list \"FERRUM_NODE_AGENT_NODE_IP\" \"FERRUM_NODE_AGENT_NODE_IPS\"",
+    ] {
+        assert!(notes.contains(needle), "NOTES.txt must contain {needle}");
+    }
 
     let node_agent = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/modes/node_agent.rs"),
@@ -276,6 +299,32 @@ fn notes_warn_when_node_waypoint_has_no_trusted_node_source_address() {
     assert!(
         node_agent.contains("requires at least one trusted node"),
         "the warning mirrors the node-agent startup refusal"
+    );
+}
+
+/// Two plain addresses with different ports send captured connections to a port
+/// without a listener. The chart keeps rendering, so the notes must say it.
+#[test]
+fn notes_warn_when_the_outbound_capture_ports_differ() {
+    let notes = read_chart("templates/NOTES.txt");
+    let warning = notes_block(
+        &notes,
+        "{{- if and (ne $nodeAgentPort 0) (ne $ambientPort 0) (ne $nodeAgentPort $ambientPort) }}",
+    );
+    assert!(
+        warning.contains("WARNING: nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR=")
+            && warning.contains("{{ $nodeAgentPort }}")
+            && warning.contains("{{ $ambientPort }}"),
+        "the warning must name the variable and both ports"
+    );
+    assert!(
+        notes.contains("{{- if and (hasKey $nodeAgentEnv $outboundVar) (not $outboundExternal) }}"),
+        "only two plain values can be compared"
+    );
+    assert!(
+        !read_chart("templates/node-agent-daemonset.yaml")
+            .contains("fail (printf \"nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR"),
+        "different ports must not stop the render"
     );
 }
 
