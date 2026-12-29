@@ -103,6 +103,27 @@ strict tool definitions that an SDK can add.
 received them. If a client depends on one, use a provider of another type for it;
 those get the parameters unchanged.
 
+### `ai_federation` refuses a legacy `function_call` in a message (#8431)
+
+**Breaking.** Providers of type `anthropic`, `google_gemini`, `google_vertex`,
+`aws_bedrock` and `cohere` no longer take a request in which a message has a
+`function_call` that is not `null`. With `fallback_enabled` the plugin tries the next
+matching provider. Otherwise, or if none takes the request, the answer is `400` with
+the code `invalid_request` or `provider_translation_failed`. For this refusal
+`error.message` says `uses the legacy function_call; use tool_calls`.
+
+Earlier releases dropped the member for the first four types, so the model did not
+see the call, and sent it unchanged to Cohere. They already refused a message that has
+no `content` and no `tool_calls`. OpenAI-compatible providers still get the member.
+
+**You are affected if** clients that use the old `functions` API send such a message
+for a model that matches one of these providers. `ferrum-edge validate` cannot find
+them, because they are in the requests. Search your clients for `function_call` in the
+messages that they send.
+
+**Operator action:** send the call as `tool_calls` and its result as a message with
+`role: tool`, or route the model to an OpenAI-compatible provider.
+
 ### Mesh chart: the stale-config alert needs upgraded data planes
 
 `FerrumMeshControlPlaneConfigStale` of the `ferrum-mesh` chart fires on a new
