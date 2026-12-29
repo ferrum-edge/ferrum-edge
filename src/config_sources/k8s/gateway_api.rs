@@ -6938,6 +6938,9 @@ fn ensure_http_route_features(object: &K8sObject) -> Result<(), K8sTranslateErro
                 ),
             ));
         }
+        if http_rule_fields_supported && let Some(matches) = rule.get("matches") {
+            ensure_http_route_header_query_matches(object, rule_index, matches)?;
+        }
         if http_rule_fields_supported && let Some(timeouts) = rule.get("timeouts") {
             ensure_http_route_timeouts(object, rule_index, timeouts)?;
         }
@@ -7084,6 +7087,41 @@ fn ensure_http_route_features(object: &K8sObject) -> Result<(), K8sTranslateErro
                     "{INCOMPATIBLE_FILTERS_MARKER}: rules[{rule_index}] combines URLRewrite with RequestRedirect, which cannot both be honored"
                 ),
             ));
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an HTTPRoute with a header or query parameter match that
+/// [`route_match_descriptor_for_entry`] cannot represent.
+///
+/// That function returns nothing for such a match. Without this check the
+/// route would be programmed without the match, or stay accepted with no route
+/// at all, and nothing would tell the operator. A GRPCRoute keeps its other
+/// matches instead; see [`warn_unrepresentable_grpc_route_matches`].
+fn ensure_http_route_header_query_matches(
+    object: &K8sObject,
+    rule_index: usize,
+    matches: &Value,
+) -> Result<(), K8sTranslateError> {
+    for (match_index, entry) in matches.as_array().into_iter().flatten().enumerate() {
+        for field in ["headers", "queryParams"] {
+            let predicates = entry.get(field).and_then(Value::as_array);
+            for (index, predicate) in predicates.into_iter().flatten().enumerate() {
+                if !gateway_header_query_match_is_untranslated(predicate) {
+                    continue;
+                }
+                let location =
+                    format!("rules[{rule_index}].matches[{match_index}].{field}[{index}]");
+                let message = if gateway_match_type_is_exact(predicate) {
+                    format!("{location} must set name and value")
+                } else {
+                    format!(
+                        "{location}.type {UNSUPPORTED_SHAPE_MARKER}: the supported type is Exact"
+                    )
+                };
+                return Err(invalid_resource(object, message));
+            }
         }
     }
     Ok(())
@@ -15238,56 +15276,46 @@ mod tests {
     }
 
     #[test]
-    fn http_route_dispatch_skips_partially_supported_predicate_matches() {
-        let result = translate_k8s_objects(
-            &[object(
+    fn http_route_refuses_header_and_query_matches_it_cannot_represent() {
+        let regex = serde_json::json!({
+            "type": "RegularExpression", "name": "x-scope", "value": "prod|dev"
+        });
+        let no_value = serde_json::json!({"name": "x-scope"});
+        for (field, predicate, expected, unsupported) in [
+            ("headers", &regex, ".type is not implemented", true),
+            ("queryParams", &regex, ".type is not implemented", true),
+            ("headers", &no_value, " must set name and value", false),
+            ("queryParams", &no_value, " must set name and value", false),
+        ] {
+            // The first match and the first predicate of the second match are
+            // supported. Neither may keep the route programmed.
+            let mut second_match =
+                serde_json::json!({"path": {"type": "PathPrefix", "value": "/api"}});
+            second_match[field] =
+                serde_json::json!([{"name": "x-tenant", "value": "a"}, predicate]);
+            let message = translate_route_error(
                 "HTTPRoute",
-                serde_json::json!({
-                    "hostnames": ["api.example.com"],
-                    "rules": [{
-                        "matches": [
-                            {
-                                "path": {"type": "PathPrefix", "value": "/api"},
-                                "headers": [
-                                    {"name": "x-tenant", "value": "a"},
-                                    {"type": "RegularExpression", "name": "x-scope", "value": "prod|dev"}
-                                ]
-                            },
-                            {
-                                "path": {"type": "PathPrefix", "value": "/api"},
-                                "headers": [{"name": "x-tenant", "value": "b"}],
-                                "queryParams": [
-                                    {"name": "version", "value": "v2"},
-                                    {"type": "RegularExpression", "name": "debug", "value": "true|false"}
-                                ]
-                            },
-                            {
-                                "path": {"type": "PathPrefix", "value": "/api"},
-                                "headers": [{"name": "x-tenant", "value": "c"}],
-                                "queryParams": [{"name": "version", "value": "v3"}]
-                            }
-                        ],
-                        "backendRefs": [{"name": "api", "port": 8080}]
-                    }]
-                }),
-            )],
-            options(),
-        )
-        .expect("translation succeeds");
-
-        assert_eq!(result.config.proxies.len(), 1);
-        let plugin = result
-            .config
-            .plugin_configs
-            .iter()
-            .find(|p| p.plugin_name == "mesh_route_dispatch")
-            .expect("supported HTTPRoute match emits mesh_route_dispatch");
-        assert_eq!(plugin.config["reject_unmatched"].as_bool(), Some(true));
-        let rules = plugin.config["rules"].as_array().expect("rules array");
-        assert_eq!(rules.len(), 1);
-        let rule_match = &rules[0]["match"];
-        assert_eq!(rule_match["headers"]["x-tenant"].as_str(), Some("c"));
-        assert_eq!(rule_match["query_params"]["version"].as_str(), Some("v3"));
+                serde_json::json!([{
+                    "matches": [
+                        {
+                            "path": {"type": "PathPrefix", "value": "/api"},
+                            "headers": [{"name": "x-tenant", "value": "c"}]
+                        },
+                        second_match
+                    ],
+                    "backendRefs": [{"name": "api", "port": 8080}]
+                }]),
+            );
+            assert!(
+                message.contains(&format!("rules[0].matches[1].{field}[1]{expected}")),
+                "{field}: {message}"
+            );
+            assert_eq!(
+                message.contains(UNSUPPORTED_SHAPE_MARKER),
+                unsupported,
+                "{field}: {message}"
+            );
+        }
     }
 
     #[test]

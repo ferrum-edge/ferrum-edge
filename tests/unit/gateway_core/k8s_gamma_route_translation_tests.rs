@@ -874,10 +874,10 @@ fn unsupported_filters_refuse_the_route_with_the_gateway_route_reason() {
     assert_condition(parent, "Programmed", "False", "TranslationFailed");
 }
 
-/// F8: an unsupported match predicate on any rule refuses the Service parent
+/// F8: an unsupported match predicate on any rule refuses the whole HTTPRoute
 /// instead of being dropped while a supported sibling keeps it programmed.
 #[test]
-fn unsupported_match_predicates_refuse_the_service_parent() {
+fn unsupported_match_predicates_refuse_the_http_route() {
     let route = http_route(
         "default",
         "regex-header",
@@ -897,13 +897,48 @@ fn unsupported_match_predicates_refuse_the_service_parent() {
     );
     let mut objects = base_services();
     objects.push(route.clone());
+    let (translation, skipped) =
+        translate_k8s_objects_collecting_skips(&objects, options()).expect("translation");
+    assert!(skipped.contains_key(&K8sResourceKey::from_object(&route)));
+    assert!(gamma_proxies(&translation.config).is_empty());
+    let parents = route_parents_status(&objects, "HTTPRoute", "regex-header");
+    assert_condition(
+        mesh_parent(&parents),
+        "Accepted",
+        "False",
+        "UnsupportedValue",
+    );
+}
+
+/// The GRPCRoute form of the same rule: only the Service parent is refused.
+#[test]
+fn unsupported_grpc_match_predicates_refuse_the_service_parent() {
+    let route = grpc_route(
+        "default",
+        "regex-method",
+        json!({
+            "parentRefs": [service_parent("reviews")],
+            "rules": [
+                {
+                    "matches": [{"method": {"service": "reviews.v1.Reviews", "method": "Get"}}],
+                    "backendRefs": [{"name": "reviews", "port": 8080}]
+                },
+                {
+                    "matches": [{"method": {"type": "RegularExpression", "service": "ratings.*"}}],
+                    "backendRefs": [{"name": "ratings", "port": 8080}]
+                }
+            ]
+        }),
+    );
+    let mut objects = base_services();
+    objects.push(route.clone());
     let translation = translate(&objects);
     assert!(gamma_proxies(&translation.config).is_empty());
     assert!(matches!(
         outcome(&translation, &route, PARENT),
         Some(GammaParentOutcome::UnsupportedValue { .. })
     ));
-    let parents = route_parents_status(&objects, "HTTPRoute", "regex-header");
+    let parents = route_parents_status(&objects, "GRPCRoute", "regex-method");
     assert_condition(
         mesh_parent(&parents),
         "Accepted",
