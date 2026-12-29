@@ -3780,8 +3780,8 @@ mod tests {
         // ENFORCED at top-level / `portLevelSettings` as a per-`(host, policy
         // port, selected subset)` concurrent in-flight gate on the reqwest/H1
         // path, so it must NOT appear in
-        // `deferred_fields` at port level. `maxRequestsPerConnection` remains
-        // the only universally deferred connectionPool.http knob.
+        // `deferred_fields` at port level. Only `maxRequestsPerConnection` and
+        // `useClientProtocol` are deferred connectionPool.http knobs.
         let obj = object(
             "networking.istio.io/v1",
             "DestinationRule",

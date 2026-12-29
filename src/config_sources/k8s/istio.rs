@@ -7268,8 +7268,12 @@ pub(crate) fn virtual_service_retry_deferred_fields(retries: &Value) -> Vec<&'st
 ///   - `retries.attempts` -> `max_retries`
 ///   - `retries.retryOn` -> `retryable_status_codes` (from `5xx`, `gateway-error`,
 ///     or bare numeric codes) and `retry_on_connect_failure` (from `connect-failure`,
-///     `reset`, `refused-stream`, and from `5xx` / `gateway-error`, because Envoy
-///     counts a failed connection as the 5xx it would produce)
+///     `reset`, `refused-stream`)
+///
+/// Envoy also applies `5xx` and `gateway-error` when the upstream does not
+/// respond. Here they leave `retry_on_connect_failure` off: it makes the gateway
+/// collect the whole upload before dispatch, which would stall a bidirectional
+/// gRPC stream on a route that only asked for status-code retries.
 ///
 /// A `retryOn` token that is neither an Istio retry policy nor an HTTP status
 /// code (`100..=599`) refuses the resource, as Istio's validation does; Istio
@@ -7310,7 +7314,6 @@ fn route_retry_config(
             match token {
                 "5xx" => {
                     status_codes.extend(500..=599);
-                    connect_failure = true;
                 }
                 "retriable-status-codes" => {
                     status_codes.extend(retriable_status_codes(retries));
@@ -7320,7 +7323,6 @@ fn route_retry_config(
                 }
                 "gateway-error" => {
                     status_codes.extend_from_slice(&[502, 503, 504]);
-                    connect_failure = true;
                 }
                 other => {
                     if let Ok(code @ 100..=599) = other.parse::<u16>() {
@@ -16408,10 +16410,7 @@ extensionProviders:
         assert!(retry.retryable_status_codes.contains(&503));
         assert!(retry.retryable_status_codes.contains(&504));
         assert!(!retry.retryable_status_codes.contains(&500));
-        assert!(
-            retry.retry_on_connect_failure,
-            "gateway-error covers an unreachable backend"
-        );
+        assert!(!retry.retry_on_connect_failure);
     }
 
     #[test]
@@ -16476,8 +16475,8 @@ extensionProviders:
         assert!(retry.retryable_status_codes.contains(&500));
         assert!(retry.retryable_status_codes.contains(&599));
         assert!(
-            retry.retry_on_connect_failure,
-            "5xx covers an unreachable backend"
+            !retry.retry_on_connect_failure,
+            "5xx alone must not force request buffering"
         );
     }
 
@@ -23313,8 +23312,9 @@ extensionProviders:
     fn destination_rule_projects_top_level_http_connection_pool_knobs_without_warning() {
         // After F5.1's final knob, ALL of `maxRetries`, `h2UpgradePolicy`, and
         // `http1MaxPendingRequests` are projected at top-level/portLevelSettings
-        // and must NOT warn. `maxRequestsPerConnection` is the only top-level
-        // deferred connectionPool.http knob. Every supported field lands on the overlay.
+        // and must NOT warn. Only `maxRequestsPerConnection` and
+        // `useClientProtocol` are deferred connectionPool.http knobs. Every
+        // supported field lands on the overlay.
         let result = translate_k8s_objects(
             &[object(
                 "DestinationRule",
