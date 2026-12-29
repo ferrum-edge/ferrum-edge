@@ -1961,6 +1961,22 @@ that resolves back to a Ferrum gateway is refused at the limit. Provider
 configuration cannot add another: `includeRequestHeadersInCheck` and
 `includeAdditionalHeadersInCheck` refuse every `x-ferrum-*` name, in the `_`
 or `-` spelling, at admission.
+
+**Names the check lists refuse.** `includeRequestHeadersInCheck` and
+`includeAdditionalHeadersInCheck` also refuse these names, although Istio's
+reference sets no such limit:
+
+- `host`, `content-length`, `expect`, `baggage`
+- `connection`, `keep-alive`, `proxy-authenticate`, `proxy-connection`, `te`,
+  `trailer`, `transfer-encoding`, `upgrade`
+- every `x-forwarded-*` name
+
+`forwarded` and `proxy-authorization` are accepted here, although the lists that
+copy provider response headers refuse them. One refused name refuses the whole
+provider entry, and a CUSTOM policy that names the provider then becomes a
+deny-all marker; a native or file document is refused as a whole. Remove these
+names before you migrate an Istio provider entry.
+
 `includeAdditionalHeadersInCheck` values are **authoritative**: a fixed
 operator header replaces any same-named client header or
 `includeRequestHeadersInCheck` value rather than being appended beside it, and
@@ -1983,7 +1999,8 @@ trusting a client header:
 | `x-ferrum-request-principal` | The validated JWT request principal (`<iss>/<sub>`) from the mesh `RequestAuthentication` plugin. |
 
 These are **unforgeable**: provider admission refuses every `x-ferrum-*` name
-in `includeRequestHeadersInCheck` and `includeAdditionalHeadersInCheck`, and the
+in `includeRequestHeadersInCheck` and `includeAdditionalHeadersInCheck` (with the
+other names listed above), and the
 executor removes the names before stamping them, so the provider only ever
 sees the gateway's own value. An identity the gateway does not hold (a
 plaintext caller, no validated JWT) is **absent**, never empty.

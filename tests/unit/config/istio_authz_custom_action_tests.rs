@@ -1636,3 +1636,55 @@ fn mesh_config_modest_anchor_reuse_is_admitted() {
         .expect("aliased provider is admitted");
     assert_eq!(sample.service, "ext-authz.istio-system.svc.cluster.local");
 }
+
+/// The names `docs/mesh.md` lists for the two check header lists are exactly
+/// what admission refuses there, and the two names it calls accepted are.
+#[test]
+fn documented_check_header_refusals_match_admission() {
+    use ferrum_edge::modes::mesh::config::{
+        validate_mesh_ext_authz_forwarded_header as forwarded,
+        validate_mesh_ext_authz_mutable_header as mutable,
+    };
+
+    let docs = include_str!("../../../docs/mesh.md");
+    let section = docs
+        .split_once("**Names the check lists refuse.**")
+        .and_then(|(_, rest)| rest.split_once("copy provider response headers refuse them"))
+        .map(|(section, _)| section)
+        .expect("docs/mesh.md lists the refused check header names");
+
+    for name in [
+        "baggage",
+        "connection",
+        "content-length",
+        "expect",
+        "host",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-connection",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+    ] {
+        assert!(
+            section.contains(&format!("`{name}`")),
+            "{name} is undocumented"
+        );
+        assert!(forwarded(name).is_err(), "{name} must be refused");
+    }
+    assert!(section.contains("`x-forwarded-*`"));
+    assert!(forwarded("x-forwarded-for").is_err());
+
+    for name in ["forwarded", "proxy-authorization"] {
+        assert!(
+            section.contains(&format!("`{name}`")),
+            "{name} is undocumented"
+        );
+        assert!(forwarded(name).is_ok(), "{name} must be accepted");
+        assert!(
+            mutable(name).is_err(),
+            "{name} must be refused in responses"
+        );
+    }
+}
