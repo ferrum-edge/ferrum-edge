@@ -985,7 +985,7 @@
       "docs_path": "docs/upstream-hyper-patches/001-upgraded-h2-connect-error-reset/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "hyper's upgraded HTTP/2 stream is private and dropping or shutting it down always sends a clean END_STREAM, so an HBONE relay that ended on a socket error was indistinguishable on the wire from a normal close; Upgraded::reset_with_connect_error() sends RST_STREAM(CONNECT_ERROR) instead (RFC 9113 section 8.5, #5781).",
+      "reason": "hyper's upgraded HTTP/2 stream is private and dropping or shutting it down always sends a clean END_STREAM, so an HBONE relay that ended on a socket error was indistinguishable on the wire from a normal close; Upgraded::reset_with_connect_error() sends RST_STREAM(CONNECT_ERROR) instead (RFC 9113 section 8.5, #5781). ServiceWaypoint L7 termination also needs the patch's other two capabilities: a poll_flush on upgraded HTTP/2 streams that waits until h2 moves the queued bytes past flow control and fails if they are discarded, and Upgraded::send_progress(), which reports that byte progress to the client write-stall bound.",
       "upstream": {
         "filing": "filed",
         "github_repo": "hyperium/hyper",
@@ -995,7 +995,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "A hyper release containing hyperium/hyper#4210 (or an equivalent API that resets an upgraded HTTP/2 stream with a chosen error code) is adopted.",
+        "trigger": "A hyper release is adopted that provides all three capabilities: hyperium/hyper#4210 (or an equivalent API that resets an upgraded HTTP/2 stream with a chosen error code), a flow-control-aware poll_flush barrier on upgraded HTTP/2 streams, and outbound byte progress like Upgraded::send_progress(). hyperium/hyper#4210 provides only the reset, so its merge alone does not retire this patch.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",

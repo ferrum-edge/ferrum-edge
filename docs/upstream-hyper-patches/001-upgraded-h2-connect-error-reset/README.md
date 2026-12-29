@@ -14,27 +14,31 @@ hyper `master`. [`issue.md`](issue.md) and
 release carries the change, the vendored copy stays a deliberate fork,
 governed by the
 [deliberate fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla).
-Exit criterion: drop the vendored fork once a hyper release containing #4210
-(or an equivalent) is adopted; see [Retirement plan](#retirement-plan). Owner:
+Exit criterion: a hyper release that provides the reset of #4210 (or an
+equivalent), the flush barrier and the send-progress API is adopted. #4210
+alone is not enough; see [Retirement plan](#retirement-plan). Owner:
 Ferrum Edge maintainers. This patch fixes Ferrum issue
 [#5781](https://github.com/ferrum-edge/ferrum-edge/issues/5781), a follow-up
 to #5765.
 
 ### Known difference from the upstream PR
 
-hyperium/hyper#4210 is a port of this patch onto hyper `master`, with extra
-tests. It differs in one detail: when `UpgradedSendStreamTask` ends with an
-error, the upstream version clears the reset receiver before it sends that
-error to `H2Upgraded`. In the vendored copy the receiver lives until the
-finished task is dropped, so a `reset_with_connect_error` call that races the
-task's end (for example, right after a write returned the peer's reset) can
-return `true` although no `RST_STREAM` will be sent. The wire result is the
-same either way: the stream has already ended. Edge does not need the change
-for correctness: its only caller, `end_hbone_connect_stream` in
-`src/proxy/hbone_proxy.rs`, uses the return value only to decide whether to
-log a debug line, then drops the stream. The vendored copy is left as is, so
-the ports to 1.10.0 and 1.13.1 retain that local behavior. Adopting the
-upstream form remains a separate reviewed behavior change at retirement.
+hyperium/hyper#4210 ports only the reset of this patch onto hyper `master`,
+with extra tests. It has neither the flush barrier nor `send_progress()` (see
+[Patch](#patch)). The reset itself differs in one detail: when
+`UpgradedSendStreamTask` ends with an error, the upstream version clears the
+reset receiver before it sends that error to `H2Upgraded`. In the vendored
+copy the receiver lives until the finished task is dropped, so a
+`reset_with_connect_error` call that races the task's end (for example, right
+after a write returned the peer's reset) can return `true` although no
+`RST_STREAM` will be sent. The wire result is the same either way: the stream
+has already ended. Edge does not need the change for correctness: its two
+callers, `end_hbone_connect_stream` in `src/proxy/hbone_proxy.rs` and
+`TunnelIo::drop` in `src/proxy/service_waypoint_l7_proxy.rs`, use the return
+value only to decide whether to log a debug line, then drop the stream. The
+vendored copy is left as is, so the ports to 1.10.0 and 1.13.1 retain that
+local behavior. Adopting the upstream form remains a separate reviewed
+behavior change at retirement.
 
 ## The problem
 
@@ -65,8 +69,9 @@ cause in the gateway's transaction log, but the client could not see it.
 
 The base is the crates.io `hyper` 1.13.1 source (package checksum
 `0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c`, upstream
-commit `16ac4b5f42b0933d95ae9782c635d5d4c7173afc`). Only three files under
-`src/` differ; the unified diff is
+commit `16ac4b5f42b0933d95ae9782c635d5d4c7173afc`). Four files under
+`src/` differ: `common/io/rewind.rs`, `proto/h2/mod.rs`, `proto/h2/upgrade.rs`
+and `upgrade.rs`. The unified diff is
 [`hyper-upgraded-h2-connect-error-reset.patch`](hyper-upgraded-h2-connect-error-reset.patch).
 It is patch 001 of [the complete ordered stack](../README.md), based on the
 published Hyper 1.13.1 crate archive.
@@ -85,11 +90,24 @@ vendored.
   already written but commented out.
 - **`src/proto/h2/upgrade.rs`**: `H2Upgraded` becomes `pub(crate)`. A second
   oneshot channel carries the reset reason from `H2Upgraded` to
-  `UpgradedSendStreamTask`. The task polls it after its `poll_reset` check and
-  before it reads the data channel. So a reset queued just before a drop
-  still wins over the `END_STREAM` a closed channel would send, and the task
-  calls `SendStream::send_reset(reason)` and ends. A dropped sender (no
-  reset) clears the receiver, and the task then behaves as before.
+  `UpgradedSendStreamTask`. The task polls it while a write or a flush is
+  pending, and again right after it polls the data channel. So a reset queued
+  just before a drop still wins over the `END_STREAM` a closed channel would
+  send, and the task calls `SendStream::send_reset(reason)` and ends. A dropped
+  sender (no reset) clears the receiver, and the task then behaves as before.
+- **Flush barrier** (`src/proto/h2/upgrade.rs`, plus the buffer type in
+  `src/proto/h2/mod.rs`). In published hyper, `poll_flush` on an upgraded
+  HTTP/2 stream completes as soon as the channel to the send task has room.
+  Here a flush after a write queues a `SendItem::Flush` behind the data and
+  completes only when the task acknowledges it. The task does that once h2 has
+  moved every byte it was given past flow control, which `TrackedCursor`
+  counts. The flush fails if h2 discarded any of those bytes, or if the task
+  ended without acknowledging it.
+- **`Upgraded::send_progress(&mut self) -> Option<H2SendProgress>`** (new
+  public method and type, exported from `src/upgrade.rs` under the same
+  gates). `H2SendProgress::snapshot()` returns how many bytes h2 has moved past
+  flow control and when it last did so. The method returns `None` for an
+  upgrade that is not HTTP/2.
 
 hyper 1.11.0 made writes wait for h2 capacity too
 ([hyperium/hyper#4102](https://github.com/hyperium/hyper/pull/4102)): the send
@@ -101,9 +119,12 @@ one item, data or barrier, in channel order.
 A reset discards data that was written but not yet handed to h2; RST_STREAM
 discards it on the wire anyway.
 
-Hot path cost: one extra poll of a `futures_channel::oneshot::Receiver` per
-wake of the send task (an atomic check), and one more allocation per upgrade
-for the oneshot. There is no change for a stream that is never reset.
+Hot path cost of the reset: one extra poll of a
+`futures_channel::oneshot::Receiver` per wake of the send task (an atomic
+check), and one more allocation per upgrade for the oneshot. It changes nothing
+for a stream that is never reset. The barrier and the progress counter add one
+shared allocation per upgrade, a few atomic updates per chunk, and a oneshot for
+each flush that follows a write.
 
 ## Ferrum call sites
 
