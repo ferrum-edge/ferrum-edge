@@ -975,9 +975,18 @@ for an unrecorded, unreproducible base and both gates will reject it anyway.
 
 `rust-toolchain.toml` deliberately tracks `channel = "stable"` rather than an
 exact version, and records why in the file itself: lint parity with the
-`dtolnay/rust-toolchain@stable` CI installs. That is not an unpinned build input.
-The compiler identity of a *release* build is fixed by the digest-pinned
-`rust:<tag>@sha256:…` builder image, which fixes the rustc inside it.
+`dtolnay/rust-toolchain@stable` CI installs. Which compiler builds a published
+artifact depends on where it is built:
+
+- Images built from the root `Dockerfile` (`latest`, `main-<sha>`, and the
+  `-ebpf` / `-ebpf-tools` release variants) use the rustc inside the
+  digest-pinned `rust:<tag>@sha256:…` builder image. It changes only with a
+  reviewed digest bump.
+- The native release binaries, and the default release image that copies the
+  Linux ones, use the `stable` toolchain current when `release.yml` runs. The
+  install action is pinned by commit, but the compiler is not: a rerun of the
+  same tag after a new stable Rust release uses another rustc, with no diff to
+  review.
 
 The one nightly that reaches a published image, the eBPF ELF build in
 `Dockerfile`, is pinned by date through the `EBPF_NIGHTLY_TOOLCHAIN` build
