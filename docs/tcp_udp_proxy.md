@@ -283,7 +283,7 @@ A port whose candidates declare no `hosts` at all is not SNI-routed and none of 
 | mixed `passthrough` on one port | rejected — the shared socket is built from one representative before any route is selected |
 | mixed `frontend_tls` on one port (plaintext and terminating TLS together) | rejected — a listener port either terminates TLS for every candidate or relays plaintext/passthrough for every candidate |
 | mixed `backend_scheme` on one port (`tcp` and `tcps` together) | rejected — every candidate uses the same scheme |
-| `tcps` candidates without passthrough that differ in `backend_tls_verify_server_cert`, `backend_tls_server_ca_cert_path`, `backend_tls_client_cert_path`, `backend_tls_client_key_path` or the backend SAN allow-list | rejected — the listener uses one set of backend TLS settings |
+| `tcps` candidates without passthrough whose resolved backend TLS settings differ in server verification, CA, client certificate, client key or SAN allow-list | rejected — the listener uses one set. A candidate with an `upstream_id` takes these settings from its upstream or subset, not from its own `backend_tls_*` fields |
 
 Candidates that all carry `stream_match` are exempt from the tie rules: their declaration order makes first-match deterministic.
 

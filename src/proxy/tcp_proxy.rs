@@ -4138,7 +4138,7 @@ async fn handle_tcp_connection_inner(
     // keeping it live across an await would make the spawned connection
     // future !Send. Build and drop evidence only in synchronous match scopes.
     //
-    // A shared listener resolves by opaque-TLS SNI exactly when the reconciler
+    // A shared listener resolves by TLS SNI exactly when the reconciler
     // built it as an `__sni_{port}` group. That is provable from the candidate
     // set without extra plumbing: an `__l4_{port}` group can only exist on a
     // port with no passthrough candidate and no candidate declaring `hosts`

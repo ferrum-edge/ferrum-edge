@@ -6743,14 +6743,16 @@ impl GatewayConfig {
     /// - `listen_port` must be unique across all stream proxies, **unless** the
     ///   proxies sharing the port form one shared listener: an opaque-TLS SNI
     ///   group (all `passthrough: true`, or all ordinary `tcp` listeners with at
-    ///   least one declaring `hosts`) or an L4 `stream_match` group.
+    ///   least one declaring `hosts`), a terminating-TLS SNI group (all
+    ///   `frontend_tls: true` on `tcp`/`tcps` with at least one declaring
+    ///   `hosts`) or an L4 `stream_match` group.
     /// - HTTP-family proxies may set `listen_port` as a port-scoped routing
     ///   identity; those ports do not participate in stream bind sharing.
     /// - SNI-routed proxies sharing a port must have non-overlapping `hosts`
     ///   and at most one may have empty `hosts` (catch-all/default).
-    /// - `hosts` on a stream proxy that cannot SNI-route (terminating
-    ///   `frontend_tls`, `tcps`, or non-passthrough `udp`/`dtls`) is rejected
-    ///   with a field-specific error rather than silently ignored.
+    /// - `hosts` on a stream proxy that cannot SNI-route (`tcps` without
+    ///   `frontend_tls`, or `udp`/`dtls`, unless `passthrough: true`) is
+    ///   rejected with a field-specific error rather than silently ignored.
     pub fn validate_stream_proxies(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         // Retain the exact proxy entries for each shared port. Proxy IDs are
@@ -7114,9 +7116,9 @@ fn validate_single_stream_proxy_fields(proxy: &Proxy, errors: &mut Vec<String>) 
             }
             Some(_) => {}
         }
-        // `hosts` on a stream proxy is an SNI route predicate, and it
-        // is only readable on a listener that never terminates or
-        // re-originates crypto. Declaring it anywhere else used to be
+        // `hosts` on a stream proxy is an SNI route predicate, and only a
+        // listener on one of the two TLS SNI planes reads the ClientHello
+        // to select a route. Declaring it anywhere else used to be
         // silently inert — the operator believed the listener admitted
         // one hostname while it actually admitted every connection on
         // the port. Reject with a field-specific diagnostic instead.
@@ -9711,9 +9713,9 @@ impl Proxy {
     ///   the backend untouched; declaring `hosts` makes that relay SNI-routed
     ///   instead of a port-wide catch-all (issue #3264).
     ///
-    /// Everything else terminates or re-originates crypto (`frontend_tls`,
-    /// `tcps`) or has no ClientHello to peek (`udp` without passthrough), so
-    /// `hosts` there is not a route predicate and is rejected by
+    /// A `tcp`/`tcps` listener with `frontend_tls: true` routes by SNI on the
+    /// other plane, see [`Self::joins_terminating_tls_sni_plane`]. On every
+    /// other stream proxy `hosts` is not a route predicate and is rejected by
     /// `validate_stream_proxies` rather than silently ignored.
     #[inline]
     pub fn joins_opaque_tls_sni_plane(&self) -> bool {

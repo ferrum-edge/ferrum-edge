@@ -2671,7 +2671,7 @@ async fn validate_bundle(
             // Proxy::after_validate in crud.rs.
             if let Some(port) = proxy.listen_port {
                 // Multiple rows may deliberately share one port when the
-                // resulting group is an opaque-TLS SNI listener or an L4
+                // resulting group is a TLS SNI listener or an L4
                 // stream_match listener. Apply the canonical group validator
                 // instead of an unconditional uniqueness check.
                 let stream_port_validation =

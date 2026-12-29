@@ -2786,7 +2786,7 @@ impl StreamListenerManager {
         let mut incompatible_shared_ids: std::collections::HashSet<NamespacedResourceId> =
             std::collections::HashSet::new();
 
-        // Detect port groups that must be resolved by opaque-TLS SNI, keyed by
+        // Detect port groups that must be resolved by TLS SNI, keyed by
         // "__sni_{port}". Two triggers, matching `stream_listener_group_ports`:
         //
         //   * more than one `passthrough` proxy shares the port (historical), or
