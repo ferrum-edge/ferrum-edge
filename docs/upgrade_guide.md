@@ -19,9 +19,14 @@
 > every upgrade: rolling back across a migration means restoring that backup.
 
 This guide describes how to upgrade Ferrum Edge without losing configuration
-and with a clear rollback path. A backup carries namespace-scoped resources
-only; the namespace registry (descriptions) is recorded and recreated
-separately, and writes must be frozen from the final export through cutover. The approach varies by operating mode, but the core
+and with a clear rollback path. A full `GET /backup` export carries the resources
+of one namespace and, if the namespace is registered, its description. A restore
+into the same namespace writes both back. An export without the
+`namespace_registry` section has no description: every 0.x export, and exports that
+are filtered or served from the cache. Record and recreate the namespace separately
+then, and also when you restore into a namespace of another name
+([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
+Writes must be frozen from the final export through cutover. The approach varies by operating mode, but the core
 principle is the same: **export logical configuration, validate the new binary
 against a fresh datastore (or config copy) on non-production ports, then cut
 over production traffic.** File mode has no database; its config format is
@@ -36,6 +41,67 @@ deploying a build from `main`.
 ## Unreleased changes
 
 These changes are on `main` and move into the section of the next minor release.
+
+### HTTPRoutes with a match that Ferrum cannot apply are refused (#8362)
+
+**Breaking.** An HTTPRoute with one of these values under `matches` is refused as a
+whole, on Gateway and Service parents, and none of its rules is served. The route
+gets `Accepted=False`, and the message names the field.
+
+| Value | Reason in the status | Before, on a Gateway |
+|---|---|---|
+| A header or query parameter match whose `type` is not `Exact` | `UnsupportedValue` | The match was dropped without a message; the other matches were served |
+| A header or query parameter match without `name` or `value` | `Invalid` | The same |
+| A value of the wrong JSON type, for example `headers: null` | `Invalid` | The value was read as absent, so the route could serve more requests than it describes |
+
+A GRPCRoute `type` that is not a string, `null` included, no longer counts as the
+default type. A Gateway drops that match, logs a warning with `dropped fail-closed`,
+and serves the other matches. A Service parent refuses the route with
+`UnsupportedValue`.
+
+**You are affected if** an HTTPRoute has `type: RegularExpression` for a header or a
+query parameter. Path matches with `RegularExpression` still work. The Gateway API
+CRDs do not allow the other values, so only routes that did not pass the Kubernetes
+API server can have them.
+
+**How to find the routes:** this command lists the affected HTTPRoutes of a cluster:
+
+```bash
+kubectl get httproutes -A -o json | jq -r '.items[]
+  | select(any(.spec.rules[]?.matches[]? | .headers[]?, .queryParams[]?; .type != "Exact"))
+  | "\(.metadata.namespace)/\(.metadata.name)"'
+```
+
+For manifests that do not pass the API server, search for `null` under `matches`, and
+run `kubectl apply --dry-run=server`, which rejects the other wrong types.
+
+**Operator action, before the upgrade:** list each value as an `Exact` match of its
+own, or move the match to its own route, so that the other matches stay served.
+Write other values in the type that Gateway API defines, or remove the field if you
+want the default.
+
+### `ai_stream_router` refuses parameters that it cannot translate (#8440)
+
+**Breaking.** For providers of type `anthropic` and `google_gemini`, the plugin
+dropped some request parameters without notice. It now answers `400` with the code
+`unsupported_parameter`, and `error.param` names the parameter:
+
+- `reasoning`, `audio`, `web_search_options`, `functions` and `function_call`;
+- `verbosity` other than `medium`, and `modalities` other than text;
+- `tools[].function.strict: true` (`error.param` is `tools`);
+- `reasoning_effort`, for `google_gemini` only.
+
+`null`, `functions: []`, `function_call: "none"`, and strict tools together with
+`tool_choice: "none"` are accepted.
+
+**You are affected if** clients send streaming requests with these parameters for a
+model that the plugin routes to such a provider. `ferrum-edge validate` cannot find
+them, because they are in the requests. Check what your clients send, for example
+strict tool definitions that an SDK can add.
+
+**Operator action:** remove the parameters from these requests; the providers never
+received them. If a client depends on one, use a provider of another type for it;
+those get the parameters unchanged.
 
 ### Mesh chart: the stale-config alert needs upgraded data planes
 
@@ -70,6 +136,37 @@ the alert. If you raised it to silence a quiet mesh, set it back.
 
 **Operator action:** if your SVIDs live longer and you use the default, set a higher
 value. The [alerting reference](spire_deployment.md#alerting-reference) has examples.
+
+### The sidecar injector passes its cluster domain to sidecars (#8412)
+
+The injector copies its own `FERRUM_MESH_CLUSTER_DOMAIN` into the sidecars that it
+injects. Before, it ignored the variable, and sidecars used `cluster.local` unless
+their image set another value. Sidecars read Service host names with this domain, so
+it must equal `FERRUM_K8S_CLUSTER_DOMAIN` of the control plane.
+
+**You are affected if** the DNS domain of your cluster is not `cluster.local`, or if
+the injector already has the variable. Look for it in the environment of the injector
+(`injector.env` in the `ferrum-mesh` chart) and in its `ferrum.conf`.
+
+**Operator action:** before you upgrade the injector, set the variable there to the
+value of the control plane. If that is `cluster.local`, you can also leave it out.
+Pods get the value when they are injected, so recreate existing pods if their
+sidecars need another one.
+
+### `ai_semantic_firewall`: inspected streams have a larger default window (#8470)
+
+`streaming.max_window_bytes` defaults to `65536` (was `4096`) for the windows
+`sentence`, `paragraph` and `tokens`. With the old default and `enforcement: block`,
+an event of more than about 1300 bytes could not be inspected: it could cut the
+stream (`on_error: reject`) or pass uninspected.
+
+**You are affected if** a plugin config has `streaming_response: inspect` and no
+`streaming.max_window_bytes`, and its `streaming.window` is not `bytes`. Each
+inspected stream can now hold up to 64 KiB, about 64 MiB for 1000 streams, and text
+without a boundary can be held longer before the client gets it.
+
+**Operator action:** none if the gateway has this memory. Otherwise set
+`max_window_bytes`; `4096` restores the old behaviour.
 
 ## Upgrading to 1.5.0
 
@@ -3294,7 +3391,7 @@ and [admin_backup_restore.md](admin_backup_restore.md):
    [Unknown configuration keys](#unknown-configuration-keys-are-rejected-7520-7524)
    and its limitations), restore it into a scratch 1.0.1 database, and fix what
    either step names on 0.9.21. Rehearsal exports are not the cutover data.
-2. **Record the namespace registry.** A backup carries only namespace-scoped
+2. **Record the namespace registry.** A 0.9.x backup carries only namespace-scoped
    resources, never the namespace registry row
    ([admin_backup_restore.md](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
    Record every registered namespace and its `description` with
@@ -3912,8 +4009,8 @@ calls). Backup files contain live secrets — store them like database dumps.
 
 Two things are **not** carried by the export, and the steps below handle them:
 
-- **The namespace registry.** A backup never contains the namespace registry
-  row (its `description` and timestamps), and restore never creates one
+- **The namespace registry.** A backup of a 0.x release never contains the namespace
+  registry row (its `description` and timestamps), so its restore does not create one
   ([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
   Record each registered namespace and description with `GET /namespaces` and
   `GET /namespaces/{name}` before exporting, and recreate them on the fresh

@@ -16,8 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Breaking.** An HTTPRoute with a header or query parameter match whose `type` is not `Exact`,
-  or that has no `name` or `value`, is refused as a whole on Gateway and Service parents: no rule
+- **BREAKING: an HTTPRoute with a header or query parameter match that Ferrum cannot apply is
+  refused (issue #8362).** This is a match whose `type` is not `Exact`, or that has no `name` or
+  `value`. The route is refused as a whole on Gateway and Service parents: no rule
   of the route is served. The status is `Accepted=False` with reason `UnsupportedValue` (another
   `type`) or `Invalid` (missing `name` or `value`), and the message names the match. Earlier
   releases dropped such a match on a Gateway without a message and served the other matches of the
@@ -27,8 +28,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its own route so that the others stay served. Path matches with `RegularExpression` are not
   affected. A later match for the same header or query parameter name is ignored, as Gateway API
   requires, and refuses nothing. A GRPCRoute on a Gateway still drops a match that Ferrum does not
-  support, with a warning (#8362).
-- **Breaking.** An HTTPRoute with a value of the wrong JSON type under `matches` is refused as a
+  support, with a warning.
+- **BREAKING: an HTTPRoute with a value of the wrong JSON type under `matches` is refused
+  (issue #8362).** It is refused as a
   whole on Gateway and Service parents, with `Accepted=False` / `Invalid` and a message that names
   the field. This covers `matches`, `headers` or `queryParams` that is not an array, a match or
   `path` that is not an object, and a `method`, `type` or `path.value` that is not a string.
@@ -44,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   API server can have them. To find such routes, search the manifests for `null` under `matches`,
   and check them with `kubectl apply --dry-run=server`, which rejects the other wrong types. Write
   the value in the type that Gateway API defines, or remove the field if the default is what you
-  want (#8362).
+  want.
 - The sidecar injector copies its own `FERRUM_MESH_CLUSTER_DOMAIN` into injected sidecars. In a
   cluster whose DNS domain is not `cluster.local`, set it on the injector to the control plane's
   `FERRUM_K8S_CLUSTER_DOMAIN`. **Before you upgrade:** an injector that already has the variable in
@@ -53,7 +55,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `ferrum-mesh` chart: `observability.alerts.certExpiringSeconds` defaults to `1200` (was `604800`)
   and the alert waits 5 minutes (was 15). The old default fired all the time with 1-hour SVIDs. If
   your SVIDs live longer, set a higher value: the new default warns only about 15 minutes before
-  expiry. The certificate dashboard uses the same limits (#8353).
+  expiry. The certificate dashboard shows the default limits and does not follow the setting: if you
+  change it, edit the dashboard too (#8353).
 - `ferrum-mesh` chart: `FerrumMeshControlPlaneConfigStale` fires when a data plane has had no
   connected config stream for `observability.alerts.cpStaleConfigSeconds`. Before, it fired on the
   age of the last slice, also on a healthy mesh whose configuration did not change. The default
@@ -82,14 +85,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ordinary OpenAI Responses API streams. Each inspected stream can hold up to 64 KiB of counted
   bytes, and text without a boundary is held longer. Set `max_window_bytes: 4096` to keep the old
   behaviour. The default for `window: bytes` stays 4096 (#8470).
-- `ai_stream_router`: for Anthropic and Gemini, a request with `tools[].function.strict: true`,
+- **BREAKING: `ai_stream_router` refuses request parameters that it cannot translate for Anthropic
+  and Gemini (issue #8440).** A request with `tools[].function.strict: true`,
   `reasoning`, `verbosity`, `audio`, `web_search_options`, non-text `modalities`, or top-level
   `functions` / `function_call` is refused with `400` that names the parameter, and so is
   `reasoning_effort` for Gemini. These were dropped without notice. `ai_federation` already
-  refuses them (#8440).
+  refuses them.
 - `ai_federation`, `ai_stream_router`: values that cannot change the answer are accepted for
   translated providers: `verbosity: "medium"`, `functions: []`, `function_call: "none"`, strict
   tools with `tool_choice: "none"`, and any `prediction`. `ai_federation` refused them (#8440).
+- The payload benchmark, `tests/performance/payload_size/run_payload_test.sh`, prints one JSON
+  document, `{"results":[...]}`, on stdout with `--json` and sends tables and progress to stderr.
+  It ignored the flag before. A run that fails because a measurement is missing prints the document
+  too. With and without the flag, a report that is not a JSON object, or that holds a non-finite
+  number, is replaced by one with `"valid": false` (#8350).
+- The Markdown check that CI requires also refuses a table row with text in more cells than its
+  header, because GitHub hides that text. Write a literal `|` inside a cell as `\|` (#8314).
 
 ### Fixed
 
