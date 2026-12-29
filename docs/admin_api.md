@@ -2339,7 +2339,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
   "http://localhost:9000/restore?confirm=true"
 ```
 
-The backup output can be passed unchanged to `POST /batch` (additive) or `POST /restore` (full replacement); batch refuses a backup that holds an `openapi_validator` plugin config together with its proxy (see [Additive import](admin_backup_restore.md#additive-import-and-openapi_validator)). Backup resources always include `id`s; restore requires them, while batch generates them if a caller strips them. [admin_backup_restore.md](admin_backup_restore.md) is the full reference; in summary:
+The backup output can be passed unchanged to `POST /batch` (additive) or `POST /restore` (full replacement); batch takes at most 1 MiB and refuses a backup that holds an `openapi_validator` plugin config together with its proxy (see [Additive import](admin_backup_restore.md#additive-import-and-openapi_validator)). Backup resources always include `id`s; restore requires them, while batch generates them if a caller strips them. [admin_backup_restore.md](admin_backup_restore.md) is the full reference; in summary:
 
 - **Backup is audited unconditionally**, independent of `FERRUM_ADMIN_AUDIT_ENABLED`; if no audit sink accepts the success record, the export returns `503` with no attachment. See [Audit Log](#audit-log).
 - **Strict `resources` filter.** A malformed `resources` parameter (key-only, repeated, or not strictly percent-decodable) and unknown filter tokens fail closed with `400`. Inside the one `resources=` value, empty segments and a token listed twice are ignored, so `resources=proxies,proxies` and `resources=proxies,` select the same classes as `resources=proxies`; neither can widen the export.

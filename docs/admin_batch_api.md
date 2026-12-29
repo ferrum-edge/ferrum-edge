@@ -98,7 +98,7 @@ and the backup-only `api_specs` / `gateway_trust_bundles` /
 `namespace_registry` sections are accepted and ignored so a backup file
 remains a valid additive import. Batch does not persist those backup-only
 sections; use `POST /restore` or the dedicated endpoints. A backup that holds an
-`openapi_validator` plugin config together with its proxy is refused with `400`;
+`openapi_validator` plugin config together with its proxy is refused;
 see [Additive import and `openapi_validator`](admin_backup_restore.md#additive-import-and-openapi_validator).
 
 ```json

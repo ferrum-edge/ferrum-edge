@@ -5548,9 +5548,9 @@ paths:
         `gateway_trust_bundles` / `namespace_registry` sections are
         accepted and ignored so a backup file remains a valid additive import.
         A backup that holds an `openapi_validator` plugin config together with
-        its proxy is refused with `400`, because a proxy that batch creates
-        never has an attached API spec. Use `POST /restore` for it, or leave
-        the spec's resources out and submit the spec through `POST /api-specs`.
+        its proxy is refused, because a proxy that batch creates never has an
+        attached API spec. See "Additive import and `openapi_validator`" in
+        docs/admin_backup_restore.md.
 
         ### Backend support
 
@@ -6065,13 +6065,8 @@ paths:
 
         For configurations exceeding the body limit, raise
         `FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB`. `POST /batch` accepts at most
-        1 MiB per request and ignores `api_specs`. A proxy and its
-        proxy-scoped plugin configs refer to each other, so batch refuses
-        partial backups split by resource type. To import through batch, first
-        send the consumers, upstreams and `global` / `proxy_group` plugin
-        configs, then submit the specs through `POST /api-specs`, then send
-        each remaining proxy together with its own proxy-scoped plugin configs.
-        Send each resource only once.
+        1 MiB per request and is not a substitute; see "Additive import and
+        `openapi_validator`" in docs/admin_backup_restore.md.
       tags: [Backup & Restore]
       parameters:
         - $ref: "#/components/parameters/NamespaceIfMatch"
