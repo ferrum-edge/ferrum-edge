@@ -1125,7 +1125,7 @@ in `src/modes/mesh/config_consumer/xds_client.rs`.
 
 `FERRUM_MESH_CONFIG_PROTOCOL=file` runs a mesh data plane with **no control plane at all** — the slice is built locally from a YAML/JSON document at `FERRUM_MESH_FILE_CONFIG_PATH`. This mirrors the gateway's database-vs-file duality for the mesh (cf. Kuma's universal mode): the same `MeshSlice::from_gateway_config` materialization the CP runs is executed DP-side, so authz / PeerAuthentication / JWT / ServiceEntry / DestinationRule / trust-bundle semantics are structurally identical to a CP-delivered slice.
 
-- **Document shape**: an optional `version` stamp (must equal the current config schema version when present) plus the `mesh` section only. The `mesh` section accepts exactly the `MeshConfig` keys (`src/modes/mesh/config.rs`; an unknown key is refused and the error lists them all): `istio_root_namespace`, `workloads`, `services`, `mesh_policies`, `ext_authz_providers`, `peer_authentications`, `service_entries`, `request_authentications`, `telemetry_resources`, `destination_rules`, `virtual_service_cors_policies`, `virtual_service_http_routes`, `proxy_configs`, `sidecars`, `waypoint_bindings`, `trust_bundles`, `multi_cluster`, `outbound_traffic_policy`, `extension_configs`. `ext_authz_providers` is what a CUSTOM AuthorizationPolicy resolves its provider against in a localized document. Gateway resources (`proxies:`, `upstreams:`, `consumers:`, `plugin_configs:`) are **rejected** at parse — mesh mode materializes its routes from the slice; plain gateway routes belong to `FERRUM_MODE=file`.
+- **Document shape**: an optional `version` stamp (must equal the current config schema version when present) plus the `mesh` section only. The `mesh` section accepts exactly the `MeshConfig` keys (`src/modes/mesh/config.rs`; an unknown key is refused and the error lists them all): `istio_root_namespace`, `workloads`, `services`, `mesh_policies`, `ext_authz_providers`, `peer_authentications`, `service_entries`, `request_authentications`, `telemetry_resources`, `destination_rules`, `virtual_service_cors_policies`, `virtual_service_http_routes`, `proxy_configs`, `sidecars`, `waypoint_bindings`, `trust_bundles`, `multi_cluster`, `outbound_traffic_policy`, `extension_configs`. `ext_authz_providers` is what a CUSTOM AuthorizationPolicy resolves its provider against in a localized document. The fields inside these objects are not always the snake_case form of the Istio name; see [Native Field Names](#native-field-names). Gateway resources (`proxies:`, `upstreams:`, `consumers:`, `plugin_configs:`) are **rejected** at parse — mesh mode materializes its routes from the slice; plain gateway routes belong to `FERRUM_MODE=file`.
 - **Startup is fail-closed**: a missing, unparsable, non-regular, oversized (>64 MiB), unstable, or mesh-invalid document refuses startup, matching file-mode validation semantics. Initial load and SIGHUP reload both use the shared bounded stable-file primitive (opened-target regular-file check, Unix `O_NONBLOCK`, streaming `limit + 1`, byte-identical dual read spanning a 20ms settle interval) on `spawn_blocking` so Tokio core workers stay free. **Format is selected from the file extension only — there is no content sniffing and no JSON fallback.** Format selection itself does not parse the document: `.json` selects the JSON parser; `.yaml`, `.yml`, and every unknown or extensionless path select YAML. YAML is a superset of JSON, so an unknown-extension path holding an ordinary JSON document still loads; but the parser genuinely is YAML, so a JSON-only shape YAML rejects (for example a mapping key past libyaml's 1024-byte simple-key limit) fails closed rather than falling back to the JSON parser. Give JSON documents a `.json` extension. Before `serde_yaml` materializes YAML, Ferrum runs a bounded, borrowed-input libyaml event preflight over the complete stream, capped at 1,000,000 events per pass. Alias-bearing documents receive a second composition/traversal pass, additionally capped at 500,000 composed nodes, 500,000 expanded value nodes, 500,000 followed aliases, 128 nesting levels, and 64 MiB of expanded scalar-plus-tag payload bytes. All phases share one 2,000,000-unit cumulative work ceiling. The expansion ceiling deliberately matches the 64 MiB read ceiling. Limit breaches and malformed/unsupported/multi-document alias streams fail closed with fixed content-free diagnostics.
 - **Reload**: SIGHUP (Unix; `ferrum-edge reload`). Rapid signals are coalesced (one in-flight generation plus at most one follow-up). The requested generation advances when the signal is observed, so an older completed load cannot install before a follow-up. A failed reload (read/parse/validation/join/apply rejection) logs a warning, keeps the last good slice, and raises the shared authenticated `/health` `config_rejected` degraded signal until the proxy apply lifecycle accepts the exact current recovery candidate (Applied, or a content-identical no-op) — a provisional `install_slice` alone never clears it. Every recovery transition (cancel, new candidate, policy-identity bind, proxy accept, proxy reject) is serialized by one transition lock together with the `config_rejected` write, so an older callback can neither clear health after a newer failure nor cancel a newer pending recovery. Last-good retention is identical to CP consumers, with operator-visible degraded status. Watcher shutdown stops accepting candidates immediately, and a late completion cannot publish. Reload is signal-driven only; there is no file watcher or poll timer. Non-Unix platforms load once and require a restart.
 - **Not required / not consumed**: `FERRUM_DP_CP_GRPC_URLS`, `FERRUM_CP_DP_GRPC_JWT_SECRET`, DP gRPC TLS vars. Everything else (topology, SVID material, PeerAuthentication posture, plugin injection, slice scoping via `FERRUM_MESH_WORKLOAD_SPIFFE_ID` / `FERRUM_MESH_WORKLOAD_LABELS` / Sidecar egress enforcement) behaves exactly as under native/xDS.
@@ -1146,6 +1146,128 @@ All config sources share the same startup contract:
 The mesh data model lives in `src/modes/mesh/config.rs`. Namespaced resource types carry `namespace` for scope isolation, and optional fields commonly use `#[serde(default)]`; structural types such as `TrustBundleSet` and `MultiClusterConfig` are not namespace-owned rows, and some fields (for example `MeshRule.action`) are required. `GatewayConfig.mesh` is optional and omitted when absent, preserving the non-mesh representation.
 
 The native mesh schema is closed: every native mesh resource object (workloads, services and their ports, ServiceEntries, DestinationRules with their traffic policies, subsets, outlier detection, locality and TLS settings, Sidecars, trust bundles, ProxyConfig, waypoint bindings and extension configs) rejects an unknown key with a deserialization error that names it. This applies to native inputs: the localized file document (`FERRUM_MESH_FILE_CONFIG_PATH`), native `MeshSubscribe` slices (an unknown member is refused as `invalid_slice_json` and the last accepted slice keeps serving), and the gateway trust-bundle Admin API, which reuses the native trust-bundle types. Free-form maps such as `labels` and selectors stay open. Istio inputs are translated, not deserialized into these types: the Istio `MeshConfig` ConfigMap (`data.mesh`) is read field by field (`extensionProviders`, `defaultProviders`, `outboundTrafficPolicy`), so keys the translator does not read there are ignored, and Istio CRDs follow the per-resource translation and deferred-field rules in this document.
+
+### Native Field Names
+
+Most native fields are the Istio name in snake_case. These differ in shape, unit
+or default. The Istio names in the rest of this document (for example in the
+DestinationRule tables) map onto them:
+
+| Native object | Field | Istio equivalent and difference |
+|---|---|---|
+| `ext_authz_providers[]` | `timeout_ms` | `timeout`, in milliseconds (1 to 30000). Required; there is no 1s default |
+| | `status_on_error` | `statusOnError`, as an integer from 400 to 599. Required; there is no 403 default |
+| | `tls` | Replaces `scheme`: `true` is `https`. Required to be `true` unless `service` is a loopback host |
+| | `include_request_headers_in_check`, `headers_to_upstream_on_allow`, `headers_to_downstream_on_allow`, `headers_to_downstream_on_deny` | The Istio lists of the same name. Header names must be lowercase |
+| | `include_additional_headers_in_check` | A list of `name` / `value` objects, not a map. Names must be lowercase |
+| | `include_request_body_in_check` | `max_request_bytes` (required) and `allow_partial_message`, which accepts only `false` |
+| `sidecars[]` | `workload_selector` | `workloadSelector.labels` is `labels`; `namespace` limits the selector to one namespace |
+| | `egress_inherits_defaults`, `ingress_declared` | Say what an omitted Kubernetes block says; see [Omitted blocks on a native Sidecar](#omitted-blocks-on-a-native-sidecar) |
+| `sidecars[].egress[]` | `port` | `port.number`, as a plain number |
+| `sidecars[].ingress[]` | `port`, `protocol`, `name` | The three `port` members, side by side. `protocol` is lowercase (`http`, `http2`, `grpc`, `tcp`, `tls`, `mongo`, `redis`, `mysql`, `postgres`); without it the listener is not opened |
+| | `default_endpoint` | `defaultEndpoint`; without it the listener is not opened |
+| `destination_rules[]` | `port_level_settings` | `trafficPolicy.portLevelSettings[]`, as a map from port number to traffic policy. It sits beside `traffic_policy`, not inside it |
+| | `export_to` | `exportTo`; omitted or empty means the rule's own namespace only, not `*` |
+| `traffic_policy` | `connect_timeout_ms`, `max_connections`, `tcp_keepalive`, `tcp_idle_timeout_seconds` | The `connectionPool.tcp` settings, directly in the policy |
+| | `connection_pool_http` | `connectionPool.http`: `idle_timeout_ms` (`idleTimeout`, in milliseconds), `http2_max_requests`, `max_concurrent_streams`, `h2_upgrade_policy`, `max_retries`, `http1_max_pending_requests` |
+| | `load_balancer` | `!simple <ALGORITHM>`, or `!consistent_hash` with one of `http_header_name`, `http_cookie_name` (the cookie name only) or `use_source_ip: true` |
+| | `outlier_detection` | `consecutive_errors` (`consecutive5xxErrors`), `interval_seconds`, `base_ejection_seconds`, `max_ejection_percent` and the other thresholds; durations are whole seconds |
+| | `locality_lb_setting` | `loadBalancer.localityLbSetting`, directly in the policy |
+| `traffic_policy.tls` | `mode` | Lowercase: `disable`, `simple`, `mutual`, `istio_mutual` |
+
+An external authorization provider and a policy that uses it:
+
+```yaml
+mesh:
+  ext_authz_providers:
+    - name: sample-ext-authz
+      service: ext-authz.example.com
+      port: 8443
+      tls: true
+      path_prefix: /check
+      timeout_ms: 500
+      fail_open: false
+      status_on_error: 403
+      include_request_headers_in_check: ["authorization", "x-request-id"]
+      include_additional_headers_in_check:
+        - name: x-ext-authz-caller
+          value: ferrum-mesh
+      include_request_body_in_check:
+        max_request_bytes: 65536
+        allow_partial_message: false
+      headers_to_upstream_on_allow: ["x-auth-user"]
+      headers_to_downstream_on_deny: ["www-authenticate"]
+  mesh_policies:
+    - name: delegate-admin
+      namespace: ferrum
+      scope:
+        kind: namespace
+        namespace: ferrum
+      rules:
+        - to:
+            - paths: ["/admin/*"]
+          action: !custom
+            provider: sample-ext-authz
+```
+
+A Sidecar with inbound listeners and an egress scope:
+
+```yaml
+mesh:
+  sidecars:
+    - name: api
+      namespace: ferrum
+      workload_selector:
+        labels:
+          app: api
+      egress:
+        - hosts: ["./*", "istio-system/*"]
+        - hosts: ["*/ratings.example.com"]
+          port: 443
+      ingress:
+        - port: 9080
+          protocol: http
+          name: http-api
+          default_endpoint: "127.0.0.1:8080"
+        - port: 5432
+          protocol: postgres
+          default_endpoint: "127.0.0.1:15432"
+```
+
+A DestinationRule with port-level settings:
+
+```yaml
+mesh:
+  destination_rules:
+    - name: reviews
+      namespace: ferrum
+      host: reviews.ferrum.svc.cluster.local
+      export_to: ["*"]
+      traffic_policy:
+        connect_timeout_ms: 2000
+        max_connections: 200
+        load_balancer: !simple LEAST_REQUEST
+        connection_pool_http:
+          idle_timeout_ms: 30000
+          max_retries: 2
+        outlier_detection:
+          consecutive_errors: 5
+          interval_seconds: 10
+          base_ejection_seconds: 30
+      port_level_settings:
+        8080:
+          load_balancer: !consistent_hash
+            http_cookie_name: session
+        9090:
+          load_balancer: !consistent_hash
+            use_source_ip: true
+          connection_pool_http:
+            http1_max_pending_requests: 100
+```
+
+The `!simple`, `!consistent_hash` and `!custom` tags are YAML only. In JSON write
+`{"simple": "LEAST_REQUEST"}`, `{"consistent_hash": {...}}` and
+`{"custom": {"provider": "..."}}`.
 
 ### Workload
 

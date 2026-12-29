@@ -58,7 +58,7 @@ mesh:
 mod documented_examples {
     use super::{request_for_namespace, write_temp};
 
-    use ferrum_edge::modes::mesh::config::MeshConfig;
+    use ferrum_edge::modes::mesh::config::{MeshConfig, MeshLoadBalancer, PolicyAction};
     use ferrum_edge::modes::mesh::config_consumer::file_source::{
         load_mesh_slice_from_file, read_mesh_config_document,
     };
@@ -86,6 +86,43 @@ mod documented_examples {
             documents.push(*read_mesh_config_document(&path).expect("example parses"));
         }
         documents
+    }
+
+    #[test]
+    fn native_field_reference_loads() {
+        let documents = load_section("### Native Field Names");
+        assert_eq!(documents.len(), 3);
+
+        let provider = &documents[0].ext_authz_providers[0];
+        assert_eq!(provider.status_on_error, 403);
+        assert_eq!(provider.include_request_headers_in_check.len(), 2);
+        assert_eq!(provider.headers_to_downstream_on_deny.len(), 1);
+        assert_eq!(
+            documents[0].mesh_policies[0].rules[0].action,
+            PolicyAction::Custom {
+                provider: provider.name.clone()
+            }
+        );
+
+        let ingress = &documents[1].sidecars[0].ingress;
+        assert_eq!(ingress.len(), 2);
+        for listener in ingress {
+            listener.resolve().expect("documented listener is routable");
+        }
+
+        let rule = &documents[2].destination_rules[0];
+        let pool = rule
+            .traffic_policy
+            .as_ref()
+            .and_then(|policy| policy.connection_pool_http.as_ref())
+            .expect("documented HTTP pool");
+        assert_eq!(pool.idle_timeout_ms, Some(30_000));
+        let hash = |port: u16| match &rule.port_level_settings[&port].load_balancer {
+            Some(MeshLoadBalancer::ConsistentHash(hash)) => hash,
+            other => panic!("port {port}: expected a consistent hash, got {other:?}"),
+        };
+        assert_eq!(hash(8080).http_cookie_name.as_deref(), Some("session"));
+        assert!(hash(9090).use_source_ip);
     }
 
     #[test]
