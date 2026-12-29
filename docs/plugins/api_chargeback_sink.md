@@ -479,9 +479,12 @@ private permissions (`ensure_private_dir`), and checks the ownership lock and
 the `spool.meta.json` identity. The first spool write does the same if it comes
 earlier.
 
-While this fails, charges have no durable storage. The sink logs a warning,
-retries every `spool.replay_interval_secs`, and reports
-`spool.available=false` in `GET /charges/sink/status` and
+While this fails, nothing can be spooled. In `per_event` mode, charges still go
+to ClickHouse, but failed batches and queue overflow are lost. In `snapshot`
+mode, charges stay in memory and are not delivered, because every delta is
+spooled first. The sink logs a warning, retries every
+`spool.replay_interval_secs`, and reports `totals.spool.available` and
+`instances[].spool.available` as `false` in `GET /charges/sink/status` and
 `chargeback_sink_spool_available` as `0`. Alert on that metric, and check it
 after every rollout or change of the spool volume.
 

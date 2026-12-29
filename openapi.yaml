@@ -44280,7 +44280,8 @@ components:
 
         The spool tree is created with private permissions only after the
         configuration is live. An unwritable `spool.dir` does not stop startup:
-        the sink retries in the background and reports `spool.available=false`
+        the sink retries in the background and reports `totals.spool.available`
+        and `instances[].spool.available` as false in `GET /charges/sink/status`
         and `chargeback_sink_spool_available` as 0.
       allOf:
         - not:
