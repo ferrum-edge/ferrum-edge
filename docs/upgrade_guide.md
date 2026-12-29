@@ -4283,9 +4283,9 @@ one fail-closed replay-partition contract
   omitted) plus a backend-visible request-context digest covering the original
   client authority, the effective outbound query, and every non-credential
   request header. Deployments that varied only by header or query parameter and
-  were previously sharing one completion will now miss. Only transport/hop-by-hop
-  framing fields Ferrum provably regenerates for the backend hop are excluded;
-  `Host`/authority is bound as its own field.
+  were previously sharing one completion will now miss. Apart from the
+  gateway-generated values described below, only framing and body-coding fields
+  are excluded; `Host`/authority is bound as its own field.
 - **`response_caching` now binds the complete request context too.** The
   backend-effective query and every origin-visible request header are mandatory
   base-key dimensions, even when the origin omits a header from `Vary`.
@@ -4324,9 +4324,10 @@ one fail-closed replay-partition contract
   request when the header reaches the backend unchanged; `response_caching` binds
   it in its base partition even when the origin does not nominate it in `Vary`.
   Values that the gateway generated for the request are left out of the keys of
-  both caches: the `traceparent` that `otel_tracing` forwards, and an identifier
-  that `correlation_id` generated, as long as no later plugin rewrites them. A
-  cached route can therefore keep both plugins. When a client, CDN, or load
+  both caches: the `traceparent` that `otel_tracing` or `workload_metrics`
+  forwards, an identifier that `correlation_id` generated, and the
+  `x-ratelimit-*` values that `rate_limiting` forwards, as long as no later
+  plugin rewrites them. A cached route can therefore keep these plugins. When a client, CDN, or load
   balancer stamps an identifier on every request, name that header in
   `ignore_request_headers` of [`response_caching`](plugins.md#response_caching),
   or remove it with a `request_transformer` header rule in front of

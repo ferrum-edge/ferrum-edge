@@ -6298,9 +6298,8 @@ its cumulative bytes by the effective ceiling as described above.
 Caches final client-visible HTTP responses in gateway memory. The cache key
 binds the effective destination, the complete backend-visible request target
 (including the effective outbound query), every origin-visible request header
-except the narrow implemented entry-operation set described below and any
-gateway-minted `correlation_id` header/value, mandatory caller-authorization
-context, and the complete `Vary` tuple.
+except the narrow implemented entry-operation set and the gateway-generated
+values described below, mandatory caller-authorization context, and the complete `Vary` tuple.
 
 Configuration must be a top-level object. The only accepted keys are `ttl_seconds`, `max_entries`, `max_entry_size_bytes`, `max_total_size_bytes`, `cacheable_methods`, `cacheable_status_codes`, `respect_cache_control`, `respect_no_cache`, `vary_by_headers`, `ignore_request_headers`, `anonymous_caller_scope`, `add_cache_status_header`, and `invalidate_on_unsafe_methods`. Unknown keys are rejected with path-qualified diagnostics and spelling suggestions instead of falling back to defaults, so a typo such as `vary_by_header` cannot silently remove a reviewed cache-isolation boundary. Optional scalar fields may be omitted or set to `null` to select their documented defaults; list fields remain non-null arrays.
 
