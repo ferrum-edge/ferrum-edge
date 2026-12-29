@@ -288,8 +288,9 @@ section is canonical for the detail.
   only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE`; Istio has no method limit.
   Unlike in Istio, `5xx` and `gateway-error` do not retry a failed connection to
   the backend. Write `5xx,connect-failure` to retry that too, but not on routes
-  with bidirectional streaming gRPC: the gateway then holds the request body. See
-  [Retries](mesh.md#retries).
+  with bidirectional streaming gRPC: the gateway then holds the request body.
+  Every retry needs an attempt that is left and a request that the gateway can
+  send again. See [Retries](mesh.md#retries).
 - **`Telemetry` `metrics[]` / `accessLogging[]` entries after the first** —
   **Deferred**, reported in `deferred_fields`: one metrics and one access-log
   pipeline per workload, so only the first entry of each is translated (every
