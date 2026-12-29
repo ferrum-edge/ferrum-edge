@@ -19,9 +19,14 @@
 > every upgrade: rolling back across a migration means restoring that backup.
 
 This guide describes how to upgrade Ferrum Edge without losing configuration
-and with a clear rollback path. A backup carries namespace-scoped resources
-only; the namespace registry (descriptions) is recorded and recreated
-separately, and writes must be frozen from the final export through cutover. The approach varies by operating mode, but the core
+and with a clear rollback path. A full `GET /backup` export carries the resources
+of one namespace and, if the namespace is registered, its description. A restore
+into the same namespace writes both back. An export without the
+`namespace_registry` section has no description: every 0.x export, and exports that
+are filtered or served from the cache. Record and recreate the namespace separately
+then, and also when you restore into a namespace of another name
+([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
+Writes must be frozen from the final export through cutover. The approach varies by operating mode, but the core
 principle is the same: **export logical configuration, validate the new binary
 against a fresh datastore (or config copy) on non-production ports, then cut
 over production traffic.** File mode has no database; its config format is
@@ -3294,7 +3299,7 @@ and [admin_backup_restore.md](admin_backup_restore.md):
    [Unknown configuration keys](#unknown-configuration-keys-are-rejected-7520-7524)
    and its limitations), restore it into a scratch 1.0.1 database, and fix what
    either step names on 0.9.21. Rehearsal exports are not the cutover data.
-2. **Record the namespace registry.** A backup carries only namespace-scoped
+2. **Record the namespace registry.** A 0.9.x backup carries only namespace-scoped
    resources, never the namespace registry row
    ([admin_backup_restore.md](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
    Record every registered namespace and its `description` with
@@ -3912,8 +3917,8 @@ calls). Backup files contain live secrets — store them like database dumps.
 
 Two things are **not** carried by the export, and the steps below handle them:
 
-- **The namespace registry.** A backup never contains the namespace registry
-  row (its `description` and timestamps), and restore never creates one
+- **The namespace registry.** A backup of a 0.x release never contains the namespace
+  registry row (its `description` and timestamps), so its restore does not create one
   ([details](admin_backup_restore.md#the-namespace-registry-row-is-part-of-a-full-backup)).
   Record each registered namespace and description with `GET /namespaces` and
   `GET /namespaces/{name}` before exporting, and recreate them on the fresh
