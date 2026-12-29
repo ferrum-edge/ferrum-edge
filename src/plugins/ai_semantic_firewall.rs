@@ -271,6 +271,11 @@ const MAX_TOTAL_EXAMPLES: usize = 512;
 
 /// Ceilings for the windowed streaming knobs.
 const MAX_STREAM_WINDOW_BYTES: u64 = 1024 * 1024;
+/// Default cap for windows that close at a text boundary. It only has to be
+/// large enough for one event, which counts three times.
+const DEFAULT_STREAM_WINDOW_BYTES: u64 = 64 * 1024;
+/// Default for `window: bytes`, where the cap is the size of every window.
+const DEFAULT_BYTE_WINDOW_BYTES: u64 = 4 * 1024;
 const MAX_STREAM_INSPECTIONS: u64 = 10_000;
 
 /// Header names `provider.auth_header` may not take: they frame or route the
@@ -6365,7 +6370,12 @@ fn parse_streaming_inspect_config(config: &Value) -> Result<StreamingInspectConf
         );
     }
 
-    let max_window_bytes = streaming_u64(streaming, "max_window_bytes")?.unwrap_or(4096);
+    let max_window_bytes = streaming_u64(streaming, "max_window_bytes")?.unwrap_or(match window {
+        StreamWindowKind::Bytes => DEFAULT_BYTE_WINDOW_BYTES,
+        StreamWindowKind::Sentence | StreamWindowKind::Paragraph | StreamWindowKind::Tokens(_) => {
+            DEFAULT_STREAM_WINDOW_BYTES
+        }
+    });
     if max_window_bytes == 0 {
         return Err(
             "ai_semantic_firewall: `streaming.max_window_bytes` must be greater than 0".to_string(),

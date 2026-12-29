@@ -10614,57 +10614,95 @@ async fn coalesced_clean_sse_events_are_inspected_and_delivered() {
     }
 }
 
+/// A Responses API event of `kind` that is exactly `len` bytes long. Its
+/// response repeats the request's `instructions`, as the real events do.
+fn responses_lifecycle_event(kind: &str, output: Value, len: usize) -> Vec<u8> {
+    let event = |padding: usize| {
+        let event = json!({"type": kind, "response": {
+            "object": "response",
+            "instructions": "a".repeat(padding),
+            "output": output
+        }});
+        format!("data: {event}\n\n").into_bytes()
+    };
+    let bytes = event(len - event(0).len());
+    assert_eq!(bytes.len(), len);
+    bytes
+}
+
 /// One event counts three times toward `max_window_bytes` in block mode: raw
-/// bytes, parsed frame, and reassembled text. The closing event of a Responses
-/// API stream repeats the answer, so it is the event that meets this limit.
+/// bytes, parsed frame, and reassembled text. The default depends on the window.
 #[tokio::test]
 async fn one_event_can_use_a_third_of_the_window_budget() {
     let server = MockServer::start().await;
     mount_orthogonal_embedding_mock(&server).await;
     let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
     config["streaming_response"] = json!("inspect");
-    let defaults = plugin(&config);
 
-    // A `response.completed` event of exactly `len` bytes.
-    let completed = |answer: &str, len: usize| {
-        let event = |padding: usize| {
-            let event = json!({"type": "response.completed", "response": {
-                "object": "response",
-                "instructions": "a".repeat(padding),
-                "output": [output_message(answer)]
-            }});
-            format!("data: {event}\n\n").into_bytes()
-        };
-        let bytes = event(len - event(0).len());
-        assert_eq!(bytes.len(), len);
-        bytes
-    };
+    let output = json!([output_message("The garden is green.")]);
+    for (streaming, cap) in [
+        (json!({}), 65_536),
+        (json!({"window": "paragraph"}), 65_536),
+        (json!({"window": "tokens", "tokenizer": "chars4"}), 65_536),
+        (json!({"window": "bytes"}), 4096),
+        (json!({"max_window_bytes": 4096}), 4096),
+    ] {
+        config["streaming"] = streaming.clone();
+        let firewall = plugin(&config);
+        let largest = responses_lifecycle_event("response.completed", output.clone(), cap / 3);
+        assert_eq!(
+            drive_inspector(&firewall, &largest, None).await.as_deref(),
+            Some(largest.as_slice()),
+            "{streaming}: the largest event that fits"
+        );
+        let too_large =
+            responses_lifecycle_event("response.completed", output.clone(), cap / 3 + 1);
+        assert!(
+            drive_inspector(&firewall, &too_large, None).await.is_none(),
+            "{streaming}: one byte more"
+        );
+    }
+}
 
-    let largest = completed("The garden is green.", 4096 / 3);
-    assert_eq!(
-        drive_inspector(&defaults, &largest, None).await.as_deref(),
-        Some(largest.as_slice()),
-        "the largest event that fits the default budget"
-    );
-    let too_large = completed("The garden is green.", 4096 / 3 + 1);
-    assert!(drive_inspector(&defaults, &too_large, None).await.is_none());
+/// The opening and closing events of a Responses API stream repeat the request
+/// and the whole answer. The defaults deliver such a stream; a 4096-byte cap,
+/// which stays the size of a byte window, does not.
+#[tokio::test]
+async fn default_window_budget_delivers_a_responses_stream() {
+    let server = MockServer::start().await;
+    mount_orthogonal_embedding_mock(&server).await;
+    let mut config = ordinary_response_rule_config(&format!("{}/v1/embeddings", server.uri()));
+    config["streaming_response"] = json!("inspect");
 
-    // A short answer in fragments, then the closing event that repeats it.
     let sentence = "The garden is green and the river runs past it. ";
-    let mut body: Vec<u8> = (0..40)
-        .flat_map(|_| format!("data: {}\n\n", output_text_delta(0, sentence)).into_bytes())
-        .collect();
-    let closing = 3000;
-    body.extend_from_slice(&completed(&sentence.repeat(40), closing));
-    assert!(drive_inspector(&defaults, &body, None).await.is_none());
+    let mut body = responses_lifecycle_event("response.created", json!([]), 8_000);
+    for _ in 0..40 {
+        let delta = format!("data: {}\n\n", output_text_delta(0, sentence));
+        body.extend_from_slice(delta.as_bytes());
+    }
+    let answer = json!([output_message(&sentence.repeat(40))]);
+    body.extend(responses_lifecycle_event(
+        "response.completed",
+        answer,
+        12_000,
+    ));
 
-    config["streaming"] = json!({"max_window_bytes": 3 * closing + 256});
-    let sized = plugin(&config);
-    assert_eq!(
-        drive_inspector(&sized, &body, None).await.as_deref(),
-        Some(body.as_slice()),
-        "three times the closing event plus the overlap is enough"
-    );
+    for (streaming, delivered) in [
+        (json!({}), true),
+        (json!({"window": "paragraph"}), true),
+        (json!({"window": "tokens", "tokenizer": "chars4"}), true),
+        (json!({"window": "bytes"}), false),
+        (json!({"window": "bytes", "max_window_bytes": 65_536}), true),
+        (json!({"max_window_bytes": 4096}), false),
+    ] {
+        config["streaming"] = streaming.clone();
+        let firewall = plugin(&config);
+        assert_eq!(
+            drive_inspector(&firewall, &body, None).await.as_deref(),
+            delivered.then_some(body.as_slice()),
+            "{streaming}"
+        );
+    }
 }
 
 /// Issue #8287: thousands of tiny deltas fit in one large byte window. They are
@@ -12270,6 +12308,10 @@ fn rule_and_streaming_admission_maxima() {
         with_rules(custom_rules(1, 64)),
         with_rules(json!([{"id": "long", "examples": ["x".repeat(2048)]}])),
         with_streaming(json!({"max_window_bytes": 1048576})),
+        // The overlap must stay below the cap, whose default depends on the window.
+        with_streaming(json!({"max_window_bytes": 257})),
+        with_streaming(json!({"overlap_bytes": 65535})),
+        with_streaming(json!({"window": "bytes", "overlap_bytes": 4095})),
         with_streaming(json!({"max_inspections": 10000})),
     ];
     for config in &accepted {
@@ -12289,6 +12331,9 @@ fn rule_and_streaming_admission_maxima() {
             "builtins": {"prompt_injection": {"examples": (0..65).map(|i| format!("e{i}")).collect::<Vec<_>>()}}
         }),
         with_streaming(json!({"max_window_bytes": 1048577})),
+        with_streaming(json!({"max_window_bytes": 256})),
+        with_streaming(json!({"overlap_bytes": 65536})),
+        with_streaming(json!({"window": "bytes", "overlap_bytes": 4096})),
         with_streaming(json!({"max_inspections": 10001})),
         with_streaming(json!({"max_inspections": 5_000_000_000_u64})),
     ];
