@@ -273,15 +273,6 @@ jobs:
                       # Only keep objects that look like benchmark results
                       if "rps" in obj or "throughput_mbps" in obj:
                           blobs.append(obj)
-                      # The runner's --json document holds one entry per leg.
-                      # Label them as collect_run_results does.
-                      for entry in obj.get("results", []):
-                          if entry["leg"] == "gateway":
-                              blobs.append({
-                                  **entry["report"],
-                                  "content_type": entry["name"],
-                                  "size_label": entry["size"],
-                              })
                       i = end
                   except json.JSONDecodeError:
                       i = idx + 1
@@ -312,6 +303,7 @@ jobs:
           DURATION: ${{ inputs.duration }}
           CONCURRENCY: ${{ inputs.concurrency }}
           CONTENT_TYPES: ${{ inputs.content_types }}
+          SIZES: ${{ inputs.sizes }}
           NUM_ITERATIONS: ${{ inputs.iterations }}
         run: |
           python3 - benchmark-results/payload_results.json <<'PYEOF'
@@ -373,15 +365,12 @@ jobs:
           lines = []
           lines.append("## Payload Size Performance Benchmark Results\n")
           num_iterations = int(os.environ.get("NUM_ITERATIONS", "1"))
-          # Taken from the results because tcp and udp ignore the sizes input.
-          sizes = sorted({get_key(b)[1] for results in runs.values() for b in results},
-                         key=lambda s: (size_sort_key(s), s))
 
           lines.append(f"**Profile:** `{os.environ['BUILD_PROFILE']}` | "
                        f"**Duration:** {os.environ['DURATION']}s | "
                        f"**Concurrency:** {os.environ['CONCURRENCY']} | "
                        f"**Content Types:** {os.environ['CONTENT_TYPES']} | "
-                       f"**Sizes Run:** {', '.join(sizes) or 'none'} | "
+                       f"**Sizes:** {os.environ['SIZES']} | "
                        f"**Iterations:** {num_iterations}\n")
 
           # ── Per-run detail tables ──
