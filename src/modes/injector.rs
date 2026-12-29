@@ -90,6 +90,9 @@ const SIDECAR_ENV_KEYS: &[&str] = &[
     // The generated RequestAuthentication plugin has no field for this, and a
     // sidecar's memory limit may be too small for the default.
     "FERRUM_JWKS_VERIFIED_TOKEN_CACHE_MAX_BYTES",
+    // A sidecar has to read Service host names with the control plane's
+    // cluster domain, and nothing else in its configuration carries it.
+    "FERRUM_MESH_CLUSTER_DOMAIN",
 ];
 const SIDECAR_CONTAINER_NAME: &str = "ferrum-edge";
 const INIT_CONTAINER_NAME: &str = "ferrum-edge-init";

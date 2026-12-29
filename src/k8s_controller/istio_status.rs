@@ -1231,6 +1231,11 @@ fn destination_rule_status(
             }
             deferred.extend(deferred_locality_lb_fields(&object.spec));
             deferred.extend(deferred_consistent_hash_fields(&object.spec));
+            deferred.extend(
+                crate::config_sources::k8s::destination_rule_deferred_traffic_policy_fields(
+                    &object.spec,
+                ),
+            );
             let message = if deferred.is_empty() {
                 format!("Ferrum accepted this DestinationRule (host: {host})")
             } else {
@@ -2012,9 +2017,10 @@ fn virtual_service_deferred_fields(spec: &Value) -> Vec<&'static str> {
         );
     }
     // Istio-valid `retries` settings the translator accepts but does not
-    // enforce (`perTryTimeout`, `retryRemoteLocalities`, and `retryOn`
-    // policies outside Ferrum's retry model). Invalid `retryOn` tokens refuse
-    // the resource instead and surface through the `Invalid` arm.
+    // enforce (`perTryTimeout`, `retryRemoteLocalities`, `backoff`,
+    // `retryIgnorePreviousHosts`, and `retryOn` policies outside Ferrum's
+    // retry model). Invalid `retryOn` tokens refuse the resource instead and
+    // surface through the `Invalid` arm.
     for retries in http_routes
         .into_iter()
         .flatten()
@@ -2498,6 +2504,12 @@ fn request_authentication_deferred_fields(spec: &Value) -> Vec<&'static str> {
         deferred.push(
             "jwtRules[].fromCookies (not applied: cookie-borne token extraction is unsupported; \
              use fromHeaders or fromParams)",
+        );
+    }
+    if any_rule_has("timeout") {
+        deferred.push(
+            "jwtRules[].timeout (not applied: the JWKS fetch uses the gateway's own HTTP client \
+             timeout)",
         );
     }
     deferred
@@ -3768,8 +3780,8 @@ mod tests {
         // ENFORCED at top-level / `portLevelSettings` as a per-`(host, policy
         // port, selected subset)` concurrent in-flight gate on the reqwest/H1
         // path, so it must NOT appear in
-        // `deferred_fields` at port level. `maxRequestsPerConnection` remains
-        // the only universally deferred connectionPool.http knob.
+        // `deferred_fields` at port level. Only `maxRequestsPerConnection` and
+        // `useClientProtocol` are deferred connectionPool.http knobs.
         let obj = object(
             "networking.istio.io/v1",
             "DestinationRule",
@@ -5823,7 +5835,12 @@ mod tests {
                     },
                     {
                         "route": [ { "destination": { "host": "reviews.default.svc.cluster.local" } } ],
-                        "retries": { "attempts": 2, "perTryTimeout": "1s" }
+                        "retries": {
+                            "attempts": 2,
+                            "perTryTimeout": "1s",
+                            "backoff": "250ms",
+                            "retryIgnorePreviousHosts": true
+                        }
                     }
                 ]
             }),
@@ -5855,6 +5872,15 @@ mod tests {
                 .any(|field| field.starts_with("http[].retries.retryOn")),
             "{deferred:?}"
         );
+        for expected in [
+            "http[].retries.backoff",
+            "http[].retries.retryIgnorePreviousHosts",
+        ] {
+            assert!(
+                deferred.iter().any(|field| field.starts_with(expected)),
+                "{expected} missing from {deferred:?}"
+            );
+        }
     }
 
     #[test]

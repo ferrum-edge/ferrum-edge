@@ -60,6 +60,8 @@ pub(crate) use istio::cors_policy_translatable;
 // the translator accepts without enforcing, and Telemetry entries past the
 // first translated one, are reported by the same predicates that decide them.
 pub(crate) use istio::{telemetry_deferred_fields, virtual_service_retry_deferred_fields};
+// Same for DestinationRule `trafficPolicy` fields no scope applies.
+pub(crate) use istio::destination_rule_deferred_traffic_policy_fields;
 // Same for `http[].mirror` / `http[].mirrors` that are valid Istio but not
 // projected (GHSA-gcwp-xp94-4pcv).
 pub(crate) use istio::{

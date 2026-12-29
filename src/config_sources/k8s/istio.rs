@@ -1968,10 +1968,10 @@ fn translate_jwt_rule(object: &K8sObject, rule: &Value) -> Result<MeshJwtRule, K
 
     // Recognized-but-unenforced JWT-rule fields. Warn by FIELD NAME only —
     // a `fromCookies` entry names the cookie a token rides in, so echoing the
-    // value would log a credential location. The same pair is surfaced in the
-    // resource's `deferred_fields` status block
+    // value would log a credential location. The same fields are surfaced in
+    // the resource's `deferred_fields` status block
     // (`request_authentication_deferred_fields`); keep the two in sync.
-    for field in ["outputPayloadToHeader", "fromCookies"] {
+    for field in ["outputPayloadToHeader", "fromCookies", "timeout"] {
         if rule.get(field).is_some() {
             tracing::warn!(
                 namespace = %sanitize_startup_cause(
@@ -2226,6 +2226,80 @@ fn port_from_string(object: &K8sObject, raw: &str, field: &str) -> Result<u16, K
     port_from_u64(object, parsed, field)
 }
 
+/// `trafficPolicy` fields of Istio's DestinationRule that Ferrum accepts but
+/// does not enforce: the path below the policy block, and the text reported
+/// for it.
+const UNENFORCED_TRAFFIC_POLICY_FIELDS: &[(&[&str], &str)] = &[
+    (
+        &["proxyProtocol"],
+        "proxyProtocol (not applied: no PROXY protocol header is sent to the backend)",
+    ),
+    (
+        &["retryBudget"],
+        "retryBudget (not applied: concurrent retries are not limited; use \
+         connectionPool.http.maxRetries to cap the retries of each request)",
+    ),
+    (
+        &["tunnel"],
+        "tunnel (not applied: TCP and TLS routes are not tunneled through the destination host)",
+    ),
+    (
+        &["connectionPool", "tcp", "maxConnectionDuration"],
+        "connectionPool.tcp.maxConnectionDuration (not applied: a backend connection is not \
+         closed after this duration)",
+    ),
+    (
+        &["connectionPool", "http", "useClientProtocol"],
+        "connectionPool.http.useClientProtocol (not applied: the backend HTTP version does not \
+         follow the client's)",
+    ),
+    (
+        &["loadBalancer", "warmup"],
+        "loadBalancer.warmup (not applied: traffic to a new endpoint is not ramped up)",
+    ),
+    (
+        &["loadBalancer", "warmupDurationSecs"],
+        "loadBalancer.warmupDurationSecs (not applied: traffic to a new endpoint is not ramped \
+         up)",
+    ),
+];
+
+/// `deferred_fields` entries for [`UNENFORCED_TRAFFIC_POLICY_FIELDS`] present
+/// in the top-level, `portLevelSettings`, or subset policy of one
+/// DestinationRule. Shared with `istio_status` so the report cannot diverge
+/// from the translation warnings.
+pub(crate) fn destination_rule_deferred_traffic_policy_fields(spec: &Value) -> Vec<&'static str> {
+    let top_level = spec.get("trafficPolicy");
+    let port_level_policies = top_level
+        .and_then(|policy| policy.get("portLevelSettings"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let subset_policies = spec
+        .get("subsets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|subset| subset.get("trafficPolicy"));
+    let policies: Vec<&Value> = top_level
+        .into_iter()
+        .chain(port_level_policies)
+        .chain(subset_policies)
+        .collect();
+    UNENFORCED_TRAFFIC_POLICY_FIELDS
+        .iter()
+        .filter(|(path, _)| {
+            policies.iter().any(|policy| {
+                path.iter()
+                    .try_fold(*policy, |value, key| value.get(*key))
+                    // An explicit `false` asks for what Ferrum already does.
+                    .is_some_and(|value| !value.is_null() && value.as_bool() != Some(false))
+            })
+        })
+        .map(|(_, label)| *label)
+        .collect()
+}
+
 fn destination_rule(
     acc: &mut K8sAccumulator,
     object: &K8sObject,
@@ -2271,6 +2345,13 @@ fn destination_rule(
         .flatten()
         .map(|subset| translate_subset(acc, object, subset))
         .collect::<Result<Vec<_>, _>>()?;
+
+    for field in destination_rule_deferred_traffic_policy_fields(&object.spec) {
+        acc.warnings.push(format!(
+            "DestinationRule {:?}/{:?}: trafficPolicy.{field}",
+            object.metadata.namespace, object.metadata.name
+        ));
+    }
 
     // `spec.exportTo` visibility (issue #2465). Istio's default for an
     // omitted — or explicitly empty — list is PUBLIC, so it is materialized as
@@ -7108,6 +7189,15 @@ const UNENFORCED_RETRY_FIELDS: &[(&str, &str)] = &[
         "retryRemoteLocalities",
         "http[].retries.retryRemoteLocalities (not enforced)",
     ),
+    (
+        "backoff",
+        "http[].retries.backoff (not enforced; Ferrum's default retry backoff applies)",
+    ),
+    (
+        "retryIgnorePreviousHosts",
+        "http[].retries.retryIgnorePreviousHosts (not enforced; Ferrum's own retry target \
+         rotation applies)",
+    ),
 ];
 
 /// How Ferrum treats one `retryOn` token.
@@ -7179,6 +7269,11 @@ pub(crate) fn virtual_service_retry_deferred_fields(retries: &Value) -> Vec<&'st
 ///   - `retries.retryOn` -> `retryable_status_codes` (from `5xx`, `gateway-error`,
 ///     or bare numeric codes) and `retry_on_connect_failure` (from `connect-failure`,
 ///     `reset`, `refused-stream`)
+///
+/// Envoy also applies `5xx` and `gateway-error` when the upstream does not
+/// respond. Here they leave `retry_on_connect_failure` off: it makes the gateway
+/// collect the whole upload before dispatch, which would stall a bidirectional
+/// gRPC stream on a route that only asked for status-code retries.
 ///
 /// A `retryOn` token that is neither an Istio retry policy nor an HTTP status
 /// code (`100..=599`) refuses the resource, as Istio's validation does; Istio
@@ -16345,6 +16440,10 @@ extensionProviders:
             .as_ref()
             .expect("retry config");
         assert_eq!(retry.retryable_status_codes, vec![409, 425, 503]);
+        assert!(
+            !retry.retry_on_connect_failure,
+            "explicit status codes do not cover a failed connection"
+        );
     }
 
     #[test]
@@ -16375,6 +16474,10 @@ extensionProviders:
         assert_eq!(retry.retryable_status_codes.len(), 100);
         assert!(retry.retryable_status_codes.contains(&500));
         assert!(retry.retryable_status_codes.contains(&599));
+        assert!(
+            !retry.retry_on_connect_failure,
+            "5xx alone must not take bidirectional gRPC off the streaming path"
+        );
     }
 
     #[test]
@@ -16534,6 +16637,10 @@ extensionProviders:
 
         let retry = result.config.proxies[0].retry.as_ref().expect("retry");
         assert_eq!(retry.retryable_status_codes, vec![418, 503]);
+        assert!(
+            !retry.retry_on_connect_failure,
+            "a bare status code does not cover a failed connection"
+        );
         assert_eq!(
             virtual_service_retry_deferred_fields(&serde_json::json!({
                 "retryOn": "503,retriable-4xx",
@@ -16543,6 +16650,15 @@ extensionProviders:
             .len(),
             3
         );
+        let deferred = virtual_service_retry_deferred_fields(&serde_json::json!({
+            "attempts": 2,
+            "retryOn": "5xx",
+            "backoff": "250ms",
+            "retryIgnorePreviousHosts": false
+        }));
+        assert_eq!(deferred.len(), 2, "{deferred:?}");
+        assert!(deferred[0].starts_with("http[].retries.backoff "));
+        assert!(deferred[1].starts_with("http[].retries.retryIgnorePreviousHosts "));
         assert!(
             virtual_service_retry_deferred_fields(&serde_json::json!({
                 "attempts": 2,
@@ -23196,8 +23312,9 @@ extensionProviders:
     fn destination_rule_projects_top_level_http_connection_pool_knobs_without_warning() {
         // After F5.1's final knob, ALL of `maxRetries`, `h2UpgradePolicy`, and
         // `http1MaxPendingRequests` are projected at top-level/portLevelSettings
-        // and must NOT warn. `maxRequestsPerConnection` is the only top-level
-        // deferred connectionPool.http knob. Every supported field lands on the overlay.
+        // and must NOT warn. Only `maxRequestsPerConnection` and
+        // `useClientProtocol` are deferred connectionPool.http knobs. Every
+        // supported field lands on the overlay.
         let result = translate_k8s_objects(
             &[object(
                 "DestinationRule",

@@ -146,6 +146,49 @@ fn inconsistent_detached_cleanup_snapshot_is_rejected_on_decode_and_encode() {
 }
 
 #[test]
+fn cleanup_snapshot_names_the_bound_it_exceeds() {
+    let mut cleanup = sample_cleanup();
+    cleanup.inbound_redirect_ports = (1..=64).collect();
+    cleanup.node_probe_ports = (1..=64).collect();
+    cleanup.include_ports_cgroup_ids = (1..=256).collect();
+    cleanup.workload_identity_cgroup_ids = (1..=256).collect();
+    assert_eq!(cleanup.exceeded_bound(), None, "every bound is inclusive");
+
+    let mut over = cleanup.clone();
+    over.inbound_redirect_ports.push(65);
+    assert_eq!(
+        over.exceeded_bound()
+            .map(|bound| bound.to_string())
+            .as_deref(),
+        Some("pod has 65 distinct TCP container ports to redirect, above the limit of 64")
+    );
+    let mut over = cleanup.clone();
+    over.node_probe_ports.push(65);
+    assert_eq!(
+        over.exceeded_bound()
+            .map(|bound| bound.to_string())
+            .as_deref(),
+        Some("pod has 65 distinct probe ports, above the limit of 64")
+    );
+    let mut over = cleanup.clone();
+    over.include_ports_cgroup_ids.push(257);
+    assert_eq!(
+        over.exceeded_bound()
+            .map(|bound| bound.to_string())
+            .as_deref(),
+        Some("pod has 257 include-ports cgroup IDs, above the limit of 256")
+    );
+    let mut over = cleanup;
+    over.workload_identity_cgroup_ids.push(257);
+    assert_eq!(
+        over.exceeded_bound()
+            .map(|bound| bound.to_string())
+            .as_deref(),
+        Some("pod has 257 workload-identity cgroup IDs, above the limit of 256")
+    );
+}
+
+#[test]
 fn encoder_rejects_duplicate_attachment_identity() {
     let dup = vec![
         DurableCniOwnershipRecord {

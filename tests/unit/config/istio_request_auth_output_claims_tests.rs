@@ -186,8 +186,9 @@ fn duplicate_output_claim_destination_is_rejected() {
 
 #[test]
 fn recognized_but_unenforced_jwt_rule_fields_still_translate() {
-    // `outputPayloadToHeader` / `fromCookies` are reported as deferred fields
-    // (see the status-planning tests); they must not reject the resource.
+    // `outputPayloadToHeader` / `fromCookies` / `timeout` are reported as
+    // deferred fields (see the status-planning tests); they must not reject
+    // the resource.
     let mesh = translate_in(
         "default",
         &[request_authentication(
@@ -198,6 +199,7 @@ fn recognized_but_unenforced_jwt_rule_fields_still_translate() {
                     "jwksUri": "https://issuer.example.com/jwks",
                     "outputPayloadToHeader": "x-jwt-payload",
                     "fromCookies": ["session"],
+                    "timeout": "2s",
                 }]
             }),
         )],
