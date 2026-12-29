@@ -38109,7 +38109,7 @@ components:
         byte-identical, escaped-equivalent, or nested inside `trailers` — so a
         document whose terminal outcome depends on which parser reads it is
         refused instead of resolved.
-        gRPC-Web terminate is rejected with 500. Streaming and compression
+        gRPC-Web terminate fails with grpc-status 13. Streaming and compression
         contract shapes fail closed. Malformed or oversized function output
         fails closed without reflecting untrusted bodies. The validated
         framed response enters the shared response-body policy lifecycle, so

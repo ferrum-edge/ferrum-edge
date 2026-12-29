@@ -427,7 +427,12 @@ async fn functional_serverless_terminate_grpc_web_refusal_keeps_browser_framing_
         .expect("send gRPC-Web request");
     stream.finish().await.expect("half-close request");
 
-    let (_status, headers) = stream.recv_response().await.expect("H3 response headers");
+    let (status, headers) = stream.recv_response().await.expect("H3 response headers");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a gRPC-Web refusal carries its status in the trailer frame"
+    );
     let content_type = headers
         .get("content-type")
         .and_then(|v| v.to_str().ok())
@@ -436,6 +441,19 @@ async fn functional_serverless_terminate_grpc_web_refusal_keeps_browser_framing_
     assert!(
         content_type.starts_with("application/grpc-web"),
         "an unsupported gRPC-Web terminate refusal must keep browser framing, got {content_type}"
+    );
+    let (body, _trailers) = stream
+        .recv_body_and_trailers()
+        .await
+        .expect("H3 response body");
+    assert_eq!(
+        body.first(),
+        Some(&0x80),
+        "the refusal is a single gRPC-Web trailer frame"
+    );
+    assert!(
+        String::from_utf8_lossy(&body).contains("grpc-status: 13\r\n"),
+        "the internal 500 reaches the client as INTERNAL, got {body:?}"
     );
     assert_eq!(
         function_hits.load(Ordering::SeqCst),
