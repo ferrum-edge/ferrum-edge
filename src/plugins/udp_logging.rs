@@ -347,10 +347,11 @@ fn parse_udp_logging_config(
 /// Shared by runtime construction and the mode-aware plugin file-dependency
 /// phase so both node-local surfaces enforce the same usable-material contract.
 ///
-/// Without `ca_path` the verifier trusts only the gateway's
-/// `FERRUM_TLS_CA_BUNDLE_PATH`, or the bundled public roots when no gateway
-/// bundle is set. The gateway settings come from `live_source`, so the
-/// file-dependency phase, which has none, checks only the plugin's own sources.
+/// Without `ca_path` the verifier trusts only the gateway bundle
+/// (`FERRUM_TLS_CA_BUNDLE_PATH` or `FERRUM_TLS_CA_BUNDLE_SOURCE`), or the bundled
+/// public roots when no gateway bundle is set. The gateway settings come from
+/// `live_source`, so the file-dependency phase, which has none, checks only the
+/// plugin's own sources.
 pub(crate) fn materialize_dtls_material(
     host: &str,
     cert_path: Option<&str>,

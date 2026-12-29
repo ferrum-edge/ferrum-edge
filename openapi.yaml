@@ -23576,10 +23576,10 @@ components:
             PEM CA certificate for verifying the DTLS server. Materialized on the
             consuming node whenever set with dtls true, including when dtls_no_verify
             is true (the source must still be valid even though verification is
-            disabled). When omitted, the gateway's FERRUM_TLS_CA_BUNDLE_PATH is
-            the sole trust anchor, and the built-in public roots are used only
-            when neither is set. Rejected unless dtls is true. Whitespace-only
-            values are rejected.
+            disabled). When omitted, the gateway bundle (FERRUM_TLS_CA_BUNDLE_PATH
+            or FERRUM_TLS_CA_BUNDLE_SOURCE) is the sole trust anchor, and the
+            built-in public roots are used only when none of the three is set.
+            Rejected unless dtls is true. Whitespace-only values are rejected.
             Where admin namespace-claim enforcement is on, or the token carries an
             `ns` claim even with enforcement off, an `operator` may set only inline
             PEM, `system://`, or a `k8s://` Secret in the addressed namespace; any
