@@ -142,7 +142,7 @@ When node-agent mode starts its admin listener, `/metrics` includes:
 | Metric | Meaning |
 |---|---|
 | `ferrum_node_agent_pods_enrolled_total` | Pods successfully enrolled for capture. |
-| `ferrum_node_agent_pods_unenrolled_total` | Pods whose capture was removed, for example after deletion or a label change. A node-agent shutdown keeps the pods captured and does not count them; see [Enforcement while the node-agent is not running](#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x). |
+| `ferrum_node_agent_pods_unenrolled_total` | Pods unenrolled, for example after deletion or a label change, also when a detach step failed. A node-agent shutdown keeps the pods captured and does not count them; see [Enforcement while the node-agent is not running](#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x). |
 | `ferrum_node_agent_attach_errors_total` | BPF attachment or map update failures. |
 | `ferrum_node_agent_pod_annotation_updates_applied_total` | Mid-life `includeOutboundPorts` annotation changes successfully re-applied to the BPF map (excludes initial enrollment, excludes diff-skipped Modified events). |
 | `ferrum_node_agent_pod_annotation_updates_failed_total` | Mid-life `includeOutboundPorts` annotation changes that failed to re-apply (annotation parse error or BPF map write error). The pod retains its previous policy. Cgroup-id-unavailable retries (Pod object reached the watcher before kubelet finished creating the cgroup) are not counted here — they are retried on the next Apply event. |

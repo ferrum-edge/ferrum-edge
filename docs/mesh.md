@@ -5739,7 +5739,7 @@ endpoint. The endpoint requires a valid admin JWT or
 the cluster network.
 
 - `ferrum_node_agent_pods_enrolled_total` -- total pods successfully enrolled for capture.
-- `ferrum_node_agent_pods_unenrolled_total` -- total pods whose capture was removed, for example after deletion or a label change. A node-agent shutdown keeps the pods captured and does not count them; see [node_agent.md](node_agent.md#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x).
+- `ferrum_node_agent_pods_unenrolled_total` -- total pods unenrolled, for example after deletion or a label change, also when a detach step failed. A node-agent shutdown keeps the pods captured and does not count them; see [node_agent.md](node_agent.md#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x).
 - `ferrum_node_agent_attach_errors_total` -- total BPF attachment or map update failures.
 - `ferrum_node_agent_capture_state{state}` -- gauge. Exactly one state is `1` (`starting`, `ready`, `unavailable`, `partially_attached`, `identity_bridge_unavailable`, `interface_topology_unavailable`, `node_global_fallback`; the last is never `1` since issue #7851).
 - `ferrum_mesh_node_topology_degraded{reason}` -- gauge. `1` with the first startup degradation reason; `0` with `reason="none"` when the eBPF path is nominal. See [node_agent.md](node_agent.md#kernel-fallback) for the full reason table and remediations.

@@ -100,7 +100,7 @@ All but `bind_failed` are logged as `Not opening a stream listener for this rout
 | `untrusted_assertor` | The peer matches no trusted assertor entry. |
 | `trust_domain_mismatch` | The asserted identity is in a trust domain that is neither the peer's nor an alias of it. |
 | `assertion_out_of_scope` | The peer is a trusted assertor, but not for the asserted identity. |
-| `unauthenticated_hbone` | The request asserted an identity without an authenticated HBONE peer. |
+| `unauthenticated_hbone` | The request had a `baggage` header, whatever its content, but no authenticated HBONE peer. |
 | `malformed`, `stale_or_unknown` | Reserved. Always `0`; do not alert on them. |
 
 For `untrusted_assertor` and `assertion_out_of_scope`, check that the waypoint's control-plane scope (`FERRUM_CP_NAMESPACES`) and bearer `ns` claim cover the source pod's namespace. `GET /mesh/policy-denies/recent` lists the recent denials.
