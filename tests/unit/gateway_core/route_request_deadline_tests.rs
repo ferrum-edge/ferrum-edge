@@ -843,7 +843,7 @@ fn work_that_is_ready_at_once_arms_no_timer() {
     let route_sleep = None;
     tokio::pin!(route_sleep);
     let latch = StreamAuthTerminationLatch::default();
-    let mut wait = Box::pin(await_within_stream_deadlines_for_test(
+    let mut wait = std::pin::pin!(await_within_stream_deadlines_for_test(
         Some(plan),
         route_sleep.as_mut(),
         &latch,
