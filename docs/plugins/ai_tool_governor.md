@@ -782,7 +782,18 @@ decisions are simply not cached. When the endpoint is unreachable,
 `fail_on_error: reject` blocks the call (`warn`/`allow` fail open).
 
 The webhook returns `{"decision":"allow"|"deny"}` (or `{"allow":true|false}`),
-optionally with `{"approval_id":"..."}`.
+optionally with `{"approval_id":"..."}`. The governor reads the answer like this:
+
+- A `decision` string allows the call when it is `allow`, `allowed`, or
+  `approved`, in any letter case. Every other string denies it, and a boolean
+  beside it is ignored.
+- Without a `decision` string, the boolean `allow` decides, or `approved` when
+  there is no `allow`.
+- The id is the string `approval_id`, or `id` when there is no `approval_id`.
+- A status other than 2xx, a body that is not JSON, duplicate member names, and
+  a body with neither a `decision` string nor a boolean are endpoint errors.
+  `approval.fail_on_error` decides about the call.
+
 Approval response bodies are capped at 64 KiB while streaming; an oversized or
 unreadable response is handled through `approval.fail_on_error` rather than
 buffered without bound.
@@ -832,6 +843,25 @@ match), `approval_id`, `arguments_hashes`
   `decision`; a forwarding outcome leaves any decision to other surfaces,
   while the default enforce rejection records `decision = deny` as the
   rejection outcome.
+
+**Decision values**, from the weakest to the strongest:
+
+| `decision` | Meaning |
+| --- | --- |
+| `allow` | Policy let every call pass, without an approval. A call whose arguments were redacted counts as allowed; `redacted_tools` names it. |
+| `dry_run` | A tool with `action: dry_run` was forwarded, or global `mode: dry_run` observed `ambiguous_json`. |
+| `approved` | A call that needs approval was let through: the endpoint allowed it, a cached decision allowed it, or the endpoint could not be evaluated and `approval.fail_on_error` is `warn` or `allow`. |
+| `require_approval` | A call needs approval, and global `mode: dry_run` did not ask for it. |
+| `approval_denied` | A call that needs approval was blocked: the endpoint or a cached decision denied it, or no decision was reached (an endpoint error under `fail_on_error: reject`, or the 30s limit for the batch). |
+| `deny` | Policy refused a call or a tool definition, or `mode: enforce` refused a body that cannot be inspected. In global `mode: dry_run` the call was forwarded. |
+
+`approved` alone does not prove that the endpoint agreed. `approval_id` is
+present only when the endpoint answered for this call and sent an id; a cached
+decision and a call let through by `fail_on_error` have none. `warn` also logs a
+sampled warning, `allow` logs nothing. For `approval_denied` on a call that is not
+streamed, the client status shows the difference: `response.deny_status_code`
+when the endpoint or a cached decision denied the call, `502` when no decision
+was reached.
 
 **Bounded observation ledgers.** The comma-delimited cumulative fields —
 `tool_names`, `policy_ids`, `approval_id`, `arguments_hashes`, and
