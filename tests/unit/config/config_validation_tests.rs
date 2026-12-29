@@ -953,6 +953,7 @@ fn cp_admission_rejects_an_unknown_plugin_name() {
 
 #[test]
 fn serving_mode_quarantine_drops_only_unconstructible_optional_plugins() {
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
     // `database` mode may omit broken optional instrumentation for in-band
     // repair, but must retain broken fail-closed controls so shared validation
     // rejects the candidate rather than serving without them.
@@ -1002,6 +1003,7 @@ fn serving_mode_quarantine_drops_only_unconstructible_optional_plugins() {
 
 #[test]
 fn serving_mode_quarantine_keeps_rows_that_a_proxy_association_references() {
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
     // Every association must resolve, so removing the row a proxy lists would
     // make the rejecting contract refuse the snapshot the quarantine is meant
     // to save. The plugin cache omits the retained rows instead.
@@ -1066,6 +1068,7 @@ fn serving_mode_quarantine_keeps_rows_that_a_proxy_association_references() {
 
 #[test]
 fn serving_mode_quarantine_covers_schema_ref_plugins() {
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
     // A plugin with a `schema_ref` is constructed in the staged schema graph,
     // so a refusal there must reach the quarantine too. A reference that does
     // not resolve is a graph error and still rejects the snapshot.

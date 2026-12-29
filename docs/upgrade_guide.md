@@ -82,8 +82,9 @@ you change it.
 For manifests that do not pass the API server, search for `null` under `matches`, and
 run `kubectl apply --dry-run=server`, which rejects the other wrong types.
 
-**Operator action, before the upgrade:** list each value as an `Exact` match of its
-own, or move the match to its own route, so that the other matches stay served.
+**Operator action, before the upgrade:** give each value a `matches[]` entry of its
+own, with an `Exact` match, or move the match to its own route, so that the other
+matches stay served.
 Write other values in the type that Gateway API defines, or remove the field if you
 want the default.
 
