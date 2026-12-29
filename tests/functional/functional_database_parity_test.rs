@@ -175,6 +175,56 @@ async fn test_mysql_guarded_admission_scope() {
     assert_guarded_admission_scope("mysql", &url).await;
 }
 
+/// The cleanup deletes with a correlated subquery, so it must hold on each
+/// server. The SQLite cell is in `admin_db_api_specs_tests.rs`.
+async fn assert_group_plugin_cleanup(db_type: &str, url: &str) {
+    use ferrum_edge::config::db_loader::{DatabaseStore, DbPoolConfig};
+
+    let store = DatabaseStore::connect_with_pool_config(db_type, url, DbPoolConfig::default())
+        .await
+        .expect("connect store");
+    crate::common::proxy_group_cleanup::assert_only_detached_group_plugins_are_deleted(&store)
+        .await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_postgres_group_plugin_cleanup() {
+    ensure_shared_sql_containers_resumed();
+    let Some(url) = postgres_test_url() else {
+        return;
+    };
+    let host_port = host_port_from_db_url(&url);
+    if !continue_if_backend_available(
+        "postgres",
+        tcp_endpoint_reachable(&host_port).await,
+        &format!("not reachable at {host_port}"),
+    ) {
+        return;
+    }
+    let (url, _isolated_db) = provision_isolated_sql_database(&url);
+    assert_group_plugin_cleanup("postgres", &url).await;
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mysql_group_plugin_cleanup() {
+    ensure_shared_sql_containers_resumed();
+    let Some(url) = mysql_test_url() else {
+        return;
+    };
+    let host_port = host_port_from_db_url(&url);
+    if !continue_if_backend_available(
+        "mysql",
+        tcp_endpoint_reachable(&host_port).await,
+        &format!("not reachable at {host_port}"),
+    ) {
+        return;
+    }
+    let (url, _isolated_db) = provision_isolated_sql_database(&url);
+    assert_group_plugin_cleanup("mysql", &url).await;
+}
+
 struct DockerUnpauseGuard {
     container: String,
 }

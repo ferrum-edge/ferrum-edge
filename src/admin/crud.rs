@@ -2324,9 +2324,13 @@ pub(crate) fn overlay_resources_by_id<'a, T: Clone + 'a>(
     }
 }
 
-/// Validate the exact graph produced by deleting a Proxy, including the
-/// proxy-scoped plugin FK cascade and orphaned proxy-group cleanup performed by
-/// both direct Proxy deletion and API-spec cascade deletion.
+/// Validate the graph produced by deleting a Proxy, including the proxy-scoped
+/// plugin FK cascade and orphaned proxy-group cleanup performed by both direct
+/// Proxy deletion and API-spec cascade deletion.
+///
+/// Every proxy-group config without a remaining association is left out, also
+/// one that no proxy has listed yet. The store keeps such a config, but it
+/// applies to no proxy.
 pub(crate) async fn validate_plugin_graph_proxy_deletion_candidate(
     db: &dyn DatabaseBackend,
     state: &AdminState,

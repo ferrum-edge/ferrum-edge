@@ -2430,6 +2430,52 @@ async fn test_mongodb_replica_set_store_guarded_admission_scope() {
     assert_guarded_admission_scope(&url, Some(&replica_set)).await;
 }
 
+async fn assert_group_plugin_cleanup(url: &str, replica_set: Option<&str>) {
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    crate::common::proxy_group_cleanup::assert_only_detached_group_plugins_are_deleted(&store)
+        .await;
+    observer.drop().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_standalone_store_group_plugin_cleanup() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    assert_group_plugin_cleanup(&url, None).await;
+}
+
+/// Skipped without `FERRUM_TEST_MONGO_REPLICA_SET`.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_replica_set_store_group_plugin_cleanup() {
+    let Ok(replica_set) = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET") else {
+        println!("SKIP: FERRUM_TEST_MONGO_REPLICA_SET not set — no replica set available");
+        return;
+    };
+    let url = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET_URL")
+        .or_else(|_| std::env::var("FERRUM_TEST_MONGO_URL"))
+        .unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb-replica-set",
+        mongodb_is_available(&url).await,
+        &format!(
+            "declared but not available at {}",
+            host_port_from_db_url(&url)
+        ),
+    ) {
+        return;
+    }
+    assert_group_plugin_cleanup(&url, Some(&replica_set)).await;
+}
+
 /// Standalone `MongoStore`: the pre-mutation check refuses on its own.
 #[tokio::test]
 #[ignore]

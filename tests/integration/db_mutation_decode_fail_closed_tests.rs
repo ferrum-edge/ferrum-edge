@@ -270,9 +270,9 @@ async fn delete_proxy_rolls_back_when_orphaned_proxy_group_metadata_fails_to_dec
     insert_proxy(&store, "proxy-1", &ts).await;
     seed_change(&store, "proxy", "proxy-1", "upsert", &ts).await;
 
-    // Pre-existing orphaned proxy_group plugin whose id cannot decode as String.
-    // Parent proxy deletion invokes cleanup and must fail closed rather than
-    // silently retaining the orphan while reporting success (issue #3221).
+    // Associated proxy_group plugin whose id cannot decode as String. Deleting
+    // its only proxy makes it an orphan, so the deletion must fail closed rather
+    // than silently retain the orphan while reporting success (issue #3221).
     let mut conn = store.pool().acquire().await.unwrap();
     sqlx::query("PRAGMA foreign_keys = OFF")
         .execute(&mut *conn)
@@ -289,6 +289,13 @@ async fn delete_proxy_rolls_back_when_orphaned_proxy_group_metadata_fails_to_dec
     .execute(&mut *conn)
     .await
     .expect("injecting undecodable orphan plugin id must succeed");
+    sqlx::query(
+        "INSERT INTO proxy_plugins (namespace, proxy_id, plugin_config_id) \
+         VALUES ('ferrum', 'proxy-1', X'FF')",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("associating the undecodable plugin id must succeed");
     drop(conn);
 
     let changes_before = change_log_snapshot(&store).await;
