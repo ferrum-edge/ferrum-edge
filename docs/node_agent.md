@@ -12,7 +12,7 @@ For the security posture of this mode (required Linux capabilities, mounts, secc
 |---|---|---|
 | Proxy mode | `FERRUM_NODE_AGENT_PROXY_MODE=local_pod` | Selects the capture topology. `local_pod` redirects to the co-located pod proxy. `node_waypoint` drives the sidecarless node-waypoint datapath: per-pod dual-family in-netns capture listeners, the GAP-2M socket-cookie bridge, the pod registry, and the direct-inbound pod-veth guard (see below). The remote `node-waypoint-ebpf-live` workflow gates IPv4 and IPv6 capture, secured node-to-node transport, SPIRE-backed identity, direct Pod-IP bypass checks, source workload IPv4 reuse, HBONE negative authentication probes, and SPIRE/NodeWaypoint restart recovery. |
 | Admin listener | `FERRUM_NODE_AGENT_ADMIN_ENABLED=false` | Opts in to the read-only admin listeners for node-agent metrics/health. When enabled, `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` control plaintext and TLS listeners independently (port `0` disables that transport only). HTTPS uses the shared `FERRUM_ADMIN_TLS_*` contract and fails closed on explicit TLS intent without server cert/key. The listener defaults to loopback unless `FERRUM_ADMIN_BIND_ADDRESS` or `FERRUM_ADMIN_ALLOWED_CIDRS` is set. `/live` is always unauthenticated/minimal; unauthenticated `/health` returns only `status`/`ready`; `/metrics` requires admin JWT, metrics bearer token, or metrics CIDR. |
-| Outbound capture port | `15001` | The port written into the BPF capture config map and used by cgroup connect hooks when rewriting outbound sockets. The cgroup bind hooks refuse a TCP `bind()` to it from an enrolled pod's own processes, so only the proxy can listen there (see [The outbound capture port belongs to the proxy](mesh.md#node-waypoint)). |
+| Outbound capture port | `15001`, from the port of `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` | The port written into the BPF capture config map and used by cgroup connect hooks when rewriting outbound sockets. The proxy that receives the connections must have the same port, and port `0` turns outbound capture off. In NodeWaypoint mode the Helm chart copies the variable from `ambient.env` to the node-agent, unless `nodeAgent.env` sets it, or the port is `0` while `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED` is on: the UDP/DTLS listeners need the pod registry, which the node-agent publishes only with outbound capture on. It does not copy an external source (`_FILE`, `_VAULT`, `_AWS`, `_AZURE`, `_GCP`): set the same one in `nodeAgent.env`. In `local_pod` mode set it in `nodeAgent.env` if the proxy in the pod does not listen on `15001`. The cgroup bind hooks refuse a TCP `bind()` to it from an enrolled pod's own processes, so only the proxy can listen there (see [The outbound capture port belongs to the proxy](mesh.md#node-waypoint)). |
 | HBONE redirect port | `FERRUM_NODE_AGENT_HBONE_REDIRECT_PORT=15008` | The HBONE listener/redirect port carried in the same BPF config map for sidecarless topologies. Must match the mesh proxy HBONE listener (`15008` today). Node-agent startup automatically adds this port to outbound capture exclusions. |
 | Unix socket | `/run/ferrum/node-agent.sock` | Reserved path for future node-agent/proxy coordination. It is contract metadata only; nothing listens here. (The optional CNI plugin uses its own socket, `FERRUM_NODE_AGENT_CNI_SOCKET_PATH` — see [CNI plugin install](#cni-plugin-install-optional).) |
 | BPF config map | `FERRUM_CAPTURE_CONFIG` | Singleton map keyed by `0`, containing outbound capture and HBONE redirect ports plus the NodeWaypoint inbound relay socket mark trusted by the pod-veth tc guard. |
@@ -98,7 +98,7 @@ What this does **not** cover:
 
 The node-agent watches pods on the local node via kube-rs (`spec.nodeName={node_name}` field selector) and reacts to three Kubernetes event flavors. `Event::Apply` from the watcher conflates "added" and "modified", so the same code path handles initial enrollment and mid-life updates.
 
-Watcher-loop exit is classified deliberately: an operator-requested shutdown still runs BPF/CNI cleanup and returns success (process exit 0). If the Kubernetes pod-watcher stream ends unexpectedly, the same cleanup path runs, then the mode returns an error so `main` exits nonzero and supervisors that restart only failed processes relaunch the agent. Transient watcher *errors* are logged and retried by kube-rs; they do not exit the loop. The tie-break is deterministic rather than whichever branch the runtime happens to poll first: an operator shutdown observed at any point up to and including the poll that reports end-of-stream classifies as shutdown (exit 0), so a SIGTERM racing a closing watcher never produces a spurious failure exit. Both exits drop `/health` readiness, signal the shutdown watch (so the CNI listener task cannot outlive the loop), detach BPF state exactly once, then join the listener. A CNI listener that stops serving outside shutdown (a socket parent, lock, stale-socket, bind, chmod or publication failure) is fatal the same way: with the chained conflist installed every pod creation on the node fails while no listener serves the socket, so the agent runs the same cleanup and exits nonzero for a restart instead of staying up and Ready. The one exception to the cleanup is a published socket that another generation replaced: that owner is live, so the agent exits without detaching capture state or retracting the UDP registry proof. The iptables fallback treats its passthrough listener the same way.
+Watcher-loop exit is classified deliberately: an operator-requested shutdown still runs BPF/CNI cleanup and returns success (process exit 0). If the Kubernetes pod-watcher stream ends unexpectedly, the same cleanup path runs, then the mode returns an error so `main` exits nonzero and supervisors that restart only failed processes relaunch the agent. Transient watcher *errors* are logged and retried by kube-rs; they do not exit the loop. The tie-break is deterministic rather than whichever branch the runtime happens to poll first: an operator shutdown observed at any point up to and including the poll that reports end-of-stream classifies as shutdown (exit 0), so a SIGTERM racing a closing watcher never produces a spurious failure exit. Both exits drop `/health` readiness, signal the shutdown watch (so the CNI listener task cannot outlive the loop), detach BPF state exactly once, then join the listener. A CNI listener that stops serving outside shutdown (a socket parent, lock, stale-socket, bind, chmod or publication failure) is fatal the same way: with the chained conflist installed every pod creation on the node fails while no listener serves the socket, so the agent runs the same cleanup and exits nonzero for a restart instead of staying up and Ready. The one exception to the cleanup is a published socket that another generation replaced: that owner is live, so the agent exits without detaching capture state or retracting the UDP registry proof.
 
 | Event | Source trigger | Node-agent action |
 |---|---|---|
@@ -142,7 +142,7 @@ When node-agent mode starts its admin listener, `/metrics` includes:
 | Metric | Meaning |
 |---|---|
 | `ferrum_node_agent_pods_enrolled_total` | Pods successfully enrolled for capture. |
-| `ferrum_node_agent_pods_unenrolled_total` | Pods unenrolled due to deletion, label changes, or shutdown. |
+| `ferrum_node_agent_pods_unenrolled_total` | Pods unenrolled, for example after deletion or a label change, also when a detach step failed. A node-agent shutdown keeps the pods captured and does not count them; see [Enforcement while the node-agent is not running](#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x). |
 | `ferrum_node_agent_attach_errors_total` | BPF attachment or map update failures. |
 | `ferrum_node_agent_pod_annotation_updates_applied_total` | Mid-life `includeOutboundPorts` annotation changes successfully re-applied to the BPF map (excludes initial enrollment, excludes diff-skipped Modified events). |
 | `ferrum_node_agent_pod_annotation_updates_failed_total` | Mid-life `includeOutboundPorts` annotation changes that failed to re-apply (annotation parse error or BPF map write error). The pod retains its previous policy. Cgroup-id-unavailable retries (Pod object reached the watcher before kubelet finished creating the cgroup) are not counted here — they are retried on the next Apply event. |
@@ -774,16 +774,16 @@ trusted relay mark or follows the UDP/extension-header fail-closed behavior.
 ### Ambient UDP upgrade notes
 
 Ambient topology keeps the per-pod registry and stale-rule cleanup lifecycle
-active even when UDP capture is disabled. Consequently, an Ambient node without
-eBPF support refuses node-agent startup instead of entering the host
-iptables fallback: that fallback cannot publish the registry, so proceeding
-would strand fail-closed pod-netns guards. Existing Ambient fleets relying on
-the fallback must move workloads to eBPF-capable nodes before upgrading.
+active even when UDP capture is disabled. Only the eBPF pod watcher publishes
+the registry, so on an Ambient node without eBPF support proceeding would strand
+fail-closed pod-netns guards. The node-agent refuses to start there, as it does
+in every topology ([Kernel Fallback](#kernel-fallback)). Existing Ambient fleets
+with such nodes must move workloads to eBPF-capable nodes before upgrading.
 
 The Helm chart provisions every `ambient` deployment with an enabled node-agent
 for this lifecycle, including when UDP capture is currently off and even when
 `nodeAgent.captureMode=iptables`. Both DaemonSets receive the shared registry and
-`FERRUM_MESH_TOPOLOGY=ambient`, so an iptables fallback reaches the node-agent's
+`FERRUM_MESH_TOPOLOGY=ambient`, so a node-agent without eBPF capture reaches its
 fail-closed startup check instead of silently bypassing cleanup. In the supported
 eBPF configuration the node-agent keeps the distroless `-ebpf` image, while the
 ambient proxy is rendered with the tools-capable `-ebpf-tools` image, shares the
@@ -1885,6 +1885,8 @@ order ahead of it (verified only by the rule-shape unit tests). The attach point
 remains operator-supplied; the node-agent proves that exact set or withholds
 readiness, but deliberately does not auto-select or rewrite it.
 
+#### Trusted node source address
+
 Because the relay dials backend pods from a node-local source address, at least
 one trusted node source IP (`FERRUM_NODE_AGENT_NODE_IP` /
 `FERRUM_NODE_AGENT_NODE_IPS`, surfaced as `FERRUM_NODE_IPS` / `FERRUM_NODE_IPS6`)
@@ -2016,7 +2018,7 @@ When ambient NodeWaypoint and the node agent run on the same host-network nodes,
 
 The node-agent's default enrollment path is the kube-rs pod watcher: it polls the Kubernetes API for pods scheduled to its node and reconciles BPF attachment from the resulting label/annotation snapshots. That works but races kubelet — a freshly-scheduled pod may complete its CNI sandbox setup, attach a network namespace, and start sending traffic *before* the watcher has seen the `Apply` event. During that window outbound traffic is not yet routed through Ferrum's eBPF redirect.
 
-The optional CNI-style install closes that window. A small `ferrum-cni` binary, dropped into the host's `/opt/cni/bin/` directory and chained behind the cluster's primary CNI (Calico, Cilium, etc.), forwards each ADD/DEL/CHECK/STATUS/GC invocation from kubelet to the long-lived node-agent over a Unix domain socket. On ADD, the node-agent fetches the pod from the Kubernetes API by namespace/name so it can evaluate labels and annotations immediately; the kube-rs watcher still runs afterward as the source of truth for reconciliation. On STATUS (CNI 1.1.0), the eBPF path probes whether Ferrum can service ADD (node-agent socket reachable, initial pod sync complete, and a live Kubernetes API readiness probe). On GC (CNI 1.1.0), the runtime supplies the still-valid `(containerID, ifname)` attachment set and the node-agent removes only Ferrum-owned CNI attachments absent from that set. The explicit node-global iptables fallback exception is described below.
+The optional CNI-style install closes that window. A small `ferrum-cni` binary, dropped into the host's `/opt/cni/bin/` directory and chained behind the cluster's primary CNI (Calico, Cilium, etc.), forwards each ADD/DEL/CHECK/STATUS/GC invocation from kubelet to the long-lived node-agent over a Unix domain socket. On ADD, the node-agent fetches the pod from the Kubernetes API by namespace/name so it can evaluate labels and annotations immediately; the kube-rs watcher still runs afterward as the source of truth for reconciliation. On STATUS (CNI 1.1.0), the eBPF path probes whether Ferrum can service ADD (node-agent socket reachable, initial pod sync complete, and a live Kubernetes API readiness probe). On GC (CNI 1.1.0), the runtime supplies the still-valid `(containerID, ifname)` attachment set and the node-agent removes only Ferrum-owned CNI attachments absent from that set. A node without eBPF support refuses node-agent startup, so ADD fails closed there; see "Kernel fallback" under [CNI 1.1 GC semantics](#cni-11-gc-semantics).
 
 ### Architecture
 

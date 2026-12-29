@@ -91,6 +91,20 @@ All but `bind_failed` are logged as `Not opening a stream listener for this rout
 
 **Suggested alert:** `ferrum_mesh_stream_listeners_unopened{reason!="workload_port"} > 0` for 10m.
 
+### NodeWaypoint asserted source identities
+
+`ferrum_mesh_node_waypoint_asserted_identity_total` counts the source-identity decisions on requests that reach a NodeWaypoint over HBONE. `result="accepted"` always has `reason="honored"`. A rejected assertion is judged on the peer's own identity or denied, as [Trusted HBONE Assertors](mesh.md#trusted-hbone-assertors) describes.
+
+| `reason` with `result="rejected"` | Meaning |
+|----------|---------|
+| `untrusted_assertor` | The peer matches no trusted assertor entry. |
+| `trust_domain_mismatch` | The asserted identity is in a trust domain that is neither the peer's nor an alias of it. |
+| `assertion_out_of_scope` | The peer is a trusted assertor, but not for the asserted identity. |
+| `unauthenticated_hbone` | The request had a `baggage` header, whatever its content, but no authenticated HBONE peer. |
+| `malformed`, `stale_or_unknown` | Reserved. Always `0`; do not alert on them. |
+
+For `untrusted_assertor` and `assertion_out_of_scope`, check that the waypoint's control-plane scope (`FERRUM_CP_NAMESPACES`) and bearer `ns` claim cover the source pod's namespace. `GET /mesh/policy-denies/recent` lists the recent denials.
+
 ### Admin audit delivery
 
 | Family | Type | Labels | Guidance |

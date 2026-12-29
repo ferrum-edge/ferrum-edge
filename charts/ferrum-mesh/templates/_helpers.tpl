@@ -67,6 +67,40 @@ Input: dict "env" <ambient.env> "name" <env var> "default" <default address>.
 {{- end -}}
 {{- end -}}
 
+{{/*
+Renders "true" when a component env map names an external source for one
+variable (the binary resolves <NAME>_FILE, _VAULT, _AWS, _AZURE and _GCP at
+startup, src/secrets/registry.rs), else nothing. The chart cannot see such a
+value, and a plain value next to it makes the binary refuse to start. The
+binary ignores an empty source, so it does not count here either.
+Input: dict "env" <component env> "name" <env var>.
+*/}}
+{{- define "ferrum-mesh.envHasExternalSource" -}}
+{{- $env := .env -}}
+{{- $name := .name -}}
+{{- $found := false -}}
+{{- range $suffix := list "_FILE" "_VAULT" "_AWS" "_AZURE" "_GCP" -}}
+{{- $key := printf "%s%s" $name $suffix -}}
+{{- if and (hasKey $env $key) (ne (toString (index $env $key)) "") -}}
+{{- $found = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $found -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Renders "true" when ambient.env turns the outbound listener off (port 0) while
+the NodeWaypoint UDP/DTLS listeners are on, else nothing. Those listeners need
+the pod registry, which a NodeWaypoint node-agent publishes only with outbound
+capture on, so the chart does not pass port 0 to the node-agent then.
+Input: ambient.env of a NodeWaypoint install.
+*/}}
+{{- define "ferrum-mesh.udpListenersWithOutboundPortZero" -}}
+{{- $udp := lower (trim (toString (index . "FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED"))) -}}
+{{- $port := include "ferrum-mesh.ambientListenPort" (dict "env" . "name" "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" "default" "127.0.0.1:15001") -}}
+{{- if and (has $udp (list "true" "1")) (eq $port "") -}}true{{- end -}}
+{{- end -}}
+
 {{/* The injector's capture mode comes from its own env, not Ambient's mode. */}}
 {{- define "ferrum-mesh.injectorSidecarImage" -}}
 {{- $env := .Values.injector.env | default dict -}}

@@ -486,7 +486,7 @@ impl NodeAgentConfig {
         let mut capture_config = CaptureConfig::from_env()?;
         // The node-agent DaemonSet runs `hostNetwork: true` (host netns), so the
         // UDP TPROXY `addrtype --dst-type LOCAL` direction split (valid only in a
-        // pod netns) is suppressed for the iptables fallback — see
+        // pod netns) is suppressed for it — see
         // `CaptureConfig::host_netns` and `udp_tproxy_commands_for_family`.
         //
         // The node-agent itself never emits UDP rules: it has no UDP listener, and
@@ -1345,18 +1345,15 @@ pub async fn run(
     let cni_config = CniListenerConfig::from_env_config(&env_config);
 
     // Fail closed when Ambient UDP capture needs the per-pod registry but the
-    // node would take the iptables `handle_fallback()` path (#2013). The
-    // `NetnsUdpCaptureManager` producer and disabled `NetnsUdpCleanupManager`
-    // on the mesh proxy poll the per-pod
+    // node cannot run eBPF capture (#2013). The `NetnsUdpCaptureManager` producer
+    // and disabled `NetnsUdpCleanupManager` on the mesh proxy poll the per-pod
     // registry (`node_waypoint_pod_registry_dir`) as its ONLY source of enrolled
     // pods, and that registry is populated exclusively by the eBPF-backed pod
     // watcher (`run_with_backend` → `handle_kube_pod_applied` → `publish_pod_
-    // registry`). `handle_fallback()` only applies host-netns iptables and never
-    // runs the pod watcher, so it would leave the producer polling an empty
-    // directory while enabled capture bypasses authz or disabled cleanup strands
-    // stale fail-closed guards. Host-netns iptables also cannot install pod-netns UDP TPROXY
-    // rules at all (the `addrtype --dst-type LOCAL` direction split is
-    // pod-netns-only; see `handle_fallback`). Refuse startup with an
+    // registry`). Without it the producer would poll an empty directory while
+    // enabled capture bypasses authz or disabled cleanup strands stale
+    // fail-closed guards. `handle_fallback()` refuses startup too, but knows
+    // nothing about the Ambient UDP lifecycle. Refuse startup with an
     // actionable error rather than silently break either lifecycle phase,
     // mirroring `create_backend`'s refusal to no-op when eBPF is unavailable.
     if ambient_udp_registry_requires_ebpf(
@@ -1373,15 +1370,14 @@ pub async fn run(
             }
         }
         anyhow::bail!(
-            "Ambient UDP lifecycle cleanup requires the per-pod registry, but this node \
-             cannot run eBPF capture (kernel_release={}, cgroup_v2={}, bpf_fs={}, reason={}), so the \
-             node-agent would fall back to host-netns iptables — which never runs the pod watcher \
-             that publishes the per-pod registry the mesh proxy's UDP capture producer polls, and \
-             cannot install pod-netns UDP TPROXY rules from the host netns. Continuing would leave \
-             pod UDP egress uncaptured and unauthorized (fail-open). Remediation: upgrade this node \
-             to kernel >= 5.7 with cgroup v2 + bpffs mounted (use the -ebpf image variant), or \
-             disable the Ambient topology on this node. FERRUM_NODE_AGENT_FALLBACK_MODE=iptables \
-             does not support the Ambient UDP producer or its disabled stale-rule cleanup.",
+            "Ambient UDP capture and its cleanup require the per-pod registry, but this node \
+             cannot run eBPF capture (kernel_release={}, cgroup_v2={}, bpf_fs={}, reason={}), and \
+             only the eBPF pod watcher publishes that registry. Without it, enabled UDP capture \
+             would leave pod UDP uncaptured and unauthorized, and disabled UDP capture would leave \
+             stale fail-closed guards in place. Remediation: upgrade this node to kernel >= 5.7 \
+             with cgroup v2 + bpffs mounted (use the -ebpf image variant), and keep workloads that \
+             require capture off it until then. FERRUM_NODE_AGENT_FALLBACK_MODE=iptables does not \
+             help.",
             probe.kernel_release,
             probe.cgroup_v2_available,
             probe.bpf_fs_available,
@@ -1425,15 +1421,16 @@ pub async fn run(
 /// pod watcher that populates it?
 ///
 /// Returns `true` when ALL hold:
-/// - `supports_ebpf` is `false` (the node would take the `handle_fallback()`
-///   iptables path, which never runs the pod watcher / `publish_pod_registry`),
+/// - `supports_ebpf` is `false` (the pod watcher and `publish_pod_registry`
+///   never run),
 /// - `ambient_topology` is `true` (the registry is needed for the Ambient UDP
 ///   producer or disabled stale-rule cleanup), and
 /// - `registry_dir_configured` is `true` (a registry directory is actually set,
 ///   so either the producer or disabled cleanup manager has somewhere to poll).
 ///
 /// When `true`, the node-agent must fail startup rather than silently run in a
-/// state where pod UDP egress bypasses capture/authz (fail-open, #2013). This is
+/// state where pod UDP egress bypasses capture/authz (enabled capture, fail-open,
+/// #2013) or stale fail-closed guards stay in place (disabled capture). This is
 /// split out as a pure function so the fail-closed decision is unit-testable
 /// without the Linux-gated capture path.
 fn ambient_udp_registry_requires_ebpf(
@@ -10266,19 +10263,17 @@ fn ip6tables_best_effort_wrapped_command_for_table(cmd: &str, table: &str) -> St
     crate::capture::ip6tables_probe_guard(cmd, table)
 }
 
-/// Execute a list of shell commands (iptables/ip6tables setup or cleanup)
-/// sequentially.
+/// Execute a list of shell commands (iptables/ip6tables cleanup) sequentially.
 ///
 /// Each command is run via `sh -c` so that shell operators (`||`, `2>/dev/null`)
-/// are interpreted correctly. Execution stops on the first command failure so
-/// setup never reports success after a partially applied ruleset. Cleanup
-/// commands include their own best-effort `|| true` guards where continuing
+/// are interpreted correctly. Execution stops on the first command failure.
+/// Commands include their own best-effort `|| true` guards where continuing
 /// after an absent chain is safe.
 ///
-/// Only invoked from `handle_fallback`, which is reached only on `node_agent`
-/// mode after kernel-probe failure with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`.
-/// The commands are the fixed, exact deletions from [`cleanup_commands_for_plan`]
-/// and [`udp_pre_setup_teardown_commands`]; no operator input reaches them.
+/// Only invoked through [`remove_stale_fallback_host_rules`], which `run` calls
+/// at startup with `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`. The commands are
+/// the fixed, exact deletions from [`cleanup_commands_for_plan`] and
+/// [`udp_pre_setup_teardown_commands`]; no operator input reaches them.
 async fn execute_iptables_commands(
     commands: &[String],
     phase: &'static str,
@@ -11762,12 +11757,11 @@ mod tests {
     #[test]
     fn ambient_udp_registry_requires_ebpf_fails_closed_on_iptables_fallback() {
         // Ambient UDP lifecycle + a configured registry + a node that
-        // cannot run eBPF (would take the iptables `handle_fallback()` path) must
-        // refuse startup: `handle_fallback()` never runs the pod watcher that
+        // cannot run eBPF must refuse startup: without the pod watcher nothing
         // populates the registry, so producer startup or disabled stale-rule
         // cleanup would poll an empty directory (#2013). The predicate has no
         // UDP-enabled input: disabled capture still runs the registry-dependent
-        // stale-rule cleanup, so fallback refuses in both cases.
+        // stale-rule cleanup, so the agent refuses in both cases.
         assert!(
             ambient_udp_registry_requires_ebpf(false, true, true),
             "no eBPF + configured Ambient lifecycle registry must fail closed"
@@ -11780,9 +11774,8 @@ mod tests {
             "eBPF-capable node publishes the registry; must not refuse"
         );
 
-        // NodeWaypoint also has a registry-backed in-netns path, but its
-        // established iptables fallback remains valid when Ambient lifecycle
-        // cleanup is not selected.
+        // NodeWaypoint also has a registry-backed in-netns path, but without the
+        // Ambient lifecycle the general refusal in `handle_fallback()` covers it.
         assert!(!ambient_udp_registry_requires_ebpf(false, false, true));
 
         // Without a configured registry directory there is nothing for the

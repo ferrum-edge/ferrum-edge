@@ -2,7 +2,7 @@
 //! workloads into the node's local transparent inbound **capture** listener.
 //!
 //! This is the eBPF-owned replacement for the node-global `nat PREROUTING -j
-//! REDIRECT` rule that the iptables fallback installs. Where that rule rewrites
+//! REDIRECT` rule that the iptables fallback used to install. Where that rule rewrites
 //! the destination of *every* TCP packet traversing the node, this program acts
 //! only on a packet whose destination is an **enrolled** pod IP that has
 //! explicitly opted in (`POD_CAPTURE_FLAG_INBOUND_REDIRECT`) on a **declared**

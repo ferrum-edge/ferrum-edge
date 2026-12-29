@@ -173,9 +173,9 @@
 {{- $ambientUdpCaptureEnabled = has (lower (trim (toString (index $ambientEnv "FERRUM_MESH_CAPTURE_UDP_ENABLED")))) (list "true" "1") -}}
 {{- end -}}
 {{- /* Keep this lifecycle predicate in lock-step with ambient-daemonset.yaml.
-       Render the registry and topology even for captureMode=iptables so the
-       node-agent reaches its Rust fail-closed gate instead of silently starting
-       a fallback that cannot publish the pod registry. */ -}}
+       It covers every captureMode: the topology makes the node-agent publish the
+       registry, and on a node without eBPF support makes it refuse to start with
+       the error for the Ambient UDP lifecycle instead of the general one. */ -}}
 {{- $ambientUdpLifecycle := and .Values.ambient.enabled (eq $ambientTopology "ambient") .Values.nodeAgent.enabled -}}
 {{- $ambientUdpProducer := and $ambientUdpLifecycle $ambientUdpCaptureEnabled -}}
 {{- $nodeAgentPublishesRegistry := or $nodeWaypointRegistryEnabled $ambientUdpLifecycle -}}
@@ -216,6 +216,8 @@
   "FERRUM_NODE_AGENT_CNI_ENABLED"
   "FERRUM_NODE_AGENT_CNI_SOCKET_PATH"
 -}}
+{{- $nodeAgentEnv := default dict .Values.nodeAgent.env -}}
+{{- $nodeAgentSetsOutboundAddr := or (hasKey $nodeAgentEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR") (include "ferrum-mesh.envHasExternalSource" (dict "env" $nodeAgentEnv "name" "FERRUM_MESH_OUTBOUND_LISTEN_ADDR")) -}}
 {{- range $name, $_ := .Values.nodeAgent.env }}
 {{- if has $name $nodeAgentManagedEnv -}}
 {{- fail (printf "nodeAgent.env.%s is chart-managed; set the corresponding nodeAgent value instead of overriding the rendered environment" $name) -}}
@@ -483,6 +485,21 @@ spec:
               value: {{ .Values.nodeAgent.capture.excludeCidrs | quote }}
             - name: FERRUM_MESH_CAPTURE_EXCLUDE_PORTS
               value: {{ .Values.nodeAgent.capture.excludePorts | quote }}
+            {{- /* The connect hooks redirect captured connections to the port of
+                   this address, and the NodeWaypoint proxy opens its in-pod
+                   listeners on the same port, so both containers get the
+                   ambient.env value, except port 0 while the NodeWaypoint
+                   UDP/DTLS listeners are on (see the helper). A nodeAgent.env
+                   entry wins, whether plain or from an external source.
+                   NOTES.txt warns about that exception, about a plain
+                   nodeAgent.env address that the chart cannot check, and when
+                   it sees two different nonzero ports. In local_pod mode the
+                   listener belongs to the proxy in the pod, not to the ambient
+                   DaemonSet, so the value is not copied there. */}}
+            {{- if and $nodeWaypointRegistryEnabled (hasKey $ambientEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR") (not $nodeAgentSetsOutboundAddr) (not (include "ferrum-mesh.udpListenersWithOutboundPortZero" $ambientEnv)) }}
+            - name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR
+              value: {{ index $ambientEnv "FERRUM_MESH_OUTBOUND_LISTEN_ADDR" | quote }}
+            {{- end }}
             - name: FERRUM_NODE_AGENT_FALLBACK_MODE
               value: {{ .Values.nodeAgent.fallbackMode | quote }}
             - name: FERRUM_NODE_AGENT_CGROUP_ROOT

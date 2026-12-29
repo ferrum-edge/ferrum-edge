@@ -397,6 +397,16 @@ ambient:
   # FERRUM_MESH_HBONE_LISTEN_ADDR, default 0.0.0.0:15008). The container ports
   # `outbound`, `inbound` and `hbone` are derived from those addresses (a port
   # of 0 disables the listener and omits its container port).
+  # With nodeAgent.proxyMode=node_waypoint the chart also passes the outbound
+  # address to the node-agent, whose connect hooks redirect to its port (0 turns
+  # outbound capture off), unless nodeAgent.env sets the variable. Port 0 is not
+  # passed while ambient.env.FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED is
+  # on, because the UDP/DTLS listeners need outbound capture in the node-agent.
+  # The chart does not copy an external source
+  # (FERRUM_MESH_OUTBOUND_LISTEN_ADDR_FILE, _VAULT, ...): set the same one in
+  # nodeAgent.env. In local_pod mode the hooks redirect to the proxy inside each
+  # pod: if that proxy does not listen on 15001, set the same address in
+  # nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR.
   captureMode: iptables
   # Privileged one-shot preflight for the SETTLED host-netns UDP placement
   # (issue #3809). The installed placement ConfigMap is release desired state
@@ -994,8 +1004,8 @@ nodeAgent:
     # and never setns()s into a pod network namespace.
     dropCapSysAdmin: true
     # Pod-wide seccomp profile. RuntimeDefault is the containerd default
-    # and permits every syscall the agent needs (bpf, setsockopt, sh -c
-    # iptables fallback, etc.). Override with type: Localhost and
+    # and permits every syscall the agent needs (bpf, setsockopt, execve of
+    # `ip` for the ingress redirect, etc.). Override with type: Localhost and
     # localhostProfile: <path> to load a custom tightened profile (see
     # docs/node_agent_security.md for a template). The whole map is
     # passed through verbatim, so any other fields the Kubernetes API

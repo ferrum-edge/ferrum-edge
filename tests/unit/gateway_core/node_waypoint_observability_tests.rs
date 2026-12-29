@@ -55,6 +55,37 @@ fn reason_enums_expose_stable_label_strings() {
     );
 }
 
+/// An alert is written from the documented set, so each exported reason must be
+/// in the ADR contract and in the metric reference.
+#[test]
+fn asserted_identity_reject_reasons_are_documented() {
+    let adr = include_str!("../../../docs/plans/node_waypoint_transport_adr.md");
+    let reference = include_str!("../../../docs/prometheus_metrics.md");
+    let adr_row = adr
+        .lines()
+        .find(|line| line.starts_with("| Asserted source identity accepted/rejected |"))
+        .expect("ADR contract row");
+    let section = reference
+        .split_once("### NodeWaypoint asserted source identities")
+        .and_then(|(_, rest)| rest.split_once("\n### "))
+        .map(|(section, _)| section)
+        .expect("metric reference section");
+
+    for reason in [
+        NodeWaypointAssertedIdentityRejectReason::UntrustedAssertor,
+        NodeWaypointAssertedIdentityRejectReason::AssertionOutOfScope,
+        NodeWaypointAssertedIdentityRejectReason::TrustDomainMismatch,
+        NodeWaypointAssertedIdentityRejectReason::UnauthenticatedHbone,
+        NodeWaypointAssertedIdentityRejectReason::Malformed,
+        NodeWaypointAssertedIdentityRejectReason::StaleOrUnknown,
+    ] {
+        let value = format!("`{}`", reason.as_str());
+        assert!(adr_row.contains(&value), "ADR row misses {value}");
+        assert!(section.contains(&value), "metric reference misses {value}");
+    }
+    assert!(adr_row.contains("`malformed` and `stale_or_unknown` are reserved"));
+}
+
 #[test]
 fn disabled_producers_do_not_increment() {
     let _guard = observability_test_guard();

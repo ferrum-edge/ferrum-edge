@@ -377,7 +377,7 @@ At accept time the proxy reads the Linux `SO_COOKIE` value and looks up the corr
 
 **The outbound capture port belongs to the proxy.** With eBPF capture, in every proxy mode, the node-agent also attaches `bind4` and `bind6` hooks to each enrolled pod, before the connect hooks. A process of the pod that binds a TCP socket to the outbound capture port, on any address, gets `EPERM`. Other ports, port `0` and UDP sockets are unaffected. The node proxy passes because the kernel looks at the cgroup a socket was created in, which for its in-pod listeners is the proxy's own. A proxy that runs inside the pod passes by its UID (`FERRUM_MESH_PROXY_UID`, default `1337`), so do not run an application container as that UID. The hooks stay in place while the node-agent restarts, and are not attached when outbound capture is off (port `0`).
 
-- **Move an application off the port.** An application in an enrolled pod cannot listen on `15001`. Move the application, or move capture with the port of `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` on both the node-agent and the proxy.
+- **Move an application off the port.** An application in an enrolled pod cannot listen on `15001`. Move the application, or move capture with the port of `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` on both the node-agent and the proxy. In NodeWaypoint mode the Helm chart passes a plain `ambient.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR` to both, unless `nodeAgent.env` sets the variable; set an external source (for example `_FILE`) in both.
 - **Reserve the port in a custom port range.** When a socket asks for no particular port, the kernel picks one from `net.ipv4.ip_local_port_range`, by default `32768`-`60999`, which does not contain `15001`. If a pod sets a range that contains the capture port, add the port to its `net.ipv4.ip_local_reserved_ports` as well.
 - **Watch for a port that is already in use.** If another socket holds the port when the NodeWaypoint proxy opens its listener, for example one that was bound before the pod was enrolled, the bind fails and the proxy retries on every registry poll (two seconds). `ferrum_mesh_node_waypoint_outbound_capture_port_conflicts{family="ipv4"|"ipv6"}` on the proxy's `/metrics` is the number of enrolled pods in that state, and the proxy logs each pod's UID. Recreate the pod to clear it. With the [CNI plugin](node_agent.md#cni-plugin-install-optional) a pod is enrolled before its containers start. A value above zero for a few polls during a proxy rollout is normal: the old proxy still holds the port.
 
@@ -480,7 +480,7 @@ On Linux `ebpf` builds the userspace consumer retries until the node-agent pins 
 
 #### Platform prerequisites
 
-- **Build and images.** Real eBPF attachment needs a Linux binary built with the `ebpf` feature. Helm renders the `-ebpf` image variant for `nodeAgent.captureMode=ebpf` and for an eBPF / `node_waypoint` ambient proxy, and promotes an enabled NodeWaypoint UDP/DTLS listener surface to the tools-capable `-ebpf-tools` variant for Service-path steering. Helm never changes a tag that pins a digest: it must already name a sufficient variant, or the render fails ([Pinning a digest](../charts/ferrum-mesh/README.md#pinning-a-digest)). The host iptables fallback also needs a tools-capable image (`/bin/sh` + `iptables`).
+- **Build and images.** Real eBPF attachment needs a Linux binary built with the `ebpf` feature. Helm renders the `-ebpf` image variant for `nodeAgent.captureMode=ebpf` and for an eBPF / `node_waypoint` ambient proxy, and promotes an enabled NodeWaypoint UDP/DTLS listener surface to the tools-capable `-ebpf-tools` variant for Service-path steering. Helm never changes a tag that pins a digest: it must already name a sufficient variant, or the render fails ([Pinning a digest](../charts/ferrum-mesh/README.md#pinning-a-digest)). The stale-rule removal of the deprecated `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` also needs a tools-capable image (`/bin/sh` + `iptables`).
 - **Kernel and capabilities.** Kernel ≥ 5.7 with cgroup v2 and bpffs; the NodeWaypoint topology needs ≥ 5.15 (see [NodeWaypoint kernel floor](node_agent.md#nodewaypoint-kernel-floor)). On ≥ 5.8 the node agent needs `CAP_BPF`, `CAP_NET_ADMIN`, and `CAP_PERFMON`; on the 5.7.x window it needs `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`, which the chart adds only there (`nodeAgent.security.dropCapSysAdmin=false`), in every proxy mode.
 - **Dedicated pod interfaces.** Veth resolution reads only host route tables and host sysfs (an exact `/32`/`/128` host route to a dedicated host-side peer), never a pod's own sysfs view; a pod reachable only through a shared CNI device such as `cni0` or `cilium_host` is refused rather than guarded. The node agent renders no `hostPID`.
 - **NodeWaypoint proxy mounts.** The NodeWaypoint ambient proxy receives host PID visibility plus read-only host cgroup and bpffs mounts so it can resolve pod netns, open node-agent-pinned maps, and write per-pod ready markers only after its in-netns listener is attached.
@@ -1127,7 +1127,7 @@ in `src/modes/mesh/config_consumer/xds_client.rs`.
 
 `FERRUM_MESH_CONFIG_PROTOCOL=file` runs a mesh data plane with **no control plane at all** — the slice is built locally from a YAML/JSON document at `FERRUM_MESH_FILE_CONFIG_PATH`. This mirrors the gateway's database-vs-file duality for the mesh (cf. Kuma's universal mode): the same `MeshSlice::from_gateway_config` materialization the CP runs is executed DP-side, so authz / PeerAuthentication / JWT / ServiceEntry / DestinationRule / trust-bundle semantics are structurally identical to a CP-delivered slice.
 
-- **Document shape**: an optional `version` stamp (must equal the current config schema version when present) plus the `mesh` section only. The `mesh` section accepts exactly the `MeshConfig` keys (`src/modes/mesh/config.rs`; an unknown key is refused and the error lists them all): `istio_root_namespace`, `workloads`, `services`, `mesh_policies`, `ext_authz_providers`, `peer_authentications`, `service_entries`, `request_authentications`, `telemetry_resources`, `destination_rules`, `virtual_service_cors_policies`, `virtual_service_http_routes`, `proxy_configs`, `sidecars`, `waypoint_bindings`, `trust_bundles`, `multi_cluster`, `outbound_traffic_policy`, `extension_configs`. `ext_authz_providers` is what a CUSTOM AuthorizationPolicy resolves its provider against in a localized document. Gateway resources (`proxies:`, `upstreams:`, `consumers:`, `plugin_configs:`) are **rejected** at parse — mesh mode materializes its routes from the slice; plain gateway routes belong to `FERRUM_MODE=file`.
+- **Document shape**: an optional `version` stamp (must equal the current config schema version when present) plus the `mesh` section only. The `mesh` section accepts exactly the `MeshConfig` keys (`src/modes/mesh/config.rs`; an unknown key is refused and the error lists them all): `istio_root_namespace`, `workloads`, `services`, `mesh_policies`, `ext_authz_providers`, `peer_authentications`, `service_entries`, `request_authentications`, `telemetry_resources`, `destination_rules`, `virtual_service_cors_policies`, `virtual_service_http_routes`, `proxy_configs`, `sidecars`, `waypoint_bindings`, `trust_bundles`, `multi_cluster`, `outbound_traffic_policy`, `extension_configs`. `ext_authz_providers` is what a CUSTOM AuthorizationPolicy resolves its provider against in a localized document. The fields inside these objects are not always the snake_case form of the Istio name; see [Native Field Names](#native-field-names). Gateway resources (`proxies:`, `upstreams:`, `consumers:`, `plugin_configs:`) are **rejected** at parse — mesh mode materializes its routes from the slice; plain gateway routes belong to `FERRUM_MODE=file`.
 - **Startup is fail-closed**: a missing, unparsable, non-regular, oversized (>64 MiB), unstable, or mesh-invalid document refuses startup, matching file-mode validation semantics. Initial load and SIGHUP reload both use the shared bounded stable-file primitive (opened-target regular-file check, Unix `O_NONBLOCK`, streaming `limit + 1`, byte-identical dual read spanning a 20ms settle interval) on `spawn_blocking` so Tokio core workers stay free. **Format is selected from the file extension only — there is no content sniffing and no JSON fallback.** Format selection itself does not parse the document: `.json` selects the JSON parser; `.yaml`, `.yml`, and every unknown or extensionless path select YAML. YAML is a superset of JSON, so an unknown-extension path holding an ordinary JSON document still loads; but the parser genuinely is YAML, so a JSON-only shape YAML rejects (for example a mapping key past libyaml's 1024-byte simple-key limit) fails closed rather than falling back to the JSON parser. Give JSON documents a `.json` extension. Before `serde_yaml` materializes YAML, Ferrum runs a bounded, borrowed-input libyaml event preflight over the complete stream, capped at 1,000,000 events per pass. Alias-bearing documents receive a second composition/traversal pass, additionally capped at 500,000 composed nodes, 500,000 expanded value nodes, 500,000 followed aliases, 128 nesting levels, and 64 MiB of expanded scalar-plus-tag payload bytes. All phases share one 2,000,000-unit cumulative work ceiling. The expansion ceiling deliberately matches the 64 MiB read ceiling. Limit breaches and malformed/unsupported/multi-document alias streams fail closed with fixed content-free diagnostics.
 - **Reload**: SIGHUP (Unix; `ferrum-edge reload`). Rapid signals are coalesced (one in-flight generation plus at most one follow-up). The requested generation advances when the signal is observed, so an older completed load cannot install before a follow-up. A failed reload (read/parse/validation/join/apply rejection) logs a warning, keeps the last good slice, and raises the shared authenticated `/health` `config_rejected` degraded signal until the proxy apply lifecycle accepts the exact current recovery candidate (Applied, or a content-identical no-op) — a provisional `install_slice` alone never clears it. Every recovery transition (cancel, new candidate, policy-identity bind, proxy accept, proxy reject) is serialized by one transition lock together with the `config_rejected` write, so an older callback can neither clear health after a newer failure nor cancel a newer pending recovery. Last-good retention is identical to CP consumers, with operator-visible degraded status. Watcher shutdown stops accepting candidates immediately, and a late completion cannot publish. Reload is signal-driven only; there is no file watcher or poll timer. Non-Unix platforms load once and require a restart.
 - **Not required / not consumed**: `FERRUM_DP_CP_GRPC_URLS`, `FERRUM_CP_DP_GRPC_JWT_SECRET`, DP gRPC TLS vars. Everything else (topology, SVID material, PeerAuthentication posture, plugin injection, slice scoping via `FERRUM_MESH_WORKLOAD_SPIFFE_ID` / `FERRUM_MESH_WORKLOAD_LABELS` / Sidecar egress enforcement) behaves exactly as under native/xDS.
@@ -1148,6 +1148,128 @@ All config sources share the same startup contract:
 The mesh data model lives in `src/modes/mesh/config.rs`. Namespaced resource types carry `namespace` for scope isolation, and optional fields commonly use `#[serde(default)]`; structural types such as `TrustBundleSet` and `MultiClusterConfig` are not namespace-owned rows, and some fields (for example `MeshRule.action`) are required. `GatewayConfig.mesh` is optional and omitted when absent, preserving the non-mesh representation.
 
 The native mesh schema is closed: every native mesh resource object (workloads, services and their ports, ServiceEntries, DestinationRules with their traffic policies, subsets, outlier detection, locality and TLS settings, Sidecars, trust bundles, ProxyConfig, waypoint bindings and extension configs) rejects an unknown key with a deserialization error that names it. This applies to native inputs: the localized file document (`FERRUM_MESH_FILE_CONFIG_PATH`), native `MeshSubscribe` slices (an unknown member is refused as `invalid_slice_json` and the last accepted slice keeps serving), and the gateway trust-bundle Admin API, which reuses the native trust-bundle types. Free-form maps such as `labels` and selectors stay open. Istio inputs are translated, not deserialized into these types: the Istio `MeshConfig` ConfigMap (`data.mesh`) is read field by field (`extensionProviders`, `defaultProviders`, `outboundTrafficPolicy`), so keys the translator does not read there are ignored, and Istio CRDs follow the per-resource translation and deferred-field rules in this document.
+
+### Native Field Names
+
+Most native fields are the Istio name in snake_case. These differ in shape, unit
+or default. The Istio names in the rest of this document (for example in the
+DestinationRule tables) map onto them:
+
+| Native object | Field | Istio equivalent and difference |
+|---|---|---|
+| `ext_authz_providers[]` | `timeout_ms` | `timeout`, in milliseconds (1 to 30000). Required; there is no 1s default |
+| | `status_on_error` | `statusOnError`, as an integer from 400 to 599. Required; there is no 403 default |
+| | `tls` | Replaces `scheme`: `true` is `https`. Required to be `true` unless `service` is a loopback host |
+| | `include_request_headers_in_check`, `headers_to_upstream_on_allow`, `headers_to_downstream_on_allow`, `headers_to_downstream_on_deny` | The Istio lists of the same name. Header names must be lowercase |
+| | `include_additional_headers_in_check` | A list of `name` / `value` objects, not a map. Names must be lowercase |
+| | `include_request_body_in_check` | `max_request_bytes` (required) and `allow_partial_message`, which accepts only `false` |
+| `sidecars[]` | `workload_selector` | `workloadSelector.labels` is `labels`; `namespace` limits the selector to one namespace |
+| | `egress_inherits_defaults`, `ingress_declared` | Say what an omitted Kubernetes block says; see [Omitted blocks on a native Sidecar](#omitted-blocks-on-a-native-sidecar) |
+| `sidecars[].egress[]` | `port` | `port.number`, as a plain number |
+| `sidecars[].ingress[]` | `port`, `protocol`, `name` | The three `port` members, side by side. `protocol` is lowercase (`http`, `http2`, `grpc`, `tcp`, `tls`, `mongo`, `redis`, `mysql`, `postgres`); without it the listener is not opened |
+| | `default_endpoint` | `defaultEndpoint`; without it the listener is not opened |
+| `destination_rules[]` | `port_level_settings` | `trafficPolicy.portLevelSettings[]`, as a map from port number to traffic policy. It sits beside `traffic_policy`, not inside it |
+| | `export_to` | `exportTo`; omitted or empty means the rule's own namespace only, not `*` |
+| `traffic_policy` | `connect_timeout_ms`, `max_connections`, `tcp_keepalive`, `tcp_idle_timeout_seconds` | The `connectionPool.tcp` settings, directly in the policy |
+| | `connection_pool_http` | `connectionPool.http`: `idle_timeout_ms` (`idleTimeout`, in milliseconds), `http2_max_requests`, `max_concurrent_streams`, `h2_upgrade_policy`, `max_retries`, `http1_max_pending_requests` |
+| | `load_balancer` | `!simple <ALGORITHM>`, or `!consistent_hash` with one of `http_header_name`, `http_cookie_name` (the cookie name only) or `use_source_ip: true` |
+| | `outlier_detection` | `consecutive_errors` (`consecutive5xxErrors`), `interval_seconds`, `base_ejection_seconds`, `max_ejection_percent` and the other thresholds; durations are whole seconds |
+| | `locality_lb_setting` | `loadBalancer.localityLbSetting`, directly in the policy |
+| `traffic_policy.tls` | `mode` | Lowercase: `disable`, `simple`, `mutual`, `istio_mutual` |
+
+An external authorization provider and a policy that uses it:
+
+```yaml
+mesh:
+  ext_authz_providers:
+    - name: sample-ext-authz
+      service: ext-authz.example.com
+      port: 8443
+      tls: true
+      path_prefix: /check
+      timeout_ms: 500
+      fail_open: false
+      status_on_error: 403
+      include_request_headers_in_check: ["authorization", "x-request-id"]
+      include_additional_headers_in_check:
+        - name: x-ext-authz-caller
+          value: ferrum-mesh
+      include_request_body_in_check:
+        max_request_bytes: 65536
+        allow_partial_message: false
+      headers_to_upstream_on_allow: ["x-auth-user"]
+      headers_to_downstream_on_deny: ["www-authenticate"]
+  mesh_policies:
+    - name: delegate-admin
+      namespace: ferrum
+      scope:
+        kind: namespace
+        namespace: ferrum
+      rules:
+        - to:
+            - paths: ["/admin/*"]
+          action: !custom
+            provider: sample-ext-authz
+```
+
+A Sidecar with inbound listeners and an egress scope:
+
+```yaml
+mesh:
+  sidecars:
+    - name: api
+      namespace: ferrum
+      workload_selector:
+        labels:
+          app: api
+      egress:
+        - hosts: ["./*", "istio-system/*"]
+        - hosts: ["*/ratings.example.com"]
+          port: 443
+      ingress:
+        - port: 9080
+          protocol: http
+          name: http-api
+          default_endpoint: "127.0.0.1:8080"
+        - port: 5432
+          protocol: postgres
+          default_endpoint: "127.0.0.1:15432"
+```
+
+A DestinationRule with port-level settings:
+
+```yaml
+mesh:
+  destination_rules:
+    - name: reviews
+      namespace: ferrum
+      host: reviews.ferrum.svc.cluster.local
+      export_to: ["*"]
+      traffic_policy:
+        connect_timeout_ms: 2000
+        max_connections: 200
+        load_balancer: !simple LEAST_REQUEST
+        connection_pool_http:
+          idle_timeout_ms: 30000
+          max_retries: 2
+        outlier_detection:
+          consecutive_errors: 5
+          interval_seconds: 10
+          base_ejection_seconds: 30
+      port_level_settings:
+        8080:
+          load_balancer: !consistent_hash
+            http_cookie_name: session
+        9090:
+          load_balancer: !consistent_hash
+            use_source_ip: true
+          connection_pool_http:
+            http1_max_pending_requests: 100
+```
+
+The `!simple`, `!consistent_hash` and `!custom` tags are YAML only. In JSON write
+`{"simple": "LEAST_REQUEST"}`, `{"consistent_hash": {...}}` and
+`{"custom": {"provider": "..."}}`.
 
 ### Workload
 
@@ -1845,6 +1967,22 @@ that resolves back to a Ferrum gateway is refused at the limit. Provider
 configuration cannot add another: `includeRequestHeadersInCheck` and
 `includeAdditionalHeadersInCheck` refuse every `x-ferrum-*` name, in the `_`
 or `-` spelling, at admission.
+
+**Names the check lists refuse.** `includeRequestHeadersInCheck` and
+`includeAdditionalHeadersInCheck` also refuse these names, although Istio's
+reference sets no such limit:
+
+- `host`, `content-length`, `expect`, `baggage`
+- `connection`, `keep-alive`, `proxy-authenticate`, `proxy-connection`, `te`,
+  `trailer`, `transfer-encoding`, `upgrade`
+- every `x-forwarded-*` name
+
+`forwarded` and `proxy-authorization` are accepted here, although the lists that
+copy provider response headers refuse them. One refused name refuses the whole
+provider entry, and a CUSTOM policy that names the provider then becomes a
+deny-all marker; a native or file document is refused as a whole. Remove these
+names before you migrate an Istio provider entry.
+
 `includeAdditionalHeadersInCheck` values are **authoritative**: a fixed
 operator header replaces any same-named client header or
 `includeRequestHeadersInCheck` value rather than being appended beside it, and
@@ -1867,7 +2005,8 @@ trusting a client header:
 | `x-ferrum-request-principal` | The validated JWT request principal (`<iss>/<sub>`) from the mesh `RequestAuthentication` plugin. |
 
 These are **unforgeable**: provider admission refuses every `x-ferrum-*` name
-in `includeRequestHeadersInCheck` and `includeAdditionalHeadersInCheck`, and the
+in `includeRequestHeadersInCheck` and `includeAdditionalHeadersInCheck` (with the
+other names listed above), and the
 executor removes the names before stamping them, so the provider only ever
 sees the gateway's own value. An identity the gateway does not hold (a
 plaintext caller, no validated JWT) is **absent**, never empty.
@@ -3138,17 +3277,46 @@ Set `FERRUM_MESH_NODE_WAYPOINT_IDLE_GC_INTERVAL_SECS=0` to disable the GC (tests
 
 ## Transparent DNS Proxy
 
-The mesh DNS proxy intercepts DNS queries and resolves mesh-internal hostnames from a pre-built resolution table. Non-mesh queries are forwarded to the upstream system resolver.
+The mesh DNS proxy answers the DNS queries that reach its listener and resolves mesh-internal hostnames from a pre-built resolution table. Non-mesh queries are forwarded to the upstream resolver. Ferrum does not send workload queries to the listener; you provide that redirect (see [Enablement](#enablement)).
 
 ### Enablement
 
-The DNS proxy is opt-in because it requires iptables or eBPF redirect to be useful:
+The DNS proxy is opt-in because it needs a redirect that you provide:
 
 ```bash
 FERRUM_MESH_DNS_PROXY_ENABLED=true
 FERRUM_MESH_DNS_LISTEN_ADDR=127.0.0.1:15053    # default
 FERRUM_MESH_DNS_UPSTREAM_ADDR=127.0.0.53:53     # default
 ```
+
+**No capture mode redirects port 53 to this listener.** `iptables` capture sends
+TCP to the mesh outbound listener. UDP capture, when enabled, leaves port 53 alone
+unless you include it ([conditions](#udp-tproxy-capture)), and then sends it to the UDP
+capture listener, not to the DNS proxy. The eBPF hooks redirect TCP connects only,
+also to the outbound listener. With only the variables above, the listener gets no
+workload queries, names keep resolving through cluster DNS, and nothing reports it.
+
+The injector does not copy `FERRUM_MESH_DNS_*` to injected sidecars, so the DNS
+proxy needs a mesh proxy whose environment you set yourself. The default listen
+address is loopback: only workloads in the proxy's own network namespace reach it.
+
+For a sidecar that you deploy yourself, set `FERRUM_MESH_DNS_UPSTREAM_ADDR` to the
+cluster DNS address and add two NAT rules in the pod's network namespace, for
+example from an init container with `NET_ADMIN`:
+
+```bash
+# 1337 is the UID the proxy runs as, 15053 the port of FERRUM_MESH_DNS_LISTEN_ADDR
+iptables -t nat -I OUTPUT 1 -p udp --dport 53 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15053
+iptables -t nat -I OUTPUT 1 -p tcp --dport 53 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15053
+```
+
+Run the proxy container with `runAsUser: 1337`, or put its real UID in both rules:
+the default published image runs as UID 65532, and `FERRUM_MESH_PROXY_UID` does not
+change that. The proxy forwards non-mesh queries to port 53 itself, so rules that do
+not leave out its UID send those queries back to it. The rules go first (`-I`),
+ahead of a rule that captures all TCP, and cover IPv4 name servers only. They are an
+example: Ferrum neither installs nor tests them, so check from a workload that a
+ServiceEntry host resolves to its endpoint address.
 
 ### How It Works
 
@@ -3557,7 +3725,7 @@ Each `spec.egress[].hosts` entry follows Istio scope-host syntax:
 
 The `host` portion may itself be a single-label DNS wildcard (e.g. `*/*.example.com` admits `api.example.com` but not `example.com` nor `a.b.example.com`). This follows Istio Sidecar and Ferrum mesh DNS proxy semantics; proxy listener host matching uses broader DNS suffix wildcard semantics for Gateway API conformance. `MeshService` entries match their short name, `{name}.{namespace}`, `{name}.{namespace}.svc`, and `{name}.{namespace}.svc.{cluster_domain}` aliases. On the control plane this suffix follows `FERRUM_K8S_CLUSTER_DOMAIN`; in local mesh mode it follows `FERRUM_MESH_CLUSTER_DOMAIN`.
 
-When Kubernetes `spec.egress` is omitted, Istio inherits the namespace-default outbound scope; Ferrum preserves that distinction so an ingress-only workload Sidecar does not override a namespace default. If no namespace default exists, or it omits `egress` too, Ferrum continues to the root-namespace default Sidecar. The first of these defaults that declares `egress` sets the scope; when neither does, omitted egress is treated as no narrowing. An explicit native/file `egress: []` or `~/*` trims all service config from the slice. When an admitted egress host also sets `spec.egress[].port.number`, Ferrum narrows matching `MeshService` and `ServiceEntry` port lists to the union of admitted ports; `DestinationRule` resources remain host-scoped because they do not carry a resource port list in the slice.
+When Kubernetes `spec.egress` is omitted, Istio inherits the namespace-default outbound scope; Ferrum preserves that distinction so an ingress-only workload Sidecar does not override a namespace default. If no namespace default exists, or it omits `egress` too, Ferrum continues to the root-namespace default Sidecar. The first of these defaults that declares `egress` sets the scope; when neither does, omitted egress is treated as no narrowing. On a native, file or embedded `sidecars[]` entry an omitted `egress` means the same as `egress: []`: it trims all service config from the slice, as `~/*` does. Set `egress_inherits_defaults: true` there to inherit (see [Omitted blocks on a native Sidecar](#omitted-blocks-on-a-native-sidecar)). When an admitted egress host also sets `spec.egress[].port.number`, Ferrum narrows matching `MeshService` and `ServiceEntry` port lists to the union of admitted ports; `DestinationRule` resources remain host-scoped because they do not carry a resource port list in the slice.
 
 When multiple `Sidecar` resources apply at the same scope tier (two namespace-defaults, two root-namespace defaults, or two workload-scoped Sidecars both matching the same workload), the resolver picks the ASCII-smallest `name` as the deterministic tiebreak so reconciles are stable across pods and restarts.
 
@@ -3818,6 +3986,35 @@ The resolved listeners that ride the slice are **re-validated before dialing**: 
 
 The carrier's `protocol` field has **no compatibility default**: an omitted `protocol` decodes to `Unknown` and is therefore inert on both lanes, exactly like an explicit `udp`/`unknown`. For Unix backends, the carried HTTP protocol must also agree with the h2c marker derived at resolution. A carrier that cannot consistently say what a listener speaks never gets one — it must not silently become a live listener on the declared port.
 
+#### Omitted blocks on a native Sidecar
+
+A native, file or embedded `sidecars[]` entry cannot tell an omitted list from an
+empty one, so two flags carry what the Kubernetes translator records by itself:
+
+| Block omitted in the native entry | Effect with `FERRUM_MESH_SIDECAR_ENFORCED=true` | Flag |
+|---|---|---|
+| `egress` | Block all egress config, like `egress: []` | `egress_inherits_defaults: true` inherits the namespace or root default, as an omitted Kubernetes `spec.egress` does |
+| `ingress` | Keep the default service-port listeners | `ingress_declared: true` declares an empty `ingress: []` |
+
+`egress_inherits_defaults: true` ignores the entry's own `egress` list, so use it
+only without one. An ingress-only Sidecar therefore needs it:
+
+```yaml
+mesh:
+  sidecars:
+    - name: api-ingress
+      namespace: ferrum
+      workload_selector:
+        namespace: ferrum
+        labels:
+          app: api
+      egress_inherits_defaults: true
+      ingress:
+        - port: 9080
+          protocol: http
+          default_endpoint: "127.0.0.1:8080"
+```
+
 ### Supported and deferred `defaultEndpoint` forms
 
 `defaultEndpoint` is resolved fail-closed; an entry that does not map cleanly onto a loopback `host:port` HTTP route or an admissible Unix-domain stream socket is **not** materialized and is reported in the `Sidecar` `status.ferrum.translation.deferred_fields` (the resource is still accepted):
@@ -3916,7 +4113,7 @@ A manual criterion harness for dial-versus-pool lives at `tests/performance/mesh
 
 The resolved listeners ride the slice as `local_ingress_listeners` (computed CP-side, since raw `MeshSidecar` records do not ride the slice — only the resolved view does, mirroring `local_inbound_services`). On xDS they ride a dedicated ECDS carrier (`LocalIngressListenersCarrier`); the fail-closed "ingress was declared" marker rides its own carrier (`SidecarIngressDeclaredCarrier`) so an all-unsupported `ingress[]` still suppresses the default routes on the DP even with an empty listener list. On the native and `FERRUM_MESH_CONFIG_PROTOCOL=file` sources the same `MeshSlice::from_gateway_config` builder resolves them, so an xDS-built slice stays functionally equivalent to a native-built one.
 
-Ingress resolution is **decoupled from egress-scope inheritance**: a Sidecar that declares only `ingress[]` usually omits `spec.egress` (so it inherits the egress default), and when no namespace/root default exists no egress scope applies — but the ingress listeners still resolve, and the local-inbound service view that anchors their host identity is resolved independently of whether an egress scope was applied. An ingress-only workload Sidecar therefore models its listeners correctly instead of falling back to default inbound routing.
+Ingress resolution is **decoupled from egress-scope inheritance**: a Kubernetes Sidecar that declares only `ingress[]` usually omits `spec.egress` (so it inherits the egress default; a native entry needs `egress_inherits_defaults: true` for that, see [Omitted blocks on a native Sidecar](#omitted-blocks-on-a-native-sidecar)), and when no namespace/root default exists no egress scope applies — but the ingress listeners still resolve, and the local-inbound service view that anchors their host identity is resolved independently of whether an egress scope was applied. An ingress-only workload Sidecar therefore models its listeners correctly instead of falling back to default inbound routing.
 
 ## Config Drift Introspection
 
@@ -4727,7 +4924,7 @@ leaves UDP un-captured rather than captured-then-dropped.
 | **Ambient per-pod-netns** (default, #2013) | Mesh proxy, inside each enrolled pod's netns via `setns` | **Outbound only** (an inbound chain would drop the relay's own delivery) | Node-agent pod registry; proxy image with the capture tools and setns/`NET_ADMIN` | Same chains (no inbound), table `33133`, priority `100` |
 | **Ambient host-netns** (#3288, `FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`) | Mesh proxy in its own netns, interface-scoped | Outbound only, attributed by ingress interface | `NET_ADMIN`; a CNI with per-pod host interfaces; see [node_agent.md](node_agent.md#host-network-udp-capture-placement-issue-3288) | `FERRUM_MESH_UDP_HOST`, table `33135`, priority `101` |
 
-The node-agent's host-netns iptables fallback emits **no** UDP rules, and eBPF capture is
+The node-agent installs **no** UDP rules in any mode, and its eBPF capture is
 TCP-only; eBPF UDP capture (#1803) is a non-goal.
 
 **Datapath.** Each captured datagram's original destination must match a declared
@@ -4742,7 +4939,10 @@ capture chain (Sidecar, both Ambient placements, and their fail-closed guards) l
 destination port 53 through uncaptured, so pods keep resolving names through cluster DNS
 (issue #7852). Sidecar also lets the conntrack-established replies through its inbound
 catch-all. To mesh a UDP Service on port 53, set `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` on the
-Ambient proxy or the injector. The Ambient node-agent's BPF UDP-not-ready gate is not an
+Ambient proxy or the injector. A Sidecar pod that lists port 53 in `includeOutboundPorts`
+captures it without that setting, and loses cluster DNS unless its resolver is a mesh UDP
+destination. Port 53 in the outbound exclude ports is never captured. The Ambient node-agent's
+BPF UDP-not-ready gate is not an
 iptables chain: until a pod's UDP capture is ready it still drops all of that pod's UDP,
 DNS included ([UDP capture](mesh_udp_capture.md)).
 
@@ -5471,7 +5671,7 @@ The node agent runs on each Kubernetes node with the following responsibilities:
 1. **Kernel probing**: verifies Linux kernel >= 5.7 and cgroup v2 + bpffs availability for eBPF program attachment.
 2. **Pod watching**: monitors the Kubernetes API for pod events on the local node, matching pods that have opted into mesh injection.
 3. **eBPF program attachment**: attaches cgroup-level and tc-level BPF programs to enrolled pods for transparent traffic redirection (6 cgroup + 1 tc program per pod).
-4. **Lifecycle management**: enrolls/unenrolls pods with rollback on attach failure, graceful cleanup on pod deletion or agent shutdown.
+4. **Lifecycle management**: enrolls/unenrolls pods with rollback on attach failure, cleanup on pod deletion. A shutdown leaves enrolled pods captured ([node_agent.md](node_agent.md#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x)).
 5. **Fallback policy**: on kernels that lack eBPF support, refuses startup. The deprecated `fallbackMode: iptables` no longer installs host iptables capture (issue #7851); it removes stale Ferrum host capture rules an earlier release left behind and then refuses like `fail`.
 
 ### Deployment
@@ -5488,6 +5688,10 @@ nodeAgent:
     tag: ""
   captureMode: ebpf
   proxyMode: node_waypoint
+  # Required with proxyMode=node_waypoint, and never detected: the addresses the
+  # nodes use to reach their local pods, comma-separated, for every address
+  # family of the pods.
+  trustedKubeletProbeSourceIps: "<node addresses used to reach local pods>"
   fallbackMode: fail      # "iptables" is deprecated: it only removes stale host rules, then refuses
   resources:
     limits:
@@ -5506,6 +5710,8 @@ ambient:
     FERRUM_MESH_TOPOLOGY: node_waypoint
 ```
 
+Without a trusted node source address the node-agent refuses to start in NodeWaypoint mode. The address depends on the CNI, for example its bridge gateway on the node, and may differ from the node's `status.hostIP`. See `FERRUM_NODE_AGENT_NODE_IPS` in [configuration.md](configuration.md) and the [trusted node source address](node_agent.md#trusted-node-source-address) section.
+
 Required Linux capabilities: `CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON` (kernel >= 5.8), `CAP_SYS_ADMIN` only for kernel-backcompat on 5.7.x (`nodeAgent.security.dropCapSysAdmin=false`; no proxy mode adds it, since veth resolution never enters pod network namespaces). Required volume mounts: `/sys/fs/bpf` (bpffs), `/sys/fs/cgroup` (cgroup v2, read-only). Required host access: `hostNetwork: true`; the node agent takes no `hostPID` (the NodeWaypoint ambient proxy keeps its own). See [`docs/node_agent_security.md`](node_agent_security.md) for the full security posture, including seccomp / AppArmor profiles and the kernel API each capability grants.
 
 ### Host-network UDP capture (issue #3288)
@@ -5523,8 +5729,8 @@ CNI with per-pod host interfaces.
   two-release cleanup/finalize procedure with one operator-chosen generation.
 - Every node-agent restart costs roughly 2.5 seconds of fail-closed UDP per node
   (traffic is dropped, never bypasses capture).
-- Ambient nodes without eBPF support refuse node-agent startup rather than use the
-  iptables fallback.
+- Ambient nodes without eBPF support refuse node-agent startup, like nodes in every
+  other topology.
 
 The full placement behaviour, ownership/cleanup, upgrade notes, migration
 procedure, and the privileged node preflight are in
@@ -5548,7 +5754,7 @@ endpoint. The endpoint requires a valid admin JWT or
 the cluster network.
 
 - `ferrum_node_agent_pods_enrolled_total` -- total pods successfully enrolled for capture.
-- `ferrum_node_agent_pods_unenrolled_total` -- total pods unenrolled (deletion or shutdown).
+- `ferrum_node_agent_pods_unenrolled_total` -- total pods unenrolled, for example after deletion or a label change, also when a detach step failed. A node-agent shutdown keeps the pods captured and does not count them; see [node_agent.md](node_agent.md#enforcement-while-the-node-agent-is-not-running-ghsa-7q68-vc4h-r27x).
 - `ferrum_node_agent_attach_errors_total` -- total BPF attachment or map update failures.
 - `ferrum_node_agent_capture_state{state}` -- gauge. Exactly one state is `1` (`starting`, `ready`, `unavailable`, `partially_attached`, `identity_bridge_unavailable`, `interface_topology_unavailable`, `node_global_fallback`; the last is never `1` since issue #7851).
 - `ferrum_mesh_node_topology_degraded{reason}` -- gauge. `1` with the first startup degradation reason; `0` with `reason="none"` when the eBPF path is nominal. See [node_agent.md](node_agent.md#kernel-fallback) for the full reason table and remediations.
@@ -6169,11 +6375,11 @@ Before the controller publishes a translation, it checks every namespace the tra
 
 ### Pod Auto-Discovery
 
-Control planes enable native Kubernetes service-registry discovery with `FERRUM_K8S_CONTROLLER_ENABLED=true` and `FERRUM_K8S_POD_DISCOVERY_ENABLED=true`. When enabled, the K8s controller watches `Pod`, `Service`, `EndpointSlice`, and `Node` resources in addition to the configured Istio/Gateway API watches. Ready Pods linked from EndpointSlices become mesh `Workload` entries, Services become mesh `MeshService` entries with their `spec.ports[]`, and Node `topology.kubernetes.io/region|zone` labels populate workload locality metadata consumed by locality-aware load balancing. An EndpointSlice endpoint is authored with the slice, so it never decides a workload identity on its own: an address joins a Pod's `Workload` (and the Pod's SPIFFE identity joins the Service's `workloads`) only when the Pod, named by the endpoint's `targetRef` or found by its IP, is in the Service's own namespace (the EndpointSlice controller never names another), the Pod's own `status.podIP` / `status.podIPs` reports that address, no observed non-host-network Pod of another namespace reports it too, and it is not an address that can never be a backend (loopback, link-local, cloud metadata, and the rest of the backendRef deny list). Any other address is dropped and the Service's translation warning counts the drops by reason; an endpoint left with no address attaches nothing to the Service. The `Workload` carries the Pod's own spelling of each address, once per IP, so a slice writing an IPv4-mapped `::ffff:a.b.c.d` for a Pod reporting `a.b.c.d` publishes `a.b.c.d`. An endpoint without a `targetRef` resolves its Pod by IP only when exactly one observed, non-host-network Pod reports that IP: a Node IP, which every host-network Pod on the Node reports, identifies no Pod, and attaching a host-network Pod (a DaemonSet) takes the same-namespace `targetRef` the EndpointSlice controller always writes. Another namespace's host-network Pod reporting the same Node IP does not refuse that attachment; the data plane tells host-network workloads on one Node apart by Pod UID.
+Control planes enable native Kubernetes service-registry discovery with `FERRUM_K8S_CONTROLLER_ENABLED=true` and `FERRUM_K8S_POD_DISCOVERY_ENABLED=true`. When enabled, the K8s controller watches `Pod`, `Service`, and `EndpointSlice` resources in addition to the configured Istio/Gateway API watches. Ready Pods linked from EndpointSlices become mesh `Workload` entries, and Services become mesh `MeshService` entries with their `spec.ports[]`. Discovered workloads have no locality by default. Set `FERRUM_K8S_NODE_LOCALITY_ENABLED=true` (default `false`) to watch `Node` resources too: their `topology.kubernetes.io/region|zone` labels then populate the workload locality metadata consumed by locality-aware load balancing. An EndpointSlice endpoint is authored with the slice, so it never decides a workload identity on its own: an address joins a Pod's `Workload` (and the Pod's SPIFFE identity joins the Service's `workloads`) only when the Pod, named by the endpoint's `targetRef` or found by its IP, is in the Service's own namespace (the EndpointSlice controller never names another), the Pod's own `status.podIP` / `status.podIPs` reports that address, no observed non-host-network Pod of another namespace reports it too, and it is not an address that can never be a backend (loopback, link-local, cloud metadata, and the rest of the backendRef deny list). Any other address is dropped and the Service's translation warning counts the drops by reason; an endpoint left with no address attaches nothing to the Service. The `Workload` carries the Pod's own spelling of each address, once per IP, so a slice writing an IPv4-mapped `::ffff:a.b.c.d` for a Pod reporting `a.b.c.d` publishes `a.b.c.d`. An endpoint without a `targetRef` resolves its Pod by IP only when exactly one observed, non-host-network Pod reports that IP: a Node IP, which every host-network Pod on the Node reports, identifies no Pod, and attaching a host-network Pod (a DaemonSet) takes the same-namespace `targetRef` the EndpointSlice controller always writes. Another namespace's host-network Pod reporting the same Node IP does not refuse that attachment; the data plane tells host-network workloads on one Node apart by Pod UID.
 
 Ferrum only surfaces Pods whose `Ready` condition and declared `readinessGates[]` are green, skips Pending/Failed/Succeeded/terminating Pods, and also honors EndpointSlice readiness/serving/terminating conditions. Explicit Istio `ServiceEntry` resources for the same service host override the auto-derived `MeshService`, and explicit `WorkloadEntry` resources for the same service override auto-derived Pod workloads while the Service can still reference those explicit identities. Cross-namespace `WorkloadEntry.service` hosts require a target-namespace Gateway API `ReferenceGrant` (`WorkloadEntry` → `Service`) plus an authoritative translated Service. `spec.service` is not part of the standard Istio `WorkloadEntry` CRD, which rejects or prunes it; without it Ferrum resolves the WorkloadEntry's own name the same way (a plain name means the same-namespace Service of that name). See the WorkloadEntry row in [Istio Compatibility Gaps](#istio-compatibility-gaps). When unset, the flag defaults to `true` inside a Kubernetes pod (detected via `KUBERNETES_SERVICE_HOST`) and `false` elsewhere; set it to `false` explicitly to validate RBAC and rollout impact before enabling Pod discovery.
 
-The controller service account needs `get`, `list`, and `watch` for namespaced `pods`, `services`, and `endpointslices`; add cluster-scoped `nodes` for locality metadata. Minimal RBAC:
+The controller service account needs `get`, `list`, and `watch` for namespaced `pods`, `services`, and `endpointslices`; add cluster-scoped `nodes` only with `FERRUM_K8S_NODE_LOCALITY_ENABLED=true`. Minimal RBAC:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -6187,6 +6393,7 @@ rules:
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "list", "watch"]
+  # Only with FERRUM_K8S_NODE_LOCALITY_ENABLED=true.
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get", "list", "watch"]
@@ -6337,7 +6544,7 @@ The following Istio mesh surfaces are either deferred or have Ferrum-specific su
 | `VirtualService` `http[].mirror` to a non-loopback destination, and `http[].mirrors` | Deferred | Not emitted: Ferrum would send mirror traffic in cleartext outside the mesh's mTLS, and a VirtualService cannot express the `request_mirror` `allow_plaintext` opt-in (advisory `GHSA-gcwp-xp94-4pcv`). The VirtualService stays accepted and `status.ferrum.translation.deferred_fields` lists the omitted field. Attach a native `request_mirror` plugin with `mirror_protocol: https` (see [Traffic Mirroring](#traffic-mirroring)). |
 | Outbound traffic policy (`REGISTRY_ONLY` / `ALLOW_ANY`) | Supported | `FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY=registry_only`, the native/CRD slice-supplied mesh-wide `outbound_traffic_policy`, or a workload-scoped `Sidecar.outboundTrafficPolicy` that overrides both (see [Sidecar Outbound Traffic Policy](#sidecar-outbound-traffic-policy)) covers both HTTP-family egress (auto-injected `mesh_outbound_registry` plugin and outbound-capture route misses, both rejecting with `FERRUM_MESH_OUTBOUND_REGISTRY_REJECT_STATUS`, default 502) and stream-family egress on mesh outbound capture listener ports (TCP / TCP+TLS: graceful close before backend dial; UDP / UDP+DTLS: silent datagram drop). Both surfaces read the same slice-derived registry (services, ServiceEntries including wildcard hosts, workload addresses); resources with no declared ports admit any explicit Host port for that known destination, and empty registries fail closed. HTTP decision metrics use fixed host buckets (`<admit_explicit>`, `<admit_wildcard>`, `<denied>`); stream rejects export `ferrum_mesh_outbound_registry_stream_decisions_total{protocol, decision}` instead. Inbound sidecar/ambient traffic is not gated by this outbound policy |
 | `VirtualService` header/method/queryParam predicates beyond plugin capture | Partial | Remaining unsupported HTTP predicates: `sourceLabels`, `gateways`, `scheme` (fail closed via `request_termination`). Everything else: see [VirtualService Translation](#virtualservice-translation) and its [Match predicates](#match-predicates). |
-| Pod auto-discovery (K8s native service registry) | Supported | `FERRUM_K8S_POD_DISCOVERY_ENABLED` (defaults to `true` in-pod, `false` outside); the CP watches Pod/Service/EndpointSlice/Node resources, surfaces only ready Pods, links Services through EndpointSlices, and lets explicit `WorkloadEntry` / `ServiceEntry` resources override auto-derived entries |
+| Pod auto-discovery (K8s native service registry) | Supported | `FERRUM_K8S_POD_DISCOVERY_ENABLED` (defaults to `true` in-pod, `false` outside); the CP watches Pod/Service/EndpointSlice resources (and Node resources, for workload locality, only with `FERRUM_K8S_NODE_LOCALITY_ENABLED=true`), surfaces only ready Pods, links Services through EndpointSlices, and lets explicit `WorkloadEntry` / `ServiceEntry` resources override auto-derived entries |
 | `WorkloadEntry` `weight` / `locality` / `serviceAccount` / cross-namespace `service` | Supported (`service` needs a non-standard CRD) | **`spec.service` is not an Istio `WorkloadEntry` field.** The standard `workloadentries.networking.istio.io` CRD has a structural spec schema without it, so `kubectl apply` rejects it (`unknown field "spec.service"`) and an apply with `--validate=false` has the API server prune it. With the field absent Ferrum resolves the WorkloadEntry's own `metadata.name` as the service host instead: a plain name attaches to the same-namespace Service of that name, and a Service-DNS-shaped name (a WorkloadEntry named `reviews.team.svc`, say) is resolved exactly like a `spec.service` host, cross-namespace grant and inventory checks included. With the standard Istio CRDs the WorkloadEntry's name is therefore the only way to name a cross-namespace target; `spec.service` itself works only with a CRD whose spec schema keeps it (for example one that preserves unknown fields). `weight` and `locality` are consumed by upstream target materialization; locality priority load balancing prefers exact, zone, then region tiers before falling back. `DestinationRule.trafficPolicy.loadBalancer.localityLbSetting.distribute` / `failover` / `failoverPriority` / `enabled` are honored (see "Locality-Aware Load Balancing" above). `serviceAccount` is kept separately from the SPIFFE path so introspection/audit doesn't need to parse it. Cross-namespace `spec.service` hosts (`<svc>.<ns>.svc` / FQDN) attach only when a Gateway API `ReferenceGrant` in the **target Service namespace** permits `from: {group: networking.istio.io, kind: WorkloadEntry, namespace: <WorkloadEntry namespace>}` → `to: {group: "", kind: Service}` (optional `name`) **and** the target Service exists in the translated inventory; missing/unauthorized/stale targets fail closed with `FerrumAccepted=False`. Same-namespace hosts need no grant. Ambiguous two-label DNS names such as `reviews.prod` stay literal and do not widen as Kubernetes Service keys. Accepted status reports `service` / `service_namespace` / `cross_namespace_service`. |
 | `Telemetry.tracing[].providers[]` span emission | Supported | Spans are emitted from the injected `workload_metrics` plugin to Zipkin v2, Datadog Agent `/v0.3/traces`, Lightstep OTLP + bearer auth via `accessTokenEnv`, and OpenTelemetry OTLP/HTTP JSON. Multiple providers fan out from one sampled span. `randomSamplingPercentage` is honored, `disableSpanReporting: true` suppresses export while retaining the merged config, and `tracing[].match.mode: SERVER`, `CLIENT`, `CLIENT_AND_SERVER`, or omitted mode all flow through: each mesh listener stamps a direction (inbound mTLS / HBONE termination → server, outbound capture → client) and the plugin emits the matching span kinds. Resulting spans carry their kind in every provider payload (OTLP enum `2`/`3`, Zipkin v2 top-level `"kind": "SERVER"\|"CLIENT"`, Datadog `meta["span.kind"] = "server"\|"client"`). Name references (`{name: "my-zipkin"}`) resolve against `meshConfig.extensionProviders` from the root-namespace `istio` ConfigMap; Istio's CRD has no other field for an entry, so inline providers are for native and file config. Omitted or empty `providers[]` use `meshConfig.defaultProviders.tracing` when configured. Unknown names are skipped with a control-plane warning (resource and provider names withheld), and each skipped provider is listed in that Telemetry's `status.ferrum.translation.deferred_fields` (for example `spec.tracing[].providers[].name: "nosuchprovider" is not declared in meshConfig.extensionProviders; provider skipped`) and summarized in its condition message; at most 8 are listed per Telemetry, followed by a count of the rest. |
 
@@ -6393,7 +6600,7 @@ production/dev guardrails (`FERRUM_MESH_PRODUCTION_MODE`, `FERRUM_MESH_CA_BOOTST
 (`FERRUM_MESH_CAPTURE_INCLUDE_CIDRS`, `FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS`,
 `FERRUM_MESH_CAPTURE_EXCLUDE_INBOUND_PORTS`, `FERRUM_MESH_APP_PROBE_PORT`): see
 [configuration.md → Node Agent](configuration.md#node-agent). `FERRUM_MESH_CAPTURE_EXCLUDE_PORTS`
-(default `15001,15006,15008,15020`) is the node-agent fallback / Ambient producer outbound
+(default `15001,15006,15008,15020`) is the node-agent / Ambient producer outbound
 exclude list; it is not read by the injector.
 
 ### Injector

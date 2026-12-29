@@ -1,6 +1,6 @@
 //! UDP capture documentation contract for issue #7791.
 //!
-//! The node-agent's host-netns iptables fallback emits no UDP TPROXY rules and
+//! The node-agent installs no UDP TPROXY rules in the host netns and
 //! never owned UDP capture. `docs/mesh_udp_capture.md` and the capture source
 //! comments used to say it "logs the limitation" (no such log exists) and
 //! described the UDP routing setup as if the fallback ran it.
@@ -36,7 +36,7 @@ fn host_netns_fallback_emits_no_udp_setup_script() {
     let host_netns = IptablesPlan::udp_setup_script(&udp_config(true)).expect("host-netns plan");
     assert!(
         host_netns.is_empty(),
-        "the node-agent host-netns fallback must emit no UDP TPROXY setup: {host_netns}"
+        "a host-netns capture config must emit no UDP TPROXY setup: {host_netns}"
     );
 }
 
@@ -57,7 +57,8 @@ fn docs_do_not_claim_the_fallback_logs_or_installs_udp_capture() {
     }
     for needle in [
         "it logs nothing specific about UDP for this, because it never owns UDP capture in any mode",
-        "refuses to start in fallback rather than leave pod UDP uncaptured",
+        "refuses to start on such a node in every topology",
+        "has its own startup check for this, rather than leave pod UDP uncaptured",
         "an Ambient per-pod producer retry before cleanup",
         "the Ambient per-pod producer runs the same script in each enrolled pod netns",
     ] {
@@ -81,8 +82,8 @@ fn docs_do_not_claim_the_fallback_logs_or_installs_udp_capture() {
 
 #[test]
 fn ambient_fallback_refusal_the_docs_cite_still_exists() {
-    // The docs rely on this refusal for "Ambient refuses fallback rather than
-    // leave pod UDP uncaptured".
+    // The docs rely on this refusal for "has its own startup check for this,
+    // rather than leave pod UDP uncaptured".
     let node_agent = read("src/modes/node_agent.rs");
     assert!(
         node_agent.contains("fn ambient_udp_registry_requires_ebpf("),

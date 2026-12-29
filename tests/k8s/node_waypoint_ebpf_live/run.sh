@@ -303,6 +303,130 @@ spiffe_for_sa() {
   printf 'spiffe://%s/ns/%s/sa/%s' "$TRUST_DOMAIN" "$WORKLOAD_NS" "$service_account"
 }
 
+# Renders the chart directory $1 in NodeWaypoint mode; the rest are helm arguments.
+render_node_waypoint_chart() {
+  local chart="$1"
+  shift
+  helm template "$RELEASE" "$chart" \
+    --namespace "$MESH_NS" \
+    --set ambient.enabled=true \
+    --set ambient.captureMode=ebpf \
+    --set ambient.env.FERRUM_MESH_TOPOLOGY=node_waypoint \
+    "${CHART_METRICS_HELM_ARGS[@]}" \
+    --set nodeAgent.enabled=true \
+    --set nodeAgent.captureMode=ebpf \
+    --set nodeAgent.proxyMode=node_waypoint \
+    "$@"
+}
+
+# One outbound capture address case. $3 is the expected list of
+# FERRUM_MESH_OUTBOUND_LISTEN_ADDR* entries of the node-agent container, $4 the
+# expected NOTES warning: "<node-agent port> <proxy port>" for different ports,
+# "unchecked" for an address the chart cannot check, empty for no warning. The
+# rest are helm arguments.
+assert_node_waypoint_outbound_address() {
+  local chart="$1" label="$2" expected_env="$3" expected_warning="$4"
+  shift 4
+  local rendered notes actual_env actual_warning
+  rendered="$(render_node_waypoint_chart "$chart" --show-only templates/node-agent-daemonset.yaml "$@")"
+  actual_env="$(awk '/name: FERRUM_MESH_OUTBOUND_LISTEN_ADDR/ {
+    name = $NF; getline; gsub(/"/, "", $2); print name "=" $2
+  }' <<<"$rendered")"
+  if [[ "$actual_env" != "$expected_env" ]]; then
+    echo "NodeWaypoint outbound address ($label): node-agent env is '$actual_env', expected '$expected_env'" >&2
+    exit 1
+  fi
+  notes="$(render_node_waypoint_chart "$chart" --show-only templates/notes-check.yaml "$@")"
+  actual_warning="$(awk '
+    /WARNING: the chart cannot check the address/ { print "unchecked"; exit }
+    /WARNING: nodeAgent.env.FERRUM_MESH_OUTBOUND_LISTEN_ADDR/ { warned = 1 }
+    warned && /redirect captured connections to port/ { sub(/.*to port /, ""); sub(/,.*/, ""); agent = $0 }
+    warned && /proxy listens on port/ { sub(/.*on port /, ""); sub(/,.*/, ""); print agent " " $0; exit }
+  ' <<<"$notes")"
+  if [[ "$actual_warning" != "$expected_warning" ]]; then
+    echo "NodeWaypoint outbound address ($label): NOTES warning is '$actual_warning', expected '$expected_warning'" >&2
+    printf '%s\n' "$notes" >&2
+    exit 1
+  fi
+}
+
+# $3 is "warn" or "quiet"; the rest are helm arguments.
+assert_node_waypoint_node_ip_notes() {
+  local chart="$1" label="$2" expected="$3"
+  shift 3
+  local notes actual=quiet
+  notes="$(render_node_waypoint_chart "$chart" --show-only templates/notes-check.yaml "$@")"
+  if grep -q "WARNING: nodeAgent.trustedKubeletProbeSourceIps names no address" <<<"$notes"; then
+    actual=warn
+  fi
+  if [[ "$actual" != "$expected" ]]; then
+    echo "NodeWaypoint node source address ($label): NOTES result is $actual, expected $expected" >&2
+    printf '%s\n' "$notes" >&2
+    exit 1
+  fi
+}
+
+render_node_waypoint_notes_assertions() {
+  local dir chart
+  dir="$(mktemp -d)"
+  chart="$dir/chart"
+  cp -R "$CHART_DIR" "$chart"
+  # `helm template` never prints NOTES.txt, so the copy renders it in a ConfigMap.
+  mv "$chart/templates/NOTES.txt" "$chart/notes.tpl"
+  cat >"$chart/templates/notes-check.yaml" <<'EOF'
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notes-check
+data:
+  notes: |
+{{ tpl (.Files.Get "notes.tpl") . | indent 4 }}
+EOF
+
+  local var=FERRUM_MESH_OUTBOUND_LISTEN_ADDR
+  assert_node_waypoint_outbound_address "$chart" "no address" "" ""
+  assert_node_waypoint_outbound_address "$chart" "ambient only" "$var=127.0.0.1:15101" "" \
+    --set-string "ambient.env.$var=127.0.0.1:15101"
+  assert_node_waypoint_outbound_address "$chart" "ambient port 0" "$var=127.0.0.1:0" "" \
+    --set-string "ambient.env.$var=127.0.0.1:0"
+  assert_node_waypoint_outbound_address "$chart" "equal ports" "$var=[::1]:15101" "" \
+    --set-string "ambient.env.$var=127.0.0.1:15101" \
+    --set-string "nodeAgent.env.$var=[::1]:15101"
+  assert_node_waypoint_outbound_address "$chart" "different ports" "$var=127.0.0.1:15102" "15102 15101" \
+    --set-string "ambient.env.$var=127.0.0.1:15101" \
+    --set-string "nodeAgent.env.$var=127.0.0.1:15102"
+  assert_node_waypoint_outbound_address "$chart" "node-agent only" "$var=127.0.0.1:15102" "15102 15001" \
+    --set-string "nodeAgent.env.$var=127.0.0.1:15102"
+  assert_node_waypoint_outbound_address "$chart" "node-agent port 0" "$var=127.0.0.1:0" "" \
+    --set-string "nodeAgent.env.$var=127.0.0.1:0"
+  # The node-agent keeps 15001 for a value it cannot parse.
+  assert_node_waypoint_outbound_address "$chart" "port without host" "$var=15101" unchecked \
+    --set-string "ambient.env.$var=127.0.0.1:15101" \
+    --set-string "nodeAgent.env.$var=15101"
+  assert_node_waypoint_outbound_address "$chart" "host name" "$var=localhost:15101" unchecked \
+    --set-string "ambient.env.$var=127.0.0.1:15101" \
+    --set-string "nodeAgent.env.$var=localhost:15101"
+  local suffix
+  for suffix in _FILE _VAULT _AWS _AZURE _GCP; do
+    assert_node_waypoint_outbound_address "$chart" "node-agent $suffix" "$var$suffix=reference" "" \
+      --set-string "ambient.env.$var=127.0.0.1:15101" \
+      --set-string "nodeAgent.env.$var$suffix=reference"
+    assert_node_waypoint_outbound_address "$chart" "ambient $suffix" "" "" \
+      --set-string "ambient.env.$var$suffix=reference"
+  done
+
+  assert_node_waypoint_node_ip_notes "$chart" "unset" warn
+  assert_node_waypoint_node_ip_notes "$chart" "blank and commas" warn \
+    --set-string "nodeAgent.trustedKubeletProbeSourceIps=$(helm_set_string_escape " , ,")"
+  assert_node_waypoint_node_ip_notes "$chart" "set" quiet \
+    --set-string "nodeAgent.trustedKubeletProbeSourceIps=10.244.1.1"
+  assert_node_waypoint_node_ip_notes "$chart" "external NODE_IPS" quiet \
+    --set-string "nodeAgent.env.FERRUM_NODE_AGENT_NODE_IPS_VAULT=reference"
+  assert_node_waypoint_node_ip_notes "$chart" "external NODE_IP" quiet \
+    --set-string "nodeAgent.env.FERRUM_NODE_AGENT_NODE_IP_FILE=reference"
+  rm -rf "$dir"
+}
+
 render_chart_assertions() {
   log "rendering chart defaults for eBPF image selection"
   local rendered
@@ -696,6 +820,8 @@ render_chart_assertions() {
     grep -nE 'FERRUM_NODE_AGENT_NODE_IPS|trustedKubeletProbeSourceIps' <<<"$rendered" >&2 || true
     exit 1
   fi
+
+  render_node_waypoint_notes_assertions
 
   if ! helm template "$RELEASE" "$CHART_DIR" \
     --namespace "$MESH_NS" \
