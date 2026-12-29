@@ -412,7 +412,7 @@ pub const BUILTIN_PLUGIN_PARITY_META: &[BuiltinPluginParityMeta] = &[
         name: "ai_transcript_audit",
         classification: BuiltinPluginClassification::Public,
         priority: 2740,
-        active_phases: "before_proxy, on_backend_path_resolved, on_final_request_body, after_proxy, on_final_response_body, on_response_committed, response_stream_inspector, on_response_stream_terminated, log",
+        active_phases: "before_proxy, on_backend_path_resolved, on_final_request_body, after_proxy, on_final_response_body, on_response_committed, on_response_stream_selected, response_stream_inspector, on_response_stream_terminated, log",
         matrix_protocols: HTTP_GRPC_PROTOCOLS,
         protocol_rationale: "HTTP AI transcript capture to a configured sink; native gRPC only for methods enrolled in the descriptor-based `grpc` block",
     },

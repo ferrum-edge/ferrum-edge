@@ -934,6 +934,7 @@ const LIFECYCLE_HOOKS: &[&str] = &[
     "on_response_body_transformed",
     "on_final_response_body",
     "on_response_committed",
+    "on_response_stream_selected",
     "response_stream_inspector",
     "on_response_stream_terminated",
     "log",
@@ -1060,7 +1061,7 @@ const OPERATIONAL_PHASE_DECLARATIONS: &[OperationalPhaseDeclaration] = &[
             ("on_request_received", "on_request_received (IP mode)"),
             ("authorize", "authorize (consumer mode)"),
             ("before_proxy", "before_proxy"),
-            // `mcp_tool_calls` over a coded body `before_proxy` cannot read.
+            // `mcp_tool_calls` over a coded body whose label is not JSON.
             (
                 "on_final_request_body_with_context",
                 "on_final_request_body",
@@ -1087,6 +1088,8 @@ const OPERATIONAL_PHASE_DECLARATIONS: &[OperationalPhaseDeclaration] = &[
             ("after_proxy", "after_proxy"),
             ("on_final_response_body", "on_final_response_body"),
             ("on_response_committed", "on_response_committed"),
+            // Runs even where no chunk inspector can be attached.
+            ("on_response_stream_selected", "on_response_stream_selected"),
             ("response_stream_inspector", "response_stream_inspector"),
             (
                 "on_response_stream_terminated",

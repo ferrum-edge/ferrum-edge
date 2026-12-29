@@ -7042,7 +7042,7 @@ a previous rank's higher risk — are unaffected. See the guide's
 
 ### `ai_transcript_audit`
 
-**Priority:** 2740 · **Phases:** `before_proxy`, `on_backend_path_resolved`, `on_final_request_body`, `after_proxy`, `on_final_response_body`, `on_response_committed`, `response_stream_inspector`, `on_response_stream_terminated`, `log` · **Protocols:** HTTP, gRPC · **Failure policy:** `KeepLastKnownGood`
+**Priority:** 2740 · **Phases:** `before_proxy`, `on_backend_path_resolved`, `on_final_request_body`, `after_proxy`, `on_final_response_body`, `on_response_committed`, `on_response_stream_selected`, `response_stream_inspector`, `on_response_stream_terminated`, `log` · **Protocols:** HTTP, gRPC · **Failure policy:** `KeepLastKnownGood`
 
 Controlled AI payload capture for compliance review, incident response, support debugging, and evaluation datasets. It captures redacted AI requests and responses, keyed body hashes, model/provider, token, guardrail, tool, and cache metadata, and exports them asynchronously in batches to an HTTP collector. It observes and redacts; it does not enforce policy.
 

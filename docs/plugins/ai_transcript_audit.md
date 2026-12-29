@@ -2,7 +2,7 @@
 
 Part of the [Plugin Reference](../plugins.md).
 
-**Priority:** 2740 · **Phases:** `before_proxy`, `on_backend_path_resolved`, `on_final_request_body`, `after_proxy`, `on_final_response_body`, `on_response_committed`, `response_stream_inspector`, `on_response_stream_terminated`, `log` · **Protocols:** HTTP, gRPC · **Failure policy:** `KeepLastKnownGood`
+**Priority:** 2740 · **Phases:** `before_proxy`, `on_backend_path_resolved`, `on_final_request_body`, `after_proxy`, `on_final_response_body`, `on_response_committed`, `on_response_stream_selected`, `response_stream_inspector`, `on_response_stream_terminated`, `log` · **Protocols:** HTTP, gRPC · **Failure policy:** `KeepLastKnownGood`
 
 Controlled AI payload capture for compliance review, incident response, customer-support debugging, and offline evaluation datasets. It captures the AI request and response (after redaction), keyed HMAC-SHA256 body hashes, model/provider, token metadata, guardrail decisions, tool names, and cache metadata, then exports them asynchronously to an HTTP collector in batches. It complements the transaction-logging plugins (which summarize metadata/metrics); this plugin is for controlled *payload* capture with redaction, hashing, sampling, size caps, and retention boundaries.
 

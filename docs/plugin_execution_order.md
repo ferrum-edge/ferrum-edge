@@ -1904,7 +1904,7 @@ Given all built-in plugins enabled, the execution order is:
 | 26 | `mesh_authz` | 2075 | authorize, before_proxy, after_proxy, apply_websocket_handshake_response_headers, on_stream_connect |
 | 27 | `opa` | 2080 | authorize |
 | 28 | `adaptive_concurrency` | 2090 | backend_admission |
-| 29 | `ai_transcript_audit` | 2740 | before_proxy, on_backend_path_resolved, on_final_request_body, after_proxy, on_final_response_body, on_response_committed, response_stream_inspector, on_response_stream_terminated, log |
+| 29 | `ai_transcript_audit` | 2740 | before_proxy, on_backend_path_resolved, on_final_request_body, after_proxy, on_final_response_body, on_response_committed, on_response_stream_selected, response_stream_inspector, on_response_stream_terminated, log |
 | 30 | `request_size_limiting` | 2800 | on_request_received, before_proxy, on_final_request_body |
 | 31 | `ws_message_size_limiting` | 2810 | parser-level frame/message limits |
 | 32 | `graphql` | 2850 | before_proxy, on_final_request_body |
