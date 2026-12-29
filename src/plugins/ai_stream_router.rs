@@ -237,10 +237,11 @@ use super::utils::ai_model_glob::{
     matches_model_glob,
 };
 use super::utils::ai_translation::{
-    MAX_TOOL_ARGUMENTS_BYTES, MAX_TOOL_CALL_ID_BYTES, ParsedToolCall, ToolArgumentsField,
-    ToolCallIdError, openai_max_output_tokens, openai_sampling_number, parse_openai_tool_calls,
-    parse_tool_arguments_object, present_tool_calls, read_tool_call_id,
-    screen_gemini_strict_schema_document, tool_result_text, valid_tool_name,
+    ControlRefusal, MAX_TOOL_ARGUMENTS_BYTES, MAX_TOOL_CALL_ID_BYTES, ParsedToolCall,
+    ToolArgumentsField, ToolCallIdError, openai_max_output_tokens, openai_sampling_number,
+    parse_openai_tool_calls, parse_tool_arguments_object, present_tool_calls, read_tool_call_id,
+    refuse_untranslatable_controls, screen_gemini_strict_schema_document, tool_result_text,
+    valid_tool_name,
 };
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::content_encoding::{
@@ -2268,8 +2269,8 @@ fn present<'a>(openai_body: &'a Value, field: &str) -> Option<&'a Value> {
 
 /// Shared closed-shape checks for OpenAI parameters neither translated provider
 /// can represent in a streamed generation (`logit_bias`, `logprobs`,
-/// `top_logprobs`) plus the output bound, sampling-number, `stop`, and
-/// `parallel_tool_calls` typing.
+/// `top_logprobs`, and the controls `ai_federation` refuses too) plus the
+/// output bound, sampling-number, `stop`, and `parallel_tool_calls` typing.
 fn validate_common_request_params(
     openai_body: &Value,
     provider_label: &str,
@@ -2323,7 +2324,17 @@ fn validate_common_request_params(
             "parallel_tool_calls must be a boolean",
         ));
     }
-    Ok(())
+    refuse_untranslatable_controls(openai_body).map_err(|refusal| match refusal {
+        ControlRefusal::Unrepresentable {
+            param,
+            field,
+            detail,
+        } => ParamRejection::unsupported(
+            param,
+            format!("{field} is not supported for {provider_label} translation ({detail})"),
+        ),
+        ControlRefusal::Malformed { param, message } => ParamRejection::invalid(param, message),
+    })
 }
 
 /// `n`, as a positive integer, when present.
@@ -2442,6 +2453,14 @@ fn validate_anthropic_request_params(openai_body: &Value) -> Result<(), ParamRej
 /// refuse.
 fn validate_gemini_request_params(openai_body: &Value) -> Result<(), ParamRejection> {
     validate_common_request_params(openai_body, "Gemini")?;
+    // Gemini has thinking budgets and levels that differ between model
+    // families, so no value means what the client asked for.
+    if present(openai_body, "reasoning_effort").is_some() {
+        return Err(ParamRejection::unsupported(
+            "reasoning_effort",
+            "reasoning_effort has no Gemini equivalent",
+        ));
+    }
     openai_choice_count(openai_body)?;
     for penalty in ["presence_penalty", "frequency_penalty"] {
         if present(openai_body, penalty).is_some_and(|value| !value.is_number()) {

@@ -17,7 +17,9 @@
 //!   [`openai_max_output_tokens`]) and the sampling numbers (`temperature`,
 //!   `top_p`, [`openai_sampling_number`]) are read, with JSON `null` treated
 //!   as absent and any other mistyped value rejected rather than forwarded,
-//!   dropped, or replaced by a default.
+//!   dropped, or replaced by a default;
+//! - which request controls no translated provider can represent
+//!   ([`refuse_untranslatable_controls`]).
 //!
 //! Buffered vs streaming protocol handling, error envelopes, and each plugin's
 //! own error prefix stay in the plugins. Diagnostics here name the offending
@@ -404,6 +406,93 @@ pub(crate) fn openai_sampling_number<'a>(
         Some(value) if value.is_number() => Ok(Some(value)),
         Some(_) => Err(format!("{field} must be a number")),
     }
+}
+
+// ── Controls without a translation ────────────────────────────────────────
+
+/// Generation-affecting request fields that no translated provider can
+/// represent, whatever their value. `verbosity` and `reasoning` have no native
+/// control that keeps the client's meaning, and the legacy `functions` /
+/// `function_call` pair declares tools the adapters only accept as `tools` /
+/// `tool_choice`. `reasoning_effort` is not listed: the streaming Anthropic
+/// adapter maps it, and every other adapter refuses it for itself.
+const UNTRANSLATABLE_FIELDS: &[&str] = &[
+    "reasoning",
+    "verbosity",
+    "audio",
+    "prediction",
+    "web_search_options",
+    "functions",
+    "function_call",
+];
+
+/// Why [`refuse_untranslatable_controls`] refused a request. `param` is the
+/// top-level request member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ControlRefusal {
+    /// The control is well formed and has no translation. `field` is its path.
+    Unrepresentable {
+        param: &'static str,
+        field: String,
+        detail: &'static str,
+    },
+    /// The control has the wrong type.
+    Malformed {
+        param: &'static str,
+        message: String,
+    },
+}
+
+/// Refuse the request controls that no translated provider can represent, so
+/// that a translation built from a fixed field set never drops one silently.
+/// JSON `null` is absent, and `strict: false` and text-only `modalities` ask
+/// for nothing that a translation leaves out.
+pub(crate) fn refuse_untranslatable_controls(openai_body: &Value) -> Result<(), ControlRefusal> {
+    let present = |field: &str| openai_body.get(field).filter(|value| !value.is_null());
+    for &param in UNTRANSLATABLE_FIELDS {
+        if present(param).is_some() {
+            return Err(ControlRefusal::Unrepresentable {
+                param,
+                field: param.to_string(),
+                detail: "no translated equivalent",
+            });
+        }
+    }
+    if let Some(modalities) = present("modalities") {
+        let text_only = modalities
+            .as_array()
+            .is_some_and(|values| values.iter().all(|value| value.as_str() == Some("text")));
+        if !text_only {
+            return Err(ControlRefusal::Unrepresentable {
+                param: "modalities",
+                field: "modalities".to_string(),
+                detail: "only text output is translated",
+            });
+        }
+    }
+    let tools = openai_body.get("tools").and_then(Value::as_array);
+    for (index, tool) in tools.into_iter().flatten().enumerate() {
+        match tool
+            .get("function")
+            .and_then(|function| function.get("strict"))
+        {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+            Some(Value::Bool(true)) => {
+                return Err(ControlRefusal::Unrepresentable {
+                    param: "tools",
+                    field: format!("tools[{index}].function.strict"),
+                    detail: "strict function-schema adherence has no native equivalent",
+                });
+            }
+            Some(_) => {
+                return Err(ControlRefusal::Malformed {
+                    param: "tools",
+                    message: format!("tools[{index}].function.strict must be a boolean"),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 // ── Tool calls and tool results ───────────────────────────────────────────

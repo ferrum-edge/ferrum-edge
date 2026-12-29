@@ -358,3 +358,78 @@ async fn output_bound_and_sampling_rules_match_on_both_route_kinds() {
         }
     }
 }
+
+/// A control that no translated provider can represent gets the same answer on
+/// both route kinds, and so do the values that ask for nothing.
+#[tokio::test]
+async fn untranslatable_controls_match_on_both_route_kinds() {
+    let strict_tool = |strict: Value| {
+        json!({"tools": [{
+            "type": "function",
+            "function": {"name": "lookup", "strict": strict}
+        }]})
+    };
+    let cases: [(&str, Value, bool); 16] = [
+        ("reasoning", json!({"reasoning": {"effort": "high"}}), false),
+        ("verbosity", json!({"verbosity": "low"}), false),
+        ("audio", json!({"audio": {"voice": "alloy"}}), false),
+        (
+            "prediction",
+            json!({"prediction": {"type": "content", "content": "x"}}),
+            false,
+        ),
+        (
+            "web_search_options",
+            json!({"web_search_options": {}}),
+            false,
+        ),
+        (
+            "functions",
+            json!({"functions": [{"name": "lookup"}]}),
+            false,
+        ),
+        ("function_call", json!({"function_call": "auto"}), false),
+        (
+            "audio modality",
+            json!({"modalities": ["text", "audio"]}),
+            false,
+        ),
+        ("modalities string", json!({"modalities": "text"}), false),
+        ("strict tool", strict_tool(json!(true)), false),
+        ("mistyped strict", strict_tool(json!("yes")), false),
+        ("text modality", json!({"modalities": ["text"]}), true),
+        ("non-strict tool", strict_tool(json!(false)), true),
+        ("null strict", strict_tool(json!(null)), true),
+        (
+            "null controls",
+            json!({"reasoning": null, "functions": null, "modalities": null}),
+            true,
+        ),
+        (
+            "null reasoning_effort",
+            json!({"reasoning_effort": null}),
+            true,
+        ),
+    ];
+    for (provider_type, model) in [
+        ("anthropic", "claude-sonnet-4-20250514"),
+        ("google_gemini", "gemini-2.0-flash"),
+    ] {
+        for (label, fields, admitted) in &cases {
+            assert_both(
+                provider_type,
+                label,
+                sampling_request(model, fields.clone()),
+                *admitted,
+            )
+            .await;
+        }
+    }
+    assert_both(
+        "google_gemini",
+        "reasoning_effort",
+        sampling_request("gemini-2.0-flash", json!({"reasoning_effort": "high"})),
+        false,
+    )
+    .await;
+}

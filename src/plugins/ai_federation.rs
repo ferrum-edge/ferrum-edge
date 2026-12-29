@@ -118,8 +118,9 @@ use super::utils::ai_model_glob::{
     matches_model_glob,
 };
 use super::utils::ai_translation::{
-    self, MAX_TOOL_CALL_ID_BYTES, ToolCallIdError, present_tool_calls, read_tool_call_id,
-    screen_gemini_strict_schema_document, valid_tool_call_id, valid_tool_name,
+    self, ControlRefusal, MAX_TOOL_CALL_ID_BYTES, ToolCallIdError, present_tool_calls,
+    read_tool_call_id, refuse_untranslatable_controls, screen_gemini_strict_schema_document,
+    valid_tool_call_id, valid_tool_name,
 };
 use super::utils::ambient_cloud_credentials::{
     ALLOW_CUSTOM_ENDPOINT_WITH_AMBIENT_CREDENTIALS, AmbientAwsEndpointScope, AwsCredentialSources,
@@ -3653,64 +3654,22 @@ fn translated_generation_controls(
             "no native token-bias control",
         ));
     }
-    // Generation-affecting fields with no faithful native mapping on these
-    // adapters. Reasoning depth (`reasoning_effort` / `reasoning`) maps to
-    // model-family-specific thinking budgets or levels, and `verbosity` has
-    // no native control, so translating either would substitute a setting the
-    // client never chose. The legacy `functions` / `function_call` pair
-    // declares tools the adapters only accept as `tools` / `tool_choice`.
-    for field in [
-        "reasoning_effort",
-        "reasoning",
-        "verbosity",
-        "audio",
-        "prediction",
-        "web_search_options",
-        "functions",
-        "function_call",
-    ] {
-        if present_non_null(body, field).is_some() {
-            return Err(unrepresentable_control(
-                adapter,
-                field,
-                "no translated equivalent",
-            ));
-        }
+    // Reasoning depth maps to model-family-specific thinking budgets or levels
+    // on these adapters, so translating it would substitute a setting the
+    // client never chose.
+    if present_non_null(body, "reasoning_effort").is_some() {
+        return Err(unrepresentable_control(
+            adapter,
+            "reasoning_effort",
+            "no translated equivalent",
+        ));
     }
-    if let Some(modalities) = present_non_null(body, "modalities") {
-        let text_only = modalities
-            .as_array()
-            .is_some_and(|values| values.iter().all(|value| value.as_str() == Some("text")));
-        if !text_only {
-            return Err(unrepresentable_control(
-                adapter,
-                "modalities",
-                "only text output is translated",
-            ));
+    refuse_untranslatable_controls(body).map_err(|refusal| match refusal {
+        ControlRefusal::Unrepresentable { field, detail, .. } => {
+            unrepresentable_control(adapter, &field, detail)
         }
-    }
-    if let Some(tools) = body.get("tools").and_then(Value::as_array) {
-        for (index, tool) in tools.iter().enumerate() {
-            match tool
-                .get("function")
-                .and_then(|function| function.get("strict"))
-            {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-                Some(Value::Bool(true)) => {
-                    return Err(unrepresentable_control(
-                        adapter,
-                        &format!("tools[{index}].function.strict"),
-                        "strict function-schema adherence has no native equivalent",
-                    ));
-                }
-                Some(_) => {
-                    return Err(format!(
-                        "ai_federation: tools[{index}].function.strict must be a boolean"
-                    ));
-                }
-            }
-        }
-    }
+        ControlRefusal::Malformed { message, .. } => format!("ai_federation: {message}"),
+    })?;
 
     // Controls only the Gemini/Vertex `generationConfig` represents.
     if adapter != NativeAdapter::Gemini {
