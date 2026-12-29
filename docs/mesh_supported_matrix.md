@@ -262,8 +262,8 @@ section is canonical for the detail.
   or to the whole mesh in the Istio root namespace. Scope these with a workload
   selector. See [RequestAuthentication](mesh.md#requestauthentication) and
   [Telemetry API](mesh.md#telemetry-api).
-- **`RequestAuthentication` `jwtRules[].outputPayloadToHeader` / `fromCookies`**
-  — **Deferred** (issue #4277), reported by field name only.
+- **`RequestAuthentication` `jwtRules[].outputPayloadToHeader` / `fromCookies` /
+  `timeout`** — **Deferred** (issue #4277), reported by field name only.
   `outputClaimToHeaders` IS applied: every declared header is stripped from the
   inbound request and re-asserted only from a validated claim. See
   [RequestAuthentication](mesh.md#requestauthentication).

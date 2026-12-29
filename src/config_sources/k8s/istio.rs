@@ -1968,10 +1968,10 @@ fn translate_jwt_rule(object: &K8sObject, rule: &Value) -> Result<MeshJwtRule, K
 
     // Recognized-but-unenforced JWT-rule fields. Warn by FIELD NAME only —
     // a `fromCookies` entry names the cookie a token rides in, so echoing the
-    // value would log a credential location. The same pair is surfaced in the
-    // resource's `deferred_fields` status block
+    // value would log a credential location. The same fields are surfaced in
+    // the resource's `deferred_fields` status block
     // (`request_authentication_deferred_fields`); keep the two in sync.
-    for field in ["outputPayloadToHeader", "fromCookies"] {
+    for field in ["outputPayloadToHeader", "fromCookies", "timeout"] {
         if rule.get(field).is_some() {
             tracing::warn!(
                 namespace = %sanitize_startup_cause(

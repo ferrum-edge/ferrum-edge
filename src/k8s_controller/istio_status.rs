@@ -2501,6 +2501,12 @@ fn request_authentication_deferred_fields(spec: &Value) -> Vec<&'static str> {
              use fromHeaders or fromParams)",
         );
     }
+    if any_rule_has("timeout") {
+        deferred.push(
+            "jwtRules[].timeout (not applied: the JWKS fetch uses the gateway's own HTTP client \
+             timeout)",
+        );
+    }
     deferred
 }
 

@@ -1369,11 +1369,12 @@ fn deferred_fields_for(obj: K8sObject) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `outputPayloadToHeader` / `fromCookies` are recognized but unenforced, so
-/// they must be visible in `kubectl describe` — by FIELD NAME only. Echoing a
-/// `fromCookies` VALUE would publish the cookie a token rides in.
+/// `outputPayloadToHeader` / `fromCookies` / `timeout` are recognized but
+/// unenforced, so they must be visible in `kubectl describe` — by FIELD NAME
+/// only. Echoing a `fromCookies` VALUE would publish the cookie a token rides
+/// in.
 #[test]
-fn request_authentication_reports_output_payload_and_cookie_fields_as_deferred() {
+fn request_authentication_reports_unenforced_jwt_rule_fields_as_deferred() {
     let deferred = deferred_fields_for(object(
         "security.istio.io/v1",
         "RequestAuthentication",
@@ -1384,6 +1385,7 @@ fn request_authentication_reports_output_payload_and_cookie_fields_as_deferred()
                 "jwksUri": "https://issuer.example.com/jwks",
                 "outputPayloadToHeader": "x-jwt-payload",
                 "fromCookies": ["session-token"],
+                "timeout": "2s",
             }]
         }),
     ));
@@ -1396,6 +1398,12 @@ fn request_authentication_reports_output_payload_and_cookie_fields_as_deferred()
     );
     assert!(
         deferred.iter().any(|entry| entry.contains("fromCookies")),
+        "{deferred:?}"
+    );
+    assert!(
+        deferred
+            .iter()
+            .any(|entry| entry.starts_with("jwtRules[].timeout ")),
         "{deferred:?}"
     );
     assert!(

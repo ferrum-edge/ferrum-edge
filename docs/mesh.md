@@ -2953,11 +2953,12 @@ destinations.
   so an operator global `mesh_authz` that replaces it (possible only without
   transparent capture) also replaces the check.
 
-**Deferred JWT-rule fields**: `outputPayloadToHeader` and `fromCookies` are
-recognized but not enforced. Both are surfaced in
+**Deferred JWT-rule fields**: `outputPayloadToHeader`, `fromCookies` and
+`timeout` are recognized but not enforced. They are surfaced in
 `status.ferrum.translation.deferred_fields` by FIELD NAME only — a `fromCookies`
 entry names the cookie a token rides in, so the value is never republished into
-a cluster-readable status object.
+a cluster-readable status object. With `timeout` not enforced, a JWKS fetch
+keeps the gateway's own HTTP client timeout.
 
 **`targetRef` / `targetRefs`**: rejected (`FerrumAccepted=False` / `Invalid`).
 Only `AuthorizationPolicy` implements end-to-end attachment; a
