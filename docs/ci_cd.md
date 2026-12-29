@@ -930,14 +930,14 @@ part of the machine-enforced publication gate
 
 | Workflow | Pull-request trigger | Post-merge trigger |
 |---|---|---|
-| `pool-internal-profile.yml` | `src/pool_profile/**`, its macros, `tests/unit/gateway_core/pool_profile*`, its harness script/manifests/doc, the workflow | daily schedule on the `main` tip, covering every shared surface the observers hook into |
-| `h1-internal-profile.yml` | `src/h1_profile/**`, `tests/unit/gateway_core/h1_profile*`, `tests/functional/h1_cadence_tests.rs`, its harness scripts/doc, the workflow | daily schedule on the `main` tip, covering every shared surface the observers hook into |
-| `udp-internal-profile.yml` | `src/udp_profile/**`, its macros, `tests/unit/gateway_core/udp_profile*`, its harness script/manifests/doc, the workflow | daily schedule on the `main` tip, covering every shared surface the observers hook into |
+| `pool-internal-profile.yml` | `src/pool_profile/**`, its macros, `tests/unit/gateway_core/pool_profile*`, its harness script/manifests/doc, the workflow | twice-weekly schedule (Monday, Thursday) on the `main` tip, covering every shared surface the observers hook into |
+| `h1-internal-profile.yml` | `src/h1_profile/**`, `tests/unit/gateway_core/h1_profile*`, `tests/functional/h1_cadence_tests.rs`, its harness scripts/doc, the workflow | twice-weekly schedule (Monday, Thursday) on the `main` tip, covering every shared surface the observers hook into |
+| `udp-internal-profile.yml` | `src/udp_profile/**`, its macros, `tests/unit/gateway_core/udp_profile*`, its harness script/manifests/doc, the workflow | twice-weekly schedule (Monday, Thursday) on the `main` tip, covering every shared surface the observers hook into |
 
 In the 30 days before this change (646 merged pull requests), these three
 workflows ran on 281, 203 and 131 pull requests. Only 5 of those 615 runs
 would still trigger on the narrowed paths. The rest, at least 30,000
-runner-minutes a month net of the daily runs, came from shared paths. See
+runner-minutes a month net of the scheduled runs, came from shared paths. See
 [ci_pr_validation_review_2026_09_24.md](ci_pr_validation_review_2026_09_24.md).
 
 **Auxiliary workflow concurrency.** Each path-filtered auxiliary workflow that
@@ -1993,12 +1993,13 @@ was proven `false`, and otherwise reports the live job's result.
 
 #### 6. Performance Regression Job (`performance-regression.yml`)
 
-**Runs**: `ubuntu-26.04`, once a day (`schedule`, 06:17 UTC) against the tip
-of `main`, and on manual dispatch. It is not part of `ci.yml`, the `Tests`
-aggregate, or any pull-request or main-push validation: the ci-release build,
-the self-relative overhead benchmark, and the Criterion microbenchmarks are
-deliberately out of band so they never sit on the PR or merge critical path.
-A red daily run marks that `main` tip as performance-regressed for triage.
+**Runs**: `ubuntu-26.04`, twice a week (`schedule`, Monday and Thursday 06:17
+UTC) against the tip of `main`, and on manual dispatch. It is not part of
+`ci.yml`, the `Tests` aggregate, or any pull-request or main-push validation:
+the ci-release build, the self-relative overhead benchmark, and the Criterion
+microbenchmarks are deliberately out of band so they never sit on the PR or
+merge critical path.
+A red scheduled run marks that `main` tip as performance-regressed for triage.
 Immediately after checkout, the job always runs lightweight protocol-perf static
 validation (no benchmarks): workflow verifier `--self-test`,
 repository-contract verification, evaluator `--self-test`, and
@@ -2054,9 +2055,9 @@ this cache is intended to accelerate.
 Hosted follow-ups that still need measured evidence before changing
 measurement fidelity:
 
-- sccache hit rates on the `ci-release` gateway build (thin LTO). Do not
-  introduce a dedicated non-LTO perf profile until those stats are attached
-  and budgets are re-baselined.
+- sccache hit rates on the `ci-release` gateway build, which already compiles
+  without LTO (`lto = "off"`). Do not introduce a dedicated perf profile until
+  those stats are attached and budgets are re-baselined.
 
 Every scheduled or manual run executes all four Criterion microbenchmarks (IP
 restriction, WRR, RoundRobin, AI semantic-cache cleanup); the workflow has no
@@ -2133,7 +2134,8 @@ unchanged.
 
 **Failures**:
 - Indicate a performance regression on the `main` tip
-- Triage the day's merges and fix or revert; the check does not block merges
+- Triage the merges since the previous run and fix or revert; the check does
+  not block merges
 
 #### 7. Cross-Platform Build Jobs
 
