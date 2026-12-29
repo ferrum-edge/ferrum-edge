@@ -477,12 +477,15 @@ response body:
   terminal paths normally await every `log()` hook before the handler returns
   the response. Direct endpoint or filesystem I/O in the hook therefore adds
   latency, and multiple slow hooks add that latency serially. Buffered H1/H2
-  requests are the exception in two cases: an active absolute gRPC deadline, and
-  an authenticated request carrying an authorization-lifetime plan. In both,
-  Ferrum moves the owned terminal log state to a five-second detached cleanup
-  task — so a blocked sink can neither delay the terminal RPC response nor hold
-  the request task past the credential's expiry once the authoritative
-  authorization gate has already chosen the client-visible response. The hooks
+  requests are the exception in three cases: an active absolute gRPC deadline, an
+  authenticated request carrying an authorization-lifetime plan, and a direct
+  HTTP/2 passthrough upload that is still running when the response is ready. In
+  all three, Ferrum moves the owned terminal log state to a five-second detached
+  cleanup task — so a blocked sink can neither delay the terminal RPC response
+  nor hold the request task past the credential's expiry once the authoritative
+  authorization gate has already chosen the client-visible response. For the
+  upload, the task first waits for the final byte count, and the five seconds
+  start after that. The hooks
   still run sequentially, in the same order, over the single summary that
   describes that response.
 - Hyper-owned streamed H1/H2 and gRPC bodies return from the handler before the
@@ -1277,7 +1280,8 @@ pub struct RequestContext {
     /// Authentication mechanism that succeeded (e.g., "jwt_auth", "key_auth").
     /// None when no auth plugin identified the client.
     pub auth_method: Option<&'static str>,
-    pub timestamp_received: DateTime<Utc>,
+    /// `ferrum_edge::time_compat::UtcTimestamp`; Ferrum Edge does not use chrono.
+    pub timestamp_received: UtcTimestamp,
     /// Extra metadata plugins can attach (inter-plugin communication).
     /// `ferrum_edge::plugins::MetadataMap`: a `HashMap<String, String>` with an
     /// `ahash` hasher; build one with `MetadataMap::default()`.
