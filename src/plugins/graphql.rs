@@ -35,10 +35,12 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tracing::debug;
 
+use super::prometheus_metrics::{MetricsRegistry, global_registry};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::mcp_jsonrpc::content_type_charset_is_utf8;
 use super::utils::principal::Principal;
@@ -140,6 +142,7 @@ pub struct GraphqlPlugin {
     /// Rate limits by named operation
     operation_rate_limits: HashMap<String, RateSpec>,
     limiter: RateLimitBackend<String, DynamicHttpRateLimitAlgorithm>,
+    metrics: Arc<MetricsRegistry>,
     request_counter: AtomicU64,
     epoch_base: Instant,
     last_periodic_sweep_secs: AtomicU64,
@@ -300,11 +303,19 @@ impl GraphqlPlugin {
                 &semantics,
             )
             .map_err(|error| format!("graphql: {error}"))?,
+            metrics: global_registry(),
             request_counter: AtomicU64::new(0),
             epoch_base: Instant::now(),
             last_periodic_sweep_secs: AtomicU64::new(0),
             instance_id: NEXT_GRAPHQL_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
         })
+    }
+
+    /// Give external metric tests their own registry instead of racing other
+    /// plugins' process-wide counter updates. Production uses the global registry.
+    pub(crate) fn with_metrics_registry_for_test(mut self, registry: Arc<MetricsRegistry>) -> Self {
+        self.metrics = registry;
+        self
     }
 
     /// Whether this instance enforces on the same live local state as `other`.
@@ -2123,7 +2134,7 @@ impl GraphqlPlugin {
         {
             match self.check_rate(key, spec).await {
                 None => {
-                    super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
+                    self.metrics.record_rate_limit_exceeded();
                     return PluginResult::Reject {
                         status_code: 429,
                         body: CAPACITY_REJECT_BODY.to_string(),
@@ -2134,14 +2145,17 @@ impl GraphqlPlugin {
                     // Centralized enforcement could not be consulted under
                     // `redis_failure_policy: "fail_closed"`: refuse without
                     // advertising a budget this gateway is not enforcing. The
-                    // shared backend owns the once-per-outage warning.
+                    // shared backend owns the once-per-outage warning; the
+                    // counter is the per-request signal.
                     if outcome.enforcement_unavailable {
+                        self.metrics.record_rate_limit_enforcement_unavailable();
                         return PluginResult::Reject {
                             status_code: ENFORCEMENT_UNAVAILABLE_STATUS,
                             body: ENFORCEMENT_UNAVAILABLE_BODY.to_string(),
                             headers: json_content_type_header(),
                         };
                     }
+                    self.metrics.record_rate_limit_exceeded();
                     warn_sampled!(
                         op_type = %op.op_type,
                         plugin = "graphql",
@@ -2179,7 +2193,7 @@ impl GraphqlPlugin {
         {
             match self.check_rate(key, spec).await {
                 None => {
-                    super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
+                    self.metrics.record_rate_limit_exceeded();
                     return PluginResult::Reject {
                         status_code: 429,
                         body: CAPACITY_REJECT_BODY.to_string(),
@@ -2189,12 +2203,14 @@ impl GraphqlPlugin {
                 Some(outcome) if !outcome.allowed => {
                     // See the operation-type arm above.
                     if outcome.enforcement_unavailable {
+                        self.metrics.record_rate_limit_enforcement_unavailable();
                         return PluginResult::Reject {
                             status_code: ENFORCEMENT_UNAVAILABLE_STATUS,
                             body: ENFORCEMENT_UNAVAILABLE_BODY.to_string(),
                             headers: json_content_type_header(),
                         };
                     }
+                    self.metrics.record_rate_limit_exceeded();
                     warn_sampled!(
                         operation = %op_name,
                         plugin = "graphql",

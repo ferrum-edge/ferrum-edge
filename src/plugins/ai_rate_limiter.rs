@@ -1206,7 +1206,11 @@ impl AiRateLimiter {
     /// and the body names no endpoint, key, credential, or consumer identity —
     /// a caller must not learn that a centralized store exists, let alone its
     /// state.
+    ///
+    /// Build it only for a refusal the client receives: it is counted here, as
+    /// every rate-limit plugin counts its own.
     fn reject_enforcement_unavailable(&self) -> PluginResult {
+        super::prometheus_metrics::global_registry().record_rate_limit_enforcement_unavailable();
         PluginResult::Reject {
             status_code: ENFORCEMENT_UNAVAILABLE_STATUS,
             body: ENFORCEMENT_UNAVAILABLE_BODY.to_string(),
@@ -1294,7 +1298,8 @@ impl AiRateLimiter {
             if outcome.enforcement_unavailable {
                 // The shared failover backend emits one bounded operational
                 // warning per outage. Do not turn an unavailable dependency
-                // into one warning and one "exceeded" metric per request.
+                // into one warning and one "exceeded" metric per request; the
+                // refusal has its own counter.
                 return Err(self.reject_enforcement_unavailable());
             }
             super::prometheus_metrics::global_registry().record_rate_limit_exceeded();
@@ -2047,12 +2052,18 @@ impl AiRateLimiter {
         PluginResult::Continue
     }
 
+    /// Reconcile the reservation with the call's actual usage.
+    ///
+    /// `response_committed` means the response headers already left the gateway,
+    /// so an unavailable centralized store can be accounted for but no longer
+    /// answered with a refusal.
     async fn reconcile_usage(
         &self,
         ctx: &mut RequestContext,
         response_status: u16,
         actual_tokens: Option<u64>,
         unmetered_detail: &str,
+        response_committed: bool,
     ) -> PluginResult {
         let reserved_tokens = self.reserved_tokens(ctx);
         let reservation_id = self.reservation_id(ctx);
@@ -2124,8 +2135,9 @@ impl AiRateLimiter {
                             .fetch_add(actual_tokens, Ordering::Relaxed);
                     }
                     // Preserve the buffered/federated fail-closed response
-                    // contract; streamed callers cannot replace sent headers.
-                    if (200..300).contains(&response_status) {
+                    // contract; streamed callers cannot replace sent headers,
+                    // so nothing is refused there.
+                    if (200..300).contains(&response_status) && !response_committed {
                         return self.reject_enforcement_unavailable();
                     }
                     return PluginResult::Continue;
@@ -2540,7 +2552,7 @@ impl AiRateLimiter {
         }
 
         let _ = self
-            .reconcile_usage(ctx, response_status, actual_tokens, unmetered_detail)
+            .reconcile_usage(ctx, response_status, actual_tokens, unmetered_detail, true)
             .await;
     }
 }
@@ -3977,6 +3989,7 @@ impl Plugin for AiRateLimiter {
                         federation_status,
                         actual_tokens,
                         "ai_federation_metadata",
+                        false,
                     )
                     .await;
                 if !matches!(result, PluginResult::Continue) {
@@ -3985,7 +3998,7 @@ impl Plugin for AiRateLimiter {
             }
         } else if self.should_release_gateway_rejection(ctx) {
             let result = self
-                .reconcile_usage(ctx, 500, None, "gateway_rejection")
+                .reconcile_usage(ctx, 500, None, "gateway_rejection", false)
                 .await;
             if !matches!(result, PluginResult::Continue) {
                 return result;
@@ -4003,7 +4016,7 @@ impl Plugin for AiRateLimiter {
             // buffered `on_response_body` pass and the streamed terminal hook
             // clean no-ops.
             let result = self
-                .reconcile_usage(ctx, response_status, None, "non_2xx_response")
+                .reconcile_usage(ctx, response_status, None, "non_2xx_response", false)
                 .await;
             if !matches!(result, PluginResult::Continue) {
                 return result;
@@ -4335,7 +4348,7 @@ impl Plugin for AiRateLimiter {
                 response_status
             );
             let result = self
-                .reconcile_usage(ctx, response_status, None, "non_2xx_response")
+                .reconcile_usage(ctx, response_status, None, "non_2xx_response", false)
                 .await;
             // `after_proxy` already released (or will no-op on the marker) and
             // refreshed expose headers; re-apply so a body-hook-only caller still
@@ -4422,7 +4435,7 @@ impl Plugin for AiRateLimiter {
         }
 
         let result = self
-            .reconcile_usage(ctx, response_status, tokens, unmetered_detail)
+            .reconcile_usage(ctx, response_status, tokens, unmetered_detail, false)
             .await;
         // Production ordering is `after_proxy` (admission headers) →
         // `on_response_body` (reconcile). Re-apply so the final client-visible

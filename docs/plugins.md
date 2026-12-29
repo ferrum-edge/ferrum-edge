@@ -1873,8 +1873,9 @@ multiplied. `X-Gateway-Error` stays on the coarser nine-token header set.
 `error_class` from `ErrorClass::as_str` (omitted when unset). The
 `ferrum_rate_limit_exceeded_total` process counter aggregates each rejection,
 UDP drop, and WebSocket policy close produced by `rate_limiting`,
-`ai_rate_limiter`, `ws_rate_limiting`, and `udp_rate_limiting`; `rate_limiting`
-refusals and `ws_rate_limiting` closes caused by unavailable centralized enforcement under
+`ai_rate_limiter`, `graphql`, `grpc_method_router`, `ws_rate_limiting`, and
+`udp_rate_limiting`; the refusals, closes, and drops of these plugins caused by
+unavailable centralized enforcement under
 `redis_failure_policy: fail_closed` count in
 `ferrum_rate_limit_enforcement_unavailable_total` instead.
 `tcp_connection_throttle` refusals are not rate-limit rejections; they count on
@@ -6664,7 +6665,7 @@ The backend-path boundary is shared by the HTTP/1.1 + HTTP/2 handler (including 
 | `429` | `RESOURCE_EXHAUSTED` (8) | State capacity: a previously unseen caller key arrived while the local or Redis-fallback map is at its 100,000-key cap (body `{"error":"Rate limit state capacity exceeded"}`) | None |
 | `503` | `UNAVAILABLE` (14) | `sync_mode: redis` with `redis_failure_policy: fail_closed` and the centralized store cannot be consulted | None |
 
-On a quota `429`, `x-grpc-ratelimit-limit` is the matched rule's `max_requests` (for a service-level or default rule, the pooled budget), `x-grpc-ratelimit-remaining` is `0` (the refusal itself carries no other remaining count), and `x-grpc-ratelimit-method` is the refused method as `package.Service/Method` (no leading slash), not the rule that matched. On native gRPC they arrive as metadata on the trailers-only response. The capacity `429` carries none of them because it reflects gateway state pressure, not this caller's budget: a client that sees `RESOURCE_EXHAUSTED` without `x-grpc-ratelimit-limit` should treat it as gateway overload rather than its own quota. No rejection carries a retry hint (`retry-after` or `grpc-retry-pushback-ms`), so clients should back off with jitter. Both `429` kinds increment `ferrum_rate_limit_exceeded_total`; the `503` does not.
+On a quota `429`, `x-grpc-ratelimit-limit` is the matched rule's `max_requests` (for a service-level or default rule, the pooled budget), `x-grpc-ratelimit-remaining` is `0` (the refusal itself carries no other remaining count), and `x-grpc-ratelimit-method` is the refused method as `package.Service/Method` (no leading slash), not the rule that matched. On native gRPC they arrive as metadata on the trailers-only response. The capacity `429` carries none of them because it reflects gateway state pressure, not this caller's budget: a client that sees `RESOURCE_EXHAUSTED` without `x-grpc-ratelimit-limit` should treat it as gateway overload rather than its own quota. No rejection carries a retry hint (`retry-after` or `grpc-retry-pushback-ms`), so clients should back off with jitter. Both `429` kinds increment `ferrum_rate_limit_exceeded_total`; the `503` increments `ferrum_rate_limit_enforcement_unavailable_total` instead.
 
 **Counter storage** (`sync_mode`): gRPC method rate-limit counters support `local` and `redis` only. Database-backed counters are intentionally unsupported. Redis mode uses the shared failover limiter (same charge-then-compensate atomic multi-window admission over the same 16-sub-bucket trailing window, including its documented per-limit steady-state cost and clock contract — a refusal hands back every window it charged — configurable `redis_failure_policy`, Cluster screening, and instance-owned health tasks as `rate_limiting`). While Redis is unavailable the default `fail_closed` policy refuses the call with HTTP `503` (gRPC `UNAVAILABLE`, not `RESOURCE_EXHAUSTED`); `local_fallback` is the explicit opt-in to per-process counters. Local and Redis-fallback maps are capped at 100,000 keys with sampled below-cap stale pruning (every 1,024 rate checks, cooldown-gated to at most once per second) and atomic admission that denies previously unseen local/fallback keys at capacity without deleting active budgets.
 

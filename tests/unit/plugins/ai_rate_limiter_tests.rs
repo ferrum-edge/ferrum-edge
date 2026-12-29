@@ -6915,6 +6915,49 @@ async fn fail_closed_admission_refuses_when_enforcement_is_unavailable() {
     assert_generic_enforcement_unavailable(admission);
 }
 
+/// Every `503` for unavailable enforcement, at admission or for a buffered
+/// response, counts in `ferrum_rate_limit_enforcement_unavailable_total`. The
+/// counter is process-global and only increases, so concurrent tests can only
+/// add to the delta.
+#[tokio::test]
+async fn unavailable_enforcement_refusals_increment_their_own_metric() {
+    let registry = ferrum_edge::plugins::prometheus_metrics::global_registry();
+    let before = registry
+        .rate_limit_unavailable_denials
+        .load(Ordering::Relaxed);
+    let plugin = AiRateLimiter::new(
+        &unreachable_redis_ai_config(None),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+
+    let mut admitted = ai_request_ctx(200, "hello metric");
+    assert_generic_enforcement_unavailable(
+        plugin
+            .before_proxy(&mut admitted, &mut HashMap::new())
+            .await,
+    );
+    let mut buffered = reconcilable_ai_ctx(&plugin, 120);
+    assert_generic_enforcement_unavailable(
+        plugin
+            .on_response_body(
+                &mut buffered,
+                200,
+                &mut json_headers(),
+                &openai_response(40, 60),
+            )
+            .await,
+    );
+
+    assert!(
+        registry
+            .rate_limit_unavailable_denials
+            .load(Ordering::Relaxed)
+            >= before + 2,
+        "each unavailable-enforcement refusal must be counted"
+    );
+}
+
 #[tokio::test]
 async fn redis_unavailable_stream_reconcile_charges_local_window_and_finalizes_reservation() {
     let plugin = Arc::new(
