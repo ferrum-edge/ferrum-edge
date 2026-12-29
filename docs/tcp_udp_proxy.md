@@ -282,12 +282,14 @@ A port whose candidates declare no `hosts` at all is not SNI-routed and none of 
 | two catch-alls | rejected — one default route per port |
 | mixed `passthrough` on one port | rejected — the shared socket is built from one representative before any route is selected |
 | mixed `frontend_tls` on one port (plaintext and terminating TLS together) | rejected — a listener port either terminates TLS for every candidate or relays plaintext/passthrough for every candidate |
+| mixed `backend_scheme` on one port (`tcp` and `tcps` together) | rejected — every candidate uses the same scheme |
+| `tcps` candidates without passthrough that differ in `backend_tls_verify_server_cert`, `backend_tls_server_ca_cert_path`, `backend_tls_client_cert_path`, `backend_tls_client_key_path` or the backend SAN allow-list | rejected — the listener uses one set of backend TLS settings |
 
 Candidates that all carry `stream_match` are exempt from the tie rules: their declaration order makes first-match deterministic.
 
-**Terminating-TLS SNI routing (`frontend_tls: true`, `passthrough: false`, `backend_scheme: tcp`).** `hosts` is also supported on homogeneous TLS-terminating TCP stream ports (the transport Gateway API `TLSRoute` Terminate mode uses). The listener performs the same bounded non-destructive ClientHello peek to select the matching route (exact → wildcard → catch-all), with `FERRUM_STREAM_SNI_PLAINTEXT_FALLBACK` always disabled (non-TLS bytes are closed unconditionally), then completes the frontend rustls handshake using the Gateway's multi-certificate `SniCertResolver` and a scoped ALPN-free `ServerConfig` (`GatewayConfig.stream_tls_alpn_disabled_ports`), verifies that rustls's post-handshake `server_name()` matches the peeked SNI before opening the backend connection, and declines kTLS handoff on SNI-routed terminating listeners so post-handshake checks stay intact.
+**Terminating-TLS SNI routing (`frontend_tls: true`, `passthrough: false`, `backend_scheme: tcp` or `tcps`).** `hosts` is also supported on homogeneous TLS-terminating TCP stream ports (the transport Gateway API `TLSRoute` Terminate mode uses). The listener performs the same bounded non-destructive ClientHello peek to select the matching route (exact → wildcard → catch-all), with `FERRUM_STREAM_SNI_PLAINTEXT_FALLBACK` always disabled (non-TLS bytes are closed unconditionally), then completes the frontend rustls handshake using the Gateway's multi-certificate `SniCertResolver` and a scoped ALPN-free `ServerConfig` (`GatewayConfig.stream_tls_alpn_disabled_ports`), verifies that rustls's post-handshake `server_name()` matches the peeked SNI before opening the backend connection, and declines kTLS handoff on SNI-routed terminating listeners so post-handshake checks stay intact.
 
-`hosts` on a stream listener that still cannot participate in SNI routing — `tcps` (backend TLS origination), non-passthrough `udp`/`dtls`, or a port mixing `passthrough: true` with `frontend_tls: true` — is a validation error with a field-specific diagnostic, rather than silently inert config that looks like an admission restriction but is not.
+`hosts` on a stream listener that still cannot participate in SNI routing — `tcps` without `frontend_tls: true` or `passthrough: true`, non-passthrough `udp`/`dtls`, or a port mixing `passthrough: true` with `frontend_tls: true` — is a validation error with a field-specific diagnostic, rather than silently inert config that looks like an admission restriction but is not.
 
 ### Frontend TLS Termination (TCP)
 
@@ -1538,7 +1540,7 @@ Outbound PROXY can be combined with inbound `stream_proxy_protocol: true`: Ferru
 ## Validation Rules
 
 - `listen_port` is required for stream proxies (1-65535)
-- `listen_port` must be unique across stream proxies unless every sharer forms one opaque-TLS SNI listener (homogeneous passthrough or ordinary opaque TCP) or one L4 `stream_match` group
+- `listen_port` must be unique across stream proxies unless every sharer forms one opaque-TLS SNI listener (homogeneous passthrough or ordinary opaque TCP), one terminating-TLS SNI listener (`frontend_tls: true` on `tcp` or `tcps`), or one L4 `stream_match` group
 - `listen_port` must not conflict with gateway reserved ports — the proxy HTTP/HTTPS ports (`FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`), admin HTTP/HTTPS ports (`FERRUM_ADMIN_HTTP_PORT`, `FERRUM_ADMIN_HTTPS_PORT`), or CP gRPC port (`FERRUM_CP_GRPC_LISTEN_ADDR`)
 - `listen_port` is optional for HTTP-family proxies; when present it scopes the route to that frontend port and does not join stream-port sharing
 - A TCP/TLS stream `listen_port` still collides with an HTTP-family Gateway listener on that port (whole-listener refusal). A UDP/DTLS stream may share the numeric port with an HTTP-family listener: plaintext is unaffected, and a TLS-class listener with HTTP/3 enabled keeps TCP/H1/H2 while refusing only QUIC/H3 for that port (see [gateway_api_conformance.md](gateway_api_conformance.md) and [http3.md](http3.md))

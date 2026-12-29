@@ -12146,8 +12146,8 @@ components:
             400 rather than silently ignored. Proxies sharing one `listen_port`
             resolve in a fixed tier order (exact host, wildcard, then the single
             empty-`hosts` catch-all); admission rejects a tie inside one tier,
-            more than one catch-all, mixed `passthrough`, and mixed
-            `frontend_tls` on a port.
+            more than one catch-all, mixed `passthrough`, mixed
+            `frontend_tls`, and mixed `backend_scheme` on a port.
           examples:
             - ["api.example.com", "*.internal.example.com"]
         backend_scheme:
