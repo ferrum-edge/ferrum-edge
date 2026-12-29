@@ -1723,7 +1723,10 @@ default would otherwise silently change security state are handled explicitly:
 Every other field on these three resources replaces normally: a `GET`-modify-`PUT`
 round trip is safe because the response serializes them, but a hand-authored or
 templated partial body will reset anything it leaves out to the schema default.
-The one exception is a field the caller's own read masks, covered next.
+There are two exceptions. An omitted `labels` key keeps the stored labels; send
+`"labels": {}` to clear them (see
+[Resource labels](#resource-labels-and-application-attribution)). The other is a
+field the caller's own read masks, covered next.
 
 ### Masked secrets on write (redaction placeholders)
 

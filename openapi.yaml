@@ -6543,10 +6543,11 @@ paths:
         Replaces the proxy with the given body. The `id` field in the body is
         ignored — the path parameter is authoritative. `updated_at` is set
         automatically. This is a full replace: any field the body omits is
-        reset to its schema default. The one exception is `plugins` — an
-        omitted `plugins` key preserves the existing plugin associations
+        reset to its schema default. There are two exceptions. An omitted
+        `plugins` key preserves the existing plugin associations
         instead of detaching them; send `"plugins": []` to clear them
-        explicitly.
+        explicitly. An omitted `labels` key preserves the stored labels; send
+        `"labels": {}` to clear them.
 
         **Masked secrets.** Stored backend TLS private-key material (an inline
         PEM key in `backend_tls_client_key_path`, or a private-key block in the
@@ -7725,6 +7726,8 @@ paths:
         Replaces the plugin configuration with the given body. The `id` field in
         the body is ignored — the path parameter is authoritative. This is a
         full replace: any field the body omits is reset to its schema default.
+        The one exception is `labels`: an omitted key preserves the stored
+        labels, and `"labels": {}` clears them.
 
         `enabled` must be sent explicitly. Because its default is `true`, a body
         that omits it would silently re-enable a deliberately disabled
@@ -8003,7 +8006,9 @@ paths:
       description: |
         Replaces the upstream with the given body. The `id` field in the body is
         ignored — the path parameter is authoritative. This is a full replace:
-        any field the body omits is reset to its schema default. `targets` is
+        any field the body omits is reset to its schema default. The one
+        exception is `labels`: an omitted key preserves the stored labels, and
+        `"labels": {}` clears them. `targets` is
         required by the schema, so a body that omits it is rejected with `400`
         rather than silently emptying the target list.
 
