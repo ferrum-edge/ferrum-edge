@@ -546,7 +546,8 @@ impl ApiSpecBackupItem {
 /// schemas as the individual POST endpoints. Unknown top-level keys are
 /// rejected so unimplemented verbs (`updates`, `deletes`, `dry_run`) cannot
 /// look like a successful no-op. Backup metadata keys are accepted and
-/// ignored so `GET /backup` output remains a valid additive import.
+/// ignored so `GET /backup` output remains a valid additive import, except that
+/// an `openapi_validator` plugin config is refused together with its proxy.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct BatchCreateRequest {

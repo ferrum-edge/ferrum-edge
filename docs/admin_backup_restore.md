@@ -232,7 +232,7 @@ API-spec documents and ownership, gateway trust bundles, namespace registry
 metadata, and the durable namespace change watermark. The export carries the
 registry row's `name` and `description`, and a restore into that namespace
 writes them back; only its timestamps are left out (see
-[The namespace registry row](#namespace-metadata-is-not-part-of-a-backup)).
+[The namespace registry row](#the-namespace-registry-row-is-part-of-a-full-backup)).
 Delete/recreate and reverted resource
 mutations invalidate old namespace tags. Read timestamps, lease maintenance,
 audit events, and missing-resource no-ops do not. Tokens use keyed HMACs under
@@ -556,7 +556,7 @@ existing configuration is deleted.
 | Very large | 10,000+ proxies, 5,000+ consumers | 15+ MB |
 | Enterprise | 30,000 proxies, 30,000 consumers, 90,000 plugins | ~80 MB |
 
-For deployments exceeding the body limit, raise `FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB`. `POST /batch` is not a substitute for a large restore: it accepts at most 1 MiB per request and ignores the `api_specs` section. Partial backups split with `?resources=` do not help, because a proxy and its proxy-scoped plugin configs refer to each other and batch refuses either one without the other. If you import through batch anyway, split the backup into requests under 1 MiB that each keep a proxy together with the plugin configs and the upstream it references (see [Chunking Strategy](admin_batch_api.md#chunking-strategy)).
+For deployments exceeding the body limit, raise `FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB`. `POST /batch` is not a substitute for a large restore: it accepts at most 1 MiB per request and ignores the `api_specs` section. Partial backups split with `?resources=` do not help, because a proxy and its proxy-scoped plugin configs refer to each other and batch refuses either one without the other. To import through batch anyway, follow the order in [Additive import](#additive-import-and-openapi_validator).
 
 ### Memory and Performance
 
@@ -731,10 +731,23 @@ Importing a spec with `x-ferrum-validate` creates such a plugin config, so one
 validated spec is enough. `POST /restore` is not affected; use it for these
 backups.
 
-For an additive import, leave the spec's proxy, its upstream and its plugin
-configs out of the batch (in a full export they carry the spec's `api_spec_id`)
-and submit the spec document through `POST /api-specs`, which creates them
-again. Do that before you import anything else that refers to the spec's proxy.
+For an additive import of a backup with API specs, or of one over 1 MiB, send
+each resource exactly once, in this order:
+
+1. `POST /batch` with the consumers, the upstreams, and the `global` and
+   `proxy_group` plugin configs.
+2. `POST /api-specs` with each spec document (`GET /api-specs/{id}` on the source
+   returns it). First bring its `x-ferrum-proxy`, `x-ferrum-upstream` and
+   `x-ferrum-plugins` in line with the backup: the same `id`s, any field changed
+   since the spec was submitted, and the proxy's `proxy_group` plugin configs in
+   `x-ferrum-proxy.plugins`.
+3. `POST /batch` with the other proxies, each in the same request as its own
+   `proxy`-scoped plugin configs, and with the `proxy`-scoped plugin configs that
+   were added to a spec's proxy by hand.
+
+Leave out of steps 1 and 3 what the specs create: in a full export those
+resources carry an `api_spec_id`. Keep each batch request under 1 MiB. Without
+API specs, skip step 2.
 
 ## Backup in File Mode and Data Plane Mode
 

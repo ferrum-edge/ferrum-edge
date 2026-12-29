@@ -6067,9 +6067,11 @@ paths:
         `FERRUM_ADMIN_RESTORE_MAX_BODY_SIZE_MIB`. `POST /batch` accepts at most
         1 MiB per request and ignores `api_specs`. A proxy and its
         proxy-scoped plugin configs refer to each other, so batch refuses
-        partial backups split by resource type. Requests sent there must each
-        keep a proxy together with the plugin configs and the upstream it
-        references.
+        partial backups split by resource type. To import through batch, first
+        send the consumers, upstreams and `global` / `proxy_group` plugin
+        configs, then submit the specs through `POST /api-specs`, then send
+        each remaining proxy together with its own proxy-scoped plugin configs.
+        Send each resource only once.
       tags: [Backup & Restore]
       parameters:
         - $ref: "#/components/parameters/NamespaceIfMatch"
@@ -21991,7 +21993,9 @@ components:
         resource types you want to create. Unknown top-level keys are rejected
         (`400`); there is no `updates`, `deletes`, or `dry_run`. Backup
         metadata and backup-only sections are accepted and ignored so
-        `GET /backup` output remains a valid additive import. Batch does not
+        `GET /backup` output remains a valid additive import, except that an
+        `openapi_validator` plugin config is refused together with its proxy.
+        Batch does not
         persist `api_specs`, `gateway_trust_bundles` or `namespace_registry` —
         use `POST /restore` or the dedicated endpoints.
       properties:
