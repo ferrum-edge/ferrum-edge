@@ -5452,12 +5452,10 @@ fn classify_reqwest_failure(error: &reqwest::Error) -> FailureReason {
     if error.is_timeout() {
         return FailureReason::Timeout;
     }
-    let lower = error.to_string().to_ascii_lowercase();
-    if lower.contains("tls")
-        || lower.contains("certificate")
-        || lower.contains("handshake")
-        || lower.contains("rustls")
-    {
+    // The rendered error holds the request URL but not its source, so matching
+    // text would miss a failed handshake and match a hostname such as
+    // `clickhouse-tls`. Only the typed source tells them apart.
+    if crate::retry::rustls_error_in_chain(error) {
         FailureReason::Tls
     } else {
         FailureReason::Network
