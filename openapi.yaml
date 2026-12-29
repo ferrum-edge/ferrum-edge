@@ -21504,8 +21504,8 @@ components:
       description: |
         Tracked-key state across all plugin instances that report a key count:
         rate limiters plus other state/cache plugins. The capacity depends on
-        each contributing plugin; a `rate_limiting` instance is bounded by its
-        `max_state_entries` (default 100,000).
+        each contributing plugin; a `rate_limiting` instance admits no new key
+        at its `max_state_entries` (default 100,000).
       required: [tracked_key_count]
       properties:
         tracked_key_count:
@@ -21515,9 +21515,9 @@ components:
             that report a tracked-key count: rate limiters (`rate_limiting` and
             the other rate-limiting plugins) plus other state/cache plugins such
             as `request_deduplication`, `ai_semantic_cache`, and
-            `adaptive_concurrency`. For `rate_limiting`, each key represents a
-            unique client (by IP, consumer identity, or SPIFFE identity) with an
-            active rate-limit window.
+            `adaptive_concurrency`. For `rate_limiting`, each key is one
+            rate-limit budget, for example that of one client IP or consumer.
+            Idle keys count until they are evicted.
 
     AdminMetricsAdaptiveConcurrency:
       type: object
