@@ -3452,13 +3452,6 @@ The GHCR path is `ghcr.io/${{ github.repository }}` in the workflows, so it auto
 
 ## Image Signatures, SBOMs, and Provenance
 
-`release-sbom-smoke.yml` (see the workflow inventory) re-checks the release SPDX
-predicates anonymously against recorded Docker Hub digests. It was built to
-diagnose the closed #4856 release failure, whose predicate mismatch
-[commit c27e5e55e](https://github.com/ferrum-edge/ferrum-edge/commit/c27e5e55eda97047a35af0bb0fd87fea760dcb82)
-fixed. It uses no credentials and does not change the release job described
-below.
-
 Every version-tag release signs and attests the final standard, `-ebpf`, and
 `-ebpf-tools` multi-architecture image digests in both Docker Hub and GHCR. The
 per-platform push-by-digest builds deliberately retain `provenance: false`:
