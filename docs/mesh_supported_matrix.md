@@ -272,13 +272,15 @@ section is canonical for the detail.
   bind the transform to. Single-destination routes apply it before the
   route-level `http[].headers` block, and a route-level `set` wins. See
   [Header Transforms](mesh.md#header-transforms).
-- **VS `http[].retries` `perTryTimeout` / `retryRemoteLocalities` and `retryOn`
-  policies outside Ferrum's retry model** (`retriable-4xx`, `retriable-headers`,
+- **VS `http[].retries` `perTryTimeout` / `retryRemoteLocalities` / `backoff` /
+  `retryIgnorePreviousHosts` and `retryOn` policies outside Ferrum's retry
+  model** (`retriable-4xx`, `retriable-headers`,
   `envoy-ratelimited`, `reset-before-request`, `http3-post-connect-failure`,
   gRPC status policies) — **Deferred**, reported in `deferred_fields`; the
   enforced tokens still apply. A `retryOn` token that is neither an Istio policy
-  nor an HTTP status code refuses the VirtualService. See
-  [Retries](mesh.md#retries).
+  nor an HTTP status code refuses the VirtualService. Status-code retries replay
+  only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE`; Istio has no method limit.
+  See [Retries](mesh.md#retries).
 - **`Telemetry` `metrics[]` / `accessLogging[]` entries after the first** —
   **Deferred**, reported in `deferred_fields`: one metrics and one access-log
   pipeline per workload, so only the first entry of each is translated (every

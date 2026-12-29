@@ -2012,9 +2012,10 @@ fn virtual_service_deferred_fields(spec: &Value) -> Vec<&'static str> {
         );
     }
     // Istio-valid `retries` settings the translator accepts but does not
-    // enforce (`perTryTimeout`, `retryRemoteLocalities`, and `retryOn`
-    // policies outside Ferrum's retry model). Invalid `retryOn` tokens refuse
-    // the resource instead and surface through the `Invalid` arm.
+    // enforce (`perTryTimeout`, `retryRemoteLocalities`, `backoff`,
+    // `retryIgnorePreviousHosts`, and `retryOn` policies outside Ferrum's
+    // retry model). Invalid `retryOn` tokens refuse the resource instead and
+    // surface through the `Invalid` arm.
     for retries in http_routes
         .into_iter()
         .flatten()
@@ -5823,7 +5824,12 @@ mod tests {
                     },
                     {
                         "route": [ { "destination": { "host": "reviews.default.svc.cluster.local" } } ],
-                        "retries": { "attempts": 2, "perTryTimeout": "1s" }
+                        "retries": {
+                            "attempts": 2,
+                            "perTryTimeout": "1s",
+                            "backoff": "250ms",
+                            "retryIgnorePreviousHosts": true
+                        }
                     }
                 ]
             }),
@@ -5855,6 +5861,15 @@ mod tests {
                 .any(|field| field.starts_with("http[].retries.retryOn")),
             "{deferred:?}"
         );
+        for expected in [
+            "http[].retries.backoff",
+            "http[].retries.retryIgnorePreviousHosts",
+        ] {
+            assert!(
+                deferred.iter().any(|field| field.starts_with(expected)),
+                "{expected} missing from {deferred:?}"
+            );
+        }
     }
 
     #[test]

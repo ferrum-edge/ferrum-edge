@@ -7108,6 +7108,15 @@ const UNENFORCED_RETRY_FIELDS: &[(&str, &str)] = &[
         "retryRemoteLocalities",
         "http[].retries.retryRemoteLocalities (not enforced)",
     ),
+    (
+        "backoff",
+        "http[].retries.backoff (not enforced; Ferrum's default retry backoff applies)",
+    ),
+    (
+        "retryIgnorePreviousHosts",
+        "http[].retries.retryIgnorePreviousHosts (not enforced; Ferrum's own retry target \
+         rotation applies)",
+    ),
 ];
 
 /// How Ferrum treats one `retryOn` token.
@@ -7178,7 +7187,8 @@ pub(crate) fn virtual_service_retry_deferred_fields(retries: &Value) -> Vec<&'st
 ///   - `retries.attempts` -> `max_retries`
 ///   - `retries.retryOn` -> `retryable_status_codes` (from `5xx`, `gateway-error`,
 ///     or bare numeric codes) and `retry_on_connect_failure` (from `connect-failure`,
-///     `reset`, `refused-stream`)
+///     `reset`, `refused-stream`, and from `5xx` / `gateway-error`, because Envoy
+///     counts a failed connection as the 5xx it would produce)
 ///
 /// A `retryOn` token that is neither an Istio retry policy nor an HTTP status
 /// code (`100..=599`) refuses the resource, as Istio's validation does; Istio
@@ -7219,6 +7229,7 @@ fn route_retry_config(
             match token {
                 "5xx" => {
                     status_codes.extend(500..=599);
+                    connect_failure = true;
                 }
                 "retriable-status-codes" => {
                     status_codes.extend(retriable_status_codes(retries));
@@ -7228,6 +7239,7 @@ fn route_retry_config(
                 }
                 "gateway-error" => {
                     status_codes.extend_from_slice(&[502, 503, 504]);
+                    connect_failure = true;
                 }
                 other => {
                     if let Ok(code @ 100..=599) = other.parse::<u16>() {
@@ -16315,7 +16327,10 @@ extensionProviders:
         assert!(retry.retryable_status_codes.contains(&503));
         assert!(retry.retryable_status_codes.contains(&504));
         assert!(!retry.retryable_status_codes.contains(&500));
-        assert!(!retry.retry_on_connect_failure);
+        assert!(
+            retry.retry_on_connect_failure,
+            "gateway-error covers an unreachable backend"
+        );
     }
 
     #[test]
@@ -16345,6 +16360,10 @@ extensionProviders:
             .as_ref()
             .expect("retry config");
         assert_eq!(retry.retryable_status_codes, vec![409, 425, 503]);
+        assert!(
+            !retry.retry_on_connect_failure,
+            "explicit status codes need a response to match"
+        );
     }
 
     #[test]
@@ -16375,6 +16394,10 @@ extensionProviders:
         assert_eq!(retry.retryable_status_codes.len(), 100);
         assert!(retry.retryable_status_codes.contains(&500));
         assert!(retry.retryable_status_codes.contains(&599));
+        assert!(
+            retry.retry_on_connect_failure,
+            "5xx covers an unreachable backend"
+        );
     }
 
     #[test]
@@ -16534,6 +16557,10 @@ extensionProviders:
 
         let retry = result.config.proxies[0].retry.as_ref().expect("retry");
         assert_eq!(retry.retryable_status_codes, vec![418, 503]);
+        assert!(
+            !retry.retry_on_connect_failure,
+            "a bare status code needs a response to match"
+        );
         assert_eq!(
             virtual_service_retry_deferred_fields(&serde_json::json!({
                 "retryOn": "503,retriable-4xx",
@@ -16543,6 +16570,15 @@ extensionProviders:
             .len(),
             3
         );
+        let deferred = virtual_service_retry_deferred_fields(&serde_json::json!({
+            "attempts": 2,
+            "retryOn": "5xx",
+            "backoff": "250ms",
+            "retryIgnorePreviousHosts": false
+        }));
+        assert_eq!(deferred.len(), 2, "{deferred:?}");
+        assert!(deferred[0].starts_with("http[].retries.backoff "));
+        assert!(deferred[1].starts_with("http[].retries.retryIgnorePreviousHosts "));
         assert!(
             virtual_service_retry_deferred_fields(&serde_json::json!({
                 "attempts": 2,
