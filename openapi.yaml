@@ -12465,9 +12465,10 @@ components:
             by a proxy is blocked.
         upstream_subset:
           type: [string, "null"]
-          maxLength: 128
+          maxLength: 255
           description: |
-            Named subset within `upstream_id` to route to. The subset must be
+            Named subset within `upstream_id` to route to, at most 255 UTF-8
+            bytes (`maxLength` counts characters). The subset must be
             defined in the referenced upstream's `subsets` list; invalid subset
             references are rejected during config/admin validation. Matching is
             exact: a target belongs to a subset when its `tags` contain every
@@ -16663,8 +16664,10 @@ components:
       properties:
         name:
           type: string
-          maxLength: 128
-          description: Name selected by `Proxy.upstream_subset`.
+          maxLength: 255
+          description: >-
+            Name selected by `Proxy.upstream_subset`, at most 255 UTF-8 bytes
+            (`maxLength` counts characters).
         labels:
           type: object
           additionalProperties:
@@ -17565,7 +17568,9 @@ components:
               description: Mesh service name from the CP-delivered mesh model
             namespace:
               type: [string, "null"]
-              description: Mesh namespace override. Defaults to the upstream namespace when omitted.
+              description: >-
+                Mesh service namespace. Must equal the upstream's namespace when set; any other
+                value fails validation. Defaults to the upstream namespace when omitted.
             port:
               type: [integer, "null"]
               format: uint16

@@ -353,6 +353,7 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `backend_connect_timeout_ms` | 1–86,400,000 | Connect timeout (max 24 hours) |
 | `backend_read_timeout_ms` | 0–86,400,000 | Read timeout (0 = disabled, max 24 hours) |
 | `backend_write_timeout_ms` | 0–86,400,000 | Write timeout (0 = disabled, max 24 hours) |
+| `upstream_subset` | 255 UTF-8 bytes | Name of a subset defined on the referenced upstream |
 | `dns_override` | 255 UTF-8 bytes | DNS resolution override |
 | `dns_cache_ttl_seconds` | 1–86,400 | DNS cache TTL (max 24 hours) |
 | `pool_idle_timeout_seconds` | 1–3,600 | Connection pool idle timeout (max 1 hour) |
@@ -397,6 +398,9 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `targets[].weight` | 1–65,535 | Target weight |
 | `targets[].path` | 2048 UTF-8 bytes | Optional per-target backend path override |
 | `targets[].tags` | 50 entries, 255 UTF-8 bytes key/value | Target metadata tags; operator-provided keys beginning with reserved `mesh.` are rejected |
+| `subsets` | 1–100 entries when set | Named target subsets |
+| `subsets[].name` | 255 UTF-8 bytes, non-empty | Subset name, unique within the upstream |
+| `subsets[].labels` | 1 or more entries, 255 UTF-8 bytes key/value | Tags a target must carry to belong to the subset |
 
 ### Upstream Health Check Fields
 
@@ -433,7 +437,7 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `consul.token` | 4096 UTF-8 bytes | Optional ACL token |
 | `consul.poll_interval_seconds` | 1–3,600 | Consul poll interval |
 | `mesh.service_name` | 255 UTF-8 bytes, non-empty | Mesh service name |
-| `mesh.namespace` | 254 UTF-8 bytes | Optional mesh namespace override |
+| `mesh.namespace` | 254 UTF-8 bytes | Optional mesh namespace; must equal the upstream's namespace when set |
 | `mesh.port` | 1–65,535 | Optional mesh service port |
 | `mesh.poll_interval_seconds` | 1–3,600 | Mesh snapshot poll interval |
 
