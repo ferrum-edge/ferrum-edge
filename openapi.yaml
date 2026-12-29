@@ -25025,8 +25025,8 @@ components:
             Retries hold the dispatch semaphore permit and never enqueue extra
             work. Permanent failures (other 4xx) are not retried. For the email
             channel, SMTP `4yz` replies, connect, TLS-handshake, and timeout
-            failures, and a full session cap are transient; `5yz` replies and
-            missing STARTTLS or AUTH support are permanent.
+            failures, and a full session cap are transient; `5yz` replies are
+            permanent.
         delivery_retry_base_ms:
           type: integer
           format: uint32
