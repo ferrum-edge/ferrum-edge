@@ -3206,8 +3206,8 @@ pub struct EnvConfig {
     /// Enable watching the root-namespace `istio` ConfigMap for
     /// `meshConfig.extensionProviders` / `defaultProviders.tracing` lookup.
     /// Requires `configmaps` `get/list/watch` RBAC in the istio root
-    /// namespace. When `false`, Telemetry name-only provider references
-    /// resolve as unknown and inline-provider Telemetry continues to work.
+    /// namespace. When `false`, Telemetry provider references resolve as
+    /// unknown, so a Kubernetes `Telemetry` cannot select a tracing provider.
     /// Default: true (only effective when `FERRUM_K8S_WATCH_ISTIO_CRDS=true`).
     pub k8s_watch_mesh_config: bool,
     /// Enable watching Gateway API CRDs (gateway.networking.k8s.io).

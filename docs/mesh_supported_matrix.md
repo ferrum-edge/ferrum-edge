@@ -255,8 +255,8 @@ section is canonical for the detail.
 - **DR `trafficPolicy` `proxyProtocol`, `retryBudget`, `tunnel`,
   `connectionPool.tcp.maxConnectionDuration`,
   `connectionPool.http.useClientProtocol`, `loadBalancer.warmup` and
-  `loadBalancer.warmupDurationSecs`** — **Deferred** at every scope with a
-  translate-time warning. See
+  `loadBalancer.warmupDurationSecs`** — **Deferred** with a translate-time
+  warning. See
   [DestinationRule limitations](mesh.md#destinationrule-limitations--approximations--deferred-fields).
 - **DR `subsets[].trafficPolicy.portLevelSettings`** — **Deferred** with a
   translate-time warning; only top-level `trafficPolicy.portLevelSettings` is
@@ -286,9 +286,10 @@ section is canonical for the detail.
   enforced tokens still apply. A `retryOn` token that is neither an Istio policy
   nor an HTTP status code refuses the VirtualService. Status-code retries replay
   only `GET`, `HEAD`, `OPTIONS`, `PUT` and `DELETE`; Istio has no method limit.
-  `5xx` and `gateway-error` match status codes only; in Istio they also cover a
-  refused connection. Write `5xx,connect-failure` to retry that too, but not on
-  routes with bidirectional streaming gRPC. See [Retries](mesh.md#retries).
+  Unlike in Istio, `5xx` and `gateway-error` do not retry a failed connection to
+  the backend. Write `5xx,connect-failure` to retry that too, but not on routes
+  with bidirectional streaming gRPC: the gateway then holds the request body. See
+  [Retries](mesh.md#retries).
 - **`Telemetry` `metrics[]` / `accessLogging[]` entries after the first** —
   **Deferred**, reported in `deferred_fields`: one metrics and one access-log
   pipeline per workload, so only the first entry of each is translated (every
