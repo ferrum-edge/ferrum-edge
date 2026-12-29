@@ -643,7 +643,7 @@ webhook without a CA render.
 
 Every first-class `charts/ferrum-mesh` workload exposes independently configurable
 `startup` / `liveness` / `readiness` probes under its own values subtree
-(`controlPlane.probes`, `injector.probes`, `ca.probes`, `eastWest.probes`,
+(`controlPlane.probes`, `injector.probes`, `eastWest.probes`,
 `ambient.probes`, `nodeAgent.probes`). Defaults leave enough startup budget for
 certificate materialization and mesh/config convergence (`failureThreshold: 36`
 × `periodSeconds: 5` ≈ three minutes) without pointing liveness at
@@ -772,7 +772,9 @@ controlPlane:
       secretName: cp-admin-tls
 ```
 
-Example: disable control-plane probes, or replace injector readiness with HTTPS:
+Example: disable control-plane probes, and set the injector readiness handler
+explicitly. The injector answers only `POST /mutate`, so an `httpGet` probe gets
+a `404` and fails; use `tcpSocket`, which is also the default:
 
 ```yaml
 controlPlane:

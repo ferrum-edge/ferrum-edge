@@ -283,7 +283,7 @@ injector:
     injectCaFrom: ""
   # Additional namespaceSelector matchExpressions for the mutating webhook. The
   # chart always appends a NotIn rule for .Release.Namespace at render time so
-  # injector/CP/CA pods in the release namespace are never gated on the webhook
+  # injector/CP pods in the release namespace are never gated on the webhook
   # itself (issue #4155). objectSelector also excludes ferrum-mesh-injector pods.
   namespaceSelector:
     matchExpressions:
@@ -340,7 +340,8 @@ injector:
     FERRUM_MODE: injector
   # Injector mode has no admin /live|/health surface. Defaults use a TCP probe
   # against the webhook listen port (TLS listener accept = process up). Overrides
-  # may supply httpGet/tcpSocket/exec; keep liveness process-only.
+  # may supply tcpSocket/exec; an httpGet probe fails, because the webhook answers
+  # everything except POST /mutate with 404. Keep liveness process-only.
   probes:
     startup:
       enabled: true
@@ -682,7 +683,7 @@ observability:
         key: metrics-bearer-token
       valueFrom: {}
     serviceMonitor:
-      # Deployments (control plane, CA, east-west). Requires a non-loopback
+      # Deployments (control plane, east-west). Requires a non-loopback
       # admin bind on each enabled Deployment plus a metrics Service.
       enabled: true
       interval: 30s

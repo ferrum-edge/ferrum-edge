@@ -347,7 +347,7 @@ instead of silently omitting the probe — including ambient, where a missing
 readiness probe would leave the host-network datapath unprobed. Supply
 `probes.<probe>.override` or set `probes.<probe>.enabled: false` instead.
 `probes.startup.override` is classified independently of liveness on every
-workload (controlPlane, ca, eastWest, ambient, injector, node-agent).
+workload (controlPlane, eastWest, ambient, injector, node-agent).
 
 ## Kubernetes version
 
