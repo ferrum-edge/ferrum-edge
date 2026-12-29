@@ -35,9 +35,10 @@ use crate::capture::{
     include_outbound_ports_from_annotations,
 };
 use crate::cni::ownership::{
-    DurableCniCleanupSnapshot, DurableCniOwnershipRecord, cni_ownership_store_state,
-    configure_cni_ownership_store, is_safe_cni_pod_uid, load_configured_cni_ownership,
-    ownership_store_path_for_socket, persist_configured_cni_ownership,
+    DurableCniCleanupSnapshot, DurableCniOwnershipRecord, ExceededCniBound,
+    cni_ownership_store_state, configure_cni_ownership_store, is_safe_cni_pod_uid,
+    load_configured_cni_ownership, ownership_store_path_for_socket,
+    persist_configured_cni_ownership,
 };
 use crate::cni::rpc::{CniRpcRequest, CniRpcResponse, RpcVerb};
 use crate::cni::spec::{
@@ -4202,7 +4203,7 @@ fn apply_cni_add_from_pod(
     }
     if let Some(uid) = enrolled_uid.as_deref()
         && let Some(ifname) = request.ifname.as_deref()
-        && let Err(reason) = remember_cni_owned_attachment(
+        && let Err(refusal) = remember_cni_owned_attachment(
             pod_states,
             uid,
             &request.network_name,
@@ -4213,13 +4214,28 @@ fn apply_cni_add_from_pod(
         // Enrollment may have succeeded, but GC ownership was not durably
         // claimed. Fail closed so kubelet retries ADD rather than reporting
         // a false durable-ownership success.
-        warn!(
-            namespace = %crate::startup::sanitize_k8s_identifier(namespace),
-            pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
-            reason = %crate::startup::sanitize_startup_scalar(&reason),
-            "CNI ADD refused: attachment ownership was not recorded; failing closed (kubelet retries the sandbox)"
+        match &refusal {
+            CniClaimRefusal::ExceededBound(exceeded) => warn!(
+                namespace = %crate::startup::sanitize_k8s_identifier(namespace),
+                pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
+                bound = exceeded.bound,
+                count = exceeded.count,
+                limit = exceeded.limit,
+                "CNI ADD refused: the pod exceeds a limit of the CNI ownership store; failing closed (every retry fails until the pod changes)"
+            ),
+            CniClaimRefusal::Other(reason) => warn!(
+                namespace = %crate::startup::sanitize_k8s_identifier(namespace),
+                pod_name = %crate::startup::sanitize_k8s_identifier(pod_name),
+                reason = %crate::startup::sanitize_startup_cause(reason, &[]),
+                "CNI ADD refused: attachment ownership was not recorded; failing closed (kubelet retries the sandbox)"
+            ),
+        }
+        return (
+            CniRpcResponse::Error {
+                reason: refusal.to_string(),
+            },
+            enrolled_uid,
         );
-        return (CniRpcResponse::Error { reason }, enrolled_uid);
     }
     (CniRpcResponse::Ok, enrolled_uid)
 }
@@ -5278,13 +5294,36 @@ fn cni_owned_claims_for_pod(
         .collect()
 }
 
+/// Why [`remember_cni_owned_attachment`] refused a claim.
+#[derive(Debug)]
+enum CniClaimRefusal {
+    /// The pod itself exceeds a bound of the durable store.
+    ExceededBound(ExceededCniBound),
+    Other(String),
+}
+
+impl From<String> for CniClaimRefusal {
+    fn from(reason: String) -> Self {
+        Self::Other(reason)
+    }
+}
+
+impl std::fmt::Display for CniClaimRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExceededBound(bound) => write!(f, "refusing CNI ownership claim: {bound}"),
+            Self::Other(reason) => f.write_str(reason),
+        }
+    }
+}
+
 fn remember_cni_owned_attachment(
     pod_states: &DashMap<String, PodAttachmentState>,
     pod_uid: &str,
     network_name: &str,
     container_id: &str,
     ifname: &str,
-) -> Result<(), String> {
+) -> Result<(), CniClaimRefusal> {
     if pod_uid.is_empty()
         || !is_safe_cni_pod_uid(pod_uid)
         || !crate::cni::spec::is_safe_cni_network_name(network_name)
@@ -5293,20 +5332,24 @@ fn remember_cni_owned_attachment(
     {
         // Fail closed: never claim GC ownership for unsafe identity fields.
         return Err(
-            "refusing CNI ownership claim for unsafe containerID, ifname, or pod UID".to_string(),
+            "refusing CNI ownership claim for unsafe containerID, ifname, or pod UID"
+                .to_string()
+                .into(),
         );
     }
     if let Some(refusal) = cni_ownership_store_state().refusal() {
         return Err(format!(
             "refusing CNI ownership claim while durable ownership state is {refusal}"
-        ));
+        )
+        .into());
     }
     let Some(state_entry) = pod_states.get(pod_uid) else {
         // Cleanup keys cannot be reconstructed after the sandbox dies; refuse
         // to claim ownership without a live attachment projection.
         return Err(
             "refusing CNI ownership claim without live pod attachment state for cleanup"
-                .to_string(),
+                .to_string()
+                .into(),
         );
     };
     let cleanup = durable_cleanup_snapshot_from_state(state_entry.value());
@@ -5317,7 +5360,11 @@ fn remember_cni_owned_attachment(
     if let Some(existing) = CNI_OWNED_ATTACHMENTS.get(&claim_key)
         && existing.pod_uid != pod_uid
     {
-        return Err("refusing to replace a CNI attachment claim owned by another pod".to_string());
+        return Err(
+            "refusing to replace a CNI attachment claim owned by another pod"
+                .to_string()
+                .into(),
+        );
     }
     let owned = CniOwnedAttachment {
         network_name: network_name.to_string(),
@@ -5338,8 +5385,8 @@ fn remember_cni_owned_attachment(
         // Retrying cannot shrink the pod, so name the bound it exceeds instead
         // of the store's generic refusal.
         return Err(match exceeded_bound {
-            Some(bound) => format!("refusing CNI ownership claim: {bound}"),
-            None => err,
+            Some(bound) => CniClaimRefusal::ExceededBound(bound),
+            None => err.into(),
         });
     }
     forget_failed_pod_enrollment(&pod_state_key(pod_states, pod_uid));
@@ -18547,6 +18594,75 @@ mod tests {
         }
     }
 
+    /// An operator who reads only the node-agent log must see which limit the
+    /// pod exceeds, so the bound, count and limit are plain fields.
+    #[test]
+    fn cni_add_refusal_logs_the_port_limit_the_pod_exceeds() {
+        use k8s_openapi::api::core::v1::{Container, PodSpec, Probe, TCPSocketAction};
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString;
+
+        let _cni_guard = lock_cni_ownership_tests();
+        let store_dir = tempfile::tempdir().unwrap();
+        configure_cni_ownership_store(Some(store_dir.path().join("cni-owned-attachments.v2")));
+        let _veth_guard = crate::ebpf::veth::tests::TestOverrideGuard::new("veth_test");
+        let mut backend = MockEbpfBackend::default();
+        backend.load_programs().unwrap();
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        let metrics = NodeAgentMetrics::default();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cgroup_root.path().join("kubepods/podlimit-uid")).unwrap();
+        let config = cni_add_test_config(cgroup_root.path());
+        let mut pod = cni_add_test_pod("limit-uid", true, None);
+        pod.spec = Some(PodSpec {
+            containers: (0..65)
+                .map(|offset| Container {
+                    name: format!("app-{offset}"),
+                    readiness_probe: Some(Probe {
+                        tcp_socket: Some(TCPSocketAction {
+                            port: IntOrString::Int(20000 + offset),
+                            ..TCPSocketAction::default()
+                        }),
+                        ..Probe::default()
+                    }),
+                    ..Container::default()
+                })
+                .collect(),
+            ..PodSpec::default()
+        });
+        let req = cni_add_test_request(
+            Some("limit-uid"),
+            vec![std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 9))],
+        );
+
+        let ((response, _), logs) = crate::modes::tests::capture_logs(|| {
+            apply_cni_add_from_pod(&mut backend, &pod_states, &config, &metrics, &req, &pod)
+        });
+        assert_eq!(
+            response,
+            crate::cni::rpc::CniRpcResponse::Error {
+                reason: "refusing CNI ownership claim: pod has 65 distinct probe ports, above \
+                         the limit of 64"
+                    .to_string(),
+            }
+        );
+        let refusal = logs
+            .lines()
+            .find(|line| line.contains("CNI ADD refused"))
+            .unwrap_or_else(|| panic!("no refusal logged: {logs}"));
+        for field in [
+            "namespace=default",
+            "pod_name=alpha",
+            "bound=\"distinct probe ports\"",
+            "count=65",
+            "limit=64",
+        ] {
+            assert!(refusal.contains(field), "{field} missing from: {refusal}");
+        }
+        assert!(cni_owned_claims_for_pod(&pod_states, "limit-uid").is_empty());
+
+        crate::cni::ownership::reset_cni_ownership_store_for_tests();
+    }
+
     /// GHSA-7x6j-vmqm-xx2v: an opted-in pod whose enrollment does not land (no
     /// dedicated host route for its address here) fails ADD closed instead of
     /// starting outside the mesh. A pod that is not opted in is unaffected.
@@ -19603,7 +19719,8 @@ mod tests {
 
         let err =
             remember_cni_owned_attachment(&pod_states, "pod-uid", "ferrum-mesh", "ctr-1", "eth0")
-                .expect_err("persist fault must fail closed");
+                .expect_err("persist fault must fail closed")
+                .to_string();
         assert!(
             err.contains("I/O") || err.contains("ownership"),
             "sanitized persist failure, got: {err}"
@@ -19650,7 +19767,9 @@ mod tests {
 
         let (result, claims) = claim(65, 0);
         assert_eq!(
-            result.expect_err("65 redirect ports exceed the limit"),
+            result
+                .expect_err("65 redirect ports exceed the limit")
+                .to_string(),
             "refusing CNI ownership claim: pod has 65 distinct TCP container ports to redirect, \
              above the limit of 64"
         );
@@ -19658,7 +19777,9 @@ mod tests {
 
         let (result, claims) = claim(0, 65);
         assert_eq!(
-            result.expect_err("65 probe ports exceed the limit"),
+            result
+                .expect_err("65 probe ports exceed the limit")
+                .to_string(),
             "refusing CNI ownership claim: pod has 65 distinct probe ports, above the limit of 64"
         );
         assert_eq!(claims, 0, "a refused claim must not stay in memory");

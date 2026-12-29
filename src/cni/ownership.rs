@@ -77,12 +77,32 @@ pub struct DurableCniCleanupSnapshot {
     pub inbound_redirect_ports: Vec<u16>,
 }
 
+/// A per-attachment bound that a [`DurableCniCleanupSnapshot`] exceeds. Holds
+/// fixed text and counts only, so it is safe to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExceededCniBound {
+    /// What is counted.
+    pub bound: &'static str,
+    pub count: usize,
+    pub limit: usize,
+}
+
+impl std::fmt::Display for ExceededCniBound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "pod has {} {}, above the limit of {}",
+            self.count, self.bound, self.limit
+        )
+    }
+}
+
 impl DurableCniCleanupSnapshot {
-    /// Names the first per-attachment bound this snapshot exceeds, with the
-    /// count and the bound, or `None` when it fits. A pod's own spec can exceed
-    /// a bound, so the refusal has to say which part of the pod to change; the
-    /// store's fixed "invalid record" text cannot.
-    pub fn exceeded_bound(&self) -> Option<String> {
+    /// The first per-attachment bound this snapshot exceeds, or `None` when it
+    /// fits. A pod's own spec can exceed a bound, so the refusal has to say
+    /// which part of the pod to change; the store's fixed "invalid record" text
+    /// cannot.
+    pub fn exceeded_bound(&self) -> Option<ExceededCniBound> {
         [
             (
                 self.inbound_redirect_ports.len(),
@@ -106,8 +126,12 @@ impl DurableCniCleanupSnapshot {
             ),
         ]
         .into_iter()
-        .find(|(count, bound, _)| count > bound)
-        .map(|(count, bound, what)| format!("pod has {count} {what}, above the limit of {bound}"))
+        .find(|(count, limit, _)| count > limit)
+        .map(|(count, limit, bound)| ExceededCniBound {
+            bound,
+            count,
+            limit,
+        })
     }
 }
 
