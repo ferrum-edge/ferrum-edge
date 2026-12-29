@@ -5457,8 +5457,9 @@ impl RequestContext {
     /// Whether `name` currently carries a gateway-minted correlation value.
     ///
     /// True only when a `correlation_id` instance generated `value` because the
-    /// client omitted a valid inbound field (or the inbound value was rejected
-    /// and replaced). Client-supplied values return false even when they look
+    /// client omitted a valid inbound field (or the inbound value was rejected,
+    /// or replaced under `inbound_policy: generate`). Client-supplied values
+    /// return false even when they look
     /// like UUIDs. Private typed state — not public metadata and not a request
     /// header marker — so a client cannot spoof generation to collapse cache
     /// partitions.
