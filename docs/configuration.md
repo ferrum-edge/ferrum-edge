@@ -1242,6 +1242,8 @@ See [connection_pooling.md](connection_pooling.md) for the full configuration re
 | `FERRUM_OVERLOAD_LOOP_WARN_US` | No | `10000` | Event-loop latency warning threshold |
 | `FERRUM_OVERLOAD_LOOP_CRITICAL_US` | No | `500000` | Event-loop latency threshold for rejecting new connections. The latency probe waits at most this long, bounded by `FERRUM_OVERLOAD_CHECK_INTERVAL_MS`, so a value above the check interval cannot be reached (see [overload_manager.md](overload_manager.md#configuration)) |
 
+In each pressure/critical pair (FD, connection, request), the critical threshold must be greater than the pressure threshold. Equal thresholds are rejected at startup; inverted ones are swapped with a warning, and `ferrum-edge validate` does the same.
+
 ### Advanced Performance
 
 | Variable | Required | Default | Description |
