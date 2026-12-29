@@ -138,9 +138,9 @@ while its drain or endpoint close is waiting, that wait observes publication
 and is capped by the earlier of its retirement deadline and the process deadline.
 A repeated SIGTERM/SIGINT stops the H3 wait
 and the close wait as well as the global drain. With
-`FERRUM_SHUTDOWN_DRAIN_SECONDS=0` neither wait runs. Each H3 Incoming is
-registered with exactly one `ConnectionGuard` in the accept-loop spawn
-wrapper; handshake refuse, handshake timeout, GOAWAY completion, peer reset,
+`FERRUM_SHUTDOWN_DRAIN_SECONDS=0` neither wait runs. Each H3 connection task
+holds at most one `ConnectionGuard`; handshake refuse, handshake timeout,
+GOAWAY completion, peer reset,
 and deadline force-close all drop that guard once. H3 WebSocket sessions still
 take a fresh session `ConnectionGuard` after the request guard is released,
 and they observe the cloned process shutdown watch so drain can emit Close

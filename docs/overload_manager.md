@@ -178,7 +178,7 @@ The authenticated snapshot also includes `node_waypoint_drops` (per-reason fail-
 
 ## Port Exhaustion Monitoring
 
-The `port_exhaustion_events` counter in the authenticated `/overload` detail tier is a monotonic count of EADDRNOTAVAIL errors (OS error 99 on Linux, 49 on macOS) on backend connections for proxied HTTP, gRPC, WebSocket, and TCP traffic. Every failed attempt counts, also when a retry then succeeds. This counter never resets and indicates that the gateway ran out of ephemeral ports for outbound connections. UDP and DTLS sessions, CONNECT-UDP tunnels, captured mesh TCP connections, and health probes are not counted.
+The `port_exhaustion_events` counter in the authenticated `/overload` detail tier is a monotonic count of backend connection failures that the gateway reported as `PortExhaustion` (EADDRNOTAVAIL: OS error 99 on Linux, 49 on macOS) for proxied HTTP, gRPC, WebSocket, and TCP traffic. It does not count individual socket errors. A reported failure counts even if a retry then succeeds. This counter never resets and indicates that the gateway ran out of ephemeral ports for outbound connections. UDP and DTLS sessions, CONNECT-UDP tunnels, captured mesh TCP connections, and health probes are not counted.
 
 **When this counter increases:**
 - Widen the kernel ephemeral port range: `sysctl net.ipv4.ip_local_port_range="1024 65535"`

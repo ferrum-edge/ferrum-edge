@@ -127,11 +127,11 @@ Backend TLS SNI overrides use the same in-path enforcement. Combinations direct-
 
 ## Backend Response Headers
 
-The headers a backend returns have their own limits, which depend on the backend transport. A response head above the limit fails the request. `FERRUM_MAX_HEADER_SIZE_BYTES` changes only the rows that name it.
+The headers a backend returns have their own limits, which depend on the backend transport. A response head that breaks one fails the request. `FERRUM_MAX_HEADER_SIZE_BYTES` changes only the rows that name it.
 
 | Backend transport | Limit on the response headers |
 |-------------------|-------------------------------|
-| HTTP/1.1 (direct pool, reqwest pool, Unix socket, inside an Ambient HBONE tunnel) | 408 KiB for the whole response head and 100 header fields. No setting |
+| HTTP/1.1 (direct pool, reqwest pool, Unix socket, inside an Ambient HBONE tunnel) | 100 header fields. A head that is still incomplete when the read buffer holds 408 KiB fails too. No setting |
 | WebSocket upgrade over HTTP/1.1 | 64 KiB for the upgrade response and 124 header fields. No setting |
 | HTTP/2 through the reqwest pool | `FERRUM_MAX_HEADER_SIZE_BYTES`, at least 16 KiB |
 | HTTP/2 through the direct pool, the gRPC pool, or the Sidecar mesh-mTLS pool | 16 KiB. No setting |
