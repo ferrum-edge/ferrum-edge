@@ -157,7 +157,7 @@ automatic primary failback until the process is restarted (process-local; see
   loss, not as a writable admin target in active/passive topologies.
 - Set `FERRUM_DB_FAILOVER_ALLOW_WRITES=true` only when the operator asserts
   **synchronously replicated multi-primary** replication. Do not enable it on
-  async streaming standbys.
+  async streaming standbys. None of the topologies recommended below needs it.
 
 Polling and admin reads stay available on failover URLs either way.
 
@@ -220,19 +220,22 @@ both lack PostgreSQL behavior that Ferrum relies on:
 
 **Option A: MySQL InnoDB Cluster / Group Replication**
 
-- Single-primary or multi-primary mode with automatic failover
+- Run the group in **single-primary mode** with automatic failover: one node
+  accepts writes, the others are read-only
+- Do not use multi-primary mode. Ferrum's schema has nested foreign keys with
+  `ON DELETE CASCADE`, which MySQL
+  [does not support in multi-primary groups](https://dev.mysql.com/doc/refman/8.4/en/group-replication-limitations.html):
+  conflicting writes can go undetected and leave the members inconsistent, and
+  with the recommended `group_replication_enforce_update_everywhere_checks=ON`
+  transactions on those tables fail at commit
 - Point `FERRUM_DB_URL` at the router/proxy **writer** endpoint; use
-  `FERRUM_DB_FAILOVER_URLS` only for read failover unless you operate true
-  multi-primary with `FERRUM_DB_FAILOVER_ALLOW_WRITES=true`
+  `FERRUM_DB_FAILOVER_URLS` only for read failover
 
 ```bash
 FERRUM_DB_TYPE=mysql
 FERRUM_DB_URL=mysql://user:pass@mysql-router-writer:3306/ferrum
 FERRUM_DB_FAILOVER_URLS=mysql://user:pass@mysql-west:3306/ferrum,mysql://user:pass@mysql-central:3306/ferrum
 ```
-
-- In **single-primary mode**: one node accepts writes, others are read-only. Failover is automatic within the group
-- In **multi-primary mode**: all nodes accept writes with optimistic conflict detection. Conflicts on the same row are resolved by aborting the later transaction
 
 **Option B: MySQL with ProxySQL or MySQL Router**
 
@@ -280,12 +283,12 @@ FERRUM_DB_URL=mongodb://mongo-east:27017,mongo-west:27017,mongo-central:27017/fe
 
 | Feature | PostgreSQL (Patroni) | MySQL (InnoDB Cluster) | MongoDB (Replica Set) | SQLite |
 |---------|---------------------|----------------------|---------------------|--------|
-| Multi-region writes | Single primary | Single or multi-primary | Single primary | N/A |
+| Multi-region writes | Single primary | Single primary | Single primary | N/A |
 | Automatic failover | Via Patroni | Built-in | Built-in | N/A |
 | Ferrum `FERRUM_DB_URL` target | Writer VIP/leader | Router writer | Replica set URL | N/A |
 | Ferrum `FERRUM_DB_FAILOVER_URLS` | Optional read failover | Optional read failover | None (replica set URL) | N/A |
 | Admin writes on Ferrum failover URL | 503 unless opt-in | 503 unless opt-in | N/A | N/A |
-| Write consistency | Strong (single primary) | Strong (single) or eventual (multi) | Strong (single primary) | N/A |
+| Write consistency | Strong (single primary) | Strong (single primary) | Strong (single primary) | N/A |
 | Operational complexity | Medium | Medium | Low-Medium | N/A |
 | Ferrum DB type | `postgres` | `mysql` | `mongodb` | N/A |
 
