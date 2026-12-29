@@ -346,7 +346,8 @@ fn test_listen_port_with_a_stream_only_field_needs_an_explicit_scheme() {
     );
     without_stream_field.validate_fields().unwrap();
 
-    let stream_only_fields: [(&str, fn(&mut Proxy)); 8] = [
+    type FieldMutation = (&'static str, fn(&mut Proxy));
+    let stream_only_fields: [FieldMutation; 8] = [
         ("frontend_tls", |proxy| proxy.frontend_tls = true),
         ("passthrough", |proxy| proxy.passthrough = true),
         ("stream_proxy_protocol", |proxy| {
