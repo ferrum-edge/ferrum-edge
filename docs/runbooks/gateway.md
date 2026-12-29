@@ -296,18 +296,43 @@ The gauge describes the certificate in the configured source, not the one the
 listener serves. It moves once the inventory snapshot reads the updated source,
 even if the gateway still serves the old certificate. The alert uses the lowest
 value of all replicas, so it clears when every replica reports more than
-`certExpiringSeconds`. A certificate with a shorter lifetime than that, such as a
-1-hour `gateway_svid`, never clears it, also when it is renewed on time: silence
-the alert for that `surface`. Check when the served certificate expires:
+`certExpiringSeconds`. Check when the served certificate expires:
 
 ```bash
 openssl s_client -connect <gateway-host>:<https-port> -servername <sni> </dev/null \
   | openssl x509 -noout -enddate
 ```
 
-If the gauge does not move after the source is updated, Ferrum cannot read the
-new material (check `ferrum_tls_source_fetch_failures_total` and
-`GET /admin/tls/inventory`).
+If the gauge does not show the new expiry, compare
+`ferrum_tls_inventory_snapshot_timestamp_seconds` of that replica with the time of
+the publication:
+
+- **Older snapshot:** the source has not been read again yet. A scrape starts the
+  next read when the snapshot is older than
+  `ferrum_tls_inventory_snapshot_max_age_seconds` (default 300), and a later
+  scrape shows the result.
+- **Newer snapshot, series missing:** Ferrum could not read or parse the source.
+  `GET /admin/tls/inventory` shows its `state` and `error`. Changed inline PEM is
+  the exception: it gets a new `cert_id`.
+- **Newer snapshot, value unchanged:** Ferrum read the source, and it still holds
+  the old certificate. Check that the new one was published to the source that
+  `GET /admin/tls/inventory` names, and that it reached this replica.
+
+**Short-lived SVID.** A file-based `gateway_svid` leaf that lives shorter than
+`certExpiringSeconds` raises this alert all the time, also when it is renewed on
+time. No other bundled alert covers that leaf, so first add your own rule. This one
+fits a 1-hour SVID; take `cert_id` and `namespace` from the firing alert:
+
+```yaml
+- alert: GatewaySvidLeafExpiringSoon
+  expr: min by (cert_id, namespace) (ferrum_tls_cert_expiry_seconds{cert_id="<cert_id>", namespace="<namespace>"}) < 1200
+  for: 5m
+```
+
+Then silence this alert with three matchers: `alertname`, and the `cert_id` and
+`namespace` of that leaf. Your own rule still covers it. Do not silence the
+`surface`: it also has the trust bundle, whose expiry must keep alerting. The
+`cert_id` of a leaf starts with `certificate-`, that of a bundle with `ca_bundle-`.
 
 **Escalation.** Page the PKI/certificate owner immediately when the remaining
 lifetime is under 24 hours, or when rotation is failing.
@@ -357,8 +382,9 @@ static or inline configuration, or when live adoption is unavailable, install
 fresh valid material and then restart or roll out the gateway. Restarting
 against stale material does not repair the problem because startup revalidates
 the configured material and a restart does not publish a fresh response.
-Verify the gauge moves after the source is updated; if it does not, the watcher
-is not seeing the new material.
+Verify that the gauge moves after the source is updated. If it does not, tell an
+old snapshot, a missing series and an unchanged value apart as described under
+[FerrumGatewayTlsCertExpiringSoon](#ferrumgatewaytlscertexpiringsoon).
 
 **Escalation.** Page the PKI/CRL-issuing owner immediately when the remaining
 lifetime is under 24 hours, or when the issuer has stopped publishing.
