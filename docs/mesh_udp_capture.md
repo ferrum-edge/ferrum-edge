@@ -413,7 +413,9 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   (`capture::udp_exclude_ports`, issue #7852), because cluster DNS is never a mesh UDP
   destination and capturing it would drop every lookup.
   `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` keeps DNS captured (for a mesh UDP
-  Service on port 53); the injector reads it too. The Sidecar inbound catch-all
+  Service on port 53); the injector reads it too, and a Sidecar pod that lists port 53
+  in `includeOutboundPorts` captures it without the flag. An explicit exclusion of
+  port 53 wins over both. The Sidecar inbound catch-all
   RETURNs conntrack-established replies from
   every UDP-excluded port, so the reply to an uncaptured query is not TPROXY'd into
   the app's own socket and dropped. This does not reach the node-agent's BPF

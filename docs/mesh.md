@@ -3280,11 +3280,11 @@ FERRUM_MESH_DNS_UPSTREAM_ADDR=127.0.0.53:53     # default
 ```
 
 **No capture mode redirects port 53 to this listener.** `iptables` capture sends
-TCP to the mesh outbound listener and lets UDP port 53 through
-(`FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` sends it to the UDP capture listener,
-not to the DNS proxy). The eBPF hooks redirect TCP connects only, also to the
-outbound listener. With only the variables above, the listener gets no workload
-queries, names keep resolving through cluster DNS, and nothing reports it.
+TCP to the mesh outbound listener. UDP capture, when enabled, leaves port 53 alone
+unless you include it ([conditions](#udp-tproxy-capture)), and then sends it to the UDP
+capture listener, not to the DNS proxy. The eBPF hooks redirect TCP connects only,
+also to the outbound listener. With only the variables above, the listener gets no
+workload queries, names keep resolving through cluster DNS, and nothing reports it.
 
 The injector does not copy `FERRUM_MESH_DNS_*` to injected sidecars, so the DNS
 proxy needs a mesh proxy whose environment you set yourself. The default listen
@@ -3295,16 +3295,18 @@ cluster DNS address and add two NAT rules in the pod's network namespace, for
 example from an init container with `NET_ADMIN`:
 
 ```bash
-# 1337 is FERRUM_MESH_PROXY_UID, 15053 the port of FERRUM_MESH_DNS_LISTEN_ADDR
+# 1337 is the UID the proxy runs as, 15053 the port of FERRUM_MESH_DNS_LISTEN_ADDR
 iptables -t nat -I OUTPUT 1 -p udp --dport 53 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15053
 iptables -t nat -I OUTPUT 1 -p tcp --dport 53 -m owner ! --uid-owner 1337 -j REDIRECT --to-ports 15053
 ```
 
-The proxy's UID must be left out, because the proxy forwards non-mesh queries to
-port 53 itself. The rules go first (`-I`), ahead of a rule that captures all TCP,
-and cover IPv4 name servers only. They are an example: Ferrum neither installs nor
-tests them, so check from a workload that a ServiceEntry host resolves to its
-endpoint address.
+Run the proxy container with `runAsUser: 1337`, or put its real UID in both rules:
+the default published image runs as UID 65532, and `FERRUM_MESH_PROXY_UID` does not
+change that. The proxy forwards non-mesh queries to port 53 itself, so rules that do
+not leave out its UID send those queries back to it. The rules go first (`-I`),
+ahead of a rule that captures all TCP, and cover IPv4 name servers only. They are an
+example: Ferrum neither installs nor tests them, so check from a workload that a
+ServiceEntry host resolves to its endpoint address.
 
 ### How It Works
 
@@ -4925,7 +4927,10 @@ capture chain (Sidecar, both Ambient placements, and their fail-closed guards) l
 destination port 53 through uncaptured, so pods keep resolving names through cluster DNS
 (issue #7852). Sidecar also lets the conntrack-established replies through its inbound
 catch-all. To mesh a UDP Service on port 53, set `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED=true` on the
-Ambient proxy or the injector. The Ambient node-agent's BPF UDP-not-ready gate is not an
+Ambient proxy or the injector. A Sidecar pod that lists port 53 in `includeOutboundPorts`
+captures it without that setting, and loses cluster DNS unless its resolver is a mesh UDP
+destination. Port 53 in the outbound exclude ports is never captured. The Ambient node-agent's
+BPF UDP-not-ready gate is not an
 iptables chain: until a pod's UDP capture is ready it still drops all of that pod's UDP,
 DNS included ([UDP capture](mesh_udp_capture.md)).
 
