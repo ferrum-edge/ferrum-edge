@@ -3839,7 +3839,7 @@ pub struct EnvConfig {
     ///
     /// | Mode | Trigger | Benefits | Downsides |
     /// |------|---------|----------|-----------|
-    /// | Fast path | no active bound | no Phase 1/2 loop, max TCP throughput, per-direction bytes preserved on clean completion | no idle watchdog (OS TCP timers only), no half-close hard cap, `disconnect_direction` reported as `unknown` on error |
+    /// | Fast path | no active bound | no Phase 1/2 loop, max TCP throughput, per-direction bytes preserved on clean completion | no idle timeout, no half-close hard cap, `disconnect_direction` reported as `unknown` on error |
     /// | Direction-tracking | any active bound (default) | idle timeout, half-close cap, per-direction byte counts, first-failure direction attribution in logs/metrics | manual relay state machine plus watchdog timer work |
     ///
     /// Pick the fast path only when an external L4 load balancer already
