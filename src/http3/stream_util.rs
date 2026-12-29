@@ -194,53 +194,111 @@ pub(crate) async fn await_authorized_response_write<F, T, E>(
 where
     F: std::future::Future<Output = Result<T, E>>,
 {
+    match await_within_stream_deadlines(plan, route_sleep, family, latch, write).await {
+        H3BoundedWait::Finished(Ok(_)) => H3AuthorizedWrite::Written,
+        H3BoundedWait::Finished(Err(_)) => H3AuthorizedWrite::ClientWriteFailed,
+        H3BoundedWait::AuthorizationExpired(termination) => {
+            H3AuthorizedWrite::AuthorizationExpired(termination)
+        }
+        H3BoundedWait::RouteDeadlineExceeded => H3AuthorizedWrite::RouteDeadlineExceeded,
+    }
+}
+
+/// Outcome of [`await_within_stream_deadlines`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum H3BoundedWait<T> {
+    /// The work finished inside both bounds.
+    Finished(T),
+    /// The absolute authorization bound elapsed first. The termination is
+    /// already recorded through the request's shared latch.
+    AuthorizationExpired(crate::proxy::auth_lifetime::StreamAuthTermination),
+    /// The matched route's absolute response-body deadline elapsed first.
+    RouteDeadlineExceeded,
+}
+
+/// Await `work` inside a relay loop under the relay's two absolute deadlines.
+///
+/// While a `select!` arm awaits, the loop polls none of its timers. A write
+/// that a client blocks and a stream inspector that waits for a remote verdict
+/// can both last longer than the deadlines, so both go through here.
+///
+/// The wait is expiry-first, see [`await_before_deadline`]. Losing drops
+/// `work`, which cancels it.
+pub(crate) async fn await_within_stream_deadlines<F>(
+    plan: Option<crate::proxy::auth_lifetime::StreamAuthDeadline>,
+    route_sleep: std::pin::Pin<&mut Option<tokio::time::Sleep>>,
+    family: crate::proxy::auth_lifetime::StreamAuthProtocolFamily,
+    latch: &crate::proxy::auth_lifetime::StreamAuthTerminationLatch,
+    work: F,
+) -> H3BoundedWait<F::Output>
+where
+    F: std::future::Future,
+{
     let route_deadline = Option::as_ref(&route_sleep).map(tokio::time::Sleep::deadline);
     // Authorization wins an exact tie, matching `ComposedAuthBound`. When it
-    // owns the earlier bound the write races the plan exactly as before;
-    // otherwise the route owns it and the write races the pinned route timer.
+    // owns the earlier bound the work races the plan; otherwise the route owns
+    // it and the work races the relay's pinned route timer.
     let auth_bound = plan.filter(|plan| route_deadline.is_none_or(|route| plan.at <= route));
-    let outcome = match (auth_bound, route_sleep.as_pin_mut()) {
-        (None, Some(route_sleep)) => {
-            await_response_write_before_pinned_sleep(route_sleep, write).await
-        }
-        _ => await_response_write_before_deadline(auth_bound.map(|plan| plan.at), write).await,
+    let auth_timer = None;
+    tokio::pin!(auth_timer, work);
+    let (deadline, timer) = match auth_bound {
+        Some(plan) => (Some(plan.at), auth_timer),
+        None => (route_deadline, route_sleep),
     };
-    match outcome {
-        Ok(_) => H3AuthorizedWrite::Written,
-        Err(H3ResponseWriteError::Write(_)) => H3AuthorizedWrite::ClientWriteFailed,
-        Err(H3ResponseWriteError::DeadlineExceeded) => {
+    match await_before_deadline(deadline, timer, work).await {
+        Ok(output) => H3BoundedWait::Finished(output),
+        Err(()) => {
             if let Some(plan) = auth_bound {
                 latch.record_once(plan.termination, family);
-                H3AuthorizedWrite::AuthorizationExpired(plan.termination)
+                H3BoundedWait::AuthorizationExpired(plan.termination)
             } else {
-                H3AuthorizedWrite::RouteDeadlineExceeded
+                H3BoundedWait::RouteDeadlineExceeded
             }
         }
     }
 }
 
-/// [`await_response_write_before_deadline`] against a timer the caller already
-/// pinned and registered, instead of a fresh `Sleep` per write (#5745).
+/// Await `work` until the absolute `deadline`; `Err` is an expiry.
 ///
-/// Same contract: expiry-first, so an elapsed deadline never polls `write` (one
-/// clock read, no timer registration), and a biased timer arm wins an
-/// exact-deadline tie. The timer is borrowed, never reset, so the caller's own
-/// `select!` arm keeps observing the same absolute instant.
-async fn await_response_write_before_pinned_sleep<F, T, E>(
-    mut sleep: std::pin::Pin<&mut tokio::time::Sleep>,
-    write: F,
-) -> Result<T, H3ResponseWriteError<E>>
+/// The clock is read before every poll of `work`, not only before the first. A
+/// wake of the work's own, such as flow-control credit or a granted provider
+/// permit, can arrive after the deadline and before the timer fires, and must
+/// not resume it. So an elapsed deadline never polls `work`, and wins an exact
+/// tie with it.
+///
+/// `timer` is only polled while `work` is pending, and is created then when the
+/// caller passes none, so work that is ready at once registers no timer. A timer
+/// that the caller pinned is borrowed and never reset: a relay's own `select!`
+/// arm keeps observing the same absolute instant (#5745).
+pub(crate) async fn await_before_deadline<F>(
+    deadline: Option<tokio::time::Instant>,
+    mut timer: std::pin::Pin<&mut Option<tokio::time::Sleep>>,
+    mut work: std::pin::Pin<&mut F>,
+) -> Result<F::Output, ()>
 where
-    F: std::future::Future<Output = Result<T, E>>,
+    F: std::future::Future,
 {
-    if tokio::time::Instant::now() >= sleep.deadline() {
-        return Err(H3ResponseWriteError::DeadlineExceeded);
-    }
-    tokio::select! {
-        biased;
-        () = sleep.as_mut() => Err(H3ResponseWriteError::DeadlineExceeded),
-        result = write => result.map_err(H3ResponseWriteError::Write),
-    }
+    use std::task::Poll;
+
+    std::future::poll_fn(|cx| {
+        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            return Poll::Ready(Err(()));
+        }
+        if let Poll::Ready(output) = work.as_mut().poll(cx) {
+            return Poll::Ready(Ok(output));
+        }
+        let Some(at) = deadline else {
+            return Poll::Pending;
+        };
+        if timer.is_none() {
+            timer.set(Some(tokio::time::sleep_until(at)));
+        }
+        match timer.as_mut().as_pin_mut() {
+            Some(timer) => timer.poll(cx).map(Err),
+            None => Poll::Pending,
+        }
+    })
+    .await
 }
 
 /// Race a response HEADERS write against `deadline`, also reporting whether

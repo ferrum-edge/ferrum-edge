@@ -13,13 +13,15 @@
 //! These tests rely only on the free lexical fast path (no live embedding
 //! provider): the leaking phrase is detected lexically, so the configured
 //! provider endpoint (a closed port) is never consulted on the blocking path.
+//! The hold and deadline tests are the exception: they use a local provider that
+//! accepts the call and never answers.
 //!
 //! Run with: cargo test --test functional_tests -- --ignored --nocapture functional_ai_semantic_firewall_streaming
 
 use crate::scaffolding::port_registry::TestSocket;
 
 use crate::scaffolding::certs::TestCa;
-use crate::scaffolding::clients::{Http1Client, Http2Client, Http3Client};
+use crate::scaffolding::clients::{GetOptions, Http1Client, Http2Client, Http3Client};
 use crate::scaffolding::harness::GatewayHarness;
 use crate::scaffolding::ports::reserve_port;
 use serde_json::json;
@@ -1059,5 +1061,145 @@ async fn inspect_mode_forwards_held_window_when_configured_to_fail_open() {
     assert!(
         !body.contains("ai_semantic_firewall_response_blocked"),
         "fail-open must not cut, got: {body}"
+    );
+}
+
+// ============================================================================
+// Route deadline while a window waits for its verdict, over HTTP/3
+// ============================================================================
+
+/// `ai_semantic_firewall` with `streaming_response: inspect` and no
+/// `max_hold_ms`: only `provider.request_timeout_ms`, a minute here, bounds a
+/// window that waits for its verdict.
+pub(super) fn unbounded_inspection_plugin(
+    proxy_id: &str,
+    provider_port: u16,
+    on_error: &str,
+) -> serde_json::Value {
+    json!({
+        "id": "unbounded-inspection",
+        "plugin_name": "ai_semantic_firewall",
+        "scope": "proxy",
+        "proxy_id": proxy_id,
+        "enabled": true,
+        "config": {
+            "inspect": {"request": false, "response": true},
+            "streaming_response": "inspect",
+            "on_error": on_error,
+            "provider": {
+                "type": "openai_compatible_embeddings",
+                "endpoint": format!("http://127.0.0.1:{provider_port}/v1/embeddings"),
+                "model": "test-embedding-model",
+                "request_timeout_ms": 60_000,
+            },
+            "builtins": {
+                "prompt_injection": false,
+                "jailbreak": false,
+                "system_prompt_exfiltration": false,
+                "data_exfiltration": false,
+                "indirect_prompt_injection": false,
+                "tool_abuse": false,
+                "response_leakage": true,
+            },
+        },
+    })
+}
+
+/// One chat-completion SSE event. Content that ends a sentence completes a
+/// window, so the firewall asks its provider at once; other content is held
+/// until the backend's body ends.
+pub(super) fn chat_event(content: &str) -> String {
+    let event = json!({"choices": [{"index": 0, "delta": {"content": content}}]});
+    format!("data: {event}\n\n")
+}
+
+/// A provider that has not answered must not hold a committed HTTP/3 response
+/// open past the matched route rule's total deadline. The request asks for a
+/// stream, so the HTTP/3 bridge relays the response.
+#[ignore]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inspect_mode_ends_at_the_route_deadline_over_h3() {
+    let backend_listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
+    let backend_port = backend_listener.local_addr().unwrap().port();
+    let embeddings_listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
+    let embeddings_port = embeddings_listener.local_addr().unwrap().port();
+    let backend = tokio::spawn(start_sse_backend_on(backend_listener, CLEAN_SSE));
+    let embeddings = tokio::spawn(start_stalled_embeddings_backend_on(embeddings_listener));
+
+    let config = json!({
+        "version": "1",
+        "proxies": [{
+            "id": "asf-proxy",
+            "listen_path": "/ai",
+            "backend_scheme": "http",
+            "backend_host": "127.0.0.1",
+            "backend_port": backend_port,
+            "strip_listen_path": true,
+            "plugins": [
+                {"plugin_config_id": "unbounded-inspection"},
+                {"plugin_config_id": "asf-route-deadline"},
+            ],
+        }],
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": [
+            unbounded_inspection_plugin("asf-proxy", embeddings_port, "reject"),
+            {
+                "id": "asf-route-deadline",
+                "plugin_name": "mesh_route_dispatch",
+                "scope": "proxy",
+                "proxy_id": "asf-proxy",
+                "enabled": true,
+                "config": {"rules": [{
+                    "match": {},
+                    "destination": {"backend_host": "127.0.0.1", "backend_port": backend_port},
+                    "request_timeout_ms": 2_000,
+                }]},
+            },
+        ],
+    });
+    let (gateway, _tls_dir, https_port) = start_encoded_response_h3_gateway(
+        serde_yaml::to_string(&config).expect("serialize route deadline config"),
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let response = Http3Client::insecure()
+        .expect("h3 client")
+        .get_with_options(
+            &format!("https://127.0.0.1:{https_port}/ai/v1/chat/completions"),
+            GetOptions::default()
+                .method(http::Method::POST)
+                .header("content-type", "application/json")
+                .body(bytes::Bytes::from_static(
+                    br#"{"stream":true,"messages":[{"role":"user","content":"hello"}]}"#,
+                )),
+        )
+        .await
+        .expect("h3 request");
+    let elapsed = started.elapsed();
+
+    drop(gateway);
+    backend.abort();
+    embeddings.abort();
+
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "the head is committed before the window waits: {response:?}"
+    );
+    let body_error = response.body_error.as_deref().unwrap_or_default();
+    assert!(
+        body_error.contains("H3_REQUEST_CANCELLED"),
+        "the route deadline must reset the held response, got {body_error:?}"
+    );
+    assert!(
+        !response.body_text().contains("sunny today"),
+        "the un-inspected window must never reach the client: {}",
+        response.body_text()
+    );
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "the response must end at the route deadline: {elapsed:?}"
     );
 }

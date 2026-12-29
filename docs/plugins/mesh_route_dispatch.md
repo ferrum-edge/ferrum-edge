@@ -371,7 +371,9 @@ Upgraded WebSocket and CONNECT-UDP tunnels are not HTTP response bodies and are
 not bounded by `request_timeout_ms`. Gateway-local plugin hooks are not
 cancelled mid-hook on a non-gRPC request: their time counts against the budget,
 which is enforced when each backend attempt starts, while it is awaited, in
-retry backoff, and while the response body streams. A client that stops reading
+retry backoff, and while the response body streams. A response-stream inspector
+that is still waiting, for example `ai_semantic_firewall` for a verdict, is
+cancelled when the body is cut. A client that stops reading
 a streamed response is cut when the transport next polls the body on HTTP/1.1
 and HTTP/2, and at the deadline itself on HTTP/3.
 

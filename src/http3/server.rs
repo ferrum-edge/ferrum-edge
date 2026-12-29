@@ -10112,6 +10112,38 @@ async fn handle_h3_request(
         // of the bare counter. Concurrent upload / response / terminal paths on
         // one stream therefore cannot double count.
         let auth_latch = headers_commit.latch;
+        // The two deadline cuts of this relay, one copy each for every place
+        // that can observe the expiry: the `select!` arms, a parked write, an
+        // inspector that has not answered, and backend end-of-stream. Response
+        // HEADERS are committed, so each cut RESETS and drops the buffered tail.
+        //
+        // Authorization lifetime: health-neutral, because a gateway policy
+        // expiry must not move the circuit breaker, passive health, or the H3
+        // capability registry. The request latch counts the stream once.
+        macro_rules! cut_at_authorization_lifetime {
+            ($termination:expr) => {{
+                coalesce_buf.clear();
+                stream.abort_committed();
+                body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
+                ctx.record_authorization_termination_once(
+                    $termination,
+                    crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+                );
+            }};
+        }
+        // Route deadline (#5646): an `H3_REQUEST_CANCELLED` reset, never a clean
+        // finish. It is the route's own policy, not a backend fault: the body
+        // keeps the read-timeout class but is recorded neutrally.
+        macro_rules! cut_at_route_deadline {
+            () => {{
+                coalesce_buf.clear();
+                // First: the first reset code is the one on the wire.
+                crate::http3::route_deadline::cancel_response_stream(&mut *stream);
+                stream.abort_committed();
+                body_error_class = Some(crate::retry::ErrorClass::ReadWriteTimeout);
+                route_deadline_cut = true;
+            }};
+        }
         macro_rules! authorized_send {
             ($write:expr) => {
                 match crate::http3::stream_util::await_authorized_response_write(
@@ -10130,11 +10162,7 @@ async fn handle_h3_request(
                         false
                     }
                     crate::http3::stream_util::H3AuthorizedWrite::RouteDeadlineExceeded => {
-                        coalesce_buf.clear();
-                        crate::http3::route_deadline::cancel_response_stream(&mut *stream);
-                        stream.abort_committed();
-                        body_error_class = Some(crate::retry::ErrorClass::ReadWriteTimeout);
-                        route_deadline_cut = true;
+                        cut_at_route_deadline!();
                         false
                     }
                     crate::http3::stream_util::H3AuthorizedWrite::AuthorizationExpired(
@@ -10144,14 +10172,39 @@ async fn handle_h3_request(
                             "HTTP/3 streaming response reached its authorization lifetime \
                              while the client was not consuming; resetting the stream"
                         );
-                        coalesce_buf.clear();
-                        stream.abort_committed();
-                        // Health-neutral: a gateway policy expiry must not move
-                        // the circuit breaker, passive health, or the H3
-                        // capability registry.
-                        body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
-                        ctx.latch_authorization_termination(termination);
+                        cut_at_authorization_lifetime!(termination);
                         false
+                    }
+                }
+            };
+        }
+        // Runs one inspector call under the same two deadlines; `None` ends the
+        // relay loop. An inspector may wait for a remote verdict, and the loop
+        // polls none of its timers until the call returns. The backend read
+        // timeout stays out of the wait: that time is not the backend's.
+        macro_rules! inspect_within_deadlines {
+            ($inspection:expr) => {
+                match crate::http3::stream_util::await_within_stream_deadlines(
+                    auth_deadline_plan,
+                    route_body_sleep.as_mut(),
+                    crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+                    &auth_latch,
+                    $inspection,
+                )
+                .await
+                {
+                    crate::http3::stream_util::H3BoundedWait::Finished(action) => Some(action),
+                    crate::http3::stream_util::H3BoundedWait::RouteDeadlineExceeded => {
+                        cut_at_route_deadline!();
+                        None
+                    }
+                    crate::http3::stream_util::H3BoundedWait::AuthorizationExpired(termination) => {
+                        debug!(
+                            "HTTP/3 streaming response reached its authorization lifetime \
+                             during response inspection; resetting the stream"
+                        );
+                        cut_at_authorization_lifetime!(termination);
+                        None
                     }
                 }
             };
@@ -10244,29 +10297,12 @@ async fn handle_h3_request(
                         "HTTP/3 streaming response reached its authorization lifetime; \
                          resetting the stream"
                     );
-                    coalesce_buf.clear();
-                    stream.abort_committed();
-                    body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
-                    // Through the REQUEST latch: `break 'outer` makes this arm
-                    // reachable at most once, and the latch additionally keeps a
-                    // concurrent blocked-write or upload exit from counting the
-                    // same stream twice.
-                    ctx.record_authorization_termination_once(
-                        termination,
-                        crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
-                    );
+                    cut_at_authorization_lifetime!(termination);
                     break 'outer;
                 }
-                // The matched route rule's deadline (#5646) ends the committed
-                // body with an `H3_REQUEST_CANCELLED` reset, never a clean
-                // finish. It is the route's own policy, not a backend fault: the
-                // body keeps the read-timeout class but is recorded neutrally.
+                // The matched route rule's deadline (#5646).
                 _ = crate::proxy::optional_sleep_elapsed(route_body_sleep.as_mut()) => {
-                    coalesce_buf.clear();
-                    crate::http3::route_deadline::cancel_response_stream(&mut *stream);
-                    stream.abort_committed();
-                    body_error_class = Some(crate::retry::ErrorClass::ReadWriteTimeout);
-                    route_deadline_cut = true;
+                    cut_at_route_deadline!();
                     break 'outer;
                 }
                 chunk_result = h3_resp.recv_stream.recv_data(), if !stream_done => {
@@ -10312,7 +10348,12 @@ async fn handle_h3_request(
                             if let Some(inspector) = response_inspector.as_mut() {
                                 let chunk_bytes =
                                     crate::http3::config::copy_remaining_response_chunk(&mut chunk);
-                                match inspector.on_chunk(&chunk_bytes).await {
+                                let Some(action) =
+                                    inspect_within_deadlines!(inspector.on_chunk(&chunk_bytes))
+                                else {
+                                    break 'outer;
+                                };
+                                match action {
                                     ResponseStreamAction::Forward(out) => {
                                         if !out.is_empty() {
                                             if inspected_output_exceeds_ceiling!(out.len()) {
@@ -10494,18 +10535,15 @@ async fn handle_h3_request(
                         "HTTP/3 streaming response reached its authorization lifetime at \
                          backend end-of-stream; resetting rather than finishing"
                     );
-                    coalesce_buf.clear();
-                    stream.abort_committed();
-                    body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
-                    ctx.record_authorization_termination_once(
-                        termination,
-                        crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
-                    );
+                    cut_at_authorization_lifetime!(termination);
                     break 'outer;
                 }
                 if let Some(inspector) = response_inspector.as_mut() {
                     // Flush / inspect the trailing partial window at end of stream.
-                    match inspector.on_end().await {
+                    let Some(action) = inspect_within_deadlines!(inspector.on_end()) else {
+                        break 'outer;
+                    };
+                    match action {
                         ResponseStreamAction::Forward(out) => {
                             if !out.is_empty() {
                                 if inspected_output_exceeds_ceiling!(out.len()) {
@@ -15065,6 +15103,32 @@ async fn stream_h3_open_response_to_client(
     // bare counter. Concurrent upload / response / terminal paths on one stream
     // therefore cannot double count.
     let auth_latch = headers_commit.latch;
+    // The two deadline cuts, one copy each for every place that can observe the
+    // expiry; see the native H3 streaming loop.
+    macro_rules! cut_at_authorization_lifetime {
+        ($termination:expr) => {{
+            coalesce_buf.clear();
+            h3_stream.abort_committed();
+            terminal_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
+            body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
+            ctx.record_authorization_termination_once(
+                $termination,
+                crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+            );
+        }};
+    }
+    // The body keeps the read-timeout class while the caller records the cut
+    // health-neutrally.
+    macro_rules! cut_at_route_deadline {
+        () => {{
+            coalesce_buf.clear();
+            // First: the first reset code is the one on the wire.
+            crate::http3::route_deadline::cancel_response_stream(&mut *h3_stream);
+            h3_stream.abort_committed();
+            body_error_class = Some(crate::retry::ErrorClass::ReadWriteTimeout);
+            route_deadline_cut = true;
+        }};
+    }
     macro_rules! authorized_send {
         ($write:expr) => {
             match crate::http3::stream_util::await_authorized_response_write(
@@ -15083,11 +15147,7 @@ async fn stream_h3_open_response_to_client(
                     false
                 }
                 crate::http3::stream_util::H3AuthorizedWrite::RouteDeadlineExceeded => {
-                    coalesce_buf.clear();
-                    crate::http3::route_deadline::cancel_response_stream(&mut *h3_stream);
-                    h3_stream.abort_committed();
-                    body_error_class = Some(crate::retry::ErrorClass::ReadWriteTimeout);
-                    route_deadline_cut = true;
+                    cut_at_route_deadline!();
                     false
                 }
                 crate::http3::stream_util::H3AuthorizedWrite::AuthorizationExpired(termination) => {
@@ -15095,12 +15155,37 @@ async fn stream_h3_open_response_to_client(
                         "HTTP/3 streaming response reached its authorization lifetime while the \
                          client was not consuming; resetting the stream"
                     );
-                    coalesce_buf.clear();
-                    h3_stream.abort_committed();
-                    terminal_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
-                    body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
-                    ctx.latch_authorization_termination(termination);
+                    cut_at_authorization_lifetime!(termination);
                     false
+                }
+            }
+        };
+    }
+    // Runs one inspector call under the same two deadlines; `None` ends the
+    // relay loop. See the native H3 streaming loop.
+    macro_rules! inspect_within_deadlines {
+        ($inspection:expr) => {
+            match crate::http3::stream_util::await_within_stream_deadlines(
+                auth_deadline_plan,
+                route_body_sleep.as_mut(),
+                crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+                &auth_latch,
+                $inspection,
+            )
+            .await
+            {
+                crate::http3::stream_util::H3BoundedWait::Finished(action) => Some(action),
+                crate::http3::stream_util::H3BoundedWait::RouteDeadlineExceeded => {
+                    cut_at_route_deadline!();
+                    None
+                }
+                crate::http3::stream_util::H3BoundedWait::AuthorizationExpired(termination) => {
+                    debug!(
+                        "HTTP/3 streaming response reached its authorization lifetime during \
+                         response inspection; resetting the stream"
+                    );
+                    cut_at_authorization_lifetime!(termination);
+                    None
                 }
             }
         };
@@ -15186,26 +15271,12 @@ async fn stream_h3_open_response_to_client(
                     "HTTP/3 streaming response reached its authorization lifetime; \
                      resetting the stream"
                 );
-                coalesce_buf.clear();
-                h3_stream.abort_committed();
-                terminal_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
-                body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
-                ctx.record_authorization_termination_once(
-                    termination,
-                    crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
-                );
+                cut_at_authorization_lifetime!(termination);
                 break 'outer;
             }
-            // The matched route rule's deadline (#5646) ends the committed body
-            // with an `H3_REQUEST_CANCELLED` reset, never a clean finish. It is
-            // the route's own policy, not a backend fault: the body keeps the
-            // read-timeout class while the caller records it health-neutrally.
+            // The matched route rule's deadline (#5646).
             _ = crate::proxy::optional_sleep_elapsed(route_body_sleep.as_mut()) => {
-                coalesce_buf.clear();
-                crate::http3::route_deadline::cancel_response_stream(&mut *h3_stream);
-                h3_stream.abort_committed();
-                body_error_class = Some(crate::retry::ErrorClass::ReadWriteTimeout);
-                route_deadline_cut = true;
+                cut_at_route_deadline!();
                 break 'outer;
             }
             chunk_result = recv_stream.recv_data(), if !stream_done => {
@@ -15248,7 +15319,12 @@ async fn stream_h3_open_response_to_client(
                         if let Some(inspector) = response_inspector.as_mut() {
                             let data =
                                 crate::http3::config::copy_remaining_response_chunk(&mut chunk);
-                            match inspector.on_chunk(&data).await {
+                            let Some(action) =
+                                inspect_within_deadlines!(inspector.on_chunk(&data))
+                            else {
+                                break 'outer;
+                            };
+                            match action {
                                 ResponseStreamAction::Forward(released) => {
                                     if !send_inspected!(released) {
                                         break 'outer;
@@ -15385,18 +15461,14 @@ async fn stream_h3_open_response_to_client(
                     "HTTP/3 streaming response reached its authorization lifetime at \
                      backend end-of-stream; resetting rather than finishing"
                 );
-                coalesce_buf.clear();
-                h3_stream.abort_committed();
-                terminal_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
-                body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
-                ctx.record_authorization_termination_once(
-                    termination,
-                    crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
-                );
+                cut_at_authorization_lifetime!(termination);
                 break 'outer;
             }
             if let Some(inspector) = response_inspector.as_mut() {
-                match inspector.on_end().await {
+                let Some(action) = inspect_within_deadlines!(inspector.on_end()) else {
+                    break 'outer;
+                };
+                match action {
                     ResponseStreamAction::Forward(released) => {
                         if !send_inspected!(released) {
                             break 'outer;

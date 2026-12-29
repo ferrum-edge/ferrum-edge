@@ -17226,6 +17226,30 @@ pub mod _test_support {
         .await
     }
 
+    /// Outcome of one stream-inspector call under a relay's deadlines.
+    pub use crate::http3::stream_util::H3BoundedWait;
+
+    /// Await `work` as the HTTP/3 relays await a stream inspector: under the
+    /// captured authorization plan and the relay's pinned route timer.
+    pub async fn await_within_stream_deadlines_for_test<F>(
+        plan: Option<crate::proxy::auth_lifetime::StreamAuthDeadline>,
+        route_sleep: std::pin::Pin<&mut Option<tokio::time::Sleep>>,
+        latch: &crate::proxy::auth_lifetime::StreamAuthTerminationLatch,
+        work: F,
+    ) -> H3BoundedWait<F::Output>
+    where
+        F: std::future::Future,
+    {
+        crate::http3::stream_util::await_within_stream_deadlines(
+            plan,
+            route_sleep,
+            crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+            latch,
+            work,
+        )
+        .await
+    }
+
     /// Race a response HEADERS write against `deadline` through the bridge's
     /// head-write seam, returning whether the deadline fired and whether the
     /// write had been offered to the send half first (#5745).

@@ -3727,6 +3727,28 @@ where
     }
 }
 
+/// Await a plain response relay, whose HEADERS are committed, under the
+/// gRPC-Web RPC deadline; `Err` is an expiry.
+///
+/// The matched route's bounds are folded into this deadline, so the relay does
+/// not know it, and a relay that is polled once more at the expiry could still
+/// send what it held. The wait therefore checks the clock before every poll. An
+/// authorization lifetime that ends no later is left to the relay, which races
+/// all its waits against it, resets the stream, and records the termination.
+async fn await_relay_before_rpc_deadline<F>(
+    rpc_deadline_at: Option<tokio::time::Instant>,
+    auth_plan: Option<crate::proxy::auth_lifetime::StreamAuthDeadline>,
+    relay: F,
+) -> Result<F::Output, ()>
+where
+    F: std::future::Future,
+{
+    let deadline = rpc_deadline_at.filter(|at| auth_plan.is_none_or(|plan| *at < plan.at));
+    let timer = None;
+    tokio::pin!(timer, relay);
+    crate::http3::stream_util::await_before_deadline(deadline, timer, relay).await
+}
+
 type PlainDispatchResult = Result<CrossProtocolOutcome, anyhow::Error>;
 type BoxedPlainDispatchFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = PlainDispatchResult> + Send + 'a>>;
@@ -7792,7 +7814,13 @@ where
         }
     };
     let (bytes_streamed, body_completed, client_disconnected, body_error_class, auth_termination) =
-        match crate::plugins::await_grpc_deadline(grpc_web_deadline_at, stream_response).await {
+        match await_relay_before_rpc_deadline(
+            grpc_web_deadline_at,
+            auth_deadline_plan,
+            stream_response,
+        )
+        .await
+        {
             Ok(result) => result,
             Err(()) => {
                 record_plain_grpc_web_client_deadline(
@@ -12842,6 +12870,25 @@ where
         .then(|| tokio::time::sleep(std::time::Duration::from_millis(read_timeout_ms)));
     tokio::pin!(read_deadline);
 
+    // The two deadline cuts, one copy each for every place that can observe the
+    // expiry: the `select!` arms, a parked write, and an inspector that has not
+    // answered. Response HEADERS are committed, so each cut is a RESET, never a
+    // clean finish; the route deadline (#5646) resets with
+    // `H3_REQUEST_CANCELLED`.
+    macro_rules! cut_at_authorization_lifetime {
+        ($termination:expr) => {{
+            crate::http3::stream_util::abort_response_stream(stream);
+            body_error_class = Some(ErrorClass::ClientDisconnect);
+            auth_termination = Some($termination);
+        }};
+    }
+    macro_rules! cut_at_route_deadline {
+        () => {{
+            crate::http3::route_deadline::cancel_response_stream(stream);
+            body_error_class = Some(ErrorClass::ReadWriteTimeout);
+            *route_deadline_cut = true;
+        }};
+    }
     // The ONE downstream-write seam for this relay (issue #3815) — the same
     // helper the uninspected relay and the native-H3 relays use. The chunk race
     // below only bounds an IDLE stream; a client that stops reading parks every
@@ -12869,9 +12916,7 @@ where
                     false
                 }
                 crate::http3::stream_util::H3AuthorizedWrite::RouteDeadlineExceeded => {
-                    crate::http3::route_deadline::cancel_response_stream(stream);
-                    body_error_class = Some(ErrorClass::ReadWriteTimeout);
-                    *route_deadline_cut = true;
+                    cut_at_route_deadline!();
                     false
                 }
                 crate::http3::stream_util::H3AuthorizedWrite::AuthorizationExpired(termination) => {
@@ -12880,10 +12925,40 @@ where
                          authorization lifetime while the client was not consuming; \
                          resetting the stream"
                     );
-                    crate::http3::stream_util::abort_response_stream(stream);
-                    body_error_class = Some(ErrorClass::ClientDisconnect);
-                    auth_termination = Some(termination);
+                    cut_at_authorization_lifetime!(termination);
                     false
+                }
+            }
+        };
+    }
+    // Runs one inspector call under the same two deadlines; `None` ends the
+    // relay loop. An inspector may wait for a remote verdict, and the loop polls
+    // none of its timers until the call returns. The backend read timeout stays
+    // out of the wait: that time is not the backend's.
+    macro_rules! inspect_within_deadlines {
+        ($inspection:expr) => {
+            match crate::http3::stream_util::await_within_stream_deadlines(
+                auth_deadline,
+                route_body_sleep.as_mut(),
+                crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+                auth_latch,
+                $inspection,
+            )
+            .await
+            {
+                crate::http3::stream_util::H3BoundedWait::Finished(action) => Some(action),
+                crate::http3::stream_util::H3BoundedWait::RouteDeadlineExceeded => {
+                    cut_at_route_deadline!();
+                    None
+                }
+                crate::http3::stream_util::H3BoundedWait::AuthorizationExpired(termination) => {
+                    debug!(
+                        "inspected cross-protocol H3 streaming response reached its \
+                         authorization lifetime during response inspection; resetting the \
+                         stream"
+                    );
+                    cut_at_authorization_lifetime!(termination);
+                    None
                 }
             }
         };
@@ -12917,22 +12992,16 @@ where
                     "inspected cross-protocol H3 streaming response reached its \
                      authorization lifetime; resetting the stream"
                 );
-                crate::http3::stream_util::abort_response_stream(stream);
-                body_error_class = Some(ErrorClass::ClientDisconnect);
                 auth_latch.record_once(
                     termination,
                     crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
                 );
-                auth_termination = Some(termination);
+                cut_at_authorization_lifetime!(termination);
                 break 'relay;
             }
-            // The matched route rule's deadline (#5646): HEADERS are committed,
-            // so the body is cut with an `H3_REQUEST_CANCELLED` reset, never a
-            // clean finish.
+            // The matched route rule's deadline (#5646).
             _ = optional_sleep_elapsed(route_body_sleep.as_mut()) => {
-                crate::http3::route_deadline::cancel_response_stream(stream);
-                body_error_class = Some(ErrorClass::ReadWriteTimeout);
-                *route_deadline_cut = true;
+                cut_at_route_deadline!();
                 break 'relay;
             }
             _ = optional_sleep_elapsed(read_deadline.as_mut()), if read_timeout_active => {
@@ -12960,7 +13029,10 @@ where
                         break;
                     }
                 }
-                match inspector.on_chunk(&chunk).await {
+                let Some(action) = inspect_within_deadlines!(inspector.on_chunk(&chunk)) else {
+                    break 'relay;
+                };
+                match action {
                     ResponseStreamAction::Forward(out) => {
                         if !out.is_empty() {
                             if inspected_emitted_response_limit_exceeded(
@@ -13020,7 +13092,10 @@ where
                 }
             }
             Ok(None) => {
-                match inspector.on_end().await {
+                let Some(action) = inspect_within_deadlines!(inspector.on_end()) else {
+                    break 'relay;
+                };
+                match action {
                     ResponseStreamAction::Forward(out) => {
                         if !out.is_empty() {
                             if inspected_emitted_response_limit_exceeded(
@@ -17936,13 +18011,14 @@ mod tests {
         use crate::proxy::ProxyState;
 
         type ServerStream = h3::server::RequestStream<H3FrontendStream, Bytes>;
-        type ClientStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+        pub(super) type ClientStream =
+            h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
         /// One HTTP/3 request on loopback: the gateway-side stream the bridge
         /// answers on, and the client stream that reads the answer.
-        struct H3Exchange {
-            server_stream: ServerStream,
-            client_stream: ClientStream,
+        pub(super) struct H3Exchange {
+            pub(super) server_stream: ServerStream,
+            pub(super) client_stream: ClientStream,
             // Held so both connections stay open for the exchange.
             _server_connection: h3::server::Connection<H3FrontendConnection, Bytes>,
             _send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
@@ -17957,7 +18033,7 @@ mod tests {
         }
 
         /// Open a loopback HTTP/3 connection and send one bodyless POST.
-        async fn h3_exchange(content_type: &str) -> H3Exchange {
+        pub(super) async fn h3_exchange(content_type: &str) -> H3Exchange {
             h3_exchange_with_fin(content_type, true).await
         }
 
@@ -19070,6 +19146,301 @@ mod tests {
             assert!(pool_client_fault::injected("h3-fault-other").is_none());
             drop(armed);
             assert!(pool_client_fault::injected("h3-fault-scoped").is_none());
+        }
+    }
+
+    /// The inspected relay keeps its deadlines while a stream inspector has not
+    /// answered, driven over a real loopback HTTP/3 request stream. The relay's
+    /// `select!` polls no timer during an inspector call, so without a bound of
+    /// its own that call would hold the stream open past both deadlines.
+    mod inspected_relay_deadlines {
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        use async_trait::async_trait;
+        use bytes::{Buf, Bytes};
+        use h3::error::{Code, StreamError};
+        use tokio::time::Instant;
+
+        use super::pool_client_failure_terminal::{ClientStream, H3Exchange, h3_exchange};
+        use crate::http3::cross_protocol::{
+            await_relay_before_rpc_deadline, send_response_headers,
+            stream_inspected_reqwest_response,
+        };
+        use crate::plugins::{ResponseStreamAction as Action, ResponseStreamInspector};
+        use crate::proxy::auth_lifetime::{
+            StreamAuthDeadline, StreamAuthTermination, StreamAuthTerminationLatch,
+        };
+        use crate::retry::ErrorClass;
+
+        const CHUNK: &str = "data: one\n\n";
+        const TAIL: &str = "data: two\n\n";
+        const DEADLINE: Duration = Duration::from_millis(300);
+        const FAR_DEADLINE: Duration = Duration::from_secs(60);
+
+        #[derive(Clone, Copy, Debug)]
+        enum Verdict {
+            Now,
+            After(Duration),
+            Never,
+        }
+
+        impl Verdict {
+            async fn wait(self) {
+                match self {
+                    Self::Now => {}
+                    Self::After(delay) => tokio::time::sleep(delay).await,
+                    Self::Never => std::future::pending().await,
+                }
+            }
+        }
+
+        /// Releases every chunk, and `TAIL` at the end, once its verdict is in.
+        struct SlowInspector {
+            on_chunk: Verdict,
+            on_end: Verdict,
+        }
+
+        #[async_trait]
+        impl ResponseStreamInspector for SlowInspector {
+            async fn on_chunk(&mut self, chunk: &Bytes) -> Action {
+                self.on_chunk.wait().await;
+                Action::Forward(chunk.clone())
+            }
+
+            async fn on_end(&mut self) -> Action {
+                self.on_end.wait().await;
+                Action::Forward(Bytes::from_static(TAIL.as_bytes()))
+            }
+        }
+
+        struct RelayEnd {
+            bytes_streamed: u64,
+            body_completed: bool,
+            client_disconnected: bool,
+            error_class: Option<ErrorClass>,
+            auth_termination: Option<StreamAuthTermination>,
+            latched: Option<StreamAuthTermination>,
+            route_deadline_cut: bool,
+            elapsed: Duration,
+            client_body: Vec<u8>,
+            client_reset: Option<Code>,
+        }
+
+        /// The body the client reads, and the reset code when no FIN ends it.
+        async fn read_body(stream: &mut ClientStream) -> (Vec<u8>, Option<Code>) {
+            let mut body = Vec::new();
+            loop {
+                match stream.recv_data().await {
+                    Ok(Some(mut chunk)) => {
+                        let len = chunk.remaining();
+                        body.extend_from_slice(&chunk.copy_to_bytes(len));
+                    }
+                    Ok(None) => return (body, None),
+                    Err(StreamError::RemoteTerminate { code }) => return (body, Some(code)),
+                    Err(error) => panic!("the response must end with a FIN or a reset: {error}"),
+                }
+            }
+        }
+
+        /// Relay a backend body of one `CHUNK` through `inspector`, with the
+        /// deadlines counted from the start of the relay.
+        async fn relay(
+            inspector: SlowInspector,
+            authorization: Option<Duration>,
+            route: Option<Duration>,
+        ) -> RelayEnd {
+            let mut exchange = h3_exchange("application/json").await;
+            let H3Exchange {
+                server_stream,
+                client_stream,
+                ..
+            } = &mut exchange;
+            let head = HashMap::from([("content-type".into(), "text/event-stream".into())]);
+            send_response_headers(server_stream, "POST", 200, &head)
+                .await
+                .expect("send the response head");
+            // Read before the relay runs: a reset discards what the client has
+            // not read yet.
+            client_stream
+                .recv_response()
+                .await
+                .expect("read the response head");
+
+            let backend = reqwest::Response::from(http::Response::new(reqwest::Body::from(CHUNK)));
+            let latch = StreamAuthTerminationLatch::default();
+            let mut route_deadline_cut = false;
+            let mut write_in_flight = false;
+            let started = Instant::now();
+            let relayed = stream_inspected_reqwest_response(
+                server_stream,
+                backend,
+                Box::new(inspector),
+                0,
+                0,
+                authorization.map(|after| StreamAuthDeadline {
+                    at: started + after,
+                    termination: StreamAuthTermination::CredentialExpired,
+                }),
+                &latch,
+                route.map(|after| started + after),
+                &mut route_deadline_cut,
+                &mut write_in_flight,
+                None,
+            );
+            let relayed = async {
+                let end = relayed.await;
+                (end, started.elapsed())
+            };
+            let ((end, elapsed), (client_body, client_reset)) =
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    tokio::join!(relayed, read_body(client_stream))
+                })
+                .await
+                .expect("an inspector that has not answered must not outlive the deadline");
+            let (
+                bytes_streamed,
+                body_completed,
+                client_disconnected,
+                error_class,
+                auth_termination,
+            ) = end;
+            RelayEnd {
+                bytes_streamed,
+                body_completed,
+                client_disconnected,
+                error_class,
+                auth_termination,
+                latched: latch.observed(),
+                route_deadline_cut,
+                elapsed,
+                client_body,
+                client_reset,
+            }
+        }
+
+        /// Inspectors that never answer: on the first chunk, and at the end.
+        fn stalled_inspectors() -> [SlowInspector; 2] {
+            [
+                SlowInspector {
+                    on_chunk: Verdict::Never,
+                    on_end: Verdict::Now,
+                },
+                SlowInspector {
+                    on_chunk: Verdict::Now,
+                    on_end: Verdict::Never,
+                },
+            ]
+        }
+
+        /// The bytes released before the wait, and no byte after the cut.
+        fn assert_only_released_bytes(case: &str, end: &RelayEnd, released: &str) {
+            assert_eq!(end.bytes_streamed, released.len() as u64, "{case}");
+            // A reset may discard bytes that the client had not read.
+            assert!(
+                released.as_bytes().starts_with(&end.client_body),
+                "{case}: the client read {:?}",
+                String::from_utf8_lossy(&end.client_body)
+            );
+            assert!(!end.body_completed, "{case}");
+            assert!(!end.client_disconnected, "{case}");
+            assert!(end.elapsed >= DEADLINE, "{case}: {:?}", end.elapsed);
+        }
+
+        #[tokio::test]
+        async fn a_stalled_inspector_is_cut_at_the_route_deadline() {
+            for (inspector, released) in stalled_inspectors().into_iter().zip(["", CHUNK]) {
+                let case = format!("{:?}/{:?}", inspector.on_chunk, inspector.on_end);
+                let end = relay(inspector, Some(FAR_DEADLINE), Some(DEADLINE)).await;
+
+                assert_only_released_bytes(&case, &end, released);
+                assert_eq!(end.client_reset, Some(Code::H3_REQUEST_CANCELLED), "{case}");
+                assert_eq!(
+                    end.error_class,
+                    Some(ErrorClass::ReadWriteTimeout),
+                    "{case}"
+                );
+                assert!(end.route_deadline_cut, "{case}");
+                assert_eq!(end.auth_termination, None, "{case}");
+                assert_eq!(end.latched, None, "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn a_stalled_inspector_is_cut_at_the_authorization_lifetime() {
+            for (inspector, released) in stalled_inspectors().into_iter().zip(["", CHUNK]) {
+                let case = format!("{:?}/{:?}", inspector.on_chunk, inspector.on_end);
+                let end = relay(inspector, Some(DEADLINE), Some(FAR_DEADLINE)).await;
+
+                assert_only_released_bytes(&case, &end, released);
+                assert_eq!(end.client_reset, Some(Code::H3_INTERNAL_ERROR), "{case}");
+                assert_eq!(
+                    end.error_class,
+                    Some(ErrorClass::ClientDisconnect),
+                    "{case}"
+                );
+                assert!(!end.route_deadline_cut, "{case}");
+                let expired = Some(StreamAuthTermination::CredentialExpired);
+                assert_eq!(end.auth_termination, expired, "{case}");
+                assert_eq!(end.latched, expired, "{case}");
+            }
+        }
+
+        #[tokio::test]
+        async fn an_inspector_that_answers_inside_the_deadlines_is_relayed() {
+            let answers_late = Verdict::After(Duration::from_millis(50));
+            let inspector = SlowInspector {
+                on_chunk: answers_late,
+                on_end: answers_late,
+            };
+            let end = relay(inspector, Some(FAR_DEADLINE), Some(FAR_DEADLINE)).await;
+
+            let whole = [CHUNK, TAIL].concat();
+            assert_eq!(end.client_body, whole.as_bytes());
+            assert_eq!(end.client_reset, None);
+            assert_eq!(end.bytes_streamed, whole.len() as u64);
+            assert!(end.body_completed);
+            assert!(!end.client_disconnected);
+            assert_eq!(end.error_class, None);
+            assert_eq!(end.auth_termination, None);
+            assert_eq!(end.latched, None);
+            assert!(!end.route_deadline_cut);
+        }
+
+        /// A pass-through gRPC-Web relay that becomes ready together with its RPC
+        /// deadline is not polled again, so it cannot send what it held. An
+        /// authorization lifetime that ends no later belongs to the relay.
+        #[tokio::test(start_paused = true)]
+        async fn a_relay_that_is_ready_at_the_rpc_deadline_is_not_resumed() {
+            for (rpc_after, auth_after, resumed) in [
+                (Some(1), None, false),
+                (Some(1), Some(5), false),
+                (Some(1), Some(1), true),
+                (Some(5), Some(1), true),
+                (None, None, true),
+            ] {
+                let started = Instant::now();
+                let after = |seconds| started + Duration::from_secs(seconds);
+                let relay = async {
+                    tokio::time::sleep_until(after(1)).await;
+                    "sent"
+                };
+                let outcome = await_relay_before_rpc_deadline(
+                    rpc_after.map(after),
+                    auth_after.map(|seconds| StreamAuthDeadline {
+                        at: after(seconds),
+                        termination: StreamAuthTermination::CredentialExpired,
+                    }),
+                    relay,
+                )
+                .await;
+                assert_eq!(
+                    outcome,
+                    if resumed { Ok("sent") } else { Err(()) },
+                    "RPC deadline {rpc_after:?}, authorization {auth_after:?}"
+                );
+                assert_eq!(started.elapsed(), Duration::from_secs(1));
+            }
         }
     }
 }

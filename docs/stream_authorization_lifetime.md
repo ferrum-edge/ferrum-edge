@@ -354,7 +354,7 @@ The `grpc-message` and the internal termination text are compiled-in literals.
 | Native gRPC server-, client-, and bidirectional streaming | Yes |
 | gRPC-Web streaming, binary and text | Yes |
 | HTTP/3 backend responses relayed to an H1/H2 downstream (`StreamingH3`) | Yes |
-| Native HTTP/3 frontend streaming responses, including backend SSE relays and inspected streams | Yes — the relay resets the H3 stream at the deadline rather than fabricating a clean finish |
+| Native HTTP/3 frontend streaming responses, including backend SSE relays and inspected streams | Yes — the relay resets the H3 stream at the deadline rather than fabricating a clean finish, also while it waits for a stream inspector |
 | Native HTTP/3 aggregate MCP SSE listener (`send_h3_aggregate_sse_response`) | Yes — the broker listener lifetime is composed with the captured authorization plan (earliest wins; an exact tie is attributed to authorization). HEADERS and every flow-control-blocked DATA/FIN write are bounded by that composition. Authorization before the 200/event-stream head commits writes the fixed redacted `401` under the post-deadline grace, otherwise the stream is reset; after commitment the stream is reset rather than finished cleanly. Listener-lifetime expiry keeps its existing non-authorization outcome and does not increment authorization counters; a clean FIN attempt after the listener deadline is still bounded by the same post-deadline grace, with a reset fallback if flow control blocks past that grace. Unauthenticated listeners are unchanged |
 | Native HTTP/3 gRPC server-, client-, and bidirectional streaming | Yes — clean `grpc-status: 16` trailers while no response byte is client-visible, otherwise a stream reset; the request-upload pump is retired by its guard in the same step |
 | H3 cross-protocol relays to HTTP/1.1, HTTP/2, and gRPC backends, gRPC-Web translation included | Yes, in both directions: the request-upload bridge terminates with a fixed `401` before response headers are committed, and the response relay resets or emits the bounded terminal after commitment |
@@ -593,6 +593,14 @@ recorder of the fixed-cardinality counter for a parked write. It is used by:
   `stream_inspected_reqwest_response` (the H3 → H1/H2 plain, inspected, and SSE
   relays).
 
+A response-stream inspector that waits, for example for its provider's verdict,
+keeps a relay loop out of its `select!` in the same way. The three relays that
+drive inspectors (the inline native-H3 relay, `stream_h3_open_response_to_client`,
+and `stream_inspected_reqwest_response`) race each inspector call against the
+same two deadlines through `http3::stream_util::await_within_stream_deadlines`,
+on which the write helper is built. On expiry the inspection is cancelled, and
+the bytes it held are not sent.
+
 The remaining writers reach the same plan through
 `auth_lifetime::ComposedAuthBound`, which folds the authorization deadline into
 whatever absolute bound the protocol already had: the native-H3 gRPC relay
@@ -629,7 +637,8 @@ frame, and four non-reading / continuously-active regressions: a stalled gRPC
 downstream, a stalled **plain/SSE** native-H3 response, a stalled **plain/SSE**
 cross-protocol response (both with a 4 KiB per-stream receive window so the
 gateway's first `send_data` provably parks in flow control), and a
-continuously active request upload. Each case proves the stream is usable
+continuously active request upload. It also holds a native-H3 response in a
+stream inspector whose provider never answers. Each case proves the stream is usable
 before the deadline, terminates inside a bounded grace despite continued
 backend activity or a client that never reads, and increments the
 fixed-cardinality `credential_expired` counter for its protocol family exactly
