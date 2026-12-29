@@ -247,7 +247,7 @@ A refused request gets the configured `error_status_code` and this JSON body, wh
 {"error":"serverless function invocation failed","code":"invocation_failed"}
 ```
 
-A native gRPC client gets a trailers-only error instead. Its `grpc-status` derives from the HTTP status, its `grpc-message` is the `error` text, and the class is not sent.
+A `HEAD` request gets no body. A native gRPC client gets a trailers-only error instead, and a gRPC-Web client gets HTTP `200` and a trailer frame. In both, `grpc-status` derives from the HTTP status, `grpc-message` is the `error` text, and the class is not sent.
 
 Two transaction metadata keys describe the invocation. `<id>` is the plugin config id, percent-encoded as described [above](#function-response-format-pre_proxy-mode).
 
