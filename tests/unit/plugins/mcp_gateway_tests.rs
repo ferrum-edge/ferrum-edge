@@ -17647,9 +17647,9 @@ async fn openapi_bridge_header_arguments_cannot_set_the_request_correlation_head
 #[tokio::test]
 async fn openapi_bridge_request_body_transforms_are_carried_or_refused() {
     let plugin = bridge_plugin_with(|_| {});
-    // A redaction inside the JSON body argument (as `ai_prompt_shield` or
-    // `ai_request_guard` would make) is re-validated and carried into the
-    // REST body the backend receives.
+    // A change inside the JSON body argument after admission (as a custom
+    // plugin's request-body transform would make) is re-validated and carried
+    // into the REST body the backend receives.
     let arguments = json!({ "body": { "name": "Rex" } });
     let (result, mut ctx, headers) = bridge_call(&plugin, 160, "pets.createPet", arguments).await;
     assert!(matches!(result, PluginResult::Continue), "{result:?}");

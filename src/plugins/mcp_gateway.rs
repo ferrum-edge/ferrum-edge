@@ -2629,13 +2629,13 @@ impl McpGateway {
     /// The REST body of a bridged call once earlier request-body transforms
     /// ran over its JSON-RPC envelope.
     ///
-    /// An unchanged envelope keeps the admitted body. A changed one (a
-    /// prompt-guard redaction, say) is parsed again, must still be the
+    /// An unchanged envelope keeps the admitted body. A changed one (a custom
+    /// plugin's transform, say) is parsed again, must still be the
     /// admitted `tools/call` of the admitted tool and id, has its arguments
     /// validated again against the pinned `inputSchema`, and is rebuilt into
     /// a REST call that may differ from the admitted one only in its JSON
     /// body. Anything else latches a refusal the final request-body hook
-    /// answers with `-32014`, so a redaction is never silently discarded and
+    /// answers with `-32014`, so a change is never silently discarded and
     /// never changes the request line or headers after routing.
     fn bridge_transformed_body(
         &self,
