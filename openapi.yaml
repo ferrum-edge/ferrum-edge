@@ -43082,7 +43082,7 @@ components:
               format: uint64
               default: 128
               minimum: 1
-              description: Maximum live downstream MCP sessions owned by one authenticated principal (or by unauthenticated requests as one shared principal). At this cap, the principal's own oldest session is evicted.
+              description: Maximum live downstream MCP sessions owned by one authenticated principal (unauthenticated requests are counted per client address, IPv6 grouped by /64). At this cap, the principal's own oldest session is evicted.
             sse_multiplexing:
               type: [boolean, "null"]
               default: false
