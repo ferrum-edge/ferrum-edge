@@ -540,6 +540,23 @@ pub(crate) fn openai_tool_call_entries(
     Ok(tool_calls)
 }
 
+/// Read the [`valid_tool_call_id`] of one `tool_calls[tool_index]` entry.
+/// Errors carry no plugin prefix; callers add their own.
+pub(crate) fn openai_tool_call_id(
+    call: &Value,
+    message_index: usize,
+    tool_index: usize,
+) -> Result<&str, String> {
+    read_tool_call_id(call.get("id")).map_err(|error| match error {
+        ToolCallIdError::Missing => {
+            format!("messages[{message_index}].tool_calls[{tool_index}] missing id")
+        }
+        ToolCallIdError::InvalidLength => format!(
+            "messages[{message_index}].tool_calls[{tool_index}] id must be 1-{MAX_TOOL_CALL_ID_BYTES} bytes"
+        ),
+    })
+}
+
 /// Parse and validate one `tool_calls[tool_index]` entry:
 /// `{"type":"function","id":..,"function":{"name":..,"arguments":"<JSON
 /// object>"}}` with a [`valid_tool_call_id`] and a [`valid_tool_name`].
@@ -557,14 +574,7 @@ pub(crate) fn parse_openai_tool_call(
             "messages[{message_index}].tool_calls[{tool_index}] must have type 'function'"
         ));
     }
-    let id = read_tool_call_id(call_object.get("id")).map_err(|error| match error {
-        ToolCallIdError::Missing => {
-            format!("messages[{message_index}].tool_calls[{tool_index}] missing id")
-        }
-        ToolCallIdError::InvalidLength => format!(
-            "messages[{message_index}].tool_calls[{tool_index}] id must be 1-{MAX_TOOL_CALL_ID_BYTES} bytes"
-        ),
-    })?;
+    let id = openai_tool_call_id(call, message_index, tool_index)?;
     let function = call_object
         .get("function")
         .and_then(Value::as_object)

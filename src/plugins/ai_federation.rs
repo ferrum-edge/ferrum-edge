@@ -2527,8 +2527,9 @@ impl AiFederation {
     /// both select the same way.
     ///
     /// `eligible` excludes providers the calling path could not serve this
-    /// request with (a `multimodal_mode` that refuses its content parts, and
-    /// on the streaming claim also its stream-eligibility rule), so their
+    /// request with (a request shape the provider cannot take, a
+    /// `multimodal_mode` that refuses its content parts, and on the streaming
+    /// claim also its stream-eligibility rule), so their
     /// share is renormalized among the providers that can serve it instead of
     /// transferring wholesale to the next one in order.
     fn ordered_provider_indices(
@@ -2552,6 +2553,16 @@ impl AiFederation {
             );
         }
         order
+    }
+
+    /// Check the shapes of a request for every provider that matches `model`.
+    fn admit_request<'a>(&self, openai_body: &'a Value, model: &str) -> RequestAdmission<'a> {
+        RequestAdmission::new(
+            openai_body,
+            self.providers
+                .iter()
+                .filter(|provider| provider_matches_model(provider, model)),
+        )
     }
 
     /// Resolve the actual model name to send to the provider.
@@ -2685,13 +2696,97 @@ fn request_wants_streaming(openai_body: &Value) -> bool {
     openai_body["stream"].as_bool() == Some(true)
 }
 
+/// How far [`validate_openai_request`] leaves the shapes of a request to one
+/// provider. The default is the set that every adapter can translate, so a
+/// request that passes it passes every other combination too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct RequestShapeRules {
+    /// The provider implements the Chat Completions API and receives the
+    /// client's own body, so it decides about a content part, a tool, a tool
+    /// call, or a `tool_choice` of a type this plugin does not know, and about
+    /// the legacy function messages.
+    forwarded: bool,
+    /// The provider's `multimodal_mode` drops every part that is not text, so
+    /// those parts are not inspected.
+    drops_non_text: bool,
+}
+
+impl RequestShapeRules {
+    fn for_provider(provider: &ResolvedProvider) -> Self {
+        Self {
+            forwarded: provider.provider_type.is_openai_compatible(),
+            drops_non_text: provider.multimodal_mode == MultimodalMode::TextOnlyWithWarning,
+        }
+    }
+}
+
+/// What [`validate_openai_request`] says about one request under one set of
+/// [`RequestShapeRules`].
+type AdmissionOutcome<'a> = Result<Option<Vec<OpenAiTool<'a>>>, String>;
+
+/// The request-shape decision for every provider that matches a request.
+struct RequestAdmission<'a> {
+    /// The outcome under the default rules. A pass holds for every provider.
+    common: AdmissionOutcome<'a>,
+    /// Filled only when `common` refuses: one entry for each other rule set
+    /// among the matching providers, so a long provider list does not repeat
+    /// the check of a large body.
+    relaxed: Vec<(RequestShapeRules, AdmissionOutcome<'a>)>,
+}
+
+impl<'a> RequestAdmission<'a> {
+    fn new<'p>(
+        openai_body: &'a Value,
+        providers: impl Iterator<Item = &'p ResolvedProvider>,
+    ) -> Self {
+        let common = validate_openai_request(openai_body, RequestShapeRules::default());
+        let mut relaxed: Vec<(RequestShapeRules, AdmissionOutcome<'a>)> = Vec::new();
+        if common.is_err() {
+            for provider in providers {
+                let rules = RequestShapeRules::for_provider(provider);
+                if rules != RequestShapeRules::default()
+                    && !relaxed.iter().any(|(checked, _)| *checked == rules)
+                {
+                    relaxed.push((rules, validate_openai_request(openai_body, rules)));
+                }
+            }
+        }
+        Self { common, relaxed }
+    }
+
+    /// The parsed `tools` list for `provider`, or why it cannot take the
+    /// request.
+    fn for_provider(&self, provider: &ResolvedProvider) -> Result<Option<&[OpenAiTool<'a>]>, &str> {
+        let rules = RequestShapeRules::for_provider(provider);
+        let outcome = self
+            .relaxed
+            .iter()
+            .find(|(checked, _)| *checked == rules)
+            .map_or(&self.common, |(_, outcome)| outcome);
+        match outcome {
+            Ok(tools) => Ok(tools.as_deref()),
+            Err(message) => Err(message),
+        }
+    }
+
+    /// The first provider's refusal when none of `providers` can take the
+    /// request.
+    fn refusal<'p>(&self, providers: impl Iterator<Item = &'p ResolvedProvider>) -> Option<&str> {
+        let mut first = None;
+        for provider in providers {
+            match self.for_provider(provider) {
+                Ok(_) => return None,
+                Err(message) => first = first.or(Some(message)),
+            }
+        }
+        first
+    }
+}
+
 /// Validate the client's OpenAI Chat Completions request and return its parsed
 /// `tools` list, which the caller hands to every provider translation so the
 /// list is parsed once per request.
-fn validate_openai_request(
-    openai_body: &Value,
-    allow_dropped_non_text_parts: bool,
-) -> Result<Option<Vec<OpenAiTool<'_>>>, String> {
+fn validate_openai_request(openai_body: &Value, rules: RequestShapeRules) -> AdmissionOutcome<'_> {
     let object = openai_body
         .as_object()
         .ok_or("ai_federation: request body must be a JSON object")?;
@@ -2725,7 +2820,10 @@ fn validate_openai_request(
             .get("role")
             .and_then(Value::as_str)
             .ok_or_else(|| format!("ai_federation: messages[{index}] missing string role"))?;
-        if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool") {
+        let is_function_result = rules.forwarded && role == "function";
+        if !matches!(role, "system" | "developer" | "user" | "assistant" | "tool")
+            && !is_function_result
+        {
             let role = bounded_error_value(role);
             return Err(format!(
                 "ai_federation: messages[{index}] has unsupported role '{role}'"
@@ -2734,12 +2832,18 @@ fn validate_openai_request(
 
         // `"tool_calls": null` is absent, as on the streaming route (#7070).
         let has_tool_calls = present_tool_calls(message).is_some();
+        let has_function_call = rules.forwarded
+            && message_object
+                .get("function_call")
+                .is_some_and(Value::is_object);
+        let content_is_optional =
+            is_function_result || (role == "assistant" && (has_tool_calls || has_function_call));
         match message_object.get("content") {
             Some(Value::String(_)) => {}
             Some(content @ Value::Array(_)) => {
-                validate_openai_content_parts(content, index, allow_dropped_non_text_parts)?;
+                validate_openai_content_parts(content, index, rules)?;
             }
-            Some(Value::Null) | None if role == "assistant" && has_tool_calls => {}
+            Some(Value::Null) | None if content_is_optional => {}
             _ => {
                 return Err(format!(
                     "ai_federation: messages[{index}] content must be a string or content-parts array"
@@ -2748,8 +2852,8 @@ fn validate_openai_request(
         }
 
         if role == "assistant" {
-            for call in parse_openai_tool_calls(message, index)? {
-                if !tool_call_ids.insert(call.id) {
+            for id in admitted_tool_call_ids(message, index, rules)? {
+                if !tool_call_ids.insert(id) {
                     return Err(format!(
                         "ai_federation: messages[{index}] repeats a tool-call id"
                     ));
@@ -2781,8 +2885,8 @@ fn validate_openai_request(
         }
     }
 
-    let tools = parse_openai_tools(openai_body)?;
-    validate_openai_tool_choice(openai_body, tools.as_deref())?;
+    let tools = parse_openai_tools(openai_body, rules)?;
+    validate_openai_tool_choice(openai_body, tools.as_deref(), rules)?;
     normalized_stop_sequences(openai_body)?;
     openai_max_output_tokens(openai_body)?;
     for field in ["temperature", "top_p"] {
@@ -2794,7 +2898,7 @@ fn validate_openai_request(
 fn validate_openai_content_parts(
     content: &Value,
     message_index: usize,
-    allow_dropped_non_text_parts: bool,
+    rules: RequestShapeRules,
 ) -> Result<(), String> {
     let parts = content.as_array().ok_or_else(|| {
         format!("ai_federation: messages[{message_index}] content must be an array")
@@ -2819,7 +2923,7 @@ fn validate_openai_content_parts(
                     "ai_federation: messages[{message_index}].content[{part_index}] missing non-empty type"
                 )
             })?;
-        if allow_dropped_non_text_parts && part_type != "text" {
+        if rules.drops_non_text && part_type != "text" {
             continue;
         }
         match part_type {
@@ -2860,6 +2964,7 @@ fn validate_openai_content_parts(
                     ));
                 }
             }
+            _ if rules.forwarded => {}
             _ => {
                 return Err(format!(
                     "ai_federation: messages[{message_index}].content[{part_index}] has an unsupported content-part type"
@@ -2943,28 +3048,86 @@ fn parse_openai_tool_calls(
     message: &Value,
     message_index: usize,
 ) -> Result<Vec<ParsedToolCall>, String> {
-    let federation_error = |error: String| format!("ai_federation: {error}");
-    let entries = ai_translation::openai_tool_call_entries(message, message_index)
-        .map_err(federation_error)?;
+    let entries = openai_tool_call_entries(message, message_index)?;
     let mut parsed = Vec::with_capacity(entries.len());
     for (tool_index, entry) in entries.iter().enumerate() {
-        let call = ai_translation::parse_openai_tool_call(entry, message_index, tool_index)
-            .map_err(federation_error)?;
-        let thought_signature = match entry.as_object() {
-            Some(call_object) => parse_tool_call_thought_signature(
-                call_object,
-                &format!("messages[{message_index}].tool_calls[{tool_index}]"),
-            )?,
-            None => None,
-        };
-        parsed.push(ParsedToolCall {
-            id: call.id,
-            name: call.name,
-            arguments: call.arguments,
-            thought_signature,
-        });
+        parsed.push(parse_openai_tool_call(entry, message_index, tool_index)?);
     }
     Ok(parsed)
+}
+
+fn openai_tool_call_entries(message: &Value, message_index: usize) -> Result<&[Value], String> {
+    ai_translation::openai_tool_call_entries(message, message_index)
+        .map_err(|error| format!("ai_federation: {error}"))
+}
+
+fn parse_openai_tool_call(
+    entry: &Value,
+    message_index: usize,
+    tool_index: usize,
+) -> Result<ParsedToolCall, String> {
+    let call = ai_translation::parse_openai_tool_call(entry, message_index, tool_index)
+        .map_err(|error| format!("ai_federation: {error}"))?;
+    let thought_signature = match entry.as_object() {
+        Some(call_object) => parse_tool_call_thought_signature(
+            call_object,
+            &format!("messages[{message_index}].tool_calls[{tool_index}]"),
+        )?,
+        None => None,
+    };
+    Ok(ParsedToolCall {
+        id: call.id,
+        name: call.name,
+        arguments: call.arguments,
+        thought_signature,
+    })
+}
+
+/// Whether a tool, a tool call, or a `tool_choice` names a type other than
+/// `function`. An entry without a usable type does not.
+fn has_provider_defined_type(entry: &Value) -> bool {
+    entry
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| !kind.is_empty() && kind != "function")
+}
+
+/// The ids of an assistant message's tool calls, which later tool messages
+/// refer to. Of a call type that only the provider defines (`custom`, for
+/// example), nothing but the id is read.
+fn admitted_tool_call_ids(
+    message: &Value,
+    message_index: usize,
+    rules: RequestShapeRules,
+) -> Result<Vec<String>, String> {
+    let entries = openai_tool_call_entries(message, message_index)?;
+    let mut ids = Vec::with_capacity(entries.len());
+    for (tool_index, entry) in entries.iter().enumerate() {
+        ids.push(if rules.forwarded && has_provider_defined_type(entry) {
+            ai_translation::openai_tool_call_id(entry, message_index, tool_index)
+                .map_err(|error| format!("ai_federation: {error}"))?
+                .to_string()
+        } else {
+            parse_openai_tool_call(entry, message_index, tool_index)?.id
+        });
+    }
+    Ok(ids)
+}
+
+/// The entries of a provider message's `tool_calls`. Providers write "no calls"
+/// as an absent member, as `null`, or as an empty array.
+fn provider_tool_call_entries<'a>(
+    message: &'a serde_json::Map<String, Value>,
+    choice_index: usize,
+    provider: &str,
+) -> Result<&'a [Value], String> {
+    match message.get("tool_calls") {
+        None | Some(Value::Null) => Ok(&[]),
+        Some(Value::Array(tool_calls)) => Ok(tool_calls),
+        Some(_) => Err(format!(
+            "ai_federation: {provider} choices[{choice_index}].message.tool_calls must be an array"
+        )),
+    }
 }
 
 fn parse_provider_tool_calls<'a>(
@@ -2972,56 +3135,96 @@ fn parse_provider_tool_calls<'a>(
     choice_index: usize,
     provider: &str,
 ) -> Result<Vec<ProviderToolCall<'a>>, String> {
-    let Some(tool_calls_value) = message.get("tool_calls") else {
-        return Ok(Vec::new());
-    };
-    let tool_calls = tool_calls_value.as_array().ok_or_else(|| {
-        format!(
-            "ai_federation: {provider} choices[{choice_index}].message.tool_calls must be an array"
-        )
-    })?;
-    if tool_calls.is_empty() {
-        return Err(format!(
-            "ai_federation: {provider} choices[{choice_index}].message.tool_calls must not be empty"
-        ));
-    }
-
+    let tool_calls = provider_tool_call_entries(message, choice_index, provider)?;
     let mut parsed = Vec::with_capacity(tool_calls.len());
     for (tool_index, call) in tool_calls.iter().enumerate() {
         let scope = format!("{provider} choices[{choice_index}].message.tool_calls[{tool_index}]");
-        let call = call
-            .as_object()
-            .ok_or_else(|| format!("ai_federation: {scope} must be an object"))?;
-        if call.get("type").and_then(Value::as_str) != Some("function") {
-            return Err(format!("ai_federation: {scope} must have type 'function'"));
-        }
-        let id = call
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|value| valid_tool_call_id(value))
-            .ok_or_else(|| format!("ai_federation: {scope} has an invalid id"))?;
-        let function = call
-            .get("function")
-            .and_then(Value::as_object)
-            .ok_or_else(|| format!("ai_federation: {scope} missing function object"))?;
-        let name = function
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|value| valid_tool_name(value))
-            .ok_or_else(|| format!("ai_federation: {scope} has an invalid function name"))?;
-        let arguments = function
-            .get("arguments")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("ai_federation: {scope} arguments must be a string"))?;
-        parsed.push(ProviderToolCall {
-            id,
-            name,
-            // Provider output is generated text, not trusted request input.
-            // Preserve even partial or invalid JSON for the caller to validate.
-            arguments,
-        });
+        parsed.push(parse_provider_tool_call(call, &scope)?);
     }
     Ok(parsed)
+}
+
+fn provider_tool_call_id<'a>(call: &'a Value, scope: &str) -> Result<&'a str, String> {
+    call.get("id")
+        .and_then(Value::as_str)
+        .filter(|value| valid_tool_call_id(value))
+        .ok_or_else(|| format!("ai_federation: {scope} has an invalid id"))
+}
+
+fn parse_provider_tool_call<'a>(
+    call: &'a Value,
+    scope: &str,
+) -> Result<ProviderToolCall<'a>, String> {
+    if !call.is_object() {
+        return Err(format!("ai_federation: {scope} must be an object"));
+    }
+    if call.get("type").and_then(Value::as_str) != Some("function") {
+        return Err(format!("ai_federation: {scope} must have type 'function'"));
+    }
+    let id = provider_tool_call_id(call, scope)?;
+    let function = call
+        .get("function")
+        .and_then(Value::as_object)
+        .ok_or_else(|| format!("ai_federation: {scope} missing function object"))?;
+    let (name, arguments) = provider_function(function, scope)?;
+    Ok(ProviderToolCall {
+        id,
+        name,
+        arguments,
+    })
+}
+
+/// The name and arguments of a generated function call. The arguments are
+/// generated text, not trusted request input, so even partial or invalid JSON
+/// is kept for the caller to validate.
+fn provider_function<'a>(
+    function: &'a serde_json::Map<String, Value>,
+    scope: &str,
+) -> Result<(&'a str, &'a str), String> {
+    let name = function
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|value| valid_tool_name(value))
+        .ok_or_else(|| format!("ai_federation: {scope} has an invalid function name"))?;
+    let arguments = function
+        .get("arguments")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("ai_federation: {scope} arguments must be a string"))?;
+    Ok((name, arguments))
+}
+
+/// Check the calls of an OpenAI-compatible message and return the finish reason
+/// that announces them, or `None` for a message without calls. The message is
+/// relayed as it is, so a call type that only the provider defines needs
+/// nothing but an id.
+fn openai_call_finish_reason(
+    message: &serde_json::Map<String, Value>,
+    choice_index: usize,
+) -> Result<Option<&'static str>, String> {
+    let tool_calls = provider_tool_call_entries(message, choice_index, "OpenAI-compatible")?;
+    for (tool_index, call) in tool_calls.iter().enumerate() {
+        let scope =
+            format!("OpenAI-compatible choices[{choice_index}].message.tool_calls[{tool_index}]");
+        if has_provider_defined_type(call) {
+            provider_tool_call_id(call, &scope)?;
+        } else {
+            parse_provider_tool_call(call, &scope)?;
+        }
+    }
+    if !tool_calls.is_empty() {
+        return Ok(Some("tool_calls"));
+    }
+    match message.get("function_call") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(function)) => {
+            let scope = format!("OpenAI-compatible choices[{choice_index}].message.function_call");
+            provider_function(function, &scope)?;
+            Ok(Some("function_call"))
+        }
+        Some(_) => Err(format!(
+            "ai_federation: OpenAI-compatible choices[{choice_index}].message.function_call must be an object"
+        )),
+    }
 }
 
 /// One validated OpenAI `tools[]` entry, borrowed from the request body.
@@ -3061,7 +3264,9 @@ impl OpenAiTool<'_> {
     }
 }
 
-fn parse_openai_tools(openai_body: &Value) -> Result<Option<Vec<OpenAiTool<'_>>>, String> {
+/// Parse the function tools of a request. With `rules.forwarded`, a tool of
+/// another type is left to the provider and is not part of the result.
+fn parse_openai_tools(openai_body: &Value, rules: RequestShapeRules) -> AdmissionOutcome<'_> {
     let Some(value) = openai_body.get("tools") else {
         return Ok(None);
     };
@@ -3078,6 +3283,9 @@ fn parse_openai_tools(openai_body: &Value) -> Result<Option<Vec<OpenAiTool<'_>>>
         let object = tool
             .as_object()
             .ok_or_else(|| format!("ai_federation: tools[{index}] must be an object"))?;
+        if rules.forwarded && has_provider_defined_type(tool) {
+            continue;
+        }
         if object.get("type").and_then(Value::as_str) != Some("function") {
             return Err(format!(
                 "ai_federation: tools[{index}] must have type 'function'"
@@ -3124,6 +3332,7 @@ fn parse_openai_tools(openai_body: &Value) -> Result<Option<Vec<OpenAiTool<'_>>>
 fn validate_openai_tool_choice(
     openai_body: &Value,
     tools: Option<&[OpenAiTool<'_>]>,
+    rules: RequestShapeRules,
 ) -> Result<(), String> {
     let Some(choice) = openai_body.get("tool_choice") else {
         return Ok(());
@@ -3140,6 +3349,7 @@ fn validate_openai_tool_choice(
                 .ok_or("ai_federation: named tool_choice has an invalid function name")?;
             Ok(Some(name))
         }
+        Value::Object(_) if rules.forwarded && has_provider_defined_type(choice) => Ok(None),
         _ => Err(
             "ai_federation: 'tool_choice' must be none, auto, required, or a named function"
                 .to_string(),
@@ -3671,15 +3881,19 @@ fn canonicalize_openai_tool_arguments(body: &mut Value) -> Result<(), String> {
             continue;
         }
 
-        let parsed_calls = parse_openai_tool_calls(message, message_index)?;
+        openai_tool_call_entries(message, message_index)?;
         let tool_calls = message
             .get_mut("tool_calls")
             .and_then(Value::as_array_mut)
             .ok_or_else(|| {
                 format!("ai_federation: messages[{message_index}].tool_calls must be an array")
             })?;
-        for (tool_index, (tool_call, parsed)) in tool_calls.iter_mut().zip(parsed_calls).enumerate()
-        {
+        for (tool_index, tool_call) in tool_calls.iter_mut().enumerate() {
+            // Only a `function` call carries a JSON object in a string.
+            if has_provider_defined_type(tool_call) {
+                continue;
+            }
+            let parsed = parse_openai_tool_call(tool_call, message_index, tool_index)?;
             let function = tool_call
                 .get_mut("function")
                 .and_then(Value::as_object_mut)
@@ -5217,6 +5431,7 @@ fn normalize_from_openai_compatible(resp: &Value) -> Result<(Value, TokenCounts)
         .as_array()
         .filter(|choices| !choices.is_empty())
         .ok_or("ai_federation: OpenAI-compatible response missing non-empty choices array")?;
+    let mut reported_finish_reasons = Vec::new();
     for (index, choice) in choices.iter().enumerate() {
         let choice_object = choice.as_object().ok_or_else(|| {
             format!("ai_federation: OpenAI-compatible choices[{index}] must be an object")
@@ -5245,13 +5460,13 @@ fn normalize_from_openai_compatible(resp: &Value) -> Result<(Value, TokenCounts)
             })?;
         if !matches!(
             finish_reason,
-            "stop" | "length" | "tool_calls" | "content_filter"
+            "stop" | "length" | "tool_calls" | "content_filter" | "function_call"
         ) {
             return Err(format!(
                 "ai_federation: OpenAI-compatible choices[{index}] has unsupported finish_reason"
             ));
         }
-        let tool_calls = parse_provider_tool_calls(message, index, "OpenAI-compatible")?;
+        let call_finish_reason = openai_call_finish_reason(message, index)?;
         let has_refusal = match message.get("refusal") {
             None | Some(Value::Null) => false,
             Some(Value::String(refusal)) => !refusal.is_empty(),
@@ -5276,7 +5491,7 @@ fn normalize_from_openai_compatible(resp: &Value) -> Result<(Value, TokenCounts)
                 None | Some(Value::Null) | Some(Value::String(_))
             );
         if !has_non_empty_content
-            && tool_calls.is_empty()
+            && call_finish_reason.is_none()
             && !has_filtered_content_shape
             && !has_refusal
         {
@@ -5284,11 +5499,19 @@ fn normalize_from_openai_compatible(resp: &Value) -> Result<(Value, TokenCounts)
                 "ai_federation: OpenAI-compatible choices[{index}] has neither text content, tool calls, nor refusal"
             ));
         }
-        let has_tool_calls = !tool_calls.is_empty();
-        if (finish_reason == "tool_calls") != has_tool_calls {
-            return Err(format!(
-                "ai_federation: OpenAI-compatible choices[{index}] tool calls and finish_reason disagree"
-            ));
+        match call_finish_reason {
+            // A generation that reached its output bound can end in a call.
+            Some(expected) if finish_reason == expected || finish_reason == "length" => {}
+            // A call that the request forced ends with `stop`.
+            Some(expected) if finish_reason == "stop" => {
+                reported_finish_reasons.push((index, expected));
+            }
+            None if !matches!(finish_reason, "tool_calls" | "function_call") => {}
+            _ => {
+                return Err(format!(
+                    "ai_federation: OpenAI-compatible choices[{index}] tool calls and finish_reason disagree"
+                ));
+            }
         }
     }
 
@@ -5302,7 +5525,11 @@ fn normalize_from_openai_compatible(resp: &Value) -> Result<(Value, TokenCounts)
         total_tokens: resp["usage"]["total_tokens"].as_u64(),
         model: resp["model"].as_str().map(String::from),
     };
-    Ok((resp.clone(), tokens))
+    let mut normalized = resp.clone();
+    for (index, finish_reason) in reported_finish_reasons {
+        normalized["choices"][index]["finish_reason"] = Value::from(finish_reason);
+    }
+    Ok((normalized, tokens))
 }
 
 fn validate_optional_usage_object(usage: Option<&Value>, fields: &[&str]) -> Result<(), String> {
@@ -5555,6 +5782,22 @@ fn insert_normalized_usage(
     }
 }
 
+/// Whether a native terminal reason fits the calls in the message: `call_reason`
+/// announces calls and appears only with them, and a generation that ran into
+/// one of the `cut_reasons` may have made calls before it ended.
+fn native_calls_agree(
+    has_calls: bool,
+    reason: &str,
+    call_reason: &str,
+    cut_reasons: &[&str],
+) -> bool {
+    if has_calls {
+        reason == call_reason || cut_reasons.contains(&reason)
+    } else {
+        reason != call_reason
+    }
+}
+
 /// Shared buffered/streamed Anthropic terminal-reason mapping.
 pub(crate) fn map_anthropic_stop_reason(reason: &str) -> Result<&'static str, &'static str> {
     match reason {
@@ -5625,8 +5868,12 @@ fn normalize_from_anthropic(resp: &Value, _model: &str) -> Result<(Value, TokenC
         );
     }
 
-    let has_tool_calls = !tool_calls.is_empty();
-    if (stop_reason == "tool_use") != has_tool_calls {
+    if !native_calls_agree(
+        !tool_calls.is_empty(),
+        stop_reason,
+        "tool_use",
+        &["max_tokens"],
+    ) {
         return Err(
             "ai_federation: Anthropic tool_use content and stop_reason disagree".to_string(),
         );
@@ -6051,8 +6298,12 @@ fn normalize_from_bedrock(resp: &Value, model: &str) -> Result<(Value, TokenCoun
     }
 
     let stop_reason = required_non_empty_string(resp, "stopReason", "Bedrock response")?;
-    let has_tool_calls = !tool_calls.is_empty();
-    if (stop_reason == "tool_use") != has_tool_calls {
+    if !native_calls_agree(
+        !tool_calls.is_empty(),
+        stop_reason,
+        "tool_use",
+        &["max_tokens", "model_context_window_exceeded"],
+    ) {
         return Err("ai_federation: Bedrock toolUse content and stopReason disagree".to_string());
     }
     let finish_reason = match stop_reason {
@@ -6145,20 +6396,33 @@ fn normalize_from_cohere(resp: &Value, model: &str) -> Result<(Value, TokenCount
     if message.get("role").and_then(Value::as_str) != Some("assistant") {
         return Err("ai_federation: Cohere response message role must be assistant".to_string());
     }
-    let content_blocks = message
-        .get("content")
-        .and_then(Value::as_array)
-        .ok_or("ai_federation: Cohere response message.content must be an array")?;
+    // A message that only calls tools has no `content`.
+    let content_blocks: &[Value] = match message.get("content") {
+        None | Some(Value::Null) => &[],
+        Some(Value::Array(blocks)) => blocks,
+        Some(_) => {
+            return Err(
+                "ai_federation: Cohere response message.content must be an array".to_string(),
+            );
+        }
+    };
     let mut text = String::new();
     for (index, block) in content_blocks.iter().enumerate() {
-        if block.get("type").and_then(Value::as_str) != Some("text") {
-            return Err(format!(
-                "ai_federation: Cohere message.content[{index}] has unsupported block type"
-            ));
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                text.push_str(block.get("text").and_then(Value::as_str).ok_or_else(|| {
+                    format!("ai_federation: Cohere message.content[{index}] missing text")
+                })?);
+            }
+            // Reasoning is not part of the answer, and Chat Completions has no
+            // member for it.
+            Some("thinking") => {}
+            _ => {
+                return Err(format!(
+                    "ai_federation: Cohere message.content[{index}] has unsupported block type"
+                ));
+            }
         }
-        text.push_str(block.get("text").and_then(Value::as_str).ok_or_else(|| {
-            format!("ai_federation: Cohere message.content[{index}] missing text")
-        })?);
     }
     let tool_calls = parse_provider_tool_calls(message, 0, "Cohere")?;
     if text.is_empty() && tool_calls.is_empty() {
@@ -6168,8 +6432,12 @@ fn normalize_from_cohere(resp: &Value, model: &str) -> Result<(Value, TokenCount
     }
 
     let native_finish_reason = required_non_empty_string(resp, "finish_reason", "Cohere response")?;
-    let has_tool_calls = !tool_calls.is_empty();
-    if (native_finish_reason == "TOOL_CALL") != has_tool_calls {
+    if !native_calls_agree(
+        !tool_calls.is_empty(),
+        native_finish_reason,
+        "TOOL_CALL",
+        &["MAX_TOKENS"],
+    ) {
         return Err("ai_federation: Cohere tool calls and finish_reason disagree".to_string());
     }
     let finish_reason = match native_finish_reason {
@@ -7808,8 +8076,12 @@ impl AiFederation {
         // itself belongs to the body transform, which owns the
         // provider-visible bytes.
         let multimodal_usage = analyze_multimodal_usage(openai_body);
+        // Client-representation validation reuses the buffered path's rules, so
+        // a streaming request is admitted under the same contract.
+        let request_admission = self.admit_request(openai_body, model);
         let matching_providers: Vec<usize> = self.ordered_provider_indices(model, |provider| {
             stream_target_for(provider, &Self::resolve_model(provider, model)).is_ok()
+                && request_admission.for_provider(provider).is_ok()
                 && validate_multimodal_policy(provider, openai_body, &multimodal_usage).is_ok()
         });
         if matching_providers.is_empty() {
@@ -7826,14 +8098,15 @@ impl AiFederation {
             return PluginResult::Continue;
         }
 
-        // Client-representation validation reuses the buffered path's rules so a
-        // streaming request is not admitted under a weaker contract. Multimodal
-        // relaxation is deliberately NOT offered here: the eligible providers
-        // are OpenAI-compatible, so the strict check is the provider contract.
-        if let Err(message) = validate_openai_request(openai_body, false) {
+        let refusal = request_admission.refusal(
+            matching_providers
+                .iter()
+                .filter_map(|index| self.providers.get(*index)),
+        );
+        if let Some(message) = refusal {
             return self.openai_error_response(
                 400,
-                &message,
+                message,
                 "invalid_request_error",
                 None,
                 Some("invalid_request"),
@@ -7862,10 +8135,10 @@ impl AiFederation {
 
         let mut attempts: u32 = 0;
         let mut last_ineligibility: Option<StreamIneligibility> = None;
-        // A provider-specific multimodal refusal, kept separately from
-        // streaming ineligibility: it is a client-fixable 400 about the request
-        // content, not a 501 about the provider's streaming shape.
-        let mut last_multimodal_rejection: Option<String> = None;
+        // A provider-specific refusal of the request's shapes or content, kept
+        // separately from streaming ineligibility: it is a client-fixable 400
+        // about the request, not a 501 about the provider's streaming shape.
+        let mut last_client_rejection: Option<String> = None;
         let mut skipped_open_circuit = false;
         // A half-open probe RESERVED for a candidate that then turned out to be
         // ineligible. Released before moving on so one ineligible provider
@@ -7944,6 +8217,14 @@ impl AiFederation {
             };
             attempts = attempts.saturating_add(1);
 
+            if let Err(message) = request_admission.for_provider(provider) {
+                last_client_rejection = Some(message.to_string());
+                if self.fallback_enabled {
+                    continue;
+                }
+                break;
+            }
+
             // Applied to a provider that could otherwise stream, so a provider
             // that cannot stream at all still reports its own 501. Same rule
             // and same fallback semantics as the buffered path: a provider that
@@ -7960,7 +8241,7 @@ impl AiFederation {
                     non_text_parts = multimodal_usage.non_text_parts,
                     "ai_federation: provider cannot stream this multimodal request, trying fallback"
                 );
-                last_multimodal_rejection = Some(message);
+                last_client_rejection = Some(message);
                 if self.fallback_enabled {
                     continue;
                 }
@@ -7978,7 +8259,7 @@ impl AiFederation {
                 .insert(META_STREAM_ATTEMPTS.to_string(), attempts.to_string());
             // A content policy the caller can act on outranks a provider-shape
             // 501, exactly as the buffered path prefers its client rejection.
-            if let Some(message) = last_multimodal_rejection {
+            if let Some(message) = last_client_rejection {
                 return self.openai_error_response(
                     400,
                     &message,
@@ -9109,12 +9390,17 @@ impl Plugin for AiFederation {
             );
         }
 
-        // Find matching providers. The multimodal analysis is pure and reused
-        // below; a provider whose `multimodal_mode` refuses these content
-        // parts draws no weighted first-attempt share.
+        // Find matching providers. The shape check and the multimodal analysis
+        // are pure and reused below; a provider that refuses the request's
+        // shapes, or whose `multimodal_mode` refuses these content parts, draws
+        // no weighted first-attempt share. The shape check also parses the
+        // `tools` list, which every provider translation in the failover loop
+        // reuses (issue #7125).
         let multimodal_usage = analyze_multimodal_usage(&openai_body);
+        let request_admission = self.admit_request(&openai_body, &model);
         let matching_providers = self.find_providers_for_model(&model, |provider| {
-            validate_multimodal_policy(provider, &openai_body, &multimodal_usage).is_ok()
+            request_admission.for_provider(provider).is_ok()
+                && validate_multimodal_policy(provider, &openai_body, &multimodal_usage).is_ok()
         });
         if matching_providers.is_empty() {
             if self.fail_on_no_matching_provider {
@@ -9168,38 +9454,15 @@ impl Plugin for AiFederation {
             );
         }
 
-        // Admission parses the `tools` list once; every provider translation
-        // in the failover loop below reuses it (issue #7125).
-        let (deferred_non_text_validation_error, openai_tools) =
-            match validate_openai_request(&openai_body, false) {
-                Ok(tools) => (None, tools),
-                Err(strict_message) => {
-                    let tools = match validate_openai_request(&openai_body, true) {
-                        Ok(tools) => tools,
-                        Err(message) => {
-                            return self.openai_error_response(
-                                400,
-                                &message,
-                                "invalid_request_error",
-                                None,
-                                Some("invalid_request"),
-                            );
-                        }
-                    };
-                    if !matching_providers.iter().any(|provider| {
-                        provider.multimodal_mode == MultimodalMode::TextOnlyWithWarning
-                    }) {
-                        return self.openai_error_response(
-                            400,
-                            &strict_message,
-                            "invalid_request_error",
-                            None,
-                            Some("invalid_request"),
-                        );
-                    }
-                    (Some(strict_message), tools)
-                }
-            };
+        if let Some(message) = request_admission.refusal(matching_providers.iter().copied()) {
+            return self.openai_error_response(
+                400,
+                message,
+                "invalid_request_error",
+                None,
+                Some("invalid_request"),
+            );
+        }
 
         let _request_permit = match self.request_slots.try_acquire() {
             Ok(permit) => permit,
@@ -9259,18 +9522,19 @@ impl Plugin for AiFederation {
                 }
                 continue;
             }
-            if provider.multimodal_mode != MultimodalMode::TextOnlyWithWarning
-                && let Some(message) = &deferred_non_text_validation_error
-            {
-                if let Some(guard) = half_open_probe_guard.as_mut() {
-                    guard.release();
+            let openai_tools = match request_admission.for_provider(provider) {
+                Ok(tools) => tools,
+                Err(message) => {
+                    if let Some(guard) = half_open_probe_guard.as_mut() {
+                        guard.release();
+                    }
+                    last_client_rejection = Some(message.to_string());
+                    if self.fallback_enabled && has_later_provider {
+                        continue;
+                    }
+                    break;
                 }
-                last_client_rejection = Some(message.clone());
-                if self.fallback_enabled && has_later_provider {
-                    continue;
-                }
-                break;
-            }
+            };
             record_circuit_admission(ctx, provider, admission);
             let resolved_model = Self::resolve_model(provider, &model);
 
@@ -9341,28 +9605,24 @@ impl Plugin for AiFederation {
                 );
             }
 
-            let translated = match translate_request(
-                provider,
-                &openai_body,
-                openai_tools.as_deref(),
-                &resolved_model,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    warn_sampled!(
-                        provider = %provider.name,
-                        "ai_federation: request translation failed"
-                    );
-                    if let Some(guard) = half_open_probe_guard.as_mut() {
-                        guard.release();
+            let translated =
+                match translate_request(provider, &openai_body, openai_tools, &resolved_model) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        warn_sampled!(
+                            provider = %provider.name,
+                            "ai_federation: request translation failed"
+                        );
+                        if let Some(guard) = half_open_probe_guard.as_mut() {
+                            guard.release();
+                        }
+                        last_client_rejection = Some(e);
+                        if self.fallback_enabled && has_later_provider {
+                            continue;
+                        }
+                        break;
                     }
-                    last_client_rejection = Some(e);
-                    if self.fallback_enabled && has_later_provider {
-                        continue;
-                    }
-                    break;
-                }
-            };
+                };
 
             let (url, extra_headers, body_bytes) = translated;
 
@@ -9971,8 +10231,8 @@ pub mod test_helpers {
     }
 
     /// Buffered-path attempt order for `body` with the weighted first choice
-    /// decided by `roll`: a provider whose `multimodal_mode` refuses the
-    /// body's content parts gets no share.
+    /// decided by `roll`: a provider that cannot take the body's shapes, or
+    /// whose `multimodal_mode` refuses its content parts, gets no share.
     pub fn buffered_weighted_order_for_test(
         plugin: &AiFederation,
         model: &str,
@@ -9980,6 +10240,7 @@ pub mod test_helpers {
         roll: u64,
     ) -> Vec<String> {
         let usage = analyze_multimodal_usage(body);
+        let request_admission = plugin.admit_request(body, model);
         let mut order: Vec<usize> = plugin
             .providers
             .iter()
@@ -9990,7 +10251,10 @@ pub mod test_helpers {
         apply_weighted_first_choice(
             &plugin.providers,
             &mut order,
-            |provider| validate_multimodal_policy(provider, body, &usage).is_ok(),
+            |provider| {
+                request_admission.for_provider(provider).is_ok()
+                    && validate_multimodal_policy(provider, body, &usage).is_ok()
+            },
             || roll,
         );
         order
@@ -10328,14 +10592,13 @@ pub mod test_helpers {
         super::truncate_model_for_error(model)
     }
 
-    /// Expose request translation for tests.
     /// The provider-independent OpenAI request admission (message history,
-    /// tool calls/results, tools, stop) every federated request passes before
-    /// translation.
+    /// tool calls/results, tools, stop) that every provider accepts.
     pub fn validate_openai_request_test(openai_body: &Value) -> Result<(), String> {
-        validate_openai_request(openai_body, false).map(|_| ())
+        validate_openai_request(openai_body, RequestShapeRules::default()).map(|_| ())
     }
 
+    /// Expose request translation for tests.
     pub fn translate_request_test(
         provider_type: &str,
         openai_body: &Value,
@@ -10394,7 +10657,7 @@ pub mod test_helpers {
         };
         // Translators take the tool list admission parsed; parse it here so a
         // direct translation still refuses a malformed `tools` array.
-        let tools = parse_openai_tools(openai_body)?;
+        let tools = parse_openai_tools(openai_body, RequestShapeRules::for_provider(&provider))?;
         translate_request(&provider, openai_body, tools.as_deref(), model)
     }
 
