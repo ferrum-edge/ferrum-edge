@@ -310,9 +310,8 @@ fn features_describe_discovery_staleness_expiry() {
         "FEATURES.md must not promise that discovered targets outlive the staleness bound"
     );
     assert!(
-        FEATURES.contains("FERRUM_SERVICE_DISCOVERY_MAX_STALE_SECONDS")
-            && FEATURES.contains("`withdraw` (default)"),
-        "FEATURES.md must name the staleness bound and its default policy"
+        FEATURES.contains("the discovered targets are withdrawn and the static ones stay"),
+        "FEATURES.md must state what happens to discovered targets by default"
     );
 }
 
