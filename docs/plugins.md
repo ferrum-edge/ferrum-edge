@@ -1310,6 +1310,7 @@ independently attributable without logging request credentials.
 - `read_write_timeout` — backend read or write exceeded the configured watermark
 - `protocol_error` — HTTP/2 or HTTP/3 protocol-level error after a stream is opened (RST_STREAM, GOAWAY, RFC 6455 WS protocol violation)
 - `response_body_too_large` / `request_body_too_large` — body exceeded the configured maximum
+- `request_header_too_large` — the client's request headers or request trailers exceeded the field-section limit an HTTP/3 backend advertises (`SETTINGS_MAX_FIELD_SECTION_SIZE`); health-neutral, never retried, surfaced as `431` / gRPC `RESOURCE_EXHAUSTED` when the response has not started
 - `gateway_buffer_capacity` — the gateway's aggregate budget for retained (buffered) response bodies refused this response; gateway-local transient capacity, health-neutral, surfaced as `503` / gRPC `RESOURCE_EXHAUSTED`
 - `connection_pool_error` — could not acquire/create an HTTP client from the pool, or an HTTP/3 backend refused the request without processing it (`H3_REQUEST_REJECTED`)
 - `port_exhaustion` — EADDRNOTAVAIL — all ephemeral ports in use
@@ -1874,7 +1875,7 @@ cardinality bounded. gRPC transactions retain the HTTP transport status and add
 the terminal numeric `grpc_status` (`0`–`16`, or `OTHER` for malformed/future
 codes), so application failures under HTTP 200 are distinguishable. HTTP 5xx
 rows add an optional `error_class` label using granular `ErrorClass::as_str`
-(19 variants) or a gateway-authored token (`circuit_breaker_open`,
+(21 variants) or a gateway-authored token (`circuit_breaker_open`,
 `overload`, `config_stale`, `concurrency_limit`, `loop_detected`, `backend_error`) when the rejection has no
 `ErrorClass`; 2xx/3xx/4xx omit the label so the common series is not
 multiplied. `X-Gateway-Error` stays on the coarser nine-token header set.
