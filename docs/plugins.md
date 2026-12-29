@@ -4445,7 +4445,7 @@ Delegates HTTP-family request authorization to [Open Policy Agent](https://www.o
 | `fail_closed_status` | Integer | `503` | HTTP 4xx/5xx status returned when fail-closed handles OPA unavailability, timeouts, non-2xx responses, malformed JSON, or oversized responses. |
 | `fail_closed_body` | String | `{"error":"authorization service unavailable"}` | Response body returned on fail-closed OPA errors. |
 | `fail_closed_headers` | Object | `{}` | Headers added to fail-closed OPA error responses. Same validation and protocol-managed destination rejection as `deny_headers`. |
-| `decision_pointer` | String[] | `["result"]` | Path inside the OPA JSON response to evaluate. Use `["result","allow"]` for `{ "result": { "allow": true } }`. |
+| `decision_pointer` | String[] | `["result"]` | Path inside the OPA JSON response to evaluate. OPA returns the value found at `policy_path` in `result`, so the two options must match. Keep the default when `policy_path` names the decision rule itself: `ferrum/authz/allow` returns `{ "result": true }`. Use `["result","allow"]` when `policy_path` names the package: `ferrum/authz` returns `{ "result": { "allow": true } }`. A pointer that finds nothing denies the request with `opa.reason` `decision_undefined`. |
 | `include_method` | Boolean | `true` | Include `input.method`. |
 | `include_path` | Boolean | `true` | Include `input.path`. |
 | `include_query` | Boolean | `true` | Include the request query as `input.query` (flat decoded map), `input.query_pairs` (ordered occurrence-complete pairs), and `input.query_ambiguity`. All three are decoded from the backend-bound query bytes as they stand at the OPA hook (a later `request_transformer` is outside the decision; see [What the decision binds](#what-the-decision-binds)). Query credentials are omitted by default. |
@@ -4549,7 +4549,7 @@ plugin_name: opa
 config:
   opa_host: "http://opa.opa-system.svc.cluster.local:8181"
   allow_plaintext: true   # in-cluster OPA over http; prefer https off-node
-  policy_path: "ferrum/authz/allow"
+  policy_path: "ferrum/authz"   # the package; its `allow` rule is selected below
   timeout_ms: 500
   fail_open: false
   decision_pointer: ["result", "allow"]

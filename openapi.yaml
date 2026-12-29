@@ -32669,7 +32669,13 @@ components:
           items:
             type: string
           default: [result]
-          description: JSON object-key path to the decision value in OPA's response.
+          description: >-
+            JSON object-key path to the decision value in OPA's response. OPA
+            returns the value found at policy_path in `result`, so keep the
+            default when policy_path names the decision rule itself
+            (ferrum/authz/allow) and use [result, allow] when it names the
+            package (ferrum/authz). A path that finds nothing denies the
+            request.
         include_method:
           type: boolean
           default: true
