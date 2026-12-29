@@ -684,6 +684,39 @@ fn test_every_published_cookbook_schema_passes_admission() {
 }
 
 #[test]
+fn test_published_allowlist_recipe_emits_only_its_listed_fields() {
+    let recipe = LOG_SCHEMA_DOC
+        .split("### Strict JSON shape (minimal allowlist)")
+        .nth(1)
+        .and_then(|rest| rest.split("```yaml\n").nth(1))
+        .and_then(|rest| rest.split("```").next())
+        .expect("allowlist recipe block");
+    let doc: Value = serde_yaml::from_str(recipe).expect("recipe is valid YAML");
+    let schema = doc.get("schema").expect("recipe has a schema").clone();
+    let listed: BTreeSet<String> = schema["order"]
+        .as_array()
+        .expect("recipe has an order")
+        .iter()
+        .map(|entry| entry.as_str().expect("order entry is a string").to_string())
+        .collect();
+
+    let summary = TransactionSummary {
+        consumer_username: Some("alice".into()),
+        backend_resolved_ip: Some("10.5.0.10".into()),
+        request_user_agent: Some("curl/8.0".into()),
+        ..grpc_summary()
+    };
+    let projected = project(&summary, schema);
+    let emitted: BTreeSet<String> = projected
+        .as_object()
+        .expect("record is an object")
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(emitted, listed);
+}
+
+#[test]
 fn startup_diagnostics_withhold_schema_names_keys_and_output_fields() {
     let secret = "'diagnostic-marker-5594`\"\\\n";
     for (schema, context) in [
