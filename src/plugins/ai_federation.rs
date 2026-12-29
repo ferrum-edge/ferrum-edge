@@ -3237,20 +3237,24 @@ fn openai_call_finish_reason(
             parse_provider_tool_call(call, &scope)?;
         }
     }
-    if !tool_calls.is_empty() {
-        return Ok(Some("tool_calls"));
-    }
-    match message.get("function_call") {
-        None | Some(Value::Null) => Ok(None),
+    let legacy = match message.get("function_call") {
+        None | Some(Value::Null) => None,
         Some(Value::Object(function)) => {
             let scope = format!("OpenAI-compatible choices[{choice_index}].message.function_call");
             provider_function(function, &scope)?;
-            Ok(Some("function_call"))
+            Some("function_call")
         }
-        Some(_) => Err(format!(
-            "ai_federation: OpenAI-compatible choices[{choice_index}].message.function_call must be an object"
-        )),
-    }
+        Some(_) => {
+            return Err(format!(
+                "ai_federation: OpenAI-compatible choices[{choice_index}].message.function_call must be an object"
+            ));
+        }
+    };
+    Ok(if tool_calls.is_empty() {
+        legacy
+    } else {
+        Some("tool_calls")
+    })
 }
 
 /// One validated OpenAI `tools[]` entry, borrowed from the request body.

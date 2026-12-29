@@ -12431,6 +12431,21 @@ fn openai_custom_and_legacy_calls_are_relayed() {
         assert_eq!(normalized["choices"][0]["message"], legacy);
     }
     assert!(normalized_completion("openai", &openai_choice(legacy, "tool_calls")).is_err());
+
+    // A modern call beside it does not hide a malformed legacy call.
+    for (function_call, accepted) in [
+        (json!({"name": "lookup", "arguments": "{}"}), true),
+        (json!(42), false),
+        (json!({"name": "lookup"}), false),
+    ] {
+        let mut both = custom.clone();
+        both["function_call"] = function_call;
+        assert_eq!(
+            normalized_completion("openai", &openai_choice(both.clone(), "tool_calls")).is_ok(),
+            accepted,
+            "{both}"
+        );
+    }
 }
 
 /// Text beside a custom call must not hide the call from the response policies.
