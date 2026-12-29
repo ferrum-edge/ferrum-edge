@@ -232,7 +232,12 @@ fn finish_locked_operation<T>(
 ///                 action TEXT NOT NULL
 ///             )",
 ///             sql_postgres: None,
-///             sql_mysql: None,
+///             // MySQL cannot use a TEXT column as a key
+///             sql_mysql: Some("CREATE TABLE IF NOT EXISTS audit_log (
+///                 id VARCHAR(255) PRIMARY KEY,
+///                 timestamp TEXT NOT NULL,
+///                 action TEXT NOT NULL
+///             )"),
 ///         },
 ///     ]
 /// }
@@ -247,6 +252,8 @@ pub struct CustomPluginMigration {
     pub checksum: &'static str,
     /// Default SQL used for all databases unless overridden by a db-specific field.
     /// Must be compatible with PostgreSQL, MySQL, and SQLite when no overrides are set.
+    /// MySQL gets no rewrite: a `TEXT` key or index column and
+    /// `CREATE INDEX IF NOT EXISTS` both need a `sql_mysql` override.
     pub sql: &'static str,
     /// PostgreSQL-specific SQL override. When `Some`, used instead of `sql` for PostgreSQL.
     pub sql_postgres: Option<&'static str>,

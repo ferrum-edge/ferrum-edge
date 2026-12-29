@@ -316,7 +316,11 @@ pub fn plugin_migrations() -> Vec<CustomPluginMigration> {
                 value TEXT NOT NULL
             )",
             sql_postgres: None,  // Use default SQL for PostgreSQL
-            sql_mysql: None,     // Use default SQL for MySQL
+            // MySQL cannot use a TEXT column as a key
+            sql_mysql: Some("CREATE TABLE IF NOT EXISTS my_plugin_data (
+                id VARCHAR(255) PRIMARY KEY,
+                value TEXT NOT NULL
+            )"),
         },
     ]
 }
@@ -330,9 +334,13 @@ Each `CustomPluginMigration` has three SQL fields:
 |-------|---------|
 | `sql` | Default SQL used for all databases (must work for SQLite at minimum) |
 | `sql_postgres` | Optional PostgreSQL override (for `JSONB`, `TIMESTAMPTZ`, etc.) |
-| `sql_mysql` | Optional MySQL override (for `JSON`, `DATETIME(3)`, `VARCHAR` PKs, etc.) |
+| `sql_mysql` | Optional MySQL override (for `VARCHAR` key and index columns, plain `CREATE INDEX`, `JSON`, `DATETIME(3)`, etc.) |
 
-When `sql_postgres` or `sql_mysql` is `Some(...)`, that SQL is used instead of `sql` for that database. When `None`, the default `sql` is used.
+When `sql_postgres` or `sql_mysql` is `Some(...)`, that SQL is used instead of `sql` for that database. When `None`, the default `sql` is sent unchanged.
+
+MySQL does not accept a `TEXT` column as a key or index column without a prefix
+length, and it has no `CREATE INDEX IF NOT EXISTS`. A migration that uses either
+one needs a `sql_mysql` override.
 
 ### Multi-Statement Migrations
 
@@ -385,6 +393,12 @@ sql: r#"
     CREATE TABLE IF NOT EXISTS my_cache (key TEXT PRIMARY KEY, value TEXT);
     CREATE INDEX IF NOT EXISTS idx_my_cache_key ON my_cache (key)
 "#,
+sql_postgres: None,
+sql_mysql: Some(r#"
+    CREATE TABLE IF NOT EXISTS my_cache (`key` VARCHAR(255) PRIMARY KEY, value TEXT);
+    DROP INDEX idx_my_cache_key ON my_cache;
+    CREATE INDEX idx_my_cache_key ON my_cache (`key`)
+"#),
 ```
 
 Dialect transactionality for custom-plugin migrations:
@@ -889,6 +903,6 @@ FERRUM_MODE=migrate \
 The `CustomPluginMigration` system (using SQL `CREATE TABLE` statements) is **SQL-only**. When `FERRUM_DB_TYPE=mongodb`, custom plugin SQL migrations are skipped.
 
 Custom plugins that need MongoDB-specific collections or indexes should:
-1. Create collections/indexes in their `create_plugin()` initialization function
+1. Create collections/indexes from their own background worker, before its first write. Stage the worker in `start_background_tasks()` and let it touch the database only after `commit_background_tasks()` releases it. Never do this in `create_plugin()`: the gateway also calls it only to validate a config (see the MongoDB note in [Custom plugins](../CUSTOM_PLUGINS.md#database-migrations))
 2. Use the MongoDB driver's `createIndex` (idempotent) to ensure indexes exist
 3. Prefix collection names with the plugin name to avoid collisions (e.g., `my_plugin_audit_log`)

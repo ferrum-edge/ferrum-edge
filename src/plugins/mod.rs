@@ -1544,7 +1544,7 @@ pub struct WsFrameDeliveryObservation {
 ///
 /// Populated once per accepted WebSocket upgrade, including H2 Extended
 /// CONNECT (RFC 8441) sessions. The frame relay code should construct
-/// this at session teardown and dispatch it to any plugin whose
+/// this at session teardown and dispatch it to any admitted plugin whose
 /// `requires_ws_disconnect_hooks()` returns true.
 #[derive(Debug, Clone)]
 pub struct WsDisconnectContext {
@@ -15576,8 +15576,10 @@ pub trait Plugin: Any + Send + Sync {
     /// plain/passthrough TCP stream captured into
     /// `StreamConnectionContext.first_bytes` before `on_stream_connect` runs.
     /// These are obtained with a non-destructive peek, so the splice fast path
-    /// is preserved. Zero overhead when `false` (default) — the proxy skips the
-    /// capture entirely.
+    /// is preserved. Zero overhead when `false` (default) for every plugin on the
+    /// chain — the proxy skips the capture entirely. A mesh inbound route
+    /// captures only for TLS ports, because a peek could stall a server-first
+    /// protocol.
     fn requires_stream_first_bytes(&self) -> bool {
         false
     }
@@ -15608,8 +15610,10 @@ pub trait Plugin: Any + Send + Sync {
     /// handshake deadline expires, so a ClientHello split across TCP segments is
     /// not misread as a short non-TLS chunk and falsely rejected. `0` (default)
     /// means "the first readable chunk is enough" and preserves the single-peek
-    /// behavior. Only consulted when [`Self::requires_stream_first_bytes`] is
-    /// `true`.
+    /// behavior. When any plugin on the chain returns `true` from
+    /// [`Self::requires_stream_first_bytes`], the proxy uses the largest value
+    /// across all of them. That value is capped at 4096, and without a handshake
+    /// timeout the proxy peeks only once, so `first_bytes` can be shorter.
     fn stream_first_bytes_min_len(&self) -> usize {
         0
     }

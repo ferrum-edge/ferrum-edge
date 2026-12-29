@@ -194,6 +194,11 @@ Custom plugin authors should also read [Streaming-safe response plugins](../CUST
 impl Plugin for MyPlugin {
     fn name(&self) -> &str { "my_body_plugin" }
 
+    // Required for a custom plugin that never replaces the body
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     // Config-time: this proxy MAY need response buffering
     fn requires_response_body_buffering(&self) -> bool {
         true

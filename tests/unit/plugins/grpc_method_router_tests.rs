@@ -1286,6 +1286,34 @@ async fn quota_refusal_increments_rate_limit_exceeded_metric() {
     }
 }
 
+/// A `503` for an unreachable centralized store is not a quota refusal: it
+/// counts in `ferrum_rate_limit_enforcement_unavailable_total` instead.
+#[tokio::test]
+async fn unavailable_enforcement_increments_its_own_metric() {
+    use ferrum_edge::_test_support::grpc_method_router_with_metrics_registry_for_test;
+    use ferrum_edge::plugins::prometheus_metrics::MetricsRegistry;
+
+    let config = json!({
+        "default_rate_limit": {"max_requests": 5, "window_seconds": 60},
+        "sync_mode": "redis",
+        "redis_url": "redis://127.0.0.1:1/0",
+        "redis_connect_timeout_seconds": 1,
+        "redis_health_check_interval_seconds": 3600
+    });
+    let registry = Arc::new(MetricsRegistry::new());
+    let plugin =
+        grpc_method_router_with_metrics_registry_for_test(&config, Arc::clone(&registry)).unwrap();
+
+    assert_reject(call(&plugin, "/pkg.MetricSvc/Create").await, Some(503));
+    assert_eq!(
+        registry
+            .rate_limit_unavailable_denials
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(registry.rate_limit_exceeded.load(Ordering::Relaxed), 0);
+}
+
 async fn call(plugin: &dyn Plugin, path: &str) -> PluginResult {
     let mut ctx = create_grpc_context(path);
     let _ = plugin.on_request_received(&mut ctx).await;

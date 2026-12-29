@@ -6803,8 +6803,9 @@ async fn expose_headers_non_2xx_release_refreshes_remaining() {
 // Admission reserves an *estimate*; the authoritative charge is the actual
 // provider token count applied after the response. If centralized enforcement
 // disappears between the two, terminal accounting falls back to local state.
-// The buffered/federated response still refuses with the generic 503 under
-// `fail_closed`; committed streams cannot be replaced but must still be charged.
+// The buffered response still refuses with the generic 503 under `fail_closed`;
+// committed streams and federated responses cannot be replaced but must still be
+// charged.
 //
 // These drive the production failover seam — a real Redis-backed limiter
 // pointed at an endpoint that is never listening — not a hand-built
@@ -6915,6 +6916,97 @@ async fn fail_closed_admission_refuses_when_enforcement_is_unavailable() {
     assert_generic_enforcement_unavailable(admission);
 }
 
+/// Every `503` that the client receives for unavailable enforcement, at
+/// admission or for a buffered response, counts once in
+/// `ferrum_rate_limit_enforcement_unavailable_total`.
+#[tokio::test]
+async fn unavailable_enforcement_refusals_increment_their_own_metric() {
+    use ferrum_edge::_test_support::ai_rate_limiter_with_metrics_registry_for_test;
+    use ferrum_edge::plugins::prometheus_metrics::MetricsRegistry;
+
+    // Only this plugin owns the registry, so no concurrent test can change the
+    // counts.
+    let registry = Arc::new(MetricsRegistry::new());
+    let plugin = ai_rate_limiter_with_metrics_registry_for_test(
+        &unreachable_redis_ai_config(None),
+        Arc::clone(&registry),
+    )
+    .unwrap();
+    let unavailable = || {
+        registry
+            .rate_limit_unavailable_denials
+            .load(Ordering::Relaxed)
+    };
+
+    let mut admitted = ai_request_ctx(200, "hello metric");
+    assert_generic_enforcement_unavailable(
+        plugin
+            .before_proxy(&mut admitted, &mut HashMap::new())
+            .await,
+    );
+    assert_eq!(unavailable(), 1);
+
+    let mut buffered = reconcilable_ai_ctx(&plugin, 120);
+    assert_generic_enforcement_unavailable(
+        plugin
+            .on_response_body(
+                &mut buffered,
+                200,
+                &mut json_headers(),
+                &openai_response(40, 60),
+            )
+            .await,
+    );
+    assert_eq!(unavailable(), 2);
+    assert_eq!(registry.rate_limit_exceeded.load(Ordering::Relaxed), 0);
+}
+
+/// The proxy keeps a federated provider response when the limiter refuses it
+/// after the fact, so the client receives no `503` and none may be counted. The
+/// usage is still charged locally.
+#[tokio::test]
+async fn delivered_federated_response_is_not_counted_as_a_refusal() {
+    use ferrum_edge::_test_support::{
+        ai_rate_limiter_with_metrics_registry_for_test, finalize_synthetic_response_for_test,
+    };
+    use ferrum_edge::plugins::prometheus_metrics::MetricsRegistry;
+
+    let registry = Arc::new(MetricsRegistry::new());
+    let plugin = Arc::new(
+        ai_rate_limiter_with_metrics_registry_for_test(
+            &unreachable_redis_ai_config(None),
+            Arc::clone(&registry),
+        )
+        .unwrap(),
+    );
+    let mut ctx = reconcilable_ai_ctx(&plugin, 120);
+    mark_federated(&mut ctx, "200", "100");
+
+    let provider_body = bytes::Bytes::from(openai_response(40, 60));
+    let mut status = 200;
+    let mut headers = json_headers();
+    let mut body = provider_body.clone();
+    let plugins: [Arc<dyn Plugin>; 1] = [plugin];
+    finalize_synthetic_response_for_test(&plugins, &mut ctx, &mut status, &mut headers, &mut body)
+        .await;
+
+    assert_eq!(status, 200);
+    assert_eq!(body, provider_body);
+    assert_eq!(
+        registry
+            .ai_rate_limit_local_accounting_tokens
+            .load(Ordering::Relaxed),
+        100,
+        "the finalizer must have reconciled the federated usage"
+    );
+    assert_eq!(
+        registry
+            .rate_limit_unavailable_denials
+            .load(Ordering::Relaxed),
+        0
+    );
+}
+
 #[tokio::test]
 async fn redis_unavailable_stream_reconcile_charges_local_window_and_finalizes_reservation() {
     let plugin = Arc::new(
@@ -7007,9 +7099,9 @@ async fn fail_closed_reconcile_refuses_uncharged_successful_response() {
     );
 }
 
-/// Federation/after-proxy reconciliation observes actual usage too (its provider
-/// response is delivered as a synthetic short-circuit), so it must fail closed
-/// on the same terms.
+/// Federation/after-proxy reconciliation observes actual usage too, so the hook
+/// refuses on the same terms. The proxy then keeps the provider response, see
+/// `delivered_federated_response_is_not_counted_as_a_refusal`.
 #[tokio::test]
 async fn fail_closed_reconcile_refuses_uncharged_federated_response() {
     let config = unreachable_redis_ai_config(None);

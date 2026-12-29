@@ -52,13 +52,13 @@ Invokes AWS Lambda, Azure Functions, or Google Cloud Functions as middleware in 
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `mode` | String | `"pre_proxy"` | `"pre_proxy"` or `"terminate"`. Unknown values rejected at plugin load. In `terminate` mode, native `application/grpc` requests use the [gRPC terminate response contract](#function-response-format-terminate-mode--native-grpc) (raw protobuf message bytes plus protocol-owned status/trailers). gRPC-Web terminate is rejected with 500; HTTP terminate behavior is unchanged |
+| `mode` | String | `"pre_proxy"` | `"pre_proxy"` or `"terminate"`. Unknown values rejected at plugin load. In `terminate` mode, native `application/grpc` requests use the [gRPC terminate response contract](#function-response-format-terminate-mode--native-grpc) (raw protobuf message bytes plus protocol-owned status/trailers). gRPC-Web terminate is refused with `grpc-status: 13`; HTTP terminate behavior is unchanged |
 | `forward_body` | bool | `false` | Include the lossless buffered request body for every method. UTF-8 bytes are an exact string with `body_encoding: "utf8"`; other bytes are base64 with `body_encoding: "base64"`. The active media type is carried separately as `body_content_type` |
 | `forward_headers` | String[] | `[]` | Header names to forward to the function (lowercased at config load). Each entry must be a non-empty RFC 9110 field-name token — an empty string or a name containing a space or another separator is rejected at plugin load. Read from the effective `before_proxy` header view, so a field line an earlier plugin removed — `authorization` under `strip_authorization_on_success`, or a gateway-owned `claim_headers` destination with no verified claim — is absent from the payload rather than re-read from the client's original request. `x-real-ip` is additionally dropped whenever the immediate socket peer is not in `FERRUM_TRUSTED_PROXIES`, matching the primary backend request — the payload's `client_ip` field already carries the gateway-resolved address. In `pre_proxy` mode a request that carries another spelling of a listed name (`x_tenant` for `x-tenant`), which a backend may read as the same header, is rejected before the call with code `ambiguous_header_spelling`, even with `on_error: continue`; list both spellings to forward both |
 | `forward_query_params` | bool | `false` | Include decoded query parameters after omitting credentials that an earlier auth plugin marked for backend stripping. Decodes the same canonical backend-visible query primary dispatch forwards (including any prior `request_transformer` ordered query mutation), through the shared canonicalizer OPA and `mesh_route_dispatch` use, so the payload is identical on HTTP/1.1, HTTP/2, and HTTP/3. Duplicate decoded names (including percent-encoded aliases and bare/valued pairs), literal `+` ambiguity, an unencoded `;`, malformed percent-encoding, non-UTF-8 decodings, and parameters lacking the original encoded representation fail closed before invocation — including before a pre-proxy function can approve the request |
 | `timeout_ms` | u64 | `5000` | Function invocation timeout in milliseconds, `1`-`900000` (15 minutes, the Lambda synchronous invocation maximum). A larger value is refused at admission rather than held as a per-request bound |
 | `max_response_body_bytes` | u64 | `10485760` | Max function response body size (10 MiB), `1`-`67108864` (64 MiB). The response is buffered whole, so this is the per-invocation retained-memory ceiling |
-| `on_error` | String | `"reject"` | `"reject"` returns error to client; `"continue"` skips and proxies normally. Unknown values rejected at plugin load |
+| `on_error` | String | `"reject"` | `"reject"` returns error to client; `"continue"` skips and proxies normally, except for the failures that are [always refused](#failure-responses-and-metadata). Unknown values rejected at plugin load |
 | `error_status_code` | u16 | `502` | Final HTTP error status when rejecting on error. Must be in range 400-599 |
 
 **Strict config validation:** the config must be an object, unknown fields are rejected, and explicit `null` is rejected for every property (omit an optional field instead; required fields must be non-null). Unknown `provider`, `mode`, `on_error`, `aws_credentials`, or `payload_format` values, non-string values for string fields, `timeout_ms` outside `1`-`900000`, `max_response_body_bytes` outside `1`-`67108864`, and `error_status_code` outside 400-599 are rejected. A repeated `forward_headers` name is forwarded once.
@@ -181,7 +181,7 @@ The function should return JSON with optional `headers` and `metadata` fields:
 
 The response body must be a JSON **object**. Invalid JSON, an empty body, or any non-object JSON value (`null`, a string, number, array, …) is treated as an invocation failure with the fixed `invalid_pre_proxy_response` error class and routed through `on_error` / `error_status_code` — it is never silently ignored. An empty object (`{}`) is valid and simply injects nothing.
 
-Headers are validated before injection; invalid, hop-by-hop/protocol-managed, and gateway-owned request headers are ignored. Gateway-owned names are the ones `request_transformer` refuses as write destinations: `Host` (use `preserve_host_header`), `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host`, the router's `x-path-param-*` captures, and the `x-consumer-*` / `X-Authenticated-Identity` assertions, compared ASCII case-insensitively with `_` equivalent to `-`. Metadata is stored under `serverless_function.<plugin-config-id>.metadata.<key>`, while invocation status and sanitized error class use the same instance namespace. Namespace segments percent-encode punctuation other than `-`/`_`. This keeps multiple instances independent and deterministic in transaction metadata.
+Headers are validated before injection; invalid, hop-by-hop/protocol-managed, and gateway-owned request headers are ignored. Gateway-owned names are the ones `request_transformer` refuses as write destinations: `Host` (use `preserve_host_header`), `X-Forwarded-For` / `X-Forwarded-Proto` / `X-Forwarded-Host`, the router's `x-path-param-*` captures, and the `x-consumer-*` / `X-Authenticated-Identity` assertions, compared ASCII case-insensitively with `_` equivalent to `-`. Metadata is stored under `serverless_function.<plugin-config-id>.metadata.<key>`, while invocation status and sanitized error class use the same instance namespace (see [Failure responses and metadata](#failure-responses-and-metadata)). Namespace segments percent-encode punctuation other than `-`/`_`. This keeps multiple instances independent and deterministic in transaction metadata.
 
 ## Function Response Format (terminate mode — native gRPC)
 
@@ -238,6 +238,54 @@ Protected query scalars also govern exact ASCII-case-insensitive URI scheme copi
 Leading and trailing slashes are part of each protected query scalar and are never trimmed. A slash-only scalar remains governed and therefore causes ambiguous URL-path surfaces to fail closed rather than becoming an empty, unprotected value. DNS-compatible scalars are also protected when copied as complete hostname-label sequences in a response URL authority, including the lowercase/IDNA-normalized form a URL parser sends to DNS; exact numeric port copies are protected as well, including explicit default ports that URL normalization omits. Longer label and substring lookalikes remain observable.
 
 If request deduplication acquired an idempotency key earlier in the chain, each deduplication instance independently stores the final terminal status/body plus a cache-safe subset of the settled headers, so one instance cannot consume another instance's completion ownership. Candidate admission and cache construction reject terminate-mode priority overrides that place the function at or before any applicable `request_deduplication` instance; identical retries therefore cannot reach the external side effect before ownership is acquired. A function payload-validation, unsupported-gRPC-Web terminate refusal, DNS denial, or denied literal-IP endpoint proven to occur before invocation releases every acquired local/Redis owner after the rejection is committed, allowing a corrected retry immediately; a real remote 502 is an application response, and other failures after invocation becomes possible retain the existing uncertain-side-effect protection. Replay is deliberately not a byte-for-byte copy of the first response headers: security sanitization removes session/credential fields such as `Set-Cookie`, `Authorization`, and `WWW-Authenticate`, per-request `Retry-After`, trace/correlation headers, and rate-limit counters before storage and again on replay. The stored body is already the finalized client representation, so a replay does not run ordinary presentation transforms a second time; response inspectors and final-body validators still evaluate it. If current inspection records a redaction decision, that policy's transform alone must rewrite the replay under the current policy or the replay fails closed with 502. Empty and HEAD terminal responses are still covered through the final committed-response hook even though there are no body bytes to inspect or transform. If the function may already have executed but `on_error: "continue"` falls through to a streamed backend response, each owning in-flight marker is retained until its TTL even after a clean stream completion because no replayable function response exists.
+
+## Failure responses and metadata
+
+A refused request gets the configured `error_status_code` and this JSON body, where `code` is the error class:
+
+```json
+{"error":"serverless function invocation failed","code":"invocation_failed"}
+```
+
+A `HEAD` request gets no body. A native gRPC client gets a trailers-only error instead, and a gRPC-Web client gets HTTP `200` and a trailer frame. In both, `grpc-status` derives from the HTTP status, `grpc-message` is the `error` text, and the class is not sent.
+
+Two transaction metadata keys describe the invocation. `<id>` is the plugin config id, percent-encoded as described [above](#function-response-format-pre_proxy-mode).
+
+| Key | Value |
+|---|---|
+| `serverless_function.<id>.status` | The HTTP status of the provider's response. Written once the response body was read. Absent when no response arrived, and for `lambda_service_error`, `lambda_function_error`, `response_body_read_failed`, and `response_body_too_large` |
+| `serverless_function.<id>.error_class` | The error class of a failure. Also written when `on_error: continue` lets the request go on, so it records that the function's decision was skipped |
+
+Log sinks show both keys, but their values are `[REDACTED]` until you add the exact key names to [`FERRUM_LOG_SAFE_METADATA_KEYS`](../log_schema.md#fail-closed-metadata-allowlist). A key that the deny rules there match, for example because the config id contains `secret`, stays redacted. Do not allowlist `serverless_function.*`: that also covers the metadata the function returns. Each failure also emits a sampled gateway warning with its `error_class` and the redacted destination, typically `serverless_function invocation failed` with an operator detail.
+
+| Error class | Cause | With `on_error: continue` |
+|---|---|---|
+| `ambiguous_query_encoding` | `forward_query_params`: the query contains a raw `+` or an unencoded `;` | Refused |
+| `invalid_query_encoding` | `forward_query_params`: malformed percent-encoding, or a name or value that is not UTF-8 | Refused |
+| `duplicate_query_parameter` | `forward_query_params`: a decoded parameter name occurs more than once | Refused |
+| `raw_query_unavailable` | `forward_query_params`: the original encoded query is not available | Refused |
+| `request_body_unavailable` | `forward_body`: no body was collected for a request that may carry one | Refused |
+| `encoded_request_body_unsupported` | `forward_body`: the request body has a non-identity `Content-Encoding` | Refused |
+| `ambiguous_header_spelling` | `pre_proxy`: the request carries another spelling of a `forward_headers` name | Refused |
+| `unsupported_grpc_payload_format` | Native gRPC terminate request with `payload_format: aws_api_gateway_v2` | Refused |
+| `ambient_credential_endpoint_refused` | The endpoint is outside the [ambient AWS credential scope](#ambient-aws-credential-scope). Always answered with `500`, not `error_status_code` | Refused |
+| `payload_serialization_failed` | The function payload could not be serialized | Continues |
+| `aws_credentials_unavailable` | `aws_credentials: default_chain` has no usable credential | Continues |
+| `request_signing_failed` | The Lambda invocation could not be signed | Continues |
+| `invocation_failed` | The call failed: DNS, connect, TLS, timeout, reset, or an egress-policy denial | Continues |
+| `lambda_service_error` | The Lambda Invoke API answered with a non-2xx status | Continues |
+| `lambda_function_error` | Lambda reported a function error (`X-Amz-Function-Error`) | Continues |
+| `response_body_read_failed` | The function response body could not be read | Continues |
+| `response_body_too_large` | The function response exceeds `max_response_body_bytes` | Continues; refused for native gRPC terminate |
+| `function_non_success_status` | `pre_proxy`: the function answered with a non-2xx status | Continues |
+| `invalid_pre_proxy_response` | `pre_proxy`: the function response is not a JSON object | Continues |
+| `invalid_function_status` | `terminate`: the function status is outside 200-599 | Continues |
+| `invalid_api_gateway_response` | `terminate` with `payload_format: aws_api_gateway_v2`: the result is not a valid proxy-integration response | Continues |
+| `invalid_grpc_terminate_status` | Native gRPC terminate: the function answered with a non-2xx status | Refused |
+| `invalid_grpc_terminate_response` | Native gRPC terminate: the response breaks the [response contract](#function-response-format-terminate-mode--native-grpc) | Refused |
+| `unsupported_grpc_terminate_encoding` | Native gRPC terminate: the response uses a streaming or compression field | Refused |
+
+A gRPC-Web request to a `terminate` instance is refused before the function is called. The client receives HTTP `200` with `grpc-status: 13` in the trailer frame. That refusal has no `code` and writes no `error_class`.
 
 ## Environment Variable Fallback
 

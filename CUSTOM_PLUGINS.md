@@ -444,6 +444,7 @@ Every plugin implements the `Plugin` trait from `src/plugins/mod.rs`. All method
 | `on_ws_frame(proxy_id, connection_id, direction, &message)` | WebSocket frame | Close* | Inspect/transform per-frame WebSocket traffic |
 | `on_ws_reassembly_frames(proxy_id, connection_id, direction, fragment_frames)` | WebSocket physical fragments | Close** | Charge/observe the wire frames a fragmented message consumed before it reassembled |
 | `prepare_ws_frame_delivery(&message)` / `emit_ws_frame_delivery(...)` | After successful WS sink accept | — | Delivery-accurate observation (final post-guard message); default no-op |
+| `on_ws_disconnect(&ws_disconnect_ctx)` | WebSocket session end | No | Session logging and cleanup of per-connection state. Called once per accepted upgrade that the plugin applies to, after both relay directions finish. Opt in with `requires_ws_disconnect_hooks()` and include `WebSocket` in `supported_protocols()`; without both the hook is never called. |
 
 \*`on_ws_frame` cannot return `PluginResult::Reject`. Instead, return `Some(Message::Close(...))` to close the connection in both directions. Return `None` for passthrough, or `Some(transformed_message)` to replace the frame. The first terminal Close from a priority-ordered admission/mutating hook is preserved: later mutating plugins are skipped for that frame (so they cannot charge budget or overwrite the Close), while observational hooks that return `true` from `observes_ws_frame_decisions()` still see the final Close. Delivery-accurate loggers should emit from `prepare_ws_frame_delivery` / `emit_ws_frame_delivery` (after the control-frame guard and successful sink accept), not from `on_ws_frame`, so cancelled/failed writes are not presented as delivered frames.
 
@@ -478,12 +479,15 @@ response body:
   terminal paths normally await every `log()` hook before the handler returns
   the response. Direct endpoint or filesystem I/O in the hook therefore adds
   latency, and multiple slow hooks add that latency serially. Buffered H1/H2
-  requests are the exception in two cases: an active absolute gRPC deadline, and
-  an authenticated request carrying an authorization-lifetime plan. In both,
-  Ferrum moves the owned terminal log state to a five-second detached cleanup
-  task — so a blocked sink can neither delay the terminal RPC response nor hold
-  the request task past the credential's expiry once the authoritative
-  authorization gate has already chosen the client-visible response. The hooks
+  requests are the exception in three cases: an active absolute gRPC deadline, an
+  authenticated request carrying an authorization-lifetime plan, and a direct
+  HTTP/2 passthrough upload that is still running when the response is ready. In
+  all three, Ferrum moves the owned terminal log state to a five-second detached
+  cleanup task — so a blocked sink can neither delay the terminal RPC response
+  nor hold the request task past the credential's expiry once the authoritative
+  authorization gate has already chosen the client-visible response. For the
+  upload, the task first waits for the final byte count, and the five seconds
+  start after that. The hooks
   still run sequentially, in the same order, over the single summary that
   describes that response.
 - Hyper-owned streamed H1/H2 and gRPC bodies return from the handler before the
@@ -514,6 +518,7 @@ must not claim lossless shutdown merely because it uses a background task.
 |--------|-------|-------------|-------------|
 | `on_stream_connect(&mut stream_ctx)` | Connection established | Yes | Auth, authz, throttling, rate limiting for stream proxies |
 | `on_stream_disconnect(&stream_summary)` | Connection closed | No | Logging, metrics for stream proxies |
+| `on_udp_datagram(&datagram_ctx)` | Each UDP datagram, in both directions | Drops only | Datagram rate limiting or payload inspection. Returns `UdpDatagramVerdict::Forward` or `UdpDatagramVerdict::Drop`, not `PluginResult`. Opt in with `requires_udp_datagram_hooks()`; without it the hook is never called. |
 
 For TCP+TLS proxies, `on_stream_connect` runs **after** the frontend TLS handshake, so client cert data is available in `StreamConnectionContext`.
 
@@ -559,6 +564,11 @@ For TCP+TLS proxies, `on_stream_connect` runs **after** the frontend TLS handsha
 | `fn requires_ws_frame_hooks(&self) -> bool` | `false` | Set to `true` if your plugin implements `on_ws_frame()` or `on_ws_reassembly_frames()`. Pre-computed per proxy for zero overhead when unused. |
 | `fn requires_websocket_framing(&self) -> bool` | `requires_ws_frame_hooks() \|\| websocket_size_limits().is_some()` | Declares that the plugin needs the parsed WebSocket relay (it inspects, counts, or bounds WebSocket messages). This is the capability config admission checks for `websocket_permessage_deflate: passthrough`: a proxy where any effective plugin returns `true` is refused, because a negotiated `permessage-deflate` session is relayed as compressed raw bytes the plugin could never see. Admission constructs custom plugins with their configured `config` and asks this method, so return `true` whenever that config can make the plugin look at message bodies; a constructor error also refuses passthrough. |
 | `fn observes_ws_frame_decisions(&self) -> bool` | `false` | Set to `true` for observe-only frame hooks. After an earlier admission plugin returns a terminal Close, the shared relay still invokes observational hooks with that Close while skipping later mutating plugins. The relay always ignores an observational hook's return value. |
+| `fn requires_ws_disconnect_hooks(&self) -> bool` | `false` | Set to `true` if your plugin implements `on_ws_disconnect()`. `supported_protocols()` must include `WebSocket`. |
+| `fn requires_udp_datagram_hooks(&self) -> bool` | `false` | Set to `true` if your plugin implements `on_udp_datagram()`. `supported_protocols()` must include `Udp`. |
+| `fn requires_stream_first_bytes(&self) -> bool` | `false` | Set to `true` if `on_stream_connect()` reads the opening client bytes of a plain or TLS-passthrough TCP connection from `StreamConnectionContext.first_bytes`. The gateway peeks at them without consuming them. `first_bytes` stays `None` when the client sends nothing in time, and always on a mesh inbound TCP route whose port is not TLS; `first_bytes_kind` tells plaintext from encrypted bytes. |
+| `fn requires_stream_first_bytes_decrypted(&self) -> bool` | `false` | The same for the decrypted bytes on a TCP listener that terminates TLS. The gateway waits for the client to send data before it runs `on_stream_connect()`, and kernel TLS is not used for the connection, so set it only when the plugin reads the bytes. |
+| `fn stream_first_bytes_min_len(&self) -> usize` | `0` | How many opening bytes the plugin needs before it can decide, at most 4096. The gateway tries to collect the largest value that any plugin on the proxy returns, but `first_bytes` can be shorter, so handle a short prefix. `0` accepts the first readable chunk. Used when `requires_stream_first_bytes()` is `true` for any plugin on the proxy. |
 | `fn warmup_hostnames(&self) -> Vec<String>` | `[]` | Hostnames your plugin connects to (for DNS pre-warming at startup). |
 | `fn tracked_keys_count(&self) -> Option<usize>` | `None` | Number of tracked rate-limit keys (for admin API diagnostics). |
 
@@ -627,6 +637,10 @@ use crate::consumer_index::ConsumerIndex;
 #[async_trait]
 impl Plugin for MyCustomAuth {
     fn name(&self) -> &str { "my_custom_auth" }
+
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
 
     fn is_auth_plugin(&self) -> bool { true }
 
@@ -704,6 +718,10 @@ If your plugin needs to inspect or transform the request body, use the body buff
 impl Plugin for MyBodyValidator {
     fn name(&self) -> &str { "my_body_validator" }
 
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     fn requires_request_body_buffering(&self) -> bool {
         true  // Tells the gateway to buffer the request body
     }
@@ -732,6 +750,10 @@ impl Plugin for MyBodyValidator {
 #[async_trait]
 impl Plugin for MyBodyTransformer {
     fn name(&self) -> &str { "my_body_transformer" }
+
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
 
     fn modifies_request_body(&self) -> bool {
         true  // Implies requires_request_body_buffering() = true
@@ -775,6 +797,10 @@ See the [response-body streaming guide](docs/response_body_streaming.md) for the
 #[async_trait]
 impl Plugin for MyJsonResponseInspector {
     fn name(&self) -> &str { "my_json_response_inspector" }
+
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
 
     fn requires_response_body_buffering(&self) -> bool {
         true
@@ -919,6 +945,10 @@ impl ResponseStreamInspector for SseInspector {
 impl Plugin for MySseInspector {
     fn name(&self) -> &str { "my_sse_inspector" }
 
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     fn requires_response_stream_hooks(&self) -> bool {
         true
     }
@@ -1010,13 +1040,17 @@ Stream plugins handle raw TCP and UDP proxy connections. They use `StreamConnect
 
 ```rust
 use crate::plugins::{
-    Plugin, PluginResult, StreamConnectionContext, StreamTransactionSummary,
-    ProxyProtocol, ALL_PROTOCOLS,
+    Plugin, PluginResult, ResponseBodyProduction, StreamConnectionContext,
+    StreamTransactionSummary, ProxyProtocol, ALL_PROTOCOLS,
 };
 
 #[async_trait]
 impl Plugin for MyStreamPlugin {
     fn name(&self) -> &str { "my_stream_plugin" }
+
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
 
     fn supported_protocols(&self) -> &'static [ProxyProtocol] {
         ALL_PROTOCOLS  // Must include Tcp and/or Udp
@@ -1112,6 +1146,10 @@ impl MyLogger {
 
 #[async_trait]
 impl Plugin for MyLogger {
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     async fn log(&self, summary: &TransactionSummary) {
         let json = match self.schema.as_ref().filter(|s| s.applies_to_http()) {
             Some(schema) => serde_json::to_string(&SchemaView { summary, schema }),
@@ -1278,7 +1316,8 @@ pub struct RequestContext {
     /// Authentication mechanism that succeeded (e.g., "jwt_auth", "key_auth").
     /// None when no auth plugin identified the client.
     pub auth_method: Option<&'static str>,
-    pub timestamp_received: DateTime<Utc>,
+    /// `ferrum_edge::time_compat::UtcTimestamp`; Ferrum Edge does not use chrono.
+    pub timestamp_received: UtcTimestamp,
     /// Extra metadata plugins can attach (inter-plugin communication).
     /// `ferrum_edge::plugins::MetadataMap`: a `HashMap<String, String>` with an
     /// `ahash` hasher; build one with `MetadataMap::default()`.
@@ -1583,7 +1622,19 @@ pub fn plugin_migrations() -> Vec<CustomPluginMigration> {
                     ON my_plugin_data (proxy_id)
             "#,
             sql_postgres: None,  // Use default SQL
-            sql_mysql: None,     // Use default SQL
+            // MySQL: VARCHAR for key and index columns, and an index pair that
+            // a retry can run again
+            sql_mysql: Some(r#"
+                CREATE TABLE IF NOT EXISTS my_plugin_data (
+                    id VARCHAR(255) PRIMARY KEY,
+                    proxy_id VARCHAR(255) NOT NULL,
+                    value TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                DROP INDEX idx_my_plugin_data_proxy ON my_plugin_data;
+                CREATE INDEX idx_my_plugin_data_proxy
+                    ON my_plugin_data (proxy_id)
+            "#),
         },
         CustomPluginMigration {
             version: 2,
@@ -1604,13 +1655,19 @@ pub fn plugin_migrations() -> Vec<CustomPluginMigration> {
 | `version` | `i64` | Migration version number, scoped per plugin. Must be in `1..=2147483647`, unique, and monotonically increasing. |
 | `name` | `&'static str` | Human-readable name (e.g., `"create_audit_log"`). |
 | `checksum` | `&'static str` | Unique checksum for tamper detection. Convention: `v{N}_{name}_{short_hash}`. |
-| `sql` | `&'static str` | Default SQL for all databases. Must be SQLite/PostgreSQL/MySQL compatible when no overrides are set. |
+| `sql` | `&'static str` | Default SQL for all databases. Must be SQLite/PostgreSQL/MySQL compatible when no overrides are set. Ferrum sends it unchanged. |
 | `sql_postgres` | `Option<&'static str>` | PostgreSQL-specific override. Use when you need `JSONB`, `TIMESTAMPTZ`, `SERIAL`, etc. |
-| `sql_mysql` | `Option<&'static str>` | MySQL-specific override. Use when you need `AUTO_INCREMENT`, `JSON`, `DATETIME(3)`, etc. |
+| `sql_mysql` | `Option<&'static str>` | MySQL-specific override. Needed for a key or index on a `TEXT` column and for `CREATE INDEX IF NOT EXISTS` (see below). Also use it for `AUTO_INCREMENT`, `JSON`, `DATETIME(3)`, etc. |
 
 ### Database-Specific SQL
 
-Most simple table definitions work across all three databases. Use overrides when you need vendor-specific features:
+SQLite and PostgreSQL accept the same simple table and index definitions. MySQL often needs an override:
+
+- A `TEXT` column cannot be a key or an index column without a prefix length. Use `VARCHAR(n)`.
+- There is no `CREATE INDEX IF NOT EXISTS`. Pair `DROP INDEX name ON table` with a plain `CREATE INDEX`, so that a retry can run both again. The runner tolerates the error for a missing index on the drop.
+- Some names, such as `key`, are reserved words and need backticks.
+
+Also use overrides when you need vendor-specific features:
 
 ```rust
 CustomPluginMigration {
@@ -1670,7 +1727,15 @@ CustomPluginMigration {
         CREATE INDEX IF NOT EXISTS idx_my_cache_expires ON my_cache (expires_at)
     "#,
     sql_postgres: None,
-    sql_mysql: None,
+    sql_mysql: Some(r#"
+        CREATE TABLE IF NOT EXISTS my_cache (
+            `key` VARCHAR(255) PRIMARY KEY,
+            value TEXT NOT NULL,
+            expires_at VARCHAR(64) NOT NULL
+        );
+        DROP INDEX idx_my_cache_expires ON my_cache;
+        CREATE INDEX idx_my_cache_expires ON my_cache (expires_at)
+    "#),
 }
 ```
 
@@ -1864,6 +1929,9 @@ Use the gateway's test infrastructure in `tests/` to create end-to-end tests wit
 - [ ] Streaming response plugins declare `requires_response_stream_hooks()` and return a bounded, state-owning `ResponseStreamInspector`
 - [ ] A plugin that relabels response `Content-Type` declares `may_modify_response_content_type()` with the same conditions as `after_proxy()`
 - [ ] `requires_ws_frame_hooks()` returns `true` if it implements `on_ws_frame()` or `on_ws_reassembly_frames()`
+- [ ] `requires_ws_disconnect_hooks()` returns `true` if it implements `on_ws_disconnect()`
+- [ ] `requires_udp_datagram_hooks()` returns `true` if it implements `on_udp_datagram()`
+- [ ] `requires_stream_first_bytes()` or `requires_stream_first_bytes_decrypted()` returns `true` if `on_stream_connect()` reads `first_bytes`
 - [ ] Any plugin that inspects, counts, or bounds WebSocket messages reports `requires_websocket_framing() == true` (the default derives it from the two WebSocket capabilities above), so `websocket_permessage_deflate: passthrough` is refused on its proxies
 - [ ] Per-frame budget plugins implement `on_ws_reassembly_frames()` too, or a peer can fragment-flood past them
 - [ ] Mutating `on_ws_frame` hooks treat an inbound `Message::Close` as already-final (no budget charge / no replacement) unless they intentionally observe-only via `observes_ws_frame_decisions()`

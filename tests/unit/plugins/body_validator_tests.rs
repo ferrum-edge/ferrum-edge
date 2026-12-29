@@ -1747,6 +1747,26 @@ async fn test_json_schema_format_uuid_valid() {
     assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
 }
 
+/// `uuid` joined the format vocabulary in Draft 2019-09, so `draft7` treats it
+/// as an unknown, advisory name. Pinned because the plugin reference says so.
+#[tokio::test]
+async fn test_json_schema_format_uuid_is_checked_only_under_draft_2020_12() {
+    for (draft, expected) in [("draft2020-12", Some(400)), ("draft7", None)] {
+        let plugin = BodyValidator::new(&serde_json::json!({
+            "json_schema_draft": draft,
+            "json_schema": {"type": "string", "format": "uuid"}
+        }))
+        .unwrap();
+        let mut ctx = make_json_ctx(r#""not-a-uuid""#);
+        let mut headers = make_json_headers();
+        let result = plugin.before_proxy(&mut ctx, &mut headers).await;
+        match expected {
+            Some(status) => assert_reject(result, Some(status)),
+            None => assert_continue(result),
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_json_schema_format_datetime_valid() {
     let plugin = json_schema_plugin(serde_json::json!({"type": "string", "format": "date-time"}));

@@ -942,10 +942,10 @@ protected completion, its barrier inherits the completion's original insertion
 time and retention rather than starting a fresh `inflight_ttl_seconds` lease.
 Redis publication remains compare-and-set fenced, and a stale hook cannot clear
 either the barrier or a successor owner. Per-key barriers are hard-capped at
-`max_entries`; overflow is collapsed into one fixed process-global deadline
-that returns 503 for applicable idempotency-key requests until the longest
-displaced completion deadline, rather than allocating unbounded key state or
-failing open.
+`max_entries`; overflow is collapsed into one fixed deadline for that policy
+that returns 503 for applicable idempotency-key requests, replays included,
+until the longest displaced completion deadline, rather than allocating
+unbounded key state or failing open.
 
 These markers are internal (`ferrum:`-prefixed) and cannot be set from public
 request metadata or from a backend response header. A new plugin that spends
@@ -1105,15 +1105,16 @@ CUSTOM check's `headersToDownstreamOnAllow` result, and `rate_limiting` uses it
 to publish the charged handshake's `x-ratelimit-*` headers (under
 `expose_headers`) and strip `x-ratelimit-identity`.
 
-Plugins that opt into `on_ws_disconnect` receive exactly one terminal callback
-after both relay directions finish, including clean closes, typed errors, drain
-timeouts, and upgrades that never establish frame flow. The disconnect-plugin
-list is cloned from the same request-generation snapshot that accepted the
-upgrade, so a configuration reload cannot mix plugin generations within a live
-session. `transaction_debugger` emits the ordinary HTTP handshake terminal
-diagnostic plus one WebSocket terminal diagnostic. Both expose the same
-selected `request_id` / `trace_id` correlation metadata when present, after
-central sensitivity classification; neither dumps raw metadata.
+WebSocket plugins that opt into `on_ws_disconnect` by returning `true` from
+`requires_ws_disconnect_hooks()` receive exactly one terminal callback for each
+session they apply to, after both relay directions finish, including clean
+closes, typed errors, drain timeouts, and upgrades that never establish frame
+flow. The disconnect-plugin list is cloned from the same request-generation
+snapshot that accepted the upgrade, so a configuration reload cannot mix plugin
+generations within a live session. `transaction_debugger` emits the ordinary
+HTTP handshake terminal diagnostic plus one WebSocket terminal diagnostic. Both
+expose the same selected `request_id` / `trace_id` correlation metadata when
+present, after central sensitivity classification; neither dumps raw metadata.
 
 The `on_ws_frame` phase fires for every complete **Text**, **Binary**, **Ping**,
 and **Pong** message yielded by tungstenite in both directions. Text/Binary
@@ -2217,6 +2218,11 @@ impl Plugin for MyPlugin {
         ALL_PROTOCOLS  // Example: this plugin works with all protocols
     }
 
+    // Required for a custom plugin that never replaces a response body
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
+    }
+
     // If your plugin makes outbound HTTP calls to a configured endpoint,
     // override warmup_hostnames() so the endpoint is pre-resolved at startup
     // via the gateway's shared DNS cache:
@@ -2225,6 +2231,8 @@ impl Plugin for MyPlugin {
     }
 }
 ```
+
+A custom plugin that never replaces a response body must also return `ResponseBodyProduction::Never` from `response_body_production()`. Without it, the gateway refuses ordinary buffered responses on the route. See [Streaming-safe response plugins](../CUSTOM_PLUGINS.md#streaming-safe-response-plugins).
 
 ### Response Body Buffering
 
@@ -2246,6 +2254,11 @@ impl Plugin for MyBodyPlugin {
         ctx.method == "POST"
             && ctx.headers.get("content-type")
                 .is_some_and(|ct| ct.to_ascii_lowercase().contains("json"))
+    }
+
+    // Inspection only: this plugin never replaces the body
+    fn response_body_production(&self) -> ResponseBodyProduction {
+        ResponseBodyProduction::Never
     }
 }
 ```

@@ -947,8 +947,10 @@ impl Plugin for GrpcMethodRouter {
                     // advertising a budget this gateway is not enforcing; the
                     // gRPC status derives from the HTTP status, so this maps to
                     // UNAVAILABLE rather than RESOURCE_EXHAUSTED. The shared
-                    // backend owns the once-per-outage warning.
+                    // backend owns the once-per-outage warning; the counter is
+                    // the per-request signal.
                     if outcome.enforcement_unavailable {
+                        self.metrics.record_rate_limit_enforcement_unavailable();
                         return PluginResult::Reject {
                             status_code: ENFORCEMENT_UNAVAILABLE_STATUS,
                             body: grpc_json_error_body(ENFORCEMENT_UNAVAILABLE_MESSAGE.to_string()),
