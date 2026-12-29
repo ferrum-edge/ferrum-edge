@@ -113,14 +113,15 @@ hyper 1.11.0 made writes wait for h2 capacity too
 ([hyperium/hyper#4102](https://github.com/hyperium/hyper/pull/4102)): the send
 task keeps a write it cannot hand over in a `buffered` field and stops reading
 the channel. This patch's task already did that for its flush barrier, so the
-port drops upstream's field and keeps the patch's `pending_chunk`, which holds
-one item, data or barrier, in channel order.
+port drops upstream's field and keeps the patch's `pending_chunk` and
+`pending_flush`. Between them they hold at most one item, data or barrier, in
+channel order.
 
 A reset discards data that was written but not yet handed to h2; RST_STREAM
 discards it on the wire anyway.
 
-Hot path cost of the reset: one extra poll of a
-`futures_channel::oneshot::Receiver` per wake of the send task (an atomic
+Hot path cost of the reset: at most one extra poll of a
+`futures_channel::oneshot::Receiver` per pass of the send task's loop (an atomic
 check), and one more allocation per upgrade for the oneshot. It changes nothing
 for a stream that is never reset. The barrier and the progress counter add one
 shared allocation per upgrade, a few atomic updates per chunk, and a oneshot for
@@ -153,6 +154,13 @@ the clean `END_STREAM` it had before.
 A failure after the byte-stream relay has already half-closed the stream
 toward the client (the backend sent FIN first) cannot be signalled: the send
 side has finished, so `reset_with_connect_error` returns `false`.
+
+ServiceWaypoint L7 termination (`src/proxy/service_waypoint_l7_proxy.rs`) uses
+all three capabilities. `TunnelIo` sends a requested reset when it is dropped,
+and uses the flush barrier and `send_progress()` to know when h2 has framed its
+output.
+`ClientWriteStallIo` (`src/proxy/client_write_stall.rs`) uses `send_progress()`
+to refresh the client write-stall deadline on partial progress.
 
 ## Regression coverage
 
