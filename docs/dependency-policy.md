@@ -86,8 +86,8 @@ sits on the same 0.x line the SDK crates (`aws-config`,
 `aws-sdk-ssooidc`) require. A requirement on a newer line, such as the
 Dependabot-only bump in #6750, resolves a second copy and constrains nothing
 (issue #6755). Move the requirement together with the SDK crates and their
-`Cargo.toml` floors (`aws-config` 1.12, `aws-sdk-secretsmanager` 1.120 for
-the 0.63 line).
+`Cargo.toml` floors (`aws-config` 1.13, `aws-sdk-secretsmanager` 1.121 for
+the 0.65 line).
 
 Some optional GCP crates also have exact `=` constraints in `Cargo.toml`. Those constraints selected a published,
 compatible dependency generation for the fixes above; they are not a promise to
@@ -110,11 +110,9 @@ stay on those releases. To lift them:
    consume Ferrum's production dependency path; do not hand-edit lockfile
    package entries or checksums. The AWS SDK and Smithy runtime crates are
    not held back: since issue #6755 the root lockfile carries the Rust 1.94.1
-   compiler generation (`aws-config` 1.12, `aws-sdk-secretsmanager` 1.120,
-   `aws-smithy-json` 0.63, `aws-smithy-runtime` 1.16.0). `aws-smithy-runtime`
-   is held at 1.16.0 with `cargo update --precise` only because 1.16.1 moves to
-   `aws-smithy-schema` 1.0 while the SDK crates still require 0.2, which would
-   resolve two schema copies; let it move once the SDK crates do. No CI job
+   compiler generation. Update them together, and check that the lockfile still
+   resolves one `aws-smithy-schema` copy: a Smithy runtime crate that moves to a
+   new schema line before the SDK crates do would add a second one. No CI job
    enforces an MSRV; CI builds on stable.
 4. If a newer advisory fixes one of these packages, update the corresponding
    floor in the checker and this table together. The required dependency audit
@@ -372,7 +370,7 @@ finished, and RUSTSEC-2026-0440 on 2026-12-28.
 | RUSTSEC-2024-0436 | `paste` 1.0.15 (unmaintained) | **Re-affirmed** 2026-11-27, until 2027-03-31 | Proc-macro only; no runtime surface. RustSec still lists `patched = []`. `tikv-jemalloc-ctl` still depends on `paste ^1` in its latest release, 0.7.0; upstream removed it on its main branch (tikv/jemallocator#189, merged 2026-09-25) but had not released that as of 2026-11-27. The test matrix macro (`tests/scaffolding/matrix.rs`) also uses it as a dev-dependency. Present in the root, `fuzz/` and `tests/performance/mesh/` lockfiles. Retire when a `tikv-jemalloc-ctl` release drops it and the test matrix moves to a maintained alternative. |
 | RUSTSEC-2024-0449 | `unsafe-libyaml` 0.2.11 (unmaintained) | **Added** 2026-10-12, **re-affirmed** 2026-11-27, until 2027-03-31 | Informational, not a known vulnerability: the repository was archived on 2024-03-25, RustSec lists `patched = []`, and 0.2.11 is the last release. Reached via `serde_yaml` 0.9.34+deprecated (file-mode and mesh file config loaders, config migration, API-spec YAML export) and via the direct pin that drives the libyaml event parser in `src/admin/api_specs/bounded_yaml.rs` and `src/config/yaml_alias_budget.rs` to bound alias expansion (#3307, PR #3843). Present in the root, `fuzz/` and `tests/performance/mesh/` lockfiles, not in `ebpf/`. On 2026-11-27 `unsafe-libyaml` 0.2.11 and `serde_yaml` 0.9.34+deprecated were still the latest releases and RustSec still listed `patched = []`. Inputs are operator-controlled (config files, the Kubernetes MeshConfig ConfigMap) or authenticated Admin API spec bodies parsed under size, node, depth, alias, and work budgets. The one network path is off by default: opt-in external `$ref` resolution (`src/admin/api_specs/external_refs.rs`) passes documents fetched from other origins to the same bounded parser. It requires both `FERRUM_ADMIN_SPEC_EXTERNAL_REFS_ENABLED` and the per-spec `x-ferrum-external-refs` extension, fetches only `FERRUM_ADMIN_SPEC_EXTERNAL_REFS_ALLOWED_ORIGINS` HTTPS origins (cleartext HTTP only for origins listed in `FERRUM_ADMIN_SPEC_EXTERNAL_REFS_ALLOW_HTTP_ORIGINS`), screens resolved addresses for SSRF, and caps document count, per-document and aggregate bytes, refs, redirects, nesting, and timeouts. Forks such as `serde_yaml_ng` still depend on `unsafe-libyaml`, so retire by migrating `serde_yaml` and both event parsers to a safe-Rust YAML parser (`saphyr` / `serde-saphyr`). |
 | RUSTSEC-2026-0440 | `astral-tokio-tar` 0.6.2 (unmaintained) | **Retired** (2026-12-28) | Its only parent was `testcontainers`, a dev-dependency of the `secrets_functional` and `service_integration` test targets. `testcontainers` 0.29 replaced it with `tar` (testcontainers/testcontainers-rs#1006), and `Cargo.toml` now requires `0.29.2`, so the crate is in no lockfile. It was never in the shipped binary or images. |
-| RUSTSEC-2026-0118, RUSTSEC-2026-0119 | `hickory-proto` 0.25.2 | **Retired** | Only `mongodb` < 3.7 pulled hickory 0.25. `mongodb` 3.7.0 moved to hickory 0.26. `Cargo.toml` now requires `3.9.1` (the lockfile resolves 3.9.1, also the fix for CVE-2026-88024), so the hickory 0.25 line cannot return. |
+| RUSTSEC-2026-0118, RUSTSEC-2026-0119 | `hickory-proto` 0.25.2 | **Retired** | Only `mongodb` < 3.7 pulled hickory 0.25. `mongodb` 3.7.0 moved to hickory 0.26. `Cargo.toml` now requires `3.9.1` or later (3.9.1 is also the fix for CVE-2026-88024), so the hickory 0.25 line cannot return. |
 | RUSTSEC-2026-0098, RUSTSEC-2026-0099, RUSTSEC-2026-0104 | `rustls-webpki` 0.101.7 | **Retired** | Came only from rustls 0.21 in the AWS SDK's legacy `rustls` connector (`aws-smithy-runtime/tls-rustls`). `aws-sdk-secretsmanager` is now built with `default-features = false` and `default-https-client` + `rt-tokio`, the hyper 1.x / rustls 0.23 client that `aws_config::load_defaults` already selected. |
 | RUSTSEC-2026-0258 | `h2` 0.3.27 | **Retired** | Same legacy AWS connector (hyper 0.14). The gateway's own h2 0.4.x stays on the patched release. |
 | RUSTSEC-2025-0134 | `rustls-pemfile` 2.2.0 (unmaintained) | **Retired** | PEM parsing uses the `rustls-pki-types` `PemObject` API (`CertificateDer::pem_slice_iter`, `PrivateKeyDer::from_pem_slice`, `CertificateRevocationListDer::pem_slice_iter`), the code `rustls-pemfile` 2.2 already wrapped. `crate::tls::first_pem_private_key` keeps the old `Result<Option<_>>` contract where callers distinguish "no key" from "malformed". The standalone `tests/performance/**` harnesses were migrated the same way and their lockfiles refreshed. |
