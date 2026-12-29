@@ -545,8 +545,8 @@ See [`comparison/README.md`](comparison/README.md) and [`comparison/run_comparis
 | Issue | Solution |
 |---|---|
 | `FERRUM_MODE is not set` | Set `FERRUM_MODE` (or pass `--mode`). File mode is inferred only when a spec path is available; see [docs/cli.md](docs/cli.md) |
-| `duplicate listen_path(s) found` | Ensure all proxy `listen_path` values are unique |
-| `Database connection failed` | Verify `FERRUM_DB_TYPE` and `FERRUM_DB_URL` |
+| `route conflict(s) found` | Give proxies whose `hosts` overlap (or are empty) different `listen_path` values, and do not let host-only proxies share a host. The log lines above the summary name each conflict; see [docs/routing.md](docs/routing.md) |
+| Startup fails with a database error | Verify `FERRUM_DB_TYPE` and `FERRUM_DB_URL` |
 | `401 on Admin API` | Check JWT is signed with `FERRUM_ADMIN_JWT_SECRET` |
 | `404 on proxy request` | Verify request path matches a configured `listen_path` |
 | `502 Bad Gateway` | Backend unreachable or returned an invalid response — check `X-Gateway-Error` header for details |
