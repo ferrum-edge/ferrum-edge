@@ -85,7 +85,7 @@ config:
 | `discovery.on_schema_change` | enum | `hide_until_configured` | Aggregate-router only. Same value set. |
 | `sessions.downstream_session_header` | string | `mcp-session-id` | Valid HTTP header name; protocol-managed hop-by-hop / framing names and names in the gateway-owned `x-consumer-*` namespace are rejected. |
 | `sessions.upstream_session_header` | string | `mcp-session-id` | Valid HTTP header name; names in the gateway-owned `x-consumer-*` namespace are rejected. |
-| `sessions.initialize_upstreams` | enum | `lazy` | `lazy` or `passthrough`. Upstream sessions are initialized lazily because MCP `initialize` requires a downstream client session. |
+| `sessions.initialize_upstreams` | enum | `lazy` | `lazy` or `passthrough`. With `lazy`, the gateway initializes an upstream session on first use, because MCP `initialize` requires a downstream client session. With `passthrough`, it never sends `initialize` or `notifications/initialized` to the upstream, and its list requests and routed calls carry no session header. Use `passthrough` only for stateless MCP servers: a server that requires a session refuses such requests, so its discovery fails. With either value the gateway answers the client's own `initialize` itself. No effect in `transparent_proxy`, which forwards `initialize` unchanged. |
 | `sessions.session_ttl_seconds` | uint | `3600` | Must be greater than 0. |
 | `sessions.max_sessions` | uint | `16384` | Must be greater than 0. |
 | `sessions.max_sessions_per_principal` | uint | `128` (capped to `max_sessions`) | Must be from 1 through `sessions.max_sessions`; at this cap, the principal's own oldest session is evicted. |
@@ -134,7 +134,7 @@ config:
 | `servers.<id>.expose_tools` | bool | `true` | Aggregate mode needs at least one enabled server exposing at least one family. |
 | `servers.<id>.expose_resources` | bool | `false` | |
 | `servers.<id>.expose_prompts` | bool | `false` | |
-| `servers.<id>.initialize_strategy` | enum | inherits `sessions.initialize_upstreams` | `lazy` or `passthrough`. |
+| `servers.<id>.initialize_strategy` | enum | inherits `sessions.initialize_upstreams` | `lazy` or `passthrough`, with the meaning given for `sessions.initialize_upstreams`. Set `passthrough` for a stateless upstream: the gateway never initializes it and sends it no session header. |
 | `servers.<id>.headers` | map | `{}` | Upstream request headers (at most 32) for this MCP server: sent on every gateway-originated request and installed on routed calls. A value may be a whole `${FERRUM_PLUGIN_SECRET_<NAME>}` reference. Not accepted on an `openapi` server. See *Upstream authentication and client credentials*. |
 | `servers.<id>.forward_client_credentials` | bool | `false` | Aggregate-router only (rejected in `transparent_proxy`); not accepted on an `openapi` server. Opts this server in to receiving the client's `Authorization` / `Proxy-Authorization` / `Cookie` and route credential headers on routed calls. |
 

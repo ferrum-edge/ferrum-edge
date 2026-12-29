@@ -43065,6 +43065,14 @@ components:
               type: [string, "null"]
               enum: [lazy, passthrough, null]
               default: lazy
+              description: >-
+                With lazy, the gateway initializes an upstream session on first
+                use. With passthrough, it never sends initialize or
+                notifications/initialized to the upstream, and its list requests
+                and routed calls carry no session header; use passthrough only
+                for stateless MCP servers. With either value the gateway answers
+                the client's own initialize itself. No effect in
+                transparent_proxy, which forwards initialize unchanged.
             session_ttl_seconds:
               type: [integer, "null"]
               format: uint64
@@ -43322,7 +43330,7 @@ components:
               initialize_strategy:
                 type: [string, "null"]
                 enum: [lazy, passthrough, null]
-                description: Overrides sessions.initialize_upstreams for this server.
+                description: Overrides sessions.initialize_upstreams for this server. Set passthrough for a stateless upstream, which the gateway then never initializes and sends no session header.
               headers:
                 type: [object, "null"]
                 maxProperties: 32
