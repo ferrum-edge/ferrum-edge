@@ -245,7 +245,7 @@ Preserve phase order and protocol matrix from `src/plugins/mod.rs` and `docs/plu
     refresh and the egress baggage strip, on the H1/H2 ladder
     (`src/proxy/mod.rs`) and the native H3 ladder (`src/http3/server.rs`). Gated
     on `PluginCapabilities::ENFORCES_FINAL_BACKEND_HEADER_POLICY`. Implementations
-    must be idempotent and must never log header values. Declarers: an enabled
+    must be idempotent and must never log header values. Declarers, when enabled:
     `ai_stream_router`, `ai_federation` with `streaming.enabled`, and
     `mcp_gateway` in `aggregate_router` mode. For `ai_stream_router`, priority
     2984 does not order it after `request_transformer`
@@ -305,8 +305,8 @@ Preserve phase order and protocol matrix from `src/plugins/mod.rs` and `docs/plu
     `run_final_request_body_hooks_with_provenance` immediately before `on_final_request_body` on
     every dispatch ladder (`GHSA-3973-47g5-4mcx`). A plugin claims a request with
     `enforces_final_request_body_policy` (`waf`, `body_validator`, `graphql`,
-    `ai_prompt_shield` unless `action: warn`, deny-policy `a2a_gateway`
-    configurations, `mcp_gateway` for requests it routed in `aggregate_router`
+    `ai_prompt_shield` unless `action: warn`, `a2a_gateway` with a deny or
+    grant policy, `mcp_gateway` for requests it routed in `aggregate_router`
     mode, `preserve_tag`-configured
     `ai_prompt_compressor` instances on candidate JSON `POST`s,
     `ai_transcript_audit` under a fail-closed `on_sink_error` /
