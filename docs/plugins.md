@@ -871,7 +871,7 @@ Records are flushed when `max_batch_lines` transaction records are queued **or**
 | `{prefix}.request.client_disconnect` | Counter | Emitted only when the terminal HTTP summary records `client_disconnected: true` |
 | `{prefix}.request.body_incomplete` | Counter | Emitted when terminal body delivery did not complete (`body_outcome:incomplete`) |
 
-Tags: `method`, `status`, `status_class`, `grpc_status` (gRPC only), `proxy`, `body_outcome`, `body_error`, `namespace` (plus any `global_tags`). `method` is one of `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`, or `PATCH`; every other method is sent as `method:other`, which keeps request-controlled tag cardinality bounded.
+Tags: `method`, `status`, `status_class`, `grpc_status` (gRPC only), `proxy`, `body_outcome`, `body_error`, `namespace` (plus any `global_tags`). `method` (the default key, which a schema can rename or omit) is one of `GET`, `HEAD`, `POST`, `PUT`, `DELETE`, `CONNECT`, `OPTIONS`, `TRACE`, or `PATCH`; every other method is sent as `other`, which keeps request-controlled tag cardinality bounded.
 
 **`grpc_status` composition.** Native gRPC RPCs normally complete with HTTP `200` and carry the application outcome in trailers. StatsD keeps HTTP `status` / `status_class` as the transport dimension and adds a separate bounded `grpc_status` tag (and matching `request.grpc_status.{code}` counter) from the authoritative terminal summary value:
 
@@ -950,7 +950,7 @@ config:
 
 #### DogStatsD / Datadog Integration
 
-The `global_tags` config maps directly to DogStatsD tag format (`|#key:value,key:value`). Per-request tags (method, status, proxy, body outcome) and the authoritative `namespace` tag are always included. To route metrics to Datadog:
+The `global_tags` config maps directly to DogStatsD tag format (`|#key:value,key:value`). The authoritative `namespace` tag is always included, and so are the per-request tags (method, status, proxy, body outcome) unless a schema omits them. To route metrics to Datadog:
 
 1. Point `host` at your Datadog Agent or DogStatsD server
 2. Set `global_tags` with environment and service metadata (not reserved keys)
