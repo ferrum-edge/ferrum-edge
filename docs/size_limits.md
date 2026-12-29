@@ -125,6 +125,22 @@ Ordinary plain-HTTPS traffic prefers the multiplexed direct HTTP/2 pool whenever
 
 Backend TLS SNI overrides use the same in-path enforcement. Combinations direct-H2 cannot serve (retry body replay, request-body-buffering plugins, `pool_enable_http2: false`) fall through to the reqwest HTTP/1.1 SNI dial when an SNI override is present; they are **admitted**, not rejected at config admission. A dial that genuinely cannot be constructed still fails closed at runtime with a `502` — see [DestinationRule TLS SNI](mesh.md).
 
+## Backend Response Headers
+
+The headers a backend returns have their own limits, which depend on the backend transport. A response head above the limit fails the request. `FERRUM_MAX_HEADER_SIZE_BYTES` changes only the rows that name it.
+
+| Backend transport | Limit on the response headers |
+|-------------------|-------------------------------|
+| HTTP/1.1 (direct pool, reqwest pool, Unix socket, inside an Ambient HBONE tunnel) | 408 KiB for the whole response head and 100 header fields. No setting |
+| WebSocket upgrade over HTTP/1.1 | 64 KiB for the upgrade response and 124 header fields. No setting |
+| HTTP/2 through the reqwest pool | `FERRUM_MAX_HEADER_SIZE_BYTES`, at least 16 KiB |
+| HTTP/2 through the direct pool, the gRPC pool, or the Sidecar mesh-mTLS pool | 16 KiB. No setting |
+| h2c over a Unix socket | 16 KiB. No setting |
+| HTTP/3 | Derived from `FERRUM_MAX_HEADER_SIZE_BYTES`; see [HTTP/3 header size limits](http3.md#header-size-limits) |
+| Answer to an Ambient HBONE `CONNECT` | `FERRUM_MAX_HEADER_SIZE_BYTES`, at least 16 KiB |
+
+The HTTP/2 limits apply to the decoded header list, which counts 32 bytes for each field on top of its name and value.
+
 ## HTTP/3 (QUIC) Enforcement
 
 The same size-limit knobs apply to HTTP/3, but client-visible outcomes are **not** identical on every path:
