@@ -430,7 +430,7 @@ ferrum-edge health [OPTIONS]
 | `--port <PORT>` | `-p` | Admin API port (defaults to `FERRUM_ADMIN_HTTP_PORT` / 9000, or `FERRUM_ADMIN_HTTPS_PORT` / 9443 when TLS is used) |
 | `--host <HOST>` | | Admin API host (default: effective `FERRUM_ADMIN_BIND_ADDRESS`) |
 | `--tls` | | Connect via HTTPS instead of HTTP |
-| `--tls-no-verify` | | Skip TLS certificate verification (for self-signed certs / testing) |
+| `--tls-no-verify` | | Skip TLS certificate verification (for self-signed or private-CA certs / testing) |
 | `--live` | | Probe liveness (`GET /live`) instead of readiness (`GET /health`) |
 
 ### Auto-Detection
@@ -466,8 +466,10 @@ ferrum-edge health -p 9001
 # TLS-only admin API (explicit)
 ferrum-edge health --tls
 
-# Self-signed or private-CA Admin HTTPS is not trusted by default — add
-# --tls-no-verify for lab use only, or trust the CA in your probe environment.
+# health verifies Admin HTTPS against its built-in public roots only. It has no
+# CA option and reads neither the system trust store nor
+# FERRUM_TLS_CA_BUNDLE_PATH, so a self-signed or private-CA certificate needs
+# --tls-no-verify. The probe then does not authenticate the endpoint.
 ferrum-edge health --tls --tls-no-verify
 
 # Auto-detected TLS when FERRUM_ADMIN_HTTP_PORT=0
