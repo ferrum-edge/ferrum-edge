@@ -12,11 +12,23 @@ invalid CP settings so an unusable control-plane pod is not rendered.
 {{- printf "%s:%s" .Values.image.repository (include "ferrum-mesh.imageTag" .) -}}
 {{- end -}}
 
+{{/* A tag value may pin a digest ("<tag>@sha256:<digest>"). The digest names one
+     image, so the variant selectors below compare only the part before "@",
+     return a matching pin unchanged, and refuse any other pin: a suffix would
+     land on the digest, and another variant has another digest.
+     Input: dict "tag" <value> "variant" <required suffix>. */}}
+{{- define "ferrum-mesh.refuseOtherVariantPin" -}}
+{{- if contains "@" .tag -}}
+{{- fail (printf "image tag %q pins a digest, but this workload needs the %s image variant and the chart cannot derive its digest. Pin that variant as <tag>%s@sha256:<digest> in image.tag, in nodeAgent.image.tag for the node agent only, or as the full image reference in injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE for the injected sidecar only" .tag .variant .variant) -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Promote only a tag, never an explicit digest, to the shell-capable image. */}}
 {{- define "ferrum-mesh.toolsImageTag" -}}
-{{- if hasSuffix "-ebpf-tools" . -}}
+{{- if hasSuffix "-ebpf-tools" (first (splitList "@" .)) -}}
 {{- . -}}
 {{- else -}}
+{{- include "ferrum-mesh.refuseOtherVariantPin" (dict "tag" . "variant" "-ebpf-tools") -}}
 {{- printf "%s-ebpf-tools" (trimSuffix "-ebpf" .) -}}
 {{- end -}}
 {{- end -}}
@@ -25,9 +37,11 @@ invalid CP settings so an unusable control-plane pod is not rendered.
      superset of "-ebpf") both already satisfy it, so neither is suffixed again;
      any other tag gains "-ebpf". */}}
 {{- define "ferrum-mesh.ebpfImageTag" -}}
-{{- if or (hasSuffix "-ebpf" .) (hasSuffix "-ebpf-tools" .) -}}
+{{- $tag := first (splitList "@" .) -}}
+{{- if or (hasSuffix "-ebpf" $tag) (hasSuffix "-ebpf-tools" $tag) -}}
 {{- . -}}
 {{- else -}}
+{{- include "ferrum-mesh.refuseOtherVariantPin" (dict "tag" . "variant" "-ebpf") -}}
 {{- printf "%s-ebpf" . -}}
 {{- end -}}
 {{- end -}}

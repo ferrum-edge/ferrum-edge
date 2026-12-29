@@ -3,7 +3,10 @@ image:
   # Defaults to the chart appVersion when empty. That tag must exist in the
   # container registry. Override with a published tag (for example
   # --set image.tag=<tag>). The latest tag is a moving development build of
-  # main, not a release; pin a published version or digest.
+  # main, not a release; pin a published version or digest. Write a digest after
+  # the tag: <tag>@sha256:<digest>. A pinned value is never rewritten, so where a
+  # workload needs the "-ebpf" or "-ebpf-tools" variant, pin that variant's tag
+  # and digest; the render fails otherwise.
   tag: ""
   pullPolicy: IfNotPresent
   # Names of imagePullSecrets to attach to the pod.
@@ -769,7 +772,9 @@ nodeAgent:
   # Empty repository/tag inherit the top-level image repository/tag. When
   # captureMode=ebpf, the template automatically appends "-ebpf" to the
   # resolved tag unless it is already present, selecting the real capture image
-  # instead of the default mock/no-op image. The node-agent always uses the
+  # instead of the default mock/no-op image. A tag that pins a digest is not
+  # changed and must name the variant: <tag>-ebpf@sha256:<digest>. The CNI
+  # uninstall hook uses the same image. The node-agent always uses the
   # DISTROLESS "-ebpf" variant; only the ambient proxy's UDP lifecycle and
   # NodeWaypoint UDP/DTLS Service-path steering select the tools-capable
   # "-ebpf-tools" superset (see ambient-daemonset.yaml).

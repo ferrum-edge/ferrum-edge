@@ -1,8 +1,11 @@
-//! Static ferrum-mesh chart contracts for values that must reach the rendered
-//! workload exactly once (issues #7297 and #7299), without requiring a local
-//! `helm` binary.
+//! ferrum-mesh chart contracts for values that must reach the rendered workload
+//! exactly once (issues #7297 and #7299). The static tests need no `helm`
+//! binary. The `helm_*` tests at the end render the chart: helm is preinstalled
+//! on the CI runners, and they fail on CI without it.
 
+use serde::Deserialize;
 use std::path::PathBuf;
+use std::process::Command;
 
 fn read_chart(rel: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -48,7 +51,7 @@ fn ebpf_image_tag_selection_never_double_suffixes() {
         .find("{{- end -}}\n{{- end -}}")
         .expect("ebpfImageTag helper must be closed")];
     assert!(
-        helper.contains("(hasSuffix \"-ebpf\" .) (hasSuffix \"-ebpf-tools\" .)"),
+        helper.contains("(hasSuffix \"-ebpf\" $tag) (hasSuffix \"-ebpf-tools\" $tag)"),
         "the helper must leave both -ebpf and -ebpf-tools tags unchanged"
     );
 
@@ -436,5 +439,239 @@ fn document_separators_are_never_glued_to_the_previous_document() {
     assert!(
         offenders.is_empty(),
         "a right-trimmed action directly before `---` glues documents together: {offenders:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Render coverage through `helm template`.
+// ---------------------------------------------------------------------------
+
+const IMAGE_REPOSITORY: &str = "ferrumedge/ferrum-edge";
+
+/// The rendered chart, helm's error, or `None` when no helm binary is on PATH.
+fn helm_template(values: &serde_json::Value) -> Option<Result<String, String>> {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("values.json");
+    std::fs::write(&file, values.to_string()).expect("write values");
+    let output = Command::new("helm")
+        .args(["template", "ferrum"])
+        .arg(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("charts/ferrum-mesh"))
+        .args(["--namespace", "ferrum", "--kube-version", "1.32.0", "-f"])
+        .arg(&file)
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(e) => {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "helm must be available on CI to render the chart: {e}"
+            );
+            eprintln!("skipping: no helm binary on PATH");
+            return None;
+        }
+    };
+    Some(if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).into_owned())
+    })
+}
+
+/// The pod spec of one rendered workload.
+fn pod_spec(manifest: &str, kind: &str, name: &str) -> serde_yaml::Value {
+    serde_yaml::Deserializer::from_str(manifest)
+        .map(|doc| serde_yaml::Value::deserialize(doc).expect("rendered YAML must parse"))
+        .find(|doc| doc["kind"] == kind && doc["metadata"]["name"] == name)
+        .unwrap_or_else(|| panic!("no {kind} {name} in:\n{manifest}"))["spec"]["template"]["spec"]
+        .clone()
+}
+
+/// Every container image of a pod spec, init containers included.
+fn images(pod: &serde_yaml::Value) -> Vec<String> {
+    ["initContainers", "containers"]
+        .into_iter()
+        .filter_map(|key| pod[key].as_sequence())
+        .flatten()
+        .map(|container| {
+            container["image"]
+                .as_str()
+                .expect("container image")
+                .to_string()
+        })
+        .collect()
+}
+
+/// `<tag>@sha256:<digest>`, with a stand-in digest.
+fn pinned(tag: &str) -> String {
+    format!("{tag}@sha256:{}", "a".repeat(64))
+}
+
+fn assert_images(manifest: &str, kind: &str, name: &str, tag: &str) {
+    let images = images(&pod_spec(manifest, kind, name));
+    assert!(!images.is_empty(), "{kind} {name} must have containers");
+    for image in images {
+        assert_eq!(image, format!("{IMAGE_REPOSITORY}:{tag}"), "{kind} {name}");
+    }
+}
+
+/// A digest names one image, so a pinned tag that already names a capable
+/// variant must reach every node-agent consumer byte for byte.
+#[test]
+fn helm_renders_a_pinned_node_agent_image_verbatim() {
+    for tag in [
+        pinned("v1-ebpf"),
+        pinned("v1-ebpf-tools"),
+        "v1-ebpf".to_string(),
+        "v1-ebpf-tools".to_string(),
+    ] {
+        for values in [
+            serde_json::json!({
+                "image": {"tag": tag},
+                "nodeAgent": {"enabled": true, "cni": {"enabled": true}}
+            }),
+            serde_json::json!({
+                "nodeAgent": {"enabled": true, "image": {"tag": tag}, "cni": {"enabled": true}}
+            }),
+        ] {
+            let Some(rendered) = helm_template(&values) else {
+                return;
+            };
+            let manifest = rendered.unwrap_or_else(|e| panic!("{values} must render: {e}"));
+            for (kind, name) in [
+                ("DaemonSet", "ferrum-mesh-node-agent"),
+                ("DaemonSet", "ferrum-mesh-cni-cleanup"),
+                ("Job", "ferrum-mesh-cni-cleanup-wait"),
+            ] {
+                assert_images(&manifest, kind, name, &tag);
+            }
+        }
+    }
+}
+
+#[test]
+fn helm_suffixes_only_an_unpinned_node_agent_tag() {
+    let Some(rendered) = helm_template(&serde_json::json!({
+        "image": {"tag": "v1"},
+        "nodeAgent": {"enabled": true}
+    })) else {
+        return;
+    };
+    assert_images(
+        &rendered.expect("a plain tag must render"),
+        "DaemonSet",
+        "ferrum-mesh-node-agent",
+        "v1-ebpf",
+    );
+
+    for values in [
+        serde_json::json!({
+            "image": {"tag": pinned("v1")},
+            "nodeAgent": {"enabled": true}
+        }),
+        serde_json::json!({
+            "image": {"tag": pinned("v1-ebpf")},
+            "nodeAgent": {"enabled": true, "image": {"tag": pinned("v1")}}
+        }),
+    ] {
+        let Some(rendered) = helm_template(&values) else {
+            return;
+        };
+        let error = rendered.expect_err("a pin without the -ebpf variant must fail the render");
+        assert!(
+            error.contains("needs the -ebpf image variant")
+                && error.contains("<tag>-ebpf@sha256:<digest>")
+                && error.contains("nodeAgent.image.tag"),
+            "the error must say how to pin the variant: {error}"
+        );
+    }
+}
+
+#[test]
+fn helm_selects_the_ambient_image_variant_without_rewriting_a_pin() {
+    let ambient = |tag: String| {
+        serde_json::json!({
+            "image": {"tag": tag},
+            "ambient": {"enabled": true},
+            "nodeAgent": {"enabled": true}
+        })
+    };
+    let Some(rendered) = helm_template(&ambient(pinned("v1-ebpf-tools"))) else {
+        return;
+    };
+    let manifest = rendered.expect("a pinned tools image satisfies every workload");
+    for name in ["ferrum-mesh-ambient", "ferrum-mesh-node-agent"] {
+        assert_images(&manifest, "DaemonSet", name, &pinned("v1-ebpf-tools"));
+    }
+
+    for tag in [pinned("v1"), pinned("v1-ebpf")] {
+        let Some(rendered) = helm_template(&ambient(tag)) else {
+            return;
+        };
+        let error = rendered.expect_err("the Ambient UDP lifecycle needs the tools variant");
+        assert!(
+            error.contains("image variant") && error.contains("image.tag"),
+            "unexpected render error: {error}"
+        );
+    }
+
+    // A TCP-only NodeWaypoint runs on the distroless variant.
+    let node_waypoint = serde_json::json!({
+        "image": {"tag": pinned("v1-ebpf")},
+        "ambient": {
+            "enabled": true,
+            "captureMode": "ebpf",
+            "env": {
+                "FERRUM_MESH_TOPOLOGY": "node_waypoint",
+                "FERRUM_ADMIN_HTTP_PORT": "19091"
+            }
+        },
+        "nodeAgent": {"enabled": true, "proxyMode": "node_waypoint"}
+    });
+    let Some(rendered) = helm_template(&node_waypoint) else {
+        return;
+    };
+    let manifest = rendered.expect("a pinned -ebpf image satisfies a TCP-only NodeWaypoint");
+    for name in ["ferrum-mesh-ambient", "ferrum-mesh-node-agent"] {
+        assert_images(&manifest, "DaemonSet", name, &pinned("v1-ebpf"));
+    }
+}
+
+#[test]
+fn helm_keeps_a_shared_pin_for_the_iptables_sidecar_image() {
+    let injector = |tag: &str| {
+        serde_json::json!({
+            "image": {"tag": tag},
+            "injector": {
+                "enabled": true,
+                // Not a real CA: base64 of a PEM header.
+                "caBundle": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0t",
+                "env": {"FERRUM_MESH_CAPTURE_MODE": "iptables"}
+            }
+        })
+    };
+    let Some(rendered) = helm_template(&injector(&pinned("v1-ebpf-tools"))) else {
+        return;
+    };
+    let manifest = rendered.expect("a pinned tools image must render");
+    let pod = pod_spec(&manifest, "Deployment", "ferrum-mesh-injector");
+    let sidecar = pod["containers"][0]["env"]
+        .as_sequence()
+        .expect("injector env")
+        .iter()
+        .find(|env| env["name"] == "FERRUM_INJECTOR_SIDECAR_IMAGE")
+        .expect("the injector must name the sidecar image");
+    assert_eq!(
+        sidecar["value"].as_str(),
+        Some(format!("{IMAGE_REPOSITORY}:{}", pinned("v1-ebpf-tools")).as_str())
+    );
+
+    let Some(rendered) = helm_template(&injector(&pinned("v1-ebpf"))) else {
+        return;
+    };
+    let error = rendered.expect_err("iptables injection needs the tools variant");
+    assert!(
+        error.contains("needs the -ebpf-tools image variant")
+            && error.contains("injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE"),
+        "unexpected render error: {error}"
     );
 }

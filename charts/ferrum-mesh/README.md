@@ -72,6 +72,30 @@ a moving development build of the newest built `main` commit that passed CI
 tag), not a release; the mesh injector refuses it for
 `FERRUM_INJECTOR_SIDECAR_IMAGE`.
 
+### Pinning a digest
+
+`image.tag` and `nodeAgent.image.tag` accept a digest after the tag, as
+`<tag>@sha256:<digest>`. `injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE` takes a
+full image reference and accepts a digest too. A digest names one image, so the
+chart renders a pinned value unchanged and never adds a variant suffix to it. A
+workload that needs a variant fails the render when the pinned tag does not name
+it:
+
+| Workload | Variant the pin must name | Values key |
+|----------|---------------------------|------------|
+| Node agent with `nodeAgent.captureMode: ebpf` (the default), and the CNI uninstall hook | `-ebpf` or `-ebpf-tools` | `nodeAgent.image.tag`, else `image.tag` |
+| Ambient DaemonSet in the `ambient` topology (the default), or with NodeWaypoint UDP/DTLS listeners | `-ebpf-tools` | `image.tag` |
+| Ambient DaemonSet in the `node_waypoint` topology without those listeners, or in another topology with `ambient.captureMode: ebpf` | `-ebpf` or `-ebpf-tools` | `image.tag` |
+| Injected sidecar with `injector.env.FERRUM_MESH_CAPTURE_MODE: iptables` | `-ebpf-tools` | `injector.env.FERRUM_INJECTOR_SIDECAR_IMAGE`, else `image.tag` |
+
+Every variant has its own digest. For example, to pin the node agent only:
+
+```bash
+helm install ferrum ./charts/ferrum-mesh --namespace ferrum \
+  --set nodeAgent.enabled=true \
+  --set-string 'nodeAgent.image.tag=<tag>-ebpf@sha256:<digest of that image>'
+```
+
 ## Private registries
 
 `image.pullSecrets` is a list of Secret **names** in the release namespace —

@@ -2445,7 +2445,7 @@ fn node_waypoint_udp_listeners_select_the_tools_capable_runtime() {
     );
     let helpers = repo_file("charts/ferrum-mesh/templates/_helpers.tpl");
     assert!(helpers.contains("trimSuffix \"-ebpf\" ."));
-    assert!(helpers.contains("hasSuffix \"-ebpf-tools\" ."));
+    assert!(helpers.contains("hasSuffix \"-ebpf-tools\" (first (splitList \"@\" .))"));
 
     let node_agent = repo_file("charts/ferrum-mesh/templates/node-agent-daemonset.yaml");
     assert!(

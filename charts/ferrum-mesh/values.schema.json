@@ -15,7 +15,7 @@
         },
         "tag": {
           "type": "string",
-          "description": "Container image tag. Defaults to Chart.appVersion when empty; that tag must exist in the registry. Override with a published tag (for example --set image.tag=<tag>). The latest tag is a moving development build of main, not a release; pin a published version or digest."
+          "description": "Container image tag. Defaults to Chart.appVersion when empty; that tag must exist in the registry. Override with a published tag (for example --set image.tag=<tag>). The latest tag is a moving development build of main, not a release; pin a published version or digest (<tag>@sha256:<digest>). A pinned value is never rewritten; the render fails when a workload needs another image variant."
         },
         "pullPolicy": {
           "type": "string",
@@ -830,7 +830,8 @@
               "type": "string"
             },
             "tag": {
-              "type": "string"
+              "type": "string",
+              "description": "Node-agent image tag; empty inherits image.tag. With captureMode=ebpf a plain tag gains -ebpf; a tag that pins a digest must already name the variant (<tag>-ebpf@sha256:<digest>)."
             }
           }
         },
