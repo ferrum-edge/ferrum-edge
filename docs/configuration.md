@@ -1255,7 +1255,7 @@ See [connection_pooling.md](connection_pooling.md) for the full configuration re
 | `FERRUM_ADAPTIVE_BATCH_LIMIT_DEFAULT` | No | `6000` | Initial adaptive UDP batch limit |
 | `FERRUM_TCP_FASTOPEN_ENABLED` | No | `auto` | TCP Fast Open toggle: `auto`, `true`, or `false` |
 | `FERRUM_TCP_FASTOPEN_QUEUE_LEN` | No | `256` | TCP Fast Open server queue length |
-| `FERRUM_KTLS_ENABLED` | No | `auto` | Linux kTLS probe/gating; TLS 1.2 frontend-TLS TCP relays hand off to the kernel from an unbuffered rustls handshake, everything else keeps the userspace relay |
+| `FERRUM_KTLS_ENABLED` | No | `auto` | Linux kTLS probe/gating; TLS 1.2 frontend-TLS TCP relays hand off to the kernel from an unbuffered rustls handshake when the client offers ChaCha20-Poly1305 (Linux 5.11+) and no AES-GCM suite, everything else keeps the userspace relay. See [Frontend-TLS kTLS Splice](tcp_udp_proxy.md#frontend-tls-ktls-splice) |
 | `FERRUM_IO_URING_SPLICE_ENABLED` | No | `auto` | Linux io_uring splice toggle |
 | `FERRUM_UDP_GSO_ENABLED` | No | `auto` | Linux UDP GSO send batching toggle |
 | `FERRUM_UDP_PKTINFO_ENABLED` | No | `auto` | Linux IP_PKTINFO/IPV6_PKTINFO reply-source optimization toggle |

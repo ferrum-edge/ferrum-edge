@@ -4445,9 +4445,9 @@ pub struct EnvConfig {
     // ── Stream proxy performance optimizations (Linux only) ─────────────
     /// Enable kTLS (kernel TLS) probing/gating on TCP proxy TLS paths (Linux 4.13+).
     /// Startup still probes kernel ULP + dummy key install when `auto`/`true`.
-    /// Handoff from the buffered tokio-rustls accept path is currently refuse-closed
-    /// (issue #2955): the public buffered rustls API cannot prove inbound deframer
-    /// emptiness, so frontend-TLS connections retain the userspace relay.
+    /// Only a TLS 1.2 client that offers ChaCha20-Poly1305 (Linux 5.11+) and no
+    /// AES-GCM suite is handed to the kernel, from an unbuffered rustls handshake.
+    /// Every other frontend-TLS connection retains the userspace relay.
     /// Values: `auto` (detect kernel support), `true` (force on), `false` (force off).
     /// Default: `auto`.
     pub ktls_enabled: AutoBool,
