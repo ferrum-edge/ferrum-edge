@@ -1585,6 +1585,37 @@ fn production_type_literals_are_inventoried_with_matching_types() {
     );
 }
 
+/// The sink's process totals outlive every sink, and reading the status is
+/// enough to start them, so a `/metrics` scrape shows these families with no
+/// sink configured.
+#[test]
+fn chargeback_sink_families_render_without_a_configured_sink() {
+    let _ = ferrum_edge::plugins::api_chargeback_sink::render_status_json();
+    let output = ferrum_edge::plugins::api_chargeback_sink::render_prometheus();
+    let contract = load_contract();
+    let process_wide: Vec<&FamilyContract> = contract
+        .values()
+        .filter(|fam| {
+            fam.subsystem == "api_chargeback_sink" && fam.emission == "when_process_initialized"
+        })
+        .collect();
+    for name in [
+        "chargeback_sink_per_event_dropped_total",
+        "chargeback_sink_per_event_pending",
+        "chargeback_sink_per_event_persisted_total",
+        "chargeback_sink_per_event_received_total",
+    ] {
+        assert!(process_wide.iter().any(|fam| fam.name == name), "{name}");
+    }
+    for fam in process_wide {
+        assert!(
+            output.contains(&format!("# TYPE {} {}\n", fam.name, fam.metric_type)),
+            "{} must render without a configured sink",
+            fam.name
+        );
+    }
+}
+
 #[test]
 fn production_type_literal_scanner_has_mutation_and_noise_regressions() {
     let contract = load_contract();

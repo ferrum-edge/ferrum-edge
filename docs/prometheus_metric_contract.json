@@ -7,7 +7,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_events_exported_total",
@@ -17,7 +17,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_export_failures_total",
@@ -29,7 +29,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_export_latency_seconds",
@@ -41,7 +41,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_per_event_dropped_total",
@@ -51,7 +51,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_per_event_pending",
@@ -61,7 +61,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_per_event_persisted_total",
@@ -71,7 +71,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_per_event_received_total",
@@ -81,7 +81,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_queue_byte_budget_exhausted_total",
@@ -91,7 +91,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_queue_depth",
@@ -101,7 +101,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_queue_full_drops_total",
@@ -111,7 +111,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_queue_high_water_diversions_total",
@@ -121,7 +121,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_queue_high_water_hits_total",
@@ -131,7 +131,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_queue_outstanding",
@@ -141,7 +141,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_queue_retained_bytes",
@@ -151,7 +151,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_snapshot_cardinality_rejections_total",
@@ -191,7 +191,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_snapshot_finalizations_pending",
@@ -201,7 +201,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_snapshot_finalizations_pending_bytes",
@@ -211,7 +211,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_snapshot_late_charges_dropped_total",
@@ -261,7 +261,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_bytes",
@@ -271,7 +271,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_dead_letter_rows_total",
@@ -281,7 +281,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_drops_total",
@@ -291,7 +291,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_events_lost_total",
@@ -301,7 +301,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_files",
@@ -311,7 +311,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_jobs_enqueued_total",
@@ -321,7 +321,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_jobs_lost_total",
@@ -331,7 +331,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_jobs_written_total",
@@ -341,7 +341,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_prepare_failures_total",
@@ -351,7 +351,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_replay_attempts_total",
@@ -361,7 +361,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_unbound_files",
@@ -371,7 +371,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "chargeback_sink_spool_unbound_namespaces",
@@ -381,7 +381,7 @@
     "subsystem": "api_chargeback_sink",
     "export_surface": "/metrics",
     "bundled": "documented_only",
-    "emission": "when_plugin_enabled"
+    "emission": "when_process_initialized"
   },
   {
     "name": "ferrum_adaptive_concurrency_decisions_total",
