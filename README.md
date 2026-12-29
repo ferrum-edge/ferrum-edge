@@ -624,14 +624,13 @@ review before upgrading, and the
 [1.0.0 section](docs/upgrade_guide.md#upgrading-to-100) for upgrading from
 `0.x`.
 
-Changing any of the Edge source files below changes an Edge-owned contract and
-requires a matching ferrum-contracts PR that refreshes the contract from the
-new release tag:
+A change to one of these contracts in the Edge sources below requires a matching
+ferrum-contracts PR that refreshes the contract from the new release tag:
 
 | Contract | Edge sources |
 |----------|--------------|
 | `gateway-errors` | `src/retry.rs` (`ErrorClass`, `OBS_*`, `x_gateway_error_token_for_class`, `token_for_rejection_phase`), `docs/error_classification.md` |
-| `gateway-headers` | `src/proxy/headers.rs`, `docs/admin_api.md`, `openapi.yaml` |
+| `gateway-headers` | `src/proxy/headers.rs`, `src/proxy/mod.rs`, `src/plugins/mod.rs` (`RequestContext` identity accessors), `src/plugins/mesh/{spiffe_identity,ext_authz}.rs`, `docs/plugins.md`, `docs/admin_api.md`, `openapi.yaml` |
 | `provisioned-by` | `src/admin/provisioning.rs`, `docs/admin_api.md` |
 | `plugin-catalog` | `src/plugins/mod.rs` (`BUILTIN_PLUGIN_REGISTRATIONS`, `REMOVED_PLUGIN_REGISTRATIONS`), `src/plugins/builtin_parity.rs`, and the `PluginConfigBase` `if`/`then` blocks in `openapi.yaml` |
 | `diagnostic-ref` | `src/diagnostic_ref.rs`, `openapi.yaml` (`DiagnosticRefLookup` family of component schemas) |
