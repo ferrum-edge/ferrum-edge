@@ -497,6 +497,21 @@ Runtime aliases map onto those targets: `request_headers` → `header_values`,
 `request_body` → `body_text`. `path` is valid only on `body_json_path`;
 `names` is valid only on `header_values` / `request_headers`.
 
+A `response_headers` rule is matched against one `name: value` text per response
+header, not against the value alone as `header_values` is. The name is in
+lowercase and is followed by a colon and one space. When the backend sent a
+header several times, its values are joined first: `set-cookie` values with a
+line break, all others with `, `. The rule's `fp_filters` and
+`global_exemptions.fp_capture_filters` see the same text. `names` is refused for
+this target, so select the header in the pattern, or skip headers with
+[`exclude.headers`](#field-exclusions):
+
+| To match | Write |
+| --- | --- |
+| One exact value with `equals` | `"pattern": "server: nginx/1.18.0"` |
+| The start of a value with `regex` | `"pattern": "^server: nginx/1\\.18\\."` |
+| A false positive with `fp_filters` | `"fp_filters": ["^x-powered-by: Express/"]` |
+
 A `body_json_path` rule parses every reading of the body the WAF inspects: the
 raw bytes (a leading UTF-8 byte-order mark is skipped) and each UTF-16 / UTF-32
 view described under [Decode / normalization](#decode--normalization) above, so a JSON body re-encoded in a
@@ -668,7 +683,7 @@ Semantics:
 | `regex` | Operator-authored Rust regex. Case sensitivity follows the pattern; use `(?i)…` when you need folding. |
 | `literal` | Case-sensitive Unicode substring. `EVIL-LITERAL` does not match `evil-literal`; the value need not equal the whole field (unlike `equals`). |
 | `contains` | Case-insensitive substring (same substring semantics as `literal`, but folded). |
-| `equals` | Case-insensitive full-value match (anchored; does not prefix-match). |
+| `equals` | Case-insensitive full-value match (anchored; does not prefix-match). For `response_headers` the full value is the whole `name: value` text. |
 | `luhn` | Valid credit-card Luhn checksum on digit runs (body targets only). |
 | `cidr` | IP membership test. An IPv4-mapped IPv6 address (`::ffff:10.0.0.1`) is tested as the IPv4 address it carries, so an IPv4 network (or `::ffff:a.b.c.d/96`-or-longer mapped network) matches both spellings. Any other IPv6 network, including `::/0`, matches IPv6 addresses only: it never matches a native IPv4 address, so an IPv6 `global_exemptions.ips` entry cannot exempt IPv4 callers. |
 
@@ -790,7 +805,8 @@ fields (see [Field exclusions](#field-exclusions)). Per-rule
 `fp_filters` are unanchored regular expressions evaluated against the **complete
 inspected target value** after the rule matcher finds a hit — for example the
 full query value, header value, or `body_json_path` scalar string — not merely
-the substring that satisfied `contains`/`regex`/…. A body carrying non-UTF-8
+the substring that satisfied `contains`/`regex`/…. For `response_headers` it is
+the [`name: value` text](#rule-targets) of the header. A body carrying non-UTF-8
 bytes is filtered too: the filter (and `global_exemptions.fp_capture_filters`)
 sees the same lossy text view the wide-charset path uses, with invalid bytes
 replaced by `U+FFFD`, so binary and legacy-encoded content is suppressed on the

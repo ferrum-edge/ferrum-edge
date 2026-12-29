@@ -35434,7 +35434,12 @@ components:
             `header_values`/`request_headers`, and required non-empty `path`
             only for `body_json_path`. Aliases `request_headers`,
             `request_query`, `request_path`, `request_url`, `request_method`,
-            and `request_body` match runtime parsing.
+            and `request_body` match runtime parsing. `response_headers` is
+            matched against one `name: value` text per header (lowercase name,
+            colon, one space), so an `equals` pattern and an anchored `regex`
+            or `fp_filters` entry must include the name, for example
+            `server: nginx/1.18.0`. Repeated `set-cookie` values are joined
+            with a line break and those of any other header with `, `.
           oneOf:
             - type: string
               enum:
