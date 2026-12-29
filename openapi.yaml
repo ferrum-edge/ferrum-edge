@@ -44251,14 +44251,17 @@ components:
         spelled* `FERRUM_PLUGIN_SECRET_<NAME>`; and UTF-8 byte bounds where `maxLength` above
         counts characters instead.
 
-        Activation (serving startup) adds the checks that require local files,
-        the process environment, or the filesystem, and therefore do NOT run
-        under `ferrum-edge validate`: resolving `password_ref` to a set
-        environment variable, reading/parsing the TLS CA and client
-        certificate/key files, and creating the spool tree with private
-        permissions (`ensure_private_dir`). A configuration accepted by
-        `validate` can still abort serving startup on a node missing those
-        files or variables.
+        Activation (serving startup) adds the checks that require local files
+        or the process environment, and therefore do NOT run under
+        `ferrum-edge validate`: resolving `password_ref` to a set environment
+        variable, and reading/parsing the TLS CA and client certificate/key
+        files. A configuration accepted by `validate` can still abort serving
+        startup on a node missing those files or variables.
+
+        The spool tree is created with private permissions only after the
+        configuration is live. An unwritable `spool.dir` does not stop startup:
+        the sink retries in the background and reports `spool.available=false`
+        and `chargeback_sink_spool_available` as 0.
       allOf:
         - not:
             required: [schema, schema_ref]

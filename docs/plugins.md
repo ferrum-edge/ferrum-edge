@@ -2396,9 +2396,11 @@ Admission runs in three phases. The OpenAPI component covers shape and every
 bound JSON Schema can express; the runtime-free constructor (what
 `ferrum-edge validate` runs) adds cross-field relationships and byte bounds
 without touching the filesystem, the process environment, or the network; and
-activation at serving startup adds secret resolution, TLS file reading, and
-spool-directory creation/permissions. A configuration `validate` accepts can
-still abort `ferrum-edge run` on a node missing a referenced secret or file.
+activation at serving startup adds secret resolution and TLS file reading. A
+configuration `validate` accepts can still abort `ferrum-edge run` on a node
+missing a referenced secret or file. The spool directory is prepared only after
+the configuration is live: an unwritable `spool.dir` does not stop startup, so
+alert on `chargeback_sink_spool_available`.
 
 Snapshot emission writes bounded artifacts: one spool file holds at most 10,000
 rows while `snapshot.max_entries` admits far more identities, so every periodic
