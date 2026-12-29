@@ -43232,6 +43232,17 @@ components:
             passthrough_unknown_methods:
               type: [boolean, "null"]
               default: false
+              description: >-
+                In aggregate_router mode, routes every method the gateway does
+                not handle itself (for example completion/complete,
+                logging/setLevel, tasks/*, or resources/subscribe) to the
+                primary server: the enabled server with an upstream_url whose
+                id sorts first in byte order. OpenAPI bridge servers are never
+                primary, and no key selects the primary server, so adding or
+                renaming a server can move this traffic to another upstream.
+                When false, a request for such a method is answered with
+                JSON-RPC -32601. transparent_proxy forwards every method to its
+                single server with either value.
         servers:
           type: object
           minProperties: 1

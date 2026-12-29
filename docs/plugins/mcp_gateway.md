@@ -105,7 +105,7 @@ config:
 | `capabilities.advertise_logging` | bool | `false` | In aggregate mode requires `passthrough_unknown_methods: true`. |
 | `capabilities.advertise_completions` | bool | `false` | In aggregate mode requires `passthrough_unknown_methods: true`. |
 | `capabilities.advertise_tasks` | bool | `false` | In aggregate mode requires `passthrough_unknown_methods: true`. |
-| `capabilities.passthrough_unknown_methods` | bool | `false` | Routes unknown methods to the primary enabled server. |
+| `capabilities.passthrough_unknown_methods` | bool | `false` | In `aggregate_router` mode, routes every method the gateway does not handle itself (for example `completion/complete`, `logging/setLevel`, `tasks/*`, or `resources/subscribe`) to the primary server. The primary server (also called the primary upstream below) is the enabled server with an `upstream_url` whose id sorts first in byte order. OpenAPI bridge servers are never primary, and no key selects the primary server, so adding or renaming a server can move this traffic to another upstream. With `false`, a request for such a method is answered with JSON-RPC `-32601`. `transparent_proxy` forwards every method to its single server with either value. |
 | `policy.default_action` | enum | `deny` | Aggregate-router only. `allow` or `deny`. |
 | `policy.default_prompt_action` | enum | `policy.default_action` | Aggregate-router only. `allow` or `deny`; the action for a prompt with no `policy.prompts` entry. See *Prompt and resource policy*. |
 | `policy.default_resource_action` | enum | `policy.default_action` | Aggregate-router only. `allow` or `deny`; the action for a resource or resource template with no `policy.resources` entry. |
