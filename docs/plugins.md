@@ -2541,14 +2541,14 @@ With tracing absent, the request unsampled, or propagation-only mode, every atte
 | `trace_context_trust` | String | `untrusted` | `untrusted` or `trusted` inbound parent policy |
 | `root_sampling` | String | `always_on` | `always_on`, `always_off`, or `ratio` for locally created roots |
 | `root_sampling_ratio` | Number | _(required for ratio)_ | Fraction in `[0.0, 1.0]` when `root_sampling=ratio`; rejected if set with any other `root_sampling` mode |
-| `include_url_path` | Boolean | `true` | Include bounded `url.path` attribute |
+| `include_url_path` | Boolean | `true` | Include the `url.path` attribute, cut at 512 bytes or at `max_attribute_bytes`, whichever is smaller |
 | `headers` | Object | `{}` | Custom HTTP headers sent with exports (values treated as secrets). Field names must be HTTP tokens and values must be legal HTTP header values. Names are case-insensitive, so two keys differing only in case are rejected; exporter-managed names (`Content-Type`, `Content-Length`, `Content-Encoding`, `Transfer-Encoding`, `Host`) are rejected, as is `Authorization` when `authorization` is set |
 | `authorization` | String | _(none)_ | `Authorization` header value for OTLP exports (secret). Rejected at construction — including in propagation-only mode — when it is not a legal HTTP header value |
 | `batch_size` | Integer | `50` | Spans per export batch (`1`–`10000`) |
 | `flush_interval_ms` | Integer | `5000` | Max delay before flushing a partial batch (`100`–`600000`) |
 | `buffer_capacity` | Integer | `10000` | Span-queue capacity; **new** spans are dropped when that queue is full (`1`–`100000`). The flush worker holds its in-flight batch outside the queue, so total pending spans can reach `buffer_capacity + batch_size` |
 | `buffer_max_bytes` | Integer | `16777216` | Aggregate queued span byte budget (`65536`–`268435456`) |
-| `max_attribute_bytes` | Integer | `2048` | Max retained bytes (`64`–`16384`) per **request-derived** string attribute (consumer, user agent, route, namespace, addresses, `url.path`, mesh attributes). Configured `service_name` / `deployment_environment` are not bounded by it |
+| `max_attribute_bytes` | Integer | `2048` | Max retained bytes (`64`–`16384`) per **request-derived** string attribute (consumer, user agent, route, namespace, addresses, `url.path`, mesh attributes). `url.path` also has a fixed 512-byte cap, which this option can lower but not raise. Configured `service_name` / `deployment_environment` are not bounded by it |
 | `max_retries` | Integer | `2` | Retry attempts on export failure (`0`–`10`) |
 | `retry_delay_ms` | Integer | `1000` | Base delay before the first retry (`0`–`60000`); later retries double it with ±25% jitter, capped at 60000 ms. A collector `Retry-After` overrides it for that attempt |
 | `compression` | String | `none` | `none` or `gzip`. With `gzip`, each OTLP/HTTP JSON batch is sent gzip-compressed with `Content-Encoding: gzip`. The compressed copy is charged to the process observability byte ceiling; if it cannot be reserved the batch is sent uncompressed and counted on `ferrum_observability_batch_materialization_fallbacks_total` |

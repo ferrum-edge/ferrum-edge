@@ -26111,6 +26111,8 @@ components:
           description: >-
             Max retained bytes per request-derived string span attribute (consumer,
             user agent, route, namespace, addresses, url.path, mesh attributes).
+            url.path also has a fixed 512-byte cap, which this option can lower
+            but not raise.
             Configured identity — service_name and deployment_environment, in both the
             span and resource attribute sets — is retained as configured.
         max_retries:
@@ -26158,7 +26160,9 @@ components:
         include_url_path:
           type: boolean
           default: true
-          description: Include bounded url.path attribute (never used as span name)
+          description: >-
+            Include the url.path attribute (never used as span name), cut at 512
+            bytes or at max_attribute_bytes, whichever is smaller.
         compression:
           type: string
           pattern: '^\s*([Nn][Oo][Nn][Ee]|[Gg][Zz][Ii][Pp])\s*$'
