@@ -10963,6 +10963,133 @@ async fn a_batch_classified_in_the_final_hook_reserves_its_estimate() {
     assert_eq!(observed_usage(&plugin).await, reserved);
 }
 
+/// Request bodies that carry `payload` as an image or file outside a direct
+/// content part, with the number of media items each one has.
+fn media_outside_direct_parts(payload: &str) -> [(&'static str, serde_json::Value, u64); 7] {
+    let data_url = format!("data:image/png;base64,{payload}");
+    let anthropic_image = json!({
+        "type": "image",
+        "source": {"type": "base64", "media_type": "image/png", "data": payload}
+    });
+    [
+        (
+            "Anthropic tool_result",
+            json!({"model": "m", "messages": [{"role": "user", "content": [{
+                "type": "tool_result",
+                "tool_use_id": "t1",
+                "content": [{"type": "text", "text": "two pages"}, anthropic_image, anthropic_image]
+            }]}]}),
+            2,
+        ),
+        (
+            "Converse blocks",
+            json!({"modelId": "m", "messages": [{"role": "user", "content": [
+                {"image": {"format": "png", "source": {"bytes": payload}}},
+                {"document": {"format": "pdf", "name": "d", "source": {"bytes": payload}}},
+                {"video": {"format": "mp4", "source": {"bytes": payload}}}
+            ]}]}),
+            3,
+        ),
+        (
+            "Converse toolResult",
+            json!({"modelId": "m", "messages": [{"role": "user", "content": [{"toolResult": {
+                "toolUseId": "t1",
+                "content": [{"image": {"format": "png", "source": {"bytes": payload}}}]
+            }}]}]}),
+            1,
+        ),
+        (
+            "Ollama chat",
+            json!({"model": "m", "messages": [
+                {"role": "user", "content": "compare", "images": [payload, payload]}
+            ]}),
+            2,
+        ),
+        (
+            "Ollama generate",
+            json!({"model": "m", "prompt": "describe", "images": [payload]}),
+            1,
+        ),
+        (
+            "Responses function_call_output",
+            json!({"model": "m", "input": [{
+                "type": "function_call_output",
+                "call_id": "c1",
+                "output": [{"type": "input_image", "image_url": data_url}]
+            }]}),
+            1,
+        ),
+        (
+            "Responses computer_call_output",
+            json!({"model": "m", "input": [{
+                "type": "computer_call_output",
+                "call_id": "c1",
+                "output": {"type": "computer_screenshot", "image_url": data_url}
+            }]}),
+            1,
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn media_outside_direct_parts_is_reserved_as_media() {
+    let limiter = |media_token_estimate: u64| {
+        AiRateLimiter::new(
+            &json!({
+                "token_limit": 100_000,
+                "window_seconds": 60,
+                "count_mode": "prompt_tokens",
+                "limit_by": "ip",
+                "media_token_estimate": media_token_estimate
+            }),
+            PluginHttpClient::default(),
+        )
+        .unwrap()
+    };
+    // Counted as text, one payload alone would exceed the whole budget.
+    let payload = "A".repeat(900_000);
+    for (label, body, items) in media_outside_direct_parts(&payload) {
+        let text = admitted_reservation(&limiter(0), &body).await;
+        assert!(text > 0 && text < 150, "{label}: {text}");
+        assert_eq!(
+            admitted_reservation(&limiter(500), &body).await,
+            text + 500 * items,
+            "{label}"
+        );
+    }
+}
+
+/// The same places count in full when they hold prose.
+#[tokio::test]
+async fn text_in_media_places_is_counted() {
+    let prose = "billed words ".repeat(400);
+    for (label, body, items) in media_outside_direct_parts(&prose) {
+        // The data URL prefix makes any payload a URL leaf.
+        if label.starts_with("Responses") {
+            continue;
+        }
+        let reserved = prompt_tokens_reserved(body).await;
+        assert!(reserved >= 1300 * items, "{label}: {reserved}");
+    }
+
+    let converse_text = json!({"modelId": "m", "messages": [{"role": "user", "content": [
+        {"document": {"format": "txt", "name": "d", "source": {"text": prose}}}
+    ]}]});
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 100_000,
+            "window_seconds": 60,
+            "count_mode": "prompt_tokens",
+            "limit_by": "ip",
+            "media_token_estimate": 50_000
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let reserved = admitted_reservation(&plugin, &converse_text).await;
+    assert!((1300..50_000).contains(&reserved), "{reserved}");
+}
+
 /// Gemini takes a bare object for a list of one.
 #[tokio::test]
 async fn gemini_lists_of_one_are_estimated_like_lists() {
