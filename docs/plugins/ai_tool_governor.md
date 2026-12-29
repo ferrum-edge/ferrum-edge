@@ -53,8 +53,9 @@ Each is toggled independently under `inspect`; at least one must be enabled.
 
 - **Hold and release.** Tool-call SSE frames are **held** (not forwarded) until
   the call is complete and cleared by policy/approval, then released. On a block
-  the stream is **cut with a terminal SSE error event** and the held frames are
-  dropped, so the disallowed call never reaches the client.
+  the stream is **cut**, by default with a terminal SSE error event
+  (`response.streaming_deny_event`), and the held frames are dropped, so the
+  disallowed call never reaches the client.
 - **Ordering.** Ordinary content/role deltas stream live **until a tool-call
   batch opens**. While a batch is pending, ALL later events (other choices'
   content, keepalives) are held too and released in arrival order when the batch
@@ -216,8 +217,9 @@ pending unit that the governor has not finished governing.
 **Global dry-run does not relabel the decision.** `ai_tool_governor.mode` is
 what records the posture; `ai_tool_governor.decision` keeps the would-be policy
 label. A tool that `enforce` would have blocked is logged as
-`mode=dry_run, decision=deny`; a `require_approval` policy is logged as
-`mode=dry_run, decision=require_approval` (the webhook is not called, so the
+`mode=dry_run, decision=deny`; a call under a `require_approval` policy is logged
+as `mode=dry_run, decision=require_approval`, and a tool definition under one as
+`decision=deny` (the webhook is not called, so the
 terminal `approved` / `approval_denied` labels never appear in dry-run).
 `decision=dry_run` is reserved for two distinct cases: the per-tool
 `tools.<name>.action: dry_run` policy (which is observational even while the
@@ -348,8 +350,8 @@ forwarded ungoverned:
   buffers or governs, is out of scope). Decodable `gzip`/`br`/`zstd` bodies are
   decompressed and the decoded bytes governed normally.
 - **Streaming path**: held tool-call frames plus the partial-event carry are
-  capped at **4 MiB**; past that the stream is cut with the terminal SSE error
-  event. A stream whose leading bytes are neither SSE-shaped nor JSON-shaped
+  capped at **4 MiB**; past that the stream is cut in the same way as on a
+  block. A stream whose leading bytes are neither SSE-shaped nor JSON-shaped
   (opaque = binary/undecodable only — gzip magic or control bytes, e.g.
   compressed bytes whose `Content-Encoding` header a transform stripped, or a
   complete first line with no `:` separator — never a valid SSE stream that
@@ -414,9 +416,8 @@ In `mode: enforce` a refusal has one of these forms. The body is JSON, except
 for a stream that has already started.
 
 **A tool call was blocked.** The status is `response.deny_status_code` (default
-`403`). It is `502` when the plugin failed closed: no approval decision was
-reached, a batch has more than 64 calls, or a `redact_args` match cannot be
-redacted.
+`403`). It is `502` when the plugin failed closed, for example because no
+approval decision was reached or a batch has more than 64 calls.
 
 ```json
 {"error":"AI tool call blocked by ai_tool_governor policy","decision":"deny","detail":"tool 'kubectl.apply' is denied by policy"}
@@ -901,13 +902,14 @@ match), `approval_id`, `arguments_hashes`
 | `approval_denied` | A call that needs approval was blocked: the endpoint or a cached decision denied it, or no decision was reached (an endpoint error under `fail_on_error: reject`, or the 30s limit for the batch). |
 | `deny` | Policy or a fixed limit of the plugin refused a call, policy refused a tool definition, or `mode: enforce` refused a body that cannot be inspected. In global `mode: dry_run` the call was forwarded. |
 
-`approved` alone does not prove that the endpoint agreed. `approval_id` is
-present only when the endpoint answered for this call and sent an id; a cached
-decision and a call let through by `fail_on_error` have none. `warn` also logs a
-sampled warning, `allow` logs nothing. For `approval_denied` on a call that is not
-streamed, the client status shows the difference: `response.deny_status_code`
-when the endpoint or a cached decision denied the call, `502` when no decision
-was reached.
+`approved` alone does not prove that the endpoint agreed to every call. The keys
+describe all calls that were checked together, and `approval_id` lists the ids
+that the endpoint sent for any of them; a cached decision and a call let through
+by `fail_on_error` add none. `warn` also logs a sampled warning, `allow` logs
+nothing. For `approval_denied` on a call that is not streamed, the client status
+typically shows the reason, unless both statuses are the same:
+`response.deny_status_code` when the endpoint or a cached decision denied the
+call, `502` when no decision was reached.
 
 **Bounded observation ledgers.** The comma-delimited cumulative fields —
 `tool_names`, `policy_ids`, `approval_id`, `arguments_hashes`, and
