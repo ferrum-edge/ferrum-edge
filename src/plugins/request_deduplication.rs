@@ -176,7 +176,7 @@ const DEDUP_RECORD_STATE_COMPLETED: &str = "completed";
 /// idempotency store cannot be consulted.
 const REDIS_UNAVAILABLE_BODY: &str = r#"{"error":"Idempotency coordination store is unavailable"}"#;
 /// Deterministic refusal while the bounded per-key execution-barrier budget is
-/// saturated. One process-global deadline covers any additional completed
+/// saturated. One deadline per policy covers any additional completed
 /// operations fail-closed without allocating attacker-amplified per-key state.
 const EXECUTION_BARRIER_CAPACITY_BODY: &str =
     r#"{"error":"Idempotency execution-barrier capacity is saturated"}"#;
@@ -3593,7 +3593,7 @@ impl RequestDeduplication {
                 CompletedSequenceRemoval::Tombstoned
             } else {
                 // The per-key security-state budget is full. Collapse this
-                // completion into the one bounded process-global refusal
+                // completion into this policy's one bounded refusal
                 // deadline rather than allocating another attacker-influenced
                 // map entry or reopening the operation.
                 self.extend_execution_barrier_overflow(barrier_inserted_at, barrier_retention);
@@ -4550,8 +4550,8 @@ impl Plugin for RequestDeduplication {
         self.cleanup_local_cache();
 
         // Per-key execution barriers are hard-capped at `max_entries`. If
-        // completed external operations overflowed that budget, one bounded
-        // process-global deadline fails every applicable idempotency-key request
+        // completed external operations overflowed that budget, this policy's one
+        // bounded deadline fails every applicable idempotency-key request
         // closed until the longest displaced completion deadline. Completed
         // replays are intentionally not consulted here: their key might not be
         // one of the displaced operations, and selecting by attacker-controlled
