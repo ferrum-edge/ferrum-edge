@@ -38597,7 +38597,13 @@ components:
         `operations`). The plugin attaches to HTTP and WebSocket proxies so
         WebSocket upgrade handshakes are refused before uninspectable
         GraphQL-over-WebSocket frames can be admitted; it does not inspect
-        post-upgrade frames. gRPC, TCP, and UDP are unsupported. Rate-limit
+        post-upgrade frames. gRPC, TCP, and UDP are unsupported. A disallowed
+        introspection query is refused with 403, and an exceeded `max_depth`,
+        `max_complexity`, or `max_aliases` with 400. A quota 429 carries
+        x-graphql-ratelimit-limit (the exhausted entry's max_requests) and
+        x-graphql-ratelimit-remaining (0); the state-capacity 429 (a previously
+        unseen caller key while the local map is full) and the 503 of a
+        fail_closed Redis outage carry neither. Rate-limit
         counter storage supports only local memory and Redis; database-backed
         counters are intentionally unsupported. When `sync_mode` is `redis`,
         `redis_url` is required. Explicit Redis fields are validated even in
