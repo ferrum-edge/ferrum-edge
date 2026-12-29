@@ -3689,6 +3689,108 @@ async fn a2a_keys_match_every_name_of_a_method() {
     }
 }
 
+/// A method and a tool that is called like it can have policies with different
+/// risks. The endpoint is told the risk, so it decides on each of them, in one
+/// batch and in two requests. Calls that are equal in everything it is told share
+/// one decision.
+#[tokio::test]
+async fn calls_with_different_risks_are_approved_separately() {
+    let arguments = json!({ "text": "hello" });
+    let tool_call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "message/send", "arguments": arguments }
+    });
+    let a2a_call =
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "SendMessage", "params": arguments });
+    let a2a_call_by_its_other_name =
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "message/send", "params": arguments });
+
+    for (label, requests, asked) in [
+        (
+            "one batch",
+            vec![(json!([tool_call, a2a_call]), false)],
+            vec!["high", "low"],
+        ),
+        (
+            "two requests, the tool first",
+            vec![(tool_call.clone(), true), (a2a_call.clone(), false)],
+            vec!["high", "low"],
+        ),
+        (
+            "two requests, the method first",
+            vec![(a2a_call.clone(), false), (tool_call.clone(), true)],
+            vec!["high", "low"],
+        ),
+        (
+            "equal tool calls",
+            vec![
+                (json!([tool_call, tool_call]), true),
+                (tool_call.clone(), true),
+            ],
+            vec!["low"],
+        ),
+        (
+            "one method by both of its names",
+            vec![
+                (json!([a2a_call, a2a_call_by_its_other_name]), false),
+                (a2a_call_by_its_other_name.clone(), false),
+            ],
+            vec!["high"],
+        ),
+    ] {
+        let server = MockServer::start().await;
+        for (risk, decision) in [("low", "allow"), ("high", "deny")] {
+            Mock::given(method("POST"))
+                .and(path("/approve"))
+                .and(body_string_contains(format!(r#""risk":"{risk}""#)))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({ "decision": decision })),
+                )
+                .mount(&server)
+                .await;
+        }
+        let plugin = make(json!({
+            "default_action": "deny",
+            "tools": {
+                "message/*": { "action": "require_approval", "risk": "low" },
+                "SendMessage*": { "action": "require_approval", "risk": "high" }
+            },
+            "approval": {
+                "endpoint_url": format!("{}/approve", server.uri()),
+                "cache_ttl_seconds": 300
+            },
+            "inspect": { "mcp_tool_calls": true, "a2a_methods": true, "response_tool_calls": false }
+        }));
+
+        for (request, allowed) in requests {
+            let mut ctx = json_post_ctx();
+            ctx.metadata
+                .insert("request_body".to_string(), request.to_string());
+            let result = plugin.before_proxy(&mut ctx, &mut json_headers()).await;
+            assert_eq!(
+                matches!(result, PluginResult::Continue),
+                allowed,
+                "{label}: {result:?}"
+            );
+        }
+
+        let mut risks: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .map(|request| {
+                let body = request.body_json::<Value>().expect("approval body is JSON");
+                body["risk"].as_str().unwrap_or_default().to_string()
+            })
+            .collect();
+        risks.sort();
+        assert_eq!(risks, asked, "{label}");
+    }
+}
+
 /// Precedence is that of every other name: an exact key, then the glob with the
 /// most literal bytes, whichever name of the method each of them matches.
 #[tokio::test]

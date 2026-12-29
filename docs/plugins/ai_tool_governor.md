@@ -857,7 +857,7 @@ flight complete and are recorded), and cancels in-flight approval HTTP calls
 when the governing future is dropped (client cancel). Identical calls reuse the
 cached decision for `cache_ttl_seconds` — within one batch they share a single
 resolution, like a cache hit; the cache key covers consumer, **principal**,
-proxy, model, **provider**, tool name, and arguments (every field the webhook
+proxy, model, **provider**, tool name, arguments, and risk (every field the webhook
 receives that can change its decision), so equal subject strings verified by
 different authorities never share a decision. For streamed and buffered-SSE responses the model/provider come from
 request/routing metadata or, when absent, from the SSE frames themselves — a

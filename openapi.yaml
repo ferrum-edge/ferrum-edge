@@ -42279,13 +42279,13 @@ components:
               minimum: 1
               maximum: 30000
               default: 1500
-              description: "Per-request approval webhook timeout (max 30000). A batch resolves its approvals with at most 8 webhook calls in flight and the whole batch is capped at 30s of approval wait; after an enforce-mode block, no further webhook call in that batch is started (calls already in flight complete). Calls identical in name and arguments within one batch share one resolution when cache_ttl_seconds > 0. At most 64 concrete tool calls are governed per request/response/SSE batch. Dropping the governing future (client cancel) cancels any in-flight approval HTTP call."
+              description: "Per-request approval webhook timeout (max 30000). A batch resolves its approvals with at most 8 webhook calls in flight and the whole batch is capped at 30s of approval wait; after an enforce-mode block, no further webhook call in that batch is started (calls already in flight complete). Calls identical in name, arguments and risk within one batch share one resolution when cache_ttl_seconds > 0. At most 64 concrete tool calls are governed per request/response/SSE batch. Dropping the governing future (client cancel) cancels any in-flight approval HTTP call."
             cache_ttl_seconds:
               type: integer
               minimum: 0
               maximum: 2592000
               default: 300
-              description: "TTL for caching an approval decision keyed by consumer+principal+proxy+model+provider+tool+arguments, so equal subject strings verified by different authorities never share a decision. 0 disables caching. The cache is bounded (4096 entries); at capacity expired entries are purged and new decisions are not cached rather than growing memory."
+              description: "TTL for caching an approval decision keyed by consumer+principal+proxy+model+provider+tool+arguments+risk, so equal subject strings verified by different authorities never share a decision. 0 disables caching. The cache is bounded (4096 entries); at capacity expired entries are purged and new decisions are not cached rather than growing memory."
             fail_on_error:
               type: string
               enum: [reject, warn, allow]
