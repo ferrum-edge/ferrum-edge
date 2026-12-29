@@ -485,7 +485,7 @@ impl NodeAgentConfig {
         let mut capture_config = CaptureConfig::from_env()?;
         // The node-agent DaemonSet runs `hostNetwork: true` (host netns), so the
         // UDP TPROXY `addrtype --dst-type LOCAL` direction split (valid only in a
-        // pod netns) is suppressed for the iptables fallback — see
+        // pod netns) is suppressed for it — see
         // `CaptureConfig::host_netns` and `udp_tproxy_commands_for_family`.
         //
         // The node-agent itself never emits UDP rules: it has no UDP listener, and
@@ -1420,8 +1420,8 @@ pub async fn run(
 /// pod watcher that populates it?
 ///
 /// Returns `true` when ALL hold:
-/// - `supports_ebpf` is `false` (the node would take the `handle_fallback()`
-///   iptables path, which never runs the pod watcher / `publish_pod_registry`),
+/// - `supports_ebpf` is `false` (the pod watcher and `publish_pod_registry`
+///   never run),
 /// - `ambient_topology` is `true` (the registry is needed for the Ambient UDP
 ///   producer or disabled stale-rule cleanup), and
 /// - `registry_dir_configured` is `true` (a registry directory is actually set,
@@ -11687,12 +11687,11 @@ mod tests {
     #[test]
     fn ambient_udp_registry_requires_ebpf_fails_closed_on_iptables_fallback() {
         // Ambient UDP lifecycle + a configured registry + a node that
-        // cannot run eBPF (would take the iptables `handle_fallback()` path) must
-        // refuse startup: `handle_fallback()` never runs the pod watcher that
+        // cannot run eBPF must refuse startup: without the pod watcher nothing
         // populates the registry, so producer startup or disabled stale-rule
         // cleanup would poll an empty directory (#2013). The predicate has no
         // UDP-enabled input: disabled capture still runs the registry-dependent
-        // stale-rule cleanup, so fallback refuses in both cases.
+        // stale-rule cleanup, so the agent refuses in both cases.
         assert!(
             ambient_udp_registry_requires_ebpf(false, true, true),
             "no eBPF + configured Ambient lifecycle registry must fail closed"
@@ -11705,9 +11704,8 @@ mod tests {
             "eBPF-capable node publishes the registry; must not refuse"
         );
 
-        // NodeWaypoint also has a registry-backed in-netns path, but its
-        // established iptables fallback remains valid when Ambient lifecycle
-        // cleanup is not selected.
+        // NodeWaypoint also has a registry-backed in-netns path, but without the
+        // Ambient lifecycle the general refusal in `handle_fallback()` covers it.
         assert!(!ambient_udp_registry_requires_ebpf(false, false, true));
 
         // Without a configured registry directory there is nothing for the

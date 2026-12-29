@@ -1604,8 +1604,8 @@ impl MeshRuntimeConfig {
         // the captured datagrams.
         //
         // AMBIENT relays captured UDP too, but its proxy runs OUTSIDE the pod
-        // netns, so a host-netns listener would receive nothing (the host-netns
-        // iptables fallback emits no UDP TPROXY rules). Ambient UDP source-capture
+        // netns, so a host-netns listener would receive nothing (the node-agent
+        // installs no UDP TPROXY rules in the host netns). Ambient UDP source-capture
         // instead rides the per-pod-netns producer (`NetnsUdpCaptureManager`,
         // #2013), started separately at mesh startup — it binds the capture socket
         // and installs the TPROXY rules INSIDE each enrolled pod's netns. So Ambient
@@ -24020,8 +24020,8 @@ async fn arm_mesh_runtime_startup(
 
     // Ambient per-pod-netns UDP capture producer (#2013). Ambient's proxy runs
     // OUTSIDE the workload pods' network namespaces, so a host-netns UDP capture
-    // listener would receive nothing (the host-netns iptables fallback emits no
-    // UDP TPROXY rules). When UDP capture is enabled, start a manager that — for
+    // listener would receive nothing (the node-agent installs no UDP TPROXY rules
+    // in the host netns). When UDP capture is enabled, start a manager that — for
     // each pod the node-agent enrolls in the registry — installs the UDP TPROXY
     // rules and binds a transparent capture socket INSIDE that pod's netns, then
     // runs the shared capture/egress loop (with a pod-netns reply-socket factory).

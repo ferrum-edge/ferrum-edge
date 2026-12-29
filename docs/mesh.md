@@ -6581,7 +6581,7 @@ production/dev guardrails (`FERRUM_MESH_PRODUCTION_MODE`, `FERRUM_MESH_CA_BOOTST
 (`FERRUM_MESH_CAPTURE_INCLUDE_CIDRS`, `FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS`,
 `FERRUM_MESH_CAPTURE_EXCLUDE_INBOUND_PORTS`, `FERRUM_MESH_APP_PROBE_PORT`): see
 [configuration.md → Node Agent](configuration.md#node-agent). `FERRUM_MESH_CAPTURE_EXCLUDE_PORTS`
-(default `15001,15006,15008,15020`) is the node-agent fallback / Ambient producer outbound
+(default `15001,15006,15008,15020`) is the node-agent / Ambient producer outbound
 exclude list; it is not read by the injector.
 
 ### Injector

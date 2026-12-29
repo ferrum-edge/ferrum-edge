@@ -1,6 +1,6 @@
 //! UDP capture documentation contract for issue #7791.
 //!
-//! The node-agent's host-netns iptables fallback emits no UDP TPROXY rules and
+//! The node-agent installs no UDP TPROXY rules in the host netns and
 //! never owned UDP capture. `docs/mesh_udp_capture.md` and the capture source
 //! comments used to say it "logs the limitation" (no such log exists) and
 //! described the UDP routing setup as if the fallback ran it.
@@ -36,7 +36,7 @@ fn host_netns_fallback_emits_no_udp_setup_script() {
     let host_netns = IptablesPlan::udp_setup_script(&udp_config(true)).expect("host-netns plan");
     assert!(
         host_netns.is_empty(),
-        "the node-agent host-netns fallback must emit no UDP TPROXY setup: {host_netns}"
+        "a host-netns capture config must emit no UDP TPROXY setup: {host_netns}"
     );
 }
 
