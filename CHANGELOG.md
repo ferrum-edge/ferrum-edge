@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `default_action: deny` a call of a custom tool without a key is refused: add a key for each tool under its name, as the
   key `custom` is not enough. A tool with a key now follows it, so `require_approval` applies to its calls. An input
   that is JSON with the same member twice is refused, also with `action: allow`. So is a streamed call, of a function
-  too, that gets more input after an event gave its finished input, or that is the `item` of an event that has none. See
+  too, that gets more input after an event gave its finished input, or that is the `item` of an event that has none
+  (the latter unless `unknown_shape_action` is `allow`). See
   [the upgrade guide](docs/upgrade_guide.md#ai_tool_governor-governs-custom-tool-calls-of-the-responses-api).
 - The page of `ai_tool_governor` lists the calls that it does not govern in an answer: those of tools that OpenAI or
   Google run, and of the built-in tools of the Responses API that the client runs.

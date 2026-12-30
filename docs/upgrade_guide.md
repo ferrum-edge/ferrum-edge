@@ -92,8 +92,8 @@ default) inspects the answers of such a route:
 
 Two streamed calls that the API does not allow are now refused too, also for a `function_call`: one
 that gets more input after an event gave its finished input, and one in the `item` of an event other
-than `response.output_item.added` and `response.output_item.done`. Streams that follow the API are
-not affected.
+than `response.output_item.added` and `response.output_item.done`. With `unknown_shape_action: allow`
+the second one is forwarded, as before. Streams that follow the API are not affected.
 
 | Setting under `inspect` | Default | What happens to an answer with a refused call |
 |---|---|---|
@@ -109,8 +109,9 @@ tool whose input is not JSON: they refuse it.
 For a first list of names, run the instance with `mode: dry_run` in a test environment, as it refuses
 nothing in this mode. Keep `inspect.response_tool_calls` and `observability.emit_metadata` on (the
 defaults). The transaction log then has names in `ai_tool_governor.tool_names`. Do not rely on this
-list alone. It has only the names of the most severe decision for a request, its length is limited,
-and a call that the plugin cannot read is not in it. See
+list alone. The plugin decides about groups of calls, and the list has only the names from the groups
+with the most severe decision for a request. Its length is limited, and a call that the plugin cannot
+read is not in it. See
 [Observability metadata](plugins/ai_tool_governor.md#observability-metadata).
 
 ## Upgrading to 1.6.0
