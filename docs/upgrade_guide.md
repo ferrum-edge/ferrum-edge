@@ -38,9 +38,107 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
-## Unreleased changes
+## Upgrading to 1.6.0
 
-These changes are on `main` and move into the section of the next minor release.
+1.6.0 is a minor release on the 1.x line. The frozen `V001` core database schema
+is unchanged and 1.6.0 adds no forward migrations, so a 1.5.0 database is used as
+is. ConfigSync revision `12` is unchanged; the build identity is now
+`1.6.0+configsync.r12`. The matching `contracts-edge-1.6.0` release is cut from
+the verified `v1.6.0` release commit after the Edge release is published; move
+downstream contract pins when each consumer adopts 1.6.0.
+
+**1.6.0 refuses more than 1.5.0 did.** Most of the changes marked **Breaking.**
+below refuse a setting that earlier releases ignored or could not enforce, so a
+configuration that loaded on 1.5.0 can be refused. Check for them before you
+upgrade: a refused mesh resource can close the workloads or hosts that it covers.
+
+There are no new `FERRUM_*` settings, and their defaults are unchanged. One of them
+covers more: `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` now also applies to HTTP/3
+listeners.
+
+**Two other defaults change.** The [support policy](support_policy.md#semantic-versioning)
+counts a changed default as a major change. These two are exceptions, because the
+old values did not work in ordinary use:
+
+- [`streaming.max_window_bytes` of `ai_semantic_firewall`](#ai_semantic_firewall-inspected-streams-have-a-larger-default-window-8470)
+  is `65536` (was `4096`). The old default could cut ordinary provider streams, or
+  let them pass uninspected.
+- [`observability.alerts.certExpiringSeconds` of the `ferrum-mesh` chart](#mesh-chart-the-svid-expiry-warning-fires-later)
+  is `1200` (was `604800`). With 1-hour SVIDs the old default fired all the time.
+
+Set the old value if you need it.
+
+- **Before you upgrade:** Go through the table below. For Kubernetes, run the
+  commands in the linked sections against the cluster. Correct what they list
+  while 1.5.0 still runs.
+- **Upgrading from 1.5.0:** In-place binary/image replacement on the same
+  database. First run the 1.6.0 `ferrum-edge validate` with the production
+  settings. For a database or control-plane deployment, also run
+  `validate --backup` on a `GET /backup` export of every namespace, and keep the
+  exports for a rollback. Rebuild and test custom plugins against 1.6.0. Upgrade
+  every CP first, then every DP immediately afterwards, in one maintenance window
+  ([support policy](support_policy.md#control-plane--data-plane-version-skew),
+  [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build
+  identity match (`1.6.0+configsync.r12`): an upgraded CP refuses a 1.5.0 DP,
+  which keeps serving its last applied configuration while it has no
+  authoritative CP (bounded by `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and
+  `FERRUM_DP_CONFIG_STALE_ACTION`; see
+  [Bounded last-known-good configuration age](cp_dp_mode.md#bounded-last-known-good-configuration-age)),
+  so replace the DPs right after the CPs, behind a load balancer that honours
+  readiness. Native mesh data planes are upgraded in the same order:
+  `MeshSubscribe` refuses a peer on another major.minor version, so a 1.5.0 mesh
+  data plane does not accept a 1.6.0 control plane's slices (it keeps serving
+  its last accepted slice) until it is upgraded too. Recreate the pods with
+  injected sidecars.
+- **Upgrading from 1.4.0 or earlier:** 1.5.0 added the first database migration,
+  and the first 1.6.0 gateway applies it as well. Back up the database itself
+  first, and read [Upgrading to 1.5.0](#upgrading-to-150). Then follow these steps
+  with the 1.6.0 artifacts. From 1.3.0 or 1.2.x, also review the
+  [1.4.0](#upgrading-to-140) notes, from 1.2.x the [1.3.0](#upgrading-to-130)
+  notes, and from 1.2.0 the [1.2.1](#upgrading-to-121) notes. From a release
+  before 1.2.0, follow [Upgrading to 1.2.0](#upgrading-to-120) with the 1.6.0
+  artifacts, and read every `1.2.0`, `v1.2.0`, `1.2.0+configsync.r12` and
+  `contracts-edge-1.2.0` in its steps as the 1.6.0 one.
+- **After the upgrade:** Check that every DP and mesh data plane is connected
+  again, and that it applied the current configuration. In Kubernetes, look for
+  routes with `Accepted=False` and mesh resources with `FerrumAccepted=False`.
+- **Rolling back to 1.5.0:** The database needs no change. Roll back every CP and
+  DP together. Check a configuration file with the 1.5.0 `ferrum-edge validate`
+  first: 1.5.0 refuses a proxy with `listen_path` and `listen_port` but no
+  `backend_scheme`. The database always stores the scheme. 1.5.0 does not match the
+  values under [more values match](#mesh-policies-more-values-match), so a rule
+  that relies on them does not apply there, also in a DENY policy. The alert
+  `FerrumMeshControlPlaneConfigStale` of the 1.6.0 chart stays silent on 1.5.0
+  images: roll the chart back too.
+
+### At a glance: 1.6.0
+
+Each row names one change that can need an action. Linked rows have a section
+below; the other changes are described in the [changelog](../CHANGELOG.md#160---2026-12-30).
+"In requests or answers" means that no command finds the case beforehand.
+
+| Change | You are affected if | How to find it |
+|---|---|---|
+| [An HTTPRoute with a match that Ferrum cannot apply is refused](#httproutes-with-a-match-that-ferrum-cannot-apply-are-refused-8362) **Breaking.** | a header or query parameter match has `type: RegularExpression` | The `kubectl` command in the section |
+| [Mesh policies and JWT rules that Ferrum cannot honour are refused](#mesh-policies-and-jwt-rules-that-ferrum-cannot-honour-are-refused) **Breaking.** | an `AuthorizationPolicy`, `RequestAuthentication`, mesh file or `mesh_authz` config has one of the listed values | Search the resources; `validate` for files and backups |
+| [A VirtualService with `directResponse` or `delegate`, or without `spec.hosts`, is refused](#virtualservices-with-directresponse-or-delegate-are-refused) **Breaking.** | the cluster has such an object | The `kubectl` command in the section |
+| [A DestinationRule with `workloadSelector`, `caCrl` or `credentialName` is refused](#destinationrules-with-workloadselector-cacrl-or-credentialname-are-refused) **Breaking.** | the cluster has such a rule | The `kubectl` command in the section |
+| [A ServiceEntry with `subjectAltNames` is refused](#serviceentries-with-subjectaltnames-are-refused) **Breaking.** | the cluster has such an entry | The `kubectl` command in the section |
+| [An HBONE tunnel to an upstream without a target is refused](#hbone-tunnels-to-an-upstream-without-a-target-are-refused) **Breaking.** | a mesh route names an empty upstream | Check the targets of each upstream |
+| [FIPS enforcement refuses `allow_plaintext: true` in eight more plugins](#fips-enforcement-refuses-allow_plaintext-true-in-eight-more-plugins) **Breaking.** | you run with `FERRUM_FIPS_MODE=enforce` | `validate`, with `--backup` for a database |
+| [`udp_logging` over DTLS trusts only the gateway CA bundle](#udp_logging-over-dtls-trusts-only-the-gateway-ca-bundle) **Breaking.** | the gateway has a CA bundle that does not verify the collector | Search the `udp_logging` configs with `dtls: true` |
+| [A gRPC-Web request with an `x-forwarded-*` trailer is refused](#grpc-web-requests-with-an-x-forwarded--trailer-are-refused) **Breaking.** | gRPC-Web clients send such trailers | In requests or answers |
+| [`ai_stream_router` refuses parameters that it cannot translate](#ai_stream_router-refuses-parameters-that-it-cannot-translate-8440) **Breaking.** | clients send them for Anthropic or Gemini | In requests or answers |
+| [`ai_federation` refuses a legacy `function_call` in a message](#ai_federation-refuses-a-legacy-function_call-in-a-message-8431) **Breaking.** | clients use the old `functions` API | In requests or answers |
+| [`ai_tool_governor` governs the tools that Anthropic runs](#ai_tool_governor-governs-the-tools-that-anthropic-runs) **Breaking.** | clients use server tools or MCP tools of Anthropic | In requests or answers |
+| [`ai_tool_governor` keys match an A2A method by every name](#ai_tool_governor-keys-for-a2a-methods) **Breaking.** | an instance has `inspect.a2a_methods: true` | `validate` finds two exact keys for one method; check glob keys by hand |
+| [Some Gemini and malformed Anthropic streams are refused](#ai-plugins-read-more-of-a-request-and-an-answer) **Breaking.** | AI plugins inspect such streams | In requests or answers |
+| [More method, port and claim values match in mesh policies](#mesh-policies-more-values-match) | a policy uses a wildcard in `methods`, a leading zero in a port, or `scope` / `permission` claims | Review the policies: some admit more requests |
+| [Relays between NodeWaypoints are judged as Layer-4 sessions](#relays-between-nodewaypoints-are-judged-as-layer-4-sessions) | you wrote an `asserts` entry for a peer NodeWaypoint | Review the policies with HTTP-only fields |
+| [The sidecar injector passes on its cluster domain](#the-sidecar-injector-passes-its-cluster-domain-to-sidecars-8412) | the DNS domain is not `cluster.local`, or the injector has the variable | Look at the injector's environment |
+| [The stale-config alert needs upgraded data planes](#mesh-chart-the-stale-config-alert-needs-upgraded-data-planes) | you use the alerts of the `ferrum-mesh` chart | The queries in the section |
+| [The SVID expiry warning fires later](#mesh-chart-the-svid-expiry-warning-fires-later) | you use the alerts of the `ferrum-mesh` chart, and your SVIDs live longer than one hour | Look for `certExpiringSeconds` in your chart values |
+| HTTP/3 listeners follow `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` (#8331). With the default `true`, the gateway's order in `FERRUM_TLS_CIPHER_SUITES` decides the TLS 1.3 suite. 1.5.0 used the client's order for HTTP/3 | you serve HTTP/3 and the order of the suites matters to you | Look at the order in `FERRUM_TLS_CIPHER_SUITES`. `false` uses the client's order on every listener |
 
 ### HTTPRoutes with a match that Ferrum cannot apply are refused (#8362)
 
@@ -139,9 +237,8 @@ messages that they send.
 
 `FerrumMeshControlPlaneConfigStale` of the `ferrum-mesh` chart fires on a new
 gauge, `ferrum_mesh_config_stream_connected`, and no longer on the age of the last
-slice. Images up to 1.5.0 do not export the gauge, and 1.5.0 is still the default
-image of the chart. The alert stays silent for a data plane on such an image, also
-when it loses its control plane.
+slice. Images up to 1.5.0 do not export the gauge. The alert stays silent for a data
+plane on such an image, also when it loses its control plane.
 
 **Operator action:** upgrade every mesh data plane, injected sidecars included,
 before you rely on the alert. This query lists the instances that export the gauge:
