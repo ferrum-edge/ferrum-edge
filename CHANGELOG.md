@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-30
+
+1.6.0 is a minor release of Ferrum Edge on the 1.x line. It fixes security
+problems, and it refuses settings that earlier releases accepted but did not
+enforce. Read these points before you upgrade:
+
+- **Check your configuration before you upgrade.** Changes marked **Breaking**
+  refuse mesh policies, Istio resources, HTTPRoutes, FIPS plugin settings and AI
+  requests that Ferrum cannot honour. A refused mesh resource can close the
+  workloads or hosts that it covers. The upgrade guide has a table of the changes,
+  with a command for each kind of Kubernetes resource.
+- **Review your mesh policies.** Method wildcards, single values of `scope` and
+  `permission` claims, and ports with a leading zero now match, as in Istio. Some
+  ALLOW policies grant more requests than before.
+- **Upgrade control planes and data planes together.** The refusals protect you
+  only when both run the same build.
+- `ai_semantic_firewall` inspects ordinary provider streams with its default
+  settings. The default of `streaming.max_window_bytes` had to change for this: with
+  the old one, one event of more than about 1300 bytes cut the stream or passed
+  uninspected.
+- AI plugins read more of a request and an answer: tools that Anthropic runs, tool
+  results, and `custom` tool calls.
+
+There are no new `FERRUM_*` settings and no database migration, so a 1.5.0 database
+is used as is. From 1.4.0 or earlier, the migration of 1.5.0 applies: back up the
+database first. ConfigSync revision `12` is unchanged; the build identity becomes
+`1.6.0+configsync.r12`, so mixed `1.5.0`/`1.6.0` CP/DP peers refuse to sync and must
+be upgraded together. Consumers pair Edge `v1.6.0` with `contracts-edge-1.6.0`. See
+[Upgrading to 1.6.0](docs/upgrade_guide.md#upgrading-to-160) for the steps.
+
 ### Added
 
 - The `ferrum-mesh` chart accepts `eastWest.extraVolumes` and `eastWest.extraVolumeMounts`, so
@@ -431,7 +461,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-The [upgrade guide](docs/upgrade_guide.md#unreleased-changes) shows how to find the configurations that the
+The [upgrade guide](docs/upgrade_guide.md#upgrading-to-160) shows how to find the configurations that the
 breaking changes below affect, and what to do.
 
 - **Breaking. Mesh authorization policies refuse matchers that Ferrum does not support.** Affected are `AuthorizationPolicy`
