@@ -24,7 +24,8 @@
 //!   can name is ungovernable.
 //! - **buffered response tool calls**: OpenAI `choices[].message.tool_calls[]`
 //!   and the legacy `choices[].message.function_call`, OpenAI Responses
-//!   `output[]` `function_call` items, Anthropic `content[]` `tool_use` blocks
+//!   `output[]` `function_call` and `custom_tool_call` items, Anthropic
+//!   `content[]` `tool_use` blocks
 //!   and the `server_tool_use` / `mcp_tool_use` blocks of a tool Anthropic runs,
 //!   Google `candidates[].content.parts[].functionCall`, Cohere v2
 //!   `message.tool_calls[]`, and Bedrock Converse
@@ -35,7 +36,8 @@
 //!   `content_block_delta` (`input_json_delta`) blocks, Cohere v2
 //!   `tool-call-start` / `tool-call-delta` events, Google
 //!   `candidates[].content.parts[].functionCall` chunks, and OpenAI Responses
-//!   `response.output_item.added` / `response.function_call_arguments.delta`
+//!   `response.output_item.added` / `response.function_call_arguments.delta` /
+//!   `response.custom_tool_call_input.delta`
 //!   events (whose `.done` / `response.completed` restatements must match the
 //!   accumulated call exactly), accumulated across
 //!   split frames; tool-call frames are HELD until
@@ -3296,13 +3298,13 @@ impl AiToolGovernor {
         }
 
         if let Some(output) = json.get_mut("output").and_then(Value::as_array_mut) {
-            for item in output
-                .iter_mut()
-                .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
-            {
+            for item in output {
+                let Some(input_key) = responses_call_input_key(item) else {
+                    continue;
+                };
                 match self.redact_named_arguments(
                     Some(item),
-                    "arguments",
+                    input_key,
                     &mut redacted_argument_bytes,
                     redaction_memos,
                 ) {
@@ -5553,12 +5555,14 @@ impl StreamingToolCallAccumulator {
 
     /// OpenAI Responses streaming events, accumulated per `output_index`:
     ///
-    /// - `response.output_item.added` with a `function_call` item opens the call
-    ///   (name, `call_id`, and any initial `arguments`);
-    /// - `response.function_call_arguments.delta` appends `delta`;
-    /// - `response.function_call_arguments.done`, `response.output_item.done`,
-    ///   and every `response.*` event that embeds the `response` object (its
-    ///   `output[]` `function_call` items, e.g. `response.completed`) restate the
+    /// - `response.output_item.added` with a call item
+    ///   ([`responses_call_input_key`]) opens the call (name, `call_id`, and any
+    ///   initial input);
+    /// - `response.function_call_arguments.delta` and
+    ///   `response.custom_tool_call_input.delta` append `delta`;
+    /// - the `.done` events of both, `response.output_item.done`,
+    ///   and every `response.*` event that embeds the `response` object (the
+    ///   call items of its `output[]`, e.g. `response.completed`) restate the
     ///   COMPLETE call. A client may act on any of these, so each restatement
     ///   must match what the deltas built exactly — a different name or
     ///   arguments makes the batch ungovernable (fail closed). A restatement of
@@ -5572,40 +5576,49 @@ impl StreamingToolCallAccumulator {
         }
         match kind {
             "response.output_item.added" | "response.output_item.done" => {
-                if let Some(item) = frame.get("item").filter(|item| {
-                    item.get("type").and_then(Value::as_str) == Some("function_call")
-                }) {
+                if let Some((item, input_key)) = frame
+                    .get("item")
+                    .and_then(|item| Some((item, responses_call_input_key(item)?)))
+                {
+                    let input = item.get(input_key);
                     match block_output_index(frame) {
                         Some(index) if kind == "response.output_item.added" => {
-                            self.open_responses_call(index, item);
+                            self.open_responses_call(index, item, input);
                         }
-                        Some(index) => self.restate_responses_call(
-                            index,
-                            item.get("name"),
-                            item.get("arguments"),
-                        ),
+                        Some(index) => {
+                            self.restate_responses_call(index, item.get("name"), input);
+                        }
                         None => self.malformed = true,
                     }
                 }
             }
-            "response.function_call_arguments.delta" => match block_output_index(frame) {
-                Some(index) => {
-                    let slot = ToolSlot::ResponsesItem(index);
-                    if !self.positions.contains_key(&(0usize, slot)) {
-                        // Argument bytes for a call no event opened: the call
-                        // stays never-named and therefore ungovernable.
-                        self.malformed = true;
+            "response.function_call_arguments.delta" | "response.custom_tool_call_input.delta" => {
+                match block_output_index(frame) {
+                    Some(index) => {
+                        let slot = ToolSlot::ResponsesItem(index);
+                        if !self.positions.contains_key(&(0usize, slot)) {
+                            // Argument bytes for a call no event opened: the call
+                            // stays never-named and therefore ungovernable.
+                            self.malformed = true;
+                        }
+                        self.push_delta(0, slot, None, None, frame.get("delta"));
                     }
-                    self.push_delta(0, slot, None, None, frame.get("delta"));
+                    None => self.malformed = true,
                 }
-                None => self.malformed = true,
-            },
-            "response.function_call_arguments.done" => match block_output_index(frame) {
-                Some(index) => {
-                    self.restate_responses_call(index, frame.get("name"), frame.get("arguments"));
+            }
+            "response.function_call_arguments.done" | "response.custom_tool_call_input.done" => {
+                let input_key = if kind == "response.function_call_arguments.done" {
+                    "arguments"
+                } else {
+                    "input"
+                };
+                match block_output_index(frame) {
+                    Some(index) => {
+                        self.restate_responses_call(index, frame.get("name"), frame.get(input_key));
+                    }
+                    None => self.malformed = true,
                 }
-                None => self.malformed = true,
-            },
+            }
             _ => {}
         }
         // Lifecycle events (`response.created`, `response.in_progress`,
@@ -5618,8 +5631,8 @@ impl StreamingToolCallAccumulator {
             None | Some(Value::Null) => {}
             Some(Value::Array(items)) => {
                 for (index, item) in items.iter().enumerate() {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        self.restate_responses_call(index, item.get("name"), item.get("arguments"));
+                    if let Some(input_key) = responses_call_input_key(item) {
+                        self.restate_responses_call(index, item.get("name"), item.get(input_key));
                     }
                 }
             }
@@ -5629,7 +5642,7 @@ impl StreamingToolCallAccumulator {
 
     /// `response.output_item.added`: open the call at `index`. A second open of
     /// the same index is an identity change, never a continuation.
-    fn open_responses_call(&mut self, index: usize, item: &Value) {
+    fn open_responses_call(&mut self, index: usize, item: &Value, input: Option<&Value>) {
         let slot = ToolSlot::ResponsesItem(index);
         if self.positions.contains_key(&(0usize, slot)) {
             self.malformed = true;
@@ -5643,7 +5656,7 @@ impl StreamingToolCallAccumulator {
                 None
             }
         };
-        self.push_delta(0, slot, call_id, item.get("name"), item.get("arguments"));
+        self.push_delta(0, slot, call_id, item.get("name"), input);
     }
 
     /// A complete restatement of the call at `index`. Matches what was
@@ -7490,10 +7503,22 @@ fn frame_has_tool_calls(frame: &Value) -> bool {
         || responses_frame_has_tool_calls(frame)
 }
 
-/// OpenAI Responses frame: a `function_call` output item event, a
-/// function-call arguments event, or a lifecycle event whose embedded
-/// `response.output` holds a `function_call` item (or is not an array, which
-/// the accumulator flags as malformed).
+/// The member with the input of an OpenAI Responses `output[]` item that calls a
+/// tool the client runs by name: the JSON source in `arguments` of a
+/// `function_call`, or the free text in `input` of a `custom_tool_call`. `None`
+/// for every other item, such as the call of a tool that OpenAI runs.
+fn responses_call_input_key(item: &Value) -> Option<&'static str> {
+    match item.get("type").and_then(Value::as_str) {
+        Some("function_call") => Some("arguments"),
+        Some("custom_tool_call") => Some("input"),
+        _ => None,
+    }
+}
+
+/// OpenAI Responses frame: an output item event of a call
+/// ([`responses_call_input_key`]), an event with the input of one, or a
+/// lifecycle event whose embedded `response.output` holds a call item (or is not
+/// an array, which the accumulator flags as malformed).
 fn responses_frame_has_tool_calls(frame: &Value) -> bool {
     let Some(kind) = frame.get("type").and_then(Value::as_str) else {
         return false;
@@ -7505,16 +7530,16 @@ fn responses_frame_has_tool_calls(frame: &Value) -> bool {
         "response.output_item.added" | "response.output_item.done" => {
             if frame
                 .get("item")
-                .and_then(|item| item.get("type"))
-                .and_then(Value::as_str)
-                == Some("function_call")
+                .and_then(responses_call_input_key)
+                .is_some()
             {
                 return true;
             }
         }
-        "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-            return true;
-        }
+        "response.function_call_arguments.delta"
+        | "response.function_call_arguments.done"
+        | "response.custom_tool_call_input.delta"
+        | "response.custom_tool_call_input.done" => return true,
         _ => {}
     }
     match frame
@@ -7524,7 +7549,7 @@ fn responses_frame_has_tool_calls(frame: &Value) -> bool {
         None | Some(Value::Null) => false,
         Some(Value::Array(items)) => items
             .iter()
-            .any(|item| item.get("type").and_then(Value::as_str) == Some("function_call")),
+            .any(|item| responses_call_input_key(item).is_some()),
         Some(_) => true,
     }
 }
@@ -7938,6 +7963,7 @@ const TOOL_CALL_MARKER_TYPES: &[&str] = &[
     "server_tool_use",
     "mcp_tool_use",
     "function_call",
+    "custom_tool_call",
     "tool-call",
 ];
 
@@ -8078,11 +8104,11 @@ fn claimed_response_tool_call_nodes(json: &Value) -> HashSet<usize> {
             }
         }
     }
-    // OpenAI Responses `output[]` function_call items.
+    // OpenAI Responses `output[]` call items.
     if let Some(output) = json.get("output").and_then(Value::as_array) {
         for item in output
             .iter()
-            .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+            .filter(|item| responses_call_input_key(item).is_some())
         {
             claimed.insert(node_addr(item));
         }
@@ -8198,7 +8224,7 @@ fn claimed_stream_frame_nodes(frame: &Value) -> HashSet<usize> {
         Some(kind) if kind.starts_with("response.") => {
             if let Some(item) = frame
                 .get("item")
-                .filter(|item| item.get("type").and_then(Value::as_str) == Some("function_call"))
+                .filter(|item| responses_call_input_key(item).is_some())
             {
                 claimed.insert(node_addr(item));
             }
@@ -8207,9 +8233,10 @@ fn claimed_stream_frame_nodes(frame: &Value) -> HashSet<usize> {
                 .and_then(|response| response.get("output"))
                 .and_then(Value::as_array)
             {
-                for item in output.iter().filter(|item| {
-                    item.get("type").and_then(Value::as_str) == Some("function_call")
-                }) {
+                for item in output
+                    .iter()
+                    .filter(|item| responses_call_input_key(item).is_some())
+                {
                     claimed.insert(node_addr(item));
                 }
             }
@@ -8243,7 +8270,8 @@ fn tool_call_marker_is_live(value: &Value) -> bool {
 /// transformer can leave more than one of them in a single body):
 /// - **OpenAI Chat Completions** — `choices[].message.tool_calls[]` and the
 ///   legacy `choices[].message.function_call`.
-/// - **OpenAI Responses** — `output[]` items of `type: "function_call"`.
+/// - **OpenAI Responses** — `output[]` items of `type: "function_call"` or
+///   `"custom_tool_call"`.
 /// - **Anthropic Messages** — `content[]` blocks of `type: "tool_use"`,
 ///   `"server_tool_use"` or `"mcp_tool_use"`.
 /// - **Amazon Bedrock Converse** — `output.message.content[].toolUse`.
@@ -8326,19 +8354,20 @@ fn extract_openai_function_entry(function: Option<&Value>, extract: &mut Respons
     extract.push_named(name, function.and_then(|f| f.get("arguments")));
 }
 
-/// OpenAI Responses API: `output[]` items of `type: "function_call"` carrying
-/// `name` plus an `arguments` JSON string. Bedrock Converse also uses a
-/// top-level `output`, but as an OBJECT — the array check keeps the two apart.
+/// OpenAI Responses API: `output[]` items that call a tool of the client, with
+/// the `name` and the input that [`responses_call_input_key`] finds. Bedrock
+/// Converse also uses a top-level `output`, but as an OBJECT — the array check
+/// keeps the two apart.
 fn extract_openai_responses_tool_calls(json: &Value, extract: &mut ResponseToolCallExtract) {
     let Some(output) = json.get("output").and_then(Value::as_array) else {
         return;
     };
     for item in output {
-        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+        let Some(input_key) = responses_call_input_key(item) else {
             continue;
-        }
+        };
         let name = item.get("name").and_then(Value::as_str);
-        extract.push_named(name, item.get("arguments"));
+        extract.push_named(name, item.get(input_key));
     }
 }
 

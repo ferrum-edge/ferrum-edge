@@ -12135,6 +12135,12 @@ async fn buffered_provider_tool_calls_redact_arguments_in_place() {
                 "arguments": format!(r#"{{"token":"{secret}"}}"#)
             }]
         }),
+        json!({
+            "output": [{
+                "type": "custom_tool_call", "name": "get_weather",
+                "input": format!("weather --token {secret}")
+            }]
+        }),
     ];
 
     for body in bodies {
@@ -16104,6 +16110,230 @@ mod launch_review {
         let (out, terminated) = drive(&plugin, &[body.as_bytes()]).await;
         assert!(terminated);
         assert!(!String::from_utf8_lossy(&out).contains("danger"));
+    }
+
+    // --- Custom tool calls of the OpenAI Responses API ----------------------
+
+    fn custom_call_item(name: &str, input: &str) -> Value {
+        json!({"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":name,"input":input})
+    }
+
+    /// The events in which a Responses API stream hands over one custom tool call.
+    fn custom_call_events(name: &str, deltas: &[&str], done_input: &str) -> Vec<Value> {
+        let mut events = vec![json!({"type":"response.output_item.added","output_index":0,
+                "item":custom_call_item(name, "")})];
+        events.extend(deltas.iter().map(|delta| {
+            json!({"type":"response.custom_tool_call_input.delta","item_id":"ctc_1","output_index":0,"delta":delta})
+        }));
+        events.extend([
+            json!({"type":"response.custom_tool_call_input.done","item_id":"ctc_1","output_index":0,"input":done_input}),
+            json!({"type":"response.output_item.done","output_index":0,
+                "item":custom_call_item(name, done_input)}),
+            json!({"type":"response.completed","response":{"id":"resp_1","status":"completed",
+                "output":[custom_call_item(name, done_input)]}}),
+        ]);
+        events
+    }
+
+    fn responses_events(events: &[Value]) -> String {
+        events
+            .iter()
+            .map(|event| responses_event(event["type"].as_str().unwrap(), event.clone()))
+            .collect()
+    }
+
+    /// The live inspector and the buffered hook read the same stream.
+    async fn assert_stream_is_refused(config: &Value, body: &str, withheld: &str) {
+        let (out, terminated) = drive(&make(config.clone()), &[body.as_bytes()]).await;
+        assert!(terminated, "{body}");
+        assert!(!String::from_utf8_lossy(&out).contains(withheld), "{body}");
+
+        let mut buffered = config.clone();
+        buffered["inspect"] = json!({"response_tool_calls": true});
+        let mut headers =
+            HashMap::from([("content-type".to_string(), "text/event-stream".to_string())]);
+        let result = make(buffered)
+            .on_response_body(
+                &mut create_test_context(),
+                200,
+                &mut headers,
+                body.as_bytes(),
+            )
+            .await;
+        assert!(matches!(result, PluginResult::Reject { .. }), "{body}");
+    }
+
+    #[tokio::test]
+    async fn responses_custom_calls_are_governed_by_name() {
+        let plugin = make(json!({
+            "default_action": "deny",
+            "tools": { "safe": { "action": "allow" } }
+        }));
+        for (name, status) in [("safe", None), ("danger", Some(403)), ("", Some(502))] {
+            let body = json!({"object":"response","output":[custom_call_item(name, "ls -l")]});
+            let (result, ctx) = govern_buffered(&plugin, body).await;
+            match status {
+                None => {
+                    assert_continue(result);
+                    assert_eq!(
+                        ctx.metadata
+                            .get("ai_tool_governor.tool_names")
+                            .map(String::as_str),
+                        Some("safe")
+                    );
+                }
+                status => {
+                    assert_reject(result, status);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_input_of_a_responses_custom_call_is_checked_as_text() {
+        let body =
+            |input: &str| json!({"object":"response","output":[custom_call_item("run", input)]});
+        for (policy, input, allowed) in [
+            (json!({"max_arg_bytes": 5}), "ls", true),
+            (json!({"max_arg_bytes": 5}), "ls -la", false),
+            (
+                json!({"blocked_arg_patterns": [{"name": "rm", "regex": "rm -rf"}]}),
+                "rm -rf /",
+                false,
+            ),
+            // The input is no JSON source, so a backslash in it is no escape.
+            (
+                json!({"blocked_arg_patterns": [{"name": "rm", "regex": "rm -rf"}]}),
+                r"grep \d",
+                true,
+            ),
+            // Only an input that is JSON can have arguments.
+            (json!({"required_args": ["path"]}), "ls", false),
+            (json!({"required_args": ["path"]}), r#"{"path":"/"}"#, true),
+        ] {
+            let mut policy = policy;
+            policy["action"] = json!("allow");
+            let plugin = make(json!({"tools": {"run": policy}}));
+            let (result, _) = govern_buffered(&plugin, body(input)).await;
+            assert_eq!(
+                matches!(result, PluginResult::Continue),
+                allowed,
+                "{policy} {input}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_custom_call_stream_is_released_byte_identical() {
+        let plugin = make(deny_by_default_streaming());
+        let body = responses_events(&custom_call_events("safe", &["ls ", "-l"], "ls -l"));
+        let (first, second) = body.as_bytes().split_at(body.len() / 3);
+        let (out, terminated) = drive(&plugin, &[first, second]).await;
+        assert!(
+            !terminated,
+            "an allowed custom call must not cut the stream"
+        );
+        assert_eq!(out, body.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn responses_custom_call_stream_is_refused_like_a_function_call() {
+        let config = deny_by_default_streaming();
+        assert_stream_is_refused(
+            &config,
+            &responses_events(&custom_call_events("danger", &["ls"], "ls")),
+            "danger",
+        )
+        .await;
+        // A client may act on any of the events, so each one is enough.
+        for event in custom_call_events("danger", &["ls"], "ls") {
+            assert_stream_is_refused(&config, &responses_events(&[event]), "danger").await;
+        }
+        // The finished input differs from what the deltas built.
+        assert_stream_is_refused(
+            &config,
+            &responses_events(&custom_call_events("safe", &["ls"], "rm -rf")),
+            "rm -rf",
+        )
+        .await;
+        // Only the joined deltas hold the blocked text.
+        let config = json!({
+            "default_action": "deny",
+            "tools": { "safe": { "action": "allow",
+                "blocked_arg_patterns": [{ "name": "rm", "regex": "rm -rf" }] } },
+            "inspect": { "response_tool_calls": false, "streaming_response_tool_calls": true }
+        });
+        assert_stream_is_refused(
+            &config,
+            &responses_events(&custom_call_events("safe", &["rm ", "-rf /"], "rm -rf /")),
+            "-rf",
+        )
+        .await;
+    }
+
+    /// The documented limits: a call that has no tool name of the client gets no
+    /// verdict, whatever `default_action` is.
+    #[tokio::test]
+    async fn calls_of_built_in_tools_are_outside_the_policy() {
+        let gemini =
+            |part: Value| json!({"candidates":[{"content":{"role":"model","parts":[part]}}]});
+        let responses = |item: Value| json!({"object":"response","output":[item]});
+        for (body, forwarded) in [
+            (
+                responses(json!({"type":"web_search_call","id":"ws_1","action":{"query":"q"}})),
+                true,
+            ),
+            (
+                responses(json!({"type":"code_interpreter_call","id":"ci_1","code":"1"})),
+                true,
+            ),
+            (
+                responses(json!({"type":"mcp_call","id":"m_1","name":"find","arguments":"{}"})),
+                true,
+            ),
+            (
+                responses(json!({"type":"shell_call","call_id":"c","action":{"commands":["ls"]}})),
+                true,
+            ),
+            (
+                responses(json!({"type":"computer_call","call_id":"c","action":{"type":"wait"}})),
+                true,
+            ),
+            (
+                gemini(json!({"executableCode":{"language":"PYTHON","code":"1"}})),
+                true,
+            ),
+            (
+                gemini(json!({"toolCall":{"toolType":"GOOGLE_MAPS","args":{"query":"q"}}})),
+                false,
+            ),
+        ] {
+            let plugin = make(json!({"default_action": "deny"}));
+            let case = body.to_string();
+            let (result, _) = govern_buffered(&plugin, body).await;
+            assert_eq!(
+                matches!(result, PluginResult::Continue),
+                forwarded,
+                "{case}"
+            );
+        }
+    }
+
+    /// A custom call where no extractor reads is no answer without a call.
+    #[tokio::test]
+    async fn a_custom_call_outside_the_output_list_is_ungovernable() {
+        let plugin = make(json!({
+            "default_action": "deny",
+            "tools": { "safe": { "action": "allow" } }
+        }));
+        for body in [
+            json!({"object":"response","output":[],"items":[custom_call_item("safe", "ls")]}),
+            json!({"object":"response","output":[custom_call_item("safe", "ls")],
+                "items":[custom_call_item("danger", "ls")]}),
+        ] {
+            let (result, _) = govern_buffered(&plugin, body).await;
+            assert_reject(result, Some(502));
+        }
     }
 
     // --- CLAUDE-9: per-tool caller identity scopes --------------------------
