@@ -16201,7 +16201,7 @@ mod launch_review {
                 "rm -rf /",
                 false,
             ),
-            // The input is no JSON source, so a backslash in it is no escape.
+            // This input is no JSON document, so a backslash in it is no escape.
             (
                 json!({"blocked_arg_patterns": [{"name": "rm", "regex": "rm -rf"}]}),
                 r"grep \d",
@@ -16219,6 +16219,46 @@ mod launch_review {
                 matches!(result, PluginResult::Continue),
                 allowed,
                 "{policy} {input}"
+            );
+        }
+    }
+
+    /// The tool may read its input as JSON. An input that is a JSON document as a
+    /// whole is therefore checked like the arguments of a function call.
+    #[tokio::test]
+    async fn a_responses_custom_call_input_that_is_json_is_checked_like_arguments() {
+        let plugin = make(json!({
+            "default_action": "deny",
+            "tools": {
+                "plain": { "action": "allow" },
+                "patterns": { "action": "allow",
+                    "blocked_arg_patterns": [{ "name": "rm", "regex": "rm -rf" }] }
+            },
+            "inspect": { "response_tool_calls": true, "streaming_response_tool_calls": true }
+        }));
+        for (tool, input, allowed) in [
+            ("plain", r#"{"a":1,"b":2}"#, true),
+            ("plain", r#"{"a":1,"a":2}"#, false),
+            // Text around the document: the input is no JSON.
+            ("plain", r#"x = {"a":1,"a":2}"#, true),
+            ("patterns", r#""\u0072m -rf /""#, false),
+            ("patterns", r#"echo "\u0072m -rf /""#, true),
+        ] {
+            let body = json!({"object":"response","output":[custom_call_item(tool, input)]});
+            let (result, _) = govern_buffered(&plugin, body).await;
+            assert_eq!(
+                matches!(result, PluginResult::Continue),
+                allowed,
+                "buffered: {tool} {input}"
+            );
+
+            let stream = responses_events(&custom_call_events(tool, &[input], input));
+            let (out, terminated) = drive(&plugin, &[stream.as_bytes()]).await;
+            assert_eq!(!terminated, allowed, "streamed: {tool} {input}");
+            assert_eq!(
+                out == stream.as_bytes(),
+                allowed,
+                "streamed: {tool} {input}"
             );
         }
     }

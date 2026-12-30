@@ -54,9 +54,12 @@ These changes are on `main` and move into the section of the next minor release.
 A match there has the same effect as one in other text.
 
 **You are affected if** a rule matches text that an answer quotes from a source, or text that a
-tool of Google was given or returned. `ferrum-edge validate` cannot see this. An answer with many
-citations also sends more text to the embedding provider of `ai_semantic_firewall`. More than
-1024 texts in one answer make it uninspectable, as before.
+tool of Google was given or returned. `ferrum-edge validate` cannot see this.
+
+`ai_semantic_firewall` sends this text to its embedding provider like any other text, also in
+`mode: dry_run`. Before you upgrade, check that the provider may receive passages from cited sources
+and the inputs and results of Gemini tools. Each different citation text also counts as one text, and
+more than 1024 texts in one answer make it uninspectable, as before.
 
 An Anthropic event stream whose text block starts with citations is now uninspectable, as a stream
 with `citations_delta` events already was. `on_error` in `ai_semantic_firewall` and `action` in
@@ -81,7 +84,7 @@ such a route, and its policy does not allow the custom tools that your clients d
 | Setting under `inspect` | Default | What happens to such an answer |
 |---|---|---|
 | `response_tool_calls` | `true` | It is refused. With the setting below off, so is a stream, which the plugin then buffers |
-| `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call; any other answer is refused |
+| `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call. A buffered stream, and a JSON answer to a streaming request, are refused. A JSON answer to any other request is checked only with the setting above |
 
 An instance with both set to `false` is not affected. `ferrum-edge validate` cannot see this.
 
@@ -597,7 +600,7 @@ default), that is every such tool without a key.
 | Setting under `inspect` | Default | What happens to such an answer |
 |---|---|---|
 | `response_tool_calls` | `true` | It is refused. With the setting below off, so is a stream, which the plugin then buffers |
-| `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call; any other answer is refused |
+| `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call. A buffered stream, and a JSON answer to a streaming request, are refused. A JSON answer to any other request is checked only with the setting above |
 
 An instance with both set to `false` is not affected.
 

@@ -15,9 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   redacted or reported like one in other text. `max_completion_length` of the guard does not count this text. Affected:
   instances whose rules match text that an answer quotes from a source, or that a tool of Google was given or returned.
   To see what your rules match, use `action: warn` in the guard and `mode: dry_run` in the firewall, in a test
-  environment. An answer with many citations sends more text to the embedding provider of the firewall, and counts more
-  towards its limit of 1024 texts. An Anthropic stream whose text block starts with citations is now uninspectable, as one
-  with `citations_delta` events already was. See
+  environment. The firewall sends this text to its embedding provider like any other text, also in `mode: dry_run`, so
+  check that the provider may receive it. Each different citation text counts towards the limit of 1024 texts. An
+  Anthropic stream whose text block starts with citations is now uninspectable, as one with `citations_delta` events
+  already was. See
   [the upgrade guide](docs/upgrade_guide.md#ai-plugins-read-citations-and-the-tool-parts-of-gemini).
 - **`ai_tool_governor` governs custom tool calls of the OpenAI Responses API (Breaking).** A `custom_tool_call` item
   follows the tool policy under its `name`, like a `function_call`, in buffered and streamed answers. Argument rules and

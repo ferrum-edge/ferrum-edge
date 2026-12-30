@@ -59,6 +59,10 @@ A `custom_tool_call` item calls a tool that the client runs, like a
 - **The input is free text.** `max_arg_bytes`, `blocked_arg_patterns`, and the
   action `redact_args` work on the text as it is. `required_args` and
   `json_schema` need JSON, so they refuse an input that is not JSON.
+- **An input that is a JSON document as a whole is checked like `arguments` too**,
+  because the tool may read it as JSON. `blocked_arg_patterns` then also see it
+  with its JSON escapes decoded, and one with duplicate member names is
+  ungovernable, whatever the policy of the tool says.
 
 The calls that [Limitations](#limitations-mvp) lists for this API are not governed.
 
