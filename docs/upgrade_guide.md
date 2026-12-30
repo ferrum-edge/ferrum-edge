@@ -38,6 +38,60 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Unreleased changes
+
+These changes are on `main` and move into the section of the next minor release.
+
+### AI plugins read citations and the tool parts of Gemini
+
+**Breaking.** In a buffered answer, `ai_response_guard` and `ai_semantic_firewall` also read:
+
+| Provider | Now read |
+|---|---|
+| Anthropic | `cited_text`, `document_title`, `title` and `source` of each entry in the `citations[]` of a content block |
+| Gemini | `functionResponse.response`, `toolCall.args` and `toolResponse.response` of each part |
+
+A match there has the same effect as one in other text.
+
+**You are affected if** a rule matches text that an answer quotes from a source, or text that a
+tool of Google was given or returned. `ferrum-edge validate` cannot see this. An answer with many
+citations also sends more text to the embedding provider of `ai_semantic_firewall`. More than
+1024 texts in one answer make it uninspectable, as before.
+
+An Anthropic event stream whose text block starts with citations is now uninspectable, as a stream
+with `citations_delta` events already was. `on_error` in `ai_semantic_firewall` and `action` in
+`ai_response_guard` decide what happens to it.
+
+**Operator action:** none if your rules should apply to this text. To see first what they match,
+use `action: warn` in `ai_response_guard` and `mode: dry_run` in `ai_semantic_firewall`. The
+instance then refuses and redacts no match, also in other text, so do this in a test environment.
+To leave the text out, use an `extraction.response_json_paths` list in `ai_semantic_firewall`
+without `$.content[*].text` or `$.candidates[*].content.parts[*].text`. The answer itself is then
+not inspected either.
+
+### `ai_tool_governor` governs custom tool calls of the Responses API
+
+**Breaking.** A `custom_tool_call` item in an answer of the OpenAI Responses API follows the tool
+policy like a `function_call` item.
+
+**You are affected if** an instance with `mode: enforce` (the default) inspects the answers of
+such a route, and its policy does not allow the custom tools that your clients define. With
+`default_action: deny` (the default), that is every custom tool without a key.
+
+| Setting under `inspect` | Default | What happens to such an answer |
+|---|---|---|
+| `response_tool_calls` | `true` | It is refused. With the setting below off, so is a stream, which the plugin then buffers |
+| `streaming_response_tool_calls` | `false` | A live stream is cut at the first held call; any other answer is refused |
+
+An instance with both set to `false` is not affected. `ferrum-edge validate` cannot see this.
+
+**Operator action:** search your clients for tools with `"type": "custom"`, and add a key for each
+under its `name`. The key `custom` is not enough. Do not use `required_args` or `json_schema` for a
+tool whose input is not JSON: they refuse it. To see the names first, run the instance with
+`mode: dry_run` and one of the two settings on: the transaction log then has them in
+`ai_tool_governor.tool_names`. The instance refuses nothing in this mode, so do this in a test
+environment.
+
 ## Upgrading to 1.6.0
 
 1.6.0 is a minor release on the 1.x line. The frozen `V001` core database schema

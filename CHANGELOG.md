@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **`ai_response_guard` and `ai_semantic_firewall` read more of a buffered answer (Breaking).** They now read the
+  sources that an Anthropic text block cites (`cited_text`, `document_title`, `title` and `source` in `citations[]`), and
+  the `functionResponse.response`, `toolCall.args` and `toolResponse.response` of a Gemini part. A match there is refused,
+  redacted or reported like one in other text. `max_completion_length` of the guard does not count this text. Affected:
+  instances whose rules match text that an answer quotes from a source, or that a tool of Google was given or returned.
+  To see what your rules match, use `action: warn` in the guard and `mode: dry_run` in the firewall, in a test
+  environment. An answer with many citations sends more text to the embedding provider of the firewall, and counts more
+  towards its limit of 1024 texts. An Anthropic stream whose text block starts with citations is now uninspectable, as one
+  with `citations_delta` events already was. See
+  [the upgrade guide](docs/upgrade_guide.md#ai-plugins-read-citations-and-the-tool-parts-of-gemini).
+- **`ai_tool_governor` governs custom tool calls of the OpenAI Responses API (Breaking).** A `custom_tool_call` item
+  follows the tool policy under its `name`, like a `function_call`, in buffered and streamed answers. Argument rules and
+  `redact_args` work on its `input`, which is free text: `required_args` and `json_schema` refuse an input that is not
+  JSON. Affected: instances with `mode: enforce` that inspect answers of this API, whose policy does not allow the custom
+  tools that the clients use. With `default_action: deny` that is every custom tool without a key. Add a key for each
+  tool under its name; the key `custom` is not enough. See
+  [the upgrade guide](docs/upgrade_guide.md#ai_tool_governor-governs-custom-tool-calls-of-the-responses-api).
+- The page of `ai_tool_governor` lists the calls that it does not govern in an answer: those of tools that OpenAI or
+  Google run, and of the built-in tools of the Responses API that the client runs.
+
+### Fixed
+
+- `ai_semantic_firewall`: with `streaming_response: buffer`, a forwarded stream that has a provider event without a
+  verdict now leaves the log line that `inspect` writes, with the reason `unmapped_provider_stream`. In both modes that
+  includes a Chat Completions fragment whose tool input is not a string. What is forwarded does not change.
+
 ## [1.6.0] - 2026-12-30
 
 1.6.0 is a minor release of Ferrum Edge on the 1.x line. It fixes security
