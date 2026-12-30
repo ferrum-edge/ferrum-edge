@@ -36,8 +36,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `ai_semantic_firewall`: with `streaming_response: buffer`, a forwarded event stream (SSE) that has a provider event
   without a verdict now leaves the log line that `inspect` writes, with the reason `unmapped_provider_stream`. In both
-  modes that includes a Chat Completions fragment whose tool input is not a string but an object or array with text in
-  it. What is forwarded does not change.
+  modes that includes a Chat Completions fragment in `delta.tool_calls[]` whose tool input is not a string but an object
+  or array with text in it. What is forwarded does not change.
 - `ai_tool_governor`: a stream of JSON records with a single event of the OpenAI Responses API is read like a longer
   one, so a tool call in it follows the policy. It was refused as an unknown shape, also for an allowed function.
 

@@ -202,7 +202,8 @@ stream it is:
 Either `response_tool_calls` or `streaming_response_tool_calls` governs both
 forms, whether or not the request asked for a stream. A single JSON object that is
 not labelled as a record stream stays outside a streaming-only configuration,
-unless the request asked for a stream. Every record or frame is
+unless the request asked for a stream or its body could not be inspected. Every
+record or frame is
 read in the shapes of both rows of the inspection table, and the calls of the
 whole stream are evaluated before any byte is delivered:
 

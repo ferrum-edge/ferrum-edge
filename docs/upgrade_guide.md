@@ -111,8 +111,10 @@ defaults). The transaction log then has the names in `ai_tool_governor.tool_name
 exceptions:
 
 - The list is bounded. If the log has `ai_tool_governor.observations_omitted`, names can be missing.
-- An answer with a JSON `input` that has the same member twice is logged without names, with
-  `ai_tool_governor.uninspectable_reason` set to `ambiguous_json`.
+- An answer with a call that the plugin cannot read, and that it refuses in `mode: enforce`, is
+  logged without names. If the cause is a JSON `input` that has the same member twice, the log has
+  `ai_tool_governor.uninspectable_reason` set to `ambiguous_json`. Other causes, such as a call
+  without a name, can leave no entry.
 
 ## Upgrading to 1.6.0
 
