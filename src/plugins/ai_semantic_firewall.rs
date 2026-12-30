@@ -22,7 +22,7 @@ use url::{Host, Url};
 use super::utils::ai_message_shapes::{
     ContextKind, ContextValue, PromptSideText, for_each_gemini_content, has_prompt_side_text,
     is_request_batch, one_or_many, request_batches, visit_cohere_tools, visit_context_block,
-    visit_prompt_side_texts, visit_rag_document, visit_tool_output,
+    visit_gemini_tool_json, visit_prompt_side_texts, visit_rag_document, visit_tool_output,
 };
 use super::utils::ai_request_schemas::{
     StructuredKind, ToolPart, ToolShape, request_conflict, structured_members,
@@ -30,10 +30,11 @@ use super::utils::ai_request_schemas::{
 };
 use super::utils::ai_response_shapes::{
     JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField, RecordTextAssembler,
-    cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
+    block_citations, cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
     is_responses_event, looks_like_json, parse_json_records, part_annotations,
     response_error_message, stream_frame_array, strip_json_bom, tool_call_values,
-    visit_annotation_texts, visit_message_side_texts, visit_output_item_fields,
+    visit_annotation_texts, visit_citation_texts, visit_message_side_texts,
+    visit_output_item_fields,
 };
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
@@ -1589,6 +1590,7 @@ impl AiSemanticFirewall {
                 "body_too_large",
             );
         }
+        let mut unread_stream_event = false;
         let segments = if event_stream {
             let streaming_inspection_requested = buffer_streaming_marker_set(ctx)
                 || windowed_streaming_marker_set(ctx)
@@ -1610,15 +1612,16 @@ impl AiSemanticFirewall {
                     "ambiguous_json",
                 );
             }
-            let (segments, fully_parsed) =
-                reassemble_sse_response_segments(body, &self.engine.extraction);
-            if (!fully_parsed && (was_governed || streaming_inspection_requested))
-                || (segments.is_empty() && streaming_inspection_requested)
+            let governed = was_governed || streaming_inspection_requested;
+            let stream = reassemble_sse_response_segments(body, &self.engine.extraction);
+            if (!stream.fully_inspectable && governed)
+                || (stream.segments.is_empty() && streaming_inspection_requested)
             {
                 self.set_response_hash(ctx, digest.into_hex());
                 return self.engine.handle_uninspectable_buffered_stream(ctx);
             }
-            segments
+            unread_stream_event = governed && stream.unread_event;
+            stream.segments
         } else if amazon_eventstream {
             // Binary event-stream framing this plugin cannot parse: a governed
             // stream fails closed through `on_error`, anything else is out of
@@ -1745,7 +1748,18 @@ impl AiSemanticFirewall {
             );
         }
 
-        self.evaluate_response_segments(ctx, digest, segments).await
+        let result = self.evaluate_response_segments(ctx, digest, segments).await;
+        if unread_stream_event && matches!(result, PluginResult::Continue) {
+            // What `inspect` mode logs in `StreamInspector::log_unread_event_once`.
+            warn_sampled!(
+                target: "ai_semantic_firewall",
+                direction = "response",
+                streaming_response = "buffer",
+                reason = UNMAPPED_PROVIDER_STREAM,
+                "buffered stream inspection forwarded a response event that could not be inspected"
+            );
+        }
+        result
     }
 
     /// Record the inspected representation and run the response engine over
@@ -4408,15 +4422,14 @@ fn extract_response_segments_from_json(
 /// Only fragments whose canonical JSON path is enabled in `response_json_paths`
 /// are kept, preserving operator extraction overrides.
 ///
-/// Returns the segments plus whether the body was **fully inspectable** (valid
-/// UTF-8 and every `data:` payload parsed as JSON). A caller that forced this
-/// stream onto the buffered path (`buffer` mode), or that decoded an already
-/// governed encoded stream, uses that flag to fail closed when part of the body
-/// could not be parsed and might hide content.
+/// A caller that forced this stream onto the buffered path (`buffer` mode), or
+/// that decoded an already governed encoded stream, uses
+/// [`BufferedStreamSegments::fully_inspectable`] to fail closed when part of the
+/// body could not be parsed and might hide content.
 fn reassemble_sse_response_segments(
     body: &[u8],
     extraction: &ExtractionConfig,
-) -> (Vec<TextSegment>, bool) {
+) -> BufferedStreamSegments {
     let parsed = parse_sse_data_frames_checked(body);
 
     let mut reassembler = SseReassembler::with_extended_provider_shapes();
@@ -4443,18 +4456,22 @@ fn reassemble_sse_response_segments(
         .filter(|path| !is_sse_delta_response_path(path))
         .cloned()
         .collect();
-    if !non_delta_paths.is_empty() {
-        let non_delta_extraction = ExtractionConfig {
-            request_json_paths: Vec::new(),
-            response_json_paths: non_delta_paths,
-        };
+    let non_delta_extraction = (!non_delta_paths.is_empty()).then(|| ExtractionConfig {
+        request_json_paths: Vec::new(),
+        response_json_paths: non_delta_paths,
+    });
+    if let Some(extraction) = &non_delta_extraction {
         extract_sse_frame_segments(
             parsed.frames.iter(),
             reassembler.known_texts(),
-            &non_delta_extraction,
+            extraction,
             &mut frame_segments,
         );
     }
+    let unread_event = parsed.frames.iter().any(|frame| {
+        reassembler.leaves_content_unread(frame)
+            || frame_is_unmapped(frame, non_delta_extraction.as_ref())
+    });
     let mut segments: Vec<TextSegment> = reassembler
         .into_texts()
         .into_iter()
@@ -4462,7 +4479,22 @@ fn reassemble_sse_response_segments(
         .collect();
     segments.append(&mut frame_segments);
 
-    (dedupe_segments(segments), fully_inspectable)
+    BufferedStreamSegments {
+        segments: dedupe_segments(segments),
+        fully_inspectable,
+        unread_event,
+    }
+}
+
+/// What [`reassemble_sse_response_segments`] reads in a complete event stream.
+struct BufferedStreamSegments {
+    segments: Vec<TextSegment>,
+    /// The body is valid UTF-8, every `data:` payload parsed as JSON, and the
+    /// provider's events could be put together.
+    fully_inspectable: bool,
+    /// An event has content that no path reads. It gets no verdict, like
+    /// [`HeldEvent::unread_content`] and an unmapped event in `inspect` mode.
+    unread_event: bool,
 }
 
 /// Push what the events of a stream carry whole, beside the fragments that
@@ -6043,6 +6075,26 @@ fn frame_is_unmapped_governed(frame: &Value) -> bool {
         || cohere_v1_event_type(frame).is_some()
 }
 
+/// Whether no path reads the content of an unmapped provider event. A frame that
+/// carries a whole document names no stream event either, but the per-frame
+/// `extraction` may read it.
+fn frame_is_unmapped(frame: &Value, extraction: Option<&ExtractionConfig>) -> bool {
+    if !frame_is_unmapped_governed(frame) {
+        return false;
+    }
+    let Some(extraction) = extraction else {
+        return true;
+    };
+    let mut segments = Vec::new();
+    extract_sse_frame_segments(
+        std::iter::once(frame),
+        &KnownTexts::default(),
+        extraction,
+        &mut segments,
+    );
+    segments.is_empty()
+}
+
 /// Whether one frame or record belongs to a provider stream that no reassembly
 /// path models, so its fragments could only be scored one at a time: a
 /// Cohere v1 event, or text generation output outside the TGI stream protocol
@@ -6745,12 +6797,11 @@ impl StreamInspector {
     }
 
     /// Whether no path here reads the content of a governed provider event.
-    /// A frame that carries a whole document names no stream event either, but
-    /// the per-frame extraction may read it.
     fn event_is_unmapped(&self, event: &HeldEvent) -> bool {
         if event.unread_content {
             return true;
         }
+        // The frames are kept only for the per-frame extraction.
         let Some(extraction) = &self.non_delta_extraction else {
             return event.unmapped_governed;
         };
@@ -6758,17 +6809,7 @@ impl StreamInspector {
             && event
                 .frames
                 .iter()
-                .filter(|frame| frame_is_unmapped_governed(frame))
-                .any(|frame| {
-                    let mut segments = Vec::new();
-                    extract_sse_frame_segments(
-                        std::iter::once(frame),
-                        &KnownTexts::default(),
-                        extraction,
-                        &mut segments,
-                    );
-                    segments.is_empty()
-                })
+                .any(|frame| frame_is_unmapped(frame, Some(extraction)))
     }
 
     /// Log the held `events` that no inspection could read, as they reach the
@@ -8155,16 +8196,19 @@ fn extract_known_path(
             prefix,
             segments,
         ),
-        // Anthropic Messages non-streaming completion.
-        "$.content[*].text" => extract_content_block_text(
-            json.get("content"),
-            direction,
-            SegmentKind::AssistantMessage,
-            Some("assistant"),
-            "$.content",
-            prefix,
-            segments,
-        ),
+        // Anthropic Messages non-streaming completion, and the sources it cites.
+        "$.content[*].text" => {
+            extract_content_block_text(
+                json.get("content"),
+                direction,
+                SegmentKind::AssistantMessage,
+                Some("assistant"),
+                "$.content",
+                prefix,
+                segments,
+            );
+            extract_block_citations(json, direction, prefix, segments);
+        }
         // Anthropic Messages tool-use blocks, in a buffered response and in the
         // document a streamed response is reassembled into.
         "$.content[*].name" => extract_content_block_field(
@@ -8433,7 +8477,8 @@ fn extract_gemini_system_instruction(
 }
 
 /// Google Gemini / Vertex response candidates: `candidates[].content.parts[].text`,
-/// and in the same parts the code that Gemini ran and what it returned.
+/// and in the same parts the code that Gemini ran and what it returned, the result
+/// of a function, and the input and the result of a tool that Google ran.
 fn extract_gemini_candidates(
     json: &Value,
     direction: Direction,
@@ -8464,6 +8509,16 @@ fn extract_gemini_candidates(
         for (part_index, part) in one_or_many(parts).iter().enumerate() {
             let part_path = || format!("{base_path}[{part_index}]");
             extract_tool_output(part, direction, role, &part_path, segments);
+            visit_gemini_tool_json(part, &mut |kind, path, value| {
+                push_segment(
+                    direction,
+                    context_segment_kind(kind),
+                    role.map(str::to_string),
+                    Some(format!("{}{path}", part_path())),
+                    &value.text(),
+                    segments,
+                );
+            });
         }
     }
 }
@@ -8975,6 +9030,37 @@ fn extract_output_annotations(
                     );
                 });
             }
+        }
+    }
+}
+
+/// Push the passages that an Anthropic answer cites, and the names of their
+/// sources. Like [`extract_output_annotations`], each is a text of its own that is
+/// pushed only where it is cited first.
+fn extract_block_citations(
+    json: &Value,
+    direction: Direction,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let content = json.get("content").and_then(Value::as_array);
+    for (block_index, block) in content.into_iter().flatten().enumerate() {
+        for (index, citation) in block_citations(block).iter().enumerate() {
+            visit_citation_texts(citation, &mut |member, text| {
+                if !seen.insert(text) {
+                    return;
+                }
+                let path = format!("$.content[{block_index}].citations[{index}].{member}");
+                push_segment(
+                    direction,
+                    SegmentKind::GenericText,
+                    Some("assistant".to_string()),
+                    Some(prefixed_json_path(prefix, path)),
+                    text,
+                    segments,
+                );
+            });
         }
     }
 }

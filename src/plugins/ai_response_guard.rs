@@ -47,19 +47,20 @@ use tracing::debug;
 use crate::plugins::utils::log_sampling::warn_sampled;
 
 use super::utils::ai_message_shapes::{
-    one_or_many, one_or_many_mut, rewrite_tool_output, tool_output_contents, visit_tool_output,
+    ContextValue, one_or_many, one_or_many_mut, rewrite_gemini_tool_json, rewrite_tool_output,
+    tool_output_contents, visit_gemini_tool_json, visit_tool_output,
 };
 use super::utils::ai_response_shapes::{
     CONTENT_PART_TEXT_MEMBERS, MessageField, OutputItemField, RecordTextAssembler,
-    ResponsesEventField, carries_unread_text, cohere_v1_event_type, embedded_response_document,
-    embedded_response_document_mut, is_json_records_media_type, parse_json_records,
-    part_annotations, response_error_message, response_error_message_mut, stream_error_message,
-    stream_error_message_mut, stream_frame_array, visit_annotation_texts,
+    ResponsesEventField, block_citations, carries_unread_text, cohere_v1_event_type,
+    embedded_response_document, embedded_response_document_mut, is_json_records_media_type,
+    parse_json_records, part_annotations, response_error_message, response_error_message_mut,
+    stream_error_message, stream_error_message_mut, stream_frame_array, visit_annotation_texts,
     visit_annotation_texts_mut, visit_assistant_messages, visit_assistant_messages_mut,
-    visit_message_fields, visit_message_fields_mut, visit_output_item_fields,
-    visit_output_item_fields_mut, visit_responses_event_fields, visit_responses_event_fields_mut,
-    visit_tool_descriptions, visit_tool_descriptions_mut, visit_tool_result_strings,
-    visit_tool_result_strings_mut,
+    visit_citation_texts, visit_citation_texts_mut, visit_message_fields, visit_message_fields_mut,
+    visit_output_item_fields, visit_output_item_fields_mut, visit_responses_event_fields,
+    visit_responses_event_fields_mut, visit_tool_descriptions, visit_tool_descriptions_mut,
+    visit_tool_result_strings, visit_tool_result_strings_mut,
 };
 use super::utils::body_transform::is_json_content_type;
 use super::utils::grpc_method::resolve_grpc_method_path;
@@ -1935,6 +1936,16 @@ impl AiResponseGuard {
         }
     }
 
+    /// Mirror of `collect_block_citations`.
+    fn redact_block_citations(&self, block: &mut Value, budget: &RedactionBudget) {
+        let citations = block.get_mut("citations").and_then(Value::as_array_mut);
+        for citation in citations.into_iter().flatten() {
+            visit_citation_texts_mut(citation, &mut |text| {
+                self.redact_string_value(text, budget);
+            });
+        }
+    }
+
     fn redact_annotation(&self, annotation: &mut Value, budget: &RedactionBudget) {
         visit_annotation_texts_mut(annotation, &mut |text| {
             self.redact_string_value(text, budget);
@@ -1970,13 +1981,17 @@ impl AiResponseGuard {
     /// Redact what a tool that the provider ran returned in one content block or
     /// part. Mirror of `collect_block_side_texts`.
     fn redact_block_side_texts(&self, block: &mut Value, budget: &RedactionBudget) {
-        rewrite_tool_output(block, &mut |text| {
-            let mut value = Value::String(std::mem::take(text));
-            self.redact_tool_result_string(&mut value, budget);
-            if let Value::String(redacted) = value {
-                *text = redacted;
-            }
-        });
+        rewrite_tool_output(block, &mut |text| self.redact_tool_text(text, budget));
+    }
+
+    /// [`Self::redact_tool_result_string`] for a string that a block visitor
+    /// hands over.
+    fn redact_tool_text(&self, text: &mut String, budget: &RedactionBudget) {
+        let mut value = Value::String(std::mem::take(text));
+        self.redact_tool_result_string(&mut value, budget);
+        if let Value::String(redacted) = value {
+            *text = redacted;
+        }
     }
 
     /// [`Self::redact_text`] for the parts of `text` between placeholders.
@@ -2236,6 +2251,7 @@ impl AiResponseGuard {
                     self.redact_string_value(thinking, budget);
                 }
                 self.redact_block_side_texts(block, budget);
+                self.redact_block_citations(block, budget);
             }
         }
 
@@ -2252,6 +2268,9 @@ impl AiResponseGuard {
                         self.redact_string_value(text, budget);
                     }
                     self.redact_block_side_texts(part, budget);
+                    rewrite_gemini_tool_json(part, &mut |text| {
+                        self.redact_tool_text(text, budget);
+                    });
                     let Some(call) = part.get_mut("functionCall") else {
                         continue;
                     };
@@ -6616,10 +6635,10 @@ fn collect_side_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     });
 }
 
-/// What the tools that the provider ran returned, and the code that Gemini ran,
-/// in the dialects that answer in blocks or parts: Anthropic `content[]`,
-/// Bedrock Converse `output.message.content[]`, and Gemini
-/// `candidates[].content.parts[]`.
+/// What the tools that the provider ran returned, the code that Gemini ran, and
+/// the passages that Anthropic cites, in the dialects that answer in blocks or
+/// parts: Anthropic `content[]`, Bedrock Converse `output.message.content[]`, and
+/// Gemini `candidates[].content.parts[]`.
 fn collect_block_side_texts<'a>(document: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     let converse = document
         .get("output")
@@ -6632,6 +6651,17 @@ fn collect_block_side_texts<'a>(document: &'a Value, texts: &mut Vec<Cow<'a, str
         .flatten()
         .filter_map(|candidate| candidate.get("content"))
         .flat_map(|content| one_or_many(content.get("parts")));
+    let collect = |value: ContextValue<'a>, texts: &mut Vec<Cow<'a, str>>| {
+        // Often a JSON document in a string, like tool input.
+        value.each_string(&mut |text| collect_argument_text(text, texts));
+    };
+    for part in gemini.clone() {
+        visit_gemini_tool_json(part, &mut |_, _, value| collect(value, texts));
+    }
+    let content = document.get("content").and_then(Value::as_array);
+    for block in content.into_iter().flatten() {
+        collect_block_citations(block, texts);
+    }
     for block in [document.get("content"), converse]
         .into_iter()
         .flatten()
@@ -6639,10 +6669,7 @@ fn collect_block_side_texts<'a>(document: &'a Value, texts: &mut Vec<Cow<'a, str
         .flatten()
         .chain(gemini)
     {
-        visit_tool_output(block, &mut |_, _, value| {
-            // Often a JSON document in a string, like tool input.
-            value.each_string(&mut |text| collect_argument_text(text, texts));
-        });
+        visit_tool_output(block, &mut |_, _, value| collect(value, texts));
         for content in tool_output_contents(block) {
             collect_joined_result_parts(content, texts);
         }
@@ -6734,6 +6761,12 @@ fn result_part_text(part: &Value) -> Option<&str> {
 fn collect_part_annotations<'a>(part: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     for annotation in part_annotations(part) {
         collect_annotation(annotation, texts);
+    }
+}
+
+fn collect_block_citations<'a>(block: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    for citation in block_citations(block) {
+        visit_citation_texts(citation, &mut |_, text| texts.push(Cow::Borrowed(text)));
     }
 }
 
